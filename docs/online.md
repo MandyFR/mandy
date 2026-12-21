@@ -54,6 +54,15 @@ server setting your money or wanted level, giving effects, placing props or vehi
 the map, fading your screen or holding your camera, opening or locking doors, and its story mode, which ends the
 guests' own missions. Joining still takes you next to the host, once. Missions are not played together.
 
+## What a stranger can do
+
+- **To a direct host.** Anyone may knock at the port. An address that has not shown it is real gets one question
+  (20 bytes for the 160 it sent) and nothing else: no place in the session, nobody's position. The question is the
+  relay protocol's Ping, which Menyoo DX12 4.3.2 and the engines made from it send back by themselves, so their
+  players join as before; a client that does not answer it cannot join. A PC that runs such an engine answers for its
+  own address, so this does not stop someone who targets one of them.
+- Nothing is encrypted or signed: someone on the path between two players can still read and forge.
+
 ## The game's code
 
 The engine changes the game's code at a few places while it runs, each only if the bytes there are the expected
