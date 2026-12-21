@@ -5746,7 +5746,7 @@ pub fn kick_or_ban_peer(target_peer_id: u32, ban: bool) -> bool {
         queue_despawns(despawns);
     }
     if let Some(name) = removed_name {
-        tracing::info!(
+        tracing::debug!(
             "[COOP] Host {} peer {} (id={target_peer_id:#x})",
             if ban { "banned" } else { "kicked" },
             name
@@ -11859,6 +11859,20 @@ fn probe_public_stun_rfc5389() -> Option<(SocketAddr, u8)> {
 /// Spawns a non-blocking background NAT-assist sweep (Global IPv6 + UPnP IGD + NAT-PMP + RFC 5389 STUN)
 /// updating `CoopStatus` diagnostics (`upnp_mapped_addr`, `global_ipv6_addr`, `public_stun_addr`)
 /// with `0.00 ms` render or main-thread impact!
+/// Leonida: whether the player allowed a UDP port to be opened on their router (UPnP, NAT-PMP)
+/// when they host. Off until they say so.
+static COOP_PORT_MAPPING_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Leonida: allows or forbids opening a port on the router (UPnP, NAT-PMP) at the next host.
+pub fn set_port_mapping_allowed(allowed: bool) {
+    COOP_PORT_MAPPING_ALLOWED.store(allowed, Ordering::Release);
+}
+
+/// Leonida: whether a port may be opened on the router (UPnP, NAT-PMP).
+pub fn port_mapping_allowed() -> bool {
+    COOP_PORT_MAPPING_ALLOWED.load(Ordering::Acquire)
+}
+
 fn spawn_background_nat_waterfall_assist(bind_port: u16) {
     let gen_id = COOP_NAT_ASSIST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     std::thread::spawn(move || {
@@ -11878,8 +11892,11 @@ fn spawn_background_nat_waterfall_assist(bind_port: u16) {
         if cfg!(test) || COOP_NAT_ASSIST_GEN.load(Ordering::Acquire) != gen_id {
             return;
         }
-        // Tier 2b: Automatic UPnP IGD (`800 ms`) -> NAT-PMP (`500 ms`) fallback
-        if let Some(local_v4) = best_shareable_ipv4() {
+        // Tier 2b: UPnP IGD (`800 ms`) -> NAT-PMP (`500 ms`) fallback, only when the player
+        // allowed a port to be opened on their router (Leonida: F1 > Online, off by default).
+        if port_mapping_allowed()
+            && let Some(local_v4) = best_shareable_ipv4()
+        {
             let mapped = upnp_map_udp_port(local_v4, bind_port).or_else(|| {
                 let o = local_v4.octets();
                 if local_v4.is_private() {
@@ -13610,17 +13627,12 @@ fn create_room_with_embedded(
     {
         *g = Some(ipv6_display.clone());
     }
-    let (beacon_tx_socket, beacon_tx_v6_socket) = create_lan_beacon_tx_sockets();
+    // Leonida: a room is joined by its code, so it is not announced on the LAN (the beacon
+    // carries the player's name and addresses every 2 s); only a direct host is.
+    let (beacon_tx_socket, beacon_tx_v6_socket): (Option<UdpSocket>, Option<UdpSocket>) =
+        (None, None);
     // Looked up here, on this thread, so the game's thread never waits for it.
     let _ = local_lan_wire_addr(local_port);
-    {
-        let beacon = encode_lan_beacon(local_id, local_port, 0, &clean_name, v6_opt);
-        broadcast_lan_beacon_v2(
-            beacon_tx_socket.as_ref(),
-            beacon_tx_v6_socket.as_ref(),
-            &beacon,
-        );
-    }
 
     if let Some(port) = embedded_port {
         COOP_EMBEDDED_RELAY_PORT.store(port, Ordering::Release);
@@ -15052,10 +15064,14 @@ pub fn start_auto_join_request_async(req: AutoJoinRequest) -> bool {
     true
 }
 
+/// Leonida: `menyooStuff/auto_join.json` is never read: a session starts only from F1 > Online,
+/// never at the game's start or from a file another program left (the parser stays, for its tests).
+const LEONIDA_AUTO_JOIN: bool = false;
+
 /// Probes `menyooStuff/auto_join.json` ONCE on attach so `menyoo_main_tick_trampoline` wakes
 /// Co-Op on the first live 3D frame with zero per-frame disk I/O when no launcher payload exists.
 pub fn probe_pending_auto_join(stuff_dir: &Path) {
-    if stuff_dir.join("auto_join.json").is_file() {
+    if LEONIDA_AUTO_JOIN && stuff_dir.join("auto_join.json").is_file() {
         COOP_AUTO_JOIN_PENDING.store(true, Ordering::Release);
     }
 }
@@ -15063,6 +15079,9 @@ pub fn probe_pending_auto_join(stuff_dir: &Path) {
 /// `v4.2.5`: Low-cost (`<= 1 Hz`) live check for a newly dropped `menyooStuff/auto_join.json`
 /// written by the Desktop Launcher's **Join Running Game** button while the game is already open!
 pub fn poll_live_auto_join_file() -> bool {
+    if !LEONIDA_AUTO_JOIN {
+        return false;
+    }
     if COOP_AUTO_JOIN_PENDING.load(Ordering::Relaxed) || COOP_CONNECTING.load(Ordering::Relaxed) {
         return COOP_AUTO_JOIN_PENDING.load(Ordering::Relaxed);
     }
@@ -15100,6 +15119,9 @@ pub fn consume_pending_auto_join_once() -> bool {
 /// Checks `menyooStuff/auto_join.json`, consumes it once if present (with 1-tick retry on transient
 /// parse errors), and launches an async join.
 pub fn try_consume_auto_join_default_async() -> bool {
+    if !LEONIDA_AUTO_JOIN {
+        return false;
+    }
     let path = crate::config::resolve_stuff_dir().join("auto_join.json");
     match consume_auto_join_file_with_retry(&path, &COOP_AUTO_JOIN_PARSE_RETRY) {
         Ok(Some(req)) => start_auto_join_request_async(req),
@@ -17158,7 +17180,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     }
                                 }
                                 RelayMessage::PeerIntro { peer, .. } if from_expected_ctrl => {
-                                    tracing::info!(
+                                    tracing::debug!(
                                         "[COOP] PeerIntro {} {} (id={:#x})",
                                         peer.platform.badge(),
                                         peer.name,
@@ -17363,7 +17385,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 "[COOP] HostMigrated: promoted local peer {new_host_id:#x} to Host (prev={prev_host_id:#x})"
             );
         } else {
-            tracing::info!(
+            tracing::debug!(
                 "[COOP] HostMigrated: new host is {} ({new_host_id:#x}, prev={prev_host_id:#x})",
                 new_host_name
             );
@@ -17690,7 +17712,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     }
                     if let Some(idx) = rt.peers.iter().position(|p| p.peer_id == pkt.peer_id) {
                         let dead = rt.peers.remove(idx);
-                        tracing::info!(
+                        tracing::debug!(
                             "[COOP] Peer left: {} {} (id={:#x})",
                             dead.platform.badge(),
                             dead.name,
@@ -17953,7 +17975,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         .position(|p| p.addr == src && p.peer_id != pkt.peer_id)
                     {
                         let ghost = rt.peers.remove(ghost_idx);
-                        tracing::info!(
+                        tracing::debug!(
                             "[COOP] Replaced stale direct ghost peer {} (old_id={:#x} -> new_id={:#x})",
                             ghost.name,
                             ghost.peer_id,
@@ -18391,7 +18413,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     && rt.peers.len()
                         < usize::from(COOP_SESSION_MAX_PLAYERS.load(Ordering::Relaxed).clamp(16, 64))
                 {
-                    tracing::info!(
+                    tracing::debug!(
                         "[COOP] Peer joined: {} {} (id={:#x}, via_relay={via_relay}, valid_pose={pose_valid})",
                         pkt.platform.badge(),
                         pkt.name,
@@ -20981,7 +21003,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             rt.race.phase = RACE_PHASE_FINISHED;
             rt.race.finish_banner_until_ms = now_ms + 6_000;
             if let Some(winner) = rt.race.standings.first() {
-                tracing::info!(
+                tracing::debug!(
                     "[COOP] Party Race #{} finished! Winner={} ({:.2}s)",
                     rt.race.race_id,
                     winner.name,
@@ -21082,7 +21104,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         };
         if now.duration_since(rt.peers[i].last_rx) > timeout_limit {
             let dead = rt.peers.remove(i);
-            tracing::info!(
+            tracing::debug!(
                 "[COOP] Peer timed out: {} {} (id={:#x})",
                 dead.platform.badge(),
                 dead.name,
@@ -21499,7 +21521,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     peer.direct_rx_streak = 0;
                     peer.punch_burst_count = 0;
                     peer.last_punch_tx_ms = now_ms;
-                    tracing::info!(
+                    tracing::debug!(
                         "[COOP] Direct UDP quiet >2.5s for {} — seamlessly failed back to relay",
                         peer.name
                     );
@@ -27751,8 +27773,8 @@ mod tests {
         {
             let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
-                rt.beacon_tx_socket.is_some() || rt.beacon_tx_v6_socket.is_some(),
-                "always-on MYCB v2 LAN beacon socket must be active on relay-hosted sessions too!"
+                rt.beacon_tx_socket.is_none() && rt.beacon_tx_v6_socket.is_none(),
+                "a room joined by its code is not announced on the LAN (only a direct host is)"
             );
         }
 

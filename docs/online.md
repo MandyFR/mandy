@@ -13,6 +13,11 @@ Be in the game's world, open F1 and go to Online.
   need your public address and UDP port 7788 open on your router (`port = ...` in `online.ini`, beside
   `settings.ini`, for another).
 - **Join**: type or paste (Ctrl+V) a code, `CODE:password`, an address or an invite.
+- **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with
+  a code asks your router to open a UDP port for the session.
+
+Until you are in a session the tab says it plainly: nothing is encrypted, the other players and Menyoo's servers see
+your IP address and your name, so play only with people you know.
 
 In a session the tab has the invite to copy, the chat (press Enter, type), the players and Leave. The chat shows only
 in F1.
@@ -24,9 +29,15 @@ in F1.
 - **The first session of a run** makes the game's update call the engine; the engine then places hooks of its own.
   They stay until the game closes, idle once you have left.
 - **Who sees your address.** With a code: Menyoo's public relays, and the players, since the PCs also talk directly
-  when they can. Hosting with a code also asks Cloudflare's and Google's STUN servers for your public address and your
-  router to open a port for the session (UPnP or NAT-PMP, given back when you leave, an hour at most by UPnP).
-  Hosting directly: the players who join. No Rockstar or Xbox service is used.
+  when they can. Hosting with a code also asks Cloudflare's and Google's STUN servers for your public address, and
+  only if you turned it on, your router to open a port for the session (UPnP or NAT-PMP, given back when you leave,
+  an hour at most). Hosting directly: the players who join, and every PC of your network, which the session is
+  announced to (your name and addresses, every 2 s); a session with a code is not announced. Menyoo's relays are
+  asked only when you host or join. No Rockstar or Xbox service is used.
+- **Nothing starts by itself.** A `menyooStuff\auto_join.json` another program leaves is not read: a session starts
+  only from the tab.
+- **Logs.** The default log has no chat, no player's name and no address of a player; only a diagnostics build
+  asked for the engine's debug lines (`LEONIDA_LOG=info,leonida_coop=debug`) has the names.
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save

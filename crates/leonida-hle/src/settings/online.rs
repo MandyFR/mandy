@@ -1,5 +1,6 @@
 //! F1's Online tab (`crate::online`): its rows, what Enter does on each, the text typed on one,
-//! and `online.ini` beside `settings.ini` (the name, and the port of a direct session).
+//! and `online.ini` beside `settings.ini` (the name, the port of a direct session, and whether a
+//! port may be opened on the router).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,6 +22,8 @@ pub(super) enum Row {
     Name,
     /// Hosts with a room code.
     HostCode,
+    /// Whether hosting may open a port on the router (UPnP, NAT-PMP); off until the player says so.
+    OpenPort,
     /// Hosts by this PC's address.
     HostDirect,
     Join,
@@ -56,6 +59,7 @@ fn rows(on: bool, connecting: bool, invite: bool, players: usize) -> Vec<(&'stat
                 Row::Status,
                 Row::Name,
                 Row::HostCode,
+                Row::OpenPort,
                 Row::HostDirect,
                 Row::Join,
             ],
@@ -79,6 +83,7 @@ fn key(row: Row) -> &'static str {
         Row::Status => "status",
         Row::Name => "name",
         Row::HostCode => "host_code",
+        Row::OpenPort => "open_port",
         Row::HostDirect => "host_direct",
         Row::Join => "join",
         Row::Copy => "copy",
@@ -96,6 +101,12 @@ pub(super) fn line(settings: &Path, row: Row) -> Line {
         Row::Name => config(settings).name,
         Row::Copy => online::invite().unwrap_or_default(),
         Row::HostDirect => format!("UDP {}", config(settings).port),
+        Row::OpenPort => t(if config(settings).open_port {
+            "menu.choice.on"
+        } else {
+            "menu.choice.off"
+        })
+        .to_owned(),
         Row::HostCode | Row::Join | Row::Say | Row::Leave => t("online.press").to_owned(),
         Row::Player(i) => match online::players().into_iter().nth(i) {
             Some(p) => {
@@ -113,9 +124,16 @@ pub(super) fn line(settings: &Path, row: Row) -> Line {
     if let Some(typed) = lock(&TYPING).as_ref().filter(|typed| typed.row == row) {
         value = format!("{}_", typed.text);
     }
+    let values = match row {
+        Row::OpenPort => vec![
+            t("menu.choice.off").to_owned(),
+            t("menu.choice.on").to_owned(),
+        ],
+        _ => vec![value.clone()],
+    };
     Line::Row {
         label,
-        values: vec![value.clone()],
+        values,
         value,
         pending: false,
     }
@@ -129,6 +147,10 @@ pub(super) fn help(settings: &Path, row: Row) -> (String, Vec<(String, bool)>, V
         _ => t(&format!("online.{}.about", key(row))).to_owned(),
     };
     let mut notes = Vec::new();
+    // Before any session: what playing online shows of the player, said plainly.
+    if !online::active() && !online::connecting() {
+        notes.push(t("online.warning").to_owned());
+    }
     match row {
         Row::HostCode => notes.push(t("online.shows.code").to_owned()),
         Row::HostDirect => notes.push(t("online.shows.direct").to_owned()),
@@ -207,8 +229,23 @@ pub(super) fn run(s: &mut State, row: Row) {
         Row::HostCode | Row::HostDirect if !lock(&ASKED).yes(row, Instant::now()) => {
             Some(t("online.again").to_owned())
         }
-        Row::HostCode => online::go(&s.path, Ask::HostCode, &c.name).err(),
-        Row::HostDirect => online::go(&s.path, Ask::HostDirect(c.port), &c.name).err(),
+        Row::OpenPort => set_config(
+            &s.path,
+            Config {
+                open_port: !c.open_port,
+                ..c
+            },
+        )
+        .err()
+        .map(|e| e.to_string()),
+        Row::HostCode => {
+            online::allow_port_mapping(c.open_port);
+            online::go(&s.path, Ask::HostCode, &c.name).err()
+        }
+        Row::HostDirect => {
+            online::allow_port_mapping(c.open_port);
+            online::go(&s.path, Ask::HostDirect(c.port), &c.name).err()
+        }
         Row::Copy => Some(match online::invite() {
             Some(text) if online::copy(&text) => format("online.done.copied", &[&text]),
             _ => t("online.err.copy").to_owned(),
@@ -240,7 +277,11 @@ fn take(s: &mut State, row: Row, text: &str) {
             }
         }
         Row::Join => match online::join_text(text) {
-            Some(text) => online::go(&s.path, Ask::Join(text), &config(&s.path).name).err(),
+            Some(text) => {
+                let c = config(&s.path);
+                online::allow_port_mapping(c.open_port);
+                online::go(&s.path, Ask::Join(text), &c.name).err()
+            }
             None => Some(t("online.err.join_text").to_owned()),
         },
         Row::Say if !text.trim().is_empty() && !online::say(text) => {
@@ -459,13 +500,17 @@ pub(super) fn changed(s: &State, now: Instant) -> bool {
 struct Config {
     name: String,
     port: u16,
+    /// `upnp = 1`: hosting may open a port on the router. Off unless the file says `1`.
+    open_port: bool,
 }
 
-/// `name = ...` and `port = ...`; anything else, or a value that is none, is as if not there.
+/// `name = ...`, `port = ...` and `upnp = ...`; anything else, or a value that is none, is as if
+/// not there.
 fn parse(text: &str) -> Config {
     let mut c = Config {
         name: "Player".to_owned(),
         port: online::PORT,
+        open_port: false,
     };
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
         match key.trim() {
@@ -475,6 +520,7 @@ fn parse(text: &str) -> Config {
                     .unwrap_or(c.name)
             }
             "port" => c.port = online::port(value).unwrap_or(c.port),
+            "upnp" => c.open_port = value.trim() == "1",
             _ => {}
         }
     }
@@ -492,7 +538,12 @@ fn config(settings: &Path) -> Config {
 }
 
 fn set_config(settings: &Path, to: Config) -> std::io::Result<()> {
-    let text = format!("name = {}\nport = {}\n", to.name, to.port);
+    let text = format!(
+        "name = {}\nport = {}\nupnp = {}\n",
+        to.name,
+        to.port,
+        u8::from(to.open_port)
+    );
     *lock(&CONFIG) = Some(to);
     super::save(&settings.with_file_name("online.ini"), &text)
 }
@@ -506,6 +557,7 @@ mod tests {
         let c = |name: &str, port| Config {
             name: name.to_owned(),
             port,
+            open_port: false,
         };
         assert_eq!(parse(""), c("Player", online::PORT));
         assert_eq!(parse("name = Dave\r\nport = 9000\r\n"), c("Dave", 9000));
@@ -515,6 +567,10 @@ mod tests {
         );
         assert_eq!(parse("name = abcdefghijklmnopq").name, "abcdefghijkl");
         assert_eq!(parse("name = a = b").name, "a = b");
+        assert!(parse("upnp = 1").open_port);
+        for text in ["", "upnp = 0", "upnp = yes", "upnp=", "upnp = 2"] {
+            assert!(!parse(text).open_port, "{text}");
+        }
     }
 
     #[test]
@@ -527,6 +583,7 @@ mod tests {
                 Row::Status,
                 Row::Name,
                 Row::HostCode,
+                Row::OpenPort,
                 Row::HostDirect,
                 Row::Join
             ]
@@ -562,6 +619,7 @@ mod tests {
             Row::Status,
             Row::Name,
             Row::HostCode,
+            Row::OpenPort,
             Row::HostDirect,
             Row::Join,
             Row::Copy,
@@ -575,7 +633,7 @@ mod tests {
                 has(&format!("online.{}.label", key(row)));
             }
         }
-        let words = "tab section.play section.session section.players press player.vehicle player.foot shows.code shows.direct \
+        let words = "warning tab section.play section.session section.players press player.vehicle player.foot shows.code shows.direct \
             shows.join save again typing done.copied done.left done.ended status.off status.connecting status.alone \
             status.waiting status.players status.code err.off err.already err.broken err.no_game err.build err.hook err.saves \
             err.no_room err.full err.password err.no_answer err.other err.copy err.join_text err.not_said";

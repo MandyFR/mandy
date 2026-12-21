@@ -203,6 +203,13 @@ pub fn go(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
     })
 }
 
+/// Whether hosting may ask the router to open a UDP port (UPnP, NAT-PMP): only when the player
+/// ticked it in F1 > Online; set before each [`go`]. A flag the engine reads, nothing more: no
+/// thread, socket or byte of the title before a session.
+pub fn allow_port_mapping(allowed: bool) {
+    coop::set_port_mapping_allowed(allowed);
+}
+
 /// How long a connection is waited for: the engine's own waits (two relays asked in turn, then
 /// a relay on this PC) all end sooner.
 const CONNECT_MAX: Duration = Duration::from_secs(60);
