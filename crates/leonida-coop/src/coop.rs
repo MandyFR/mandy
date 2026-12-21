@@ -17699,7 +17699,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
             continue;
         }
-        if !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
+        if !blast_ok(&rt, &packet) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
             continue;
         }
         match packet {

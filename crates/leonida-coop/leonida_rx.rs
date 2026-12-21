@@ -256,6 +256,25 @@ fn plausible_lan_addr(addr: WireAddr, public: Option<SocketAddr>) -> Option<Sock
         .then_some(sa)
 }
 
+/// How far from a player's character its explosions may be: a rocket's or a grenade's way.
+const BLAST_REACH_M: f32 = 100.0;
+
+/// Whether a packet is no explosion, or one near the character of the player it names.
+fn blast_ok(rt: &CoopRuntime, packet: &MycpPacket) -> bool {
+    let MycpPacket::Event(CoopEvent {
+        peer_id,
+        kind: CoopEventKind::Explosion { pos, .. } | CoopEventKind::ExplosionEx { pos, .. },
+    }) = packet
+    else {
+        return true;
+    };
+    rt.peers.iter().find(|p| p.peer_id == *peer_id).is_some_and(|p| {
+        p.has_valid_pose
+            && (dist3(p.last_pos, *pos) <= BLAST_REACH_M
+                || (p.in_vehicle && dist3(p.last_veh_pos, *pos) <= BLAST_REACH_M))
+    })
+}
+
 /// How often a player's packets of one kind may take effect.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RxClass {
@@ -292,7 +311,8 @@ impl RxClass {
     const fn per_second(self) -> u16 {
         match self {
             Self::Talk => 12,
-            Self::Blast => 30,
+            // Four a second: the engine sends each twice, in case one is lost.
+            Self::Blast => 8,
             Self::Shot => 160,
             Self::Any => 600,
         }
@@ -699,6 +719,34 @@ mod leonida_rx_tests {
         let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         rt.peers[0].addr = addr("203.0.113.5:4000");
         assert!(!direct_sender_ok(&rt, addr("198.51.100.9:4000"), &packet, NOW));
+    }
+
+    #[test]
+    fn a_player_blows_up_what_is_near_it_and_not_all_the_time() {
+        let hosted = Hosted::start();
+        let guest = guest_socket();
+        let _ = hosted.hear(&guest, &guest_at(PKT_STATE, 1, 2.0).encode());
+        let boom = |id, ahead: f32, tag: i32| CoopEvent {
+            peer_id: id,
+            kind: CoopEventKind::ExplosionEx {
+                pos: [SPOT[0] + ahead, SPOT[1], SPOT[2]],
+                explosion_tag: tag,
+                dmg_scale: 1.0,
+            },
+        };
+        {
+            let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = |e| blast_ok(&rt, &MycpPacket::Event(e));
+            assert!(ok(boom(GUEST, 60.0, 0)) && !ok(boom(GUEST, 150.0, 0)));
+            assert!(!ok(boom(STRANGER, 2.0, 0)), "nobody's");
+            let old = CoopEventKind::Explosion { pos: [SPOT[0] + 150.0, SPOT[1], SPOT[2]], tag: 0 };
+            assert!(!ok(CoopEvent { peer_id: GUEST, kind: old }));
+        }
+        assert!(hosted.hear(&guest, &boom(GUEST, 150.0, 0).encode()).incoming_explosions.is_empty());
+        assert_eq!(hosted.hear(&guest, &boom(GUEST, 9.0, 0).encode()).incoming_explosions.len(), 1);
+        let (mut budget, e) = (Vec::new(), MycpPacket::Event(boom(GUEST, 9.0, 0)));
+        let passed = (0..200).filter(|_| within_rx_budget(&mut budget, &e, 5_000)).count();
+        assert!((2..=10).contains(&passed), "{passed} in a second");
     }
 
     #[test]

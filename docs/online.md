@@ -61,6 +61,7 @@ guests' own missions. Joining still takes you next to the host, once. Missions a
   relay protocol's Ping, which Menyoo DX12 4.3.2 and the engines made from it send back by themselves, so their
   players join as before; a client that does not answer it cannot join. A PC that runs such an engine answers for its
   own address, so this does not stop someone who targets one of them.
+- **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second.
 - Nothing is encrypted or signed: someone on the path between two players can still read and forge.
 
 ## The game's code
