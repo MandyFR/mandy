@@ -127,7 +127,6 @@ const sampleConfig: Config = {
   theme: { preset: 'sunset', colors: {} },
   language: 'en',
   shortcutsAsked: true,
-  discordMovedSeen: true,
 }
 
 const emptyConfig: Config = {
