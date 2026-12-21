@@ -563,6 +563,82 @@ mod tests {
         assert!(!hook::is_installed() && hook::leonida_attached().is_none());
     }
 
+    /// This process's sockets, as Windows lists them: UDP, and TCP in any state.
+    fn sockets() -> usize {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_ALL,
+            UDP_TABLE_OWNER_PID,
+        };
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        // Of each table: whether it is TCP's, the family, and a row's length and place of the PID,
+        // in 32-bit words (MIB_UDPROW_OWNER_PID, MIB_UDP6ROW_, MIB_TCPROW_ and MIB_TCP6ROW_).
+        let tables = [
+            (false, AF_INET, 3, 2),
+            (false, AF_INET6, 7, 6),
+            (true, AF_INET, 6, 5),
+            (true, AF_INET6, 14, 13),
+        ];
+        let mut mine = 0;
+        for (tcp, family, row, pid) in tables {
+            let mut table = vec![0u32; 1 << 18];
+            let mut size = (table.len() * 4) as u32;
+            let (at, family) = (table.as_mut_ptr().cast(), u32::from(family));
+            // SAFETY: fills the buffer, whose size it is told.
+            let failed = unsafe {
+                if tcp {
+                    GetExtendedTcpTable(at, &mut size, 0, family, TCP_TABLE_OWNER_PID_ALL, 0)
+                } else {
+                    GetExtendedUdpTable(at, &mut size, 0, family, UDP_TABLE_OWNER_PID, 0)
+                }
+            };
+            assert_eq!(failed, 0);
+            let rows = table[1..].chunks_exact(row).take(table[0] as usize);
+            mine += rows.filter(|r| r[pid] == std::process::id()).count();
+        }
+        mine
+    }
+
+    /// In a process of its own ([`no_socket_is_open_before_a_session_is_asked_for`]): the other
+    /// tests open sockets.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_no_call_of_the_menu_opens_a_socket() {
+        assert_eq!(sockets(), 0);
+        provide(Title {
+            base: 0x1_0000,
+            size: 0,
+            known: false,
+            hook: Box::new(|| Err("not in a test".into())),
+        });
+        allow_port_mapping(true);
+        for _ in 0..50 {
+            let _ = (status(), note(), players(), chat(), invite(), left_out(), wants_step());
+            let _ = (active(), connecting(), join_text("192.168.1.20"), say("x"));
+            step();
+            pad(0xFFFF, 1.0, 1.0);
+        }
+        leave();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(sockets(), 0, "a socket before a session was asked for");
+        assert!(!attached());
+        // And the count does see one.
+        let _udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let _tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        assert_eq!(sockets(), 2);
+    }
+
+    #[test]
+    fn no_socket_is_open_before_a_session_is_asked_for() {
+        let this = std::env::current_exe().expect("this test");
+        let run = std::process::Command::new(this)
+            .args(["--exact", "--ignored"])
+            .arg("online::tests::alone_no_call_of_the_menu_opens_a_socket")
+            .output()
+            .expect("run");
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+    }
+
     #[test]
     fn without_a_title_or_with_another_build_a_session_is_refused() {
         let at = Path::new("settings.ini");
