@@ -2424,25 +2424,24 @@ fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool
 
 /// Whether a DLSS feature is made to find the exposure itself (`DLSS_AUTO_EXPOSURE`).
 ///
-/// The title asks its FidelityFX upscaler to, and that request was passed on. It misleads DLSS Super
-/// Resolution: the colour it is given is already exposed for the screen, and in a dark scene the
-/// network then holds on to the black samples of a surface instead of averaging them with its lit
-/// ones. So Super Resolution takes the colour as it is (`own`, `LEONIDA_DLSS_AUTO_EXPOSURE`, brings
-/// the title's request back). Ray Reconstruction keeps the title's request: it does not show it.
+/// The title asks its FidelityFX upscaler to, and that request is passed on. Without it (`own` off)
+/// Super Resolution averages a dark scene's black samples better (fewer dark specks on roads under
+/// headlights, preset K), but it no longer tells old samples from new ones in the dark: whoever runs
+/// at night leaves copies of themselves behind. Ray Reconstruction always keeps the title's request.
 fn finds_exposure(rr: bool, title: bool, given: bool, own: bool) -> bool {
     (rr || own) && (title || !given)
 }
 
-/// `LEONIDA_DLSS_AUTO_EXPOSURE` (off): DLSS Super Resolution finds the exposure itself again.
+/// `LEONIDA_DLSS_AUTO_EXPOSURE` (on): `0` has DLSS Super Resolution take the colour as it is.
 fn own_exposure() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = leonida_core::switch::word_in(
             "LEONIDA_DLSS_AUTO_EXPOSURE",
             std::env::var_os("LEONIDA_DLSS_AUTO_EXPOSURE").as_deref(),
-            &["1", "on", "true", "yes"],
+            &["0", "off", "false", "no"],
         )
-        .is_some();
+        .is_none();
         tracing::info!(on, "DLSS: Super Resolution finds the exposure itself (LEONIDA_DLSS_AUTO_EXPOSURE)");
         on
     })
@@ -2576,7 +2575,7 @@ mod tests {
     }
 
     #[test]
-    fn super_resolution_takes_the_colour_as_exposed_and_ray_reconstruction_as_asked() {
+    fn the_title_s_exposure_request_is_kept_unless_super_resolution_is_told_not_to() {
         use super::finds_exposure;
         for (title, given) in [(true, true), (true, false), (false, true), (false, false)] {
             assert!(!finds_exposure(false, title, given, false), "{title} {given}");
