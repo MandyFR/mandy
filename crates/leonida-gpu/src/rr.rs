@@ -17,14 +17,20 @@
 //! The title's own reflection and shadow denoisers keep running: with them
 //! off, car windows showed red reflection artefacts and the card's time grew.
 //! Nothing of the title's shaders or pipelines changes.
+//!
+//! With `LEONIDA_RR_HIT_DISTANCE` ([`hit`], off by default) the distance the
+//! reflections' rays went, which the title's reflection resolve holds for a
+//! moment, is copied, filtered by the decode pass and given to NGX
+//! (`DLSSD.SpecularHitDistance`).
 
 mod decode;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-pub(crate) use decode::{Outputs, record};
+pub(crate) use decode::{Decoded, record};
 
 /// Asked for: [`UNSET`] until the settings say ([`ask`]), then 0 or 1.
 static ASKED: AtomicU32 = AtomicU32::new(UNSET);
@@ -62,6 +68,7 @@ pub fn ask(on: bool) {
 
 fn changed(on: bool) {
     gbuffer::watch(on);
+    hit::arm(on);
     if on {
         decode::prepare();
     } else {
@@ -97,6 +104,7 @@ pub(crate) fn broke(why: &str, detail: impl std::fmt::Display) {
     if !BROKEN.swap(true, Relaxed) {
         gbuffer::watch(false);
         gbuffer::clear();
+        hit::arm(false);
         tracing::warn!("DLSS Ray Reconstruction failed ({why}{detail}); DLSS Super Resolution for the rest of the run");
     }
 }
@@ -168,8 +176,11 @@ pub fn status() -> String {
 pub(crate) fn report() {
     let n = RECONSTRUCTED.swap(0, Relaxed);
     if asked() {
+        let (with_hit, without_hit) = hit::take_counts();
         tracing::info!(
             reconstructed = n,
+            with_hit_distance = with_hit,
+            without_hit_distance = without_hit,
             broken = BROKEN.load(Relaxed),
             smaller_gbuffers_passed = gbuffer::smaller_passed(),
             "DLSS Ray Reconstruction"
