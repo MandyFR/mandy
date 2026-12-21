@@ -50,7 +50,9 @@ off). No name shows over the pause menu or the map.
 - **Nothing starts by itself.** A `menyooStuff\auto_join.json` another program leaves is not read: a session starts
   only from the tab.
 - **Logs.** The default log has no chat, no player's name and no address of a player; only a diagnostics build
-  asked for the engine's debug lines (`LEONIDA_LOG=info,leonida_coop=debug`) has the names.
+  asked for the engine's debug lines (`LEONIDA_LOG=info,leonida_coop=debug`) has the names. For a player's
+  character or vehicle that blinks or goes, `LEONIDA_LOG=info,leonida_coop::proxy=debug` in the same build says each
+  time one is made, taken away, put back in place or shown again, and why, with no name and no address.
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save

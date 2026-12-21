@@ -3662,6 +3662,12 @@ pub fn is_veh_ptr_claimed_by_any_peer(veh_ptr: u64) -> bool {
     is_veh_ptr_claimed_locked(&rt, veh_ptr, 0)
 }
 
+/// Leonida: claimed by this player or by a peer other than `peer_id`.
+pub fn is_veh_ptr_claimed_by_other(veh_ptr: u64, peer_id: u32) -> bool {
+    is_active()
+        && COOP_RUNTIME.try_lock().is_ok_and(|rt| is_veh_ptr_claimed_locked(&rt, veh_ptr, peer_id))
+}
+
 fn is_veh_ptr_claimed_locked(rt: &CoopRuntime, veh_ptr: u64, ignore_peer_id: u32) -> bool {
     if veh_ptr <= 0x10000 {
         return false;
@@ -18196,7 +18202,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         && in_flap_cooldown
                         && (!pose_valid || dist3(eff_ped_pos, peer.last_veh_pos) <= 1.5);
                     let moving_driver_drop = prev_veh_spd > 2.5
-                        && (!pose_valid || dist3(eff_ped_pos, peer.last_veh_pos) <= 2.5);
+                        && (!pose_valid
+                            || dist3(eff_ped_pos, peer.last_veh_pos)
+                                <= driver_blip_reach_m(prev_veh_spd));
                     let hold_driver_grace = if was_driver
                         && !peer_dead_now
                         && !in_veh
@@ -18232,6 +18240,17 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 now_ms.saturating_add(PARKED_VEH_FLAP_COOLDOWN_MS);
                         }
                         peer.last_veh_transition_ms = now_ms;
+                    }
+                    // Leonida: this packet has the pose of someone on foot, not the vehicle's.
+                    let driver_blip = hold_driver_grace && moving_driver_drop;
+                    if in_veh != was_in_veh {
+                        tracing::debug!(
+                            target: "leonida_coop::proxy",
+                            "player {:08x}: says they are {} a vehicle, {:.1} m from where it was, at {prev_veh_spd:.0} m/s",
+                            peer.peer_id,
+                            if in_veh { "in" } else { "out of" },
+                            dist3(eff_ped_pos, peer.last_veh_pos)
+                        );
                     }
                     let eff_seat_idx = if hold_passenger_grace {
                         peer.seat_idx.max(1)
@@ -18359,7 +18378,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             || dist3(peer.last_pos, eff_ped_pos) > 50.0;
                         peer.has_valid_pose = true;
                         peer.last_pos = eff_ped_pos;
-                        peer.last_vel = pkt.vel;
+                        if !driver_blip {
+                            peer.last_vel = pkt.vel;
+                        }
                         peer.last_heading_deg = pkt.heading_deg;
                         if ped_teleported {
                             peer.ped_jitter.clear();
@@ -18370,11 +18391,15 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         peer.ped_jitter.push(ped_snap);
                         peer.in_vehicle = in_veh;
                         peer.veh_model = eff_veh_model;
-                        peer.last_veh_pos = eff_veh_pos;
-                        peer.last_veh_heading_deg = pkt.veh_heading_deg;
-                        peer.last_veh_pitch_deg = pkt.veh_pitch_deg;
-                        peer.last_veh_roll_deg = pkt.veh_roll_deg;
-                        if in_veh {
+                        if !driver_blip {
+                            peer.last_veh_pos = eff_veh_pos;
+                            peer.last_veh_heading_deg = pkt.veh_heading_deg;
+                            peer.last_veh_pitch_deg = pkt.veh_pitch_deg;
+                            peer.last_veh_roll_deg = pkt.veh_roll_deg;
+                        }
+                        if driver_blip {
+                            // The vehicle goes on from the packets before.
+                        } else if in_veh {
                             let veh_snap = PoseSnapshot {
                                 stamp_ms: snap_stamp,
                                 pos: eff_veh_pos,
@@ -18414,9 +18439,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         peer.aim_pos = pkt.aim_pos;
                         peer.weapon_hash = pkt.weapon_hash;
                         peer.stance = pkt.stance;
-                        peer.veh_steer_rad = pkt.veh_steer_rad;
-                        peer.veh_throttle_brake = pkt.veh_throttle_brake;
-                        peer.veh_flags = rx_veh_flags;
+                        if !driver_blip {
+                            peer.veh_steer_rad = pkt.veh_steer_rad;
+                            peer.veh_throttle_brake = pkt.veh_throttle_brake;
+                            peer.veh_flags = rx_veh_flags;
+                        }
                         if in_veh {
                             peer.veh_door_mask = rx_door_mask;
                             peer.veh_tire_burst_mask = pkt.tire_burst_mask;

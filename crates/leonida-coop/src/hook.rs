@@ -33851,6 +33851,7 @@ fn apply_remote_veh_appearance_bag(
     veh: u64,
     bag: &crate::coop::BagKind,
     tick: u64,
+    dist_m: f32,
 ) -> bool {
     let crate::coop::BagKind::VehicleAppearance {
         primary_rgb,
@@ -33948,7 +33949,12 @@ fn apply_remote_veh_appearance_bag(
 
     if apply_pass == 0 {
         // Proactively force HD LOD0 right away instead of waiting up to 30 ticks!
-        ensure_coop_vehicle_visible_and_lod0(base, rvas, veh, true);
+        // Leonida: not where the step that keeps the vehicle visible gives the full model back
+        // every 30 ticks: asked for again here every 6, it came and went for as long as this look
+        // was not applied.
+        if proxy_full_model(dist_m) != Some(false) {
+            ensure_coop_vehicle_visible_and_lod0(base, rvas, veh, true);
+        }
         #[cfg(feature = "live-verify")]
         if hd_waits == 1 {
             log_veh_spawn_breadcrumb(&format!(
@@ -34122,8 +34128,9 @@ fn apply_remote_veh_appearance_bag(
     if let Ok(mut vf) = COOP_PEER_VEH_FLAGS.try_lock() {
         vf.retain(|(id, _, _)| *id != peer_id);
     }
-    if pri_ok
-        && (paint_mask & crate::coop::VEH_CUSTOM_PAINT_PRIMARY) != 0
+    // Leonida: also when the paint never took and the passes ran out, or the live paint sync would
+    // go on repainting the vehicle every 10 ticks for good.
+    if (paint_mask & crate::coop::VEH_CUSTOM_PAINT_PRIMARY) != 0
         && let Ok(mut applied_rgb) = COOP_PEER_APPLIED_RGB.try_lock()
     {
         if let Some(entry) = applied_rgb.iter_mut().find(|(id, _, _)| *id == peer_id) {
@@ -37028,6 +37035,7 @@ fn move_coop_vehicle_with_correction(
                     set_mat(veh_ptr, &mat, 1, 1, 0);
                     commit_entity_phys_sync(base, rvas, veh_ptr);
                     snapped_this_tick = true;
+                    note_proxy_move(veh_ptr, ProxyMove::Placed, drift_sq);
                     if let Ok(mut v) = COOP_VEH_LAST_SNAP_TICK.try_lock() {
                         if let Some(e) = v.iter_mut().find(|(p, _)| *p == veh_ptr) {
                             e.1 = now_tick;
@@ -37066,6 +37074,7 @@ fn move_coop_vehicle_with_correction(
                 // `#1127`: Use a wider 35 cm deadzone on stopped proxy cars so `SetMatrix(bUpdatePhys=1)`
                 // does not continuously reset `phInst` and block players from vaulting/standing on or
                 // boarding a friend's parked vehicle!
+                note_proxy_move(veh_ptr, ProxyMove::Placed, drift_sq);
                 move_coop_entity_smooth_3d(
                     base,
                     rvas,
@@ -37102,6 +37111,7 @@ fn move_coop_vehicle_with_correction(
                 should_apply_smooth_lerp_pose_snap(drift_sq, ticks_since_snap)
             };
             if want_lerp_snap {
+                note_proxy_move(veh_ptr, ProxyMove::Placed, drift_sq);
                 let ok = move_coop_entity_smooth_3d(
                     base,
                     rvas,
@@ -37150,6 +37160,7 @@ fn move_coop_vehicle_with_correction(
             }
         }
         crate::coop::CorrectionMode::HardSnap(snap_pos) => {
+            note_proxy_move(veh_ptr, ProxyMove::Jumped, drift_sq);
             let _ = teleport_entity_native(
                 base,
                 rvas,
@@ -40427,6 +40438,12 @@ fn ensure_coop_vehicle_visible_and_lod0_ex(
         need_alpha = true;
         need_vis = true;
     }
+    if already_init && (need_alpha || need_vis) {
+        tracing::debug!(
+            target: PROXY_LOG,
+            "vehicle shown again: opacity {need_alpha}, visible {need_vis}, state bits {flags_34:x?}, entity {veh_ptr:#x}"
+        );
+    }
     if need_alpha && rvas.fn_reset_entity_alpha != 0 {
         let reset_alpha: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
@@ -40457,7 +40474,12 @@ fn ensure_coop_vehicle_visible_and_lod0_ex(
                 && trainer::safe_read::<u64>((holder + 0x10) as usize).unwrap_or(0) > 0x10000
             {
                 let want_lod: i32 = if force_hd { 0 } else { -1 };
-                if trainer::safe_read::<i32>((vc + 0x4a8) as usize) != Some(want_lod) {
+                let held_lod = trainer::safe_read::<i32>((vc + 0x4a8) as usize);
+                if held_lod != Some(want_lod) {
+                    tracing::debug!(
+                        target: PROXY_LOG,
+                        "vehicle's forced model level: {held_lod:?} to {want_lod}, entity {veh_ptr:#x}"
+                    );
                     let set_forced_lod: extern "system" fn(u64, i32, u8) = unsafe {
                         std::mem::transmute((base + rvas.fn_veh_comp_set_forced_lod) as usize)
                     };
@@ -42885,6 +42907,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 && peer.in_vehicle
                 && peer.ride_host_peer_id != my_peer_id
             {
+                let spawn_dist = (peer.interp_veh_pos[0] - pos[0])
+                    .hypot(peer.interp_veh_pos[1] - pos[1])
+                    .hypot(peer.interp_veh_pos[2] - pos[2]);
                 let actual_model = read_entity_model_hash64(veh_ptr);
                 let eff_model = if actual_model != 0 {
                     actual_model
@@ -42972,6 +42997,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if existing_adopt_cand > 0x10000 {
                     release_coop_veh_pin_for_peer(base, rvas, pid);
                     actions.despawn_entities.push(veh_ptr);
+                    note_proxy(peer.peer_id, "vehicle taken over", existing_adopt_cand, "already there", spawn_dist);
                     ensure_coop_vehicle_visible_and_lod0(base, rvas, existing_adopt_cand, true);
                     if let Ok(mut lv) = COOP_LAST_LOCAL_VEH.try_lock()
                         && lv.0 == existing_adopt_cand
@@ -43002,12 +43028,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if eff_model == peer.veh_model || peer.veh_model == 0 {
                     release_coop_veh_pin_for_peer(base, rvas, pid);
                 }
+                // Leonida: claimed by another than this peer. Asked of any peer, the stand-in was
+                // always claimed, by the very peer it stood in for, and stayed in the world, in
+                // the way of the vehicle that replaces it.
                 if peer.spawned_veh_ptr > 0x10000
                     && peer.spawned_veh_ptr != veh_ptr
-                    && !crate::coop::is_veh_ptr_claimed_by_any_peer(peer.spawned_veh_ptr)
+                    && !crate::coop::is_veh_ptr_claimed_by_other(peer.spawned_veh_ptr, peer.peer_id)
+                    && !COOP_ADOPTED_VEHS.try_lock().is_ok_and(|a| a.contains(&peer.spawned_veh_ptr))
                 {
+                    note_proxy(peer.peer_id, "vehicle taken away", peer.spawned_veh_ptr, "its real model is here", spawn_dist);
                     actions.despawn_entities.push(peer.spawned_veh_ptr);
                 }
+                note_proxy(peer.peer_id, "vehicle made", veh_ptr, "asked for", spawn_dist);
                 let want_veh_proof =
                     !should_enable_coop_pvp_vehicle_lockon(ff_enabled, actions.cutscene_paused, local_passive, peer.is_passive);
                 apply_coop_proxy_vehicle_pvp_targetable(base, rvas, veh_ptr, want_veh_proof);
@@ -43034,7 +43066,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                 }
                 ensure_warped_vehicle_ready(base, rvas, veh_ptr);
-                ensure_coop_vehicle_visible_and_lod0(base, rvas, veh_ptr, true);
+                ensure_coop_vehicle_visible_and_lod0(
+                    base,
+                    rvas,
+                    veh_ptr,
+                    proxy_full_model(spawn_dist) != Some(false),
+                );
                 let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, veh_ptr, false);
                 peer.spawned_veh_ptr = veh_ptr;
                 peer.spawned_veh_model = eff_model;
@@ -44114,6 +44151,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
             }
             if !to_despawn.is_empty() {
+                let gone = if v_live { v_ptr } else { p_ptr };
+                note_proxy(peer.peer_id, "taken away", gone, "past the far limit", peer_dist);
                 if local_veh > 0x10000 && to_despawn.contains(&local_veh) {
                     detach_ped_from_vehicle(base, rvas, ped);
                     crate::coop::set_ride_along_peer(0);
@@ -44161,6 +44200,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if !p_live {
             if p_ptr > 0x10000 {
                 let dead_p = p_ptr;
+                note_proxy(peer.peer_id, "character lost", dead_p, "the title removed it", peer_dist);
                 if let Ok(mut m) = COOP_PEER_LAST_SEAT.try_lock() {
                     m.retain(|(id, _, _, _)| *id != peer.peer_id);
                 }
@@ -44213,6 +44253,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
         }
         if !v_live && v_ptr > 0x10000 {
+            let why = if v_ptr == local_veh { "this player drives it" } else { "the title removed it" };
+            note_proxy(peer.peer_id, "vehicle lost", v_ptr, why, peer_dist);
             if let Ok(mut adopted) = COOP_ADOPTED_VEHS.try_lock() {
                 adopted.retain(|&p| p != v_ptr);
             }
@@ -45055,6 +45097,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if let Some((shared_veh, resolved_seat)) = shared_target {
             if v_ptr > 0x10000 && v_ptr != shared_veh {
                 let stale_v = v_ptr;
+                note_proxy(peer.peer_id, "vehicle taken away", stale_v, "the player rides another", peer_dist);
                 release_coop_veh_pin_for_peer(base, rvas, coop_peer_spawn_key(peer.peer_id));
                 if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
                     bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
@@ -45342,6 +45385,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             clr(ai_drv);
                         }
                     }
+                    if v_ptr != mveh {
+                        note_proxy(peer.peer_id, "vehicle taken over", mveh, "one of the shared traffic", peer_dist);
+                    }
                     v_ptr = mveh;
                     v_model = read_entity_model_hash64(mveh);
                     v_live = true;
@@ -45413,6 +45459,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         read_entity_model_hash64(net_claimed_v)
                     };
                     v_live = true;
+                    note_proxy(peer.peer_id, "vehicle taken over", v_ptr, "its shared number", peer_dist);
                     ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, true);
                     if !peer_exclusions.contains(&net_claimed_v) {
                         peer_exclusions.push(net_claimed_v);
@@ -45452,6 +45499,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         read_entity_model_hash64(cur_seated_v)
                     };
                     v_live = true;
+                    note_proxy(peer.peer_id, "vehicle taken over", v_ptr, "the character sits in it", peer_dist);
                     ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, true);
                     if !peer_exclusions.contains(&cur_seated_v) {
                         peer_exclusions.push(cur_seated_v);
@@ -45563,6 +45611,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         v_ptr = adopted_v;
                         v_model = peer.veh_model;
                         v_live = true;
+                        note_proxy(peer.peer_id, "vehicle taken over", v_ptr, "the same model beside it", peer_dist);
                         ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, true);
                         if !peer_exclusions.contains(&adopted_v) {
                             peer_exclusions.push(adopted_v);
@@ -45864,6 +45913,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, v_ptr, false);
                         let _warp_ok = warp_any_ped_into_vehicle(base, rvas, p_ptr, v_ptr, target_seat);
                         seated = read_ped_vehicle_ptr(base, rvas, p_ptr) == Some(v_ptr);
+                        let what = if seated { "character put in its seat" } else { "character not put in its seat" };
+                        let why = if was_seated { "it sat in another" } else { "it sat in none" };
+                        if seated || tick % 30 == 0 {
+                            note_proxy(peer.peer_id, what, v_ptr, why, peer_dist);
+                        }
                         #[cfg(feature = "live-verify")]
                         {
                             let actual_after = if seated {
@@ -45952,12 +46006,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // Apply incoming `BagKind::VehicleAppearance` (kit, all 24 mods, RGB/black paint, neon,
                 // plate) and call `mark_peer_veh_bag_applied` ONLY once paint & neon actually commit (`P0-4`)!
                 if let Some(ref veh_bag) = peer.pending_veh_bag {
-                    if apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, veh_bag, tick) {
+                    if apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, veh_bag, tick, peer_dist) {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
                     }
                 } else if tick % 10 == 0
                     && let Some(cached_bag) = crate::coop::latest_peer_veh_bag(peer.peer_id, v_model)
-                    && apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, &cached_bag, tick)
+                    && apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, &cached_bag, tick, peer_dist)
                 {
                     crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
                 }
@@ -46011,18 +46065,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         // `#1120`: Keep nearby friend proxy cars unlocked so normal `F` / `Y` passenger entry never hits a lock!
                         ensure_warped_vehicle_ready(base, rvas, v_ptr);
                     }
-                    if peer_dist <= 80.0 {
-                        ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, true);
-                    } else if peer_dist > 100.0 {
-                        ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, false);
+                    if let Some(hold) = proxy_full_model(peer_dist) {
+                        ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, hold);
                     }
                 }
                 // Hold ground `v_ptr` stationary while `!seated` (`#52` Root Cause 3A) so newly spawned cars
                 // never ram unseated peds; for airborne aircraft (`veh_type` in `{1,5,6}` with live velocity),
                 // keep unfrozen with live velocity so `[vtable+0x480](veh, 1)` (`IsAirborne`) returns true (`GH #138`)!
-                let veh_type_byte = trainer::safe_read::<u8>((v_ptr + 0xfa) as usize).unwrap_or(0);
-                let is_airborne_aircraft = is_vehicle_aircraft_type_byte(veh_type_byte)
-                    && (peer.vel[0].hypot(peer.vel[1]) > 3.0 || peer.vel[2].abs() > 1.5);
+                let is_airborne_aircraft = proxy_is_flying(v_ptr, rvas, peer.vel);
+                report_proxy_moves(peer.peer_id, v_ptr, seated, peer_dist, tick);
                 if !seated && !is_airborne_aircraft {
                     set_entity_velocity_native(base, rvas, v_ptr, [0.0, 0.0, 0.0]);
                     if tick % 10 == 0
@@ -46033,6 +46084,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             + (cur_vpos[1] - peer.interp_veh_pos[1]).powi(2)
                             + (cur_vpos[2] - peer.interp_veh_pos[2]).powi(2);
                         if d2 > 3.5 * 3.5 {
+                            note_proxy_move(v_ptr, ProxyMove::Placed, d2);
                             let _ = move_coop_entity_smooth_3d(
                                 base,
                                 rvas,
@@ -56918,3 +56970,4 @@ fn invalidate_lock_cash_snapshot() {
 
 include!("../leonida_tick.rs");
 include!("../leonida_model.rs");
+include!("../leonida_proxy.rs");

@@ -14,18 +14,31 @@ use crate::{Config, Scenario};
 pub const PROTAGONISTS: [u64; 2] = [0x6b13_b6b4_3f95_9856, 0xfbf1_dae4_1545_b75d];
 /// The '98 Vapid Stanier and the Duke 1922 pistol, from the keys of `leonida-menu`'s lists.
 pub const CAR: u64 = 0x7237_3068_D9E0_599E;
+/// The Buckingham Maverick, from the same lists.
+pub const HELICOPTER: u64 = 0x7261_F9EA_A39B_720E;
 pub const PISTOL: u32 = 0x6370_1876;
 
 pub const RADIUS_ON_FOOT: f32 = 4.0;
 pub const RADIUS_WITH_CAR: f32 = 12.0;
+pub const RADIUS_WITH_HELICOPTER: f32 = 30.0;
+/// The flight: up to this height, then out to this distance and back. The game takes a player's
+/// vehicle away past 260 m, height included, and makes it again within 245 m.
+pub const FLIGHT_HEIGHT: f32 = 40.0;
+pub const FLIGHT_FAR: f32 = 260.0;
+const CLIMB_SPEED: f32 = 5.0;
+const AWAY_SPEED: f32 = 25.0;
+/// Leaves for the far point at this moment, and stays there this long.
+const AWAY_AT: f32 = 20.0;
+const AWAY_FOR: f32 = 3.0;
+const HELICOPTER_SPEED: f32 = 12.0;
 const WALK_SPEED: f32 = 1.4;
 const RUN_SPEED: f32 = 4.5;
 const CAR_SPEED: f32 = 8.0;
 /// Walks this long, then runs this long, and again.
 const GAIT_SECONDS: f32 = 8.0;
 /// On foot this long before getting in the car, and after getting out of it.
-const FOOT_BEFORE_CAR: f32 = 3.0;
-const FOOT_AFTER_CAR: f32 = 4.0;
+pub const FOOT_BEFORE_CAR: f32 = 3.0;
+pub const FOOT_AFTER_CAR: f32 = 4.0;
 /// A shot every so often, the trigger held a moment.
 const SHOT_EVERY: f32 = 1.5;
 const TRIGGER_HELD: f32 = 0.2;
@@ -48,6 +61,20 @@ enum Doing {
     Run,
     Aim { trigger: bool },
     Drive,
+    Fly,
+}
+
+/// Where the helicopter is `t` seconds into a run of `seconds`: its distance to the host over the
+/// ground and its height. On the ground until it is boarded and again from when it is left.
+pub fn flight(t: f32, seconds: f32) -> (f32, f32) {
+    let way = (FLIGHT_FAR - RADIUS_WITH_HELICOPTER) / AWAY_SPEED;
+    let since = t - AWAY_AT;
+    let out = since.min(2.0 * way + AWAY_FOR - since).clamp(0.0, way);
+    let up = (t - FOOT_BEFORE_CAR).min(seconds - FOOT_AFTER_CAR - t).max(0.0);
+    (
+        RADIUS_WITH_HELICOPTER + out * AWAY_SPEED,
+        (up * CLIMB_SPEED).min(FLIGHT_HEIGHT),
+    )
 }
 
 pub struct Player {
@@ -70,6 +97,9 @@ pub struct Player {
     /// The followed host position: glides after the real one, so a step of the host is not a jump.
     center: [f32; 3],
     angle: f32,
+    /// The circle's radius and the height over the host.
+    radius: f32,
+    height: f32,
     pos: Option<[f32; 3]>,
     heading: f32,
     last_tick: Instant,
@@ -120,6 +150,8 @@ impl Player {
             port_closed: false,
             center: [0.0; 3],
             angle: TAU * index as f32 / config.players as f32,
+            radius: RADIUS_ON_FOOT,
+            height: 0.0,
             pos: None,
             heading: 0.0,
             last_tick: now,
@@ -261,7 +293,10 @@ impl Player {
             Scenario::Drive if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Drive
             }
-            Scenario::Drive | Scenario::Chat => Doing::Walk,
+            Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
+                Doing::Fly
+            }
+            Scenario::Drive | Scenario::Fly | Scenario::Chat => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
         }
@@ -308,6 +343,11 @@ impl Player {
         };
         let (host_pos, host_model) = (host.pos, host.model);
         let doing = self.doing(t);
+        (self.radius, self.height) = match self.scenario {
+            Scenario::Drive => (RADIUS_WITH_CAR, 0.0),
+            Scenario::Fly => flight(t, self.seconds),
+            _ => (RADIUS_ON_FOOT, 0.0),
+        };
         self.step(host_pos, doing, dt);
         let state = self.state(doing, host_model, t, dt, now);
         self.pos = Some(state.pos);
@@ -357,17 +397,10 @@ impl Player {
             Doing::Walk => WALK_SPEED,
             Doing::Run => RUN_SPEED,
             Doing::Drive => CAR_SPEED,
+            Doing::Fly => HELICOPTER_SPEED,
             Doing::Aim { .. } => 0.0,
         };
-        self.angle = (self.angle + speed / self.radius() * dt) % TAU;
-    }
-
-    fn radius(&self) -> f32 {
-        if self.scenario == Scenario::Drive {
-            RADIUS_WITH_CAR
-        } else {
-            RADIUS_ON_FOOT
-        }
+        self.angle = (self.angle + speed / self.radius * dt) % TAU;
     }
 
     fn blank(&self, kind: u8, now: Instant) -> CoopStatePacket {
@@ -389,11 +422,11 @@ impl Player {
         now: Instant,
     ) -> CoopStatePacket {
         let (sin, cos) = self.angle.sin_cos();
-        let r = self.radius();
+        let r = self.radius;
         let pos = [
             self.center[0] + cos * r,
             self.center[1] + sin * r,
-            self.center[2],
+            self.center[2] + self.height,
         ];
         let vel = self.pos.map_or([0.0; 3], |was| {
             let v = vec3_scale(vec3_sub(pos, was), 1.0 / dt);
@@ -405,6 +438,7 @@ impl Player {
             }
         });
         let speed = vel[0].hypot(vel[1]);
+        let was_heading = self.heading;
         // The title's headings: 0 looks along +Y and they grow counter-clockwise.
         if let Doing::Aim { .. } = doing {
             self.heading = (-cos).atan2(sin).to_degrees();
@@ -448,6 +482,21 @@ impl Player {
                 s.has_veh_rgb = true;
                 s.veh_steer_rad = 0.24;
                 s.veh_throttle_brake = 72;
+                s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
+            }
+            Doing::Fly => {
+                s.flags |= FLAG_IN_VEHICLE;
+                s.action_flags = ACT_IN_VEH;
+                s.seat_idx = 0;
+                s.veh_model = HELICOPTER;
+                s.veh_pos = [pos[0], pos[1], pos[2] - CAR_ORIGIN_DROP];
+                s.veh_heading_deg = self.heading;
+                // Nose down the faster it goes.
+                s.veh_pitch_deg = -0.5 * speed;
+                let turned = (self.heading - was_heading + 540.0).rem_euclid(360.0) - 180.0;
+                s.veh_yaw_rate_deg_s = (turned / dt).clamp(-90.0, 90.0);
+                s.veh_rgb = [255, 64, 160];
+                s.has_veh_rgb = true;
                 s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
             }
         }
@@ -498,5 +547,36 @@ impl Player {
             "{} : {what} ({} envoyés, {} reçus)",
             self.name, self.sent, self.received
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_flight_goes_past_the_far_limit_and_comes_back_without_a_jump() {
+        const SECONDS: f32 = 60.0;
+        let step = 0.033;
+        let mut was = flight(0.0, SECONDS);
+        assert_eq!(was, (RADIUS_WITH_HELICOPTER, 0.0), "on foot first");
+        let (mut far, mut high, mut left, mut back) = (0.0f32, 0.0f32, false, false);
+        for i in 1..=(SECONDS / step) as u32 {
+            let t = i as f32 * step;
+            let now = flight(t, SECONDS);
+            let speed = (now.0 - was.0).hypot(now.1 - was.1) / step;
+            assert!(speed < AWAY_SPEED + CLIMB_SPEED, "{speed} m/s at {t} s");
+            if t < FOOT_BEFORE_CAR || t >= SECONDS - FOOT_AFTER_CAR {
+                assert_eq!(now.1, 0.0, "on foot in the air at {t} s");
+            }
+            let away = now.0.hypot(now.1);
+            left |= away > 260.0;
+            back |= left && away < 245.0;
+            (far, high) = (far.max(now.0), high.max(now.1));
+            was = now;
+        }
+        assert!((far - FLIGHT_FAR).abs() < 0.1 && high == FLIGHT_HEIGHT);
+        assert!(left && back, "gone past where it is taken away, and back where it is made");
+        assert_eq!(was.0, RADIUS_WITH_HELICOPTER);
     }
 }
