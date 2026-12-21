@@ -1496,6 +1496,14 @@ pub struct Hooks {
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
+    /// The jump to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (about 330
+    /// degrees a second) times the frame's time. The motion vectors come
+    /// from that held camera, so a fast turn gives far too short vectors
+    /// and the upscaler and frame generation ghost. Made nops, so a fast
+    /// turn keeps its full vectors (`apps/leonida` `hooks.rs` `turn_limit`). Only
+    /// with `LEONIDA_TURN_LIMIT=0`: its effect in the game is yet to be confirmed.
+    pub turn_limit: Option<Load>,
     /// The Screen Probes reset's latch of the GI probe spacing (`apps/leonida`
     /// `hooks.rs` `gi_probe_latch`): `cmp r15d, esi; cmovae r15d, esi`, where
     /// `esi` is the selected GI quality row's spacing and `r15d` the spacing
@@ -2328,6 +2336,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
         ],
     }),
+    // ja +326h becomes nops (a fast mouse turn keeps its full motion vectors).
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     gi_probe_latch: Some(Load {
         rva: 0x1EE_805E,
         // cmp r15d, esi; cmovae r15d, esi
@@ -2457,6 +2467,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// The turn limit is one `ja rel32` made nops of the same length: the
+    /// way of a slow turn, with nothing else in the function moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("1.0.2.1 turn_limit entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.

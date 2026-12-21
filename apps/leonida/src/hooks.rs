@@ -3067,6 +3067,50 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether `LEONIDA_TURN_LIMIT` leaves the title's limit on the camera's turn
+/// as it is: it does unless the value is `0`, `off`, `false` or `no`
+/// (case-insensitive), the only values that lift it.
+fn turn_limit_kept(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// Writes the lifted bytes over the limit's jump at `base + l.rva` if the
+/// bytes there are the ones the table names; nothing is written otherwise.
+///
+/// # Safety
+/// `base + l.rva` is mapped code of the image the table is for, and no thread
+/// runs it yet.
+unsafe fn lift_turn_limit(base: usize, l: &leonida_game::hooks::Load) -> Result<(), String> {
+    // SAFETY: the caller's promise; `patch` compares the bytes before it writes.
+    unsafe { leonida_loader::patch(base + l.rva, l.old, l.new) }.map_err(|e| e.to_string())
+}
+
+/// The title's limit on how far the camera may turn between two frames
+/// (about 330 degrees a second), in the image at `base`, if it is a build we
+/// have it for: with `LEONIDA_TURN_LIMIT=0` the one `ja rel32` that jumps to
+/// the clamp becomes nops, its bytes compared first. The motion vectors come
+/// from the clamped camera, so a fast mouse turn gives vectors far too short
+/// and the upscaler and frame generation ghost. Kept by default: what the
+/// lifted limit does in the game (cutscenes, camera cuts, teleports, aiming,
+/// controller) is to be confirmed in a play before it is made the default.
+/// Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::info!("hook: turn limit kept (none for this build)");
+        return;
+    };
+    if turn_limit_kept(std::env::var("LEONIDA_TURN_LIMIT").ok().as_deref()) {
+        tracing::info!("hook: turn limit kept (default; LEONIDA_TURN_LIMIT=0 lifts it)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { lift_turn_limit(base, &l) } {
+        Ok(()) => tracing::info!("hook: turn limit lifted (LEONIDA_TURN_LIMIT=0): motion vectors follow fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::info!("hook: turn limit kept (title+{:#x} not patched: {e})", l.rva),
+    }
+}
+
 /// `LEONIDA_GI_PROBE_LATCH`: on unless `0` (or `off`, `false`).
 fn gi_probe_latch_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
@@ -3571,7 +3615,32 @@ mod tests {
     use super::{
         FENCE_WAIT_TIMEOUT_MS, GLOBAL_TABLE_LOOP, GLOBAL_TABLE_WRITTEN, HELD_GLOBAL_SHARDS, Ordering, fence_reached,
         global_table_bound_with_mode, lock_shard_from, map_upscaler_mode, nested_bind_loops, should_report_audio_change,
+        lift_turn_limit, turn_limit_kept,
     };
+
+    #[test]
+    fn the_turn_limit_is_kept_unless_the_switch_lifts_it() {
+        for kept in [None, Some(""), Some("1"), Some("on"), Some("yes")] {
+            assert!(turn_limit_kept(kept), "{kept:?}");
+        }
+        for lifted in ["0", " OFF ", "False", "No"] {
+            assert!(!turn_limit_kept(Some(lifted)), "{lifted:?}");
+        }
+    }
+
+    #[test]
+    fn the_turn_limit_patch_writes_only_over_the_expected_bytes() {
+        let l = leonida_game::hooks::Load { rva: 2, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] };
+        let mut stock = vec![0xCCu8, 0xCC, 0x0F, 0x87, 0x26, 0x03, 0, 0, 0xC3];
+        // SAFETY: a buffer of ours standing for the image, no thread runs it.
+        unsafe { lift_turn_limit(stock.as_mut_ptr() as usize, &l) }.expect("the expected bytes");
+        assert_eq!(stock, [0xCC, 0xCC, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3]);
+        let mut other = vec![0xCCu8, 0xCC, 0x0F, 0x86, 0x26, 0x03, 0, 0, 0xC3];
+        let before = other.clone();
+        // SAFETY: as above.
+        assert!(unsafe { lift_turn_limit(other.as_mut_ptr() as usize, &l) }.is_err());
+        assert_eq!(other, before, "other bytes: nothing written");
+    }
 
     #[test]
     fn sharded_global_table_reentrant_same_and_distinct_shards_do_not_deadlock() {
