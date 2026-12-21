@@ -2222,7 +2222,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+            map.set_f32(c"DLSS.Exposure.Scale", exposure_scale(feature.auto_exposure, guides.is_some()));
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -2426,10 +2426,18 @@ fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool
 ///
 /// The title asks its FidelityFX upscaler to, and that request is passed on. Without it (`own` off)
 /// Super Resolution averages a dark scene's black samples better (fewer dark specks on roads under
-/// headlights, preset K), but it no longer tells old samples from new ones in the dark: whoever runs
-/// at night leaves copies of themselves behind. Ray Reconstruction always keeps the title's request.
+/// headlights, preset K), but at the title's brightness it no longer tells old samples from new ones in
+/// the dark: whoever runs at night leaves copies of themselves behind, hence [`exposure_scale`]. Ray
+/// Reconstruction always keeps the title's request.
 fn finds_exposure(rr: bool, title: bool, given: bool, own: bool) -> bool {
     (rr || own) && (title || !given)
+}
+
+/// How much brighter than given DLSS takes the colour to be (`DLSS.Exposure.Scale`; its output keeps the
+/// title's brightness). 1 where the feature finds the exposure itself and for Ray Reconstruction (`rr`);
+/// otherwise 8, at which a night scene is bright enough for old samples to be dropped behind what moves.
+fn exposure_scale(auto: bool, rr: bool) -> f32 {
+    if auto || rr { 1.0 } else { 8.0 }
 }
 
 /// `LEONIDA_DLSS_AUTO_EXPOSURE` (on): `0` has DLSS Super Resolution take the colour as it is.
@@ -2584,6 +2592,15 @@ mod tests {
             assert_eq!(finds_exposure(false, title, given, true), asked);
             assert_eq!(finds_exposure(true, title, given, false), asked);
             assert_eq!(finds_exposure(true, title, given, true), asked);
+        }
+    }
+
+    #[test]
+    fn the_colour_is_taken_as_brighter_only_where_super_resolution_does_not_find_the_exposure() {
+        use super::exposure_scale;
+        assert_eq!(exposure_scale(false, false), 8.0);
+        for (auto, rr) in [(true, false), (true, true), (false, true)] {
+            assert_eq!(exposure_scale(auto, rr), 1.0, "{auto} {rr}");
         }
     }
 
