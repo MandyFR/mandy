@@ -330,13 +330,6 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
-  /** The window about Mandy's new Discord was closed: saved with config.json, it is not shown again. */
-  markDiscordMovedSeen(): void {
-    if (this.#config.discordMovedSeen) return
-    this.#config.discordMovedSeen = true
-    void this.#saveConfig()
-  }
-
   /** The launcher's language; '' follows the system's. The window shows it at once. */
   setLanguage(setting: '' | Lang): void {
     this.#config.language = setting

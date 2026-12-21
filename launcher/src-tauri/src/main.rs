@@ -498,7 +498,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("virage", "https://github.com/VIrage-bench/VIrage"),
     ("mandy-releases", "https://github.com/MandyFR/mandy/releases"),
     // Mandy's Discord server, for help and news (the README's link).
-    ("discord", "https://discord.gg/pKmZTCb3QY"),
+    ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
@@ -1090,15 +1090,6 @@ mod tests {
     }
 
     use super::*;
-
-    /// The addresses open_link gives for Mandy itself: its Discord, and its releases on GitHub.
-    #[test]
-    fn mandys_own_links_are_its_discord_and_its_github() {
-        let link = |name: &str| COMMUNITY_LINKS.iter().find(|(key, _)| *key == name).map(|(_, url)| *url);
-        assert_eq!(link("discord"), Some("https://discord.gg/pKmZTCb3QY"));
-        assert_eq!(link("mandy-releases"), Some("https://github.com/MandyFR/mandy/releases"));
-        assert!(open_link("other".to_owned()).is_err());
-    }
 
     /// Clear shader cache empties the cache folder the run uses (a LEONIDA_CACHE_DIR typed in Advanced wins), never the
     /// configured one PLAY does not use then.

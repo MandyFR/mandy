@@ -126,10 +126,6 @@ pub struct Config {
     /// saved before the notice existed reads false.
     #[serde(rename = "savesOffered")]
     pub saves_offered: bool,
-    /// The window that says Mandy's Discord has changed was closed: it is not shown again. A config saved before the
-    /// window existed reads false, so it is shown once.
-    #[serde(rename = "discordMovedSeen")]
-    pub discord_moved_seen: bool,
     /// What choosing PS5 Pro replaced, kept by the window (`SettingsStore.setGraphicsPreset`) to put it back when
     /// another console is chosen; none while PS5 Pro is not on.
     #[serde(rename = "ps5ProReplaced", skip_serializing_if = "Option::is_none")]
@@ -896,21 +892,6 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
         assert!(text.contains("\"shortcutsAsked\": true"), "{text}");
         assert!(Config::load(dir.path()).unwrap().shortcuts_asked);
-    }
-
-    /// The window about Mandy's new Discord: not seen in a new config, nor in one saved before the field existed; kept.
-    #[test]
-    fn discord_moved_seen_is_false_by_default_and_in_an_older_config_and_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::initial(dir.path());
-        assert!(!config.discord_moved_seen);
-        let older: Config = serde_json::from_str(r#"{"shortcutsAsked": true, "savesOffered": true}"#).unwrap();
-        assert!(!older.discord_moved_seen && older.shortcuts_asked && older.saves_offered);
-        config.discord_moved_seen = true;
-        config.save(dir.path()).unwrap();
-        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
-        assert!(text.contains("\"discordMovedSeen\": true"), "{text}");
-        assert!(Config::load(dir.path()).unwrap().discord_moved_seen);
     }
 
     /// The saves notice: not shown yet in a new config, nor in one saved before the field existed; once shown it is kept.
