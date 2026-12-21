@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_OUTOFMEMORY};
+use windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{DEPTH_16_STENCIL, Fallback, GraphicsState, depth16_bias, host_bias, with_rect_fallback};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -486,4 +487,58 @@ fn the_amd_root_signature_serializes_and_differs() {
     let plain = super::serialized(&plain, &[], false, D3D12_ROOT_SIGNATURE_FLAG_NONE).expect("serialized");
     let amd = super::serialized(&amd, &[], false, super::denied_stages(&[vs, ps])).expect("serialized");
     assert_ne!(plain, amd);
+}
+
+/// A step of the console's 16-bit depth is 256 of the host's 24-bit ones; other formats keep theirs.
+#[test]
+fn a_16_bit_depth_bias_is_counted_in_24_bit_steps() {
+    for (bias, host) in [(0, 0), (3, 768), (-5, -1280), (i32::MAX, i32::MAX), (i32::MIN, i32::MIN)] {
+        assert_eq!(host_bias(DEPTH_16_STENCIL, bias, true), host);
+        assert_eq!(host_bias(DEPTH_16_STENCIL, bias, false), bias);
+        // D24_UNORM_S8_UINT, D16_UNORM, D32_FLOAT: hosted as they are.
+        for same in [45, 55, 40] {
+            assert_eq!(host_bias(same, bias, true), bias);
+        }
+    }
+}
+
+/// The stream gives the rasterizer state and the depth format in either order, and may give one again.
+#[test]
+fn the_depth_bias_follows_the_title_format_whatever_the_order() {
+    #[repr(C)]
+    struct Rasterizer {
+        kind: u32,
+        desc: D3D12_RASTERIZER_DESC,
+    }
+    let rasterizer = Rasterizer {
+        kind: 10,
+        desc: D3D12_RASTERIZER_DESC {
+            DepthBias: 6,
+            DepthBiasClamp: 0.25,
+            SlopeScaledDepthBias: 2.0,
+            ..Default::default()
+        },
+    };
+    let format = |f: u32| [16u32, f];
+    let wanted = if depth16_bias() { 6 * 256 } else { 6 };
+    for rasterizer_first in [true, false] {
+        let mut g = GraphicsState::default();
+        let depth = format(DEPTH_16_STENCIL);
+        // SAFETY: whole subobjects, each of the type its number says.
+        unsafe {
+            if rasterizer_first {
+                assert!(g.read(10, (&raw const rasterizer).cast()));
+            }
+            assert!(g.read(16, depth.as_ptr().cast()));
+            if !rasterizer_first {
+                assert!(g.read(10, (&raw const rasterizer).cast()));
+            }
+        }
+        assert_eq!(g.rasterizer.DepthBias, wanted);
+        assert_eq!((g.rasterizer.DepthBiasClamp, g.rasterizer.SlopeScaledDepthBias), (0.25, 2.0));
+        let other = format(45);
+        // SAFETY: as above.
+        assert!(unsafe { g.read(16, other.as_ptr().cast()) });
+        assert_eq!(g.rasterizer.DepthBias, 6);
+    }
 }
