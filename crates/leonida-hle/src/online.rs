@@ -352,6 +352,12 @@ pub fn note() -> String {
     lock(&NOTE).clone()
 }
 
+/// What the player is told when some of the engine's hooks could not be placed in this title: the
+/// session goes on without what they do. The log names them.
+pub fn left_out() -> Option<String> {
+    (active() && hook::leonida_refused_hooks() != 0).then(|| t("online.partly").to_owned())
+}
+
 fn tell(what: String) {
     *lock(&NOTE) = what;
 }

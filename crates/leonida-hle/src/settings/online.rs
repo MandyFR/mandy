@@ -161,6 +161,7 @@ pub(super) fn help(settings: &Path, row: Row) -> (String, Vec<(String, bool)>, V
         notes.push(t("online.save").to_owned());
     }
     notes.extend(Some(online::note()).filter(|n| !n.is_empty()));
+    notes.extend(online::left_out());
     // After a tab: plain text, not the row's state.
     notes.extend(
         online::chat()
@@ -633,7 +634,7 @@ mod tests {
                 has(&format!("online.{}.label", key(row)));
             }
         }
-        let words = "warning tab section.play section.session section.players press player.vehicle player.foot shows.code shows.direct \
+        let words = "warning partly tab section.play section.session section.players press player.vehicle player.foot shows.code shows.direct \
             shows.join save again typing done.copied done.left done.ended status.off status.connecting status.alone \
             status.waiting status.players status.code err.off err.already err.broken err.no_game err.build err.hook err.saves \
             err.no_room err.full err.password err.no_answer err.other err.copy err.join_text err.not_said";

@@ -301,6 +301,7 @@
         "online.done.copied": "Copiado: {0}",
         "online.done.left": "Você saiu da sessão.",
         "online.done.ended": "A sessão terminou.",
+        "online.partly": "Algumas coisas não serão compartilhadas nesta sessão: parte do jogo não pôde ser conectada. O resto funciona.",
         "online.err.off": "O jogo online está desligado (LEONIDA_ONLINE=0).",
         "online.err.already": "Você já está em uma sessão.",
         "online.err.broken": "O jogo online falhou: fica desligado até você reiniciar o jogo.",

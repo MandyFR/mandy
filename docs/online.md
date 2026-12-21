@@ -50,3 +50,10 @@ content of that folder in place of the `saves` folder beside `settings.ini`.
 What the original engine allows and is refused here (`crates/leonida-coop/src/guard.rs`): a host or server setting
 your money or wanted level, giving effects, placing props or vehicles by command, pulling you across the map, and its
 story mode, which ends the guests' own missions. Missions are not played together.
+
+## The game's code
+
+The engine changes the game's code at a few places while it runs, each only if the bytes there are the expected
+ones and can be moved, in one exchange or with the game's other threads stopped for a moment
+(`crates/leonida-loader/src/live_patch.rs`). A place that does not fit is left alone, named once in the log, and the
+tab says that some things will not be shared.

@@ -4553,8 +4553,11 @@ fn patch_tail_jump_callsite(
     expected_target: usize,
     wrapper_addr: usize,
 ) -> Option<ActiveCamHook> {
+    if is_refused(callsite) {
+        return None;
+    }
     redirect_callsite(callsite, expected_target, wrapper_addr)
-        .inspect_err(|why| tracing::debug!("online: {name}: {why}"))
+        .inspect_err(|why| refuse_hook(callsite, name, why))
         .ok()
 }
 
@@ -48829,15 +48832,16 @@ mod place_hook_tests {
         install_inline_hook_n(at, &key, detour as *const () as usize, &mut slot, &TRAMP)
             .expect("placed");
         assert_eq!(call(at, 5), 1015);
-        assert!(slot.is_some());
+        assert!(slot.is_some() && !is_refused(at));
     }
 
     /// Without the check of the prologue, or that of its instructions, this writes over code it
-    /// does not know.
+    /// does not know. Refused once, a hook is not tried again.
     #[test]
-    fn other_code_is_left_alone() {
+    fn other_code_is_left_alone_and_said_once() {
         static NONE: AtomicUsize = AtomicUsize::new(0);
         let to = detour as *const () as usize;
+        let before = leonida_refused_hooks();
         // Another build's code: one byte differs.
         let mut other = CODE;
         other[5] = 7;
@@ -48846,6 +48850,12 @@ mod place_hook_tests {
         let mut slot = None;
         assert!(install_inline_hook_n(at, &key, to, &mut slot, &NONE).is_err());
         assert!(slot.is_none() && bytes(at) == other && call(at, 5) == 20);
+        assert!(is_refused(at));
+        // Refused for good, the right bytes there or not.
+        // SAFETY: a page of `page`.
+        unsafe { *((at + 5) as *mut u8) = CODE[5] };
+        assert_eq!(install_inline_hook_n(at, &key, to, &mut slot, &NONE), Err("refused before"));
+        assert_eq!(bytes(at), CODE);
 
         // The expected bytes, but the last one cuts an instruction (add eax, 4 over 12 to 14).
         let cut = [
@@ -48860,9 +48870,10 @@ mod place_hook_tests {
             let at = page(&code);
             let key = PrologueKey::<14>::new("test_not_movable", prologue_fnv1a(&code[..14]));
             assert!(install_inline_hook_n(at, &key, to, &mut slot, &NONE).is_err());
-            assert!(slot.is_none() && bytes(at) == code);
+            assert!(slot.is_none() && bytes(at) == code && is_refused(at));
         }
         assert_eq!(NONE.load(Ordering::Relaxed), 0);
+        assert!(leonida_refused_hooks() >= before + 3);
     }
 
     /// A call is redirected and given back; a call to something else is left alone.
@@ -48885,7 +48896,7 @@ mod place_hook_tests {
         restore_callsite(&h);
         assert_eq!(call(at, 5), 15);
         assert!(patch_tail_jump_callsite("test_call_other", at + 4, at + 0x21, to).is_none());
-        assert_eq!(call(at, 5), 15);
+        assert!(is_refused(at + 4) && call(at, 5) == 15);
     }
 
     /// The hooks' own places in the player's title: `LEONIDA_TITLE_EXE` names it (it is only
@@ -48991,6 +49002,31 @@ struct ActiveInlineHookN<const N: usize> {
 // SAFETY: executable trampoline memory managed strictly under dedicated hook mutexes.
 unsafe impl<const N: usize> Send for ActiveInlineHookN<N> {}
 
+/// The hooks that could not be placed: what each was to change, and its name.
+static REFUSED_HOOKS: Mutex<Vec<(usize, &'static str)>> = Mutex::new(Vec::new());
+
+/// How many of the engine's hooks could not be placed: what they do is not shared.
+pub fn leonida_refused_hooks() -> usize {
+    REFUSED_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn is_refused(target: usize) -> bool {
+    let refused = REFUSED_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    refused.iter().any(|&(at, _)| at == target)
+}
+
+/// Says once that a hook could not be placed. The engine asks for its hooks at every step: a
+/// refused one is not tried again.
+fn refuse_hook(target: usize, name: &'static str, why: &dyn std::fmt::Display) {
+    let mut refused = REFUSED_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    if refused.iter().any(|&(at, _)| at == target) {
+        return;
+    }
+    refused.push((target, name));
+    drop(refused);
+    tracing::warn!("online: the hook {name} is left out: {why}");
+}
+
 fn install_inline_hook_n<const N: usize>(
     target: usize,
     expected_prologue: &PrologueKey<N>,
@@ -48998,10 +49034,25 @@ fn install_inline_hook_n<const N: usize>(
     slot: &mut Option<ActiveInlineHookN<N>>,
     trampoline_out: &AtomicUsize,
 ) -> Result<(), &'static str> {
-    const { assert!(N >= 14 && N <= 32); }
     if slot.is_some() {
         return Ok(());
     }
+    if is_refused(target) {
+        return Err("refused before");
+    }
+    place_inline_hook_n(target, expected_prologue, detour, slot, trampoline_out).inspect_err(
+        |why| refuse_hook(target, expected_prologue.name, why),
+    )
+}
+
+fn place_inline_hook_n<const N: usize>(
+    target: usize,
+    expected_prologue: &PrologueKey<N>,
+    detour: usize,
+    slot: &mut Option<ActiveInlineHookN<N>>,
+    trampoline_out: &AtomicUsize,
+) -> Result<(), &'static str> {
+    const { assert!(N >= 14 && N <= 32); }
     if target < 0x10000 {
         return Err("Target address invalid");
     }

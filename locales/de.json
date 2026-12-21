@@ -305,6 +305,7 @@
         "online.done.copied": "Kopiert: {0}",
         "online.done.left": "Sie haben die Sitzung verlassen.",
         "online.done.ended": "Die Sitzung ist beendet.",
+        "online.partly": "Einiges wird in dieser Sitzung nicht geteilt: Ein Teil des Spiels konnte nicht verbunden werden. Der Rest funktioniert.",
         "online.err.off": "Das Online-Spiel ist ausgeschaltet (LEONIDA_ONLINE=0).",
         "online.err.already": "Sie sind schon in einer Sitzung.",
         "online.err.broken": "Fehler im Online-Spiel: Es bleibt bis zum Neustart des Spiels aus.",

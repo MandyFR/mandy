@@ -302,6 +302,7 @@
         "online.done.copied": "Kopyalandı: {0}",
         "online.done.left": "Oturumdan çıktınız.",
         "online.done.ended": "Oturum sona erdi.",
+        "online.partly": "Bu oturumda bazı şeyler paylaşılmayacak: oyunun bir bölümü bağlanamadı. Geri kalanı çalışıyor.",
         "online.err.off": "Çevrimiçi oyun kapalı (LEONIDA_ONLINE=0).",
         "online.err.already": "Zaten bir oturumdasınız.",
         "online.err.broken": "Çevrimiçi oyun hata verdi: oyunu yeniden başlatana kadar kapalı kalır.",
