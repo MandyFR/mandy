@@ -521,8 +521,7 @@ pub(crate) struct TablePlan {
     pub(crate) every_slot: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
-    /// computed ones. Diagnostics builds.
-    #[cfg(feature = "diagnostics")]
+    /// computed ones (`crate::draw`'s `constend`).
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
@@ -593,7 +592,6 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, leonida_shader::emit::EVERY_ENTRY)),
-                    #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
                         .iter()

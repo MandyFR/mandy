@@ -25,6 +25,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+pub(crate) mod constend;
 pub(crate) mod constonce;
 pub(crate) mod omdedup;
 pub(crate) mod rawviews;
@@ -547,6 +548,12 @@ pub(crate) struct State {
     /// tables' constants already filled, while no title write moved on in
     /// its order ([`constonce`]).
     constants_once: constonce::ConstantsOnce,
+    /// The list's copies of constants with zeros behind them, for stages
+    /// that read past their end ([`constend`]).
+    constants_ended: constonce::Places<constend::Ended>,
+    /// The bytes [`State::list_entry`] notes for constants it named in the
+    /// heap view ([`constend::noted`]), taken by its caller.
+    in_place_bytes: u32,
     /// The shadows' chains of the list, where they may go raw (`crate::raw_shadows`).
     raw_chains: crate::raw_shadows::Chains,
     /// The list ran and its dynamic slots were given back.
@@ -943,6 +950,7 @@ impl State {
         self.byte_views.clear();
         self.table_const_raw_srv.clear();
         self.constants_once.clear();
+        self.constants_ended.clear();
         self.target_cache.clear();
         self.tables_gone = true;
     }
@@ -1045,6 +1053,10 @@ struct Built {
     at: Vec<u16>,
     /// The list: a word per slot, at least one.
     words: Vec<u32>,
+    /// By slot of the table, the bytes of the constants its word names in
+    /// the heap view, where a stage that reads past them can be given a copy
+    /// with zeros behind ([`constend::noted`]); 0 elsewhere.
+    sizes: Vec<u32>,
     /// The slots whose word names bytes of the fed heap by their place
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
@@ -1139,6 +1151,7 @@ impl Built {
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
+        reuse_built_vec(&mut self.sizes);
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
         reuse_built_vec(&mut self.before);
@@ -1651,6 +1664,10 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
+    if constend::on() {
+        // SAFETY: the room is the scratch memory's, in blocks of 256 bytes.
+        unsafe { constend::zero_tail(to, size, None) };
+    }
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
@@ -1793,6 +1810,11 @@ fn table_constants(
         return Some(Constants::At(buffer, offset));
     }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+    if constend::on() {
+        // SAFETY: the room is the scratch memory's, in blocks of 256 bytes;
+        // the fill writes the first `size` alone.
+        unsafe { constend::zero_tail(to, size, None) };
+    }
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
@@ -3189,6 +3211,8 @@ impl State {
             byte_views,
             table_const_raw_srv,
             constants_once,
+            constants_ended,
+            in_place_bytes,
             raw_chains,
             tables_gone,
             upload_blocks,
@@ -3271,6 +3295,8 @@ impl State {
         byte_views.reuse();
         table_const_raw_srv.reuse();
         constants_once.clear();
+        constants_ended.clear();
+        *in_place_bytes = 0;
         *raw_chains = Default::default();
         *tables_gone = false;
         upload_blocks.reuse();
@@ -4499,7 +4525,7 @@ impl State {
             // The views its replacement binds beyond the translation's interface
             // (`crate::shader_replace::Promoted`), and the shifts of their raw ones.
             let promoted_shifts = match &stage.promoted {
-                Some(promoted) => match self.promoted(list, promoted, compute) {
+                Some(promoted) => match self.promoted(list, promoted, &stage.plan.tables, compute) {
                     Some(shifts) => shifts,
                     None => return false,
                 },
@@ -4746,16 +4772,33 @@ impl State {
     /// each, the bytes over 4, at the fields `Promoted` gives them). None if the draw must be
     /// dropped: no view heap or no free run of slots for table views, nothing to bind for a root
     /// view. Adapted from a GPL-3.0 port (see docs/credits.md).
-    fn promoted(&mut self, list: &HostList, plan: &crate::pipeline::host::PromotedPlan, compute: bool) -> Option<u32> {
+    ///
+    /// `tables`: the stage's own reads of its tables, whose ends bound a constant view read
+    /// through a root view, which has none ([`constend`]).
+    fn promoted(
+        &mut self,
+        list: &HostList,
+        plan: &crate::pipeline::host::PromotedPlan,
+        tables: &[crate::pipeline::host::TablePlan],
+        compute: bool,
+    ) -> Option<u32> {
         let promoted = plan.promoted;
+        // The end of the fixed reads of the constants at an entry of a table.
+        let end = |table: u8, entry: u32| {
+            let reads = &tables.iter().find(|t| t.slot == table)?.constant_reads;
+            reads.iter().find(|r| r.0 / 8 == entry).map(|r| r.1)
+        };
         let mut shifts = 0u32;
         for (v, &param) in promoted.cbvs.iter().zip(&plan.cbvs) {
             let gpu = match self.promoted_view(compute, v.table, v.entry) {
-                Some(View::Constant(address, size)) if address != 0 && size != 0 => self
-                    .upload_view(list, address)
-                    .map(|(_, _, gpu, _)| gpu)
-                    .filter(|gpu| gpu % 256 == 0)
-                    .or_else(|| root_view(list, &mut self.memo, address, u64::from(size))),
+                Some(View::Constant(address, size)) if address != 0 && size != 0 => {
+                    let ended = end(v.table, v.entry).and_then(|end| self.ended_constants(list, address, size, end));
+                    let gpu = match ended {
+                        Some((_, _, gpu, _)) => Some(gpu),
+                        None => self.upload_view(list, address).map(|(_, _, gpu, _)| gpu).filter(|gpu| gpu % 256 == 0),
+                    };
+                    gpu.or_else(|| root_view(list, &mut self.memo, address, u64::from(size)))
+                }
                 _ => None,
             };
             if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
@@ -6771,7 +6814,9 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             let viewed = slot_views(crate::perf_flags::slot_views_asked(), built, table_plan.every_slot, &table_plan.slot_bits, &reads);
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            // The constants the stage reads past their end ([`constend`]).
+            let past: Vec<(u32, u32)> = constend::past(&built.sizes, &table_plan.constant_reads).collect();
+            if twins.is_empty() && viewed.is_empty() && past.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6813,6 +6858,12 @@ impl State {
                 for (k, kind) in viewed {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
+                        *w = word;
+                    }
+                }
+                for (k, end) in past {
+                    let word = self.ended_entry(list, host, heap_key, table + u64::from(k) * 32, end);
+                    if let (Some(word), Some(w)) = (word, words.get_mut(start + k as usize)) {
                         *w = word;
                     }
                 }
@@ -7072,6 +7123,8 @@ impl State {
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
+                built.sizes.clear();
+                built.sizes.resize(built.words.len(), 0);
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
@@ -7155,6 +7208,7 @@ impl State {
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
+                built.sizes[k as usize] = std::mem::take(&mut self.in_place_bytes);
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
@@ -7223,6 +7277,10 @@ impl State {
                 };
                 changed |= entry.word != *word;
                 *word = entry.word;
+                // (A constant view's place is kept: its bytes are noted already.)
+                if let bytes @ 1.. = std::mem::take(&mut self.in_place_bytes) {
+                    built.sizes[k as usize] = bytes;
+                }
                 *e = walked(*e, &entry);
             }
             built.owe();
@@ -7810,27 +7868,13 @@ impl State {
                         list.heap_constants(address, size, self.pipeline);
                         drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
                     }
+                    self.in_place_bytes = constend::noted(address, size);
                     constants(leonida_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    let len = u64::from(size).next_multiple_of(256);
-                    let key = (heap_key, buffer.as_raw() as usize, offset, len);
-                    let (index, made) = self.table_raw_slot(key, |state| {
-                        crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
-                        let index = state.single(heap_key, host)?;
-                        state.write_raw_srv(host, index, &buffer, offset, len);
-                        if leonida_shader::emit::root_tables() {
-                            // SAFETY: a live buffer.
-                            let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-                            state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset)));
-                        }
-                        if leonida_shader::emit::constants_cbv_views() {
-                            host.constants_at(index + 1, &buffer, offset, size);
-                        }
-                        Some(index)
-                    })?;
+                    let (index, made) = self.constants_slot(host, heap_key, &buffer, offset, size)?;
                     count(constant_kind);
                     if made {
                         count(constant_made_kind);
@@ -7865,6 +7909,37 @@ impl State {
                 Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
             }
         }
+    }
+
+    /// The single slot of the list's own that shows the `size` bytes of
+    /// constants at `offset` of `buffer`, on 256 bytes with the room to the
+    /// next, as the shader reads them: a raw view, and a constant buffer view
+    /// in the slot behind it where those are read too. And whether it was
+    /// made now (else one of the same bytes found again).
+    fn constants_slot(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<(u32, bool)> {
+        let len = u64::from(size).next_multiple_of(256);
+        let key = (heap_key, buffer.as_raw() as usize, offset, len);
+        self.table_raw_slot(key, |state| {
+            crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
+            let index = state.single(heap_key, host)?;
+            state.write_raw_srv(host, index, buffer, offset, len);
+            if leonida_shader::emit::root_tables() {
+                // SAFETY: a live buffer.
+                let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+                state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset)));
+            }
+            if leonida_shader::emit::constants_cbv_views() {
+                host.constants_at(index + 1, buffer, offset, size);
+            }
+            Some(index)
+        })
     }
 
     /// A list's entry for the view whose record is at `handle`, made in a
