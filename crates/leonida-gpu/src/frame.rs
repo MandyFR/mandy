@@ -16,10 +16,14 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod pacer;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: the one the title waits for before each present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -128,6 +132,24 @@ pub(crate) extern "system" fn schedule(
     _flags: u32,
 ) -> HRESULT {
     S_OK
+}
+
+/// Turns the frame pacer (`pacer`) on or off while the title runs.
+pub fn ask_pacer(on: bool) {
+    pacer::ask(on);
+}
+
+/// What the frame pacer does now, a line for the menu; empty while off.
+pub fn pacer_status() -> String {
+    pacer::status()
+}
+
+/// Until when a wait of the clock's (from `now`, `wait` long, `limit` at
+/// most) goes on for a frame the pacer has `due` later: never past the time
+/// the title gave the wait; none where the clock's own tick is no earlier.
+fn held_until(now: Instant, wait: Duration, limit: Duration, due: Instant) -> Option<Instant> {
+    let until = due.min(now.checked_add(limit)?);
+    (until > now + wait).then_some(until)
 }
 
 /// Frames begun so far (frame waits that ended).
@@ -360,12 +382,27 @@ pub(crate) extern "system" fn wait(
             }
         }
     }
+    // The frame before a present, let go by the clock: the pacer may hold it
+    // longer (`LEONIDA_FRAME_PACER`).
+    let paced = kind == FLIP && blocking && wait <= limit && pacer::on();
+    let mut held = None;
+    if paced {
+        let now = Instant::now();
+        held = pacer::arrive(now, interval).and_then(|due| held_until(now, wait, limit, due));
+        if let Some(until) = held {
+            wait = until.saturating_duration_since(now);
+        }
+    }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let mut late = None;
     let mut spun = Duration::ZERO;
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
+    } else if let Some(until) = held {
+        (spun, _) = wait_until(until, Instant::now, std::thread::sleep);
+        last(kind).fetch_max(tick, Ordering::Relaxed);
+        S_OK
     } else {
         let deadline = (blocking && !wait.is_zero() && (absolute || stats))
             .then(|| tick_time(start, first, tick, interval))
@@ -384,6 +421,9 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    if paced {
+        pacer::let_go(Instant::now());
+    }
     if stats && blocking {
         note_pace(late, beyond, rephased, spun, Instant::now());
     }
@@ -539,6 +579,22 @@ mod tests {
         assert_eq!(sleeps, 2);
         assert!(spun <= SPIN_MAX + us(1));
         assert!(end >= t0 + us(10_000));
+    }
+
+    #[test]
+    fn a_held_frame_waits_past_the_tick_and_never_past_the_titles_time_out() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let limit = ms(100);
+        // The tick has passed (a zero wait): held until due.
+        assert_eq!(held_until(now, Duration::ZERO, limit, now + ms(8)), Some(now + ms(8)));
+        // The clock's own tick comes later, or at the same time: its wait.
+        assert_eq!(held_until(now, ms(10), limit, now + ms(8)), None);
+        assert_eq!(held_until(now, ms(8), limit, now + ms(8)), None);
+        // Due after the title's time-out: at the time-out.
+        assert_eq!(held_until(now, ms(5), ms(20), now + ms(30)), Some(now + ms(20)));
+        // Due already: nothing to hold.
+        assert_eq!(held_until(now, Duration::ZERO, limit, now), None);
     }
 
     #[test]

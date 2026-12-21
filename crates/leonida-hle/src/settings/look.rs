@@ -102,7 +102,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.picture",
         &[
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.smooth", &["frame_generation", "reflex", "frame_rate"]),
+            ("look.section.smooth", &["frame_generation", "reflex", "frame_rate", "frame_pacer"]),
             (
                 "look.section.colors",
                 &[
@@ -1104,7 +1104,7 @@ mod tests {
     /// What each tab of the menu held before its pages were put together (its
     /// tested rows; the untested options are read from the table).
     const BEFORE: &[&str] = &[
-        "*console", "+display_mode", "resolution", "frame_rate", "sync_interval", "gamma", "exposure", "no_vignette",
+        "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "sync_interval", "gamma", "exposure", "no_vignette",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "+vehicle_auto_center", "*keyboard_driving", "+controls",
