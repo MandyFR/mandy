@@ -146,7 +146,8 @@ pub fn wrap_angle_deg(deg: f32) -> f32 {
     } else if r < -180.0 {
         r += 360.0;
     }
-    r
+    // Past about 2^63 turns the reduction above cannot reach the range: the angle holds nothing.
+    if r.abs() <= 180.0 { r } else { 0.0 }
 }
 
 /// Shortest signed angular delta `b - a` in degrees within `[-180.0, 180.0)`.

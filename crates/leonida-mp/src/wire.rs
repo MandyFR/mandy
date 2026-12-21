@@ -204,6 +204,48 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
     &bytes[..end]
 }
 
+/// Characters that never belong in a text another player sends: control codes, line separators,
+/// and the invisible or direction-changing marks that let one name pass for another.
+const fn is_unsafe_text_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1F}'
+            | '\u{7F}'..='\u{9F}'
+            | '\u{AD}'
+            | '\u{61C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Turns received bytes into text that is safe to show: up to the first NUL, valid UTF-8, no
+/// control or invisible character, trimmed, never longer than the bytes it came from (a replaced
+/// invalid byte takes three). Line breaks and tabs become spaces, or line breaks stay if
+/// `keep_newlines`.
+pub fn clean_wire_text(raw: &[u8], keep_newlines: bool) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let text = String::from_utf8_lossy(&raw[..end]);
+    let mut out = String::with_capacity(end);
+    for c in text.chars() {
+        let c = match c {
+            '\n' if keep_newlines => c,
+            '\n' | '\r' | '\t' => ' ',
+            c if is_unsafe_text_char(c) => continue,
+            c => c,
+        };
+        if out.len() + c.len_utf8() > raw.len() {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().into()
+}
+
 /// Validates a 3D world position vector is finite and within `[-MAX_WORLD_COORD, +MAX_WORLD_COORD]`.
 #[inline]
 pub fn is_valid_pos3(v: [f32; 3]) -> bool {
@@ -393,9 +435,12 @@ impl<'a> WireReader<'a> {
     }
 
     pub fn read_utf8_trimmed(&mut self, len: usize) -> Option<String> {
-        let raw = self.read_bytes(len)?;
-        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        Some(String::from_utf8_lossy(&raw[..end]).trim().into())
+        Some(clean_wire_text(self.read_bytes(len)?, false))
+    }
+
+    /// [`Self::read_utf8_trimmed`] for a text of several lines (a mission text, a server notice).
+    pub fn read_utf8_lines(&mut self, len: usize) -> Option<String> {
+        Some(clean_wire_text(self.read_bytes(len)?, true))
     }
 }
 

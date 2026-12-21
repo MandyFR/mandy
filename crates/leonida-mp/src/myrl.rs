@@ -265,6 +265,24 @@ impl WireAddr {
         }
     }
 
+    /// [`Self::to_socket_addr`] for an address another player or a relay named: only one a
+    /// datagram may be sent to (a port, and not a broadcast, multicast or unspecified address).
+    #[cfg(feature = "std")]
+    pub fn to_peer_socket_addr(self) -> Option<std::net::SocketAddr> {
+        let sa = self.to_socket_addr()?;
+        let ip = match sa.ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            v4 => v4,
+        };
+        let refused = ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, std::net::IpAddr::V4(v4)
+                if v4.is_broadcast() || v4.octets()[0] == 0 || v4.octets()[3] == 255);
+        (sa.port() != 0 && !refused).then_some(sa)
+    }
+
     #[cfg(feature = "std")]
     pub fn to_socket_addr(self) -> Option<std::net::SocketAddr> {
         match self.family {
@@ -321,7 +339,7 @@ impl PeerEndpoint {
         let public_addr = WireAddr::read_from(r)?;
         let nlen = usize::from(r.read_u8()?).min(MAX_RELAY_NAME_BYTES);
         let raw = r.read_bytes(MAX_RELAY_NAME_BYTES)?;
-        let name_str: String = String::from_utf8_lossy(&raw[..nlen]).trim().into();
+        let name_str = crate::wire::clean_wire_text(&raw[..nlen], false);
         Some(Self {
             peer_id,
             platform,
@@ -1851,6 +1869,13 @@ pub fn pack_master_server_chunks(
         .collect()
 }
 
+/// Whether a datagram from `src` comes from the endpoint it was asked of (same address and port;
+/// an IPv6 scope or flow label may differ).
+#[cfg(feature = "std")]
+fn same_endpoint(src: std::net::SocketAddr, asked: std::net::SocketAddr) -> bool {
+    src.ip().to_canonical() == asked.ip().to_canonical() && src.port() == asked.port()
+}
+
 /// Queries a `menyoo-relay` master list over UDP, returning BOTH registered dedicated servers and
 /// active public P2P lobbies. Automatically falls back to legacy `RLY_LIST_PUBLIC_ROOMS` when
 /// talking to pre-`v4.2.0` relay deployments.
@@ -1925,7 +1950,10 @@ pub fn query_master_list(
         )));
 
         match sock.recv_from(&mut buf) {
-            Ok((n, _src)) => {
+            Ok((n, src)) => {
+                if !same_endpoint(src, target) {
+                    continue;
+                }
                 let Some(msg) = RelayMessage::decode(&buf[..n]) else {
                     continue;
                 };
@@ -1935,7 +1963,9 @@ pub fn query_master_list(
                         chunk_idx,
                         chunk_total,
                         entries,
-                    } if rx_nonce == nonce => {
+                    } if rx_nonce == nonce
+                        && usize::from(chunk_total) <= MAX_MASTER_SERVERS_LIST =>
+                    {
                         let total = usize::from(chunk_total).max(1);
                         if expected_total.is_none() {
                             expected_total = Some(total);
@@ -1949,6 +1979,7 @@ pub fn query_master_list(
                             for chunk in received_chunks.into_iter().flatten() {
                                 out.extend(chunk);
                             }
+                            out.truncate(MAX_MASTER_SERVERS_LIST);
                             return Ok(out);
                         }
                     }
@@ -1976,6 +2007,7 @@ pub fn query_master_list(
         for chunk in received_chunks.into_iter().flatten() {
             out.extend(chunk);
         }
+        out.truncate(MAX_MASTER_SERVERS_LIST);
         return Ok(out);
     }
     if let Some(entries) = legacy_fallback {
@@ -2023,7 +2055,10 @@ pub fn ping_relay_ms(relay_addr: &str, timeout: std::time::Duration) -> Option<u
         let rem = deadline.saturating_duration_since(now);
         let _ = sock.set_read_timeout(Some(rem));
         match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
+            Ok((n, src)) => {
+                if !same_endpoint(src, target) {
+                    continue;
+                }
                 if let Some(RelayMessage::Pong {
                     nonce: rx_nonce,
                     client_ms: rx_ms,
