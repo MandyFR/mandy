@@ -39,6 +39,69 @@ pub(crate) fn fps_now() -> Option<f32> {
 /// The frame line counted `fps` frames a second over its last second.
 pub(crate) fn rate(fps: f64) {
     FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+    let idle = crate::host::CARD_IDLE_TOTAL_US.load(Ordering::Relaxed);
+    let mut held = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    held.second(Instant::now(), idle, fps, crate::frame::paced_fps());
+}
+
+/// Leonida: what holds the frame rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// The card is busy nearly all the time.
+    Card,
+    /// The card waits for work, and no cap of the title's is reached.
+    Processor,
+    /// The title's own frame-rate cap.
+    Cap,
+}
+
+/// Leonida: what the last seconds say of the frame rate. The card's idle time is the clock the frame line and F3's
+/// "GPU busy" read (`crate::host::CARD_IDLE_TOTAL_US`); it stays 0 where the clock does not watch both queues, which is
+/// no measure.
+struct Holds {
+    before: Option<(Instant, u64)>,
+    /// The card's busy share, 0 to 1, smoothed over a few seconds.
+    busy: Option<f64>,
+    now: Option<Limit>,
+}
+
+static HOLDS: Mutex<Holds> = Mutex::new(Holds { before: None, busy: None, now: None });
+
+/// The card's busy share from which it is the limit, and under which it is not; between them the last answer stays
+/// (`LEONIDA_REFLEX_CPU_BOUND` begins at the first too).
+const BUSY_FROM: f64 = 0.88;
+const BUSY_UNDER: f64 = 0.80;
+/// Within this share of the cap, the cap is reached.
+const AT_CAP: f64 = 0.96;
+
+impl Holds {
+    /// A second of the frame line at `now`: the card's idle microseconds so far, the frames a second and the cap.
+    fn second(&mut self, now: Instant, idle: u64, fps: f64, cap: f64) {
+        let Some((then, idle_then)) = self.before.replace((now, idle)) else { return };
+        let passed = now.saturating_duration_since(then).as_secs_f64();
+        if idle == 0 || !(0.5..5.0).contains(&passed) {
+            // Not measured, or the seconds between were not the game's (it was loading, or minimised).
+            (self.busy, self.now) = (None, None);
+            return;
+        }
+        let share = (1.0 - idle.saturating_sub(idle_then) as f64 / 1e6 / passed).clamp(0.0, 1.0);
+        let busy = self.busy.map_or(share, |b| (b * 2.0 + share) / 3.0);
+        self.busy = Some(busy);
+        self.now = if busy >= BUSY_FROM {
+            Some(Limit::Card)
+        } else if fps >= cap * AT_CAP {
+            Some(Limit::Cap)
+        } else if busy < BUSY_UNDER {
+            Some(Limit::Processor)
+        } else {
+            self.now.filter(|l| *l != Limit::Cap)
+        };
+    }
+}
+
+/// Leonida: what holds the frame rate now ([`Holds`]).
+pub(super) fn limit() -> Option<Limit> {
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).now
 }
 
 /// The output's size the pill was last asked for, as `width << 32 | height`
@@ -317,6 +380,46 @@ pub(super) fn shows(strip: Strip, painted_for: u32) -> super::Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seconds of the frame line, each with the card idle for `idle` of it, at `fps` frames under a cap of 60.
+    fn after(seconds: &[(f64, f64)]) -> Option<Limit> {
+        let mut h = Holds { before: None, busy: None, now: None };
+        let (mut now, mut total) = (Instant::now(), 1);
+        h.second(now, total, 40.0, 60.0);
+        for &(idle, fps) in seconds {
+            now += Duration::from_secs(1);
+            total += (idle * 1e6) as u64;
+            h.second(now, total, fps, 60.0);
+        }
+        h.now
+    }
+
+    #[test]
+    fn what_holds_the_frame_rate_is_told_by_the_cards_idle_time() {
+        assert_eq!(after(&[]), None, "one reading is no measure");
+        assert_eq!(after(&[(0.03, 42.0); 3]), Some(Limit::Card));
+        assert_eq!(after(&[(0.4, 42.0); 3]), Some(Limit::Processor));
+        assert_eq!(after(&[(0.4, 59.8); 3]), Some(Limit::Cap), "a card with time to spare at the cap");
+        assert_eq!(after(&[(0.02, 59.8); 3]), Some(Limit::Card), "busy, at the cap too");
+        // Between the two shares: the last answer stays, and none is made up.
+        assert_eq!(after(&[(0.16, 42.0); 3]), None);
+        assert_eq!(after(&[(0.05, 42.0), (0.05, 42.0), (0.16, 42.0), (0.16, 42.0), (0.16, 42.0)]), Some(Limit::Card));
+        // One slow second among busy ones does not change it.
+        assert_eq!(after(&[(0.02, 42.0), (0.02, 42.0), (0.25, 38.0)]), Some(Limit::Card));
+    }
+
+    #[test]
+    fn a_card_whose_clock_does_not_watch_is_no_measure() {
+        let mut h = Holds { before: None, busy: None, now: None };
+        let now = Instant::now();
+        for s in 0..4 {
+            h.second(now + Duration::from_secs(s), 0, 42.0, 60.0);
+        }
+        assert_eq!(h.now, None, "never idle is not said of a clock that reads nothing");
+        // Nor are the seconds of a loading screen.
+        h.second(now + Duration::from_secs(60), 5_000_000, 42.0, 60.0);
+        assert_eq!(h.now, None);
+    }
 
     fn tech(family: &'static str, v: [u16; 4]) -> Tech {
         Tech {

@@ -191,6 +191,12 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+/// Leonida: the upscaler that answers when none is asked for ([`DLSS`] where the card has it, else [`FSR`], else
+/// [`OWN`]), so that the settings menu names it.
+pub fn by_default() -> u32 {
+    answering(DEFAULT, ready)
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).

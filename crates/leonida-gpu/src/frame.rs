@@ -66,6 +66,12 @@ fn current_interval() -> Duration {
     paced(asked, CAP.load(Ordering::Relaxed))
 }
 
+/// Leonida: the frames a second the clock holds the title to now (its cap, else the interval it asked for).
+pub(crate) fn paced_fps() -> f64 {
+    let _clock = clock();
+    1.0 / current_interval().as_secs_f64().max(1e-6)
+}
+
 /// The title's settings are about to be applied with this cap.
 pub fn set_cap(fps: u32) {
     let mut clock = clock();
