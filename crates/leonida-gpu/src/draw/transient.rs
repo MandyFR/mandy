@@ -222,6 +222,7 @@ impl Built {
         self.owing.clone_from(&src.owing);
         self.at.clone_from(&src.at);
         self.words.clone_from(&src.words);
+        self.sizes.clone_from(&src.sizes);
         self.bytes.clone_from(&src.bytes);
     }
 }

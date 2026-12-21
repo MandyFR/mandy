@@ -1553,7 +1553,9 @@ void comp_main()
     {
         _5309 = xch[_5305];
     }
-    float _5347 = asfloat(_5309) + asfloat(_5303);
+    // Departure from the console code: the mean of the nine visibilities, not their sum. The store below,
+    // round(63 sqrt(v)) with no clamp, puts anything above 1 into the class bits.
+    float _5347 = (asfloat(_5309) + asfloat(_5303)) * (1.0f / 9.0f);
     uint _5349 = _4913 ? asuint(_5347) : _4852;
     float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;

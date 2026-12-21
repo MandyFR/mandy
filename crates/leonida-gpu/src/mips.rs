@@ -952,6 +952,170 @@ fn free(m: &mut Mips, handle: u64) {
     crate::texevents::handle_released(handle);
 }
 
+/// Whether the texture shown (its first level `base`, none before the first;
+/// `whole`: it holds every piece of its levels) may not hold the levels from
+/// `from` on, which a change is to keep: it lacks a piece, or begins at a
+/// coarser level (a growth between was dropped, [`keeps_shown`], while
+/// `Record::target` went on), or another change comes before this one
+/// (`behind`) and may still fail.
+fn source_lacks(base: Option<u32>, whole: bool, behind: bool, from: u32) -> bool {
+    !whole || behind || base.is_none_or(|base| base > from)
+}
+
+/// The levels change `c` of `r` takes from a read of `len` bytes at `offset`:
+/// those it brings, or every level from its first on, where the read holds
+/// the whole texture and the texture shown may not hold the levels the change
+/// keeps ([`source_lacks`]). Without this each later change copies the gap
+/// on, and the texture stays incomplete, or stays the coarse one, for good.
+/// Only a 2D texture in place and not shifted; the change takes them once
+/// every piece has landed ([`note_pieces`]). Adapted from a GPL-3.0 port (see
+/// docs/credits.md).
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    let layout = shape.layout();
+    let whole_read = offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && layout.desc.dimension == leonida_formats::texture::Dimension::Tex2d;
+    let keeps_levels = !c.found && c.new.0 < c.new.1 && c.new.1 < layout.desc.mips;
+    let base = r.shown.as_ref().map(|(base, ..)| *base);
+    let behind = r.changes.front().is_some_and(|front| front.id != c.id);
+    if whole_read && keeps_levels && source_lacks(base, r.shown_whole, behind, c.new.1) {
+        (c.first, layout.desc.mips)
+    } else {
+        c.new
+    }
+}
+
+/// Notes the pieces a read of `c` brought, detiled for the levels `new`
+/// ([`read_levels`]): where those are more than the change brings, it brings
+/// them all once none of their pieces is missing, and until then keeps its own
+/// (the others are copied from the texture shown, as before).
+fn note_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
+    c.done.note(pieces, slices);
+    if new.1 > c.new.1 && c.done.missing(new, slices) == 0 {
+        c.new = new;
+        let n = REPAIRED.fetch_add(1, Relaxed) + 1;
+        if crate::perf_flags::worth_saying(n) {
+            tracing::info!(
+                first = c.first,
+                levels = new.1,
+                repaired = n,
+                "mip handles: a texture that lacked levels takes them all from a read of the whole texture \
+                 (LEONIDA_MIPS_REPAIR)"
+            );
+        }
+    }
+}
+
+/// Changes that took every level from a whole read ([`note_pieces`]), since
+/// the start.
+static REPAIRED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    /// A handle of a 64x64 RGBA8 2D texture of seven levels and `slices`
+    /// slices in place, that shows nothing.
+    fn handle(slices: u32, kind: Kind, shifted: bool) -> Record {
+        let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 0x109, 0, 0];
+        let size = crate::texevents::handle_shape(&key, 0).expect("a console layout").layout().size;
+        Record {
+            range: Range { kind, texinfo: 0, class: 0, desc: key, first: 2, size, cpu_read: false, shifted, content: None },
+            key,
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 2,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        }
+    }
+
+    /// A change of `r` to the levels from `first` on, bringing `new`, with no
+    /// host texture.
+    fn change(r: &mut Record, first: u32, new: (u32, u32)) -> usize {
+        r.changes.push_back(Change {
+            id: r.next_change,
+            first,
+            new,
+            shape: crate::texevents::handle_shape(&r.key, first),
+            hosted: None,
+            open: 1,
+            issued: true,
+            done: LevelBits::default(),
+            name: None,
+            found: false,
+            found_hashes: None,
+            hashes: Hashes::new(),
+        });
+        r.next_change += 1;
+        r.changes.len() - 1
+    }
+
+    fn levels(r: &Record, at: usize, offset: u64, short: usize) -> (u32, u32) {
+        let c = &r.changes[at];
+        let shape = c.shape.clone().expect("a console layout");
+        read_levels(r, c, &shape, offset, shape.layout().size as usize - short)
+    }
+
+    #[test]
+    fn the_source_lacks_levels_where_it_is_partial_coarser_or_not_there_yet() {
+        assert!(!source_lacks(Some(2), true, false, 2) && !source_lacks(Some(1), true, false, 2));
+        assert!(source_lacks(Some(2), false, false, 2), "a piece missing");
+        assert!(source_lacks(Some(3), true, false, 2), "coarser than the levels kept");
+        assert!(source_lacks(None, false, false, 2), "nothing shown");
+        assert!(source_lacks(Some(2), true, true, 2), "behind a change that may fail");
+    }
+
+    #[test]
+    fn a_read_of_the_whole_texture_repairs_one_that_lacks_levels() {
+        let mut r = handle(1, Kind::InPlace, false);
+        let at = change(&mut r, 1, (1, 2));
+        assert_eq!(levels(&r, at, 0, 0), (1, 7));
+        // A read of a part of it: the change's own levels, as before.
+        assert_eq!(levels(&r, at, 0, 1), (1, 2));
+        assert_eq!(levels(&r, at, 512, 0), (1, 2));
+        // A change found in the store, a drop, a change that keeps nothing.
+        r.changes[at].found = true;
+        assert_eq!(levels(&r, at, 0, 0), (1, 2));
+        for new in [(3, 3), (1, 7)] {
+            let mut r = handle(1, Kind::InPlace, false);
+            let at = change(&mut r, new.0, new);
+            assert_eq!(levels(&r, at, 0, 0), new);
+        }
+        // A range of its own, or a shifted one, does not hold the full layout.
+        for (kind, shifted) in [(Kind::Whole, false), (Kind::InPlace, true)] {
+            let mut r = handle(1, kind, shifted);
+            let at = change(&mut r, 1, (1, 2));
+            assert_eq!(levels(&r, at, 0, 0), (1, 2));
+        }
+    }
+
+    #[test]
+    fn a_change_takes_the_levels_only_once_every_piece_has_landed() {
+        for slices in [1, 2] {
+            let mut r = handle(slices, Kind::InPlace, false);
+            let at = change(&mut r, 1, (1, 2));
+            let new = levels(&r, at, 0, 0);
+            let mut pieces: Vec<(u32, u32)> = (new.0..new.1).flat_map(|l| (0..slices).map(move |s| (l, s))).collect();
+            let last = pieces.pop().unwrap();
+            let c = &mut r.changes[at];
+            note_pieces(c, new, slices, pieces);
+            // Until then the levels kept come from the texture shown.
+            assert_eq!(c.new, (1, 2));
+            assert_eq!(c.done.missing(c.new, slices), 0);
+            note_pieces(c, new, slices, vec![last]);
+            assert_eq!(c.new, new);
+        }
+    }
+}
+
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle
@@ -1390,13 +1554,19 @@ pub fn landed(into: Destination, ok: bool) {
         let Some(id) = b.change else { return Some((b, None)) };
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return Some((b, None)) };
+        let Some(at) = r.changes.iter().position(|c| c.id == id) else { return Some((b, None)) };
+        let c = &r.changes[at];
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Some(Work::Change { id, shape, hosted, new: c.new, cpu, image, origin })));
+            let new = if crate::perf_flags::mips_repair() {
+                read_levels(r, c, &shape, b.offset, b.memory.len)
+            } else {
+                c.new
+            };
+            return Some((b, Some(Work::Change { id, shape, hosted, new, cpu, image, origin })));
         }
         // (Nothing to detile: the change goes on without it.)
-        c.open -= 1;
+        r.changes[at].open -= 1;
         advance(&mut m.store, handle, r);
         Some((b, None))
     });
@@ -1473,7 +1643,7 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         let slices = c.shape.as_deref().map_or(0, piece_slices);
-        c.done.note(d.done, slices);
+        note_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);

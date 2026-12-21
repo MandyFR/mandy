@@ -25,6 +25,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+pub(crate) mod constend;
 pub(crate) mod constonce;
 pub(crate) mod omdedup;
 pub(crate) mod rawviews;
@@ -123,6 +124,19 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
 // binds buffers its shaders only read through such views, and every range
 // declared costs a snapshot and a compare of its bytes: 3.97 GB a frame in
 // 31 submissions, 0.49 s of snapshots and 0.28 s of comparing.
+
+/// Whether a draw whose quad sample mask enables `pixels` of the quad's four is
+/// left out rather than drawn whole while its variant is made: one pixel at
+/// most, and a first stage that stores nothing ([`State::faint_unmade`]).
+fn faint(pixels: u32, stores: bool) -> bool {
+    pixels <= 1 && !stores
+}
+
+/// `LEONIDA_FAINT_FADE` (on; takes effect on restart).
+fn faint_fade() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::default_on("LEONIDA_FAINT_FADE").0)
+}
 
 /// What the quad sample mask does to a draw ([`State::quad_class`]).
 #[derive(Clone, Copy)]
@@ -543,10 +557,21 @@ pub(crate) struct State {
     /// constants: per view heap, buffer, byte offset and length, the single
     /// slot. They go with the singles too.
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// The views of tables' entries the list made at single slots
+    /// ([`Own::View`]): per view heap and slot, the count of changes
+    /// (`stage::seq`) each stands under ([`State::single_stands`]). They go
+    /// with the singles too.
+    single_stamps: crate::host::FastMap<(usize, u32), u64>,
     /// With `LEONIDA_TABLE_CONSTANTS_ONCE`, the scratch places of the list's
     /// tables' constants already filled, while no title write moved on in
     /// its order ([`constonce`]).
     constants_once: constonce::ConstantsOnce,
+    /// The list's copies of constants with zeros behind them, for stages
+    /// that read past their end ([`constend`]).
+    constants_ended: constonce::Places<constend::Ended>,
+    /// The bytes [`State::list_entry`] notes for constants it named in the
+    /// heap view ([`constend::noted`]), taken by its caller.
+    in_place_bytes: u32,
     /// The shadows' chains of the list, where they may go raw (`crate::raw_shadows`).
     raw_chains: crate::raw_shadows::Chains,
     /// The list ran and its dynamic slots were given back.
@@ -942,7 +967,9 @@ impl State {
         self.constant_places.clear();
         self.byte_views.clear();
         self.table_const_raw_srv.clear();
+        self.single_stamps.clear();
         self.constants_once.clear();
+        self.constants_ended.clear();
         self.target_cache.clear();
         self.tables_gone = true;
     }
@@ -1045,6 +1072,10 @@ struct Built {
     at: Vec<u16>,
     /// The list: a word per slot, at least one.
     words: Vec<u32>,
+    /// By slot of the table, the bytes of the constants its word names in
+    /// the heap view, where a stage that reads past them can be given a copy
+    /// with zeros behind ([`constend::noted`]); 0 elsewhere.
+    sizes: Vec<u32>,
     /// The slots whose word names bytes of the fed heap by their place
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
@@ -1139,6 +1170,7 @@ impl Built {
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
+        reuse_built_vec(&mut self.sizes);
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
         reuse_built_vec(&mut self.before);
@@ -1651,6 +1683,10 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
+    if constend::on() {
+        // SAFETY: the room is the scratch memory's, in blocks of 256 bytes.
+        unsafe { constend::zero_tail(to, size, None) };
+    }
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
@@ -1793,6 +1829,11 @@ fn table_constants(
         return Some(Constants::At(buffer, offset));
     }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+    if constend::on() {
+        // SAFETY: the room is the scratch memory's, in blocks of 256 bytes;
+        // the fill writes the first `size` alone.
+        unsafe { constend::zero_tail(to, size, None) };
+    }
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
@@ -3188,7 +3229,10 @@ impl State {
             constant_rows,
             byte_views,
             table_const_raw_srv,
+            single_stamps,
             constants_once,
+            constants_ended,
+            in_place_bytes,
             raw_chains,
             tables_gone,
             upload_blocks,
@@ -3270,7 +3314,10 @@ impl State {
         *constant_rows = 0;
         byte_views.reuse();
         table_const_raw_srv.reuse();
+        single_stamps.reuse();
         constants_once.clear();
+        constants_ended.clear();
+        *in_place_bytes = 0;
         *raw_chains = Default::default();
         *tables_gone = false;
         upload_blocks.reuse();
@@ -3398,7 +3445,8 @@ impl State {
 
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
     /// and whose first stage stores nothing: it is not recorded (no pixel of
-    /// it exists, and its vertices leave nothing behind).
+    /// it exists, and its vertices leave nothing behind). Nor is a nearly
+    /// invisible one whose variant is not made yet ([`Self::faint_unmade`]).
     fn masked_out(&mut self) -> bool {
         if self.quad_mask.is_none() {
             return false;
@@ -3413,7 +3461,27 @@ impl State {
             quad_count(QuadN::Skipped, 1);
             self.quad_used();
         }
-        out
+        out || self.faint_unmade(p)
+    }
+
+    /// A draw whose quad sample mask enables one pixel of the quad and whose
+    /// mask variant is not made yet (`crate::pipeline::quad_pipeline`, which
+    /// queues it), with a first stage that stores nothing: left out for those
+    /// frames. Such a mask is a screen-door fade near its invisible end (a
+    /// character appearing, still in the pose before its animation; a level
+    /// of detail going). Drawn whole, as the other masks are meanwhile, it
+    /// flashes opaque for some frames, which an upscaler or frame generation
+    /// then smears into a ghost. `LEONIDA_FAINT_FADE=0`: drawn whole.
+    fn faint_unmade(&mut self, p: &HostPipeline) -> bool {
+        if !faint_fade() {
+            return false;
+        }
+        let Quad::Pixels(pixels, _) = self.quad_class(p) else {
+            return false;
+        };
+        let stores = p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+        faint(pixels.count_ones(), stores)
+            && crate::pipeline::quad_pipeline(self.pipeline as This).is_none_or(|v| v.rects != p.rects || v.mesh != p.mesh)
     }
 
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
@@ -4050,6 +4118,20 @@ impl State {
         ready
     }
 
+    /// The hair resolve is dispatched: its table names the hair's two colour
+    /// textures (`crate::hairtables`).
+    #[cold]
+    fn note_hair_tables(&self) {
+        let Some(&Root::Table(first)) = self.compute.first() else { return };
+        crate::hairtables::note_with(|| {
+            crate::hairtables::VIEWS_AT.map(|at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
+            })
+        });
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -4485,7 +4567,7 @@ impl State {
             // The views its replacement binds beyond the translation's interface
             // (`crate::shader_replace::Promoted`), and the shifts of their raw ones.
             let promoted_shifts = match &stage.promoted {
-                Some(promoted) => match self.promoted(list, promoted, compute) {
+                Some(promoted) => match self.promoted(list, promoted, &stage.plan.tables, compute) {
                     Some(shifts) => shifts,
                     None => return false,
                 },
@@ -4732,16 +4814,33 @@ impl State {
     /// each, the bytes over 4, at the fields `Promoted` gives them). None if the draw must be
     /// dropped: no view heap or no free run of slots for table views, nothing to bind for a root
     /// view. Adapted from a GPL-3.0 port (see docs/credits.md).
-    fn promoted(&mut self, list: &HostList, plan: &crate::pipeline::host::PromotedPlan, compute: bool) -> Option<u32> {
+    ///
+    /// `tables`: the stage's own reads of its tables, whose ends bound a constant view read
+    /// through a root view, which has none ([`constend`]).
+    fn promoted(
+        &mut self,
+        list: &HostList,
+        plan: &crate::pipeline::host::PromotedPlan,
+        tables: &[crate::pipeline::host::TablePlan],
+        compute: bool,
+    ) -> Option<u32> {
         let promoted = plan.promoted;
+        // The end of the fixed reads of the constants at an entry of a table.
+        let end = |table: u8, entry: u32| {
+            let reads = &tables.iter().find(|t| t.slot == table)?.constant_reads;
+            reads.iter().find(|r| r.0 / 8 == entry).map(|r| r.1)
+        };
         let mut shifts = 0u32;
         for (v, &param) in promoted.cbvs.iter().zip(&plan.cbvs) {
             let gpu = match self.promoted_view(compute, v.table, v.entry) {
-                Some(View::Constant(address, size)) if address != 0 && size != 0 => self
-                    .upload_view(list, address)
-                    .map(|(_, _, gpu, _)| gpu)
-                    .filter(|gpu| gpu % 256 == 0)
-                    .or_else(|| root_view(list, &mut self.memo, address, u64::from(size))),
+                Some(View::Constant(address, size)) if address != 0 && size != 0 => {
+                    let ended = end(v.table, v.entry).and_then(|end| self.ended_constants(list, address, size, end));
+                    let gpu = match ended {
+                        Some((_, _, gpu, _)) => Some(gpu),
+                        None => self.upload_view(list, address).map(|(_, _, gpu, _)| gpu).filter(|gpu| gpu % 256 == 0),
+                    };
+                    gpu.or_else(|| root_view(list, &mut self.memo, address, u64::from(size)))
+                }
                 _ => None,
             };
             if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
@@ -5599,6 +5698,9 @@ impl State {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
+        }
+        if p.hair_resolve {
+            self.note_hair_tables();
         }
         // A helper pass of a shadow chain that goes raw (`crate::raw_shadows`): left out.
         if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
@@ -6754,7 +6856,9 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             let viewed = slot_views(crate::perf_flags::slot_views_asked(), built, table_plan.every_slot, &table_plan.slot_bits, &reads);
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            // The constants the stage reads past their end ([`constend`]).
+            let past: Vec<(u32, u32)> = constend::past(&built.sizes, &table_plan.constant_reads).collect();
+            if twins.is_empty() && viewed.is_empty() && past.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6796,6 +6900,12 @@ impl State {
                 for (k, kind) in viewed {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
+                        *w = word;
+                    }
+                }
+                for (k, end) in past {
+                    let word = self.ended_entry(list, host, heap_key, table + u64::from(k) * 32, end);
+                    if let (Some(word), Some(w)) = (word, words.get_mut(start + k as usize)) {
                         *w = word;
                     }
                 }
@@ -7055,6 +7165,8 @@ impl State {
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
+                built.sizes.clear();
+                built.sizes.resize(built.words.len(), 0);
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
@@ -7138,6 +7250,7 @@ impl State {
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
+                built.sizes[k as usize] = std::mem::take(&mut self.in_place_bytes);
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
@@ -7206,6 +7319,10 @@ impl State {
                 };
                 changed |= entry.word != *word;
                 *word = entry.word;
+                // (A constant view's place is kept: its bytes are noted already.)
+                if let bytes @ 1.. = std::mem::take(&mut self.in_place_bytes) {
+                    built.sizes[k as usize] = bytes;
+                }
                 *e = walked(*e, &entry);
             }
             built.owe();
@@ -7793,27 +7910,13 @@ impl State {
                         list.heap_constants(address, size, self.pipeline);
                         drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
                     }
+                    self.in_place_bytes = constend::noted(address, size);
                     constants(leonida_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    let len = u64::from(size).next_multiple_of(256);
-                    let key = (heap_key, buffer.as_raw() as usize, offset, len);
-                    let (index, made) = self.table_raw_slot(key, |state| {
-                        crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
-                        let index = state.single(heap_key, host)?;
-                        state.write_raw_srv(host, index, &buffer, offset, len);
-                        if leonida_shader::emit::root_tables() {
-                            // SAFETY: a live buffer.
-                            let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-                            state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset)));
-                        }
-                        if leonida_shader::emit::constants_cbv_views() {
-                            host.constants_at(index + 1, &buffer, offset, size);
-                        }
-                        Some(index)
-                    })?;
+                    let (index, made) = self.constants_slot(host, heap_key, &buffer, offset, size)?;
                     count(constant_kind);
                     if made {
                         count(constant_made_kind);
@@ -7826,13 +7929,17 @@ impl State {
                 }
             },
             Some(view) => {
-                let index = match kept_as(Own::View) {
+                let index = match kept_as(Own::View).filter(|&index| self.single_stands((heap_key, index), &view)) {
                     Some(index) => index,
                     None => {
+                        // (Read before the view is made: a change told meanwhile
+                        // has it made again at the next walk.)
+                        let stamp = stage::seq();
                         let index = self.single(heap_key, host)?;
                         if let Some(resource) = host.make_held(index, &view) {
                             self.held.push(HeldResource(resource));
                         }
+                        self.single_stamps.insert((heap_key, index), stamp);
                         index
                     }
                 };
@@ -7848,6 +7955,57 @@ impl State {
                 Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
             }
         }
+    }
+
+    /// Whether the view of `view` the list made at its single slot `at` (by
+    /// view heap) shows what it names now: no change told since met it
+    /// (`stage::changed`). A staged view that a change meets is found gone by
+    /// the walk; one of the list's own, no change finds: it went on showing
+    /// the texture a streamed one had before its levels changed, beside draws
+    /// that show the new one. (`LEONIDA_SINGLE_VIEWS_FRESH`; adapted from a
+    /// GPL-3.0 port, see docs/credits.md.)
+    fn single_stands(&mut self, at: (usize, u32), view: &View) -> bool {
+        if !crate::perf_flags::single_views_fresh() {
+            return true;
+        }
+        let Some(stamp) = self.single_stamps.get_mut(&at) else { return true };
+        let now = crate::descriptor::stage::seq();
+        if now != *stamp && crate::descriptor::stage::view_met_since(*stamp, view) {
+            return false;
+        }
+        *stamp = now;
+        true
+    }
+
+    /// The single slot of the list's own that shows the `size` bytes of
+    /// constants at `offset` of `buffer`, on 256 bytes with the room to the
+    /// next, as the shader reads them: a raw view, and a constant buffer view
+    /// in the slot behind it where those are read too. And whether it was
+    /// made now (else one of the same bytes found again).
+    fn constants_slot(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<(u32, bool)> {
+        let len = u64::from(size).next_multiple_of(256);
+        let key = (heap_key, buffer.as_raw() as usize, offset, len);
+        self.table_raw_slot(key, |state| {
+            crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
+            let index = state.single(heap_key, host)?;
+            state.write_raw_srv(host, index, buffer, offset, len);
+            if leonida_shader::emit::root_tables() {
+                // SAFETY: a live buffer.
+                let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+                state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset)));
+            }
+            if leonida_shader::emit::constants_cbv_views() {
+                host.constants_at(index + 1, buffer, offset, size);
+            }
+            Some(index)
+        })
     }
 
     /// A list's entry for the view whose record is at `handle`, made in a
@@ -8593,6 +8751,9 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        if p.hair_resolve {
+            self.note_hair_tables();
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
@@ -9725,6 +9886,14 @@ mod tests {
     /// alone: not through a texture written in it (nothing of the list's is
     /// behind it), but at another host list, and at another serial.
     #[test]
+    fn only_a_nearly_invisible_fade_that_stores_nothing_waits_for_its_variant() {
+        use super::faint;
+        assert!(faint(0, false) && faint(1, false));
+        assert!(!faint(2, false) && !faint(3, false) && !faint(4, false), "seen well enough: drawn whole meanwhile");
+        assert!(!faint(0, true) && !faint(1, true), "what the first stage stores is needed");
+    }
+
+    #[test]
     fn a_settled_placed_texture_stands_for_its_list_and_no_longer() {
         let (list, _log) = crate::host::pix_test_support::mock_host_list();
         let (srv, uav) = (ResourceType::Srv, ResourceType::Uav);
@@ -10435,6 +10604,39 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod single_stands_tests {
+    use super::{State, View};
+
+    /// A shader view of the texture at `address`, a mip handle or memory.
+    fn view(address: u64) -> View {
+        let mut desc = [0; 16];
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, [3; 14], desc)
+    }
+
+    #[test]
+    fn a_change_of_its_texture_alone_ends_a_view_at_a_slot_of_the_list_s_own() {
+        use crate::descriptor::stage::{changed, seq};
+        let handle = crate::mips::HANDLE | (1 << 24) | 0x5E_0017;
+        let mut state = State::default();
+        // (One the list has no count for stands, as before.)
+        assert!(state.single_stands((7, 18), &view(handle)));
+        state.single_stamps.insert((7, 18), seq());
+        assert!(state.single_stands((7, 18), &view(handle)));
+        // Another handle's levels change: it stands, under the count now.
+        changed(handle + 1, handle + 2);
+        assert!(state.single_stands((7, 18), &view(handle)));
+        changed(handle, handle + 1);
+        assert!(!state.single_stands((7, 18), &view(handle)));
+        assert!(!state.single_stands((7, 18), &view(handle)), "until it is made again");
+        // Made again: it stands. Another heap's slot of that number is another's.
+        state.single_stamps.insert((7, 18), seq());
+        assert!(state.single_stands((7, 18), &view(handle)));
+        assert!(state.single_stands((9, 18), &view(handle)));
     }
 }
 
