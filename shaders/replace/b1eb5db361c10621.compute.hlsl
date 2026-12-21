@@ -100,6 +100,15 @@
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/leonida-shader/src/emit/by_hash/code.rs) take the same layout.
 
+// Second departure (LEONIDA_SHADOW_MEAN, on unless 0): the lanes that take the nine-value sum store the square
+// root of its mean, the sum times 1/9, as every other lane stores its weighted mean. In the layer's layout the
+// root of the plain sum (up to 3) overflows the six value bits above 1: round(63 sqrt(sum)) << 2 leaves the byte
+// and the store keeps a value the lighting reads as an unrelated visibility. Built with
+// LEONIDA_HLSL_SHADOW_MEAN=0 into shadow-sum/ (apps/leonida/build.rs), the plain sum as before.
+#ifndef LEONIDA_HLSL_SHADOW_MEAN
+#define LEONIDA_HLSL_SHADOW_MEAN 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static uint _167;
@@ -1553,7 +1562,11 @@ void comp_main()
     {
         _5309 = xch[_5305];
     }
+#if LEONIDA_HLSL_SHADOW_MEAN
+    float _5347 = (asfloat(_5309) + asfloat(_5303)) * (1.0f / 9.0f);
+#else
     float _5347 = asfloat(_5309) + asfloat(_5303);
+#endif
     uint _5349 = _4913 ? asuint(_5347) : _4852;
     float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;

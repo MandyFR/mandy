@@ -21,7 +21,10 @@ written through `view_heap_layout.hlsli` (below). Some of them are kept but not 
 The seven programs of the local shadow atlas (`002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`,
 `96ccb14ef981fd85`, `b1eb5db361c10621`, `c07823591d4c66c0`, `dbdbf36298727135`) write and read the atlas byte as the
 translations do, `round(63 sqrt(v)) << 2 | min(class, 3)`. The build writes `shadow-atlas-layout` beside them; a folder
-without it (a package before this one, whose files wrote `min(class, 3) << 6 | ...`) keeps their translations.
+without it (a package before this one, whose files wrote `min(class, 3) << 6 | ...`) keeps their translations. Two
+of them, the denoisers `b1eb5db361c10621` and `c07823591d4c66c0`, store the root of the mean of the nine values they
+add where they add them (`#if LEONIDA_HLSL_SHADOW_MEAN`): the root of the plain sum leaves the six value bits. The
+build also compiles them with the plain sum into `shadow-sum/`, which `LEONIDA_SHADOW_MEAN=0` takes.
 
 Compute replacements that declare `[WaveSize(32)]` are not used on a host whose widest wave is narrower, and
 `0aa7934094794dbf` (the character rig's formulas) only on AMD under Wine or Proton with waves of 64

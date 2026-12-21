@@ -18,6 +18,10 @@
 //! only on a committed triangle hit) is also compiled with it defined 0 into
 //! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
 //! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`.
+//! Likewise a source that names `LEONIDA_HLSL_SHADOW_MEAN` (the local shadow
+//! denoisers that store the mean of nine values) is also compiled with it
+//! defined 0 into `shadow-sum/` (and its `heap-2097152/`): the plain sum, which
+//! the layer takes with `LEONIDA_SHADOW_MEAN=0`.
 //!
 //! A retired replacement's source (`crates/leonida-gpu/src/retired_shaders.rs`,
 //! which the loader shares) is kept but not compiled. The folder also gets
@@ -186,6 +190,7 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
+#[allow(clippy::too_many_arguments)]
 fn compile(
     dxc: &Path,
     from: &Path,
@@ -194,6 +199,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     unguarded: bool,
+    sum: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -205,6 +211,9 @@ fn compile(
     }
     if unguarded {
         command.arg("-DLEONIDA_HLSL_COMMITTED_GUARD=0");
+    }
+    if sum {
+        command.arg("-DLEONIDA_HLSL_SHADOW_MEAN=0");
     }
     let run = command
         .arg(from)
@@ -223,6 +232,13 @@ fn compile(
 /// the guard off, for `committed-unguarded/`.
 fn committed_guarded(source: &str) -> bool {
     source.lines().any(|line| line.trim() == "#ifndef LEONIDA_HLSL_COMMITTED_GUARD")
+}
+
+/// Whether a replacement source has the nine-value mean switch
+/// (`#ifndef LEONIDA_HLSL_SHADOW_MEAN`): it is compiled a second time with the
+/// plain sum, for `shadow-sum/`.
+fn shadow_mean(source: &str) -> bool {
+    source.lines().any(|line| line.trim() == "#ifndef LEONIDA_HLSL_SHADOW_MEAN")
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -294,7 +310,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, bool)> = Vec::new();
     let in_place = files.iter().map(|p| (p, &sources, &out));
     for (path, sources, out) in in_place.chain(raw_files.iter().map(|p| (p, &raw_sources, &raw_out))) {
         let (Some(name), Some(kind)) =
@@ -340,25 +356,37 @@ fn replacements() {
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let unguarded = committed_guarded(&source).then(|| out.join("committed-unguarded"));
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        let sum = shadow_mean(&source).then(|| out.join("shadow-sum"));
+        if unguarded.is_some() && sum.is_some() {
+            // One variant folder a source: the loader takes one or the other, never both.
+            failed.push(format!("{}: both the committed guard and the shadow mean switch", path.display()));
+            continue;
+        }
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, false),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, false)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, false)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, false)
         }))
-        .chain(unguarded.clone().map(|dir| (dir, uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain(unguarded.filter(|_| uses_layout).map(|dir| (dir.join("heap-2097152"), Some(2_097_152), "-O3", true)))
+        .chain(unguarded.clone().map(|dir| (dir, uses_layout.then_some(1_000_000), "-O3", true, false)))
+        .chain(
+            unguarded
+                .filter(|_| uses_layout)
+                .map(|dir| (dir.join("heap-2097152"), Some(2_097_152), "-O3", true, false)),
+        )
+        .chain(sum.clone().map(|dir| (dir, uses_layout.then_some(1_000_000), "-O3", false, true)))
+        .chain(sum.filter(|_| uses_layout).map(|dir| (dir.join("heap-2097152"), Some(2_097_152), "-O3", false, true)))
         .collect();
-        for (dir, heap_size, opt_flag, unguarded) in variants {
+        for (dir, heap_size, opt_flag, unguarded, sum) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, unguarded));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, unguarded, sum));
         }
     }
     if !jobs.is_empty() {
@@ -373,10 +401,11 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, unguarded)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, unguarded, sum)) = jobs.get(index)
+                        else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, unguarded) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, unguarded, sum) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

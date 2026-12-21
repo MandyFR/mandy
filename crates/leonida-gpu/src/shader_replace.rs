@@ -195,6 +195,10 @@ struct File {
     /// own `wide` beside it): the committed hit getters read as before the guard. Taken only
     /// when the variable turns the guard off ([`committed_guard`]).
     unguarded: Option<Box<File>>,
+    /// The same source compiled with `LEONIDA_HLSL_SHADOW_MEAN=0` (`shadow-sum/`, its own `wide`
+    /// beside it): the local shadow denoisers storing the plain nine-value sum as before. Taken
+    /// only when `LEONIDA_SHADOW_MEAN` turns the mean off ([`shadow_mean`]).
+    sum: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -235,6 +239,8 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             // Which build of the guarded sources is taken: the pipelines made from the other are not these.
             hash.update(&[u8::from(committed_guard())]);
+            // Likewise which build of the shadow denoisers: the mean or the plain sum.
+            hash.update(&[u8::from(shadow_mean())]);
         }
     }
     *hash.finalize().as_bytes()
@@ -258,6 +264,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "committed-unguarded",
         "committed-unguarded/heap-2097152",
+        "shadow-sum",
+        "shadow-sum/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -684,7 +692,36 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).map(pick_guard_variant).and_then(pick_heap_variant)
+    entry(hash, stage).map(pick_mean_variant).map(pick_guard_variant).and_then(pick_heap_variant)
+}
+
+/// Whether the local shadow denoisers (`b1eb5db361c10621`, `c07823591d4c66c0`, `#ifndef
+/// LEONIDA_HLSL_SHADOW_MEAN` in their sources) store the square root of the mean of the nine
+/// values they add where they add them, as every other lane stores its weighted mean: on unless
+/// `LEONIDA_SHADOW_MEAN` is `0`, `off` or `false`, which takes the build of those sources with the
+/// plain sum (`shadow-sum/`). In the atlas layout `round(63 sqrt(v)) << 2 | min(class, 3)` the
+/// root of the sum, up to 3, leaves the six value bits above 1, and the byte stored is not the
+/// visibility the tiled lighting then reads.
+pub fn shadow_mean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shadow_mean_from(std::env::var("LEONIDA_SHADOW_MEAN").ok().as_deref()))
+}
+
+fn shadow_mean_from(value: Option<&str>) -> bool {
+    committed_guard_from(value)
+}
+
+/// The build of `file` the mean's switch takes: its `shadow-sum/` one with the mean off and one
+/// beside it; else `file` (a source without the switch has none, the same either way).
+fn pick_mean_variant(file: &File) -> &File {
+    pick_mean_variant_for(file, shadow_mean())
+}
+
+fn pick_mean_variant_for(file: &File, mean: bool) -> &File {
+    match (&file.sum, mean) {
+        (Some(sum), false) => sum,
+        _ => file,
+    }
 }
 
 /// Whether the replacements read a ray query's committed hit getters only on a committed
@@ -1147,6 +1184,13 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                     .map(Box::new);
             file.unguarded = Some(Box::new(unguarded));
         }
+        let sum_dir = dir.join("shadow-sum");
+        if let Some(mut sum) = load_variant(&sum_dir.join(&fname), file, "shadow sum", refused) {
+            sum.wide =
+                load_variant(&sum_dir.join("heap-2097152").join(&fname), file, "shadow sum wide", refused)
+                    .map(Box::new);
+            file.sum = Some(Box::new(sum));
+        }
     }
 }
 
@@ -1364,6 +1408,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         unguarded: None,
+        sum: None,
     };
     Ok(((hash, stage), file))
 }
@@ -2275,6 +2320,73 @@ mod tests {
         for guard in [true, false] {
             assert_eq!(super::pick_guard_variant_for(without, guard).path, dir.path().join(plain));
         }
+    }
+
+    /// `LEONIDA_SHADOW_MEAN`: on unset and on any value but the off ones.
+    #[test]
+    fn the_shadow_mean_switch_is_on_unless_turned_off() {
+        for on in [None, Some("1"), Some("on"), Some(""), Some(" 2 ")] {
+            assert!(super::shadow_mean_from(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "False"] {
+            assert!(!super::shadow_mean_from(Some(off)), "{off:?}");
+        }
+    }
+
+    /// A program with a `shadow-sum/` build (and its wide one) takes it with the mean off, the
+    /// folder's own with it on; a program without one takes the folder's either way. Those files
+    /// count in the folder's identity, so a change of them makes the list again.
+    #[test]
+    fn the_shadow_sum_build_is_taken_only_with_the_mean_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = empty_compute();
+        let (switched, plain) = ("0000000000000003.compute.dxil", "0000000000000004.compute.dxil");
+        let sum = dir.path().join("shadow-sum");
+        std::fs::create_dir_all(sum.join("heap-2097152")).unwrap();
+        std::fs::create_dir_all(dir.path().join("heap-2097152")).unwrap();
+        for at in [dir.path(), &dir.path().join("heap-2097152")] {
+            std::fs::write(at.join(switched), &container).unwrap();
+            std::fs::write(at.join(plain), &container).unwrap();
+        }
+        std::fs::write(sum.join(switched), &container).unwrap();
+        let before = super::folder_identity(dir.path());
+        std::fs::write(sum.join("heap-2097152").join(switched), &container).unwrap();
+        assert_ne!(super::folder_identity(dir.path()), before, "a shadow-sum file counts in the identity");
+        let files = super::read(dir.path()).unwrap();
+        let get = |name: &str| &files[&(name.split('.').next().unwrap().to_owned(), "compute")];
+        let (with, without) = (get(switched), get(plain));
+        let on = super::pick_mean_variant_for(with, true);
+        let off = super::pick_mean_variant_for(with, false);
+        assert_eq!(on.path, dir.path().join(switched));
+        assert_eq!(off.path, sum.join(switched));
+        assert_eq!(off.wide.as_ref().unwrap().path, sum.join("heap-2097152").join(switched));
+        assert_eq!(on.wide.as_ref().unwrap().path, dir.path().join("heap-2097152").join(switched));
+        for mean in [true, false] {
+            assert_eq!(super::pick_mean_variant_for(without, mean).path, dir.path().join(plain));
+        }
+    }
+
+    /// The two local shadow denoisers have the mean switch, and divide the nine-value sum by
+    /// nine under it; no other source has it, nor both it and the committed guard.
+    #[test]
+    fn the_two_shadow_denoisers_store_the_mean_of_nine() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".hlsl") {
+                continue;
+            }
+            let source = std::fs::read_to_string(entry.path()).unwrap();
+            if source.lines().any(|l| l.trim() == "#ifndef LEONIDA_HLSL_SHADOW_MEAN") {
+                assert!(!source.lines().any(|l| l.trim() == "#ifndef LEONIDA_HLSL_COMMITTED_GUARD"), "{name}");
+                assert!(source.contains("#if LEONIDA_HLSL_SHADOW_MEAN"), "{name}");
+                assert_eq!(source.matches("* (1.0f / 9.0f);").count(), 1, "{name}");
+                found.push(name.split('.').next().unwrap().to_owned());
+            }
+        }
+        found.sort_unstable();
+        assert_eq!(found, ["b1eb5db361c10621", "c07823591d4c66c0"]);
     }
 
     #[test]
