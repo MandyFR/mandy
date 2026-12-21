@@ -41,6 +41,10 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(super) depth_format: DXGI_FORMAT,
     pub(super) samples: DXGI_SAMPLE_DESC,
+    /// The depth bias the title's stream asks for, in steps of its own depth format.
+    pub(super) title_bias: i32,
+    /// The title's own depth format, before [`crate::resource::pc_format`].
+    pub(super) title_depth: u32,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -101,8 +105,33 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            title_bias: 0,
+            title_depth: 0,
         }
     }
+}
+
+/// The console's 16-bit depth with stencil, hosted with 24 bits of depth.
+const DEPTH_16_STENCIL: u32 = 118;
+
+/// The depth bias the host needs for `bias` steps of the title's depth format `title`. A step of a
+/// UNORM depth buffer is its smallest one, so a step of 16 bits is 256 steps of the 24 bits that
+/// stand in for it: left as it is, the title's bias would be 256 times too weak and its shadow maps
+/// would shadow the very surfaces that cast into them. The slope-scaled bias and the clamp are not
+/// counted in steps, and stay as they are.
+fn host_bias(title: u32, bias: i32, scaled: bool) -> i32 {
+    if scaled && title == DEPTH_16_STENCIL { bias.saturating_mul(1 << 8) } else { bias }
+}
+
+/// Whether [`host_bias`] rescales (`LEONIDA_DEPTH16_BIAS`, on; `0` leaves the title's number).
+fn depth16_bias() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_DEPTH16_BIAS");
+        let source = crate::perf_flags::source(set);
+        tracing::info!(on, source, "pipelines: 16-bit depth bias in 24-bit steps (LEONIDA_DEPTH16_BIAS)");
+        on
+    })
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -165,6 +194,16 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Sets the host's depth bias from what the stream gave so far: its rasterizer state and its
+    /// depth format come in either order.
+    fn set_bias(&mut self) {
+        self.rasterizer.DepthBias = if self.title_bias == 0 {
+            0
+        } else {
+            host_bias(self.title_depth, self.title_bias, depth16_bias())
+        };
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -186,7 +225,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.set_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -249,6 +292,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.title_depth = f;
+                    self.set_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
