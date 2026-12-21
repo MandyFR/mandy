@@ -464,6 +464,15 @@ fn local_lan_wire_addr(local_port: u16) -> WireAddr {
     }
 }
 
+/// How far from its last known place a moving vehicle's driver may be for a packet that has them
+/// on foot to be a slip (the engine holds one for [`DRIVER_EXIT_JITTER_GRACE_MS`]): the 2.5 m from
+/// a vehicle's middle to its driver, and the way the vehicle itself went since. Without that way a
+/// helicopter at 40 m/s, whose packets come every 66 ms from 150 m on, was 2.6 m further by the
+/// next one, and its pilot was put out of it in the air and back in.
+fn driver_blip_reach_m(speed_mps: f32) -> f32 {
+    2.5 + speed_mps.clamp(0.0, 120.0) * (DRIVER_EXIT_JITTER_GRACE_MS as f32 / 1000.0)
+}
+
 #[cfg(test)]
 mod leonida_rx_tests {
     use super::*;
@@ -619,6 +628,69 @@ mod leonida_rx_tests {
             tx_stamp_ms: 1_000 + u32::from(seq) * 33,
             ..Default::default()
         }
+    }
+
+    /// The guest at the controls of a helicopter at 40 m/s, two of their packets 66 ms apart.
+    fn pilot_at(seq: u16, ahead: f32) -> CoopPacket {
+        let at = guest_at(PKT_STATE, seq, ahead);
+        CoopPacket {
+            flags: FLAG_IN_VEHICLE,
+            action_flags: ACT_IN_VEH,
+            seat_idx: 0,
+            veh_model: 0xDEAD_BEEF,
+            veh_pos: [at.pos[0] - 1.8, at.pos[1], at.pos[2]],
+            veh_pitch_deg: -15.0,
+            vel: [40.0, 0.0, 0.0],
+            tx_stamp_ms: 1_000 + u32::from(seq) * 66,
+            ..at
+        }
+    }
+
+    #[test]
+    fn one_packet_on_foot_does_not_put_a_pilot_out_in_the_air() {
+        const PILOT: u64 = 0x7_1111_0000;
+        const HELICOPTER: u64 = 0x7_8888_0000;
+        let hosted = Hosted::start();
+        let guest = guest_socket();
+        hosted.hear(&guest, &pilot_at(1, 0.0).encode());
+        hosted.hear(&guest, &pilot_at(2, 2.64).encode());
+        set_peer_synced_state(GUEST, PILOT, HELICOPTER, 0xDEAD_BEEF, 0);
+
+        // The seat not read for a moment: where the pilot is, on foot, 2.64 m further on.
+        let slip = |seq, ahead| CoopPacket {
+            tx_stamp_ms: 1_000 + u32::from(seq) * 66,
+            ..guest_at(PKT_STATE, seq, ahead)
+        };
+        let held = hosted.hear(&guest, &slip(3, 5.28).encode());
+        let p = &held.peers[0];
+        assert!(p.in_vehicle && p.spawned_veh_ptr == HELICOPTER && p.parked_veh_ptr == 0);
+        let last = COOP_RUNTIME.lock().unwrap().peers[0].last_veh_pitch_deg;
+        assert!((last + 15.0).abs() < 0.1, "the helicopter keeps its own pose, not {last}");
+        let after = hosted.hear(&guest, &pilot_at(4, 7.92).encode());
+        assert!(after.peers[0].in_vehicle && after.peers[0].spawned_veh_ptr == HELICOPTER);
+
+        // Out for good: too far behind to be at the controls.
+        let out = hosted.hear(&guest, &slip(5, -10.0).encode());
+        let p = &out.peers[0];
+        assert!(!p.in_vehicle && p.spawned_veh_ptr == 0 && p.parked_veh_ptr == HELICOPTER);
+    }
+
+    #[test]
+    fn a_slip_reaches_as_far_as_the_vehicle_went_and_no_further() {
+        assert_eq!(driver_blip_reach_m(0.0), 2.5);
+        assert!((driver_blip_reach_m(40.0) - 9.7).abs() < 0.01);
+        assert!(driver_blip_reach_m(1e9) < 25.0);
+    }
+
+    #[test]
+    fn a_vehicle_is_not_claimed_by_another_when_only_its_own_player_has_it() {
+        const STAND_IN: u64 = 0x7_9999_0000;
+        let hosted = Hosted::start();
+        hosted.hear(&guest_socket(), &pilot_at(1, 0.0).encode());
+        set_peer_synced_state(GUEST, 0, STAND_IN, 0xCAFE, 0);
+        assert!(is_veh_ptr_claimed_by_any_peer(STAND_IN));
+        assert!(!is_veh_ptr_claimed_by_other(STAND_IN, GUEST));
+        assert!(is_veh_ptr_claimed_by_other(STAND_IN, STRANGER));
     }
 
     /// The host as an address that does not answer sees it, then as one that does.
