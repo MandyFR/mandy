@@ -21,6 +21,8 @@ coop-standalone = ["coop"]
 [dependencies]
 anyhow.workspace = true
 tracing.workspace = true
+# Changing the title's code while it runs.
+leonida-loader.workspace = true
 menyoo-mp-proto = { package = "leonida-mp", path = "../leonida-mp" }
 menyoo-relay = { package = "leonida-mp-relay", path = "../leonida-mp-relay" }
 windows-sys = { workspace = true, features = [

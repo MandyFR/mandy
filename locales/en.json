@@ -307,6 +307,7 @@
         "online.done.copied": "Copied: {0}",
         "online.done.left": "You left the session.",
         "online.done.ended": "The session has ended.",
+        "online.partly": "Some things will not be shared in this session: part of the game could not be connected. The rest works.",
         "online.err.off": "Online play is turned off (LEONIDA_ONLINE=0).",
         "online.err.already": "You are already in a session.",
         "online.err.broken": "Online play failed: it stays off until you restart the game.",

@@ -191,6 +191,7 @@ pub(super) fn notes(row: Row) -> Vec<(String, Tone)> {
     if !note.is_empty() {
         out.push((note, Tone::Info));
     }
+    out.extend(online::left_out().into_iter().map(|said| (said, Tone::Warn)));
     out.extend(online::chat().into_iter().map(|said| (said.replace('\t', " "), Tone::Info)));
     out
 }
@@ -881,7 +882,7 @@ mod tests {
             }
         }
         let words = "hud.joined hud.left hud.you hud.more hud.key hud.write section.screen \
-            warning tab section.play section.session section.players do.host do.join do.write do.leave do.copy player.vehicle player.foot shows.code shows.direct \
+            warning partly tab section.play section.session section.players do.host do.join do.write do.leave do.copy player.vehicle player.foot shows.code shows.direct \
             shows.join save again typing done.copied done.left done.ended status.off status.connecting status.alone \
             status.waiting status.players status.code err.off err.already err.broken err.no_game err.build err.hook err.saves \
             err.no_room err.full err.password err.no_answer err.other err.copy err.join_text err.not_said";

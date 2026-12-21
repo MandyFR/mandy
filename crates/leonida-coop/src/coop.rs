@@ -1934,6 +1934,8 @@ struct CoopRuntime {
     loopback: Option<LoopbackHandle>,
     /// Leonida: what each player sent this second (`leonida_rx.rs`).
     rx_budgets: Vec<RxBudget>,
+    /// Leonida: the addresses that answered a direct host (`leonida_rx.rs`).
+    proven: Vec<ProvenAddr>,
 }
 
 impl CoopRuntime {
@@ -2149,6 +2151,7 @@ impl CoopRuntime {
             rx_obj_reasm_chunks: Vec::new(),
             loopback: None,
             rx_budgets: Vec::new(),
+            proven: Vec::new(),
         }
     }
 }
@@ -12400,6 +12403,7 @@ fn bind_dual_stack_udp(
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.peers.clear();
     rt.rx_budgets.clear();
+    rt.proven.clear();
     rt.seq = 0;
     rt.story_seq = 0;
     rt.party_seq = 0;
@@ -17075,6 +17079,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let mut relay_removed_peers: Vec<(u32, bool)> = Vec::new();
     let mut host_migrated: Option<(RoomCode, u32, u32)> = None;
     let mut direct_ping_replies: Vec<(SocketAddr, u32, u64)> = Vec::new();
+    let mut address_proofs: Vec<(SocketAddr, u32, u64)> = Vec::new();
     let mut rejoined_room: Option<u32> = None;
     let mut need_late_join_bag_push = false;
     let mut late_join_party_targets: Vec<(u32, Option<SocketAddr>)> = Vec::new();
@@ -17257,6 +17262,14 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     let sample = now_ms.saturating_sub(client_ms).min(9999) as u32;
                                     rtt_samples.push(sample);
                                 }
+                                // Leonida: an address answers what a direct host asked it.
+                                RelayMessage::Pong { nonce, client_ms }
+                                    if is_direct_host(&rt) =>
+                                {
+                                    if address_proofs.len() < 64 {
+                                        address_proofs.push((src, nonce, client_ms));
+                                    }
+                                }
                                 RelayMessage::PeerRemoved {
                                     peer_id, banned, ..
                                 } if from_expected_ctrl => {
@@ -17364,6 +17377,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     for (ping_src, nonce, client_ms) in direct_ping_replies {
         let pong = RelayMessage::Pong { nonce, client_ms }.encode();
         let _ = send_udp_locked(&rt, &pong, ping_src);
+    }
+    for (src, nonce, client_ms) in address_proofs {
+        take_address_proof(&mut rt.proven, src, (nonce, client_ms), now_ms);
     }
     if let Some((mig_rc, new_host_id, prev_host_id)) = host_migrated
         && (mig_rc == rt.room_code || rt.room_code.is_zero() || mig_rc.is_zero())
@@ -17686,9 +17702,13 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             continue;
         }
         // Leonida: from whom, and how much (`leonida_rx.rs`).
-        if (!via_relay && !direct_sender_ok(&rt, src, &packet))
-            || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms)
-        {
+        if !via_relay && !direct_sender_ok(&rt, src, &packet, now_ms) {
+            if let Some(ask) = address_challenge(&rt, src, &packet, now_ms) {
+                let _ = send_udp_locked(&rt, &ask, src);
+            }
+            continue;
+        }
+        if !blast_ok(&rt, &packet) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
             continue;
         }
         match packet {

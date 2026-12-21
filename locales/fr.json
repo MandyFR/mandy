@@ -310,6 +310,7 @@
         "online.done.copied": "Copié : {0}",
         "online.done.left": "Tu as quitté la partie.",
         "online.done.ended": "La partie est terminée.",
+        "online.partly": "Certaines choses ne seront pas partagées dans cette partie : une partie du jeu n'a pas pu être reliée. Le reste fonctionne.",
         "online.err.off": "Le jeu en ligne est coupé (LEONIDA_ONLINE=0).",
         "online.err.already": "Tu es déjà dans une partie.",
         "online.err.broken": "Le jeu en ligne a planté : il reste coupé jusqu'au redémarrage du jeu.",

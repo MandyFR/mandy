@@ -70,6 +70,7 @@ impl Sampler {
         let mut context = Aligned(unsafe { std::mem::zeroed() });
         context.0.ContextFlags = CONTEXT_FULL_AMD64;
         let mut read = 0usize;
+        let _alone = crate::live_patch::one_at_a_time();
         // SAFETY: suspends, reads and resumes another thread of this process
         // (the caller's is never its own: it would not come back); nothing in
         // between allocates or takes a lock. The stack is read through the

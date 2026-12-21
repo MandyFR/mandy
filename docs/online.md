@@ -60,6 +60,28 @@ moves you next to the host, and what you spend, lose or do counts. So before eac
 `online\saves-<date>` beside `settings.ini` (the five newest copies are kept). To go back: close the game, and put the
 content of that folder in place of the `saves` folder beside `settings.ini`.
 
-What the original engine allows and is refused here (`crates/leonida-coop/src/guard.rs`): a host or server setting
-your money or wanted level, giving effects, placing props or vehicles by command, pulling you across the map, and its
-story mode, which ends the guests' own missions. Missions are not played together.
+Of what a host, a player or a server sends, only what is named in `crates/leonida-coop/src/guard.rs` reaches the
+game: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather
+(given back to the game when the session ends). Everything else the original engine does is left out: a host or
+server setting your money or wanted level, giving effects, placing props or vehicles by command, pulling you across
+the map, fading your screen or holding your camera, opening or locking doors, and its story mode, which ends the
+guests' own missions. Joining still takes you next to the host, once. Missions are not played together.
+
+## What a stranger can do
+
+- **To a direct host.** Anyone may knock at the port. An address that has not shown it is real gets one question
+  (20 bytes for the 160 it sent) and nothing else: no place in the session, nobody's position. The question is the
+  relay protocol's Ping, which Menyoo DX12 4.3.2 and the engines made from it send back by themselves, so their
+  players join as before; a client that does not answer it cannot join. A PC that runs such an engine answers for its
+  own address, so this does not stop someone who targets one of them.
+- **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second.
+- **On your network.** In a session with a code, a private address speaks for a player only when that player is on
+  the same network as you.
+- Nothing is encrypted or signed: someone on the path between two players can still read and forge.
+
+## The game's code
+
+The engine changes the game's code at a few places while it runs, each only if the bytes there are the expected
+ones and can be moved, in one exchange or with the game's other threads stopped for a moment
+(`crates/leonida-loader/src/live_patch.rs`). A place that does not fit is left alone, named once in the log, and the
+tab says that some things will not be shared.

@@ -193,6 +193,11 @@ impl Player {
     }
 
     fn take(&mut self, bytes: &[u8], now: Instant) {
+        // As the game does, whoever asks: a direct host lets nobody in who does not answer.
+        if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
+            self.send(&RelayMessage::Pong { nonce, client_ms }.encode());
+            return;
+        }
         if let Some(RelayMessage::Pong { client_ms, .. }) = RelayMessage::decode(bytes) {
             self.received += 1;
             self.last_rx = Some(now);

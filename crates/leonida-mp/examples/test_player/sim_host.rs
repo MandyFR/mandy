@@ -92,6 +92,8 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool) -> Vec<Guest> {
     let start = Instant::now();
     let mut guests: Vec<Guest> = Vec::new();
     let mut gone: Vec<Guest> = Vec::new();
+    // The addresses that sent back the question's numbers.
+    let mut proven: Vec<SocketAddr> = Vec::new();
     let mut seq = 0u16;
     let mut next_state = start;
     let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
@@ -116,9 +118,22 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool) -> Vec<Guest> {
                 }
                 continue;
             }
+            // As the game's direct host: an address answers before it is let in or sent anything.
+            let (nonce, client_ms) = question(src);
+            if let Some(RelayMessage::Pong { nonce: n, client_ms: ms }) = RelayMessage::decode(bytes)
+            {
+                if (n, ms) == (nonce, client_ms) && !proven.contains(&src) {
+                    proven.push(src);
+                }
+                continue;
+            }
             let Some(packet) = MycpPacket::decode(bytes) else {
                 continue;
             };
+            if !proven.contains(&src) {
+                let _ = sock.send_to(&RelayMessage::Ping { nonce, client_ms }.encode(), src);
+                continue;
+            }
             match packet {
                 MycpPacket::State(s) if s.peer_id == 0 || s.peer_id == HOST_ID => {}
                 MycpPacket::State(s) if s.kind == PKT_BYE => {
@@ -202,6 +217,14 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool) -> Vec<Guest> {
     }
     gone.append(&mut guests);
     gone
+}
+
+/// What `src` has to send back.
+fn question(src: SocketAddr) -> (u32, u64) {
+    (
+        0x5EED_0000 | u32::from(src.port()),
+        !u64::from(src.port()),
+    )
 }
 
 /// Sends a packet to every player but the one it comes from.

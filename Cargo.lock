@@ -343,6 +343,7 @@ name = "leonida-coop"
 version = "2.1.0"
 dependencies = [
  "anyhow",
+ "leonida-loader",
  "leonida-mp",
  "leonida-mp-relay",
  "tempfile",

@@ -310,6 +310,7 @@
         "online.done.copied": "已复制：{0}",
         "online.done.left": "你已离开会话。",
         "online.done.ended": "会话已结束。",
+        "online.partly": "本次会话中有些内容不会共享：游戏的一部分无法连接。其余部分正常。",
         "online.err.off": "联机功能已关闭（LEONIDA_ONLINE=0）。",
         "online.err.already": "你已经在会话中。",
         "online.err.broken": "联机功能出错：在重新启动游戏之前保持关闭。",
