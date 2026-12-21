@@ -91,9 +91,10 @@ describe('the rows', () => {
       expect(new Set(ids).size).toBe(ids.length)
     }
   })
-  test('language, UI size and theme are app rows', () => {
+  test('language, minimize while playing, UI size and theme are app rows', () => {
     const app = rowsOf('paths').filter((r) => r.source.kind === 'app')
-    expect(app.map((r) => r.source.key)).toEqual(['language', 'uiSize', 'theme'])
+    expect(app.map((r) => r.source.key)).toEqual(['language', 'minimizeWhilePlaying', 'uiSize', 'theme'])
+    expect(app.find((r) => r.source.key === 'minimizeWhilePlaying')!.control).toBe('switch')
     expect(app.find((r) => r.source.key === 'theme')!.control).toBe('themes')
   })
   test('Display mode and HDR are segmented launch rows of Graphics › Display, after the preset, the game’s default first', () => {

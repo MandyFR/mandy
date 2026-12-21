@@ -322,6 +322,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
 
   const window: WindowControls = {
     minimize: () => Promise.resolve(),
+    restore: () => Promise.resolve(),
     toggleMaximize: () => Promise.resolve(),
     close: () => Promise.resolve(),
     startDragging: () => Promise.resolve(),

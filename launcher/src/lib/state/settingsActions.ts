@@ -40,6 +40,7 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
     case 'app':
       if (source.key === 'language') stores.settings.setLanguage(String(input) as '' | Lang)
       else if (source.key === 'theme') stores.settings.setTheme(String(input) as ThemeId)
+      else if (source.key === 'minimizeWhilePlaying') stores.playWindow.set(input === true || input === 'true')
       else stores.uiScale.set(input === 'auto' ? 'auto' : Number(input) / 100)
       return
     case 'path':

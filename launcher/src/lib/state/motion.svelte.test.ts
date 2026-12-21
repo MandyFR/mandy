@@ -596,6 +596,7 @@ describe('createMotionEnv', () => {
   test('reads the page and the window it is given', async () => {
     const win = {
       minimize: vi.fn(),
+      restore: vi.fn(),
       toggleMaximize: vi.fn(),
       close: vi.fn(),
       startDragging: vi.fn(),
@@ -632,6 +633,7 @@ describe('createMotionEnv', () => {
   /** A Tauri window that answers `focused` and never sends a focus event. */
   const quietWindow = (focused: boolean) => ({
     minimize: vi.fn(),
+    restore: vi.fn(),
     toggleMaximize: vi.fn(),
     close: vi.fn(),
     startDragging: vi.fn(),
@@ -676,6 +678,7 @@ describe('createMotionEnv', () => {
     const focusHandlers = new Set<(focused: boolean) => void>()
     const win = {
       minimize: vi.fn(),
+      restore: vi.fn(),
       toggleMaximize: vi.fn(),
       close: vi.fn(),
       startDragging: vi.fn(),

@@ -43,7 +43,12 @@
     values: settings.values,
     definitions: settings.definitions,
     defaultLaunch: settings.defaultLaunch,
-    app: { language: settings.config.language, theme: settings.theme, uiSize: uiScale.setting },
+    app: {
+      language: settings.config.language,
+      theme: settings.theme,
+      uiSize: uiScale.setting,
+      minimizeWhilePlaying: stores.playWindow.on,
+    },
   })
 
   const counts = $derived(

@@ -1134,6 +1134,8 @@
   "settings.paths.language.option.fr": "Français",
   "settings.paths.language.option.pt": "Português",
   "settings.paths.language.option.ru": "Русский",
+  "settings.paths.minimizeWhilePlaying.hint": "Il revient au premier plan dès que le jeu se ferme, même après un plantage.",
+  "settings.paths.minimizeWhilePlaying.label": "Réduire le launcher pendant la partie",
   "settings.paths.nvProfile.hint": "Taille du cache de shaders et threads pour le jeu",
   "settings.paths.nvProfile.label": "Profil du pilote NVIDIA",
   "settings.paths.nvProfile.not_nvidia": "Réservé aux cartes graphiques NVIDIA",

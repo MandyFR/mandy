@@ -1387,10 +1387,7 @@ impl Runner {
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
         let output_logs = logs.clone();
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("launcher.log"))?;
+        let log = open_launcher_log(&logs)?;
         let mut output = Output {
             app,
             log,
@@ -1791,8 +1788,47 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     message
 }
 
+/// `launcher.log` past this size is moved aside before a run appends to it.
+const LAUNCHER_LOG_MAX: u64 = 5 << 20;
+
+/// `launcher.log` in `logs`, opened to append. A log past [`LAUNCHER_LOG_MAX`] is first renamed to
+/// `launcher.log.1` (replacing the one before), so the file never grows without end over months of play; a failed
+/// rename keeps appending to the long file rather than stopping the run.
+fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
+    let path = logs.join("launcher.log");
+    if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > LAUNCHER_LOG_MAX) {
+        let older = logs.join("launcher.log.1");
+        if older.is_file() {
+            let _ = fs::remove_file(&older);
+        }
+        let _ = fs::rename(&path, &older);
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launcher_log_moves_aside_past_its_limit() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("mandy-launcher-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("launcher.log");
+        // Small: kept, appended to.
+        std::fs::write(&log, "first\n").unwrap();
+        super::open_launcher_log(&dir).unwrap().write_all(b"second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "first\nsecond\n");
+        assert!(!dir.join("launcher.log.1").exists());
+        // Past the limit: moved to launcher.log.1 (an older .1 replaced), a fresh file started.
+        std::fs::write(dir.join("launcher.log.1"), "oldest").unwrap();
+        std::fs::write(&log, vec![b'x'; (super::LAUNCHER_LOG_MAX + 1) as usize]).unwrap();
+        super::open_launcher_log(&dir).unwrap().write_all(b"new run\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "new run\n");
+        assert_eq!(std::fs::metadata(dir.join("launcher.log.1")).unwrap().len(), super::LAUNCHER_LOG_MAX + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

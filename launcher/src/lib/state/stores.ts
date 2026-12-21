@@ -11,6 +11,7 @@ import { NoticeStore } from './notices.svelte'
 import type { Notify } from './notify'
 import { playScreen, type PlayScreen } from './playScreen'
 import { shownRun } from './playView'
+import { PlayWindow } from './playWindow.svelte'
 import { PrepareStore } from './prepare.svelte'
 import { RecommendStore } from './recommend.svelte'
 import { RunStore } from './run.svelte'
@@ -49,6 +50,8 @@ export interface Stores {
   dialogs: Dialogs
   /** The interface size the player chose (`auto` fits the window). */
   uiScale: UiScale
+  /** Minimise the launcher while the game runs (the player's choice, off by default). */
+  playWindow: PlayWindow
   /** Seconds since the game started playing; null when it is not playing or the window is not seen. */
   session: SessionClock
   /** A profile run (the NVIDIA profile) is active: the run store does not follow those, the update and runtimes wait for them. */
@@ -99,6 +102,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     settings,
     runActive: () => run.active || profileActive.current,
   })
+  const playWindow = new PlayWindow(backend.window)
   const run: RunStore = new RunStore({
     commands,
     events,
@@ -109,7 +113,9 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     runtimesBusy: () => runtimes.busy,
     notify,
     beforeStart: () => settings.flush(),
+    onPlaying: () => playWindow.playing(),
     onEnded: () => {
+      playWindow.ended()
       void prepare.refresh()
       void stats.refresh()
       void setup.refresh()
@@ -185,6 +191,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     commands,
     dialogs,
     uiScale: new UiScale(),
+    playWindow,
     session,
     profileActive,
     window: backend.window,

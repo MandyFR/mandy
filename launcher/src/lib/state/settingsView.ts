@@ -17,7 +17,7 @@ export interface RowContext {
   definitions: readonly Definition[]
   /** The launch options the launcher starts with: a row differs from them when it is "changed". */
   defaultLaunch: LaunchOptions
-  app: { language: string; theme: ThemeId; uiSize: number | 'auto' }
+  app: { language: string; theme: ThemeId; uiSize: number | 'auto'; minimizeWhilePlaying?: boolean }
 }
 
 export interface RowState {
@@ -67,6 +67,10 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
     case 'app': {
       if (source.key === 'language') return { value: ctx.app.language, isDefault: ctx.app.language === '' }
       if (source.key === 'theme') return { value: ctx.app.theme, isDefault: ctx.app.theme === 'sunset' }
+      if (source.key === 'minimizeWhilePlaying') {
+        const on = ctx.app.minimizeWhilePlaying === true
+        return { value: on, isDefault: !on }
+      }
       return { value: uiSizeOption(ctx.app.uiSize), isDefault: ctx.app.uiSize === 'auto' }
     }
     case 'path':
