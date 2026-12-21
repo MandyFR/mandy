@@ -10,7 +10,8 @@
 //! change of its content, into an upload buffer of its own, and each
 //! present while it shows copies that buffer into the back buffer
 //! (`CopyTextureRegion`), on either path a picture reaches the swap chain
-//! by (`Host::present`, and frame generation's own presents). With none
+//! by (`Host::present`, and frame generation's own presents). Over them all
+//! come the small pictures of an online session ([`sprites`]). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
@@ -19,6 +20,7 @@ pub(crate) mod frametime;
 pub(crate) mod panel;
 pub mod perf;
 pub(crate) mod pill;
+pub mod sprites;
 pub(crate) mod trainer;
 
 use std::sync::Mutex;
@@ -96,7 +98,13 @@ fn put_content(place: Place, panel: Content) {
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    say_shown();
+}
+
+/// [`SHOWN`] as the places and the sprites are now; [`CHANGING`] is held.
+fn say_shown() {
+    let any = SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)) || sprites::shown();
+    SHOWN.store(any, Ordering::Release);
 }
 
 /// Shows an interactive picture in the middle. Rendering alone does not publish input.
@@ -409,8 +417,8 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; float opacity; };
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -440,6 +448,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         float3 q = pow(saturate(c.rgb), PQ_M1);
         c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
     }
+    c.a *= opacity;
     return c;
 }
 "#;
@@ -543,45 +552,68 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         at: (u32, u32),
         size: (u32, u32),
     ) -> bool {
-        if !takes(format) || at.0 >= width || at.1 >= height {
+        draw_all(host, list, back, format, (width, height), &[Quad { picture, pitch, at, size, opacity: 1.0 }])
+    }
+
+    /// A picture to lay over the frame: its RGBA rows, `pitch` bytes apart, its size and place,
+    /// and how solid it is as a whole (0 to 1).
+    pub(super) struct Quad<'a> {
+        pub(super) picture: &'a ID3D12Resource,
+        pub(super) pitch: u32,
+        pub(super) at: (u32, u32),
+        pub(super) size: (u32, u32),
+        pub(super) opacity: f32,
+    }
+
+    /// [`draw`] for several pictures, the later ones over the earlier: the back buffer is made a
+    /// target once for them all. Those past its edges are left out.
+    pub(super) fn draw_all(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        quads: &[Quad<'_>],
+    ) -> bool {
+        if !takes(format) {
+            return false;
+        }
+        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        let white = crate::hdr::paper_white().to_bits();
+        let quads: Vec<(&ID3D12Resource, [u32; 9])> = quads
+            .iter()
+            .filter(|q| q.at.0 < width && q.at.1 < height)
+            .map(|q| {
+                let (w, h) = (q.size.0.max(1), q.size.1.max(1));
+                let opacity = q.opacity.clamp(0.0, 1.0).to_bits();
+                (q.picture, [q.at.0, q.at.1, q.pitch, linear, w, h, pq, white, opacity])
+            })
+            .collect();
+        if quads.is_empty() {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
         let Some(pipeline) = pipeline(&host.device, pass, format) else { return false };
         let rtv = host.rtv(0, Some(back), None);
-        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
-        record_draw(list, back, picture, rtv, pass, &pipeline, (width, height), words);
+        record_draw(list, back, rtv, pass, &pipeline, (width, height), &quads);
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_draw(
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
-        picture: &ID3D12Resource,
         rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
         pass: &Pass,
         pipeline: &ID3D12PipelineState,
         (width, height): (u32, u32),
-        words: [u32; 8],
+        quads: &[(&ID3D12Resource, [u32; 9])],
     ) {
-        let at = (words[0], words[1]);
-        let size = (words[4], words[5]);
-        let rect = RECT {
-            left: at.0 as i32,
-            top: at.1 as i32,
-            right: (at.0 + size.0).min(width) as i32,
-            bottom: (at.1 + size.1).min(height) as i32,
-        };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(pipeline);
-            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: 0.0,
@@ -591,9 +623,19 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]);
-            list.RSSetScissorRects(&[rect]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-            list.DrawInstanced(3, 1, 0, 0);
+            for (picture, words) in quads {
+                let (at, size) = ((words[0], words[1]), (words[4], words[5]));
+                list.RSSetScissorRects(&[RECT {
+                    left: at.0 as i32,
+                    top: at.1 as i32,
+                    right: (at.0 + size.0).min(width) as i32,
+                    bottom: (at.1 + size.1).min(height) as i32,
+                }]);
+                list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+                list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+                list.DrawInstanced(3, 1, 0, 0);
+            }
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
     }
@@ -612,8 +654,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     ) -> (ID3D12RootSignature, ID3D12PipelineState) {
         let pass = make_pass(device).expect("compile the production overlay blend shader");
         let pso = pipeline(device, &pass, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-        let words = [at.0, at.1, size.0 * 4, 0, size.0, size.1, 0, 0];
-        record_draw(list, back, upload, rtv, &pass, &pso, output, words);
+        let words = [at.0, at.1, size.0 * 4, 0, size.0, size.1, 0, 0, 1f32.to_bits()];
+        record_draw(list, back, rtv, &pass, &pso, output, &[(upload, words)]);
         (pass.root, pso)
     }
 }
@@ -684,6 +726,9 @@ mod copy {
                     recorded.ack = ack;
                 }
             }
+        }
+        if super::sprites::shown() {
+            recorded.keep.extend(super::sprites::record(host, list, back, format, (width, height)));
         }
         (!recorded.keep.is_empty()).then_some(recorded)
     }
