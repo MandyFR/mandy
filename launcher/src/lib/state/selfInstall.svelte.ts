@@ -2,6 +2,7 @@ import type { Commands, Dialogs, Events } from '../backend'
 import type { SelfInstallDrive, SelfInstallFallback, SelfInstallStatus, UpdateProgress } from '../backend/types'
 import { t } from '../i18n/index.svelte'
 import { messageOf } from '../util'
+import { releaseError } from './releaseError'
 import type { Notify } from './notify'
 
 const INSTALLED: SelfInstallStatus = { state: 'installed', mode: null, defaultDir: '', currentDir: '' }
@@ -134,7 +135,7 @@ export class SelfInstallStore {
       })
       await this.#commands.selfInstall(this.target)
     } catch (error) {
-      this.error = messageOf(error)
+      this.error = releaseError(error)
       this.installing = false
       this.progress = null
       this.fallback = null

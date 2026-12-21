@@ -11,7 +11,7 @@ Standard library only, Python 3.8 or newer. Mandy 1.5's frozen Python has tkinte
 import os
 import sys
 
-RELEASES_URL = "https://clearfieldswimming.com/leonida/mandy/releases/latest"
+RELEASES_URL = "https://github.com/MandyFR/mandy/releases/latest"
 
 ENGLISH = ("Mandy 2 is out: the new launcher replaces this one. Download Mandy.exe from the releases page and run it. "
            "Your saves are not moved automatically: use Import saves in the new launcher.")

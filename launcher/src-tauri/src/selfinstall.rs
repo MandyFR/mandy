@@ -7,12 +7,11 @@
 //! - **Copy**: `leonida.exe` is beside `mandy-launcher.exe` (the zip was unpacked): the release files beside it, the
 //!   names [`allowed_release_entry`] takes and nothing else, are copied and checked (size and SHA-256 of each copy).
 //! - **Download**: the standalone exe, without `leonida.exe` beside it: the release of this launcher's own version
-//!   (tag `v{CURRENT_VERSION}`) is downloaded from Mandy's Forgejo, checked against SHA256SUMS.txt and unpacked with
-//!   the updater's checks. When that release is gone (or lacks its files), the latest release is installed instead,
-//!   with the same checks, and the box says so. When the Forgejo cannot be reached at all (no connection, a timeout,
-//!   an HTTP 5xx), the same is done on Mandy's GitHub repository, with the same checks (`updater::Source`). Whichever
-//!   host chose the release, its zip is downloaded from GitHub's release of the same tag first and from the Forgejo's
-//!   second (`updater::FILE_SOURCES`), checked against the SHA256SUMS.txt of the host that chose it.
+//!   (tag `v{CURRENT_VERSION}`) is downloaded, checked against SHA256SUMS.txt and unpacked with the updater's checks.
+//!   When that release is gone (or lacks its files), the latest release is installed instead, with the same checks, and
+//!   the box says so. Mandy's GitHub repository is the one source for versions and checksums (`updater::GITHUB_REPO`):
+//!   when it cannot be reached nothing is installed, and the box says why. The zip alone may come from the mirror when
+//!   GitHub does not give it, checked against GitHub's SHA256SUMS.txt (`updater::download_verified_zip_with`).
 //!
 //! The installed launcher then removes, as best it can, what was left behind: the copied release files of the old
 //! folder (each one only when the installed copy is the same bytes), and the folder only once empty; or the standalone
@@ -33,7 +32,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::updater::{self, Fallback, Fetch, Progress, Source, UpdateInfo, allowed_release_entry};
+use crate::updater::{self, Fallback, Fetch, Progress, UpdateInfo, allowed_release_entry};
 
 /// The install folder's name: `<chosen folder>\Mandy`.
 pub const FOLDER_NAME: &str = "Mandy";
@@ -476,36 +475,17 @@ fn has_release_files(info: &UpdateInfo) -> bool {
     info.asset_url.is_some() && info.checksums_url.is_some()
 }
 
-/// The release the standalone exe of `version` installs from Mandy's Forgejo: the one of its own tag (`v{version}`),
-/// or, when that release is gone (HTTP 404) or lacks mandy-win64.zip or SHA256SUMS.txt, the latest release, as long as
-/// it is not older than `version` (the same version or a newer one: never a downgrade). A
-/// connection that fails is not a missing release: the latest is not asked for, and a release of another tag at its
-/// own tag's address is an error. Only when the Forgejo cannot be reached (a connection that fails or times out, an
-/// HTTP 5xx) is the same done on GitHub ([`updater::with_fallback`]). [`install_release`] then applies every check,
-/// whichever release and host it is.
+/// The release the standalone exe of `version` installs: the one of its own tag (`v{version}`) on GitHub, or, when that
+/// release is gone (HTTP 404) or lacks mandy-win64.zip or SHA256SUMS.txt, GitHub's latest release, as long as it is not
+/// older than `version` (the same version or a newer one: never a downgrade). A connection that fails or a refusal is
+/// not a missing release: the latest is not asked for, and no other host is. A release of another tag at its own tag's
+/// address is an error. [`install_release`] then applies every check, whichever release it is.
 pub fn resolve_release(fetch: &dyn Fetch, version: &str) -> Result<Release> {
-    updater::with_fallback(|source| resolve_release_on(fetch, source, version)).map_err(|error| {
-        if updater::is_unreachable(&error) {
-            error.context(format!(
-                "Mandy's Forgejo cannot be reached, nor GitHub, or neither has release v{version}. \
-                 Check your connection and try again."
-            ))
-        } else {
-            error
-        }
-    })
-}
-
-/// [`resolve_release`] on one host.
-fn resolve_release_on(fetch: &dyn Fetch, source: Source, version: &str) -> Result<Release> {
-    let name = source.name();
-    let unreachable =
-        || format!("{name} cannot be reached, or has no release v{version}. Check your connection and try again.");
-    match updater::release_info(fetch, source, &source.tag_api(version)) {
+    match updater::release_info(fetch, &updater::tag_api(version)) {
         Ok(info) => {
             ensure!(
                 info.latest_version == version,
-                "{name} answered with release v{} instead of v{version}",
+                "GitHub answered with release v{} instead of v{version}",
                 info.latest_version
             );
             if has_release_files(&info) {
@@ -513,12 +493,17 @@ fn resolve_release_on(fetch: &dyn Fetch, source: Source, version: &str) -> Resul
             }
         }
         Err(error) if updater::is_not_found(&error) => {}
-        Err(error) => return Err(error).with_context(unreachable),
+        Err(error) => return Err(error),
     }
-    let info = updater::release_info(fetch, source, &source.latest_api()).with_context(unreachable)?;
+    let info = match updater::release_info(fetch, &updater::latest_api()) {
+        Err(error) if updater::is_not_found(&error) => {
+            return Err(error.context(format!("GitHub has no release v{version} of Mandy, nor a latest one")));
+        }
+        answer => answer?,
+    };
     ensure!(
         has_release_files(&info),
-        "{name} has no usable release v{version}, and its latest release v{} lacks {} or {}",
+        "GitHub has no usable release v{version}, and its latest release v{} lacks {} or {}",
         info.latest_version,
         updater::ASSET_NAME,
         updater::CHECKSUMS_NAME
@@ -526,14 +511,14 @@ fn resolve_release_on(fetch: &dyn Fetch, source: Source, version: &str) -> Resul
     // Never an older Mandy than this launcher: the latest may only stand in for a release of the same version or newer.
     ensure!(
         !updater::is_newer(&info.latest_version, version),
-        "{name} has no release v{version}, and its latest release, v{}, is older than this launcher (v{version}): \
+        "GitHub has no release v{version}, and its latest release, v{}, is older than this launcher (v{version}): \
          Mandy is not installed from an older release. Download Mandy v{version} or newer from its release page.",
         info.latest_version
     );
     Ok(Release { info, wanted: version.to_owned() })
 }
 
-/// Downloads `release` through `fetch` (its zip from GitHub first, then from Mandy's Forgejo:
+/// Downloads `release` through `fetch` (its zip from GitHub first, then from the mirror:
 /// [`updater::download_verified_zip_with`]), checks it (SHA256SUMS.txt, the size limits, the allowed hosts, the names
 /// the updater takes) and unpacks it into `to`; each file written is read back and checked. Nothing is kept when a check fails. The launcher installed is the release's own mandy-launcher.exe (required), so its version
 /// is the release's and the updater does not offer that same release again.
@@ -1082,7 +1067,7 @@ mod tests {
         assert_eq!(Leftover::from_args([OsString::from("mandy-launcher.exe")]), None);
     }
 
-    /// Answers from a table, as Mandy's Forgejo would; no network.
+    /// Answers from a table, as GitHub (and the mirror) would; no network.
     struct FakeForge {
         answers: HashMap<String, Vec<u8>>,
     }
@@ -1095,8 +1080,8 @@ mod tests {
         }
     }
 
-    const ZIP_URL: &str = "https://clearfieldswimming.com/attachments/zip";
-    const SUMS_URL: &str = "https://clearfieldswimming.com/attachments/sums";
+    const ZIP_URL: &str = "https://github.com/MandyFR/mandy/releases/download/own/mandy-win64.zip";
+    const SUMS_URL: &str = "https://github.com/MandyFR/mandy/releases/download/own/SHA256SUMS.txt";
 
     fn release_zip() -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());
@@ -1130,7 +1115,7 @@ mod tests {
         let sums = format!("{:x}  mandy-win64.zip\n", Sha256::digest(sums_for));
         FakeForge {
             answers: HashMap::from([
-                (Source::Mirror.tag_api(version), release.to_string().into_bytes()),
+                (updater::tag_api(version), release.to_string().into_bytes()),
                 (ZIP_URL.to_owned(), release_zip()),
                 (SUMS_URL.to_owned(), sums.into_bytes()),
             ]),
@@ -1139,10 +1124,7 @@ mod tests {
 
     #[test]
     fn the_standalone_reads_the_release_of_its_own_tag() {
-        assert_eq!(
-            Source::Mirror.tag_api("2.0.0"),
-            "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/tags/v2.0.0"
-        );
+        assert_eq!(updater::tag_api("2.0.0"), "https://api.github.com/repos/MandyFR/mandy/releases/tags/v2.0.0");
         let root = tempfile::tempdir().unwrap();
         let to = root.path().join("Install");
         let written = download_release(&forge("2.0.0", "2.0.0", &release_zip()), "2.0.0", &to, &no_progress()).unwrap();
@@ -1161,8 +1143,8 @@ mod tests {
         assert!(!root.path().join("c").exists());
     }
 
-    const LATEST_ZIP_URL: &str = "https://clearfieldswimming.com/attachments/latest-zip";
-    const LATEST_SUMS_URL: &str = "https://clearfieldswimming.com/attachments/latest-sums";
+    const LATEST_ZIP_URL: &str = "https://github.com/MandyFR/mandy/releases/download/latest/mandy-win64.zip";
+    const LATEST_SUMS_URL: &str = "https://github.com/MandyFR/mandy/releases/download/latest/SHA256SUMS.txt";
 
     /// A release whose launcher and runtime say `version`.
     fn zip_of(version: &str) -> Vec<u8> {
@@ -1188,7 +1170,7 @@ mod tests {
                 {"name": "SHA256SUMS.txt", "browser_download_url": LATEST_SUMS_URL, "size": 0},
             ],
         });
-        forge.answers.insert(Source::Mirror.latest_api(), release.to_string().into_bytes());
+        forge.answers.insert(updater::latest_api(), release.to_string().into_bytes());
         forge.answers.insert(LATEST_ZIP_URL.to_owned(), zip_of(latest));
         forge.answers.insert(LATEST_SUMS_URL.to_owned(), format!("{:x}  mandy-win64.zip\n", Sha256::digest(sums_for)).into_bytes());
         forge
@@ -1233,7 +1215,7 @@ mod tests {
                 .map(|(name, url)| serde_json::json!({"name": name, "browser_download_url": url, "size": 0}))
                 .collect();
             let own = serde_json::json!({"tag_name": "v2.0.5", "assets": assets});
-            forge.answers.insert(Source::Mirror.tag_api("2.0.5"), own.to_string().into_bytes());
+            forge.answers.insert(updater::tag_api("2.0.5"), own.to_string().into_bytes());
             let release = resolve_release(&forge, "2.0.5").unwrap();
             assert_eq!(release.fallback().map(|f| f.latest), Some("2.0.6".to_owned()), "{missing}");
             install_release(&forge, &release, &to, &no_progress()).unwrap();
@@ -1261,241 +1243,149 @@ mod tests {
                 {"name": "SHA256SUMS.txt", "browser_download_url": LATEST_SUMS_URL},
             ],
         });
-        foreign.answers.insert(Source::Mirror.latest_api(), elsewhere.to_string().into_bytes());
+        foreign.answers.insert(updater::latest_api(), elsewhere.to_string().into_bytes());
         let release = resolve_release(&foreign, "2.0.5").unwrap();
         let error = install_release(&foreign, &release, &to, &no_progress()).unwrap_err().to_string();
         assert!(error.contains("unknown host"), "{error}");
         assert!(!to.exists());
 
         let mut bare = FakeForge { answers: HashMap::new() };
-        bare.answers.insert(Source::Mirror.latest_api(), br#"{"tag_name": "v2.0.6", "assets": []}"#.to_vec());
+        bare.answers.insert(updater::latest_api(), br#"{"tag_name": "v2.0.6", "assets": []}"#.to_vec());
         let error = resolve_release(&bare, "2.0.5").err().unwrap().to_string();
         assert!(error.contains("v2.0.5") && error.contains("v2.0.6") && error.contains("mandy-win64.zip"), "{error}");
     }
 
-    /// Its own release gone and the latest older than the launcher: refused (no downgrade), on the Forgejo and on GitHub
-    /// alike, and nothing is written.
+    /// Its own release gone and the latest older than the launcher: refused (no downgrade), nothing downloaded.
     #[test]
     fn an_older_latest_is_never_installed() {
-        // The Forgejo: no v2.0.5, its latest is v2.0.4.
-        let forgejo = with_latest(FakeForge { answers: HashMap::new() }, "2.0.4", &zip_of("2.0.4"));
-        let fetch = Watched::new(forgejo, Outage::None);
+        let fetch = Watched::new(with_latest(FakeForge { answers: HashMap::new() }, "2.0.4", &zip_of("2.0.4")), GitHub::Answers);
         let error = format!("{:#}", resolve_release(&fetch, "2.0.5").err().unwrap());
-        assert!(error.contains("Mandy's Forgejo") && error.contains("v2.0.4, is older than this launcher (v2.0.5)"), "{error}");
-        assert!(!fetch.asked_github());
-        // GitHub (the Forgejo cannot be reached): no v2.0.5, its latest is v2.0.4.
-        let mut github = FakeForge { answers: HashMap::new() };
-        let latest = serde_json::json!({
-            "tag_name": "v2.0.4",
-            "assets": [
-                {"name": "mandy-win64.zip", "browser_download_url": github_zip_url("2.0.4")},
-                {"name": "SHA256SUMS.txt", "browser_download_url": github_sums_url("2.0.4")},
-            ],
-        });
-        github.answers.insert(Source::GitHub.latest_api(), latest.to_string().into_bytes());
-        let fetch = Watched::new(github, Outage::Timeout);
-        let error = format!("{:#}", resolve_release(&fetch, "2.0.5").err().unwrap());
-        assert!(error.contains("GitHub (fallback)") && error.contains("v2.0.4, is older than this launcher (v2.0.5)"), "{error}");
-        assert!(!fetch.asked(&github_zip_url("2.0.4")), "nothing downloaded");
+        assert!(error.contains("GitHub") && error.contains("v2.0.4, is older than this launcher (v2.0.5)"), "{error}");
+        assert_eq!(*fetch.asked.borrow(), [updater::tag_api("2.0.5"), updater::latest_api()]);
         // The same version or a newer one stands in.
         for latest in ["2.0.5", "2.1.0"] {
-            let forgejo = with_latest(FakeForge { answers: HashMap::new() }, latest, &zip_of(latest));
-            assert_eq!(resolve_release(&forgejo, "2.0.5").unwrap().info.latest_version, latest);
+            let github = with_latest(FakeForge { answers: HashMap::new() }, latest, &zip_of(latest));
+            assert_eq!(resolve_release(&github, "2.0.5").unwrap().info.latest_version, latest);
         }
     }
 
-    /// A connection that fails is not a missing release: the Forgejo's latest is never asked for. GitHub is (it has
-    /// nothing here), and the error says neither could give the release.
-    #[test]
-    fn a_failed_connection_does_not_fall_back_to_the_latest() {
-        let down = Watched::new(with_latest(FakeForge { answers: HashMap::new() }, "2.0.6", &zip_of("2.0.6")), Outage::Timeout);
-        let error = format!("{:#}", resolve_release(&down, "2.0.5").err().unwrap());
-        assert!(error.contains("cannot be reached") && error.contains("timed out") && error.contains("v2.0.5"), "{error}");
-        assert!(!down.asked(&Source::Mirror.latest_api()), "{:?}", down.asked.borrow());
-        assert!(down.asked(&Source::GitHub.tag_api("2.0.5")), "{:?}", down.asked.borrow());
+    /// How GitHub answers in [`Watched`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum GitHub {
+        Answers,
+        /// Its connections time out.
+        Silent,
+        /// HTTP 403: too many requests from this address.
+        Refuses,
     }
 
-    /// How Mandy's Forgejo fails in [`Watched`].
-    #[derive(Clone, Copy, PartialEq)]
-    enum Outage {
-        /// It answers.
-        None,
-        /// Its connection times out.
-        Timeout,
-        /// It answers HTTP 503.
-        Http503,
-    }
-
-    /// `forge`'s answers, Mandy's Forgejo failing as `outage` says; every address asked is noted. No network.
+    /// `forge`'s answers, GitHub as `github` says; every address asked is noted. No network.
     struct Watched {
         forge: FakeForge,
-        outage: Outage,
+        github: GitHub,
         asked: std::cell::RefCell<Vec<String>>,
     }
 
     impl Watched {
-        fn new(forge: FakeForge, outage: Outage) -> Self {
-            Self { forge, outage, asked: Default::default() }
-        }
-
-        fn asked(&self, url: &str) -> bool {
-            self.asked.borrow().iter().any(|asked| asked == url)
-        }
-
-        fn asked_github(&self) -> bool {
-            self.asked.borrow().iter().any(|asked| asked.contains("github"))
+        fn new(forge: FakeForge, github: GitHub) -> Self {
+            Self { forge, github, asked: Default::default() }
         }
     }
 
     impl Fetch for Watched {
         fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
             self.asked.borrow_mut().push(url.to_owned());
-            ensure!(updater::allowed_update_url(url), "Refusing to connect to an unknown host: {url}");
-            let forgejo = url.starts_with("https://clearfieldswimming.com/");
-            let host = || updater::Unreachable("clearfieldswimming.com".to_owned());
-            match self.outage {
-                Outage::Timeout if forgejo => Err(anyhow::anyhow!("operation timed out").context(host()).context(format!("Connecting to {url}"))),
-                Outage::Http503 if forgejo => Err(anyhow::anyhow!("{url} returned HTTP 503 Service Unavailable").context(host())),
+            ensure!(updater::allowed_zip_url(url), "Refusing to connect to an unknown host: {url}");
+            let host = "github".to_owned();
+            match self.github {
+                GitHub::Silent if url.contains(&host) => {
+                    Err(anyhow::anyhow!("operation timed out").context(updater::Unreachable(host)).context(format!("Connecting to {url}")))
+                }
+                GitHub::Refuses if url.contains(&host) => {
+                    Err(anyhow::anyhow!("{url} returned HTTP 403 Forbidden").context(updater::RateLimited(host)))
+                }
                 _ => self.forge.open(url),
             }
         }
     }
 
-    fn github_zip_url(tag: &str) -> String {
-        format!("https://github.com/MandyFR/mandy/releases/download/v{tag}/mandy-win64.zip")
+    fn mirror_zip_url(tag: &str) -> String {
+        format!("https://clearfieldswimming.com/leonida/mandy/releases/download/v{tag}/mandy-win64.zip")
     }
 
-    fn github_sums_url(tag: &str) -> String {
-        format!("https://github.com/MandyFR/mandy/releases/download/v{tag}/SHA256SUMS.txt")
-    }
-
-    /// Mandy's GitHub repository with release v`tag` at its tag's address (GitHub's JSON: `null` notes), the zip
-    /// `zip` and a SHA256SUMS.txt for `sums_for`.
-    fn with_github(mut forge: FakeForge, tag: &str, zip: Vec<u8>, sums_for: &[u8]) -> FakeForge {
+    /// The mirror with release v`tag`: its description, its latest, `zip` and a SHA256SUMS.txt that vouches for it.
+    fn with_mirror(mut forge: FakeForge, tag: &str, zip: Vec<u8>) -> FakeForge {
+        let sums_url = mirror_zip_url(tag).replace(updater::ASSET_NAME, updater::CHECKSUMS_NAME);
         let release = serde_json::json!({
             "tag_name": format!("v{tag}"),
-            "name": null,
-            "body": null,
-            "html_url": format!("https://github.com/MandyFR/mandy/releases/tag/v{tag}"),
             "assets": [
-                {"name": "mandy-win64.zip", "browser_download_url": github_zip_url(tag), "size": zip.len()},
-                {"name": "SHA256SUMS.txt", "browser_download_url": github_sums_url(tag), "size": 82},
+                {"name": "mandy-win64.zip", "browser_download_url": mirror_zip_url(tag)},
+                {"name": "SHA256SUMS.txt", "browser_download_url": sums_url},
             ],
-        });
-        forge.answers.insert(Source::GitHub.tag_api(tag), release.to_string().into_bytes());
-        forge.answers.insert(github_zip_url(tag), zip);
-        forge.answers.insert(github_sums_url(tag), format!("{:x}  mandy-win64.zip\n", Sha256::digest(sums_for)).into_bytes());
+        })
+        .to_string()
+        .into_bytes();
+        for api in ["latest".to_owned(), format!("tags/v{tag}")] {
+            let url = format!("https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/{api}");
+            forge.answers.insert(url, release.clone());
+        }
+        forge.answers.insert(sums_url, format!("{:x}  mandy-win64.zip\n", Sha256::digest(&zip)).into_bytes());
+        forge.answers.insert(mirror_zip_url(tag), zip);
         forge
     }
 
-    /// The Forgejo answers: the release is the Forgejo's (GitHub's metadata are not read), and its zip comes from GitHub's
-    /// release of the same tag, checked against the Forgejo's SHA256SUMS.txt; the Forgejo's zip is not downloaded.
+    /// GitHub cannot be reached, or refuses requests: nothing is installed, its latest is not asked for, and the mirror,
+    /// which has the release, is asked nothing.
     #[test]
-    fn the_forgejo_chooses_the_release_and_github_serves_its_zip() {
-        let root = tempfile::tempdir().unwrap();
-        let both = with_github(forge("2.0.5", "2.0.5", &release_zip()), "2.0.5", release_zip(), &release_zip());
-        let fetch = Watched::new(both, Outage::None);
-        let release = resolve_release(&fetch, "2.0.5").unwrap();
-        assert_eq!((release.info.source.as_str(), release.info.from_fallback), ("Mandy's Forgejo", false));
-        assert!(!fetch.asked_github(), "{:?}", fetch.asked.borrow());
-        let lines = std::cell::RefCell::new(Vec::new());
-        install_release(&fetch, &release, &root.path().join("Mandy"), &|stage, message, _, _| {
-            if stage == updater::SOURCE_STAGE {
-                lines.borrow_mut().push(message)
-            }
-        })
-        .unwrap();
-        assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher");
-        assert!(fetch.asked(&github_zip_url("2.0.5")) && fetch.asked(SUMS_URL), "{:?}", fetch.asked.borrow());
-        assert!(!fetch.asked(ZIP_URL) && !fetch.asked(&github_sums_url("2.0.5")), "{:?}", fetch.asked.borrow());
-        assert!(!fetch.asked(&Source::GitHub.tag_api("2.0.5")), "GitHub's API is not asked: {:?}", fetch.asked.borrow());
-        assert!(lines.borrow().iter().any(|l| l.starts_with("mandy-win64.zip of v2.0.5 from GitHub,")), "{:?}", lines.borrow());
-    }
-
-    /// GitHub's zip of the same tag is not the one the Forgejo's SHA256SUMS.txt names: the Forgejo's is installed.
-    #[test]
-    fn a_github_zip_not_matching_the_forgejos_sums_installs_the_forgejos() {
-        let root = tempfile::tempdir().unwrap();
-        let both = with_github(forge("2.0.5", "2.0.5", &release_zip()), "2.0.5", zip_of("2.0.5"), &zip_of("2.0.5"));
-        let fetch = Watched::new(both, Outage::None);
-        let release = resolve_release(&fetch, "2.0.5").unwrap();
-        install_release(&fetch, &release, &root.path().join("Mandy"), &no_progress()).unwrap();
-        assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher");
-        assert!(fetch.asked(&github_zip_url("2.0.5")) && fetch.asked(ZIP_URL));
-    }
-
-    /// The Forgejo cannot be reached (a timeout, an HTTP 5xx): the release comes from GitHub, checked against its
-    /// SHA256SUMS.txt, and the progress names GitHub.
-    #[test]
-    fn the_forgejo_unreachable_installs_from_github_checked() {
-        for outage in [Outage::Timeout, Outage::Http503] {
+    fn without_github_nothing_is_installed() {
+        for (github, code) in [(GitHub::Silent, "[github-unreachable]"), (GitHub::Refuses, "[github-rate-limited]")] {
             let root = tempfile::tempdir().unwrap();
             let to = root.path().join("Mandy");
-            let github = with_github(FakeForge { answers: HashMap::new() }, "2.0.5", zip_of("2.0.5"), &zip_of("2.0.5"));
-            let fetch = Watched::new(github, outage);
-            let release = resolve_release(&fetch, "2.0.5").unwrap();
-            assert_eq!((release.info.source.as_str(), release.info.from_fallback), ("GitHub (fallback)", true));
-            assert_eq!(release.fallback(), None, "its own version, from GitHub");
-            let messages = std::cell::RefCell::new(Vec::new());
-            install_release(&fetch, &release, &to, &|_, message, _, _| messages.borrow_mut().push(message)).unwrap();
-            assert_eq!(fs::read(to.join(LAUNCHER_EXE)).unwrap(), b"launcher 2.0.5");
-            assert_eq!(fs::read(to.join(GAME_RUNTIME)).unwrap(), b"runtime 2.0.5");
-            assert!(fetch.asked(&github_sums_url("2.0.5")) && fetch.asked(&github_zip_url("2.0.5")));
-            assert!(messages.borrow().iter().any(|m| m.contains("from GitHub (fallback)")), "{:?}", messages.borrow());
+            let both = with_mirror(forge("2.0.5", "2.0.5", &release_zip()), "2.0.5", release_zip());
+            let fetch = Watched::new(both, github);
+            let error = format!("{:#}", download_release(&fetch, "2.0.5", &to, &no_progress()).unwrap_err());
+            assert!(error.starts_with(code) && error.contains("ry again later"), "{github:?}: {error}");
+            assert_eq!(*fetch.asked.borrow(), [updater::tag_api("2.0.5")], "{github:?}");
+            assert!(!to.exists());
         }
     }
 
-    /// The Forgejo answers HTTP 404 for the tag: its own latest release is installed, GitHub is not asked.
+    /// The release is on the mirror alone (GitHub answers HTTP 404 for the tag and for its latest): not installed.
     #[test]
-    fn a_forgejo_404_takes_the_forgejos_latest_not_github() {
-        let root = tempfile::tempdir().unwrap();
-        let forgejo = with_latest(FakeForge { answers: HashMap::new() }, "2.0.6", &zip_of("2.0.6"));
-        let fetch = Watched::new(with_github(forgejo, "2.0.5", zip_of("2.0.5"), &zip_of("2.0.5")), Outage::None);
-        let release = resolve_release(&fetch, "2.0.5").unwrap();
-        assert_eq!(release.info.source, "Mandy's Forgejo");
-        assert_eq!(release.fallback().map(|f| f.latest), Some("2.0.6".to_owned()));
-        assert!(!fetch.asked_github(), "{:?}", fetch.asked.borrow());
-        install_release(&fetch, &release, &root.path().join("Mandy"), &no_progress()).unwrap();
-        assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher 2.0.6");
-        // For the zip, GitHub's release v2.0.6 is tried at its download address (it has none, HTTP 404); its v2.0.5 is
-        // never downloaded, and its API never asked.
-        assert!(fetch.asked(&github_zip_url("2.0.6")) && !fetch.asked(&github_zip_url("2.0.5")));
-        assert!(!fetch.asked(&Source::GitHub.tag_api("2.0.6")));
-    }
-
-    /// GitHub serves a zip whose SHA-256 is not SHA256SUMS.txt's: refused, nothing kept.
-    #[test]
-    fn a_github_zip_with_a_wrong_sum_is_refused() {
+    fn a_release_the_mirror_alone_has_is_not_installed() {
         let root = tempfile::tempdir().unwrap();
         let to = root.path().join("Mandy");
-        let github = with_github(FakeForge { answers: HashMap::new() }, "2.0.5", zip_of("2.0.5"), b"another zip");
-        let fetch = Watched::new(github, Outage::Timeout);
-        let release = resolve_release(&fetch, "2.0.5").unwrap();
-        assert!(release.info.from_fallback);
-        let error = install_release(&fetch, &release, &to, &no_progress()).unwrap_err().to_string();
-        assert!(error.contains("SHA-256 mismatch"), "{error}");
+        let fetch = Watched::new(with_mirror(FakeForge { answers: HashMap::new() }, "2.0.5", release_zip()), GitHub::Answers);
+        let error = format!("{:#}", download_release(&fetch, "2.0.5", &to, &no_progress()).unwrap_err());
+        assert!(error.contains("GitHub has no release v2.0.5"), "{error}");
+        assert_eq!(*fetch.asked.borrow(), [updater::tag_api("2.0.5"), updater::latest_api()]);
         assert!(!to.exists());
     }
 
-    /// A GitHub release pointing its files at another host is refused, as on the Forgejo.
+    /// GitHub has the release but does not give its zip: the mirror's is installed when it is the one GitHub's
+    /// SHA256SUMS.txt names, and refused, with nothing kept, when it is another one.
     #[test]
-    fn a_github_release_on_another_host_is_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let to = root.path().join("Mandy");
-        let mut github = with_github(FakeForge { answers: HashMap::new() }, "2.0.5", zip_of("2.0.5"), &zip_of("2.0.5"));
-        let elsewhere = serde_json::json!({
-            "tag_name": "v2.0.5",
-            "assets": [
-                {"name": "mandy-win64.zip", "browser_download_url": "https://github.com.evil.example/mandy-win64.zip"},
-                {"name": "SHA256SUMS.txt", "browser_download_url": github_sums_url("2.0.5")},
-            ],
-        });
-        github.answers.insert(Source::GitHub.tag_api("2.0.5"), elsewhere.to_string().into_bytes());
-        let fetch = Watched::new(github, Outage::Http503);
-        let release = resolve_release(&fetch, "2.0.5").unwrap();
-        let error = install_release(&fetch, &release, &to, &no_progress()).unwrap_err().to_string();
-        assert!(error.contains("unknown host"), "{error}");
-        assert!(!to.exists());
+    fn the_mirrors_zip_is_checked_against_githubs_sums() {
+        for (mirror, taken) in [(release_zip(), true), (zip_of("2.0.5"), false)] {
+            let root = tempfile::tempdir().unwrap();
+            let to = root.path().join("Mandy");
+            let mut both = with_mirror(forge("2.0.5", "2.0.5", &release_zip()), "2.0.5", mirror);
+            both.answers.remove(ZIP_URL);
+            let fetch = Watched::new(both, GitHub::Answers);
+            let result = download_release(&fetch, "2.0.5", &to, &no_progress());
+            assert_eq!(
+                *fetch.asked.borrow(),
+                [updater::tag_api("2.0.5"), SUMS_URL.to_owned(), ZIP_URL.to_owned(), mirror_zip_url("2.0.5")]
+            );
+            if taken {
+                result.unwrap();
+                assert_eq!(fs::read(to.join(LAUNCHER_EXE)).unwrap(), b"launcher");
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("SHA-256 mismatch for mandy-win64.zip from the mirror"), "{error}");
+                assert!(!to.exists());
+            }
+        }
     }
 
     #[test]
@@ -1602,7 +1492,7 @@ mod tests {
         let next = next.into_inner();
         let mut server = forge("2.0.1", "2.0.1", &next);
         server.answers.insert(ZIP_URL.to_owned(), next);
-        let info = updater::release_info(&server, Source::Mirror, &Source::Mirror.tag_api("2.0.1")).unwrap();
+        let info = updater::release_info(&server, &updater::tag_api("2.0.1")).unwrap();
         assert_eq!(info.latest_version, "2.0.1");
         let zip = updater::download_verified_zip_with(&server, &info, Some(&to), &no_progress()).unwrap();
         let (launcher, _) = updater::apply_archive(zip.reopen().unwrap(), &to).unwrap();
@@ -1613,11 +1503,11 @@ mod tests {
     }
 
     #[test]
-    fn no_network_is_a_clear_error() {
+    fn no_release_at_all_is_a_clear_error() {
         let root = tempfile::tempdir().unwrap();
         let offline = FakeForge { answers: HashMap::new() };
         let error = format!("{:#}", download_release(&offline, "2.0.0", &root.path().join("i"), &no_progress()).unwrap_err());
-        assert!(error.contains("cannot be reached") && error.contains("v2.0.0"), "{error}");
+        assert!(error.contains("GitHub has no release v2.0.0"), "{error}");
     }
 
     #[test]

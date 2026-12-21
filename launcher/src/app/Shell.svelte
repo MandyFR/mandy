@@ -7,6 +7,7 @@
   import type { Stores } from '../lib/state/stores'
   import { zoomFor } from '../lib/state/zoom'
   import { withViewTransition } from '../lib/ui/viewTransition'
+  import DiscordMovedPrompt from './DiscordMovedPrompt.svelte'
   import Intro from './Intro.svelte'
   import NoticeHost from './NoticeHost.svelte'
   import PagePanel from './PagePanel.svelte'
@@ -57,10 +58,11 @@
   })
 
   // Saves found on this PC while Mandy has none: a notice offers the import once (`savesOffered`), never over the
-  // install box, the shortcuts question or the welcome, nor during the intro.
+  // install box, the shortcuts question, the Discord window or the welcome, nor during the intro.
   let savesOffer = false
   $effect(() => {
     if (savesOffer || introing || stores.selfInstall.shown || !stores.settings.config.shortcutsAsked) return
+    if (!stores.settings.config.discordMovedSeen) return
     if (stores.screen === 'first-run') return
     savesOffer = true
     untrack(() => {
@@ -128,6 +130,9 @@
   {:else if !introing && !stores.settings.config.shortcutsAsked}
     <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
     <ShortcutsPrompt />
+  {:else if !introing && !stores.settings.config.discordMovedSeen && stores.update.state.kind !== 'installing'}
+    <!-- Shown once per player (`discordMovedSeen` in config.json), after the two above and never over an update. -->
+    <DiscordMovedPrompt />
   {/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />

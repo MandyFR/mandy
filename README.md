@@ -23,8 +23,7 @@
   <a href="#want-to-help">Want to help?</a> |
   <a href="#credits">Credits</a> |
   <a href="#license">License</a> |
-  <a href="https://discord.gg/GrandTheftPC">Discord</a> |
-  <a href="https://t.me/mandyport">Telegram</a>
+  <a href="https://discord.gg/pKmZTCb3QY">Discord</a>
 </p>
 
 **Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
@@ -42,7 +41,7 @@ This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and 
 > game (translated shaders, compiled pipelines, caches and your saves) comes from your copy and stays on your PC:
 > never share those files. Mandy is not affiliated with or endorsed by the game's publisher or by Microsoft.
 
-Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
+Discord: https://discord.gg/pKmZTCb3QY
 
 ## Where it stands
 
@@ -97,7 +96,7 @@ source and let each player supply their own copy.
 
 ### Installing with the Mandy launcher
 
-The [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) offers two ways to the same
+The [releases page](https://github.com/MandyFR/mandy/releases/latest) offers two ways to the same
 install. The release lists the SHA-256 of its files (`SHA256SUMS.txt`): in PowerShell, for example,
 `Get-FileHash .\mandy-win64.zip -Algorithm SHA256`. The launcher is not signed: if Windows SmartScreen stops it,
 choose **More info**, then **Run anyway**.
@@ -133,7 +132,7 @@ On its first start the launcher:
 and then **keeps itself up to date**: at each start it asks the releases page for a newer version and offers it; one
 click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the
 launcher together. Your saves, settings and caches are kept. Releases come from
-[clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy) only.
+[github.com/MandyFR/mandy](https://github.com/MandyFR/mandy) only.
 
 ### The launcher
 
@@ -221,7 +220,7 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
 #### Already built: the release archive
 
 1. Download **`mandy-win64.zip`** from the
-   [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
+   [releases page](https://github.com/MandyFR/mandy/releases/latest) and extract it into a folder of its
    own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list)
    and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
    `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
@@ -253,7 +252,7 @@ fetching. With the toolchain of [`rust-toolchain.toml`](rust-toolchain.toml) (ru
 Visual Studio 2022 Build Tools with *Desktop development with C++*, from the repository root:
 
 ```powershell
-git clone https://clearfieldswimming.com/leonida/mandy.git
+git clone https://github.com/MandyFR/mandy.git
 cd mandy
 cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
