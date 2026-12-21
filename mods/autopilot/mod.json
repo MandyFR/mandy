@@ -1,6 +1,6 @@
 {
   "name": "Autopilot",
-  "enabled": false,
+  "enabled": true,
   "game_version": "1.0.2.1",
   "script": "main.lua"
 }

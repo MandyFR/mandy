@@ -259,7 +259,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   trainer uses.
 - **[ViceHook](https://github.com/0x000NULL/vicehook)** (MIT, (c) 2026 Ethan Aldrich): the places of the F4 menu's Teleport page
   (`crates/leonida-menu/src/places.rs`), from its `landmarks.h`, converted to a table; the free flight and the super
-  jump (`apps/leonida/src/game_actions/flight.rs`) follow its menu. Its licence text: `docs/licenses/ViceHook.txt`.
+  jump (`apps/leonida/src/game_actions/flight.rs`) follow its menu; where a vehicle's gearbox and
+  engine are (`Game::vehicle_dash`, for the speedometer mod) comes from its `src/gamefields.cpp`. Its licence text:
+  `docs/licenses/ViceHook.txt`.
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: the native Intel XeSS frame
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under

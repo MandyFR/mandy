@@ -636,15 +636,44 @@ pub fn pages_with_mods() -> Vec<Page> {
     with_mods(pages(), crate::mods::enabled())
 }
 
+/// The pages of the mods that ship with the runtime: shown in the Vehicles
+/// page, after "Spawn vehicle", rather than under Mods.
+const VEHICLE_MODS: [(&str, &str); 2] = [
+    ("Autopilot", "The game's own driving AI drives your vehicle."),
+    ("Speedometer", "A speed gauge, shown only while you are in a vehicle."),
+];
+
 fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
     if on {
-        all[MAIN].items.push(page(
-            "go.mods",
-            "Mods",
-            "Pages the Lua mods add, and a reload of them.",
-            MODS,
-        ));
-        all.extend(crate::mods::pages(MODS));
+        let mut mods = crate::mods::pages(MODS);
+        let mut at = 1;
+        for (title, help) in VEHICLE_MODS {
+            let Some(n) = mods.iter().skip(1).position(|p| p.title == title) else {
+                continue;
+            };
+            let to = MODS + 1 + n;
+            all[VEHICLE].items.insert(
+                at,
+                Item::new(
+                    crate::mods::intern(&format!("go.vehmod.{n}")),
+                    title,
+                    help,
+                    Kind::Submenu(to),
+                ),
+            );
+            at += 1;
+            mods[0].items.retain(|item| item.kind != Kind::Submenu(to));
+        }
+        // Mods stays on the main page while another mod has a page.
+        if mods[0].items.len() > 1 || at == 1 {
+            all[MAIN].items.push(page(
+                "go.mods",
+                "Mods",
+                "Pages the Lua mods add, and a reload of them.",
+                MODS,
+            ));
+        }
+        all.extend(mods);
     }
     all
 }
@@ -774,6 +803,39 @@ mod tests {
         let events = crate::mods::take_events();
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].page, events[0].item), (0, 0));
+        crate::mods::set_pages(vec![]);
+    }
+
+    #[test]
+    fn the_bundled_mods_pages_sit_in_vehicles_and_the_others_under_mods() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mod_page = |title: &str| crate::mods::ModPage {
+            title: title.into(),
+            items: vec![crate::mods::ModItem {
+                label: "On".into(),
+                help: String::new(),
+                kind: crate::mods::ModKind::Toggle(false),
+            }],
+        };
+        let alone = pages()[VEHICLE].items.len();
+        let submenus = |p: &Page| {
+            let to = |i: &Item| if let Kind::Submenu(to) = i.kind { Some((i.label, to)) } else { None };
+            p.items.iter().filter_map(to).collect::<Vec<_>>()
+        };
+        // In the order the mods loaded; Vehicles keeps its own order, after its first item.
+        crate::mods::set_pages(vec![mod_page("Speedometer"), mod_page("Mine"), mod_page("Autopilot")]);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[VEHICLE].items.len(), alone + 2);
+        assert_eq!(all[VEHICLE].items[1].kind, Kind::Submenu(MODS + 3));
+        assert_eq!(all[VEHICLE].items[2].kind, Kind::Submenu(MODS + 1));
+        assert_eq!((all[MODS + 3].title, all[MODS + 1].title), ("Autopilot", "Speedometer"));
+        assert_eq!(submenus(&all[MODS]), [("Mine", MODS + 2)]);
+        assert!(all[MAIN].items.iter().any(|i| i.kind == Kind::Submenu(MODS)));
+        // With no other mod's page, the main page has no Mods item.
+        crate::mods::set_pages(vec![mod_page("Autopilot"), mod_page("Speedometer")]);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[VEHICLE].items.len(), alone + 2);
+        assert!(all[MAIN].items.iter().all(|i| i.kind != Kind::Submenu(MODS)));
         crate::mods::set_pages(vec![]);
     }
 

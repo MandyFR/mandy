@@ -1786,8 +1786,14 @@ fn the_benchmark_mod_ships_disabled_loads_and_waits_for_the_world() {
     assert_eq!(status(&rt, "leonida_benchmark"), Status::Running);
 }
 
+/// The texts a mod's last frame drew, and how many commands in all.
+fn drawn(fake: &Fake) -> (bool, usize) {
+    let all = fake.overlay.borrow().last().cloned().unwrap_or_default();
+    (all.iter().any(|c| matches!(c, Cmd::Text { .. })), all.len())
+}
+
 #[test]
-fn the_autopilot_mod_loads_shows_its_indicator_and_takes_its_keys() {
+fn the_autopilot_mod_loads_with_its_page_and_shows_its_indicator_only_when_asked() {
     let code = include_str!("../../../mods/autopilot/main.lua");
     let (_d, fake, mut rt) = rig(&[("autopilot", code)]);
     pass(&mut rt, 1);
@@ -1797,33 +1803,50 @@ fn the_autopilot_mod_loads_shows_its_indicator_and_takes_its_keys() {
         fake.logs()
     );
     assert_eq!(status(&rt, "autopilot"), Status::Running);
-    // The destination, the driving style and the vehicle are lists to step through.
+    // On or off, where to, how and how fast.
     let pages = fake.pages.borrow().last().unwrap().clone();
-    let choices: Vec<_> = pages[0]
-        .items
-        .iter()
-        .filter_map(|i| match &i.kind {
-            ModKind::Choice { options, index } => Some((i.label.as_str(), options.len(), *index)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(choices[0].0, "Destination");
-    assert_eq!(choices[1], ("Driving style", 3, 1));
-    assert_eq!(choices[2].0, "Vehicle to spawn");
-    // Its indicator is drawn, its texts included, well within what the overlay takes in a frame: a command
-    // over that is dropped, and the smooth corners and the light are made of many small ones.
-    let drawn = fake.overlay.borrow().last().unwrap().clone();
-    assert!(
-        drawn.iter().any(|c| matches!(c, Cmd::Text { .. })),
-        "{}",
-        drawn.len()
-    );
+    let items = &pages[0].items;
+    let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Autopilot", "Destination", "Driving style", "Max speed"]);
+    assert_eq!(items[0].kind, ModKind::Toggle(false));
+    let ModKind::Choice { options, index } = &items[1].kind else {
+        panic!("{:?}", items[1].kind)
+    };
+    assert_eq!((options[0].as_str(), options[1].as_str(), *index), ("Free roam", "Map waypoint", 0));
+    let ModKind::Choice { options, index } = &items[2].kind else {
+        panic!("{:?}", items[2].kind)
+    };
+    assert_eq!((options.len(), *index), (3, 1));
+    assert!(matches!(items[3].kind, ModKind::Number { min: 20.0, max: 250.0, .. }));
+    // Its indicator is off as shipped.
+    assert_eq!(drawn(&fake), (false, 0));
+
+    // Asked for in config.txt it is drawn, its texts included, well within what the overlay takes in a frame: a
+    // command over that is dropped, and the smooth corners and the light are made of many small ones.
+    let dir = folder(&[("autopilot", JSON, code)]);
+    std::fs::write(dir.path().join("autopilot").join("config.txt"), "show_hud = true\n").unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    pass(&mut rt, 1);
+    let (text, commands) = drawn(&fake);
+    assert!(text, "{commands}");
     let most = leonida_menu::overlay::MAX_COMMANDS / 2;
-    assert!(
-        drawn.len() < most,
-        "{} commands drawn, {most} allowed",
-        drawn.len()
-    );
+    assert!(commands < most, "{commands} commands drawn, {most} allowed");
+}
+
+#[test]
+fn the_speedometer_mod_loads_with_its_page_and_draws_nothing_on_foot() {
+    let code = include_str!("../../../mods/speedometer/main.lua");
+    let (_d, fake, mut rt) = rig(&[("speedometer", code)]);
+    pass(&mut rt, 1);
+    pass(&mut rt, 2);
+    assert_eq!(status(&rt, "speedometer"), Status::Running, "{:?}", fake.logs());
+    let pages = fake.pages.borrow().last().unwrap().clone();
+    let labels: Vec<_> = pages[0].items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Speedometer", "Unit", "Position", "Size"]);
+    assert_eq!(pages[0].items[0].kind, ModKind::Toggle(true));
+    assert_eq!(drawn(&fake), (false, 0));
 }
 
 #[test]

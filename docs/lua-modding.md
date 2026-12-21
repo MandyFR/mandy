@@ -182,8 +182,17 @@ title through the title's own code, on the title's own thread (`apps/leonida/src
 - `leonida.look(x, y)` pushes the right stick that far (-1 to 1 each axis) until told otherwise;
 - `leonida.exit([seconds])` ends the run.
 
-`mods\autopilot` (the title's own driving tasks drive the player's vehicle) and `mods\leonida_benchmark` (the same
-flight for everyone along `route.txt`, its frame rate in `report.txt`) are made of these; both ship disabled.
+Two hashes of `leonida.natives` are Mandy's own, not the title's; both take a vehicle's two slots and only read:
+
+- `0x4C454F4E44415348` (`VEHICLE_DASH`): the real gearbox, engine speed and lights' state of that vehicle, packed in the
+  four slots as `Game::vehicle_dash` says (`apps/leonida/src/game_actions.rs`);
+- `0x4C454F4E4C495445` (`LIGHTS_DUMP`), with an offset as a third slot: 256 bytes of its lights component, in the batch's
+  `scratch`.
+
+`mods\autopilot` (the title's own driving tasks drive the player's vehicle), `mods\speedometer` (a dash with the speed,
+the gear, the revs, the headlights and the indicators) and `mods\leonida_benchmark` (the same flight for everyone along
+`route.txt`, its frame rate in `report.txt`) are made of these. The first two are enabled and have their pages in F4,
+Vehicles; the benchmark ships disabled.
 `mods\gate_driver` takes an unattended run from the menus into the world for in-game tests (its logic is in
 `driver.lua`, tested by `crates/leonida-lua` on a stub with a simulated clock). A route of your own, a saved place
 to start from and a run's screenshots come from the game: keep them on your machine.

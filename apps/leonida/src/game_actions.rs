@@ -282,6 +282,13 @@ const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 /// Not called here (asked for any model it reads through a null for some vehicles): its handler is read for the
 /// function that gives an entity's reference ([`reference_of_entity`]).
 const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
+/// IS_VEHICLE_SIREN_ON: its code gives a script reference's object and where the object keeps its id.
+const IS_VEHICLE_SIREN_ON: u64 = 0x2BD8_340A_7E06_12F6;
+/// Not a native of the title: Mandy's own call a script makes as a native (`leonida.natives`), with a vehicle's
+/// two slots: its gearbox and engine ([`Game::vehicle_dash`]). "LEONDASH" in ASCII.
+pub const VEHICLE_DASH: u64 = 0x4C45_4F4E_4441_5348;
+/// Mandy's own: 256 bytes of a vehicle's lights component, read only ([`Game::lights_dump`]). "LEONLITE" in ASCII.
+pub const LIGHTS_DUMP: u64 = 0x4C45_4F4E_4C49_5445;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 /// SET_ENTITY_COORDS: an entity's reference (two slots), a place as four packed floats (two slots), three axis
 /// flags, a flag to clear the area, and a float; the database has it go to the title's teleport. CLEAR_PLAYER_WANTED_LEVEL:
@@ -1818,6 +1825,14 @@ impl Game {
     /// # Safety
     /// On the title's thread, from the deferred call, with the arguments that native takes.
     unsafe fn native(&self, hash: u64, args: &[u64]) -> Result<[u64; 4], String> {
+        if hash == VEHICLE_DASH {
+            // SAFETY: forwarded from this function's contract.
+            return unsafe { self.vehicle_dash(args) };
+        }
+        if hash == LIGHTS_DUMP {
+            // SAFETY: forwarded from this function's contract.
+            return unsafe { self.lights_dump(args) };
+        }
         let rva = self
             .natives
             .find(hash)
@@ -1829,6 +1844,164 @@ impl Game {
         }
         // SAFETY: a handler the scan found in the image; the rest is the caller's contract.
         Ok(unsafe { call_native(self.base + rva as usize, args) })
+    }
+
+    /// The function from a script's entity reference to the entity's object, and where the object keeps its id:
+    /// read out of IS_VEHICLE_SIREN_ON's handler as ViceHook does (0x000NULL/vicehook src/gamefields.cpp,
+    /// `innerOf` and `decodeSiren`, MIT). Read once.
+    fn entity_lookup(&self) -> Result<(usize, usize, usize), String> {
+        static FOUND: OnceLock<Result<(usize, usize, usize), String>> = OnceLock::new();
+        FOUND
+            .get_or_init(|| {
+                let inside = |at: usize| (self.base..self.base + self.size).contains(&at);
+                let rel = |code: &[u8], from: usize, op: usize| -> Option<usize> {
+                    let d = i32::from_le_bytes(code.get(op + 1..op + 5)?.try_into().ok()?);
+                    Some((from + op + 5).wrapping_add_signed(d as isize))
+                };
+                let find = |code: &[u8], want: &[u8]| code.windows(want.len()).position(|w| w == want);
+                let handler = self.base
+                    + self
+                        .natives
+                        .find(IS_VEHICLE_SIREN_ON)
+                        .ok_or("IS_VEHICLE_SIREN_ON: not found in this executable")? as usize;
+                let code = mem::read_vec(handler, 0x60).ok_or("IS_VEHICLE_SIREN_ON: not readable")?;
+                if matches!(code[0], 0xe9 | 0xff) {
+                    return Err("IS_VEHICLE_SIREN_ON is hooked".into());
+                }
+                // vmovaps [rcx], xmm0; call (the handler's own call, after it copies the entity)
+                let at = find(&code, &[0xc5, 0xf8, 0x29, 0x01, 0xe8]).ok_or("the siren native has changed")?;
+                let inner = rel(&code, handler, at + 4).filter(|a| inside(*a)).ok_or("the siren native has changed")?;
+                let code = mem::read_vec(inner, 0x40).ok_or("the siren code is not readable")?;
+                // lea rcx, [rsp + 28h]; call (the entity's object)
+                let at = find(&code[..0x36], &[0x48, 0x8d, 0x4c, 0x24, 0x28, 0xe8]).ok_or("the siren code has changed")?;
+                let lookup = rel(&code, inner, at + 5).filter(|a| inside(*a)).ok_or("the siren code has changed")?;
+                // mov ecx, [rax + id]; call (the siren's component)
+                let after = &code[at + 10..(at + 10 + 0x20).min(code.len())];
+                let id = find(after, &[0x8b, 0x88])
+                    .filter(|p| after.get(p + 6) == Some(&0xe8))
+                    .and_then(|p| after.get(p + 2..p + 6))
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
+                    .filter(|id| *id < 0x1000)
+                    .ok_or("the siren code has changed")?;
+                // The call after it: the vehicle's lights component (siren, indicators, headlights), from its id.
+                let call = find(after, &[0x8b, 0x88]).map(|p| at + 10 + p + 6).ok_or("the siren code has changed")?;
+                let lights = rel(&code, inner, call).filter(|a| inside(*a)).ok_or("the siren code has changed")?;
+                Ok((lookup, id, lights))
+            })
+            .clone()
+    }
+
+    /// [`LIGHTS_DUMP`]: 256 bytes of the vehicle's lights component from `args[2]` (a multiple of 8, below 1000h)
+    /// into the batch's scratch; slot 0 is the component's address. The speedometer mod reads the headlight switch
+    /// there (the low byte at +60h: 0 automatic, 1 off, 2 on); the other fields are not named yet.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call, inside a script's batch.
+    unsafe fn lights_dump(&self, args: &[u64]) -> Result<[u64; 4], String> {
+        let [lo, hi, from] = args[..] else {
+            return Err("the dump takes a vehicle's two slots and an offset".into());
+        };
+        let from = from as usize & 0xff8;
+        let (lookup, id_at, lights) = self.entity_lookup()?;
+        #[repr(C, align(16))]
+        struct Reference([u64; 2]);
+        let reference = Reference([lo, hi]);
+        // SAFETY: as in vehicle_dash.
+        let lookup: unsafe extern "win64" fn(*const u64) -> usize = unsafe { std::mem::transmute(lookup) };
+        let object = unsafe { lookup(reference.0.as_ptr()) };
+        if object < 0x10000 {
+            return Err("not an entity".into());
+        }
+        let id = mem::read_vec(object + id_at, 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or("the entity is not readable")?;
+        // SAFETY: the title's own component lookup (IS_VEHICLE_SIREN_ON calls it), null when there is none.
+        let lights: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(lights) };
+        let comp = unsafe { lights(id) };
+        if comp < 0x10000 {
+            return Err("no lights component".into());
+        }
+        let bytes = mem::read_vec(comp + from, 256).ok_or("the component is not readable")?;
+        let scratch = script_scratch();
+        for (i, chunk) in bytes.chunks_exact(8).enumerate().take(SCRATCH_SLOTS) {
+            // SAFETY: the batch's own 32 slots (script_scratch), on this thread.
+            unsafe { *scratch.add(i) = u64::from_le_bytes(chunk.try_into().unwrap_or_default()) };
+        }
+        Ok([comp as u64, from as u64, 0, 0])
+    }
+
+    /// [`VEHICLE_DASH`]: the gearbox and the engine of the vehicle `args` (its two slots), read from the title's
+    /// transmission and drive components as ViceHook's game fields do. Slot 0: current gear (low 32 bits) and first
+    /// forward gear (high), slot 1: reverse gear (low, -1 for none) and gear count (high), slot 2: the engine's
+    /// speed (low, f32) and redline (high, f32), slot 3: idle (low, f32) and the lights' state word (high: 40h
+    /// headlights lit, 80h high beam, 8000h and 4000h the indicators); radians a second (x 9.549 is rpm). A part the
+    /// title does not give is all ones.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn vehicle_dash(&self, args: &[u64]) -> Result<[u64; 4], String> {
+        let [lo, hi] = args[..] else {
+            return Err("the dash takes a vehicle's two slots".into());
+        };
+        let (lookup, id_at, lights) = self.entity_lookup()?;
+        let trans = self.at(Site::VehTransmission).ok_or("no transmission getter in this executable")?;
+        let drive = self.at(Site::VehDrive).ok_or("no drive getter in this executable")?;
+        #[repr(C, align(16))]
+        struct Reference([u64; 2]);
+        let reference = Reference([lo, hi]);
+        // SAFETY: the title's function from a reference to its object (read from its own native), called on its
+        // thread with a reference the script gave; it answers null for one that is not an entity.
+        let lookup: unsafe extern "win64" fn(*const u64) -> usize = unsafe { std::mem::transmute(lookup) };
+        let object = unsafe { lookup(reference.0.as_ptr()) };
+        if object < 0x10000 {
+            return Err("not an entity".into());
+        }
+        let id = mem::read_vec(object + id_at, 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or("the entity is not readable")?;
+        let int_at = |at: usize| mem::read_vec(at, 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let f32_at = |at: usize| mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let mut out = [u64::MAX; 4];
+        // SAFETY: the title's own pool lookups (found by their code), which take an entity id and answer null when
+        // the entity has no such component.
+        let trans: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(trans) };
+        let comp = unsafe { trans(id) };
+        if comp >= 0x10000 {
+            let box_at = comp + 0x10;
+            if let (Some(count), Some(now), Some(reverse), Some(first)) =
+                (int_at(box_at + 0xd4), int_at(box_at + 0xc4), int_at(box_at + 0xe4), int_at(box_at + 0xe8))
+                && (1..=16).contains(&count)
+                && (0..count).contains(&first)
+                && reverse >= -1
+                && reverse < first
+            {
+                out[0] = u64::from(now as u32) | u64::from(first as u32) << 32;
+                out[1] = u64::from(reverse as u32) | u64::from(count as u32) << 32;
+            }
+        }
+        // SAFETY: as above.
+        let drive: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(drive) };
+        let comp = unsafe { drive(id) };
+        if comp >= 0x10000
+            && let Some(engine) = mem::read_u64(comp + 0xf0)
+            && (0x10000..0x8000_0000_0000).contains(&engine)
+            && let (Some(speed), Some(redline), Some(idle)) =
+                (f32_at(engine as usize + 0x34), f32_at(engine as usize + 0x70), f32_at(engine as usize + 0x74))
+        {
+            out[2] = u64::from(speed) | u64::from(redline) << 32;
+            out[3] = (out[3] & !0xffff_ffff) | u64::from(idle);
+        }
+        // The lights component's state word (+20h): 40h the headlights, 8000h and 4000h the indicators (1 and 0 of
+        // SET_VEHICLE_INDICATOR_LIGHTS); found with LIGHTS_DUMP, switching each by its native.
+        // SAFETY: the title's own component lookup (IS_VEHICLE_SIREN_ON calls it), null when there is none.
+        let lights: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(lights) };
+        let comp = unsafe { lights(id) };
+        if comp >= 0x10000
+            && let Some(word) = f32_at(comp + 0x20)
+        {
+            out[3] = (out[3] & 0xffff_ffff) | u64::from(word) << 32;
+        }
+        Ok(out)
     }
 
     /// Where the spawned vehicle is read: the id the title's spawn keeps and its function from an id to an entity

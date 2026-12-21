@@ -182,7 +182,7 @@ pub fn request_reload() {
 
 /// A label or id kept for the menu's life: items name themselves with
 /// `&'static str`, and the same few strings come back at every reload.
-fn intern(text: &str) -> &'static str {
+pub(crate) fn intern(text: &str) -> &'static str {
     static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let mut seen = SEEN
         .get_or_init(Default::default)

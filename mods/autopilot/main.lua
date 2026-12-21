@@ -5,14 +5,13 @@
 -- tasks to the player's own ped, so the car drives itself the way the title's drivers do.
 --
 --   F7   autopilot on / off (braking, S or the left trigger, hands the car back too)
---   F8   next destination: free roam / map waypoint / saved place / the places of places.txt
---   F6   next driving style: cautious / normal / aggressive
---   F4   the mod menu's page "Autopilot": the same, the vehicle to spawn, and the benchmark
+--   F4   Vehicles, Autopilot: on / off, the destination, the driving style and the top speed
+--        (no key for the destination: F8 is the runtime's vehicle camera key)
 --
 -- config.txt sets what a run starts with, for runs with no person at the keys: skip the title's menus, spawn
 -- a vehicle with the player at its wheel and its engine running, turn the autopilot on.
 --
--- autopilot_benchmark (config.txt or the page): the player is moved to the start of circuit.txt, a vehicle is
+-- autopilot_benchmark (config.txt): the player is moved to the start of circuit.txt, a vehicle is
 -- spawned there with the player at its wheel, and the autopilot drives laps of the circuit, the same run every
 -- time; the frame rate of each lap goes to benchmark-report.txt.
 
@@ -107,9 +106,12 @@ local POLL = 0.5             -- seconds between two looks at the title
 -- as Normal it stops for cars and peds (1 + 2) and changes lanes around what blocks it (524288), and it also
 -- swerves around cars, stopped cars, peds and objects (4 + 8 + 16 + 32), does not stop at lights, and keeps to its side of the road.
 local STYLES = {
-  { name = "Cautious",   flags = 786603, speed = 13, ability = 1.0, aggressiveness = 0.0, wrong_way = 0, g = 3.5 },
-  { name = "Normal",     flags = 786603, speed = 19, ability = 1.0, aggressiveness = 0.3, wrong_way = 0, g = 6 },
-  { name = "Aggressive", flags = 786495, speed = 27, ability = 1.0, aggressiveness = 0.5, wrong_way = 0, g = 8 },
+  -- All stop for cars and people (1 + 2), steer round stopped cars, people and objects
+  -- (8 + 16 + 32) and change lanes round what blocks them (524288), with no short cut off the road (262144 left
+  -- out). Cautious and Normal stop at lights (128); Normal and Aggressive also swerve round moving cars (4).
+  { name = "Cautious",   flags = 524475, speed = 13, ability = 1.0, aggressiveness = 0.0, wrong_way = 0, g = 3.5 },
+  { name = "Normal",     flags = 524479, speed = 19, ability = 1.0, aggressiveness = 0.2, wrong_way = 0, g = 6 },
+  { name = "Aggressive", flags = 524351, speed = 27, ability = 1.0, aggressiveness = 0.6, wrong_way = 0, g = 8 },
 }
 -- Straight-line distance of the drive to a place: the road is followed until 5 m from it (with 20 the driver
 -- left the road 20 m before the place and cut the corners into walls; -1 took detours).
@@ -129,6 +131,7 @@ local VEHICLES = {
 
 -- config.txt: `name = value` lines, `#` for comments. What is not there keeps the value here.
 local config = {
+  show_hud = false,            -- draw the indicator at the top of the picture (off: the F4 page only)
   skip_menus = false,          -- press Enter every 10 s until the player is in the world
   spawn_vehicle = false,       -- at the start: spawn `vehicle` on the nearest road, the player at its wheel, engine on
   vehicle = "sultan",          -- sultan | buffalo | dominator | sanchez
@@ -184,7 +187,6 @@ end
 local DESTINATIONS = {
   { key = "roam",     name = "Free roam",    mode = "roam" },
   { key = "waypoint", name = "Map waypoint", mode = "waypoint" },
-  { key = "saved",    name = "Saved place",  mode = "place", place = place_of("saved " .. (leonida.read_file("saved.txt") or "")) },
 }
 for _, line in ipairs(lines_of("places.txt")) do
   local place, name = place_of(line)
@@ -870,14 +872,17 @@ take_spawned = function(v1, v2)
   end
 end
 
-local toggle_on, toggle_bench, choice_style, choice_destination
+local toggle_on, choice_style, choice_destination, number_speed
+
+-- Where the vehicle stood at the last look and since when; forgotten when the autopilot is turned on.
+local still = nil
 
 local function set_on(value, why)
   if on == value then return end
   on = value
   if toggle_on then toggle_on:set(on) end
   if on then
-    polled = -10
+    polled, still = -10, nil
     tell("Autopilot on")
   else
     release(false)
@@ -899,6 +904,7 @@ local function set_style(value)
   if style == value then return end
   style = value
   if choice_style then choice_style:set(style) end
+  if number_speed then number_speed:set(math.floor(STYLES[style].speed * 3.6 + 0.5)) end
   tell("Driving style: " .. STYLES[style].name)
   if bench then bench.speed = nil end   -- the line's speed for this style is set at the next look
   -- A running task takes the new style and speed as it goes.
@@ -911,13 +917,13 @@ local function set_style(value)
   end
 end
 
--- The place the player is at, kept as the destination "Saved place" (saved.txt, so it is there next time).
-local function save_place()
-  local x, y, z = leonida.player_position()
-  if not x then return tell("No place to save yet") end
-  DESTINATIONS[3].place = { x, y, z }
-  leonida.write_file("saved.txt", string.format("%.2f %.2f %.2f\n", x, y, z))
-  tell(string.format("Saved place: %.0f %.0f %.0f", x, y, z))
+-- The style's cruise speed, set on the F4 page in km/h (each style keeps its own); a running task takes it now.
+local function set_speed(kmh)
+  local s = STYLES[style]
+  s.speed = math.max(20, math.min(250, kmh)) / 3.6
+  if on and me and driving then
+    natives("tune", { { SET_DRIVE_TASK_CRUISE_SPEED, me[1], me[2], f(s.speed) } })
+  end
 end
 
 -- The benchmark: to the circuit's start with a spawned vehicle, then laps, the frame times of each kept.
@@ -966,7 +972,6 @@ local function bench_stop(why, done)
   if bench.protected then bench_options(bench.protected, me, false, bench.protected) end
   if bench.no_npc then bench_population(false) end
   bench = nil
-  if toggle_bench then toggle_bench:set(false) end
   if on then set_on(false, why) else tell(why) end
   if done and config.benchmark_exit then leonida.exit(3) end
 end
@@ -974,13 +979,11 @@ end
 local function bench_start()
   if bench then return end
   if not circuit.start or #circuit.points < 3 then
-    if toggle_bench then toggle_bench:set(false) end
     return tell("No circuit: circuit.txt is missing or empty", 8)
   end
   release(false)
   bench = { stage = "spawn", i = 1, t = 0, lap = 1, laps = {}, ms = {} }
   tank, ids = {}, {}   -- searched anew for each benchmark
-  if toggle_bench then toggle_bench:set(true) end
   spawn = nil
   -- no_npc: the traffic off from now, and the start cleared over 100 m instead of 15 (what is there already).
   local start = circuit.start
@@ -1008,7 +1011,6 @@ end
 -- Whether the vehicle stood still for STALL_SECONDS while driven: the title drops a drive task now and then
 -- (its intro scene right after the world loads does), and it is then asked again.
 local STALL_SECONDS = 8
-local still = nil
 local function stalled()
   local x, y = leonida.player_position()
   if not (x and driving) then
@@ -1411,6 +1413,7 @@ local function text_width(text, size)
   return w * size
 end
 local function indicator(now)
+  if not config.show_hud then return end
   local busy = on or bench ~= nil
   local tiles = {}
   if bench then
@@ -1520,45 +1523,23 @@ local page = leonida.menu.page("Autopilot")
 toggle_on = page:toggle("Autopilot", on, function(value)
   if bench and not value then bench_stop("Benchmark stopped") else set_on(value) end
 end,
-  "The title's own driving AI drives your vehicle (F7 too). Braking hands the car back to you.")
--- page:choice is newer than the mod menu itself: without it the keys still step through the lists.
+  "The game's own driving AI drives your vehicle (F7 too). Braking hands the car back to you.")
 if page.choice then
   choice_destination = page:choice("Destination", names(DESTINATIONS), destination, function(i) set_destination(i) end,
-    "Free roam wanders the roads; the others drive there and stop. places.txt adds places of your own (F8 too).")
+    "Free roam wanders the roads; Map waypoint drives to the waypoint of the map and stops there.")
   choice_style = page:choice("Driving style", names(STYLES), style, function(i) set_style(i) end,
-    "Cautious about 45 km/h, Normal 70, Aggressive 130 and through the traffic (F6 too).")
-  page:choice("Vehicle to spawn", names(VEHICLES), vehicle_choice, function(i)
-    vehicle_choice = i
-    tell("Vehicle to spawn: " .. VEHICLES[i].name)
-  end, "Only chooses the vehicle: \"Spawn a vehicle and get in\" and the benchmark make it.")
+    "Cautious stops for everything, Normal drives like the traffic, Aggressive passes and runs the lights.")
 end
-page:action("Save this place as a destination", function() save_place() end,
-  "Remembers where you are as the destination \"Saved place\".")
-page:action("Spawn a vehicle and get in", function() spawn_vehicle() end,
-  "Moves you to the nearest road, spawns the vehicle chosen above, puts you at its wheel, engine on.")
-page:action("Set the benchmark start here", function() want_start = true end,
-  "The benchmark will start from where you are now, facing the way you face (start.txt).")
-toggle_bench = page:toggle("Autopilot benchmark", false, function(value)
-  if value then bench_start() else bench_stop("Benchmark stopped") end
-end, "Moves you to the start of the circuit in a spawned vehicle and drives laps of it: the same run every time. The frame rate of each lap goes to benchmark-report.txt.")
-
-page:toggle("Benchmark: no damage", config.no_damages, function(value) config.no_damages = value end,
-  "While the benchmark runs, the vehicle and you take no damage. Read when the benchmark starts.")
-page:toggle("Benchmark: infinite fuel", config.infinite_fuel, function(value) config.infinite_fuel = value end,
-  "While the benchmark runs, the tank is kept full and cannot leak, and the engine stays whole. "
-    .. "Read when the benchmark starts.")
-page:toggle("Benchmark: no traffic, no people", config.no_npc, function(value) config.no_npc = value end,
-  "While the benchmark runs, the title makes no traffic and no people.")
+if page.number then
+  number_speed = page:number("Max speed", math.floor(STYLES[style].speed * 3.6 + 0.5),
+    { min = 20, max = 250, step = 5, decimals = 0, suffix = " km/h" }, function(value) set_speed(value) end)
+end
 
 leonida.on("key", function(key, down)
   if not down then return end
   if key == "F7" then
     if bench then bench_stop("Benchmark stopped") else set_on(not on) end
-  elseif key == "F8" then
-    set_destination(destination % #DESTINATIONS + 1)
-  elseif key == "F6" then
-    set_style(style % #STYLES + 1)
   end
 end)
 
-say("loaded: F7 on/off, F8 destination, F6 driving style")
+say("loaded: F7 on/off; F4, Vehicles, Autopilot")
