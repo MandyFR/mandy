@@ -58,11 +58,53 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The sun shadow tiles' flag packer (2f03a2df10503cef): two words of its code, after which the
+/// upper field of each tile's packed byte no longer spills into the next one. The OR reduction
+/// read at 0xbe8 sits in s20 until the load at 0x1334 replaces it: its low nibble is kept in s9
+/// first (s9 is not read before the pack), and the pack at 0x1354 adds it to s8 shifted by 4.
+/// s8 is `s21 & 15` or 2 (through a readfirstlane), so neither field carries into the other; no
+/// SCC of the two is read before the shift at 0x1390, and s46 feeds the image_store at 0x13e4.
+/// Without it, 16x16 squares of the sun's shadow come out black. `LEONIDA_SUN_TILE_PACK=0`
+/// leaves the title's code; only this program's key depends on the switch.
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+/// `LEONIDA_SUN_TILE_PACK`: on unless `0`.
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sun_tile_pack_asked(std::env::var("LEONIDA_SUN_TILE_PACK").ok().as_deref()))
+}
+
+fn sun_tile_pack_asked(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// The rules of [`CODE`] (and [`SUN_TILE_PACK`] when on) for a program's GFX10 code as stored,
+/// on this host, in the table's order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_with(code.len(), code_key(code), sun_tile_pack())
+}
+
+fn code_rules_with(len: usize, fnv: u64, sun_tiles: bool) -> impl Iterator<Item = &'static Code> {
+    let sun = if sun_tiles { SUN_TILE_PACK } else { &[] };
     CODE.iter()
+        .chain(sun)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -71,6 +113,11 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    apply_rules(code, rules);
+}
+
+/// `rules`' words written into `code`, each stretch padded with `s_nop`.
+fn apply_rules(code: &mut [u8], rules: Vec<&Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -1717,5 +1764,43 @@ mod tiled_shadow_tests {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sun_tile_pack_tests {
+    use super::{CODE, Code, SUN_TILE_PACK, apply_rules, code_rules_with, sun_tile_pack_asked};
+
+    const LEN: usize = 7424;
+    const FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+
+    #[test]
+    fn the_switch_is_on_unless_zero() {
+        assert!(sun_tile_pack_asked(None));
+        assert!(sun_tile_pack_asked(Some("1")));
+        assert!(sun_tile_pack_asked(Some("")));
+        assert!(!sun_tile_pack_asked(Some("0")));
+        assert!(!sun_tile_pack_asked(Some(" 0 ")));
+    }
+
+    /// Both words, on every host, for the one program only, and only with the switch on.
+    #[test]
+    fn the_two_words_apply_to_the_packer_alone() {
+        let on: Vec<&Code> = code_rules_with(LEN, FNV, true).collect();
+        assert_eq!(on.len(), 2);
+        assert!(on.iter().all(|r| r.every_host));
+        assert_eq!(code_rules_with(LEN, FNV, false).count(), 0);
+        assert_eq!(code_rules_with(LEN, FNV ^ 1, true).count(), 0);
+        assert_eq!(code_rules_with(LEN + 4, FNV, true).count(), 0);
+        // No rule of the main table touches the packer, so the two cannot overlap another stretch.
+        assert!(!CODE.iter().any(|r| r.len == LEN && r.fnv == FNV));
+        let mut code = vec![0u8; LEN];
+        apply_rules(&mut code, on);
+        let word = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0x1330), 0x8709_8F14);
+        assert_eq!(word(0x1354), 0x98AE_0809);
+        assert_eq!(word(0x1334), 0);
+        assert_eq!(word(0x1350), 0);
+        assert_eq!(SUN_TILE_PACK.iter().map(|r| r.to - r.from).sum::<usize>(), 8);
     }
 }
