@@ -23,8 +23,7 @@
   <a href="#want-to-help">Want to help?</a> |
   <a href="#credits">Credits</a> |
   <a href="#license">License</a> |
-  <a href="https://discord.gg/GrandTheftPC">Discord</a> |
-  <a href="https://t.me/mandyport">Telegram</a>
+  <a href="https://discord.gg/pKmZTCb3QY">Discord</a>
 </p>
 
 **Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
@@ -42,7 +41,7 @@ This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and 
 > game (translated shaders, compiled pipelines, caches and your saves) comes from your copy and stays on your PC:
 > never share those files. Mandy is not affiliated with or endorsed by the game's publisher or by Microsoft.
 
-Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
+Discord: https://discord.gg/pKmZTCb3QY
 
 ## Where it stands
 

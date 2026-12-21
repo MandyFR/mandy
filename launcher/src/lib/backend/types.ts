@@ -111,6 +111,8 @@ export interface Config {
    * without it reads false.
    */
   savesOffered?: boolean
+  /** The window that says Mandy's Discord has changed was closed: not shown again. Absent in an older config (shown once). */
+  discordMovedSeen?: boolean
   /**
    * What choosing PS5 Pro replaced, by key (a settings.ini key, or `dlssPreset`): the values before and the ones it wrote.
    * Absent while it is not on.
