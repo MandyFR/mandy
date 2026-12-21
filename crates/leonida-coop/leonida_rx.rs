@@ -166,6 +166,19 @@ fn take_address_proof(
     true
 }
 
+/// Whether the player whom the relay sees at `public` is on this PC's own network: the relay sees
+/// both of us behind one address, or both at private ones (a relay on this network or VPN).
+/// Anyone may have a private address on their own network.
+fn on_our_network(rt: &CoopRuntime, public: Option<SocketAddr>) -> bool {
+    let ip = |a: SocketAddr| canonicalize_socket_addr(a).ip();
+    match (public.map(ip), rt.local_public_addr.to_peer_socket_addr().map(ip)) {
+        (Some(theirs), Some(ours)) => {
+            theirs == ours || (is_lan_or_vpn_ip(theirs) && is_lan_or_vpn_ip(ours))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a packet that came straight from `src` (not through the relay) may speak for whom it
 /// names.
 fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket, now_ms: u64) -> bool {
@@ -189,7 +202,7 @@ fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket, now_
             && (same_ip(p.punch_public_addr)
                 || same_ip(p.punch_lan_addr)
                 // On the player's own network or VPN, an address has several faces.
-                || is_lan_or_vpn_ip(ip));
+                || (is_lan_or_vpn_ip(ip) && on_our_network(rt, p.punch_public_addr)));
         // A direct host goes on sending where it did until the player's new port has answered.
         let known = same_ip(Some(p.addr))
             && (!is_direct_host(rt) || src == p.addr || is_proven(rt, src, now_ms));
@@ -201,7 +214,7 @@ fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket, now_
     if let Some(m) = rt.pending_punch_targets.iter().find(|m| m.peer_id == id) {
         return same_ip(Some(m.public_addr))
             || same_ip(m.lan_addr)
-            || is_lan_or_vpn_ip(ip);
+            || (is_lan_or_vpn_ip(ip) && on_our_network(rt, Some(m.public_addr)));
     }
     // A stranger at the port of a direct session's host: welcome, as the engine has it, once its
     // address has answered. A room's players are introduced by its relay, which asks for the
@@ -747,6 +760,37 @@ mod leonida_rx_tests {
         let (mut budget, e) = (Vec::new(), MycpPacket::Event(boom(GUEST, 9.0, 0)));
         let passed = (0..200).filter(|_| within_rx_budget(&mut budget, &e, 5_000)).count();
         assert!((2..=10).contains(&passed), "{passed} in a second");
+    }
+
+    /// A private address is on every network: it speaks for a player of ours only.
+    #[test]
+    fn a_private_address_is_a_neighbours_only_when_the_player_is_one() {
+        let mut rt = session(COOP_MODE_CLIENT);
+        rt.relay_addr = Some(addr(OFFICIAL_PUBLIC_RELAY_ADDR));
+        rt.local_public_addr = WireAddr::v4([198, 51, 100, 7], 5000);
+        rt.pending_punch_targets.push(PendingPunchMeta {
+            peer_id: HOST,
+            public_addr: addr("203.0.113.5:4000"),
+            lan_addr: None,
+            nat_type: NAT_UNKNOWN,
+            last_tx_ms: 0,
+            burst_count: 0,
+        });
+        let near = addr("192.168.1.66:4000");
+        let ok = |rt: &CoopRuntime| direct_sender_ok(rt, near, &state(HOST, 0), NOW);
+        assert!(!ok(&rt), "the player is elsewhere");
+        rt.pending_punch_targets[0].lan_addr = Some(addr("192.168.1.66:7788"));
+        assert!(ok(&rt), "the address the player gave as its own (a VPN's)");
+        rt.pending_punch_targets[0].lan_addr = None;
+        rt.pending_punch_targets[0].public_addr = addr("198.51.100.7:4100");
+        assert!(ok(&rt), "behind our router");
+        // A relay on this network sees private addresses; ours has to be one too.
+        rt.pending_punch_targets[0].public_addr = addr("192.168.1.20:4100");
+        assert!(!ok(&rt));
+        rt.local_public_addr = WireAddr::v4([192, 168, 1, 30], 5000);
+        assert!(ok(&rt));
+        rt.local_public_addr = WireAddr::NONE;
+        assert!(!ok(&rt), "not known: no");
     }
 
     #[test]

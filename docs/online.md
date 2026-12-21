@@ -62,6 +62,8 @@ guests' own missions. Joining still takes you next to the host, once. Missions a
   players join as before; a client that does not answer it cannot join. A PC that runs such an engine answers for its
   own address, so this does not stop someone who targets one of them.
 - **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second.
+- **On your network.** In a session with a code, a private address speaks for a player only when that player is on
+  the same network as you.
 - Nothing is encrypted or signed: someone on the path between two players can still read and forge.
 
 ## The game's code
