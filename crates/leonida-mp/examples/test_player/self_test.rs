@@ -3,7 +3,10 @@
 use std::net::UdpSocket;
 use std::time::Duration;
 
-use crate::player::{CAR, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR};
+use crate::player::{
+    CAR, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
+    RADIUS_WITH_HELICOPTER,
+};
 use crate::sim_host::{Guest, SILENCE, SimHost};
 use crate::{Config, Scenario, run};
 
@@ -39,6 +42,14 @@ const CASES: &[Case] = &[
         seconds: 12,
         players: 1,
         check: drive,
+    },
+    // Up and down again: the way to 260 m starts later than an automatic test may last.
+    Case {
+        title: "helico",
+        scenario: Scenario::Fly,
+        seconds: 12,
+        players: 1,
+        check: fly,
     },
     Case {
         title: "chat",
@@ -225,6 +236,18 @@ fn drive(_: &[Player], guests: &[Guest]) -> Result<(), String> {
         "il doit conduire, à pied avant et après",
     )?;
     ensure(g.cars == [CAR], "véhicule inattendu")?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn fly(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    stays_at(g, RADIUS_WITH_HELICOPTER)?;
+    ensure(
+        g.driving > 100 && g.walking > 100,
+        "il doit voler, à pied avant et après",
+    )?;
+    ensure(g.cars == [HELICOPTER], "appareil inattendu")?;
+    ensure(g.high > 10.0, &format!("monté à {:.1} m seulement", g.high))?;
     ensure(g.said_bye, "départ non annoncé")
 }
 

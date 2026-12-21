@@ -43,6 +43,8 @@ Faux joueur de test pour le multijoueur.
   --scenario NOM      marche     marche puis court en cercle à 4 m de l'hôte (par défaut)
                       visee      vise et tire en l'air
                       vehicule   monte en voiture, tourne à 12 m, redescend
+                      helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
+                                 260 m, revient et se pose (60 s au moins pour tout voir)
                       chat       envoie un message
                       muet       rejoint l'hôte puis n'envoie plus rien
                       coupure    disparaît à la fin sans prévenir
@@ -56,6 +58,7 @@ pub enum Scenario {
     Walk,
     Aim,
     Drive,
+    Fly,
     Chat,
     Mute,
     Vanish,
@@ -67,6 +70,7 @@ impl Scenario {
             "marche" => Self::Walk,
             "visee" => Self::Aim,
             "vehicule" => Self::Drive,
+            "helico" => Self::Fly,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
             "coupure" => Self::Vanish,
@@ -332,6 +336,7 @@ mod tests {
         };
         assert_eq!((c.name.as_str(), c.seconds, c.players), ("Bob", 5, 3));
         assert_eq!(c.scenario, Scenario::Drive);
+        assert_eq!(Scenario::parse("helico"), Some(Scenario::Fly));
         for no in [
             "",
             "--name Bob",

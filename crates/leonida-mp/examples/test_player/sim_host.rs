@@ -42,6 +42,8 @@ pub struct Guest {
     /// Nearest and farthest from the host, flat distance.
     pub near: f32,
     pub far: f32,
+    /// The most above the host.
+    pub high: f32,
     pub top_speed: f32,
     /// The longest way between two states, in metres.
     pub biggest_step: f32,
@@ -259,6 +261,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         chats: Vec::new(),
         near: f32::MAX,
         far: 0.0,
+        high: 0.0,
         top_speed: 0.0,
         biggest_step: 0.0,
         last_pos: None,
@@ -294,6 +297,7 @@ fn note_state(g: &mut Guest, s: &CoopStatePacket, host: [f32; 3], now: Instant) 
     let away = (s.pos[0] - host[0]).hypot(s.pos[1] - host[1]);
     g.near = g.near.min(away);
     g.far = g.far.max(away);
+    g.high = g.high.max(s.pos[2] - host[2]);
     g.top_speed = g.top_speed.max(vec3_len(s.vel));
     if let Some(was) = g.last_pos {
         g.biggest_step = g.biggest_step.max(vec3_dist(was, s.pos));
