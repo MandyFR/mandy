@@ -1930,6 +1930,8 @@ struct CoopRuntime {
     rx_obj_reasm_mask: u8,
     rx_obj_reasm_chunks: Vec<(u8, Vec<SyncedMissionObject>)>,
     loopback: Option<LoopbackHandle>,
+    /// Leonida: what each player sent this second (`leonida_rx.rs`).
+    rx_budgets: Vec<RxBudget>,
 }
 
 impl CoopRuntime {
@@ -2144,6 +2146,7 @@ impl CoopRuntime {
             rx_obj_reasm_mask: 0,
             rx_obj_reasm_chunks: Vec::new(),
             loopback: None,
+            rx_budgets: Vec::new(),
         }
     }
 }
@@ -5069,7 +5072,7 @@ pub fn probe_regions_blocking() -> Vec<RegionProbeInfo> {
         (g, list)
     };
 
-    let sock = match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))) {
+    let sock = match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -5136,6 +5139,10 @@ pub fn probe_regions_blocking() -> Vec<RegionProbeInfo> {
         }
 
         match sock.recv_from(&mut recv_buf) {
+            // Only a relay asked may answer.
+            Ok((_, src))
+                if !alt_stun_targets.contains(&src)
+                    && !resolved_targets.iter().any(|(_, _, sa)| *sa == Some(src)) => {}
             Ok((n, src)) => {
                 if let Some(RelayMessage::StunReflect {
                     client_ms,
@@ -5530,7 +5537,8 @@ pub fn request_public_rooms_from(relay_addr: &str) -> Result<Vec<PublicLobbyEntr
         if let Some((n, src, _)) =
             recv_on_matched_pair(sock4.as_ref(), sock6.as_ref(), &mut recv_buf)
         {
-            if let Some(msg) = RelayMessage::decode(&recv_buf[..n]) {
+            let asked = candidates.contains(&src);
+            if let Some(msg) = asked.then(|| RelayMessage::decode(&recv_buf[..n])).flatten() {
                 match msg {
                     RelayMessage::MasterServers {
                         nonce: rx_nonce,
@@ -7259,7 +7267,6 @@ pub fn send_chat(text: &str) -> bool {
     };
     let _sent = send_raw_to_all_locked(&rt, &pkt.encode());
     let tagged = format!("{} {sender}", PlatformTag::PcWindows.badge());
-    tracing::info!("[COOP] Chat TX {tagged}: {clean}");
     push_chat_locked(&mut rt, tagged, clean);
     true
 }
@@ -10138,7 +10145,7 @@ fn submit_host_world_sync_inner(
 }
 
 fn udp_route_local_ipv4(target: Ipv4Addr) -> Option<Ipv4Addr> {
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
     sock.connect(SocketAddr::V4(SocketAddrV4::new(target, 80)))
         .ok()?;
     if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
@@ -11140,9 +11147,7 @@ pub fn decode_lan_beacon(buf: &[u8], src_ip: IpAddr) -> Option<LanHostInfo> {
         return None;
     }
     let name_end = buf[12..28].iter().position(|&b| b == 0).unwrap_or(16);
-    let raw_name = String::from_utf8_lossy(&buf[12..12 + name_end])
-        .trim()
-        .to_owned();
+    let raw_name = menyoo_mp_proto::clean_wire_text(&buf[12..12 + name_end], false);
     let host_name = if raw_name.is_empty() {
         "LAN Host".to_owned()
     } else {
@@ -11201,14 +11206,14 @@ pub fn compute_subnet_broadcast_ipv4(ip: Ipv4Addr, prefix_len: u8) -> Option<Ipv
 const LAN_BEACON_MULTICAST_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 
 fn create_lan_beacon_tx_sockets() -> (Option<UdpSocket>, Option<UdpSocket>) {
-    let b4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+    let b4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
         .ok()
         .inspect(|s| {
             let _ = s.set_nonblocking(true);
             let _ = s.set_broadcast(true);
         });
     let b6 = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::UNSPECIFIED,
+        ANY_V6,
         0,
         0,
         0,
@@ -11229,6 +11234,13 @@ fn broadcast_lan_beacon_v2(
     bsock6: Option<&UdpSocket>,
     beacon: &[u8; LAN_BEACON_SIZE],
 ) {
+    if cfg!(test) {
+        // The tests stay on this PC (`ANY_V4`).
+        if let Some(s4) = bsock4 {
+            let _ = s4.send_to(beacon, (Ipv4Addr::LOCALHOST, LAN_BEACON_PORT));
+        }
+        return;
+    }
     let mut sent_any_v4 = false;
     let mut sent_pairs: Vec<(Ipv4Addr, Ipv4Addr)> = Vec::with_capacity(6);
     for adapter in enumerate_windows_ipv4_adapters() {
@@ -11488,7 +11500,13 @@ fn http_simple_request(
     raw_req: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let sa = host_port.to_socket_addrs().ok()?.find(|a| a.is_ipv4())?;
+    // The address comes from whoever answered the search: a router is on this network.
+    let sa = host_port
+        .to_socket_addrs()
+        .ok()?
+        .find(|a| {
+            a.is_ipv4() && is_lan_or_vpn_ip(a.ip()) && (!a.ip().is_loopback() || cfg!(test))
+        })?;
     let mut stream = TcpStream::connect_timeout(&sa, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -11538,7 +11556,7 @@ fn upnp_map_udp_port(local_ip: Ipv4Addr, port: u16) -> Option<(Ipv4Addr, u16, Ac
     if port == 0 || local_ip.is_loopback() || local_ip.is_unspecified() {
         return None;
     }
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
     let ssdp_dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900));
     for st in [
@@ -11652,7 +11670,7 @@ fn natpmp_map_udp_port(gateway: Ipv4Addr, port: u16) -> Option<(Ipv4Addr, u16, A
     if port == 0 || gateway.is_loopback() || gateway.is_unspecified() {
         return None;
     }
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(220)));
     let gw_sa = SocketAddr::V4(SocketAddrV4::new(gateway, 5351));
     let req = encode_natpmp_udp_map_req(port, port, 3600);
@@ -11719,7 +11737,7 @@ fn release_active_nat_mapping_async() {
             internal_port,
         } => {
             if let Ok(sock) =
-                UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+                UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
             {
                 let req = encode_natpmp_udp_map_req(internal_port, 0, 0);
                 let _ = sock.send_to(&req, SocketAddr::V4(SocketAddrV4::new(gateway, 5351)));
@@ -11791,7 +11809,7 @@ fn decode_rfc5389_binding_response(buf: &[u8], expected_txn: [u8; 12]) -> Option
 /// Fast `<200 ms` pure-`std` RFC 5389 public STUN probe against Cloudflare & Google anycast STUN
 /// so external IPv4:port + Cone/Symmetric NAT classification works even without a custom VPS!
 fn probe_public_stun_rfc5389() -> Option<(SocketAddr, u8)> {
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
     let local_port = sock.local_addr().ok()?.port();
     let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
     let servers = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
@@ -11968,7 +11986,8 @@ pub fn build_birthday_spray_addrs(
 
 /// Copies UTF-8 text into the Windows clipboard as `CF_UNICODETEXT` (`0` dependencies, fail-safe).
 pub fn copy_text_to_clipboard(text: &str) -> bool {
-    if text.is_empty() {
+    // Not from a test: the clipboard is the developer's own.
+    if text.is_empty() || cfg!(test) {
         return false;
     }
     #[cfg(target_os = "windows")]
@@ -12312,7 +12331,7 @@ fn bind_dual_stack_udp(
     port: u16,
 ) -> Result<(UdpSocket, Option<UdpSocket>, u16, bool), String> {
     match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
-        Ipv4Addr::UNSPECIFIED,
+        ANY_V4,
         port,
     ))) {
         Ok(sock4) => {
@@ -12320,7 +12339,7 @@ fn bind_dual_stack_udp(
             configure_coop_udp_socket(&sock4);
             let actual_port = sock4.local_addr().map_or(port, |a| a.port());
             if let Ok(sock6) = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::UNSPECIFIED,
+                ANY_V6,
                 actual_port,
                 0,
                 0,
@@ -12340,7 +12359,7 @@ fn bind_dual_stack_udp(
     }
     // Fallback for IPv6-only machines where `0.0.0.0` bind is unavailable.
     let sock6 = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::UNSPECIFIED,
+        ANY_V6,
         port,
         0,
         0,
@@ -12354,6 +12373,7 @@ fn bind_dual_stack_udp(
 
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.peers.clear();
+    rt.rx_budgets.clear();
     rt.seq = 0;
     rt.story_seq = 0;
     rt.party_seq = 0;
@@ -12527,17 +12547,6 @@ fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.rx_obj_reasm_total = 0;
     rt.rx_obj_reasm_mask = 0;
     rt.rx_obj_reasm_chunks.clear();
-}
-
-/// Builds the local RFC1918 / LAN `WireAddr` for same-LAN hairpin direct UDP upgrades (`PunchSync`).
-fn local_lan_wire_addr(local_port: u16) -> WireAddr {
-    if let Some(v4) = detect_local_ipv4() {
-        return WireAddr::v4(v4.octets(), local_port);
-    }
-    if let Some(v6) = detect_local_ipv6() {
-        return WireAddr::v6(v6.octets(), local_port);
-    }
-    WireAddr::NONE
 }
 
 /// Computes the ordered 3-path UDP NAT hole-punch probe target list for a remote peer:
@@ -12738,6 +12747,10 @@ fn resolve_socket_addrs_ordered(
         return Ok((normalized, addrs.clone()));
     }
     let host = host_label_from_normalized(&normalized);
+    if cfg!(test) && host != "localhost" {
+        // The tests stay on this PC (`ANY_V4`).
+        return Err(format!("DNS lookup failed for '{host}' — check spelling or internet connection"));
+    }
     let iter = normalized.to_socket_addrs().map_err(|_| {
         format!("DNS lookup failed for '{host}' — check spelling or internet connection")
     })?;
@@ -12773,7 +12786,7 @@ fn bind_matched_udp_pair(
     let need_v6 = targets.iter().any(|a| a.is_ipv6());
     let mut last_err: Option<String> = None;
     let sock4 = if need_v4 {
-        match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))) {
+        match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))) {
             Ok(s) => {
                 let _ = s.set_nonblocking(true);
                 Some(s)
@@ -12788,7 +12801,7 @@ fn bind_matched_udp_pair(
     };
     let sock6 = if need_v6 {
         match UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::UNSPECIFIED,
+            ANY_V6,
             0,
             0,
             0,
@@ -13343,7 +13356,7 @@ pub fn start_local_relay_and_create_room(player_name: &str) -> Result<(String, S
         .unwrap_or_else(|| connect_addr.clone());
     let code_str = create_room_with_embedded(&connect_addr, player_name, Some(handle))?;
     tracing::info!(
-        "[COOP] Started local embedded relay on 0.0.0.0:{relay_port} (share {display_addr} {code_str})"
+        "[COOP] Started local embedded relay on 0.0.0.0:{relay_port}"
     );
     Ok((code_str, display_addr))
 }
@@ -13479,6 +13492,8 @@ fn create_room_with_embedded(
     let mut last_retry = Instant::now();
     let mut alt_probed = false;
     let mut recv_buf = [0u8; MAX_UDP_PAYLOAD + 64];
+    // Only the relay asked may answer (`candidates` are already canonical addresses).
+    let asked = |src: &SocketAddr| candidates.contains(src);
     let mut created_code: Option<(SocketAddr, bool, RoomCode, WireAddr)> = None;
     let mut last_err: Option<String> = None;
 
@@ -13495,7 +13510,7 @@ fn create_room_with_embedded(
         if let Some((n, src, from_v6)) =
             recv_on_matched_pair(sock4.as_ref(), sock6.as_ref(), &mut recv_buf)
         {
-            if let Some(msg) = RelayMessage::decode(&recv_buf[..n]) {
+            if let Some(msg) = asked(&src).then(|| RelayMessage::decode(&recv_buf[..n])).flatten() {
                 match msg {
                     RelayMessage::RoomCreated {
                         room_code,
@@ -13596,6 +13611,8 @@ fn create_room_with_embedded(
         *g = Some(ipv6_display.clone());
     }
     let (beacon_tx_socket, beacon_tx_v6_socket) = create_lan_beacon_tx_sockets();
+    // Looked up here, on this thread, so the game's thread never waits for it.
+    let _ = local_lan_wire_addr(local_port);
     {
         let beacon = encode_lan_beacon(local_id, local_port, 0, &clean_name, v6_opt);
         broadcast_lan_beacon_v2(
@@ -13609,7 +13626,7 @@ fn create_room_with_embedded(
         COOP_EMBEDDED_RELAY_PORT.store(port, Ordering::Release);
     }
     let paired_v4_for_v6_relay = if resolved.is_ipv6() {
-        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
             .ok()
             .inspect(|s| {
                 let _ = s.set_nonblocking(true);
@@ -13685,7 +13702,7 @@ fn create_room_with_embedded(
     }
     set_conn_error(None);
 
-    tracing::info!("[COOP] Created room {code_str} via relay {relay_str} (peer_id={local_id:#x})");
+    tracing::info!("[COOP] Created a room via {} (peer_id={local_id:#x})", log_addr(&relay_str));
     Ok(code_str)
 }
 
@@ -13939,14 +13956,17 @@ fn join_room_by_code_with_secret(
         if let Some((n, src, from_v6)) =
             recv_on_matched_pair(sock4.as_ref(), sock6.as_ref(), &mut recv_buf)
         {
-            if let Some(msg) = RelayMessage::decode(&recv_buf[..n]) {
+            let asked =
+                candidates.contains(&src) || fanout_relays.iter().any(|(_, sa)| *sa == src);
+            if let Some(msg) = asked.then(|| RelayMessage::decode(&recv_buf[..n])).flatten() {
                 match msg {
                     RelayMessage::RoomJoined {
+                        room_code: rc,
                         host_peer_id,
                         public_addr,
                         peers,
                         ..
-                    } => {
+                    } if rc == room_code => {
                         let matched_region = fanout_relays
                             .iter()
                             .find(|(_, sa)| *sa == src)
@@ -14111,7 +14131,7 @@ fn join_room_by_code_with_secret(
     let mut seed_punch_targets: Vec<PendingPunchMeta> = Vec::new();
     for ep in &initial_peers {
         if ep.peer_id != local_id
-            && let Some(sa) = ep.public_addr.to_socket_addr()
+            && let Some(sa) = ep.public_addr.to_peer_socket_addr()
         {
             for target_sa in build_three_path_punch_addrs(
                 local_public_addr,
@@ -14136,7 +14156,7 @@ fn join_room_by_code_with_secret(
     let code_str = room_code.format_string();
     let relay_str = resolved.to_string();
     let paired_v4_for_v6_relay = if resolved.is_ipv6() {
-        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
             .ok()
             .inspect(|s| {
                 let _ = s.set_nonblocking(true);
@@ -14211,7 +14231,8 @@ fn join_room_by_code_with_secret(
     set_conn_error(None);
 
     tracing::info!(
-        "[COOP] Joined room {code_str} via relay {relay_str} (host={host_peer_id:#x}, peers={})",
+        "[COOP] Joined a room via {} (host={host_peer_id:#x}, peers={})",
+        log_addr(&relay_str),
         initial_peers.len()
     );
     Ok(code_str)
@@ -14352,7 +14373,7 @@ fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), 
     COOP_MODE.store(COOP_MODE_HOST, Ordering::Release);
     COOP_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     COOP_ACTIVE.store(true, Ordering::Release);
-    tracing::info!("[COOP] Direct P2P Host listening on {bind_display} (peer_id={local_id:#x})");
+    tracing::info!("[COOP] Direct P2P Host listening on port {actual_port} (peer_id={local_id:#x})");
     Ok((bind_display, actual_port))
 }
 
@@ -14362,8 +14383,8 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
 
     queue_despawns(leave_lobby());
     let bind_addr = match resolved.ip() {
-        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
-        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(ANY_V6, 0, 0, 0)),
+        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)),
     };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("UDP client bind failed: {e}"))?;
     let _ = sock.set_nonblocking(true);
@@ -14442,7 +14463,7 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
     COOP_MODE.store(COOP_MODE_CLIENT, Ordering::Release);
     COOP_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     COOP_ACTIVE.store(true, Ordering::Release);
-    tracing::info!("[COOP] Direct P2P Client joining {remote_str} (peer_id={local_id:#x})");
+    tracing::info!("[COOP] Direct P2P Client joining {} (peer_id={local_id:#x})", log_addr(&remote_str));
     Ok(remote_str)
 }
 
@@ -14459,8 +14480,8 @@ pub fn join_dedicated_server(
 
     queue_despawns(leave_lobby());
     let bind_addr = match resolved.ip() {
-        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
-        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(ANY_V6, 0, 0, 0)),
+        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)),
     };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("UDP client bind failed: {e}"))?;
     let _ = sock.set_nonblocking(true);
@@ -14510,6 +14531,9 @@ pub fn join_dedicated_server(
 
     while Instant::now() < deadline {
         match sock.recv_from(&mut rx_buf) {
+            // Only the server asked may answer.
+            Ok((_, raw_src))
+                if canonicalize_socket_addr(raw_src) != canonicalize_socket_addr(resolved) => {}
             Ok((n, raw_src)) if n >= 6 => {
                 let src = canonicalize_socket_addr(raw_src);
                 if rx_buf[0..4] == DEDICATED_AUTH_MAGIC {
@@ -14671,7 +14695,7 @@ pub fn join_dedicated_server(
     COOP_MODE.store(COOP_MODE_CLIENT, Ordering::Release);
     COOP_SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     COOP_ACTIVE.store(true, Ordering::Release);
-    tracing::info!("[COOP] Connected to Dedicated Server {remote_str} (peer_id={local_id:#x})");
+    tracing::info!("[COOP] Connected to Dedicated Server {} (peer_id={local_id:#x})", log_addr(&remote_str));
     Ok(remote_str)
 }
 
@@ -17072,7 +17096,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             let from_expected_ctrl =
                                 expected_ctrl_addr.is_some_and(|exp| exp == src);
                             match rmsg {
-                                RelayMessage::RelayForward { payload, .. } => {
+                                RelayMessage::RelayForward {
+                                    payload, sender_peer_id, ..
+                                } if from_expected_ctrl => {
                                     if payload.len() >= 8
                                         && payload[0..4] == RELAY_MAGIC
                                         && payload[4] == RELAY_PROTO_VER
@@ -17084,11 +17110,14 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                             max_players,
                                             name,
                                         }) = RelayMessage::decode(&payload)
+                                            && peer_id == sender_peer_id
                                         {
                                             incoming_room_meta =
                                                 Some((room_code, peer_id, flags, max_players, name));
                                         }
-                                    } else if let Some(pkt) = MycpPacket::decode(&payload) {
+                                    } else if let Some(pkt) = MycpPacket::decode(&payload)
+                                        && relay_vouches_for(sender_peer_id, &pkt)
+                                    {
                                         let rx_ext = extract_rx_ext(&payload);
                                         COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
                                         recv_mycp.push((src, true, rx_ext, pkt));
@@ -17100,7 +17129,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     flags,
                                     max_players,
                                     name,
-                                } => {
+                                } if from_expected_ctrl || direct_meta_ok(&rt, src) => {
                                     incoming_room_meta =
                                         Some((room_code, peer_id, flags, max_players, name));
                                 }
@@ -17117,7 +17146,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     need_immediate_state_tx = true;
                                     for ep in peers {
                                         if ep.peer_id != local_pid
-                                            && let Some(sa) = ep.public_addr.to_socket_addr()
+                                            && let Some(sa) = ep.public_addr.to_peer_socket_addr()
                                         {
                                             punch_targets.push((
                                                 ep.peer_id,
@@ -17145,7 +17174,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                         }
                                         need_immediate_state_tx = true;
                                         need_punch_sync_broadcast = true;
-                                        if let Some(sa) = peer.public_addr.to_socket_addr() {
+                                        if let Some(sa) = peer.public_addr.to_peer_socket_addr() {
                                             punch_targets.push((
                                                 peer.peer_id,
                                                 Some(canonicalize_socket_addr(sa)),
@@ -17162,9 +17191,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     ..
                                 } if from_expected_ctrl => {
                                     if sender_peer_id != 0 && sender_peer_id != local_pid {
-                                        let lan_sa = local_lan_addr
-                                            .to_socket_addr()
-                                            .map(canonicalize_socket_addr);
+                                        let public = rt
+                                            .pending_punch_targets
+                                            .iter()
+                                            .find(|m| m.peer_id == sender_peer_id)
+                                            .map(|m| m.public_addr);
+                                        let lan_sa = plausible_lan_addr(local_lan_addr, public);
                                         punch_targets.push((sender_peer_id, None, lan_sa, nat_type));
                                     }
                                 }
@@ -17211,7 +17243,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                             Some((room_code, new_host_peer_id, prev_host_peer_id));
                                     }
                                 }
-                                RelayMessage::PublicRooms { rooms } => {
+                                RelayMessage::PublicRooms { rooms } if from_expected_ctrl => {
                                     if let Ok(mut cache) = PUBLIC_ROOMS_CACHE.try_lock() {
                                         *cache = rooms
                                             .iter()
@@ -17622,6 +17654,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         if !via_relay && rt.mode == COOP_MODE_HOST && rt.direct_banned_ips.contains(&src.ip()) {
             continue;
         }
+        // Leonida: from whom, and how much (`leonida_rx.rs`).
+        if (!via_relay && !direct_sender_ok(&rt, src, &packet))
+            || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms)
+        {
+            continue;
+        }
         match packet {
             MycpPacket::State(pkt) => {
                 if pkt.peer_id == 0 || pkt.peer_id == rt.local_peer_id {
@@ -17699,7 +17737,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 }
                 // Direct-P2P Host relays incoming State packets to all OTHER peers cleanly.
                 if is_direct_host_relay && pkt.kind == PKT_STATE {
-                    let encoded = pkt.encode();
+                    // Never the word of a guest that it is the host.
+                    let encoded =
+                        CoopPacket { flags: pkt.flags & !FLAG_IS_HOST, ..pkt.clone() }.encode();
                     for other in &rt.peers {
                         if other.peer_id != pkt.peer_id {
                             let _ = send_udp_locked(&rt, &encoded, other.addr);
@@ -17707,8 +17747,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     }
                 }
                 // Client world time/weather sync + Host Friendly Fire sync + Auto-Teleport to Host on Join!
-                let is_host_sender = (pkt.flags & FLAG_IS_HOST) != 0
-                    || (rt.host_peer_id != 0 && pkt.peer_id == rt.host_peer_id);
+                let is_host_sender = is_host_state(&rt, &pkt);
                 // `v4.2.8` (P0-9): On >16-slot Dedicated Servers (`world_sync_authority_id == 0`, so no peer
                 // carries `FLAG_IS_HOST`), every server-relayed `PKT_STATE` carries authoritative server
                 // `FLAG_FRIENDLY_FIRE` & `FLAG_FAIR_PLAY_NO_GODMODE` — apply them cleanly here too!
@@ -17915,7 +17954,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     {
                         let ghost = rt.peers.remove(ghost_idx);
                         tracing::info!(
-                            "[COOP] Replaced stale direct ghost peer {} (old_id={:#x} -> new_id={:#x}) on {src}",
+                            "[COOP] Replaced stale direct ghost peer {} (old_id={:#x} -> new_id={:#x})",
                             ghost.name,
                             ghost.peer_id,
                             pkt.peer_id
@@ -18558,7 +18597,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         | CoopEventKind::ServerSetCash { .. }
                         | CoopEventKind::WorldSyncAuthority { .. }
                 );
-                if (!is_server_rpc && evt.peer_id == 0) || evt.peer_id == rt.local_peer_id {
+                if (!is_server_rpc && evt.peer_id == 0)
+                    || (is_server_rpc && !rt.is_dedicated_server)
+                    || evt.peer_id == rt.local_peer_id
+                {
                     continue;
                 }
                 if is_direct_host_relay {
@@ -18571,7 +18613,13 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 }
                 match &evt.kind {
                     CoopEventKind::QuickChat { sender, text } => {
-                        push_chat_locked(&mut rt, sender.clone(), text.clone());
+                        // The name the lobby knows the player by, not the one the text claims.
+                        let sname = rt
+                            .peers
+                            .iter()
+                            .find(|p| p.peer_id == evt.peer_id)
+                            .map_or_else(|| sender.clone(), |p| p.name.clone());
+                        push_chat_locked(&mut rt, sname, text.clone());
                     }
                     CoopEventKind::TeleportInvite { pos } => {
                         let sname = rt
@@ -18765,7 +18813,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         flags,
                         outfit_hash,
                     } => {
-                        if !is_world_sync_authority() {
+                        if !is_world_sync_authority() && speaks_for_host(&rt, evt.peer_id) {
                             actions.world_npc_combat_states.push(WorldNpcCombatStateCmd {
                                 net_ent_id: *net_ent_id,
                                 weapon_hash: *weapon_hash,
@@ -18782,7 +18830,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         origin,
                         yaw_deg,
                     } => {
-                        if !is_world_sync_authority() && *scene_hash != 0 {
+                        if !is_world_sync_authority()
+                            && *scene_hash != 0
+                            && speaks_for_host(&rt, evt.peer_id)
+                        {
                             let is_new = rt.remote_cutscene_hash != *scene_hash;
                             rt.remote_cutscene_hash = *scene_hash;
                             rt.remote_cutscene_last_rx_ms = now_ms;
@@ -18802,7 +18853,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         scene_hash,
                         time_ms,
                     } => {
-                        if !is_world_sync_authority() && *scene_hash != 0 {
+                        if !is_world_sync_authority()
+                            && *scene_hash != 0
+                            && speaks_for_host(&rt, evt.peer_id)
+                        {
                             let missed_start = rt.remote_cutscene_hash != *scene_hash;
                             rt.remote_cutscene_hash = *scene_hash;
                             rt.remote_cutscene_last_rx_ms = now_ms;
@@ -18826,7 +18880,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         }
                     }
                     CoopEventKind::CutsceneEnd { scene_hash } => {
-                        if !is_world_sync_authority() && *scene_hash != 0 {
+                        if !is_world_sync_authority()
+                            && *scene_hash != 0
+                            && speaks_for_host(&rt, evt.peer_id)
+                        {
                             rt.remote_cutscene_hash = 0;
                             rt.remote_cutscene_last_rx_ms = 0;
                             rt.story.cutscene_active = false;
@@ -18907,7 +18964,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         blip_sprite,
                         blip_color,
                     } => {
-                        if !is_world_sync_authority() {
+                        if !is_world_sync_authority() && speaks_for_host(&rt, evt.peer_id) {
                             let next_obj = if *mission_active && is_valid_world_pos(*objective_pos) {
                                 Some(CoopMissionObjective {
                                     mission_active: true,
@@ -19028,7 +19085,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         let accept = if *net_ent_id == 0 {
                             evt.peer_id != 0 && evt.peer_id != rt.local_peer_id
                         } else {
-                            rt.mode == COOP_MODE_CLIENT && evt.peer_id != rt.local_peer_id
+                            rt.mode == COOP_MODE_CLIENT
+                                && evt.peer_id != rt.local_peer_id
+                                && speaks_for_host(&rt, evt.peer_id)
                         };
                         if accept && actions.incoming_veh_damage.len() < 32 {
                             actions.incoming_veh_damage.push(IncomingVehDamageCmd {
@@ -19053,6 +19112,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         seat_mask,
                         flags,
                     } => {
+                        if !veh_claim_ok(&rt, evt.peer_id, *veh_net_id, *owner_peer_id, *epoch) {
+                            continue;
+                        }
                         let released = (*flags & VEH_OWN_FLAG_RELEASE) != 0;
                         let existing_owner_veh_ptr = if !released {
                             rt.peers
@@ -19291,7 +19353,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 actions.events.push(evt);
             }
             MycpPacket::WorldSync(ws) => {
-                if ws.host_peer_id != 0 && ws.host_peer_id != rt.local_peer_id {
+                if ws.host_peer_id != 0
+                    && ws.host_peer_id != rt.local_peer_id
+                    && speaks_for_host(&rt, ws.host_peer_id)
+                {
                     // Merge & deduplicate `(is_veh, net_id)` across single or burst-coalesced delta
                     // WorldSync packets arriving in the same tick so duplicate traffic never spawns!
                     let merge_into = |target: &mut Vec<WorldSyncEntity>, incoming: Vec<WorldSyncEntity>| {
@@ -19580,6 +19645,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     } => {
                         let prev_yes = rt.story.skip_votes_yes;
                         let prev_need = rt.story.skip_votes_needed;
+                        // Only the host counts for the others.
+                        let (votes_yes, votes_needed) = if speaks_for_host(&rt, story_pkt.peer_id) {
+                            (votes_yes, votes_needed)
+                        } else {
+                            (0, 0)
+                        };
                         let new_voter = !rt.cutscene_skip_voters.contains(&story_pkt.peer_id);
                         if new_voter {
                             rt.cutscene_skip_voters.push(story_pkt.peer_id);
@@ -19627,6 +19698,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         retry_kind,
                         stage,
                     } => {
+                        if !sender_is_story_auth {
+                            continue;
+                        }
                         if !is_world_sync_authority()
                             && (rt.host_peer_id == 0 || story_pkt.peer_id == rt.host_peer_id)
                         {
@@ -19659,6 +19733,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         heading,
                         net_tag,
                     } => {
+                        if !sender_is_story_auth || actions.story_mission_vehicles.len() >= 16 {
+                            continue;
+                        }
                         actions.story_mission_vehicles.push(StoryMissionVehCmd {
                             model_hash,
                             pos,
@@ -19803,7 +19880,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     rt.rx_blip_reasm_mask |= bit;
                                     rt.rx_blip_reasm_chunks.push((chunk_index, blips));
                                 }
-                                let full_mask = (1u8 << total_chunks) - 1;
+                                let full_mask = u8::MAX >> (8 - total_chunks);
                                 if rt.rx_blip_reasm_mask == full_mask {
                                     rt.rx_blip_reasm_chunks.sort_by_key(|(ci, _)| *ci);
                                     let mut merged = Vec::new();
@@ -19860,7 +19937,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     rt.rx_obj_reasm_mask |= bit;
                                     rt.rx_obj_reasm_chunks.push((chunk_index, objects));
                                 }
-                                let full_mask = (1u8 << total_chunks) - 1;
+                                let full_mask = u8::MAX >> (8 - total_chunks);
                                 if rt.rx_obj_reasm_mask == full_mask {
                                     rt.rx_obj_reasm_chunks.sort_by_key(|(ci, _)| *ci);
                                     let mut merged = Vec::new();
@@ -20117,7 +20194,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 } else {
                     format!("{} {}", chat.platform.badge(), chat.name)
                 };
-                tracing::info!("[COOP] Chat RX {tagged}: {}", chat.text);
                 push_chat_locked(&mut rt, tagged, chat.text);
             }
             MycpPacket::KillNotice(kn) => {
@@ -21543,11 +21619,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             &rt.player_name,
             v6_parsed,
         );
-        broadcast_lan_beacon_v2(
-            rt.beacon_tx_socket.as_ref(),
-            rt.beacon_tx_v6_socket.as_ref(),
-            &beacon,
-        );
+        send_lan_beacon(&rt, beacon);
     }
 
     // 4. Advance adaptive `SnapshotJitterBuffer<24>` (Hermite + damped <=180ms extrap + spring convergence) for all remote peers!
@@ -22109,6 +22181,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
     actions
 }
+
+include!("../leonida_rx.rs");
 
 #[cfg(test)]
 mod tests {
@@ -22939,6 +23013,17 @@ mod tests {
                 lethal: false,
             },
         };
+        // Leonida: a player is heard once it has joined (`leonida_rx.rs`).
+        let join_b = CoopPacket {
+            kind: PKT_STATE,
+            peer_id: 0x9001_0002,
+            name: "Shooter".into(),
+            pos: [215.0, 310.0, 15.0],
+            ..CoopPacket::default()
+        };
+        let _ = cli.send_to(&join_b.encode(), dst2);
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = tick_network_and_peers(&local);
         let raw_a = hit_a.encode();
         for _ in 0..3 {
             let _ = cli.send_to(&raw_a, dst2);
@@ -29079,7 +29164,7 @@ mod tests {
         // 3. Busy-port fallback: when requested UDP IPv4 port is already bound by another socket,
         //    `host_lobby_inner` falls back cleanly to a free OS port and reports THAT exact port everywhere!
         let _ = leave_lobby();
-        let blocker = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+        let blocker = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
             .expect("bind busy port blocker");
         let busy_port = blocker.local_addr().unwrap().port();
         let (disp_fallback, actual_fallback) =
@@ -30454,6 +30539,11 @@ mod tests {
                 flags: 1,
             },
         };
+        // Leonida: a player is heard once it has joined (`leonida_rx.rs`).
+        let join = CoopPacket { kind: PKT_STATE, peer_id: 0x5555, ..CoopPacket::default() };
+        guest_sock.send_to(&join.encode(), host_sa).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = tick_network_and_peers(&LocalCoopFrame::default());
         guest_sock.send_to(&claim.encode(), host_sa).unwrap();
         guest_sock.send_to(&vdmg.encode(), host_sa).unwrap();
         std::thread::sleep(Duration::from_millis(15));

@@ -1,0 +1,285 @@
+//! A host without the game: answers as `leonida-coop`'s direct host does (`host_lobby` and its
+//! network step) and notes what each player sent. Written from that code, it is not that code.
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use leonida_mp::*;
+
+const HOST_ID: u32 = 0x00C0_FFEE;
+/// The host's lobby holds eight, itself included.
+const MAX_GUESTS: usize = 7;
+/// Forgets a silent player after this long; the game waits 20 s, and 30 s after a join.
+pub const SILENCE: Duration = Duration::from_secs(4);
+
+/// What one player sent.
+#[derive(Clone, Debug)]
+pub struct Guest {
+    pub name: String,
+    addr: SocketAddr,
+    id: u32,
+    last_rx: Instant,
+    last_seq: Option<u16>,
+    first_state: Option<Instant>,
+    last_state: Option<Instant>,
+    pub hellos: u32,
+    pub pings: u32,
+    pub states: u32,
+    pub lost: u32,
+    pub walking: u32,
+    pub running: u32,
+    pub driving: u32,
+    pub aiming: u32,
+    pub trigger: u32,
+    pub shots: u32,
+    pub cars: Vec<u64>,
+    pub weapons: Vec<u32>,
+    pub models: Vec<u64>,
+    pub chats: Vec<String>,
+    /// Nearest and farthest from the host, flat distance.
+    pub near: f32,
+    pub far: f32,
+    pub top_speed: f32,
+    /// The longest way between two states, in metres.
+    pub biggest_step: f32,
+    last_pos: Option<[f32; 3]>,
+    pub said_bye: bool,
+    pub timed_out: bool,
+}
+
+impl Guest {
+    /// States a second.
+    pub fn rate(&self) -> f32 {
+        match (self.first_state, self.last_state) {
+            (Some(a), Some(b)) if b > a => {
+                self.states.saturating_sub(1) as f32 / b.duration_since(a).as_secs_f32()
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+pub struct SimHost {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Vec<Guest>>,
+}
+
+impl SimHost {
+    pub fn start() -> std::io::Result<Self> {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        sock.set_nonblocking(true)?;
+        let addr = sock.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || serve(&sock, &stopped));
+        Ok(Self { addr, stop, thread })
+    }
+
+    /// Stops the host and gives what it noted, the players that left included.
+    pub fn finish(self) -> Vec<Guest> {
+        self.stop.store(true, Ordering::Release);
+        self.thread
+            .join()
+            .expect("the simulated host stopped on an error")
+    }
+}
+
+fn serve(sock: &UdpSocket, stop: &AtomicBool) -> Vec<Guest> {
+    let start = Instant::now();
+    let mut guests: Vec<Guest> = Vec::new();
+    let mut gone: Vec<Guest> = Vec::new();
+    let mut seq = 0u16;
+    let mut next_state = start;
+    let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let t = now.duration_since(start).as_secs_f32();
+        // Strolls along X.
+        let pos = [100.0 + 0.5 * t, 200.0, 10.0];
+        let mut answer_now = false;
+        for _ in 0..256 {
+            // A player that closed its port makes Windows fail a receive: go on with the others.
+            let (n, src) = match sock.recv_from(&mut buf) {
+                Ok(got) => got,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => continue,
+            };
+            let bytes = &buf[..n];
+            if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
+                let _ = sock.send_to(&RelayMessage::Pong { nonce, client_ms }.encode(), src);
+                if let Some(g) = guests.iter_mut().find(|g| g.addr == src) {
+                    g.pings += 1;
+                }
+                continue;
+            }
+            let Some(packet) = MycpPacket::decode(bytes) else {
+                continue;
+            };
+            match packet {
+                MycpPacket::State(s) if s.peer_id == 0 || s.peer_id == HOST_ID => {}
+                MycpPacket::State(s) if s.kind == PKT_BYE => {
+                    if let Some(i) = guests.iter().position(|g| g.id == s.peer_id) {
+                        let mut g = guests.remove(i);
+                        g.said_bye = true;
+                        gone.push(g);
+                    }
+                }
+                MycpPacket::State(s) => {
+                    if s.kind == PKT_STATE {
+                        pass_on(sock, &guests, s.peer_id, &s.encode());
+                    }
+                    if !guests.iter().any(|g| g.id == s.peer_id) {
+                        // One player for one address: a new id from the same one replaces it.
+                        guests.retain(|g| g.addr != src);
+                        if guests.len() < MAX_GUESTS {
+                            guests.push(new_guest(&s, src, now));
+                            answer_now = true;
+                        }
+                    }
+                    if let Some(g) = guests.iter_mut().find(|g| g.id == s.peer_id) {
+                        g.last_rx = now;
+                        g.addr = src;
+                        if s.kind == PKT_HELLO {
+                            g.hellos += 1;
+                            answer_now = true;
+                        } else {
+                            note_state(g, &s, pos, now);
+                        }
+                    }
+                }
+                MycpPacket::Event(e) => {
+                    pass_on(sock, &guests, e.peer_id, bytes);
+                    if let CoopEventKind::Gunshot {
+                        target,
+                        weapon_hash,
+                        ..
+                    } = e.kind
+                        && let Some(g) = guests.iter_mut().find(|g| g.id == e.peer_id)
+                        && weapon_hash != 0
+                        && target[2] > pos[2] + 5.0
+                    {
+                        g.shots += 1;
+                    }
+                }
+                MycpPacket::Chat(c) => {
+                    pass_on(sock, &guests, c.sender_peer_id, bytes);
+                    if let Some(g) = guests.iter_mut().find(|g| g.id == c.sender_peer_id) {
+                        g.chats.push(c.text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Some(i) = guests
+            .iter()
+            .position(|g| now.duration_since(g.last_rx) > SILENCE)
+        {
+            let mut g = guests.remove(i);
+            g.timed_out = true;
+            gone.push(g);
+        }
+        if answer_now || now >= next_state {
+            next_state = now + Duration::from_millis(33);
+            seq = seq.wrapping_add(1);
+            let state = CoopStatePacket {
+                flags: FLAG_IS_HOST | FLAG_WORLD_POLICY_AUTH,
+                peer_id: HOST_ID,
+                name: "Hote".to_owned(),
+                ped_model: crate::player::PROTAGONISTS[0],
+                pos,
+                vel: [0.5, 0.0, 0.0],
+                tx_stamp_ms: (t * 1000.0) as u32,
+                seq,
+                ..CoopStatePacket::default()
+            };
+            pass_on(sock, &guests, HOST_ID, &state.encode());
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    gone.append(&mut guests);
+    gone
+}
+
+/// Sends a packet to every player but the one it comes from.
+fn pass_on(sock: &UdpSocket, guests: &[Guest], from: u32, bytes: &[u8]) {
+    for g in guests.iter().filter(|g| g.id != from) {
+        let _ = sock.send_to(bytes, g.addr);
+    }
+}
+
+fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
+    Guest {
+        name: s.name.clone(),
+        addr,
+        id: s.peer_id,
+        last_rx: now,
+        last_seq: None,
+        first_state: None,
+        last_state: None,
+        hellos: 0,
+        pings: 0,
+        states: 0,
+        lost: 0,
+        walking: 0,
+        running: 0,
+        driving: 0,
+        aiming: 0,
+        trigger: 0,
+        shots: 0,
+        cars: Vec::new(),
+        weapons: Vec::new(),
+        models: Vec::new(),
+        chats: Vec::new(),
+        near: f32::MAX,
+        far: 0.0,
+        top_speed: 0.0,
+        biggest_step: 0.0,
+        last_pos: None,
+        said_bye: false,
+        timed_out: false,
+    }
+}
+
+fn note_state(g: &mut Guest, s: &CoopStatePacket, host: [f32; 3], now: Instant) {
+    if let Some(prev) = g.last_seq {
+        match s.seq.wrapping_sub(prev) {
+            0 | 32_768.. => return,
+            ahead => g.lost += u32::from(ahead) - 1,
+        }
+    }
+    g.last_seq = Some(s.seq);
+    g.first_state.get_or_insert(now);
+    g.last_state = Some(now);
+    g.states += 1;
+    let is = |flag: u16| u32::from(s.action_flags & flag != 0);
+    g.walking += is(ACT_WALK);
+    g.running += is(ACT_RUN);
+    g.aiming += is(ACT_AIM);
+    g.trigger += is(ACT_FIRE);
+    if s.flags & FLAG_IN_VEHICLE != 0 && s.seat_idx == 0 {
+        g.driving += 1;
+        note(&mut g.cars, s.veh_model);
+    }
+    if s.weapon_hash != 0 {
+        note(&mut g.weapons, s.weapon_hash);
+    }
+    note(&mut g.models, s.ped_model);
+    let away = (s.pos[0] - host[0]).hypot(s.pos[1] - host[1]);
+    g.near = g.near.min(away);
+    g.far = g.far.max(away);
+    g.top_speed = g.top_speed.max(vec3_len(s.vel));
+    if let Some(was) = g.last_pos {
+        g.biggest_step = g.biggest_step.max(vec3_dist(was, s.pos));
+    }
+    g.last_pos = Some(s.pos);
+}
+
+fn note<T: PartialEq>(seen: &mut Vec<T>, value: T) {
+    if !seen.contains(&value) {
+        seen.push(value);
+    }
+}

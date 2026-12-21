@@ -672,12 +672,12 @@ impl CoopStatePacket {
         let ped_model = r.read_u64()?;
         let pos = r.read_f32x3()?;
         let vel = r.read_f32x3()?;
-        let heading_deg = r.read_f32()?;
+        let heading_deg = sane_heading_deg(r.read_f32()?);
         let veh_model = r.read_u64()?;
         let veh_pos = r.read_f32x3()?;
-        let veh_heading_deg = r.read_f32()?;
+        let veh_heading_deg = sane_heading_deg(r.read_f32()?);
         let weapon_hash = r.read_u32()?;
-        let weather_id = r.read_i32()?;
+        let weather_id = sane_weather_id(r.read_i32()?);
         let hour = r.read_u8()?.min(23);
         let minute = r.read_u8()?.min(59);
         let seq = r.read_u16()?;
@@ -780,6 +780,39 @@ impl CoopStatePacket {
             ext_action_flags,
         })
     }
+}
+
+/// The highest weather index a packet may name; the title's own table is shorter, and what applies
+/// the weather checks it against that table.
+pub const MAX_WIRE_WEATHER_ID: i32 = 63;
+/// The longest times a packet may ask for: a screen fade, a party effect, a party round.
+pub const MAX_WIRE_FADE_MS: u32 = 10_000;
+pub const MAX_WIRE_EFFECT_MS: u32 = 600_000;
+pub const MAX_WIRE_ROUND_MS: u32 = 3_600_000;
+
+/// A weather index the title may be asked for, or -1 (none): the title indexes a table with it.
+const fn sane_weather_id(id: i32) -> i32 {
+    if id < -1 || id > MAX_WIRE_WEATHER_ID { -1 } else { id }
+}
+
+/// A heading in a range where turning it into a direction works; a non-finite one is left for the
+/// caller's own check to refuse.
+fn sane_heading_deg(deg: f32) -> f32 {
+    if deg.is_finite() && deg.abs() > 720.0 {
+        crate::math_core::wrap_angle_deg(deg)
+    } else {
+        deg
+    }
+}
+
+/// A rotation of length one: what is close to it as sent, anything else scaled to it, or none.
+fn sane_unit_quat(q: [f32; 4]) -> [f32; 4] {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (0.98..=1.02).contains(&len_sq) {
+        return q;
+    }
+    let n = crate::math_core::Quat { x: q[0], y: q[1], z: q[2], w: q[3] }.normalize();
+    [n.x, n.y, n.z, n.w]
 }
 
 /// Discrete event payload carried by `PKT_EVENT` (4).
@@ -1431,7 +1464,7 @@ impl CoopEvent {
             let ox = f32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
             let oy = f32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
             let oz = f32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
-            let yaw_deg = f32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+            let yaw_deg = sane_heading_deg(f32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]));
             let origin = [ox, oy, oz];
             if is_valid_pos3(origin) && yaw_deg.is_finite() {
                 return Some((playback_list_hash, origin, yaw_deg));
@@ -1567,7 +1600,7 @@ impl CoopEvent {
                 let playback_list_hash = r.read_u32()?;
                 let time_ms = r.read_u32()?;
                 let origin = r.read_f32x3()?;
-                let yaw_deg = r.read_f32()?;
+                let yaw_deg = sane_heading_deg(r.read_f32()?);
                 if scene_hash == 0 || !is_valid_pos3(origin) || !yaw_deg.is_finite() {
                     return None;
                 }
@@ -1701,7 +1734,7 @@ impl CoopEvent {
                     return None;
                 }
                 let title = r.read_utf8_trimmed(tlen)?;
-                let body = r.read_utf8_trimmed(blen)?;
+                let body = r.read_utf8_lines(blen)?;
                 if title.is_empty() && body.is_empty() {
                     return None;
                 }
@@ -1733,7 +1766,7 @@ impl CoopEvent {
             EVT_SERVER_SPAWN_VEH => {
                 let model_hash = r.read_u32()?;
                 let pos = r.read_f32x3()?;
-                let heading_deg = r.read_f32()?;
+                let heading_deg = sane_heading_deg(r.read_f32()?);
                 if model_hash == 0 || !is_valid_pos3(pos) || !heading_deg.is_finite() {
                     return None;
                 }
@@ -2563,7 +2596,9 @@ impl StateBagPacket {
                 let wheel_rgb = r.read_fixed::<3>()?;
                 let neon_rgb = r.read_fixed::<3>()?;
                 let neon_flags = r.read_u8()?;
-                let plate = r.read_fixed::<8>()?;
+                let plate = r
+                    .read_fixed::<8>()?
+                    .map(|b| if b == 0 || (0x20..0x7F).contains(&b) { b } else { b' ' });
                 let mod_kit = r.read_u32()?;
                 let count = usize::from(r.read_u8()?);
                 let _res = r.read_u8()?;
@@ -3221,7 +3256,7 @@ impl StorySyncPacket {
             STORY_MISSION_VEHICLE_SYNC => {
                 let model_hash = r.read_u64()?;
                 let pos = r.read_f32x3()?;
-                let heading = r.read_f32()?;
+                let heading = sane_heading_deg(r.read_f32()?);
                 let net_tag = r.read_u32()?;
                 if !is_valid_pos3(pos) || !heading.is_finite() {
                     return None;
@@ -3272,7 +3307,7 @@ impl StorySyncPacket {
                 let veh_nid = r.read_u16()?;
                 let target_peer_id = r.read_u32()?;
                 let pos = r.read_f32x3()?;
-                let heading = r.read_f32()?;
+                let heading = sane_heading_deg(r.read_f32()?);
                 let model_hash = r.read_u32()?;
                 if !is_valid_pos3(pos) || !heading.is_finite() {
                     return None;
@@ -3298,7 +3333,7 @@ impl StorySyncPacket {
                 let duration_ms = r.read_u32()?;
                 let style_or_speaker = r.read_u32()?;
                 let line1 = r.read_utf8_trimmed(l1_len)?;
-                let body = r.read_utf8_trimmed(bd_len)?;
+                let body = r.read_utf8_lines(bd_len)?;
                 StorySyncMsg::MissionFeed {
                     channel,
                     seq,
@@ -3422,6 +3457,7 @@ impl StorySyncPacket {
                     if !is_valid_pos3(pos) || !quat.iter().all(|v| v.is_finite()) {
                         return None;
                     }
+                    let quat = sane_unit_quat(quat);
                     objects.push(SyncedMissionObject {
                         net_id,
                         model_hash64,
@@ -3440,7 +3476,7 @@ impl StorySyncPacket {
             STORY_SCREEN_FADE => {
                 let fade_in = r.read_u8()? != 0;
                 let hold_faded = r.read_u8()? != 0;
-                let duration_ms = r.read_u32()?;
+                let duration_ms = r.read_u32()?.min(MAX_WIRE_FADE_MS);
                 StorySyncMsg::ScreenFade {
                     fade_in,
                     duration_ms,
@@ -3460,6 +3496,10 @@ impl StorySyncPacket {
                     }
                 }
                 let fov_deg = r.read_f32()?;
+                // Written into the title's camera as it is: no value a place in the world cannot have.
+                if !mat_cols.iter().flatten().all(|v| v.abs() < crate::wire::MAX_WORLD_COORD) {
+                    return None;
+                }
                 if !fov_deg.is_finite() || !(5.0..=150.0).contains(&fov_deg) {
                     return None;
                 }
@@ -3470,7 +3510,7 @@ impl StorySyncPacket {
                 }
             }
             STORY_WORLD_ENV_SYNC => {
-                let weather_id = r.read_i32()?;
+                let weather_id = sane_weather_id(r.read_i32()?);
                 let hour = r.read_u8()?;
                 let minute = r.read_u8()?;
                 let snow_active = r.read_u8()? != 0;
@@ -3700,8 +3740,8 @@ impl PartySyncPacket {
                 let event_id = r.read_u8()?;
                 let _res = r.read_fixed::<3>()?;
                 let seed = r.read_u32()?;
-                let duration_ms = r.read_u32()?;
-                let interval_ms = r.read_u32()?;
+                let duration_ms = r.read_u32()?.min(MAX_WIRE_EFFECT_MS);
+                let interval_ms = r.read_u32()?.min(MAX_WIRE_EFFECT_MS);
                 PartySyncMsg::ChaosEventBroadcast {
                     event_id,
                     seed,
@@ -3748,7 +3788,7 @@ impl PartySyncPacket {
                 let _res = r.read_u8()?;
                 let transfers = r.read_u16()?;
                 let it_peer_id = r.read_u32()?;
-                let round_rem_ms = r.read_u32()?;
+                let round_rem_ms = r.read_u32()?.min(MAX_WIRE_ROUND_MS);
                 let mode_flags = r.read_u32()?;
                 PartySyncMsg::TagState {
                     active,

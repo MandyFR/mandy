@@ -1,0 +1,497 @@
+//! One pretend player: its socket, what it knows of the host, and where it stands.
+
+use std::collections::BTreeSet;
+use std::f32::consts::TAU;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use leonida_mp::*;
+
+use crate::{Config, Scenario};
+
+/// The two protagonists' models (`protag_model_hash_0` and `_1` of `leonida-coop`'s address table).
+pub const PROTAGONISTS: [u64; 2] = [0x6b13_b6b4_3f95_9856, 0xfbf1_dae4_1545_b75d];
+/// The '98 Vapid Stanier and the Duke 1922 pistol, from the keys of `leonida-menu`'s lists.
+pub const CAR: u64 = 0x7237_3068_D9E0_599E;
+pub const PISTOL: u32 = 0x6370_1876;
+
+pub const RADIUS_ON_FOOT: f32 = 4.0;
+pub const RADIUS_WITH_CAR: f32 = 12.0;
+const WALK_SPEED: f32 = 1.4;
+const RUN_SPEED: f32 = 4.5;
+const CAR_SPEED: f32 = 8.0;
+/// Walks this long, then runs this long, and again.
+const GAIT_SECONDS: f32 = 8.0;
+/// On foot this long before getting in the car, and after getting out of it.
+const FOOT_BEFORE_CAR: f32 = 3.0;
+const FOOT_AFTER_CAR: f32 = 4.0;
+/// A shot every so often, the trigger held a moment.
+const SHOT_EVERY: f32 = 1.5;
+const TRIGGER_HELD: f32 = 0.2;
+const CHAT_AT: f32 = 3.0;
+const MUTE_AFTER: f32 = 1.0;
+/// A car's origin sits lower than a standing person's.
+const CAR_ORIGIN_DROP: f32 = 0.35;
+/// Without a packet from the host for this long, the player calls itself disconnected.
+const HOST_SILENCE: Duration = Duration::from_secs(3);
+
+struct Host {
+    pos: [f32; 3],
+    model: u64,
+}
+
+/// What the player does at a moment of its scenario.
+#[derive(Clone, Copy, PartialEq)]
+enum Doing {
+    Walk,
+    Run,
+    Aim { trigger: bool },
+    Drive,
+}
+
+pub struct Player {
+    name: String,
+    id: u32,
+    index: usize,
+    scenario: Scenario,
+    seconds: f32,
+    sock: UdpSocket,
+    born: Instant,
+
+    host_id: Option<u32>,
+    host: Option<Host>,
+    met_at: Option<Instant>,
+    last_rx: Option<Instant>,
+    others: BTreeSet<u32>,
+    out: Option<&'static str>,
+    port_closed: bool,
+
+    /// The followed host position: glides after the real one, so a step of the host is not a jump.
+    center: [f32; 3],
+    angle: f32,
+    pos: Option<[f32; 3]>,
+    heading: f32,
+    last_tick: Instant,
+    last_hello: Option<Instant>,
+    last_ping: Option<Instant>,
+    seq: u16,
+    shots: u32,
+    chat_sent: bool,
+
+    sent: u64,
+    received: u64,
+    ping_ms: Option<u64>,
+}
+
+impl Player {
+    pub fn new(config: &Config, index: usize, name: String) -> std::io::Result<Self> {
+        // Its own port for each, and on this PC its own address too (127.0.0.2, .3...), as
+        // separate PCs would have: the host lets only so many new players in from one address.
+        // Connected, so only the host's packets get in.
+        let from = if config.to.ip().is_loopback() {
+            Ipv4Addr::new(127, 0, 0, 1 + index as u8)
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let sock = UdpSocket::bind(SocketAddr::from((from, 0)))?;
+        sock.connect(config.to)?;
+        sock.set_nonblocking(true)?;
+        let now = Instant::now();
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.subsec_nanos());
+        let port = u32::from(sock.local_addr()?.port());
+        let id = ((port << 16) ^ clock ^ std::process::id().wrapping_mul(0x9E37_79B9)).max(1);
+        Ok(Self {
+            name,
+            id,
+            index,
+            scenario: config.scenario,
+            seconds: config.seconds as f32,
+            sock,
+            born: now,
+            host_id: None,
+            host: None,
+            met_at: None,
+            last_rx: None,
+            others: BTreeSet::new(),
+            out: None,
+            port_closed: false,
+            center: [0.0; 3],
+            angle: TAU * index as f32 / config.players as f32,
+            pos: None,
+            heading: 0.0,
+            last_tick: now,
+            last_hello: None,
+            last_ping: None,
+            seq: 0,
+            shots: 0,
+            chat_sent: false,
+            sent: 0,
+            received: 0,
+            ping_ms: None,
+        })
+    }
+
+    /// The host answered and gave its position.
+    pub fn met_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// The host closed the session or kicked the player.
+    pub fn is_out(&self) -> bool {
+        self.out.is_some()
+    }
+
+    pub fn others_seen(&self) -> usize {
+        self.others.len()
+    }
+
+    fn connected(&self, now: Instant) -> bool {
+        self.out.is_none()
+            && self
+                .last_rx
+                .is_some_and(|t| now.duration_since(t) < HOST_SILENCE)
+    }
+
+    pub fn has_ping(&self) -> bool {
+        self.ping_ms.is_some()
+    }
+
+    fn clock_ms(&self, now: Instant) -> u64 {
+        // Never zero, which some readers take for "no stamp".
+        now.duration_since(self.born).as_millis() as u64 + 1
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        match self.sock.send(bytes) {
+            Ok(_) => self.sent += 1,
+            Err(e) => self.note_error(e.kind()),
+        }
+    }
+
+    fn note_error(&mut self, kind: ErrorKind) {
+        // Windows reports a closed port on the next call of the socket.
+        if matches!(
+            kind,
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+        ) {
+            self.port_closed = true;
+        }
+    }
+
+    pub fn receive(&mut self, now: Instant) {
+        let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
+        for _ in 0..256 {
+            match self.sock.recv(&mut buf) {
+                Ok(n) => self.take(&buf[..n], now),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => self.note_error(e.kind()),
+            }
+        }
+    }
+
+    fn take(&mut self, bytes: &[u8], now: Instant) {
+        if let Some(RelayMessage::Pong { client_ms, .. }) = RelayMessage::decode(bytes) {
+            self.received += 1;
+            self.last_rx = Some(now);
+            self.ping_ms = Some(self.clock_ms(now).saturating_sub(client_ms));
+            return;
+        }
+        let Some(packet) = MycpPacket::decode(bytes) else {
+            return;
+        };
+        self.received += 1;
+        self.last_rx = Some(now);
+        self.port_closed = false;
+        match packet {
+            // The host passes the other players' states on: only its own carries the host flag.
+            MycpPacket::State(s) if s.flags & FLAG_IS_HOST != 0 => {
+                self.host_id = Some(s.peer_id);
+                // At the title screen the host has no character and sends zeros.
+                if s.kind == PKT_STATE && s.pos.iter().any(|v| v.abs() > 0.25) {
+                    if self.host.is_none() {
+                        self.center = s.pos;
+                        self.met_at = Some(now);
+                    }
+                    self.host = Some(Host {
+                        pos: s.pos,
+                        model: s.ped_model,
+                    });
+                }
+            }
+            MycpPacket::State(s) if s.kind == PKT_BYE => {
+                self.others.remove(&s.peer_id);
+                if self.host_id == Some(s.peer_id) {
+                    self.out = Some("l'hôte a fermé la partie ou renvoyé le joueur");
+                }
+            }
+            MycpPacket::State(s) if s.peer_id != self.id => {
+                self.others.insert(s.peer_id);
+            }
+            MycpPacket::Event(CoopEvent {
+                kind:
+                    CoopEventKind::PeerKicked {
+                        target_peer_id,
+                        banned,
+                    },
+                ..
+            }) if target_peer_id == self.id => {
+                self.out = Some(if banned {
+                    "banni par l'hôte"
+                } else {
+                    "renvoyé par l'hôte"
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn doing(&self, t: f32) -> Doing {
+        match self.scenario {
+            Scenario::Aim => Doing::Aim {
+                trigger: t % SHOT_EVERY >= SHOT_EVERY - TRIGGER_HELD,
+            },
+            Scenario::Drive if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
+                Doing::Drive
+            }
+            Scenario::Drive | Scenario::Chat => Doing::Walk,
+            _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
+            _ => Doing::Walk,
+        }
+    }
+
+    /// One step: a HELLO until the host's position is known, then a state.
+    pub fn tick(&mut self, now: Instant) {
+        let dt = now
+            .duration_since(self.last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.25);
+        self.last_tick = now;
+        if self.is_out() {
+            return;
+        }
+        let t = self.met_at.map(|m| now.duration_since(m).as_secs_f32());
+        if self.scenario == Scenario::Mute && t.is_some_and(|t| t > MUTE_AFTER) {
+            return;
+        }
+        // Once the host answered: before that it may not have heard of the player.
+        if self.last_rx.is_some()
+            && self
+                .last_ping
+                .is_none_or(|p| now.duration_since(p) >= Duration::from_secs(1))
+        {
+            self.last_ping = Some(now);
+            let nonce = self.sent as u32;
+            let ping = RelayMessage::Ping {
+                nonce,
+                client_ms: self.clock_ms(now),
+            };
+            self.send(&ping.encode());
+        }
+        let (Some(t), Some(host)) = (t, &self.host) else {
+            if self
+                .last_hello
+                .is_none_or(|h| now.duration_since(h) >= Duration::from_secs(1))
+            {
+                self.last_hello = Some(now);
+                let hello = self.blank(PKT_HELLO, now);
+                self.send(&hello.encode());
+            }
+            return;
+        };
+        let (host_pos, host_model) = (host.pos, host.model);
+        let doing = self.doing(t);
+        self.step(host_pos, doing, dt);
+        let state = self.state(doing, host_model, t, dt, now);
+        self.pos = Some(state.pos);
+        self.send(&state.encode());
+
+        if doing == (Doing::Aim { trigger: true }) && self.shots <= (t / SHOT_EVERY) as u32 {
+            self.shots += 1;
+            let origin = [state.pos[0], state.pos[1], state.pos[2] + 0.6];
+            let kind = CoopEventKind::Gunshot {
+                origin,
+                target: state.aim_pos,
+                weapon_hash: PISTOL,
+                damage: 1.0,
+            };
+            self.send(
+                &CoopEvent {
+                    peer_id: self.id,
+                    kind,
+                }
+                .encode(),
+            );
+        }
+        if self.scenario == Scenario::Chat && t >= CHAT_AT && !self.chat_sent {
+            self.chat_sent = true;
+            let chat = ChatPacket {
+                sender_peer_id: self.id,
+                platform: PlatformTag::PcWindows,
+                flags: 0,
+                seq: 1,
+                name: self.name.clone(),
+                text: format!("Bonjour, ici {} : message de test.", self.name),
+            };
+            self.send(&chat.encode());
+        }
+    }
+
+    /// Moves the circle after the host and the player along it.
+    fn step(&mut self, host: [f32; 3], doing: Doing, dt: f32) {
+        if vec3_dist(host, self.center) > 50.0 {
+            self.center = host;
+            self.pos = None;
+        } else {
+            let k = 1.0 - (-4.0 * dt).exp();
+            self.center = vec3_add(self.center, vec3_scale(vec3_sub(host, self.center), k));
+        }
+        let speed = match doing {
+            Doing::Walk => WALK_SPEED,
+            Doing::Run => RUN_SPEED,
+            Doing::Drive => CAR_SPEED,
+            Doing::Aim { .. } => 0.0,
+        };
+        self.angle = (self.angle + speed / self.radius() * dt) % TAU;
+    }
+
+    fn radius(&self) -> f32 {
+        if self.scenario == Scenario::Drive {
+            RADIUS_WITH_CAR
+        } else {
+            RADIUS_ON_FOOT
+        }
+    }
+
+    fn blank(&self, kind: u8, now: Instant) -> CoopStatePacket {
+        CoopStatePacket {
+            kind,
+            peer_id: self.id,
+            name: self.name.clone(),
+            tx_stamp_ms: self.clock_ms(now) as u32,
+            ..CoopStatePacket::default()
+        }
+    }
+
+    fn state(
+        &mut self,
+        doing: Doing,
+        host_model: u64,
+        t: f32,
+        dt: f32,
+        now: Instant,
+    ) -> CoopStatePacket {
+        let (sin, cos) = self.angle.sin_cos();
+        let r = self.radius();
+        let pos = [
+            self.center[0] + cos * r,
+            self.center[1] + sin * r,
+            self.center[2],
+        ];
+        let vel = self.pos.map_or([0.0; 3], |was| {
+            let v = vec3_scale(vec3_sub(pos, was), 1.0 / dt);
+            let fast = vec3_len(v) / 60.0;
+            if fast > 1.0 {
+                vec3_scale(v, 1.0 / fast)
+            } else {
+                v
+            }
+        });
+        let speed = vel[0].hypot(vel[1]);
+        // The title's headings: 0 looks along +Y and they grow counter-clockwise.
+        if let Doing::Aim { .. } = doing {
+            self.heading = (-cos).atan2(sin).to_degrees();
+        } else if speed > 0.3 {
+            self.heading = (-vel[0]).atan2(vel[1]).to_degrees();
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let slot = (self.index + usize::from(host_model == PROTAGONISTS[0])) % 2;
+        let mut s = self.blank(PKT_STATE, now);
+        s.ped_model = PROTAGONISTS[slot];
+        s.protag_slot = slot as u8;
+        s.pos = pos;
+        s.vel = vel;
+        s.heading_deg = self.heading;
+        s.seq = self.seq;
+        s.aim_pos = [pos[0], pos[1], pos[2] + 1.0];
+        match doing {
+            Doing::Walk => s.action_flags = ACT_WALK,
+            Doing::Run => s.action_flags = ACT_RUN,
+            Doing::Aim { trigger } => {
+                s.weapon_hash = PISTOL;
+                s.action_flags = ACT_AIM;
+                if trigger {
+                    s.action_flags |= ACT_FIRE;
+                }
+                if speed > 0.3 {
+                    s.action_flags |= ACT_WALK;
+                }
+                // Up, and away from the host.
+                s.aim_pos = [pos[0] + cos * 15.0, pos[1] + sin * 15.0, pos[2] + 25.0];
+            }
+            Doing::Drive => {
+                s.flags |= FLAG_IN_VEHICLE;
+                s.action_flags = ACT_IN_VEH;
+                s.seat_idx = 0;
+                s.veh_model = CAR;
+                s.veh_pos = [pos[0], pos[1], pos[2] - CAR_ORIGIN_DROP];
+                s.veh_heading_deg = self.heading;
+                s.veh_yaw_rate_deg_s = (CAR_SPEED / r).to_degrees();
+                s.veh_rgb = [255, 64, 160];
+                s.has_veh_rgb = true;
+                s.veh_steer_rad = 0.24;
+                s.veh_throttle_brake = 72;
+                s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
+            }
+        }
+        if self.scenario == Scenario::Chat && (CHAT_AT - 2.0..CHAT_AT).contains(&t) {
+            s.flags |= FLAG_TYPING_CHAT;
+        }
+        s
+    }
+
+    pub fn say_goodbye(&mut self) {
+        if !self.is_out() {
+            let bye = self.blank(PKT_BYE, Instant::now());
+            self.send(&bye.encode());
+        }
+    }
+
+    pub fn status(&self, now: Instant) -> String {
+        let link = match (self.out, self.connected(now)) {
+            (Some(why), _) => why,
+            (None, true) => "connecté",
+            (None, false) if self.port_closed => "non connecté (aucun hôte sur ce port)",
+            (None, false) => "non connecté",
+        };
+        let host = self.host.as_ref().map_or_else(
+            || "position pas encore reçue".to_owned(),
+            |h| format!("({:.1}, {:.1}, {:.1})", h.pos[0], h.pos[1], h.pos[2]),
+        );
+        let ping = self
+            .ping_ms
+            .map_or_else(|| "?".to_owned(), |ms| ms.to_string());
+        format!(
+            "{} : {link} | hôte {host} | envoyés {} | reçus {} | ping {ping} ms | autres joueurs {}",
+            self.name,
+            self.sent,
+            self.received,
+            self.others_seen()
+        )
+    }
+
+    pub fn verdict(&self) -> String {
+        let what = match (self.met_host(), self.host_id.is_some()) {
+            (true, _) => "OK : l'hôte a répondu et envoyé sa position",
+            (false, true) => "ÉCHEC : l'hôte répond mais n'a pas de position (pas encore en jeu ?)",
+            (false, false) if self.port_closed => "ÉCHEC : aucun hôte n'écoute sur ce port",
+            (false, false) => "ÉCHEC : aucune réponse de l'hôte",
+        };
+        format!(
+            "{} : {what} ({} envoyés, {} reçus)",
+            self.name, self.sent, self.received
+        )
+    }
+}

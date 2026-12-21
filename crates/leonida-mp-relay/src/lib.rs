@@ -5,6 +5,8 @@
 //! loopback harnesses via [`RelayServerHandle::spawn`].
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 
@@ -22,6 +24,39 @@ fn canonicalize_socket_addr(sa: SocketAddr) -> SocketAddr {
         }
         other => other,
     }
+}
+
+/// The address a per-IP limit counts by: an IPv6 host owns its whole /64.
+fn limited_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut o = v6.octets();
+            o[8..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(o))
+        }
+        v4 => v4,
+    }
+}
+
+/// Whether a server registering from `src` may be listed at `addr`. Everyone who reads the list
+/// may contact that address, so an address of a private network, of the reader's own PC or of no
+/// single host is refused, except to a server that is itself on a private network. Names pass.
+fn may_list_address(addr: &str, src: IpAddr) -> bool {
+    let ip = addr
+        .parse::<SocketAddr>()
+        .map(|sa| sa.ip())
+        .or_else(|_| addr.trim_matches(['[', ']']).parse::<IpAddr>());
+    let Ok(ip) = ip else {
+        return true;
+    };
+    let local = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xFE00) == 0xFC00,
+    };
+    let nowhere = ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip.to_canonical(), IpAddr::V4(v4) if v4.is_broadcast() || v4.octets()[0] == 0);
+    !nowhere && (!local(ip) || local(src))
 }
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -374,6 +409,13 @@ pub struct RelayConfig {
     /// reflection-prone packets (`StunProbe`, `ListPublicRooms`, `Ping`, `CreateRoom`, default `25` pkt/s, `0` = off).
     /// Authenticated `RelayForward` gameplay traffic is completely unaffected.
     pub max_unauth_pps_per_ip: u32,
+    /// Per-source-IP limit per second on packets that name a room their sender is not in (default
+    /// `25`, `0` = off). Past it they are dropped without an answer, so room codes cannot be
+    /// guessed by asking.
+    pub max_misses_per_sec_per_ip: u32,
+    /// Per-source-IP limit per second on answered server lists (default `6`, `0` = off): the
+    /// answer is hundreds of times the question, and the question's address can be forged.
+    pub max_lists_per_sec_per_ip: u32,
     /// Maximum concurrent active rooms created by any single source IP (default `4`, `0` = unlimited).
     /// Prevents single-IP slot exhaustion / griefing across the global `max_rooms` pool.
     pub max_rooms_per_ip: usize,
@@ -400,6 +442,8 @@ impl Default for RelayConfig {
             empty_room_timeout: Duration::from_secs(300),
             max_packets_per_sec_per_ip: 1200,
             max_unauth_pps_per_ip: 25,
+            max_misses_per_sec_per_ip: 25,
+            max_lists_per_sec_per_ip: 6,
             max_rooms_per_ip: 4,
             dedicated_timeout: Duration::from_secs(45),
             max_dedicated_servers: 256,
@@ -617,14 +661,28 @@ struct UnauthIpRateState {
     rl_notified: bool,
 }
 
+/// Entries a rate-limit table may hold. A full table refuses new addresses until the cleanup
+/// drops the ones silent for two seconds, instead of growing at the pace of forged addresses.
+const MAX_RATE_ENTRIES: usize = 16_384;
+
+/// The per-IP limits besides the general one for packets of strangers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum IpLimit {
+    Unauth,
+    Miss,
+    List,
+}
+
 struct RelayEngine {
     cfg: RelayConfig,
     alt_stun_port: u16,
     rooms: HashMap<RoomCode, RoomState>,
     dedicated_servers: HashMap<u64, DedicatedServerState>,
     rate_map: HashMap<SocketAddr, EndpointRateState>,
-    unauth_ip_rate_map: HashMap<IpAddr, UnauthIpRateState>,
+    unauth_ip_rate_map: HashMap<(IpLimit, IpAddr), UnauthIpRateState>,
     seed_counter: u64,
+    /// Keys the room codes with the system's randomness, so one code tells nothing of the next.
+    code_key: RandomState,
     metrics: Arc<AtomicMetrics>,
     last_housekeeping: Instant,
     last_metrics_log: Instant,
@@ -645,6 +703,7 @@ impl RelayEngine {
             rate_map: HashMap::new(),
             unauth_ip_rate_map: HashMap::new(),
             seed_counter: boot_seed,
+            code_key: RandomState::new(),
             metrics,
             last_housekeeping: now,
             last_metrics_log: now,
@@ -670,9 +729,8 @@ impl RelayEngine {
         if cap == 0 {
             return (true, false);
         }
-        if self.rate_map.len() >= 8192 && !self.rate_map.contains_key(&src) {
-            self.rate_map
-                .retain(|_, st| now.duration_since(st.window_start) < Duration::from_secs(2));
+        if self.rate_map.len() >= MAX_RATE_ENTRIES && !self.rate_map.contains_key(&src) {
+            return (false, false);
         }
         let entry = self.rate_map.entry(src).or_insert(EndpointRateState {
             window_start: now,
@@ -699,17 +757,27 @@ impl RelayEngine {
     /// protecting `StunProbe`, `ListPublicRooms`, `Ping`, and `CreateRoom` even when an attacker
     /// rotates ephemeral UDP source ports. Returns `(allowed, first_exceeded_in_window)`.
     fn check_unauth_ip_rate_limit(&mut self, ip: IpAddr, now: Instant) -> (bool, bool) {
-        let cap = self.cfg.max_unauth_pps_per_ip;
+        self.check_ip_limit(IpLimit::Unauth, ip, now)
+    }
+
+    fn check_ip_limit(&mut self, limit: IpLimit, ip: IpAddr, now: Instant) -> (bool, bool) {
+        let cap = match limit {
+            IpLimit::Unauth => self.cfg.max_unauth_pps_per_ip,
+            IpLimit::Miss => self.cfg.max_misses_per_sec_per_ip,
+            IpLimit::List => self.cfg.max_lists_per_sec_per_ip,
+        };
         if cap == 0 {
             return (true, false);
         }
-        if self.unauth_ip_rate_map.len() >= 8192 && !self.unauth_ip_rate_map.contains_key(&ip) {
-            self.unauth_ip_rate_map
-                .retain(|_, st| now.duration_since(st.window_start) < Duration::from_secs(2));
+        let key = (limit, limited_ip(ip));
+        if self.unauth_ip_rate_map.len() >= MAX_RATE_ENTRIES
+            && !self.unauth_ip_rate_map.contains_key(&key)
+        {
+            return (false, false);
         }
         let entry = self
             .unauth_ip_rate_map
-            .entry(ip)
+            .entry(key)
             .or_insert(UnauthIpRateState {
                 window_start: now,
                 count: 0,
@@ -739,6 +807,16 @@ impl RelayEngine {
         code: RoomErrorCode,
         now: Instant,
     ) -> bool {
+        // Every packet that ends here named a room its sender is not in.
+        if !self.check_ip_limit(IpLimit::Miss, src.ip(), now).0 {
+            self.metrics
+                .packets_rate_limited
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.rate_map.len() >= MAX_RATE_ENTRIES && !self.rate_map.contains_key(&src) {
+            return false;
+        }
         let entry = self.rate_map.entry(src).or_insert(EndpointRateState {
             window_start: now,
             count: 0,
@@ -756,16 +834,14 @@ impl RelayEngine {
 
     fn generate_unique_code(&mut self, peer_id: u32) -> RoomCode {
         for _ in 0..256 {
-            self.seed_counter = self
-                .seed_counter
-                .wrapping_add(0x9E37_79B9_7F4A_7C15)
-                ^ u64::from(peer_id);
-            let candidate = RoomCode::from_seed(self.seed_counter);
+            self.seed_counter = self.seed_counter.wrapping_add(1);
+            let candidate =
+                RoomCode::from_seed(self.code_key.hash_one((self.seed_counter, peer_id)));
             if !self.rooms.contains_key(&candidate) {
                 return candidate;
             }
         }
-        RoomCode::from_seed(self.seed_counter.wrapping_add(1))
+        RoomCode::from_seed(self.code_key.hash_one(self.seed_counter))
     }
 
     fn send_raw(sockets: &[UdpSocket], sock_idx: usize, dst: SocketAddr, bytes: &[u8]) -> bool {
@@ -1163,7 +1239,9 @@ impl RelayEngine {
 
             RelayMessage::ListPublicRooms => {
                 // Silent drop once per-IP unauth budget is exceeded (0-byte anti-amplification!).
-                if !self.check_unauth_ip_rate_limit(src.ip(), now).0 {
+                if !self.check_unauth_ip_rate_limit(src.ip(), now).0
+                    || !self.check_ip_limit(IpLimit::List, src.ip(), now).0
+                {
                     self.metrics
                         .packets_rate_limited
                         .fetch_add(1, Ordering::Relaxed);
@@ -1254,7 +1332,9 @@ impl RelayEngine {
                 }
 
                 let eff_port = if game_port != 0 { game_port } else { src.port() };
-                let resolved_addr = if public_addr.trim().is_empty() {
+                let resolved_addr = if public_addr.trim().is_empty()
+                    || !may_list_address(public_addr.trim(), src.ip())
+                {
                     SocketAddr::new(src.ip(), eff_port).to_string()
                 } else {
                     String::from_utf8_lossy(truncate_utf8_bytes(
@@ -1326,7 +1406,9 @@ impl RelayEngine {
 
             RelayMessage::ListMasterServers { nonce } => {
                 // Silent drop once per-IP unauth budget is exceeded (0-byte anti-amplification!).
-                if !self.check_unauth_ip_rate_limit(src.ip(), now).0 {
+                if !self.check_unauth_ip_rate_limit(src.ip(), now).0
+                    || !self.check_ip_limit(IpLimit::List, src.ip(), now).0
+                {
                     self.metrics
                         .packets_rate_limited
                         .fetch_add(1, Ordering::Relaxed);
@@ -1363,13 +1445,15 @@ impl RelayEngine {
                 name,
             } => {
                 let Some(room) = self.rooms.get_mut(&room_code) else {
-                    Self::send_error(
-                        sockets,
-                        sock_idx,
-                        src,
-                        RoomErrorCode::RoomNotFound,
-                        "Room code not found",
-                    );
+                    if self.should_send_stale_error(src, RoomErrorCode::RoomNotFound, now) {
+                        Self::send_error(
+                            sockets,
+                            sock_idx,
+                            src,
+                            RoomErrorCode::RoomNotFound,
+                            "Room code not found",
+                        );
+                    }
                     return;
                 };
                 let is_host = room.host_peer_id == peer_id
@@ -1378,13 +1462,15 @@ impl RelayEngine {
                     self.metrics
                         .packets_rejected
                         .fetch_add(1, Ordering::Relaxed);
-                    Self::send_error(
-                        sockets,
-                        sock_idx,
-                        src,
-                        RoomErrorCode::Unauthorized,
-                        "Only room host can update lobby settings",
-                    );
+                    if self.should_send_stale_error(src, RoomErrorCode::Unauthorized, now) {
+                        Self::send_error(
+                            sockets,
+                            sock_idx,
+                            src,
+                            RoomErrorCode::Unauthorized,
+                            "Only room host can update lobby settings",
+                        );
+                    }
                     return;
                 }
                 room.flags = (flags & !ROOM_FLAG_PASSWORD_PROTECTED)
@@ -1425,13 +1511,15 @@ impl RelayEngine {
                 ban,
             } => {
                 let Some(room) = self.rooms.get_mut(&room_code) else {
-                    Self::send_error(
-                        sockets,
-                        sock_idx,
-                        src,
-                        RoomErrorCode::RoomNotFound,
-                        "Room code not found",
-                    );
+                    if self.should_send_stale_error(src, RoomErrorCode::RoomNotFound, now) {
+                        Self::send_error(
+                            sockets,
+                            sock_idx,
+                            src,
+                            RoomErrorCode::RoomNotFound,
+                            "Room code not found",
+                        );
+                    }
                     return;
                 };
                 let is_host = room.host_peer_id == host_peer_id
@@ -1440,13 +1528,15 @@ impl RelayEngine {
                     self.metrics
                         .packets_rejected
                         .fetch_add(1, Ordering::Relaxed);
-                    Self::send_error(
-                        sockets,
-                        sock_idx,
-                        src,
-                        RoomErrorCode::Unauthorized,
-                        "Only room host can kick or ban peers",
-                    );
+                    if self.should_send_stale_error(src, RoomErrorCode::Unauthorized, now) {
+                        Self::send_error(
+                            sockets,
+                            sock_idx,
+                            src,
+                            RoomErrorCode::Unauthorized,
+                            "Only room host can kick or ban peers",
+                        );
+                    }
                     return;
                 }
                 if target_peer_id == 0 || target_peer_id == host_peer_id {
@@ -2074,14 +2164,14 @@ impl RelayEngine {
 
         // Prune stale per-endpoint & per-IP rate-limit buckets.
         self.rate_map.retain(|_, st| {
-            let active_rl = now.duration_since(st.window_start) < Duration::from_secs(10);
+            let active_rl = now.duration_since(st.window_start) < Duration::from_secs(2);
             let active_err = st
                 .last_stale_err
                 .is_some_and(|(_, at)| now.duration_since(at) < Duration::from_secs(10));
             active_rl || active_err
         });
         self.unauth_ip_rate_map
-            .retain(|_, st| now.duration_since(st.window_start) < Duration::from_secs(10));
+            .retain(|_, st| now.duration_since(st.window_start) < Duration::from_secs(2));
 
         self.sync_counts();
 
@@ -3575,5 +3665,130 @@ mod tests {
             room.peers[0].addr, host_src,
             "Host's SocketAddr must remain untouched after cross-IP hijack attempt"
         );
+    }
+
+    /// An engine with its own socket, driven packet by packet without a thread or a clock.
+    fn test_engine(cfg: RelayConfig) -> (RelayEngine, Vec<UdpSocket>) {
+        let engine = RelayEngine::new(cfg, 0, Arc::new(AtomicMetrics::default()));
+        (engine, vec![bind_loopback()])
+    }
+
+    #[test]
+    fn hostile_datagrams_never_panic_the_relay_or_grow_its_tables() {
+        let (mut engine, sockets) = test_engine(RelayConfig::default());
+        let mut state = 0x5EED_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let me = sockets[0].local_addr().unwrap();
+        let mut now = Instant::now();
+        let mut codes: Vec<RoomCode> = Vec::new();
+        for i in 0..30_000u32 {
+            now += Duration::from_millis(next() % 40);
+            // Any port of loopback: nothing leaves the machine.
+            let port = 40_000 + (next() % 64) as u16;
+            let src = SocketAddr::new(me.ip(), port);
+            let kind = 1 + (next() % 24) as u8;
+            let mut buf = vec![b'M', b'Y', b'R', b'L', 1, kind, 0, 0];
+            let len = (next() % 90) as usize;
+            let code = codes.get(next() as usize % codes.len().max(1)).copied();
+            if let Some(c) = code.filter(|_| next() % 2 == 0) {
+                buf.extend(c.as_bytes());
+            }
+            while buf.len() < 8 + len {
+                buf.push(if next() % 3 == 0 { (next() % 8) as u8 } else { next() as u8 });
+            }
+            if next() % 8 != 0 {
+                let n = (buf.len() - 8) as u16;
+                buf[6..8].copy_from_slice(&n.to_le_bytes());
+            }
+            engine.handle_datagram(&sockets, 0, src, &buf, now);
+            if i % 50 == 0 {
+                engine.run_housekeeping(&sockets, now);
+                codes = engine.rooms.keys().copied().collect();
+            }
+            assert!(engine.rooms.len() <= engine.cfg.max_rooms);
+            assert!(engine.dedicated_servers.len() <= engine.cfg.max_dedicated_servers);
+            for room in engine.rooms.values() {
+                assert!(room.peers.len() <= usize::from(MAX_LOBBY_PLAYERS));
+                assert!(room.banned_ips.len() <= 64);
+                assert!(room.name.len() <= MAX_ROOM_NAME_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn forged_source_addresses_cannot_grow_the_rate_tables() {
+        let (mut engine, _sockets) = test_engine(RelayConfig::default());
+        let now = Instant::now();
+        let known: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert!(engine.check_rate_limit(known, now).0);
+        for i in 0..40_000u32 {
+            let src = SocketAddr::new(IpAddr::from((i | 0x0A00_0000).to_be_bytes()), 9);
+            engine.check_rate_limit(src, now);
+            engine.check_unauth_ip_rate_limit(src.ip(), now);
+        }
+        assert!(engine.rate_map.len() <= MAX_RATE_ENTRIES);
+        assert!(engine.unauth_ip_rate_map.len() <= MAX_RATE_ENTRIES);
+        // Who was there keeps being served.
+        assert!(engine.check_rate_limit(known, now).0);
+    }
+
+    #[test]
+    fn room_codes_cannot_be_guessed_by_asking() {
+        let (mut engine, sockets) = test_engine(RelayConfig::default());
+        let ip = sockets[0].local_addr().unwrap().ip();
+        let now = Instant::now();
+        // From as many ports as one likes, in every way a packet names a room.
+        for i in 0..400u32 {
+            let room_code = RoomCode::from_seed(u64::from(i));
+            let msg = match i % 3 {
+                0 => RelayMessage::Heartbeat { room_code, peer_id: 7, tx_stamp_ms: 0 },
+                1 => RelayMessage::KickPeer {
+                    room_code,
+                    host_peer_id: 7,
+                    target_peer_id: 8,
+                    ban: true,
+                },
+                _ => RelayMessage::RelayForward {
+                    room_code,
+                    sender_peer_id: 7,
+                    target_peer_id: 0,
+                    payload: vec![1],
+                },
+            };
+            let src = SocketAddr::new(ip, 41_000 + i as u16);
+            engine.handle_datagram(&sockets, 0, src, &msg.encode(), now);
+        }
+        let limited = engine.metrics.snapshot().packets_rate_limited;
+        assert_eq!(limited, 400 - 25, "answers past the limit");
+    }
+
+    #[test]
+    fn a_new_code_does_not_follow_from_the_last_one() {
+        let mk = || {
+            let (mut e, _s) = test_engine(RelayConfig::default());
+            e.seed_counter = 1;
+            (0..8).map(|_| e.generate_unique_code(5)).collect::<Vec<_>>()
+        };
+        assert_ne!(mk(), mk(), "same clock, same player: the codes must still differ");
+    }
+
+    #[test]
+    fn a_listed_server_cannot_point_readers_at_a_private_address() {
+        let public: IpAddr = "203.0.113.5".parse().unwrap();
+        let lan: IpAddr = "192.168.1.4".parse().unwrap();
+        for addr in ["127.0.0.1:80", "192.168.1.1:53", "10.0.0.1:1", "[::1]:9", "0.0.0.0:5", "224.0.0.1:5", "255.255.255.255:7788"] {
+            assert!(!may_list_address(addr, public), "{addr}");
+        }
+        for addr in ["198.51.100.9:27015", "play.example.org:27015", "[2001:db8::1]:27015"] {
+            assert!(may_list_address(addr, public), "{addr}");
+        }
+        assert!(may_list_address("192.168.1.9:27015", lan), "a server of the same network");
+        assert!(!may_list_address("255.255.255.255:7788", lan));
     }
 }
