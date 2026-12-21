@@ -3,9 +3,7 @@
 //! without the game: `cargo run -p leonida-menu --example hud_preview -- <out.png> [height]`.
 
 use leonida_menu::hud::{self, Chip, Graph, Line, PanelData, PillData, Section, Tile};
-use leonida_menu::settings::{
-    ButtonKind, Detail, Device, Entry, Impact, Mark, MenuView, Setting, Tone,
-};
+use leonida_menu::settings::{ButtonKind, Control, Detail, Device, Entry, Live, MenuView, ResetKeys, Setting, Tone};
 use leonida_menu::style::{Canvas, Type, colour};
 
 fn backdrop(width: u32, height: u32) -> Vec<u8> {
@@ -192,210 +190,46 @@ fn main() {
     .expect("written");
     // The F1 menu, in a second picture.
     let mut rgb2 = backdrop(width, height);
-    // The Quick page as `host/menu.rs` shows it on an RTX 4070 (12 GB) with a 2560x1440 screen: the preset (picked),
-    // the rows it sets with their fps impact and their default's dot, the summary strip and the line over the buttons.
-    let card = |label: &str,
-                help: &str,
-                values: &[&str],
-                chosen: usize,
-                default: usize,
-                impact: Option<Impact>,
-                disabled: &[usize]| {
+    // A page with a row of each control.
+    let row = |label: &str, values: &[&str], chosen: usize, control: Control, changed: bool| {
         Entry::Setting(Setting {
             label: t(label),
-            help: t(help),
             values: values.iter().map(|v| t(v)).collect(),
             chosen: Some(chosen),
             shown: t(values[chosen]),
-            mark: Mark::Restart,
-            changed: false,
-            disabled: (0..values.len()).map(|k| disabled.contains(&k)).collect(),
-            impact,
-            default: Some(default),
+            control,
+            changed,
+            ..Default::default()
         })
     };
     let pad = std::env::args().nth(3).is_some_and(|a| a == "pad");
-    let presets = ["Auto", "Performance", "Balanced", "Quality", "Custom"];
-    let high = Some(Impact::High);
-    let mut preset = card(
-        "Preset",
-        "One choice sets the rows below for this card.",
-        &presets,
-        0,
-        0,
-        high,
-        &[4],
-    );
-    if let Entry::Setting(p) = &mut preset {
-        p.default = None;
-    }
-    // What `host/menu.rs`'s `describe` writes for each preset on that PC.
-    let what = |p: &str, output: &str, rays: &str| {
-        let fg = leonida_menu::i18n::trf("frame generation: {choice}", &[("choice", "DLSS 2x")]);
-        let rt = leonida_menu::i18n::trf("ray tracing: {choice}", &[("choice", &t(rays))]);
-        let w = format!("Series S, DLSS {}, {fg}, {output}, {rt}", t("Performance"));
-        leonida_menu::i18n::trf("{preset}: {what}", &[("preset", &t(p)), ("what", &w)])
-    };
+    let modes = ["Ultra performance", "Performance", "Balanced", "Quality", "Native"];
     let view = MenuView {
-        pages: ["Quick", "Picture", "Interface", "Advanced"]
-            .iter()
-            .map(|p| t(p))
-            .collect(),
-        page: 0,
-        lead: t("The preset sets the rows below. Change one by hand and it becomes Custom."),
-        note: None,
+        pages: ["Picture", "Display", "Controls", "Advanced"].iter().map(|p| t(p)).collect(),
         entries: vec![
-            preset,
-            card(
-                "Console profile",
-                "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.",
-                &["Series S", "Series X"],
-                0,
-                0,
-                high,
-                &[],
-            ),
-            card(
-                "Upscaling",
-                "Who enlarges the picture. Greyed choices do not run on this card. FSR 3.1 is slow on Series S.",
-                &[
-                    "DLSS",
-                    "FSR 4 (AMD)",
-                    "FSR 3.1 (game's own)",
-                    "Simple resize",
-                ],
-                0,
-                0,
-                high,
-                &[1],
-            ),
-            card(
-                "Render resolution",
-                "Share of the screen's lines the game draws; lower is faster.",
-                &[
-                    "Game's choice",
-                    "Quality (67 %)",
-                    "Balanced (60 %)",
-                    "Performance (50 %)",
-                    "Ultra performance (33 %)",
-                    "75 %",
-                    "DLAA, native (100 %, Series X)",
-                ],
-                0,
-                0,
-                high,
-                &[],
-            ),
-            card(
-                "Frame generation",
-                "One at a time, NVIDIA's or AMD's. Greyed choices do not run on this card.",
-                &[
-                    "Off",
-                    "NVIDIA \u{b7} DLSS 2x",
-                    "NVIDIA \u{b7} DLSS 3x",
-                    "NVIDIA \u{b7} DLSS 4x",
-                    "NVIDIA \u{b7} DLSS 5x",
-                    "NVIDIA \u{b7} DLSS 6x",
-                    "NVIDIA \u{b7} Smooth Motion",
-                    "AMD \u{b7} FSR 3",
-                    "AMD \u{b7} FSR 4",
-                    "AMD \u{b7} FSR auto",
-                ],
-                1,
-                0,
-                high,
-                &[2, 3, 4, 5, 8],
-            ),
-            card(
-                "Output resolution",
-                "The size of the picture the game makes for the screen. Auto: your screen's size. Native: the console's own. The render resolution is a part of it. Applies at the next start: the game makes its window once.",
-                &[
-                    "Auto (your screen: 2560x1440)",
-                    "Native (console)",
-                    "3840x2160",
-                    "3440x1440",
-                    "2560x1440",
-                    "1920x1080",
-                    "1664x936",
-                    "1280x720",
-                ],
-                0,
-                0,
-                high,
-                &[],
-            ),
-            card(
-                "Ray tracing",
-                "The game's rays on the card's ray-tracing cores. The one to use.",
-                &["Off", "On"],
-                0,
-                0,
-                high,
-                &[],
-            ),
+            Entry::Group(t("Upscaling")),
+            row("Upscaler", &["Off", "DLSS", "FSR"], 1, Control::Choice, false),
+            row("Mode", &modes, 3, Control::Level { from: 0 }, true),
+            row("Sharpening", &["0 %", "25 %", "50 %", "75 %", "100 %"], 1, Control::Slider, false),
+            Entry::Group(t("Frame generation")),
+            row("Frame generation", &["Off", "2x", "3x", "4x"], 1, Control::Choice, false),
+            row("Motion blur", &["Off", "On"], 1, Control::Switch, false),
         ],
-        selected: Some(0),
-        buttons: vec![
-            (t("Reset"), ButtonKind::Warn),
-            (t("Save for next start"), ButtonKind::Ghost),
-            (t("Save and restart now"), ButtonKind::Primary),
-        ],
-        button: None,
+        selected: Some(2),
+        buttons: if pad { vec![(t("Reset"), ButtonKind::Warn)] } else { Vec::new() },
         device: if pad { Device::Pad } else { Device::Keyboard },
         lang,
         detail: Some(Detail {
-            title: t("Preset"),
-            text: t(
-                "One choice sets the console, upscaling, frame generation, output and ray tracing for this card. Greyed choices are never picked.",
-            ),
-            choices: presets.iter().map(|v| t(v)).collect(),
-            chosen: Some(0),
-            disabled: vec![false, false, false, false, true],
-            default: None,
-            status: vec![
-                (
-                    format!("\u{203a} {}", what("Auto", "2560x1440", "Off")),
-                    Tone::Ok,
-                ),
-                (what("Performance", "1920x1080", "Off"), Tone::Info),
-                (what("Balanced", "2560x1440", "Off"), Tone::Info),
-                (what("Quality", "2560x1440", "On"), Tone::Info),
-                (t("Applied at the next start"), Tone::Warn),
-            ],
+            title: t("Mode"),
+            text: t("Share of the screen's lines the game draws; lower is faster."),
+            facts: vec![(t("Default"), t("Performance"))],
+            status: vec![(t("Applied at the next start"), Tone::Warn)],
+            reset: true,
+            ..Default::default()
         }),
-        hover: None,
-        first: None,
-        summary: vec![
-            (
-                leonida_menu::i18n::trf(
-                    "Render {render} \u{2192} output {output}",
-                    &[("render", "1280\u{d7}720"), ("output", "2560\u{d7}1440")],
-                ),
-                Tone::Info,
-            ),
-            (format!("DLSS {}", t("Performance")), Tone::Info),
-            (
-                leonida_menu::i18n::trf("FG {choice}", &[("choice", "DLSS 2x")]),
-                Tone::Info,
-            ),
-            (
-                leonida_menu::i18n::trf(
-                    "VRAM est. {used} / {card} GB",
-                    &[("used", "5.8"), ("card", "12")],
-                ),
-                Tone::Info,
-            ),
-        ],
-        pending: Some((
-            leonida_menu::i18n::trf(
-                "{n} changes, {k} at the next start",
-                &[("n", "3"), ("k", "3")],
-            ),
-            true,
-        )),
-        reset_keys: None,
-        live: None,
-        opacity: None,
+        reset_keys: Some(ResetKeys { default: "Space".into(), page: "F".into() }),
+        live: Some(Live { fps: Some(62.0), vram: Some((5_870, 7_680)) }),
+        ..Default::default()
     };
     let started = std::time::Instant::now();
     let s = leonida_menu::settings::scale_for(width, height);

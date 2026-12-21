@@ -23,11 +23,6 @@ fn alpha(x: i32, y: i32, width: i32, height: i32) -> u8 {
     (top * (1.0 - ty) + bottom * ty).round() as u8
 }
 
-pub(crate) fn paint(c: &mut Canvas, x: f32, row: f32, scale: f32, ink: Rgba) -> f32 {
-    let height = (18.0 * scale).round().max(1.0);
-    paint_tall(c, x, ((row - height) / 2.0).round(), height, ink)
-}
-
 /// The wordmark `height` pixels tall, its top left corner at (`x`, `top`); its right edge.
 pub(crate) fn paint_tall(c: &mut Canvas, x: f32, top: f32, height: f32, ink: Rgba) -> f32 {
     let height = height.round().max(1.0) as i32;
@@ -51,7 +46,7 @@ mod tests {
     #[test]
     fn wordmark_paints_inside_the_cards_header() {
         let mut canvas = Canvas::new(130, 48);
-        let edge = paint(&mut canvas, 8.0, 40.0, 1.0, [255; 4]) as i32;
+        let edge = paint_tall(&mut canvas, 8.0, 11.0, 18.0, [255; 4]) as i32;
         assert!(edge > 8 && edge < canvas.w);
         assert!(canvas.px.chunks_exact(4).any(|p| p[3] > 128));
         for y in 0..canvas.h {
