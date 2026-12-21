@@ -66,6 +66,8 @@ pub enum DetourError {
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("a thread of the title stayed in the code at {0:#x}")]
+    Busy(usize),
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
@@ -306,8 +308,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
 /// `target` is a direct call in mapped code whose bytes are `old`; `hook` may be called there from
 /// any thread and lives as long as the process.
 pub unsafe fn call_site_live(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    let (start, offset) = (target & !15, target & 15);
-    if offset + old.len() > 16 || !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+    if (target & 15) + old.len() > 16 || !std::arch::is_x86_feature_detected!("cmpxchg16b") {
         return Err(DetourError::Split(target));
     }
     // SAFETY: mapped code, by contract.
@@ -315,26 +316,10 @@ pub unsafe fn call_site_live(target: usize, old: &[u8; 5], hook: usize) -> Resul
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut before = 0u32;
-    // SAFETY: the aligned 16 bytes that hold the call, in one page of mapped code; made writable
-    // for the exchange and given their protection back.
-    unsafe {
-        if VirtualProtect(start as *const _, 16, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
-            return Err(DetourError::Protect(target));
-        }
-        let word = start as *mut u128;
-        // Exchanging 0 for 0 reads the 16 bytes whole.
-        let now = std::arch::x86_64::cmpxchg16b(word, 0, 0, Ordering::SeqCst, Ordering::SeqCst);
-        let mut bytes = now.to_le_bytes();
-        let ours = bytes[offset..offset + 5] == *old;
-        bytes[offset + 1..offset + 5].copy_from_slice(&to.to_le_bytes());
-        let next = u128::from_le_bytes(bytes);
-        let written =
-            ours && std::arch::x86_64::cmpxchg16b(word, now, next, Ordering::SeqCst, Ordering::SeqCst) == now;
-        VirtualProtect(start as *const _, 16, before, &mut before);
-        FlushInstructionCache(GetCurrentProcess(), start as *const _, 16);
-        if written { Ok(()) } else { Err(DetourError::OtherCode(target)) }
-    }
+    let mut new = *old;
+    new[1..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract; the call lies in one 16-byte line.
+    unsafe { crate::live_patch::exchange(target, old, &new) }
 }
 
 /// `len` zeroed, writable bytes of ours that a 32-bit displacement in code

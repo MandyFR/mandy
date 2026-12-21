@@ -31,7 +31,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
-    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    VirtualAlloc, VirtualFree, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use super::menu::BRIDGE;
@@ -3388,7 +3388,7 @@ static ACTIVE_TINT_COLOR32: AtomicU32 = AtomicU32::new(0);
 
 /// Verified 16-byte RIP-free, branch-free prologue of `fn_veh_populate_color_state` (`0x05516c80`).
 pub(crate) const VEH_POPULATE_COLOR_STATE_PROLOGUE: PrologueKey<16> =
-    PrologueKey(0xfcda_a4ca_6e64_06cd);
+    PrologueKey::new("veh_populate_color_state", 0xfcda_a4ca_6e64_06cd);
 
 static VEH_POPULATE_COLOR_HOOK: Mutex<Option<ActiveInlineHookN<16>>> = Mutex::new(None);
 
@@ -3958,6 +3958,7 @@ fn install_sky_tc_hook(base: u64, rvas: &RvaTable) {
         SKY_TC_OFFSETS[i].store(o, Ordering::Release);
     }
     if let Some(h) = patch_tail_jump_callsite(
+        "sky_tc_apply",
         (base + rvas.sky_tc_apply_callsite) as usize,
         tgt,
         menyoo_sky_tc_apply_wrapper as *const () as usize,
@@ -3980,16 +3981,7 @@ fn uninstall_sky_tc_hook() {
     };
     if let Some(sh) = sky_guard.take() {
         SKY_TC_INSTALLED.store(false, Ordering::Release);
-        let mut old_prot = 0u32;
-        unsafe {
-            if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
-            }
-            let _ = sh.stub_mem;
-        }
+        restore_callsite(&sh);
     }
 }
 
@@ -4556,19 +4548,35 @@ extern "system" fn menyoo_skin_mtx_ped_wrapper(
 }
 
 fn patch_tail_jump_callsite(
+    name: &'static str,
     callsite: usize,
     expected_target: usize,
     wrapper_addr: usize,
 ) -> Option<ActiveCamHook> {
-    if trainer::safe_read::<u8>(callsite) != Some(0xE8) {
-        return None;
-    }
-    let orig_rel32 = trainer::safe_read::<i32>(callsite + 1)?;
+    redirect_callsite(callsite, expected_target, wrapper_addr)
+        .inspect_err(|why| tracing::debug!("online: {name}: {why}"))
+        .ok()
+}
+
+/// The `CALL rel32` at `callsite` with `rel32` as its operand.
+fn call_bytes(rel32: i32) -> [u8; 5] {
+    let mut call = [0xE8u8; 5];
+    call[1..].copy_from_slice(&rel32.to_le_bytes());
+    call
+}
+
+fn redirect_callsite(
+    callsite: usize,
+    expected_target: usize,
+    wrapper_addr: usize,
+) -> Result<ActiveCamHook, String> {
+    let cur = trainer::safe_read::<[u8; 5]>(callsite).ok_or("the call is unreadable")?;
+    let orig_rel32 = i32::from_le_bytes([cur[1], cur[2], cur[3], cur[4]]);
     let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
-    if actual_target != expected_target {
-        return None;
+    if cur[0] != 0xE8 || actual_target != expected_target {
+        return Err("the code there is not the expected call".to_owned());
     }
-    let stub_mem = alloc_near(callsite)?;
+    let stub_mem = alloc_near(callsite).ok_or("no free memory near the call")?;
     let mut code = [0x90u8; 16];
     code[0] = 0x48;
     code[1] = 0xB8;
@@ -4580,35 +4588,38 @@ fn patch_tail_jump_callsite(
         let _ = FlushInstructionCache(GetCurrentProcess(), stub_mem.cast(), code.len());
     }
     let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
-    let Ok(new_rel32) = i32::try_from(new_rel) else {
+    let patched = i32::try_from(new_rel).map_err(|e| e.to_string()).and_then(|rel| {
+        // SAFETY: the call just read, one instruction before and after; other threads may be
+        // running it.
+        unsafe { leonida_loader::patch_live(callsite, &cur, &call_bytes(rel)) }
+            .map_err(|e| e.to_string())
+    });
+    if let Err(why) = patched {
         unsafe {
             let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
         }
-        return None;
-    };
-    let mut old_prot = 0u32;
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
-    };
-    if !patched {
-        unsafe {
-            let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
-        }
-        return None;
+        return Err(why);
     }
-    Some(ActiveCamHook {
+    Ok(ActiveCamHook {
         callsite,
         orig_rel32,
         stub_mem,
     })
+}
+
+/// Gives a call [`patch_tail_jump_callsite`] redirected its own target back. The stub stays: a
+/// thread may still be in it. If it cannot, the wrapper goes on calling the original.
+fn restore_callsite(h: &ActiveCamHook) {
+    let Ok(rel) = i32::try_from((h.stub_mem as isize) - ((h.callsite + 5) as isize)) else {
+        return;
+    };
+    // SAFETY: the call this engine redirected; other threads may be running it.
+    let done = unsafe {
+        leonida_loader::patch_live(h.callsite, &call_bytes(rel), &call_bytes(h.orig_rel32))
+    };
+    if let Err(why) = done {
+        tracing::warn!("online: a redirected call could not be given back: {why}");
+    }
 }
 
 fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
@@ -4620,6 +4631,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
         let tgt = (base + rvas.skin_mtx_orig_target) as usize;
         SKIN_MTX_ORIG_TARGET.store(tgt as u64, Ordering::Release);
         if let Some(h) = patch_tail_jump_callsite(
+            "skin_mtx",
             (base + rvas.skin_mtx_callsite) as usize,
             tgt,
             menyoo_skin_mtx_wrapper as *const () as usize,
@@ -4636,6 +4648,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
         for cs_rva in [rvas.skin_mtx_lod_callsite_1, rvas.skin_mtx_lod_callsite_2] {
             if cs_rva != 0
                 && let Some(h) = patch_tail_jump_callsite(
+                    "skin_mtx_lod",
                     (base + cs_rva) as usize,
                     tgt,
                     menyoo_skin_mtx_lod_wrapper as *const () as usize,
@@ -4662,6 +4675,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
         ] {
             if cs_rva != 0
                 && let Some(h) = patch_tail_jump_callsite(
+                    "skin_mtx_mp",
                     (base + cs_rva) as usize,
                     tgt,
                     menyoo_skin_mtx_mp_wrapper as *const () as usize,
@@ -4679,6 +4693,7 @@ fn install_skin_mtx_hook(base: u64, rvas: &RvaTable) {
         let tgt = (base + rvas.skin_mtx_ped_orig_target) as usize;
         SKIN_MTX_PED_ORIG_TARGET.store(tgt as u64, Ordering::Release);
         if let Some(h) = patch_tail_jump_callsite(
+            "skin_mtx_ped",
             (base + rvas.skin_mtx_ped_callsite) as usize,
             tgt,
             menyoo_skin_mtx_ped_wrapper as *const () as usize,
@@ -4715,17 +4730,8 @@ fn uninstall_skin_mtx_hook() {
         return;
     }
     SKIN_MTX_INSTALLED.store(false, Ordering::Release);
-    let mut old_prot = 0u32;
     for sh in skin_guard.drain(..) {
-        unsafe {
-            if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
-            }
-            let _ = sh.stub_mem;
-        }
+        restore_callsite(&sh);
     }
 }
 
@@ -5233,13 +5239,13 @@ fn clear_player_combat_disable_flags(base: u64, rvas: &RvaTable, ped: u64) {
 }
 
 /// Verified 16-byte RIP-free, branch-free prologue of `CControlActionMgr::DisableAction` (`0x0198c8a0`).
-const CCONTROL_DISABLE_PROLOGUE: PrologueKey<16> = PrologueKey(0x850b_3f5b_335a_881f);
+const CCONTROL_DISABLE_PROLOGUE: PrologueKey<16> = PrologueKey::new("ccontrol_disable", 0x850b_3f5b_335a_881f);
 
 /// Verified 16-byte RIP-free, branch-free prologue of `CControlActionMgr::DisableActionHard`.
 /// Invoked per-frame by `CPlayerTargeting::Update` & weapon tasks to hard-disable
 /// `0x2b1c`, `0x2cdc`, `0x2d3c`, `0x2fc0`, `0x2ef0`, and `0x2eb8` inside no-fire/friendly zones!
 pub(crate) const CCONTROL_DISABLE_HARD_PROLOGUE: PrologueKey<16> =
-    PrologueKey(0x7509_0af1_cae4_2e4a);
+    PrologueKey::new("ccontrol_disable_hard", 0x7509_0af1_cae4_2e4a);
 
 /// Verified player `CControl` combat/fire/aim/detonate/melee/unarmed 3-byte `ActionId` slot offsets
 /// (`0x2a50 + InputType * 4`, `GH #32` / `GH #130`).
@@ -5455,7 +5461,7 @@ fn unblock_player_combat_controls(base: u64, rvas: &RvaTable, install_guard: boo
 }
 
 /// Verified 17-byte RIP-free, branch-free prologue of `set_ped_weapon_selection_enabled` (`0x04ab6100`).
-const WEP_SEL_DISABLE_PROLOGUE: PrologueKey<17> = PrologueKey(0x62d6_5b24_ad81_7e01);
+const WEP_SEL_DISABLE_PROLOGUE: PrologueKey<17> = PrologueKey::new("wep_sel_disable", 0x62d6_5b24_ad81_7e01);
 
 static WEP_SEL_DISABLE_HOOK: Mutex<Option<ActiveInlineHookN<17>>> = Mutex::new(None);
 
@@ -5534,7 +5540,7 @@ fn ensure_wep_sel_disable_hook_installed(base: u64, rvas: &RvaTable) {
 
 /// Verified 17-byte RIP-free, branch-free prologue of `WEAPON::HIDE_PED_EQUIPPED_WEAPONS`
 /// (`fn_hide_ped_equipped_weapons`).
-pub(crate) const HIDE_WEP_PROLOGUE: PrologueKey<17> = PrologueKey(0x040e_737c_9165_f3ae);
+pub(crate) const HIDE_WEP_PROLOGUE: PrologueKey<17> = PrologueKey::new("hide_wep", 0x040e_737c_9165_f3ae);
 
 static HIDE_WEP_HOOK: Mutex<Option<ActiveInlineHookN<17>>> = Mutex::new(None);
 
@@ -5604,10 +5610,10 @@ fn ensure_hide_wep_hook_installed(base: u64, rvas: &RvaTable) {
 /// (`0x04aa5f00`), `remove_all_ped_weapons_of_category` (`0x05f33dc0`), and
 /// `hide_ped_weapon_for_cutscene` (`0x04aa9090`).
 pub(crate) const SAFEHOUSE_STRIP_HANDLE_PROLOGUE: PrologueKey<17> =
-    PrologueKey(0x188c_8fed_d16c_7655);
+    PrologueKey::new("safehouse_strip_handle", 0x188c_8fed_d16c_7655);
 
 /// Verified 15-byte RIP-free, branch-free prologue of `set_allow_weapon_for_ped` (`0x04aa4200`).
-pub(crate) const SET_ALLOW_WEP_PROLOGUE: PrologueKey<15> = PrologueKey(0xb489_0073_04ae_0b48);
+pub(crate) const SET_ALLOW_WEP_PROLOGUE: PrologueKey<15> = PrologueKey::new("set_allow_wep", 0xb489_0073_04ae_0b48);
 
 static REMOVE_WEP_TYPE_HOOK: Mutex<Option<ActiveInlineHookN<17>>> = Mutex::new(None);
 
@@ -5686,32 +5692,32 @@ pub(crate) const WEAPON_ZONE_BLOCK_MASK_2: u32 =
 /// Verified 14-byte RIP-free, branch-free prologue of `is_ped_firing_blocked`.
 /// Invoked by throwable detonation & weapon action tasks.
 pub(crate) const IS_PED_FIRING_BLOCKED_PROLOGUE: PrologueKey<14> =
-    PrologueKey(0x9157_2ca3_28bb_decd);
+    PrologueKey::new("is_ped_firing_blocked", 0x9157_2ca3_28bb_decd);
 
 /// Verified 16-byte RIP-free, branch-free prologue of `can_ped_fire_weapon`.
 /// Checks zone rule 5, friendly-target block, and `is_ped_firing_blocked`.
-pub(crate) const CAN_PED_FIRE_WEAPON_PROLOGUE: PrologueKey<16> = PrologueKey(0xa092_46cb_68fc_8112);
+pub(crate) const CAN_PED_FIRE_WEAPON_PROLOGUE: PrologueKey<16> = PrologueKey::new("can_ped_fire_weapon", 0xa092_46cb_68fc_8112);
 
 /// Verified 21-byte RIP-free, branch-free prologue of `ped_zone_restriction_check` (`0x005778d0`).
 pub(crate) const PED_ZONE_RESTRICTION_CHECK_PROLOGUE: PrologueKey<21> =
-    PrologueKey(0xfa15_dd5a_c5ec_8c3d);
+    PrologueKey::new("ped_zone_restriction_check", 0xfa15_dd5a_c5ec_8c3d);
 
 /// Verified 15-byte RIP-free, branch-free prologue of `fn_can_ped_equip_in_interior` (`0x00545200`).
 /// Gate 0 inside `0x01138760` (`DirectDraw_FullGate`) that rejects firearm draw inside interiors/safehouses.
-pub(crate) const CAN_EQUIP_INTERIOR_PROLOGUE: PrologueKey<15> = PrologueKey(0x5cb4_bdeb_2a6b_54a4);
+pub(crate) const CAN_EQUIP_INTERIOR_PROLOGUE: PrologueKey<15> = PrologueKey::new("can_equip_interior", 0x5cb4_bdeb_2a6b_54a4);
 
 /// Verified 18-byte RIP-free, branch-free prologue of `player_zone_restrict_update` (`0x040f2e00`).
 /// Per-frame updater that recomputes `[CPlayerInfo + 0x1080] + 0x18..+0x24`
 /// (96-bit restriction bitmask read directly by `0x0255d34c` -> Event `0x17b` neighborhood weapon block,
 /// `0x02840090`, `0x02b4ca43`, `0x040baec7`, `0x00d520fe`, `0x00d52e8e`, and `0x005778d0`).
 pub(crate) const PLAYER_ZONE_RESTRICT_UPDATE_PROLOGUE: PrologueKey<18> =
-    PrologueKey(0x53a3_272b_8c66_5951);
+    PrologueKey::new("player_zone_restrict_update", 0x53a3_272b_8c66_5951);
 
 /// Verified 17-byte RIP-free, branch-free prologue of `player_zone_restrict_accum` (`0x040f3260`).
 /// Spatial volume accumulator callback inside `0x040f2e00`; stripping weapon-block bits here ensures
 /// `[sub_80 + 0x18..+0x24]` never receives weapon-block bits before `old ^ new` zone-change diffing.
 pub(crate) const PLAYER_ZONE_RESTRICT_ACCUM_PROLOGUE: PrologueKey<17> =
-    PrologueKey(0x0e65_3fc5_d94d_a34a);
+    PrologueKey::new("player_zone_restrict_accum", 0x0e65_3fc5_d94d_a34a);
 
 /// Verified 19-byte RIP-free, branch-free prologue of `player_targeting_nofire_zone_update` (`0x0103cd40`).
 /// Single-caller (`0x0103b0a4`) per-frame targeting updater that
@@ -5721,7 +5727,7 @@ pub(crate) const PLAYER_ZONE_RESTRICT_ACCUM_PROLOGUE: PrologueKey<17> =
 /// firing lock (`0x00d1bb00` -> `0x00d1b470`) and the defensive circle-slash reticle (`0x027f23c0`)
 /// inside safehouses/porches/safezones while preserving `[+0x15f3]` wall-obstruction checks.
 pub(crate) const PLAYER_TARGETING_NOFIRE_ZONE_PROLOGUE: PrologueKey<19> =
-    PrologueKey(0x24cb_223d_f1b4_7c3d);
+    PrologueKey::new("player_targeting_nofire_zone", 0x24cb_223d_f1b4_7c3d);
 
 static LOCAL_PED_ENTITY_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -6263,31 +6269,31 @@ fn ensure_safehouse_weapon_strip_hooks_installed(base: u64, rvas: &RvaTable) {
 }
 
 /// Verified 16-byte RIP-free, branch-free prologue of `is_pos_in_damage_restrict_zone`.
-const DAMAGE_RESTRICT_ZONE_PROLOGUE: PrologueKey<16> = PrologueKey(0x8789_bfc1_ee1b_1d1d);
+const DAMAGE_RESTRICT_ZONE_PROLOGUE: PrologueKey<16> = PrologueKey::new("damage_restrict_zone", 0x8789_bfc1_ee1b_1d1d);
 
 /// Verified 17-byte RIP-free, branch-free prologue of `spatial_vol_test_bit(pos, flag_bit) -> u8`.
 /// Root single-bit spatial-volume check invoked for non-player entities (thrown C4 explosives,
 /// poured fuel trails, fire ignition positions, and direct weapon-action checks).
-const SPATIAL_VOL_TEST_BIT_PROLOGUE: PrologueKey<17> = PrologueKey(0x7955_c38c_f64c_92e4);
+const SPATIAL_VOL_TEST_BIT_PROLOGUE: PrologueKey<17> = PrologueKey::new("spatial_vol_test_bit", 0x7955_c38c_f64c_92e4);
 
 /// Verified 14-byte RIP-free, branch-free prologue of `get_ped_min_health_floor`.
-const PED_MIN_HEALTH_FLOOR_PROLOGUE: PrologueKey<14> = PrologueKey(0xe88f_ffd7_b4bc_320f);
+const PED_MIN_HEALTH_FLOOR_PROLOGUE: PrologueKey<14> = PrologueKey::new("ped_min_health_floor", 0xe88f_ffd7_b4bc_320f);
 
 /// Verified 14-byte RIP-free, branch-free prologue of `has_ped_injured_health_threshold`.
-const PED_INJURED_THRESHOLD_PROLOGUE: PrologueKey<14> = PrologueKey(0x4f0f_58c9_272e_b3bf);
+const PED_INJURED_THRESHOLD_PROLOGUE: PrologueKey<14> = PrologueKey::new("ped_injured_threshold", 0x4f0f_58c9_272e_b3bf);
 
 /// Verified 18-byte RIP-free, branch-free prologue of `clamp_ped_new_health`.
-const PED_CLAMP_NEW_HEALTH_PROLOGUE: PrologueKey<18> = PrologueKey(0x459c_a4f3_1ede_211c);
+const PED_CLAMP_NEW_HEALTH_PROLOGUE: PrologueKey<18> = PrologueKey::new("ped_clamp_new_health", 0x459c_a4f3_1ede_211c);
 
 /// Verified 19-byte RIP-free, branch-free prologue of `can_ped_be_incapacitated`.
-const PED_CAN_INCAP_PROLOGUE: PrologueKey<19> = PrologueKey(0x0fa5_b0b1_fa9a_5c93);
+const PED_CAN_INCAP_PROLOGUE: PrologueKey<19> = PrologueKey::new("ped_can_incap", 0x0fa5_b0b1_fa9a_5c93);
 
 /// Verified 15-byte RIP-free, branch-free prologue of `ped_zone_player_dmg_block` (called right after
 /// the per-tick zone updater sets `[sub80 + 0x101] |= 0x04` to block player-owned bullets inside clubs).
-const PED_ZONE_PLAYER_DMG_BLOCK_PROLOGUE: PrologueKey<15> = PrologueKey(0x4f9c_1e50_7e8a_fc83);
+const PED_ZONE_PLAYER_DMG_BLOCK_PROLOGUE: PrologueKey<15> = PrologueKey::new("ped_zone_player_dmg_block", 0x4f9c_1e50_7e8a_fc83);
 
 /// Verified 19-byte RIP-free, branch-free prologue of `can_attacker_damage_victim(attacker, weapon_info, victim) -> u8`.
-const CAN_ATTACKER_DAMAGE_VICTIM_PROLOGUE: PrologueKey<19> = PrologueKey(0x1622_2812_cd06_3667);
+const CAN_ATTACKER_DAMAGE_VICTIM_PROLOGUE: PrologueKey<19> = PrologueKey::new("can_attacker_damage_victim", 0x1622_2812_cd06_3667);
 
 static DAMAGE_RESTRICT_ZONE_HOOK: Mutex<Option<ActiveInlineHookN<16>>> = Mutex::new(None);
 
@@ -48720,13 +48726,21 @@ fn invoke_put_ped_into_melee_coop(
 /// prologue it moves to its trampoline and the FNV-1a (64-bit) of those `N` bytes as they are in
 /// the title's memory. Only the key is kept here, never the bytes (no byte of the title's
 /// executable is in the repository); a target whose bytes do not give the key is left alone.
-pub(crate) struct PrologueKey<const N: usize>(pub(crate) u64);
+pub(crate) struct PrologueKey<const N: usize> {
+    /// The hook's name, for the log.
+    pub(crate) name: &'static str,
+    fnv1a: u64,
+}
 
 impl<const N: usize> PrologueKey<N> {
+    pub(crate) const fn new(name: &'static str, fnv1a: u64) -> Self {
+        Self { name, fnv1a }
+    }
+
     /// Whether `bytes`, read at a hook's target, are the prologue this key was taken from.
     #[inline]
     pub(crate) fn matches(&self, bytes: &[u8; N]) -> bool {
-        prologue_fnv1a(bytes) == self.0
+        prologue_fnv1a(bytes) == self.fnv1a
     }
 }
 
@@ -48750,7 +48764,7 @@ mod prologue_key_tests {
         assert_eq!(prologue_fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
         // Bytes of our own, not the title's.
         let ours: [u8; 14] = *b"leonida-14-byt";
-        let key = PrologueKey::<14>(prologue_fnv1a(&ours));
+        let key = PrologueKey::<14>::new("ours", prologue_fnv1a(&ours));
         assert!(key.matches(&ours));
         for i in 0..ours.len() {
             let mut other = ours;
@@ -48818,28 +48832,16 @@ fn install_inline_hook_n<const N: usize>(
     let mut patch = [0x90u8; N];
     patch[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
     patch[6..14].copy_from_slice(&(detour as u64).to_le_bytes());
-
-    let mut old_prot = 0u32;
-    let ok = unsafe {
-        VirtualProtect(
-            target as *const _,
-            N,
-            PAGE_EXECUTE_READWRITE,
-            &mut old_prot,
-        ) != 0
-    };
-    if !ok {
+    // SAFETY: the start of a title function whose bytes, just checked, are whole instructions
+    // that no branch of it enters; other threads may be running it.
+    if let Err(why) = unsafe { leonida_loader::patch_live(target, &cur, &patch) } {
+        // Nothing was written: no thread can be in the trampoline.
         trampoline_out.store(0, Ordering::Release);
         unsafe {
             let _ = VirtualFree(tramp.cast(), 0, MEM_RELEASE);
         }
-        return Err("VirtualProtect on hook target failed");
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(patch.as_ptr(), target as *mut u8, N);
-        let mut tmp = 0u32;
-        let _ = VirtualProtect(target as *const _, N, old_prot, &mut tmp);
-        let _ = FlushInstructionCache(GetCurrentProcess(), target as *const _, N);
+        tracing::debug!("online: {}: {why}", expected_prologue.name);
+        return Err("the title's code could not be changed");
     }
     *slot = Some(ActiveInlineHookN {
         target,
@@ -49056,6 +49058,7 @@ fn install_loco_eval_ctx_hook(base: u64, rvas: &RvaTable) {
     let tgt = (base + rvas.loco_eval_ctx_orig_target) as usize;
     LOCO_EVAL_CTX_ORIG_TARGET.store(tgt as u64, Ordering::Release);
     if let Some(h) = patch_tail_jump_callsite(
+        "loco_eval_ctx",
         (base + rvas.loco_eval_ctx_callsite) as usize,
         tgt,
         menyoo_loco_eval_ctx_wrapper as *const () as usize,
@@ -52608,6 +52611,7 @@ fn install_set_mission_flag_hook(base: u64, rvas: &RvaTable) {
     let tgt = (base + rvas.fn_set_mission_flag_inner) as usize;
     SET_MISSION_FLAG_ORIG_TARGET.store(tgt as u64, Ordering::Release);
     if let Some(h) = patch_tail_jump_callsite(
+        "set_mission_flag",
         (base + rvas.rva_set_mission_flag_call_site) as usize,
         tgt,
         menyoo_set_mission_flag_wrapper as *const () as usize,
@@ -52622,17 +52626,7 @@ fn uninstall_set_mission_flag_hook() {
         return;
     };
     if let Some(h) = guard.take() {
-        let mut old_prot = 0u32;
-        unsafe {
-            if VirtualProtect(h.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0
-            {
-                std::ptr::write_unaligned((h.callsite + 1) as *mut i32, h.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(h.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), h.callsite as *const _, 5);
-            }
-            let _ = h.stub_mem;
-        }
+        restore_callsite(&h);
     }
 }
 
