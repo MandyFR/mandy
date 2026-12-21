@@ -33,6 +33,16 @@
 //! Without the context's FFX_HDR the output is already such a picture: it is
 //! copied as it is, and what the network made of it is written back.
 //!
+//! # The level ([`ask_level`])
+//!
+//! At level 2 or 3 the network runs two or three times a frame, each pass
+//! over the one before's answer, for a stronger look. Each pass is a feature
+//! of its own, so each keeps its own history; passes two and three take
+//! turns between `reworked` and a third picture, `ping`, and `decode` reads
+//! the last answer. Each extra pass costs about as much card memory and time
+//! as the first: a card of 8 GB or less stays at level 1 ([`level_cap`]), and
+//! an extra pass the card has no room for, or whose making fails, is left out.
+//!
 //! Both pictures of ours are at the output's size and rest in the unordered
 //! access state. The output stays in the unordered access layout the title
 //! hands it in. Root signature, pipelines and heap are ours: the title's next
@@ -110,6 +120,19 @@ const STRENGTHS: [(&str, f32); 4] = [
     ("LEONIDA_DLSS_NR_SKIN", 0.5),
 ];
 
+/// The level's bounds ([`ask_level`]): passes of the network a frame.
+pub const LEVEL_MIN: u32 = 1;
+pub const LEVEL_MAX: u32 = 3;
+
+/// A level as text (`2`, ` x3 `, `3x`), within [`LEVEL_MIN`]..=[`LEVEL_MAX`];
+/// none, or no number: [`LEVEL_MIN`].
+fn level_of(text: Option<&str>) -> u32 {
+    text.map(|t| t.trim())
+        .map(|t| t.strip_prefix(['x', 'X']).or_else(|| t.strip_suffix(['x', 'X'])).unwrap_or(t))
+        .and_then(|t| t.parse::<u32>().ok())
+        .map_or(LEVEL_MIN, |v| v.clamp(LEVEL_MIN, LEVEL_MAX))
+}
+
 /// How strongly the network changes the picture, 0 to 1 each.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
@@ -117,6 +140,9 @@ struct Look {
     strengths: [f32; 4],
     /// `LEONIDA_DLSS_NR_STYLE`: one of NVIDIA's three; none: the DLL's own.
     style: Option<u32>,
+    /// `LEONIDA_DLSS_NR_LEVEL`: passes of the network a frame, as asked
+    /// (before [`level_cap`]).
+    level: u32,
 }
 
 impl Look {
@@ -131,6 +157,7 @@ impl Look {
                     .map_or(default, |v| v.clamp(0.0, 1.0))
             }),
             style: value("LEONIDA_DLSS_NR_STYLE").and_then(|v| v.trim().parse().ok()).filter(|v| *v < 3),
+            level: level_of(value("LEONIDA_DLSS_NR_LEVEL").as_deref()),
         }
     }
 
@@ -167,6 +194,54 @@ pub fn ask_style(style: Option<u32>) {
         // The feature's map keeps the style it was last given: made again,
         // it starts from the DLL's own.
         REMAKE.store(true, Relaxed);
+    }
+}
+
+/// Passes of the network a frame, [`LEVEL_MIN`] to [`LEVEL_MAX`], from the
+/// next frame on; none: [`LEVEL_MIN`]. A new level makes the feature again
+/// (one feature a pass), once the old one's card memory is back.
+pub fn ask_level(level: Option<u32>) {
+    let level = level.map_or(LEVEL_MIN, |v| v.clamp(LEVEL_MIN, LEVEL_MAX));
+    if with_look(|l| std::mem::replace(&mut l.level, level)) != level {
+        // A pass that failed before is tried again at a level asked anew.
+        LEVEL_ROOM.store(LEVEL_MAX, Relaxed);
+    }
+}
+
+/// Passes that ran in this run: lowered when an extra one fails to
+/// evaluate, so the feature is made again without it.
+static LEVEL_ROOM: AtomicU32 = AtomicU32::new(LEVEL_MAX);
+
+/// The level a card of `dedicated` bytes of its own memory runs `asked` at:
+/// as asked above 8 GiB, else [`LEVEL_MIN`] (each extra pass takes about as
+/// much as the first; an unknown size, 0, is held to the same).
+fn level_cap(dedicated: u64, asked: u32) -> u32 {
+    if dedicated > 8 << 30 { asked.clamp(LEVEL_MIN, LEVEL_MAX) } else { LEVEL_MIN }
+}
+
+/// The level the feature is made for on this card.
+fn wanted_level(host: &crate::host::Host) -> u32 {
+    level_cap(host.adapter_memory(), look().level).min(LEVEL_ROOM.load(Relaxed)).max(LEVEL_MIN)
+}
+
+/// Passes of the feature that lives, 0 while none does (for the menu).
+static MADE_LEVEL: AtomicU32 = AtomicU32::new(0);
+
+/// For the settings menu: why the level runs below what is asked; empty
+/// where it runs as asked, or neural rendering is off.
+pub fn level_status() -> String {
+    use leonida_core::i18n::{format, text};
+    let level = look().level;
+    if level == LEVEL_MIN || !asked() {
+        return String::new();
+    }
+    let Some(host) = crate::host::host() else { return String::new() };
+    if level_cap(host.adapter_memory(), level) < level {
+        return text("status.neural_level_capped").to_owned();
+    }
+    match MADE_LEVEL.load(Relaxed) {
+        made @ 1.. if made < level => format("status.neural_level_fewer", &[&made]),
+        _ => String::new(),
     }
 }
 
@@ -595,21 +670,46 @@ impl Passes {
     }
 }
 
-/// The feature with its parameter map and the two pictures it reads and
-/// writes. Every list that used them holds a share until it has run.
-struct Feature {
+/// One pass of the network: a feature of the DLL's with its parameter map
+/// and its own history.
+struct Stage {
     handle: usize,
     params: usize,
+    /// The context dispatch that would follow its last evaluation.
+    next_dispatch: std::sync::atomic::AtomicU64,
+}
+
+/// The passes ([`Stage`], one at level 1) and the pictures they read and
+/// write. Every list that used them holds a share until it has run.
+struct Feature {
+    /// At least one; the first reads `shown`.
+    stages: Vec<Stage>,
     release: crate::dlss::ReleaseFeature,
     destroy: crate::dlss::DestroyParams,
     shown: ID3D12Resource,
     reworked: ID3D12Resource,
+    /// The third picture, for passes two and three; none at level 1.
+    ping: Option<ID3D12Resource>,
     output: [u32; 2],
-    /// The context dispatch that would follow its last evaluation.
-    next_dispatch: std::sync::atomic::AtomicU64,
+    /// The level it was made for ([`wanted_level`]); it may have fewer
+    /// stages, where the card had no room for more.
+    level: u32,
     /// Whose feature it is. Dropped after the feature is released: the
     /// compatibility DLL is shut down only after its last feature.
     via: Via,
+}
+
+impl Feature {
+    /// What pass `at` reads and writes: the first from `shown` into
+    /// `reworked`, the next ones in turn between `reworked` and `ping`.
+    fn pass_pictures(&self, at: usize) -> Option<(&ID3D12Resource, &ID3D12Resource)> {
+        let ping = self.ping.as_ref();
+        match at {
+            0 => Some((&self.shown, &self.reworked)),
+            at if at % 2 == 1 => Some((&self.reworked, ping?)),
+            _ => Some((ping?, &self.reworked)),
+        }
+    }
 }
 
 /// Where a feature's calls go.
@@ -686,15 +786,17 @@ unsafe impl Sync for Feature {}
 impl Drop for Feature {
     fn drop(&mut self) {
         let _held = crate::dlss::lock();
-        // SAFETY: a handle of the DLL that made it and a map from the core,
-        // used by nothing still to run (every list that evaluated it held a
-        // share).
-        unsafe {
-            let result = self.via.call(|| (self.release)(self.handle as *mut c_void));
-            if !succeeded(result) {
-                tracing::warn!(result = %result_text(result), "DLSS NR: the feature could not be released");
+        for stage in &self.stages {
+            // SAFETY: a handle of the DLL that made it and a map from the
+            // core, used by nothing still to run (every list that evaluated
+            // it held a share).
+            unsafe {
+                let result = self.via.call(|| (self.release)(stage.handle as *mut c_void));
+                if !succeeded(result) {
+                    tracing::warn!(result = %result_text(result), "DLSS NR: the feature could not be released");
+                }
+                (self.destroy)(stage.params as *mut Params);
             }
-            (self.destroy)(self.params as *mut Params);
         }
     }
 }
@@ -833,29 +935,18 @@ pub(crate) struct Inputs {
     pub dispatch: u64,
 }
 
-/// Makes the feature for an output of `output`, on a list of its own, run
-/// and waited for: it is evaluated from the next frame on. None: given up, or
-/// no room on the card yet ([`NO_ROOM`], the direct route only).
-fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2]) -> Option<Feature> {
-    let device = &host.device;
-    let via = via(ngx, device)?;
-    let no_room = matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), output);
-    if NO_ROOM.swap(no_room, Relaxed) != no_room && no_room {
-        tracing::warn!(
-            output = format_args!("{}x{}", output[0], output[1]),
-            "DLSS NR: too little card memory left for its pictures; the picture stays as DLSS made it, looked at \
-             again every {} s",
-            SHORT.as_secs()
-        );
-    }
-    if no_room {
-        return None;
-    }
-    let pictures = picture(device, output).and_then(|shown| Ok((shown, picture(device, output)?)));
-    let (shown, reworked) = pictures.map_err(|e| give_up(format_args!("its pictures ({e})"))).ok()?;
-    let list = host.new_list().map_err(|e| give_up(format_args!("a list for its making ({e})"))).ok()?;
+/// Why a pass's feature was not made: the core gave no map, or the DLL no
+/// feature; with the result.
+#[derive(Clone, Copy, Debug)]
+enum Unmade {
+    Params(u32),
+    Feature(u32),
+}
+
+/// Makes one pass's feature for an output of `output`, recorded into `list`.
+/// The caller holds `crate::dlss::lock`. On a failure the map is destroyed.
+fn make_stage(ngx: &Ngx, via: &Via, list: &HostList, output: [u32; 2]) -> Result<Stage, Unmade> {
     let calls = via.calls(ngx);
-    let held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();
     // SAFETY: the core's exports; they write the map's pointer. The
     // compatibility DLL is given a capability map, as it was tried with.
@@ -866,8 +957,7 @@ fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2]) -> Option<Feature
         }
     };
     if !succeeded(result) || params.is_null() {
-        give_up(format_args!("no parameters ({})", result_text(result)));
-        return None;
+        return Err(Unmade::Params(result));
     }
     let map = Map { params, layout: ngx.layout };
     map.set_u32(c"CreationNodeMask", 1);
@@ -891,53 +981,129 @@ fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2]) -> Option<Feature
         }
     }
     let mut handle = std::ptr::null_mut();
-    let own_used = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|[own, _]| own[1]);
-    let before = own_used();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result =
         via.call(|| unsafe { (calls.create)(list.list.as_raw(), NGX_FEATURE_NEURAL_RENDERING, params, &mut handle) });
+    if !succeeded(result) || handle.is_null() {
+        // SAFETY: a map from the core, which no feature uses.
+        unsafe { (ngx.destroy)(params) };
+        return Err(Unmade::Feature(result));
+    }
+    Ok(Stage { handle: handle as usize, params: params as usize, next_dispatch: 0.into() })
+}
+
+/// Card memory an extra pass is counted at: about what the first one takes
+/// (NGX tells nothing of a feature's memory before its making).
+const EXTRA_PASS: u64 = 1 << 30;
+/// Left free past an extra pass, for the title's streaming.
+const EXTRA_MARGIN: u64 = 256 << 20;
+
+/// Room on the card for one more pass at `output`, and for the third
+/// picture where it is not made yet (`ping`). `memory` as [`fits_budget`]
+/// takes it; unknown is no room.
+fn fits_extra(memory: Option<[u64; 4]>, output: [u32; 2], ping: bool) -> bool {
+    let Some([budget, used, ..]) = memory else { return false };
+    let picture = if ping { u64::from(output[0]) * u64::from(output[1]) * 8 } else { 0 };
+    budget.saturating_sub(used) >= EXTRA_PASS + EXTRA_MARGIN + picture
+}
+
+/// Makes the feature for an output of `output`, with up to `level` passes,
+/// on a list of its own, run and waited for: it is evaluated from the next
+/// frame on. None: given up, or no room on the card yet ([`NO_ROOM`], the
+/// direct route only). The first pass is needed; an extra one the card has
+/// no room for, or whose making fails, is left out.
+fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2], level: u32) -> Option<Feature> {
+    let device = &host.device;
+    let via = via(ngx, device)?;
+    let no_room = matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), output);
+    if NO_ROOM.swap(no_room, Relaxed) != no_room && no_room {
+        tracing::warn!(
+            output = format_args!("{}x{}", output[0], output[1]),
+            "DLSS NR: too little card memory left for its pictures; the picture stays as DLSS made it, looked at \
+             again every {} s",
+            SHORT.as_secs()
+        );
+    }
+    if no_room {
+        return None;
+    }
+    let pictures = picture(device, output).and_then(|shown| Ok((shown, picture(device, output)?)));
+    let (shown, reworked) = pictures.map_err(|e| give_up(format_args!("its pictures ({e})"))).ok()?;
+    let list = host.new_list().map_err(|e| give_up(format_args!("a list for its making ({e})"))).ok()?;
+    let calls = via.calls(ngx);
+    let own_used = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|[own, _]| own[1]);
+    let before = own_used();
+    let held = crate::dlss::lock();
+    let mut stages = Vec::with_capacity(level as usize);
+    let mut ping = None;
+    let unmade = make_stage(ngx, &via, &list, output).map(|first| stages.push(first)).err();
+    while unmade.is_none() && (stages.len() as u32) < level {
+        let pass = stages.len() + 1;
+        if !fits_extra(host.video_memory(), output, ping.is_none()) {
+            tracing::warn!(pass, level, "DLSS NR: too little card memory left for another pass; fewer are run");
+            break;
+        }
+        if ping.is_none() {
+            match picture(device, output) {
+                Ok(made) => ping = Some(made),
+                Err(e) => {
+                    tracing::warn!(pass, level, "DLSS NR: no third picture for another pass ({e}); fewer are run");
+                    break;
+                }
+            }
+        }
+        match make_stage(ngx, &via, &list, output) {
+            Ok(stage) => stages.push(stage),
+            Err(Unmade::Params(result) | Unmade::Feature(result)) => {
+                tracing::warn!(
+                    pass,
+                    level,
+                    result = %result_text(result),
+                    "DLSS NR: another pass could not be made; fewer are run"
+                );
+                break;
+            }
+        }
+    }
     drop(held);
     // Run before anything evaluates the feature (the next frame).
     list.close();
     host.execute(&[&list]);
-    if !succeeded(result) || handle.is_null() {
-        let _held = crate::dlss::lock();
-        // SAFETY: a map from the core.
-        unsafe { (ngx.destroy)(params) };
-        match via {
-            Via::Ngx => give_up(format_args!(
+    if let Some(why) = unmade {
+        match (why, &via) {
+            (Unmade::Params(result), _) => give_up(format_args!("no parameters ({})", result_text(result))),
+            (Unmade::Feature(result), Via::Ngx) => give_up(format_args!(
                 "NGX made no feature ({}); it needs nvngx_dlssnr.dll as NVIDIA signed it, in LEONIDA_DLSS_NR_DIR or \
                  beside nvngx_dlss.dll",
                 result_text(result)
             )),
-            Via::Direct(_) if result == direct::OUT_OF_DATE => give_up(format_args!("{}", direct::UPDATE)),
-            Via::Direct(_) => give_up(format_args!(
+            (Unmade::Feature(result), Via::Direct(_)) if result == direct::OUT_OF_DATE => {
+                give_up(format_args!("{}", direct::UPDATE))
+            }
+            (Unmade::Feature(result), Via::Direct(_)) => give_up(format_args!(
                 "the compatibility DLL made no feature ({}); check the driver and the dlss-nr-compat runtime",
                 result_text(result)
             )),
         }
         return None;
     }
+    // A single pass needs no third picture.
+    if stages.len() == 1 {
+        ping = None;
+    }
+    let pictures = if ping.is_some() { 3 } else { 2 };
     tracing::info!(
         output = format_args!("{}x{}", output[0], output[1]),
         through = if matches!(via, Via::Direct(_)) { "the compatibility DLL (direct)" } else { "NGX" },
         look = ?look(),
-        pictures_mb = (u64::from(output[0]) * u64::from(output[1]) * 8 * 2) >> 20,
+        passes = stages.len(),
+        level,
+        pictures_mb = (u64::from(output[0]) * u64::from(output[1]) * 8 * pictures) >> 20,
         card_mb = before.zip(own_used()).map(|(b, a)| (a as i64 - b as i64) >> 20),
-        "DLSS NR: feature made (pictures_mb: our two pictures, counted with sharpening; card_mb: what the card's own \
+        "DLSS NR: feature made (pictures_mb: our pictures, counted with sharpening; card_mb: what the card's own \
          memory in use grew by around the feature's making, by the system's count)"
     );
-    Some(Feature {
-        handle: handle as usize,
-        params: params as usize,
-        release: calls.release,
-        destroy: ngx.destroy,
-        shown,
-        reworked,
-        output,
-        next_dispatch: 0.into(),
-        via,
-    })
+    Some(Feature { stages, release: calls.release, destroy: ngx.destroy, shown, reworked, ping, output, level, via })
 }
 
 /// Turned off, or given up: the feature goes, with its card memory, once the
@@ -951,6 +1117,7 @@ fn let_go() {
     }
     LIVE.store(0, Relaxed);
     NO_ROOM.store(false, Relaxed);
+    MADE_LEVEL.store(0, Relaxed);
     let old = FEATURE.lock().unwrap_or_else(|e| e.into_inner()).let_go();
     let session = if session { SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
     // Outside the locks: the last share releases the feature, then shuts the
@@ -963,14 +1130,16 @@ fn let_go() {
 /// made it. One of another size or look is let go first, the next made at a
 /// later frame, once its card memory is back ([`Pace`]).
 fn current(ngx: &Ngx, host: &crate::host::Host, size: [u32; 2]) -> Option<Arc<Feature>> {
+    let level = wanted_level(host);
     let mut slot = FEATURE.lock().unwrap_or_else(|e| e.into_inner());
     let remake = REMAKE.swap(false, Relaxed);
     if let Some(f) = &slot.feature {
-        if f.output == size && !remake {
+        if f.output == size && f.level == level && !remake {
             return Some(f.clone());
         }
         LIVE.store(0, Relaxed);
         HELD.store(false, Relaxed);
+        MADE_LEVEL.store(0, Relaxed);
         let old = slot.let_go();
         // Outside the lock: the last share releases the feature.
         drop(slot);
@@ -981,8 +1150,9 @@ fn current(ngx: &Ngx, host: &crate::host::Host, size: [u32; 2]) -> Option<Arc<Fe
         return None;
     }
     // Made on a list of its own: this frame stays as DLSS made it too.
-    slot.feature = make(ngx, host, size).map(Arc::new);
+    slot.feature = make(ngx, host, size, level).map(Arc::new);
     HELD.store(slot.feature.is_some(), Relaxed);
+    MADE_LEVEL.store(slot.feature.as_ref().map_or(0, |f| f.stages.len() as u32), Relaxed);
     slot.pace = if NO_ROOM.load(Relaxed) { Pace::Short(Instant::now() + SHORT) } else { Pace::Now };
     None
 }
@@ -1012,45 +1182,63 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     let Some(feature) = current(ngx, host, size) else { return };
     let _direct = list.list.section();
     let l = &list.list;
-    let pictures = [(output, typed(desc.Format)), (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
+    let target = (output, typed(desc.Format));
     writes_done(l);
-    passes.dispatch(&host.device, l, &passes.encode, pictures, size, inputs.hdr);
-    transition(l, &feature.shown, [WRITTEN, READ]);
-    let result = {
-        let _held = crate::dlss::lock();
-        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        set_inputs(&map, &feature, inputs);
-        let evaluate = feature.via.calls(ngx).evaluate;
-        // SAFETY: an open host list, a live feature and its map, of the DLL
-        // that made it.
-        let result = feature.via.call(|| unsafe {
-            evaluate(l.as_raw(), feature.handle as *const c_void, map.params, std::ptr::null())
-        });
-        let next = if succeeded(result) { inputs.dispatch.wrapping_add(1) } else { 0 };
-        feature.next_dispatch.store(next, Relaxed);
-        result
-    };
-    transition(l, &feature.shown, [READ, WRITTEN]);
-    writes_done(l);
-    if succeeded(result) {
+    let encode = [target, (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
+    passes.dispatch(&host.device, l, &passes.encode, encode, size, inputs.hdr);
+    // The picture the last pass that ran wrote its answer into.
+    let mut answer = None;
+    for (at, stage) in feature.stages.iter().enumerate() {
+        let Some((from, into)) = feature.pass_pictures(at) else { break };
+        transition(l, from, [WRITTEN, READ]);
+        let result = {
+            let _held = crate::dlss::lock();
+            let map = Map { params: stage.params as *mut Params, layout: ngx.layout };
+            set_inputs(&map, stage, [from, into], feature.output, inputs);
+            let evaluate = feature.via.calls(ngx).evaluate;
+            // SAFETY: an open host list, a live feature and its map, of the
+            // DLL that made it.
+            let result = feature.via.call(|| unsafe {
+                evaluate(l.as_raw(), stage.handle as *const c_void, map.params, std::ptr::null())
+            });
+            let next = if succeeded(result) { inputs.dispatch.wrapping_add(1) } else { 0 };
+            stage.next_dispatch.store(next, Relaxed);
+            result
+        };
+        transition(l, from, [READ, WRITTEN]);
+        writes_done(l);
+        if succeeded(result) {
+            answer = Some(into);
+        } else if at == 0 {
+            give_up(format_args!("an evaluation failed ({})", result_text(result)));
+            break;
+        } else {
+            // The passes before stand; the feature is made again without
+            // this one.
+            tracing::warn!(pass = at + 1, result = %result_text(result), "DLSS NR: a pass failed; fewer are run");
+            LEVEL_ROOM.store(at as u32, Relaxed);
+            break;
+        }
+    }
+    if let Some(answer) = answer {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!("DLSS NR: first evaluation recorded"));
         LIVE.store(1, Relaxed);
-        passes.dispatch(&host.device, l, &passes.decode, pictures, size, inputs.hdr);
+        let decode = [target, (&feature.shown, PICTURE), (answer, PICTURE)];
+        passes.dispatch(&host.device, l, &passes.decode, decode, size, inputs.hdr);
         writes_done(l);
-    } else {
-        give_up(format_args!("an evaluation failed ({})", result_text(result)));
     }
     state.after_foreign(list);
     // The list's run needs the feature and its pictures.
     list.hold(Box::new(feature));
 }
 
-fn set_inputs(map: &Map, feature: &Feature, inputs: &Inputs) {
-    let vectors = if inputs.vectors_at_output { feature.output } else { inputs.render };
+/// Pass `stage`'s inputs: it reads `from` and writes `into`, both of `output`.
+fn set_inputs(map: &Map, stage: &Stage, [from, into]: [&ID3D12Resource; 2], output: [u32; 2], inputs: &Inputs) {
+    let vectors = if inputs.vectors_at_output { output } else { inputs.render };
     for (name, resource, size) in [
-        ("DLSSNR.Color", feature.shown.as_raw(), feature.output),
-        ("DLSSNR.Output", feature.reworked.as_raw(), feature.output),
+        ("DLSSNR.Color", from.as_raw(), output),
+        ("DLSSNR.Output", into.as_raw(), output),
         ("DLSSNR.Depth", inputs.depth, inputs.render),
         ("DLSSNR.MVec", inputs.vectors, vectors),
     ] {
@@ -1065,7 +1253,7 @@ fn set_inputs(map: &Map, feature: &Feature, inputs: &Inputs) {
     map.set_f32(c"DLSSNR.MVecScaleX", scale(inputs.vectors_scale[0]));
     map.set_f32(c"DLSSNR.MVecScaleY", scale(inputs.vectors_scale[1]));
     map.set_i32(c"DLSSNR.DepthInverted", i32::from(inputs.depth_inverted));
-    let reset = inputs.reset || feature.next_dispatch.load(Relaxed) != inputs.dispatch;
+    let reset = inputs.reset || stage.next_dispatch.load(Relaxed) != inputs.dispatch;
     map.set_i32(c"DLSSNR.Reset", i32::from(reset));
     map.set_i32(c"DLSSNR.Enabled", 1);
     map.set_i32(c"DLSSNR.UseAutoMask", 0);
@@ -1107,7 +1295,7 @@ mod tests {
     #[test]
     fn strengths_are_given_where_nothing_is_set_and_kept_in_range() {
         let unset = Look::read(|_| None);
-        assert_eq!(unset, Look { strengths: [1.0, 0.5, 0.5, 0.5], style: None });
+        assert_eq!(unset, Look { strengths: [1.0, 0.5, 0.5, 0.5], style: None, level: 1 });
         let set = Look::read(|name| {
             Some(
                 match name {
@@ -1120,8 +1308,52 @@ mod tests {
                 .to_owned(),
             )
         });
-        assert_eq!(set, Look { strengths: [0.25, 1.0, 0.5, 0.0], style: Some(2) });
+        assert_eq!(set, Look { strengths: [0.25, 1.0, 0.5, 0.0], style: Some(2), level: 2 });
         assert_eq!(Look::read(|_| Some("3".to_owned())).style, None);
+    }
+
+    #[test]
+    fn a_level_is_read_as_a_number_or_x_and_kept_in_range() {
+        use super::level_of;
+        assert_eq!(level_of(None), 1);
+        assert_eq!(level_of(Some("")), 1);
+        assert_eq!(level_of(Some("2")), 2);
+        assert_eq!(level_of(Some(" x3 ")), 3);
+        assert_eq!(level_of(Some("X2")), 2);
+        assert_eq!(level_of(Some("2x")), 2);
+        assert_eq!(level_of(Some("0")), 1);
+        assert_eq!(level_of(Some("9")), 3);
+        assert_eq!(level_of(Some("strong")), 1);
+        let level = |text: &'static str| Look::read(move |name| (name == "LEONIDA_DLSS_NR_LEVEL").then(|| text.to_owned())).level;
+        assert_eq!(level("x2"), 2);
+        assert_eq!(level("nope"), 1);
+    }
+
+    #[test]
+    fn a_card_of_8_gb_or_less_stays_at_level_1() {
+        use super::level_cap;
+        assert_eq!(level_cap(0, 3), 1);
+        assert_eq!(level_cap(8 << 30, 3), 1);
+        assert_eq!(level_cap(8188 << 20, 2), 1);
+        assert_eq!(level_cap(12 << 30, 2), 2);
+        assert_eq!(level_cap(16 << 30, 3), 3);
+        assert_eq!(level_cap(32 << 30, 1), 1);
+        assert_eq!(level_cap(32 << 30, 7), 3);
+    }
+
+    #[test]
+    fn an_extra_pass_needs_its_memory_and_a_margin_and_unknown_is_none() {
+        use super::{EXTRA_MARGIN, EXTRA_PASS, fits_extra};
+        let output = [2560, 1440];
+        let ping = 2560 * 1440 * 8;
+        assert!(!fits_extra(None, output, false));
+        let room = |free: u64| Some([free + (4 << 30), 4 << 30, 0, 0]);
+        assert!(fits_extra(room(EXTRA_PASS + EXTRA_MARGIN), output, false));
+        assert!(!fits_extra(room(EXTRA_PASS + EXTRA_MARGIN), output, true));
+        assert!(fits_extra(room(EXTRA_PASS + EXTRA_MARGIN + ping), output, true));
+        assert!(!fits_extra(room(EXTRA_PASS), output, false));
+        // Past the budget already: no room, no wrap.
+        assert!(!fits_extra(Some([1 << 30, 2 << 30, 0, 0]), output, false));
     }
 
     #[test]

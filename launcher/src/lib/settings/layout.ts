@@ -357,7 +357,7 @@ export function isDimmed(row: LayoutRow, read: (id: string) => string | boolean)
 
 /**
  * The settings.rs keys no row shows and the tab Advanced leaves out too: DLSS 5's switch (`neural_rendering`) has its own
- * section in Upscaling (DlssNrSection), and its strengths and style keep the game's defaults (changed in F1 only); the
+ * section in Upscaling (DlssNrSection), and its strengths, style and level keep the game's defaults (changed in F1 only); the
  * picture preset is a choice of the row "Graphics preset" (`graphicsPreset`).
  */
 export const NOT_LISTED: ReadonlySet<string> = new Set([
@@ -367,6 +367,7 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_structure',
   'neural_skin',
   'neural_style',
+  'neural_level',
   'picture_preset',
 ])
 

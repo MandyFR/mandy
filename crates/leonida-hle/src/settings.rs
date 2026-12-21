@@ -355,6 +355,14 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 }
 
 /// The environment's value for `s`, if a variable fixes it.
+/// A level of neural rendering as `LEONIDA_DLSS_NR_LEVEL` gives it: `x2`,
+/// `2x` or `2`; out of range, the nearest level; no number, none.
+fn neural_level(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let number = t.strip_prefix(['x', 'X']).or_else(|| t.strip_suffix(['x', 'X'])).unwrap_or(t);
+    number.parse::<u32>().ok().map(|v| f64::from(v.clamp(1, 3)))
+}
+
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = if matches!(s.target, Target::OutputSize { .. }) {
@@ -408,6 +416,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         }
         Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
+        Target::NeuralLevel => neural_level(&text),
         Target::FrameWarp | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -500,6 +509,7 @@ fn ours(target: Target, value: Option<f64>) {
             value.map(|v| v as f32),
         ),
         Target::NeuralStyle => leonida_gpu::dlssnr::ask_style(value.map(|v| v as u32)),
+        Target::NeuralLevel => leonida_gpu::dlssnr::ask_level(value.map(|v| v as u32)),
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -567,6 +577,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => leonida_gpu::sharpen::status(),
         Target::NeuralRendering => leonida_gpu::dlssnr::status(),
         Target::NeuralStrength(_) | Target::NeuralStyle => String::new(),
+        Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
@@ -1245,6 +1256,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -1299,6 +1311,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -1995,6 +2008,25 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
+    }
+
+    #[test]
+    fn a_neural_level_is_x_or_a_number_and_held_to_1_to_3() {
+        assert_eq!(super::neural_level("x1"), Some(1.0));
+        assert_eq!(super::neural_level(" X3 "), Some(3.0));
+        assert_eq!(super::neural_level("2x"), Some(2.0));
+        assert_eq!(super::neural_level("2"), Some(2.0));
+        assert_eq!(super::neural_level("0"), Some(1.0));
+        assert_eq!(super::neural_level("8"), Some(3.0));
+        assert_eq!(super::neural_level("strong"), None);
+        assert_eq!(super::neural_level(""), None);
+        // The menu's and settings.ini's texts are its choices, x1 the default.
+        let def = SETTINGS.iter().find(|s| s.key == "neural_level").unwrap();
+        assert_eq!(def.target, Target::NeuralLevel);
+        assert_eq!(def.target.layer_default(), Some(def.choices[0].text));
+        for c in def.choices {
+            assert_eq!(super::neural_level(c.text), Some(c.value), "{}", c.text);
+        }
     }
 
     #[test]

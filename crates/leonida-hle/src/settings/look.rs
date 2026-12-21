@@ -133,6 +133,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.neural",
                 &[
                     "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
+                    "neural_level",
                 ],
             ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),

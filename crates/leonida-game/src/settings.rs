@@ -58,6 +58,8 @@ pub enum Target {
     NeuralStrength(Neural),
     /// Which of NVIDIA's looks it gives, 0 to 2.
     NeuralStyle,
+    /// Passes of its network a frame, 1 to 3 (`leonida_gpu::dlssnr::ask_level`).
+    NeuralLevel,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
@@ -115,6 +117,7 @@ impl Target {
             Target::NeuralStrength(Neural::Intensity) => Some("1"),
             Target::NeuralStrength(_) => Some("0.5"),
             Target::NeuralStyle => Some("the DLL's own"),
+            Target::NeuralLevel => Some("x1"),
             Target::FrameWarp => Some("off"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -144,6 +147,7 @@ impl Target {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -614,6 +618,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("style 1", 0.0), c("style 2", 1.0), c("style 3", 2.0)],
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_STYLE"),
+    },
+    Setting {
+        key: "neural_level",
+        page: Page::Picture,
+        label: "Neural rendering: level",
+        about: "How many times a frame neural rendering reworks the picture, each time over the last: x1 once, as before; x2 and x3 give a stronger look and cost about as much frame rate and card memory again each. Cards with 8 GB or less stay at x1.",
+        target: Target::NeuralLevel,
+        choices: &[c("x1", 1.0), c("x2", 2.0), c("x3", 3.0)],
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_LEVEL"),
     },
     Setting {
         key: "hud_placement",
