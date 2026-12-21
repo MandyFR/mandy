@@ -49,6 +49,7 @@ mod mesh_fold_v2;
 mod pressure;
 mod trial;
 mod guarded_facts;
+mod joined_gradients;
 mod bitcode_passes;
 
 use super::{

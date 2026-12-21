@@ -449,6 +449,52 @@ const SHADOW_ATLAS_LAYOUT: &[u64] = &[
 /// group using shared half-open cell boundaries for non-native render/volume aspect ratios.
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
+/// Layered materials whose normal reads, each in the branch of its layer, take the gradients
+/// of their coordinate pairs from the block that makes the pairs (`LEONIDA_JOINED_GRADIENTS`,
+/// `bitcode::opt::joined_gradients`). `d4f7cbbbf181e452` is the patched asphalt's material: its
+/// four layer reads sit in four branches on per-pixel weights, and where two neighbours of a
+/// quad take different layers the host's implicit gradient is undefined (single dark pixels
+/// under headlights on the patches).
+const JOINED_GRADIENTS: &[u64] = &[0xd4f7_cbbb_f181_e452];
+
+#[cfg(test)]
+thread_local! {
+    static TEST_JOINED_GRADIENTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_JOINED_GRADIENTS`: on unless `0`, `off`, `false` or `no` (any case).
+pub(super) fn joined_gradients_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_JOINED_GRADIENTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| joined_gradients_asked(std::env::var("LEONIDA_JOINED_GRADIENTS").ok().as_deref()))
+}
+
+fn joined_gradients_asked(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0" || ["off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w))
+    })
+}
+
+/// Whether program `h` gets [`JOINED_GRADIENTS`]'s rewrite on this run.
+pub(super) fn joined_gradients(h: u64) -> bool {
+    joined_gradients_on() && JOINED_GRADIENTS.contains(&h)
+}
+
+/// `digest` ([`rules_for`]) marked for a program [`joined_gradients`] rewrites: every other
+/// program keeps its key, and this one is prepared again only when the switch changes.
+fn joined_gradients_keyed(digest: [u8; 32], rewritten: bool) -> [u8; 32] {
+    if !rewritten {
+        return digest;
+    }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_JOINED_GRADIENTS=1");
+    *f.finalize().as_bytes()
+}
+
 /// Decal passes that guard square roots against non-finite outputs: `1` guards
 /// `v_rsq_f32`/`v_sqrt_f32`. Reciprocals are guarded only at the sites of
 /// [`DECAL_GUARDED_RECIPROCALS`].
@@ -779,6 +825,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             .as_ref()
             .is_none_or(|p| crate::gfx10::scan_features(&p.patched_code()).cube_grads);
     let digest = cube_grads_keyed(digest, on, cube_grads);
+    // And `LEONIDA_JOINED_GRADIENTS` for the programs it rewrites.
+    let digest = joined_gradients_keyed(digest, joined_gradients(h));
     // And `LEONIDA_RT_DEGENERATE_NORMAL` where the program's sites give the committed
     // triangle's corners (`sites::gives_corners`): every other program keeps its key.
     let on = super::sites::degenerate_normal();

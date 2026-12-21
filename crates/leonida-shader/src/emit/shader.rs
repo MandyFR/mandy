@@ -1343,6 +1343,17 @@ impl Shader {
         }
     }
 
+    /// `LEONIDA_JOINED_GRADIENTS` (`by_hash::JOINED_GRADIENTS`): the listed pixel programs' layer
+    /// reads take their gradients from where their coordinates are made.
+    fn joined_layer_gradients(&mut self) {
+        if self.pixel
+            && super::by_hash::joined_gradients(super::by_hash::current_hash())
+            && self.m.joined_layer_gradients()
+        {
+            self.m.verify_after("joined_layer_gradients");
+        }
+    }
+
     /// The clean-up passes ([`super::bitcode::opt`]) before anything is declared about the code: a
     /// feature whose last use they removed must not be declared (the validator compares the flags
     /// with what the code uses). Returns the passes that ran.
@@ -1350,6 +1361,7 @@ impl Shader {
         use super::bitcode::opt;
         let mut passes = super::shader_opt() & opt::MODULE;
         if passes == 0 {
+            self.joined_layer_gradients();
             return 0;
         }
         if super::passes::shader_d2() {
@@ -1367,6 +1379,8 @@ impl Shader {
         self.m.set_pixel(self.pixel);
         let cfg = super::bitcode::pass::PassConfig::resolve(passes);
         self.m.run_passes(&cfg, &ctx);
+        // After every pass that moves a value: the gradients stay where the pairs are made.
+        self.joined_layer_gradients();
         self.sync_lds_global();
         let exact = self.m.exact_mesh_counts
             && !self.m.lane_pairs
