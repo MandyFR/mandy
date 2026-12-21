@@ -2071,7 +2071,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let _direct = list.list.section();
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        let title_auto = ctx.flags & FFX_AUTO_EXPOSURE != 0;
+        let auto_exposure_of = |rr: bool| finds_exposure(rr, title_auto, exposure.is_some(), own_exposure());
         // DLSS Ray Reconstruction (`crate::rr`), where it is asked for and
         // this frame has its guides and camera; else Super Resolution.
         let rr_inputs = if crate::rr::wanted() {
@@ -2100,8 +2101,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // not: the list's state is NGX's from then on.
         let made_here = std::cell::Cell::new(false);
         let take_feature = |rr: bool| {
+            let auto_exposure = auto_exposure_of(rr);
             let mut slot = if rr { &ctx.rr_feature } else { &ctx.feature }.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
+            // Where the feature is to find the exposure, one made without it does not fit.
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && if rr { f.render == wanted_render } else { render[0] <= f.render[0] && render[1] <= f.render[1] }
@@ -2420,6 +2422,32 @@ fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool
     last.is_none_or(|t| now.saturating_duration_since(t) >= REPORT_EVERY)
 }
 
+/// Whether a DLSS feature is made to find the exposure itself (`DLSS_AUTO_EXPOSURE`).
+///
+/// The title asks its FidelityFX upscaler to, and that request was passed on. It misleads DLSS Super
+/// Resolution: the colour it is given is already exposed for the screen, and in a dark scene the
+/// network then holds on to the black samples of a surface instead of averaging them with its lit
+/// ones. So Super Resolution takes the colour as it is (`own`, `LEONIDA_DLSS_AUTO_EXPOSURE`, brings
+/// the title's request back). Ray Reconstruction keeps the title's request: it does not show it.
+fn finds_exposure(rr: bool, title: bool, given: bool, own: bool) -> bool {
+    (rr || own) && (title || !given)
+}
+
+/// `LEONIDA_DLSS_AUTO_EXPOSURE` (off): DLSS Super Resolution finds the exposure itself again.
+fn own_exposure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::word_in(
+            "LEONIDA_DLSS_AUTO_EXPOSURE",
+            std::env::var_os("LEONIDA_DLSS_AUTO_EXPOSURE").as_deref(),
+            &["1", "on", "true", "yes"],
+        )
+        .is_some();
+        tracing::info!(on, "DLSS: Super Resolution finds the exposure itself (LEONIDA_DLSS_AUTO_EXPOSURE)");
+        on
+    })
+}
+
 /// The title's pre-exposure as DLSS is given it: as it is where it is
 /// finite and above 0, else 1. A NaN, an infinity, 0 or a negative value
 /// darkens, blanks or flickers the picture DLSS returns; only an exact 0
@@ -2545,6 +2573,19 @@ mod tests {
         assert!(report_due(None, t0));
         assert!(!report_due(Some(t0), t0 + Duration::from_secs(59)));
         assert!(report_due(Some(t0), t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn super_resolution_takes_the_colour_as_exposed_and_ray_reconstruction_as_asked() {
+        use super::finds_exposure;
+        for (title, given) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!finds_exposure(false, title, given, false), "{title} {given}");
+            // The switch brings back the title's request, or the missing texture's.
+            let asked = title || !given;
+            assert_eq!(finds_exposure(false, title, given, true), asked);
+            assert_eq!(finds_exposure(true, title, given, false), asked);
+            assert_eq!(finds_exposure(true, title, given, true), asked);
+        }
     }
 
     #[test]
