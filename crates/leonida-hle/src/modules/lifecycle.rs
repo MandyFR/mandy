@@ -328,16 +328,36 @@ fn alt_f4_held() -> bool {
     [VK_MENU, VK_F4].into_iter().all(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
 }
 
+/// What ends the run when the window gets `message`, as `end_title`'s
+/// reason: a user close (close button, Alt+F4, window or taskbar menu), or a
+/// `WM_CLOSE` sent straight to the window, as `Process.CloseMainWindow` and
+/// `taskkill` without `/F` send it. A console title never sees either, so
+/// neither goes on to its procedure: passed on, a `WM_CLOSE` left the window
+/// open and the run going. `alt_f4_held` is asked only for a user close.
+fn close_reason(
+    message: u32,
+    wparam: WPARAM,
+    alt_f4_held: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some(if alt_f4_held() {
+            "window closed, Alt and F4 held"
+        } else {
+            "window closed"
+        }),
+        wm::WM_CLOSE => Some("WM_CLOSE sent to the window"),
+        _ => None,
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title(if alt_f4_held() { "window closed, Alt and F4 held" } else { "window closed" }, Box::new(|| {}));
+    if let Some(why) = close_reason(message, wparam, alt_f4_held) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -631,6 +651,128 @@ mod wndproc_tests {
         );
 
         // SAFETY: unregistering our test class after its window is destroyed.
+        unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    #[test]
+    fn close_reason_is_a_user_close_or_a_wm_close_and_nothing_else() {
+        let not_held = || false;
+        let unasked = || -> bool { panic!("the keys are read for a user close only") };
+        // SC_CLOSE whatever its low four bits, which Windows uses itself.
+        assert_eq!(
+            close_reason(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, not_held),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_reason(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 0x2, not_held),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_reason(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, || true),
+            Some("window closed, Alt and F4 held")
+        );
+        assert_eq!(
+            close_reason(wm::WM_CLOSE, 0, unasked),
+            Some("WM_CLOSE sent to the window")
+        );
+        assert_eq!(
+            close_reason(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, unasked),
+            None
+        );
+        assert_eq!(
+            close_reason(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, unasked),
+            None
+        );
+        assert_eq!(close_reason(wm::WM_DESTROY, 0, unasked), None);
+        assert_eq!(close_reason(wm::WM_QUIT, 0, unasked), None);
+    }
+
+    static TITLE_CLOSES: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn closing_title_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_CLOSE || message == wm::WM_SYSCOMMAND {
+            TITLE_CLOSES.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: forwarding to the default procedure, which destroys the
+        // window on WM_CLOSE.
+        unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn a_close_never_reaches_the_title_and_the_window_stays() {
+        // `end_title` does nothing once the run is ending, so this test
+        // process goes on. No other test of this crate starts an ending or
+        // asks whether one has started.
+        ENDING.store(true, Ordering::SeqCst);
+        TITLE_CLOSES.store(0, Ordering::SeqCst);
+
+        let class_name = CString::new(format!(
+            "leonida_lifecycle_close_test_{}",
+            std::process::id()
+        ))
+        .unwrap();
+        // SAFETY: registering a temporary ANSI window class for this test process.
+        let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
+        let wc = wm::WNDCLASSA {
+            lpfnWndProc: Some(closing_title_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr().cast(),
+            ..Default::default()
+        };
+        let atom = unsafe { wm::RegisterClassA(&wc) };
+        assert_ne!(
+            atom,
+            0,
+            "RegisterClassA failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let hwnd = CreateWindowExA(
+            0,
+            class_name.as_ptr().cast(),
+            c"leonida-close-test".as_ptr().cast(),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            64,
+            64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        assert!(
+            !hwnd.is_null(),
+            "CreateWindowExA failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // SAFETY: valid HWND we own, on its own thread.
+        unsafe {
+            assert_eq!(wm::SendMessageW(hwnd, wm::WM_CLOSE, 0, 0), 0);
+            assert_eq!(
+                wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, 0),
+                0
+            );
+        }
+        assert_eq!(
+            TITLE_CLOSES.load(Ordering::SeqCst),
+            0,
+            "a close must not reach the title's procedure"
+        );
+        // SAFETY: a plain query on our window.
+        assert_ne!(
+            unsafe { wm::IsWindow(hwnd) },
+            0,
+            "the window stays while the run ends"
+        );
+
+        // SAFETY: valid HWND we own; then its class, once it is gone.
+        assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
     }
 }
