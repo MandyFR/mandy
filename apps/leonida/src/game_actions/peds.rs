@@ -131,8 +131,14 @@ static MAKING: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
 static MADE: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
 /// Peds the multiplayer asked for (ids of their askings), not told of yet, and the askings the title ended for them:
 /// they are the session's, not the menu's, and go back to its queue (`leonida_hle::online::creation`).
-static COOP_MAKING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// (id, update asked), forgotten with the queue's own orphans, [`COOP_KEEP`] updates on.
+static COOP_MAKING: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
+/// Every asking the title ended, whoever asked: the session's queue is told at the next update, after it was given
+/// the id (`on_ended` may run on another thread before `create_ped` returned).
 static COOP_ENDED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Something is in [`COOP_MAKING`] or [`COOP_ENDED`]: a game without a session takes no lock for them.
+static COOP_ANY: AtomicBool = AtomicBool::new(false);
+const COOP_KEEP: u64 = 7200;
 /// Our peds' references.
 static MINE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 static TODO: Mutex<VecDeque<Todo>> = Mutex::new(VecDeque::new());
@@ -368,9 +374,13 @@ unsafe extern "win64" fn on_made(_state: *const u64, id: i32, entity: usize) {
 /// The title gave up the ped asked for as `id`.
 unsafe extern "win64" fn on_ended(_state: *const u64, id: i32) {
     locked(&MAKING).retain(|(of, _)| *of != id);
-    if locked(&COOP_MAKING).contains(&id) {
-        locked(&COOP_ENDED).push(id);
+    let mut ended = locked(&COOP_ENDED);
+    // Whoever asked: a stray id is of no use to the queue; a full list is dropped, not grown.
+    if ended.len() >= 256 {
+        ended.clear();
     }
+    ended.push(id);
+    COOP_ANY.store(true, Ordering::Release);
 }
 
 unsafe extern "win64" fn still_wanted(_state: *const u64) -> bool {
@@ -861,10 +871,17 @@ unsafe fn feed(game: &Game, frame: u64) {
     let free = unsafe { game.native(FREE_PED_SLOTS, &[]) }.map_or(u32::MAX, |out| out[0] as u32);
     let room = (free.saturating_sub(SPARE_SLOTS) as usize).saturating_sub(locked(&MAKING).len());
     for _ in 0..AT_ONCE.min(room) {
+        // One ask of the title per update, the session's and ours together: the session's first, ours wait.
+        if !leonida_hle::online::creation::slot_free(frame) || leonida_hle::online::creation::queued() {
+            break;
+        }
         let Some(t) = locked(&TODO).pop_front() else { break };
         // SAFETY: forwarded from this function's contract.
         match unsafe { game.create_ped(t.key, t.place, t.heading) } {
-            Ok(id) => locked(&MAKING).push((id, frame)),
+            Ok(id) => {
+                leonida_hle::online::creation::claim_slot(frame);
+                locked(&MAKING).push((id, frame))
+            }
             Err(QUEUE_FULL) => {
                 locked(&TODO).push_front(t);
                 break;
@@ -1011,7 +1028,7 @@ unsafe fn greet(game: &Game, frame: u64) {
     // The multiplayer's are its own: given to its queue, nothing is told them here.
     let (theirs, made): (Vec<_>, Vec<_>) = {
         let mut coop = locked(&COOP_MAKING);
-        made.into_iter().partition(|(id, _)| match coop.iter().position(|of| of == id) {
+        made.into_iter().partition(|(id, _)| match coop.iter().position(|of| of.0 == *id) {
             Some(at) => {
                 coop.remove(at);
                 true
@@ -1047,10 +1064,21 @@ unsafe fn greet(game: &Game, frame: u64) {
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn coop_step(game: &Game, frame: u64) {
+    // Solo, or a session with nothing to make: no lock.
+    if !COOP_ANY.load(Ordering::Acquire) && !leonida_hle::online::creation::waiting() {
+        return;
+    }
     for id in std::mem::take(&mut *locked(&COOP_ENDED)) {
         leonida_hle::online::creation::ended(id);
     }
-    if game.creation().is_none() {
+    {
+        let mut making = locked(&COOP_MAKING);
+        making.retain(|(_, at)| frame < at + COOP_KEEP);
+        if making.is_empty() {
+            COOP_ANY.store(false, Ordering::Release);
+        }
+    }
+    if game.creation().is_none() || !leonida_hle::online::creation::slot_free(frame) {
         return;
     }
     let Some(order) = leonida_hle::online::creation::next() else { return };
@@ -1063,7 +1091,9 @@ pub(super) unsafe fn coop_step(game: &Game, frame: u64) {
     // SAFETY: forwarded from this function's contract.
     match unsafe { game.create_ped(order.model, order.place, order.heading.to_radians()) } {
         Ok(id) => {
-            locked(&COOP_MAKING).push(id);
+            leonida_hle::online::creation::claim_slot(frame);
+            locked(&COOP_MAKING).push((id, frame));
+            COOP_ANY.store(true, Ordering::Release);
             leonida_hle::online::creation::asked(order.key, id);
         }
         Err(QUEUE_FULL) => leonida_hle::online::creation::requeue(order.key),

@@ -14,6 +14,7 @@
 //!
 //! Time is counted in updates ([`Queue::begin_update`], once per update of the title).
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// Updates a model may take to arrive before it is given up ([`Queue::model_wait`]), and before it is asked again.
@@ -366,6 +367,16 @@ impl Queue {
         !self.entries.is_empty() || !self.orphans.is_empty() || !self.removals.is_empty()
     }
 
+    /// Whether the queue holds anything at all (the clock only runs then).
+    pub fn live(&self) -> bool {
+        self.busy() || !self.waits.is_empty() || !self.paused.is_empty()
+    }
+
+    /// Whether an order waits for the title to be asked (not one already asked).
+    pub fn queued(&self) -> bool {
+        self.entries.iter().any(|e| e.stage == Stage::Queued)
+    }
+
     /// The application's drain looked here in this update.
     pub fn async_seen(&mut self) {
         self.async_at = Some(self.now);
@@ -382,7 +393,41 @@ impl Queue {
     }
 }
 
+/// How many characters the title is asked for in one update, all origins together (the session's and the NPC
+/// menu's): one. The frame of the last asking; frames count from 1.
+#[derive(Debug, Default)]
+pub struct Budget(AtomicU64);
+
+impl Budget {
+    pub const fn new() -> Budget {
+        Budget(AtomicU64::new(0))
+    }
+
+    /// Whether nothing was asked for in `frame` yet.
+    pub fn free(&self, frame: u64) -> bool {
+        self.0.load(Ordering::Acquire) != frame
+    }
+
+    /// A character was asked for in `frame`.
+    pub fn claim(&self, frame: u64) {
+        self.0.store(frame, Ordering::Release);
+    }
+}
+
+/// The creation of the title's update, shared by the session and the NPC page.
+pub static BUDGET: Budget = Budget::new();
+
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+/// What the queue holds, readable without its lock: a session-less game takes no lock at all.
+static BUSY: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicBool = AtomicBool::new(false);
+static QUEUED: AtomicBool = AtomicBool::new(false);
+
+fn sync(q: &Queue) {
+    BUSY.store(q.busy(), Ordering::Release);
+    LIVE.store(q.live(), Ordering::Release);
+    QUEUED.store(q.queued(), Ordering::Release);
+}
 
 fn queue() -> MutexGuard<'static, Queue> {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner())
@@ -390,13 +435,19 @@ fn queue() -> MutexGuard<'static, Queue> {
 
 /// Hands what is to go to the engine's own removal of its characters (at its next step).
 fn flush(q: &mut Queue) {
+    sync(q);
     let gone = q.drain_removals();
     if !gone.is_empty() {
         crate::coop::queue_pending_despawns(gone);
     }
+    sync(q);
 }
 
 pub fn begin_update() {
+    // Nothing held: no lock, and the clock waits.
+    if !LIVE.load(Ordering::Acquire) {
+        return;
+    }
     let mut q = queue();
     q.begin_update();
     flush(&mut q);
@@ -416,22 +467,38 @@ pub fn cancel(key: u64) {
 }
 
 pub fn model_wait(key: u64, model: u64) -> ModelWait {
-    queue().model_wait(key, model)
+    let mut q = queue();
+    let out = q.model_wait(key, model);
+    sync(&q);
+    out
 }
 
 pub fn model_ready(key: u64) {
-    queue().model_ready(key);
+    if !LIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut q = queue();
+    q.model_ready(key);
+    sync(&q);
 }
 
+/// Lock-free.
 pub fn busy() -> bool {
-    queue().busy()
+    BUSY.load(Ordering::Acquire)
+}
+
+/// Whether an order waits to be made. Lock-free.
+pub fn queued() -> bool {
+    QUEUED.load(Ordering::Acquire)
 }
 
 /// The next to make, for the application's drain (which is then known to be there).
 pub fn next_async(ready: impl Fn(&Order) -> bool) -> Option<Order> {
     let mut q = queue();
     q.async_seen();
-    q.next(0, ready)
+    let out = q.next(0, ready);
+    sync(&q);
+    out
 }
 
 /// The next to make, for the engine's own direct creation: only when the application's drain is not there, and
@@ -441,19 +508,27 @@ pub fn next_direct(ready: impl Fn(&Order) -> bool) -> Option<Order> {
     if q.async_there() {
         return None;
     }
-    q.next(1, ready)
+    let out = q.next(1, ready);
+    sync(&q);
+    out
 }
 
 pub fn asked(key: u64, id: i32) {
-    queue().asked(key, id);
+    let mut q = queue();
+    q.asked(key, id);
+    sync(&q);
 }
 
 pub fn requeue(key: u64) {
-    queue().requeue(key);
+    let mut q = queue();
+    q.requeue(key);
+    sync(&q);
 }
 
 pub fn refuse(key: u64) {
-    queue().refuse(key);
+    let mut q = queue();
+    q.refuse(key);
+    sync(&q);
 }
 
 pub fn made(id: i32, entity: u64) {
@@ -469,7 +544,12 @@ pub fn made_direct(key: u64, entity: u64) {
 }
 
 pub fn ended(id: i32) {
-    queue().ended(id);
+    if !LIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut q = queue();
+    q.ended(id);
+    sync(&q);
 }
 
 /// The session closed: the models to let go (by key) are let go by the caller; what was made is returned
@@ -477,7 +557,9 @@ pub fn ended(id: i32) {
 pub fn clear() -> (Vec<u64>, Vec<u64>) {
     let mut q = queue();
     let keys = q.clear();
-    (keys, q.drain_removals())
+    let gone = q.drain_removals();
+    sync(&q);
+    (keys, gone)
 }
 
 #[cfg(test)]
@@ -524,6 +606,29 @@ mod tests {
         assert_eq!(made.len(), 4);
         q.begin_update();
         assert!(q.next(0, all).is_none(), "nothing is left to ask for");
+    }
+
+    #[test]
+    fn the_title_is_asked_once_per_update_whoever_asks() {
+        let b = Budget::new();
+        // The NPC page asks first in update 5: the session waits for update 6.
+        assert!(b.free(5));
+        b.claim(5);
+        assert!(!b.free(5), "a second asking in the same update");
+        assert!(b.free(6));
+        b.claim(6);
+        assert!(!b.free(6));
+    }
+
+    #[test]
+    fn an_empty_queue_holds_nothing() {
+        let mut q = Queue::new();
+        assert!(!q.live() && !q.busy() && !q.queued());
+        q.begin_update();
+        q.poll(order(PLAYER));
+        assert!(q.live() && q.busy() && q.queued());
+        q.cancel(PLAYER);
+        assert!(!q.live());
     }
 
     #[test]
