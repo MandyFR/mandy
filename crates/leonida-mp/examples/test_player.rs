@@ -1,0 +1,365 @@
+//! A pretend player for the multiplayer: joins a host by its address, as a second game would, so
+//! one PC can check that the other player's character, car, shots and messages arrive.
+//!
+//! ```text
+//! cargo run -p leonida-mp --example test_player -- --to 127.0.0.1:7788 --name Testeur
+//! cargo run -p leonida-mp --example test_player -- --self-test
+//! ```
+//!
+//! It follows `leonida-coop`'s direct join (`join_lobby`): a HELLO from its own UDP port, then
+//! 160-byte states; no account, password or version exchange but the protocol byte of each packet.
+//! Only 127.0.0.1 and private IPv4 addresses are accepted. Its texts are French, like its options.
+
+#[path = "test_player/player.rs"]
+mod player;
+#[path = "test_player/self_test.rs"]
+mod self_test;
+#[path = "test_player/sim_host.rs"]
+mod sim_host;
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use leonida_mp::{DEFAULT_COOP_PORT, truncate_utf8_bytes};
+use player::Player;
+
+/// Between two states of a player: 30 a second.
+const STATE_INTERVAL: Duration = Duration::from_millis(33);
+/// The host's lobby holds eight, itself included.
+const MAX_PLAYERS: usize = 7;
+/// What the state packet keeps of a name.
+const MAX_NAME_BYTES: usize = 12;
+
+const USAGE: &str = "\
+Faux joueur de test pour le multijoueur.
+
+  test_player --to ADRESSE[:PORT] [options]    rejoint un hôte (port 7788 par défaut)
+  test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
+
+  --name NOM          nom affiché, 12 octets au plus (Testeur)
+  --seconds N         durée avant de partir (60)
+  --players N         nombre de faux joueurs en même temps, 1 à 7 (1)
+  --scenario NOM      marche     marche puis court en cercle à 4 m de l'hôte (par défaut)
+                      visee      vise et tire en l'air
+                      vehicule   monte en voiture, tourne à 12 m, redescend
+                      chat       envoie un message
+                      muet       rejoint l'hôte puis n'envoie plus rien
+                      coupure    disparaît à la fin sans prévenir
+
+Adresses acceptées : 127.0.0.1 et le réseau local (10.x, 172.16-31.x, 192.168.x).
+Code de sortie : 0 si l'hôte a répondu et envoyé sa position à chaque joueur, 1 sinon,
+2 si une option est fausse.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    Walk,
+    Aim,
+    Drive,
+    Chat,
+    Mute,
+    Vanish,
+}
+
+impl Scenario {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "marche" => Self::Walk,
+            "visee" => Self::Aim,
+            "vehicule" => Self::Drive,
+            "chat" => Self::Chat,
+            "muet" => Self::Mute,
+            "coupure" => Self::Vanish,
+            _ => return None,
+        })
+    }
+
+    /// Whether the player tells the host it leaves.
+    fn says_goodbye(self) -> bool {
+        !matches!(self, Self::Mute | Self::Vanish)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub to: SocketAddr,
+    pub name: String,
+    pub seconds: u64,
+    pub players: usize,
+    pub scenario: Scenario,
+}
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Join(Config),
+    SelfTest,
+    Help,
+}
+
+/// The host's address, if it is this PC or a private IPv4 one. No host names: looking one up
+/// would send a packet to a name server.
+fn local_target(text: &str) -> Result<SocketAddr, String> {
+    let addr = text
+        .parse::<SocketAddrV4>()
+        .or_else(|_| {
+            text.parse::<Ipv4Addr>()
+                .map(|ip| SocketAddrV4::new(ip, DEFAULT_COOP_PORT))
+        })
+        .map_err(|_| format!("adresse illisible : {text} (attendu : 127.0.0.1:7788)"))?;
+    if addr.port() == 0 {
+        return Err("le port 0 n'existe pas".to_owned());
+    }
+    if *addr.ip() != Ipv4Addr::LOCALHOST && !addr.ip().is_private() {
+        return Err(format!(
+            "{} refusée : seulement 127.0.0.1 et le réseau local",
+            addr.ip()
+        ));
+    }
+    Ok(SocketAddr::V4(addr))
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut args = args;
+    let mut to = None;
+    let mut name = "Testeur".to_owned();
+    let mut seconds = 60;
+    let mut players = 1;
+    let mut scenario = Scenario::Walk;
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("il manque la valeur de {arg}"))
+        };
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--self-test" => return Ok(Command::SelfTest),
+            "--to" => to = Some(local_target(&value()?)?),
+            "--name" => {
+                name = value()?.trim().to_owned();
+                if name.is_empty() {
+                    return Err("le nom est vide".to_owned());
+                }
+            }
+            "--seconds" => {
+                seconds = value()?
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=86_400).contains(n))
+                    .ok_or("--seconds : un nombre de 1 à 86400")?;
+            }
+            "--players" => {
+                players = value()?
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MAX_PLAYERS).contains(n))
+                    .ok_or("--players : un nombre de 1 à 7")?;
+            }
+            "--scenario" => {
+                let v = value()?;
+                scenario = Scenario::parse(&v).ok_or_else(|| format!("scénario inconnu : {v}"))?;
+            }
+            _ => return Err(format!("option inconnue : {arg}")),
+        }
+    }
+    let to = to.ok_or("il manque --to ADRESSE[:PORT]")?;
+    Ok(Command::Join(Config {
+        to,
+        name,
+        seconds,
+        players,
+        scenario,
+    }))
+}
+
+/// The name of player `index` of `count`: numbered when there are several, the number kept within
+/// what the packet holds.
+fn player_name(base: &str, index: usize, count: usize) -> String {
+    let room = if count > 1 {
+        MAX_NAME_BYTES - 1
+    } else {
+        MAX_NAME_BYTES
+    };
+    let mut name = String::from_utf8_lossy(truncate_utf8_bytes(base, room)).into_owned();
+    if count > 1 {
+        name.push_str(&(index + 1).to_string());
+    }
+    name
+}
+
+/// Plays the scenario with every player from this one thread, then leaves. `print` shows a line a
+/// second for each player.
+pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
+    let mut players = (0..config.players)
+        .map(|i| Player::new(config, i, player_name(&config.name, i, config.players)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let start = Instant::now();
+    let length = Duration::from_secs(config.seconds);
+    let mut next_state = start;
+    let mut next_line = start + Duration::from_secs(1);
+    loop {
+        let now = Instant::now();
+        for p in &mut players {
+            p.receive(now);
+        }
+        if now >= next_state {
+            for p in &mut players {
+                p.tick(now);
+            }
+            next_state += STATE_INTERVAL;
+            if next_state < now {
+                // The PC was busy: go on from here instead of catching up in a burst.
+                next_state = now + STATE_INTERVAL;
+            }
+        }
+        if now >= next_line {
+            next_line += Duration::from_secs(1);
+            if print {
+                for p in &players {
+                    println!("[{:3} s] {}", start.elapsed().as_secs(), p.status(now));
+                }
+            }
+        }
+        if now.duration_since(start) >= length || players.iter().all(Player::is_out) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    if config.scenario.says_goodbye() {
+        for p in &mut players {
+            p.say_goodbye();
+        }
+    }
+    Ok(players)
+}
+
+fn join(config: &Config) -> ExitCode {
+    println!(
+        "{} faux joueur(s) vers {}, scénario {:?}, {} s",
+        config.players, config.to, config.scenario, config.seconds
+    );
+    let players = match run(config, true) {
+        Ok(players) => players,
+        Err(e) => {
+            eprintln!("impossible d'ouvrir le port du joueur : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "Fin{}.",
+        if config.scenario.says_goodbye() {
+            ""
+        } else {
+            " sans prévenir l'hôte"
+        }
+    );
+    for p in &players {
+        println!("  {}", p.verdict());
+    }
+    if players.iter().all(Player::met_host) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn main() -> ExitCode {
+    match parse_args(std::env::args().skip(1)) {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::SelfTest) => {
+            if self_test::run_all() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Ok(Command::Join(config)) => join(&config),
+        Err(why) => {
+            eprintln!("{why}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Command, String> {
+        parse_args(line.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn only_this_pc_and_the_local_network_are_accepted() {
+        for ok in [
+            "127.0.0.1:7788",
+            "192.168.1.20:7788",
+            "10.0.0.4:1",
+            "172.16.0.9",
+            "127.0.0.1",
+        ] {
+            assert!(local_target(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(
+            local_target("192.168.1.20").unwrap().port(),
+            DEFAULT_COOP_PORT
+        );
+        for no in [
+            "8.8.8.8:7788",
+            "172.32.0.1:7788",
+            "100.64.0.1:7788",
+            "0.0.0.0:7788",
+            "255.255.255.255:7788",
+            "224.0.0.1:7788",
+            "[::1]:7788",
+            "localhost:7788",
+            "example.com:7788",
+            "127.0.0.1:0",
+            "",
+        ] {
+            assert!(local_target(no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn options_are_read_and_wrong_ones_refused() {
+        let Ok(Command::Join(c)) =
+            parse("--to 127.0.0.1:7788 --name Bob --seconds 5 --players 3 --scenario vehicule")
+        else {
+            panic!("a full command line must be read");
+        };
+        assert_eq!((c.name.as_str(), c.seconds, c.players), ("Bob", 5, 3));
+        assert_eq!(c.scenario, Scenario::Drive);
+        for no in [
+            "",
+            "--name Bob",
+            "--to 8.8.8.8",
+            "--to 127.0.0.1 --players 8",
+            "--to 127.0.0.1 --players 0",
+            "--to 127.0.0.1 --seconds 0",
+            "--to 127.0.0.1 --scenario vole",
+            "--to 127.0.0.1 --what",
+            "--to",
+        ] {
+            assert!(parse(no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn numbered_names_still_differ_once_cut_to_the_packet() {
+        assert_eq!(player_name("Testeur", 0, 1), "Testeur");
+        assert_eq!(
+            player_name("Un nom bien trop long", 0, 1).len(),
+            MAX_NAME_BYTES
+        );
+        assert_eq!(player_name("Un nom bien trop long", 6, 7), "Un nom bien7");
+        assert!(player_name("ééééééééé", 1, 2).len() <= MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn every_scenario_works_against_the_simulated_host() {
+        assert!(self_test::run_all());
+    }
+}
