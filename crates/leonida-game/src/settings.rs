@@ -392,9 +392,12 @@ pub const PICTURE_PRESET: &str = "picture_preset";
 /// the player's keeps it, and nothing of the preset is written into the
 /// settings file, so without the preset everything is as it was.
 ///
-/// The values are another project's preset of that name, all of them
-/// (docs/credits.md), not read from a PS5 Pro nor from the title's data. Each
-/// takes the place of the title's own, a higher one too
+/// The values are another project's preset of that name, all of them but one
+/// (docs/credits.md): `volumetrics_raymarch_resolution_unclamped`, on there,
+/// is left at the console's off, for sunlit fog and exhaust turned to noise
+/// in motion with the preset (issue 3850; not reproduced here). They are not
+/// read from a PS5 Pro nor from the title's data. Each takes the place of the
+/// title's own, a higher one too
 /// (`leonida_hle::settings::applying`): the Series X has 4 (its Custom level)
 /// for water and volumetrics, and asynchronous compute on.
 ///
@@ -424,7 +427,6 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     ("lighting_quality", "high"),
     ("volumetrics_quality", "medium"),
     ("volumetrics_lighting_quality", "medium"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
     ("subsurface_scatter_quality", "high"),
     ("particle_quality", "high"),
     ("pom_quality", "high"),
@@ -1179,6 +1181,10 @@ mod ps5_pro_tests {
                 assert_ne!(own, value(key, ours.1), "{key}");
             }
         }
+        // Fog and exhaust: the console's own ray marching, put back where an earlier preset had it on.
+        let fog = "volumetrics_raymarch_resolution_unclamped";
+        assert!(PS5_PRO.iter().all(|(k, _)| *k != fog));
+        assert!(PS5_PRO_KEPT_BY_TITLE.contains(&(fog, "off")));
         // The console's own already (read in the title's file).
         let same = [
             "shadow_alpha_tinted_shadows", "shadow_particle_shadows", "rt_dynamic_shadows", "tree_tessellation_enabled",
