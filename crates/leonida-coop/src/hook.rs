@@ -12220,6 +12220,9 @@ fn apply_force_weather_with_precip(
     interp: f32,
     lock: bool,
 ) {
+    if [prev, next].iter().any(|&w| w >= 0 && !is_weather_index(base, rvas, w)) {
+        return;
+    }
     if rvas.fn_weather_set_now != 0 && next >= 0 {
         let set_now: extern "system" fn(i32, u32) =
             unsafe { std::mem::transmute((base + rvas.fn_weather_set_now) as usize) };
@@ -37723,6 +37726,9 @@ fn request_coop_peer_vehicle_spawn(
         }
         return false;
     }
+    if !is_vehicle_model(base, rvas, mid) {
+        return false;
+    }
     let is_loaded: extern "system" fn(u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize) };
     let mut loaded_now = is_loaded(mid) != 0;
@@ -40751,7 +40757,7 @@ fn is_coop_ped_model_loaded(
     ped_model_hash64: u64,
     mid: u32,
 ) -> bool {
-    if ped_model_hash64 == 0 || (mid & 0x3F_FFFF) == 0x3F_FFFF {
+    if ped_model_hash64 == 0 || !is_ped_model(base, rvas, mid) {
         return false;
     }
     if rvas.fn_is_model_loaded_by_id != 0 {
@@ -40788,7 +40794,7 @@ fn request_coop_peer_ped_model_nonblocking(
         return;
     }
     let mid = resolve_model_id_any(base, rvas, ped_model_hash64);
-    if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+    if !is_ped_model(base, rvas, mid) {
         return;
     }
     if let Ok(mut pins) = COOP_PED_PINS.try_lock() {
@@ -43281,7 +43287,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 continue;
             }
             let mid = resolve_model_id_any(base, rvas, prop.model_hash);
-            if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+            if !is_object_model(base, rvas, mid) || !shared_props_have_room() {
                 continue;
             }
             if is_loaded(mid) != 0 {
@@ -50531,7 +50537,7 @@ fn apply_server_spawn_vehicle_cmd(
         .map(|e| e.hash64)
         .collect();
     let hash64 = resolve_vehicle_hash64_from_hash32(model_hash32, &catalog);
-    if hash64 == 0 {
+    if hash64 == 0 || !is_vehicle_model(base, rvas, resolve_model_id_any(base, rvas, hash64)) {
         return;
     }
     clear_ghost_vehicle_preview(base, rvas);
@@ -54569,9 +54575,9 @@ fn step_coop_native_remote_player_blips(
             continue;
         }
         let label = if p.is_designated_story_partner {
-            format!("[Partner] {}", p.name)
+            format!("[Partner] {}", native_label_text(&p.name))
         } else {
-            p.name.clone()
+            native_label_text(&p.name)
         };
         if let Some(slot) = blips.iter_mut().find(|b| b.peer_id == p.peer_id) {
             if !blip_handle_is_alive_direct(base, rvas, slot.local_handle) {
@@ -55507,7 +55513,7 @@ fn apply_guest_mission_objects(
                 continue;
             }
             let mid = resolve_model_id_any(base, rvas, o.model_hash64);
-            if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+            if !is_object_model(base, rvas, mid) {
                 continue;
             }
             let ready = is_loaded.map_or(true, |f| f(mid) != 0);
@@ -56642,3 +56648,4 @@ fn invalidate_lock_cash_snapshot() {
 }
 
 include!("../leonida_tick.rs");
+include!("../leonida_model.rs");

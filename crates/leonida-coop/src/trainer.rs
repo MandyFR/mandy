@@ -7605,7 +7605,9 @@ impl PageCacheEntry {
 struct PageValidityState {
     mru: [PageCacheEntry; REGION_MRU_SLOTS],
     mru_next: usize,
-    pages: Box<[PageCacheEntry; PAGE_CACHE_SLOTS]>,
+    // Leonida: leaked once a thread rather than owned: a thread-local with a destructor in the
+    // game's process breaks its start (AGENTS.md, "Runtime traps").
+    pages: &'static mut [PageCacheEntry; PAGE_CACHE_SLOTS],
 }
 
 thread_local! {
@@ -7613,7 +7615,7 @@ thread_local! {
         std::cell::RefCell::new(PageValidityState {
             mru: [PageCacheEntry::EMPTY; REGION_MRU_SLOTS],
             mru_next: 0,
-            pages: Box::new([PageCacheEntry::EMPTY; PAGE_CACHE_SLOTS]),
+            pages: Box::leak(Box::new([PageCacheEntry::EMPTY; PAGE_CACHE_SLOTS])),
         });
 }
 
