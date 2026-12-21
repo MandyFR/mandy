@@ -30962,6 +30962,9 @@ fn release_coop_ped_pin_for_peer(base: u64, rvas: &RvaTable, peer_id: u64) {
 /// Releases all Co-Op streaming pins (vehicles + peds) AND drains any unconsumed async-spawned remote
 /// `CVehicle*` pointers so callers can pass them to `despawn_coop_entities` with zero leaked vehicles!
 fn drain_and_clear_coop_veh_pins(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    // The queue of characters to make: emptied, what was made handed back with the unconsumed vehicles. The
+    // models it waited for are let go below with the pins.
+    let (_, queued_peds) = crate::creation::clear();
     COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
     COOP_VEH_INFLIGHT_TICK.store(0, Ordering::Relaxed);
     COOP_PENDING_BOARD_PEER.store(0, Ordering::Release);
@@ -31013,6 +31016,11 @@ fn drain_and_clear_coop_veh_pins(base: u64, rvas: &RvaTable) -> Vec<u64> {
         }
     }
     HAS_COOP_SPAWNED_VEHS.store(false, Ordering::Release);
+    for ptr in queued_peds {
+        if ptr > 0x10000 && !unconsumed.contains(&ptr) {
+            unconsumed.push(ptr);
+        }
+    }
     unconsumed
 }
 
@@ -40862,6 +40870,58 @@ pub(crate) fn build_coop_ped_fallback_candidates(
     [other_protag, secondary, local_hash]
 }
 
+/// The engine's own creation of a character, on the spot: only where the application does not drain the
+/// session's queue with the title's asynchronous creation (`crate::creation`). 0: not made.
+fn create_coop_ped_direct(base: u64, rvas: &RvaTable, order: &crate::creation::Order) -> u64 {
+    if rvas.fn_ped_params_ctor == 0 || rvas.fn_create_ped_direct == 0 {
+        return 0;
+    }
+    let mid = resolve_model_id_any(base, rvas, order.model);
+    if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+        return 0;
+    }
+    let rad = order.heading.to_radians();
+    let (s, c) = rad.sin_cos();
+    let right = [c, s, 0.0];
+    let fwd = [-s, c, 0.0];
+    #[repr(C, align(16))]
+    struct Mat44([f32; 16]);
+    let mat = Mat44([
+        right[0], right[1], 0.0, 0.0,
+        fwd[0], fwd[1], 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        order.place[0], order.place[1], order.place[2], 0.0,
+    ]);
+    let ctor: extern "system" fn(*mut trainer::PedCreationParams, *const u32, *const Mat44) -> *mut u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_ped_params_ctor) as usize) };
+    let create: extern "system" fn(*mut trainer::PedCreationParams) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_create_ped_direct) as usize) };
+    let mut params = trainer::PedCreationParams::default();
+    let _ = ctor(&mut params, &mid, &mat);
+    params.raw[0x00..0x02].copy_from_slice(&1u16.to_le_bytes());
+    params.raw[0x04..0x08].copy_from_slice(&7u32.to_le_bytes());
+    params.raw[0x08..0x0a].copy_from_slice(&6u16.to_le_bytes());
+    params.raw[0x60] = 0;
+    params.raw[0x64] = 1;
+    params.raw[0x69] = 1;
+    let new_ped = create(&mut params);
+    if new_ped <= 0x10000 { 0 } else { new_ped }
+}
+
+/// Whether the model of an order is resident now (what the title needs to make the character).
+fn coop_order_model_ready(base: u64, rvas: &RvaTable, order: &crate::creation::Order) -> bool {
+    if rvas.fn_is_model_loaded_by_id == 0 {
+        return false;
+    }
+    let mid = resolve_model_id_any(base, rvas, order.model);
+    if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+        return false;
+    }
+    let is_loaded: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize) };
+    is_loaded(mid) != 0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_coop_peer_ped(
     base: u64,
@@ -40915,8 +40975,24 @@ fn spawn_coop_peer_ped_ex(
     if requested_model_hash64 != 0 && !requested_loaded {
         let m = resolve_model_id_any(base, rvas, requested_model_hash64);
         if (m & 0x3F_FFFF) != 0x3F_FFFF {
-            request_coop_peer_ped_model_nonblocking(base, rvas, peer_id, requested_model_hash64, tick);
+            // Asked for, and waited for from one update to the next; never for ever.
+            match crate::creation::model_wait(peer_id, requested_model_hash64) {
+                crate::creation::ModelWait::Keep => {
+                    request_coop_peer_ped_model_nonblocking(base, rvas, peer_id, requested_model_hash64, tick);
+                }
+                crate::creation::ModelWait::GiveUp => {
+                    tracing::warn!(
+                        peer = format_args!("{peer_id:#x}"),
+                        model = format_args!("{requested_model_hash64:#x}"),
+                        "[MENYOO-COOP-SPAWN] the model never arrived: given up for now"
+                    );
+                    release_coop_ped_pin_for_peer(base, rvas, peer_id);
+                }
+                crate::creation::ModelWait::Given => {}
+            }
         }
+    } else if requested_loaded {
+        crate::creation::model_ready(peer_id);
     }
     let wait_ticks = if requested_loaded {
         0
@@ -40980,44 +41056,39 @@ fn spawn_coop_peer_ped_ex(
     if let Ok(mut pw) = COOP_PEER_PED_WAIT_SINCE.try_lock() {
         pw.retain(|(id, _, _)| *id != peer_id);
     }
-    let rad = heading_deg.to_radians();
-    let (s, c) = rad.sin_cos();
-    let right = [c, s, 0.0];
-    let fwd = [-s, c, 0.0];
-    #[repr(C, align(16))]
-    struct Mat44([f32; 16]);
-    let mat = Mat44([
-        right[0], right[1], 0.0, 0.0,
-        fwd[0], fwd[1], 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        pos[0], pos[1], pos[2] + 0.05, 0.0,
-    ]);
-    let ctor: extern "system" fn(*mut trainer::PedCreationParams, *const u32, *const Mat44) -> *mut u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_ped_params_ctor) as usize) };
-    let create: extern "system" fn(*mut trainer::PedCreationParams) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_create_ped_direct) as usize) };
-    let mut params = trainer::PedCreationParams::default();
-    let _ = ctor(&mut params, &mid, &mat);
-    params.raw[0x00..0x02].copy_from_slice(&1u16.to_le_bytes());
-    params.raw[0x04..0x08].copy_from_slice(&7u32.to_le_bytes());
-    params.raw[0x08..0x0a].copy_from_slice(&6u16.to_le_bytes());
-    params.raw[0x60] = 0;
-    params.raw[0x64] = 1;
-    params.raw[0x69] = 1;
-    let new_ped = create(&mut params);
-    if new_ped <= 0x10000 {
+    // The character is not made here: it is asked of the session's one queue, which has the title make one
+    // per update, the players' first (`crate::creation`). What was made in an earlier update is given now.
+    let order = crate::creation::Order {
+        key: peer_id,
+        model: effective_hash,
+        place: [pos[0], pos[1], pos[2] + 0.05],
+        heading: heading_deg,
+        rank: if is_world_sync {
+            crate::creation::Rank::Passerby
+        } else {
+            crate::creation::Rank::Player
+        },
+    };
+    let (new_ped, direct) = match crate::creation::poll(order) {
+        crate::creation::Poll::Ready { entity, direct } => (entity, direct),
+        crate::creation::Poll::Pending => return 0,
+    };
+    if new_ped <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, new_ped) {
         return 0;
     }
+    // The title's own creation puts the character into the world; the direct one does not.
+    let in_world = !direct
+        && trainer::safe_read::<u16>((new_ped + 0xa4) as usize).is_some_and(|v| (v & 0xFFFE) != 0x7FFE);
     // 1. MUST initialize variation/drawable pipeline BEFORE `add_ped_to_world` on ALL peds
     //    (including MetaPeds!): `fn_set_ped_random_variation` checks `([ped+0xa4] & 0xfffe) == 0x7ffe`
     //    (not yet in world) to create the ped's render/variation component and commit scene drawables!
-    if rvas.fn_set_ped_random_variation != 0 {
+    if !in_world && rvas.fn_set_ped_random_variation != 0 {
         let rand_var: extern "system" fn(u64, u32, u32) =
             unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
         rand_var(new_ped, 0, 0);
     }
     // 2. Register peer ped into active world/scene partition (`depth=4 SAFE`, exact ABI of finish_ped_spawn_now).
-    if rvas.fn_add_ped_to_world != 0 {
+    if !in_world && rvas.fn_add_ped_to_world != 0 {
         let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
         add_world(new_ped, 0, 0, 0, 0, 0);
@@ -43769,6 +43840,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         for pid in stale_ped_pids {
             release_coop_ped_pin_for_peer(base, rvas, pid);
+            // Gone altogether (not only its pin run out): what it waits for in the queue goes too.
+            let gone = if coop_is_world_sync_spawn_key(pid) {
+                !active_ws_ids.iter().any(|&(iv, id)| !iv && id == pid)
+            } else {
+                true
+            };
+            if gone {
+                crate::creation::cancel(pid);
+            }
         }
     }
 
@@ -44165,6 +44245,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
             release_coop_veh_pin_for_peer(base, rvas, coop_peer_spawn_key(peer.peer_id));
             release_coop_ped_pin_for_peer(base, rvas, coop_peer_spawn_key(peer.peer_id));
+            crate::creation::cancel(coop_peer_spawn_key(peer.peer_id));
             if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
                 bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
             }
@@ -47737,6 +47818,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
             } else {
                 release_coop_ped_pin_for_peer(base, rvas, tag_id);
+                crate::creation::cancel(tag_id);
                 if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock() {
                     loco.retain(|e| e.peer_id != nid);
                 }
@@ -48662,6 +48744,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
             } else {
                 release_coop_ped_pin_for_peer(base, rvas, tag_id);
+                crate::creation::cancel(tag_id);
                 if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock() {
                     loco.retain(|e| e.peer_id != nid);
                 }

@@ -22,11 +22,33 @@ pub fn leonida_attach(base: u64, rvas: RvaTable) {
 }
 
 /// Whether [`leonida_tick`] has something to do: a session, one just left whose characters are
-/// still to go, or a queued command. Lock-free.
+/// still to go, a character still to be made or taken away, or a queued command.
 pub fn leonida_needs_tick() -> bool {
     HAS_QUEUED_CMDS.load(Ordering::Acquire)
         || crate::coop::is_active()
         || crate::coop::has_pending_despawns()
+        || crate::creation::busy()
+}
+
+/// The next character the session's queue has the title make, for the application's drain (one per
+/// update, the players' before the passers-by: `crate::creation`). The application makes it with the
+/// title's own asynchronous creation and tells the queue how it went (`crate::creation::asked`,
+/// `made`, `ended`, `requeue`, `refuse`). While it does not look, the engine makes them itself at the
+/// end of its step.
+pub fn leonida_creation_next() -> Option<crate::creation::Order> {
+    let (base, rvas) = leonida_attached()?;
+    crate::creation::next_async(|order| coop_order_model_ready(base, &rvas, order))
+}
+
+/// The engine's own creation of the next character, where the application does not drain the queue.
+fn step_direct_creation(base: u64, rvas: &RvaTable) {
+    let Some(order) = crate::creation::next_direct(|order| coop_order_model_ready(base, rvas, order)) else {
+        return;
+    };
+    match create_coop_ped_direct(base, rvas, &order) {
+        0 => crate::creation::refuse(order.key),
+        ped => crate::creation::made_direct(order.key, ped),
+    }
 }
 
 /// The base and table [`leonida_attach`] was given.
@@ -44,13 +66,15 @@ pub fn leonida_tick() {
     IN_MAIN_TICK.with(|c| c.set(true));
     let _reentrancy_guard = MainTickReentrancyGuard;
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::creation::begin_update();
     trainer::note_safe_mem_tick(tick);
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
     }
     let has_coop = crate::coop::is_active()
         || crate::coop::has_pending_despawns()
-        || crate::coop::has_pending_auto_join();
+        || crate::coop::has_pending_auto_join()
+        || crate::creation::busy();
 
     let mut batch: Vec<MainThreadCmd> = Vec::new();
     if HAS_QUEUED_CMDS.load(Ordering::Acquire)
@@ -84,6 +108,7 @@ pub fn leonida_tick() {
     }
     if has_coop {
         step_coop_main_tick(base, &rvas, tick);
+        step_direct_creation(base, &rvas);
     }
     MAIN_TICKS.store(tick, Ordering::Release);
 }
