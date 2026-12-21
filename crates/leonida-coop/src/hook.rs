@@ -7144,6 +7144,11 @@ fn read_local_player_active_weapon_hash(base: u64, rvas: &RvaTable) -> u32 {
     trainer::safe_read::<u32>((item_info + rvas.item_info_hash) as usize).unwrap_or(0)
 }
 
+/// Leonida: whether a pointer read out of the title leads to memory that can be read.
+fn leonida_points_somewhere(at: u64) -> bool {
+    (0x1_0000..1 << 47).contains(&at) && trainer::safe_read::<u64>(at as usize).is_some()
+}
+
 /// Direct world-space linear velocity (`m/s`) — prefers native `ENTITY::GET_ENTITY_VELOCITY`
 /// inner (`get_entity_velocity_inner(&mut Vec4A, &ScriptHandle, -1)`) so live `phCollider`
 /// velocity is read accurately on Vehicles, Peds, AND Objects (falling back to `get_phys_vel_comp`
@@ -7151,6 +7156,14 @@ fn read_local_player_active_weapon_hash(base: u64, rvas: &RvaTable) -> u32 {
 fn read_entity_velocity_direct(base: u64, rvas: &RvaTable, ent_ptr: u64) -> Option<[f32; 3]> {
     if base <= 0x10000 || ent_ptr <= 0x10000 {
         return None;
+    }
+    // Leonida: the title's getter follows the entity's physics instance without looking at it. One
+    // that is being made or taken away can hold a pointer to nothing there: it stands still.
+    if rvas.entity_ph_inst != 0 {
+        let inst = trainer::safe_read::<u64>((ent_ptr + rvas.entity_ph_inst) as usize)?;
+        if inst != 0 && !leonida_points_somewhere(inst) {
+            return None;
+        }
     }
     if rvas.fn_get_entity_velocity_inner != 0
         && let Some(ent_h) = get_entity_script_handle(base, rvas, ent_ptr)
@@ -48771,6 +48784,15 @@ pub(crate) fn prologue_fnv1a(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod prologue_key_tests {
     use super::*;
+
+    #[test]
+    fn a_pointer_to_nothing_is_told_from_one_that_can_be_read() {
+        let there = 7u64;
+        assert!(super::leonida_points_somewhere(&raw const there as u64));
+        for at in [0, 0xFFFF, 0xFFFF_FFFF, u64::MAX, u64::MAX - 7, 1 << 47] {
+            assert!(!super::leonida_points_somewhere(at), "{at:#x}");
+        }
+    }
 
     #[test]
     fn the_key_is_fnv1a_64_and_any_other_byte_is_refused() {

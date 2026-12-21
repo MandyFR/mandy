@@ -390,6 +390,23 @@ const SPAWN_RETRY_AFTER: u64 = 30;
 /// The id the title keeps when it has no spawned vehicle (the low 17 bits all set).
 const NO_SPAWNED: u32 = 0x1FFFF;
 
+/// The update after the last call of the title's spawn (0: none was made).
+static SPAWN_CALLED: AtomicU64 = AtomicU64::new(0);
+/// How many updates online play leaves the world alone after a spawn, at least, and at most while the title keeps
+/// "none" for its vehicle. The spawn takes away the vehicle before (which the player may sit in) and makes the new one
+/// over some updates; the session's step, which looks at every vehicle around, read the velocity of one that was
+/// neither there nor gone, and the title stopped.
+const SPAWN_SETTLES: std::ops::Range<u64> = 5..90;
+
+/// Whether online play waits at update `frame` for a spawn called just before the update `called` (0: none) to settle,
+/// `kept` the id the title keeps for its vehicle.
+fn spawn_settling(called: u64, frame: u64, kept: Option<u32>) -> bool {
+    let since = frame.saturating_sub(called);
+    called != 0
+        && (since < SPAWN_SETTLES.start
+            || since < SPAWN_SETTLES.end && kept.is_some_and(|id| id & NO_SPAWNED == NO_SPAWNED))
+}
+
 /// Whether the vehicle there is one the first call made late: the id kept when it made nothing at once (`retry`)
 /// changed since, to a vehicle's (not to "none", as when the vehicle before only went away).
 fn made_late(retry: Option<Retry>, now: Option<u32>) -> bool {
@@ -1678,6 +1695,7 @@ impl Game {
             (false, _) => "model not waited for".to_owned(),
         };
         let mut asked_again = false;
+        SPAWN_CALLED.store(frame.max(1), Ordering::Relaxed);
         // SAFETY: forwarded from this function's contract.
         match unsafe { self.spawn_now(wait.key, frame, wait.retry) } {
             Ok(Spawn::Made(line)) => log(&format!("update {frame}: {line}; {how}")),
@@ -2120,7 +2138,12 @@ impl Game {
         unsafe { weapons::step(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { world::step(self) };
-        leonida_hle::online::step();
+        let called = SPAWN_CALLED.load(Ordering::Relaxed);
+        if called == 0
+            || !spawn_settling(called, frame, self.spawned_places_once().and_then(|at| read_u32(at.id)))
+        {
+            leonida_hle::online::step();
+        }
         let sync = CLOCK_SYNC.load(Ordering::Relaxed);
         let wanted = if sync { Some(local_time()) } else { clock_held() };
         if let Some((hour, minute, second)) = wanted.filter(|_| self.sites.has(CLOCK_SITES)) {
@@ -3051,6 +3074,20 @@ mod tests {
 
     fn long_after() -> Instant {
         t0() + SPAWN_MODEL_WAIT_MIN * 10
+    }
+
+    /// Online play leaves the world alone from the spawn's call until its vehicle is there, and not for ever.
+    #[test]
+    fn online_play_waits_for_a_spawn_to_settle() {
+        let (none, there) = (Some(0x285_FFFF), Some(0x284_0175));
+        assert!(!spawn_settling(0, 3, none), "no spawn was called");
+        for frame in 100..105 {
+            assert!(spawn_settling(100, frame, there), "{frame}");
+        }
+        assert!(!spawn_settling(100, 105, there));
+        assert!(spawn_settling(100, 105, none) && spawn_settling(100, 189, none));
+        assert!(!spawn_settling(100, 190, none), "given up");
+        assert!(!spawn_settling(100, 105, None), "the id is not read in this game");
     }
 
     #[test]
