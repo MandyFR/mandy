@@ -185,7 +185,7 @@ title through the title's own code, on the title's own thread (`apps/leonida/src
 `mods\autopilot` (the title's own driving tasks drive the player's vehicle) and `mods\leonida_benchmark` (the same
 flight for everyone along `route.txt`, its frame rate in `report.txt`) are made of these; both ship disabled. So does
 `mods\leonida_gunfight`: a calm minute, then three minutes of gunfight with the police at the same place, and the slow
-frames of each (p99, p99.9, frames over 33, 50 and 100 ms a minute) in its `report.txt`.
+frames of each (p99, p99.9, frames over twice the median, 50 and 100 ms a minute) in its `report.txt`.
 `mods\gate_driver` takes an unattended run from the menus into the world for in-game tests (its logic is in
 `driver.lua`, tested by `crates/leonida-lua` on a stub with a simulated clock). A route of your own, a saved place
 to start from and a run's screenshots come from the game: keep them on your machine.

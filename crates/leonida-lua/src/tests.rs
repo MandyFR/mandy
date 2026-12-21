@@ -1795,7 +1795,7 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
     let manifest = std::fs::read_to_string(source.join("mod.json")).unwrap();
     assert!(!crate::manifest::parse("leonida_gunfight", &manifest).unwrap().enabled);
     let title = r#"
-        local real, now, frame, tick, wanted = leonida, 0, 0, 0, 0
+        local real, now, frame, tick, wanted, batches, new = leonida, 0, 0, 0, 0, {}, {}
         local leonida = setmetatable({
           time = function() return now end,
           frame = function() return frame end,
@@ -1804,8 +1804,20 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
             real.log("game", c)
             wanted = tonumber(c:match("^wanted (%d)")) or wanted
             if c:match("^weather") then return nil, "no weather" end
+            if c:match("^menu") or c:match("^check") then return nil, "for tests, not for a script" end
             return true
           end,
+          natives = function(list)
+            local answer = { id = #batches + 1 }
+            for i, n in ipairs(list) do
+              -- The second rifle of the mod's list is the one the inventory took.
+              answer[i] = n[1] == 0x6471F11FF69D8A77 and { 7, 8 } or { n[1] == 0x770BD74372134FD0 and i == 2 and 1 or 0, 0 }
+              if n[1] == 0xAB6883F352096D4D then real.log("hand", n[2], n[3], n[4]) end
+            end
+            batches[#batches + 1], new[#new + 1] = answer, answer
+            return answer.id
+          end,
+          native_results = function() local r = new; new = {}; return r end,
           exit = function() real.log("exit") end,
         }, { __index = real })
         real.on("frame", function()
@@ -1834,6 +1846,10 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
     // The level is asked again through the 200 s of police, and what the title refused is said.
     assert!(logs.iter().filter(|l| *l == "game wanted 4").count() >= 35);
     assert!(logs.iter().any(|l| l.contains("refused: weather 1 no weather")), "{logs:?}");
+    assert_eq!(logs.iter().filter(|l| l.contains("refused")).count(), 1, "{logs:?}");
+    // The rifle carried is taken in hand once known, and again as the police come: before the first burst.
+    let hands: Vec<_> = logs.iter().filter(|l| l.starts_with("hand 7 8 ")).collect();
+    assert!(at("game action weapons.all") < at(hands[0]) && hands.len() == 2 && hands[0] == hands[1], "{logs:?}");
     // The trigger was pulled, and let go at the end.
     assert!(fake.injected.borrow().iter().any(|k| k == b"X"));
     assert!(fake.injected.borrow().last().unwrap().is_empty());
@@ -1842,14 +1858,14 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
         let line = report.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("{report}"));
         line.split_whitespace().skip(1).map(|w| w.parse().unwrap()).collect()
     };
-    // frames, fps, p99, p99.9, worst, >33, >50, >100 a minute, merged
+    // frames, fps, median, p99, p99.9, worst, >2xmed, >50, >100 a minute, merged
     let (calm, fight) = (row("calm"), row("fight"));
-    assert_eq!((calm[1], calm[4], calm[5], calm[6]), (125.0, 8.0, 0.0, 0.0), "{report}");
-    assert_eq!((fight[3], fight[4], fight[7]), (60.0, 60.0, 0.0), "{report}");
+    assert_eq!((calm[1], calm[2], calm[5], calm[6], calm[7]), (125.0, 8.0, 8.0, 0.0, 0.0), "{report}");
+    assert_eq!((fight[2], fight[4], fight[5], fight[8]), (8.0, 60.0, 60.0, 0.0), "{report}");
     // 98 frames of 8 ms, one of 40 and one of 60: 67.9 of each a minute.
-    assert!((fight[5] - 135.7).abs() < 1.0 && (fight[6] - 67.9).abs() < 0.5, "{report}");
+    assert!((fight[6] - 135.7).abs() < 1.0 && (fight[7] - 67.9).abs() < 0.5, "{report}");
     // 60 s and 180 s of them: about 7 and 20 frame events stood for two presents, each counted as two of 8 ms.
-    assert!((6.0..=8.0).contains(&calm[8]) && (19.0..=22.0).contains(&fight[8]), "{report}");
+    assert!((6.0..=8.0).contains(&calm[9]) && (19.0..=22.0).contains(&fight[9]), "{report}");
 }
 
 /// A title whose player never comes: the run ends all the same, and says why.
