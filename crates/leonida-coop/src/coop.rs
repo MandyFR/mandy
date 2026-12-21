@@ -2268,6 +2268,15 @@ static COOP_HOST_SYNC_WORLD: AtomicBool = AtomicBool::new(true);
 static COOP_HOST_EMPTY_WORLD: AtomicBool = AtomicBool::new(false);
 /// Wave 4: 1:1 Automatic Shared World (traffic + NPCs + time + weather) ON by default!
 static COOP_PROXIMITY_TRAFFIC_SYNC: AtomicBool = AtomicBool::new(true);
+/// Leonida: whether the host's passers-by and traffic are shared at all, whatever the room's policy
+/// says ([`leonida_share_traffic`]). The engine's own tests run with it on.
+static LEONIDA_SHARE_TRAFFIC: AtomicBool = AtomicBool::new(true);
+
+/// Leonida: off, each player keeps the passers-by and traffic of their own world, and none is sent
+/// or taken; the players, their vehicles, the time and the weather are shared as before.
+pub fn leonida_share_traffic(on: bool) {
+    LEONIDA_SHARE_TRAFFIC.store(on, Ordering::Relaxed);
+}
 /// Wave 4 Personal Autonomy Invariant: Wanted Level / Police Stars stay strictly independent per player
 /// unless the user explicitly enables Story Mission Wanted Sync (`false` by default).
 static COOP_STORY_SYNC_WANTED: AtomicBool = AtomicBool::new(false);
@@ -2947,6 +2956,9 @@ pub fn set_proximity_traffic_sync(on: bool) {
 
 #[inline]
 pub fn proximity_traffic_sync_enabled() -> bool {
+    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) {
+        return false;
+    }
     let (locked, host_sync, host_empty) = coop_world_policy_status();
     if locked {
         return host_sync && !host_empty;

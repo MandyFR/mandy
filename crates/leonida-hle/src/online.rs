@@ -141,6 +141,9 @@ fn attach(settings: &Path) -> Result<(), String> {
         // Nobody pulls the player across the map, and no room of theirs is listed publicly.
         coop::set_accept_summons(false);
         coop::set_lobby_public(false);
+        // Off: a guest's title stopped right after a dozen of the host's passers-by were made in it
+        // at once, twice out of two sessions.
+        coop::leonida_share_traffic(std::env::var("LEONIDA_ONLINE_TRAFFIC").is_ok_and(|v| v == "1"));
         hook::leonida_attach(title.base as u64, table);
         ATTACHED.store(true, Ordering::Release);
         tracing::info!("online: the engine has the title's addresses");
