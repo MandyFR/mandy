@@ -339,6 +339,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "leonida-coop"
+version = "2.1.0"
+dependencies = [
+ "anyhow",
+ "leonida-mp",
+ "leonida-mp-relay",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "leonida-core"
 version = "2.1.0"
 dependencies = [
@@ -396,12 +409,14 @@ name = "leonida-hle"
 version = "2.1.0"
 dependencies = [
  "blake3",
+ "leonida-coop",
  "leonida-core",
  "leonida-formats",
  "leonida-game",
  "leonida-gpu",
  "leonida-loader",
  "leonida-menu",
+ "leonida-mp",
  "leonida-pe",
  "leonida-tracy",
  "libdeflate-sys",
@@ -447,6 +462,17 @@ dependencies = [
  "brotli-decompressor",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "leonida-mp"
+version = "2.1.0"
+
+[[package]]
+name = "leonida-mp-relay"
+version = "2.1.0"
+dependencies = [
+ "leonida-mp",
 ]
 
 [[package]]

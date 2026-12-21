@@ -248,7 +248,12 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
             Some(0),
             Control::Choice,
         ),
-        Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Bind(_) => return None,
+        Item::Online(super::online::Row::OpenPort) => {
+            Choices::plain(off_on(), usize::from(super::online::open_port(&s.path)), Some(0), Control::Switch)
+        }
+        Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {
+            return None;
+        }
     })
 }
 

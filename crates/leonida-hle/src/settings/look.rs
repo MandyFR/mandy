@@ -78,6 +78,8 @@ pub(super) enum Item {
     KeyReset,
     /// The key of a control, an index of `mouse::CONTROLS`.
     Bind(usize),
+    /// A row of the Online tab (`super::online`).
+    Online(super::online::Row),
 }
 
 pub(super) struct Section {
@@ -312,6 +314,12 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
         last.sections.push(Section { title: "look.section.other", items: other });
         last.sections.extend(UNTESTED.iter().zip(untested).map(|(title, items)| Section { title, items }));
     }
+    // Online play, before the last tab (none with `LEONIDA_ONLINE=0`).
+    let online = super::online::sections()
+        .into_iter()
+        .map(|(title, rows)| Section { title, items: rows.into_iter().map(Item::Online).collect() })
+        .collect();
+    tabs.insert(tabs.len().saturating_sub(1), Tab { name: super::online::TAB, sections: online });
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -409,7 +417,8 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         Item::MenuOpacity => menu::set_menu_opacity(s, menu::OPACITIES[raw]),
         Item::Console => set_console(s, raw),
         Item::KeyboardDriving => menu::set_keyboard_driving(s, raw != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) => {}
+        Item::Online(super::online::Row::OpenPort) => super::online::set_open_port(s, raw != 0),
+        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {}
     }
 }
 
@@ -716,6 +725,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(Item::Online(row)) if row != super::online::Row::OpenPort => {
+                if act & CONFIRM != 0 {
+                    super::online::run(s, row);
+                }
+            }
             Some(Item::Bind(c)) => {
                 if act & CONFIRM != 0 {
                     menu::start_rebind(s, c);
@@ -751,6 +765,7 @@ pub(super) fn label(s: &State, item: Item) -> String {
         Item::Opt(o) => return menu::setting_label(s.opts[o].def).to_owned(),
         Item::Start(i) => return t(&format!("look.start.{}.label", super::extra::STARTS[i].key)).to_owned(),
         Item::Bind(c) => return key_label(c),
+        Item::Online(row) => return super::online::label(row),
         Item::Console => "look.console.label",
         Item::See => "look.see.label",
         Item::MenuSize => "look.menu_size.label",
@@ -777,6 +792,7 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
         Item::KeyReset => t("look.key_reset.value").to_owned(),
         Item::Bind(c) if s.menu.rebind.is_some_and(|r| r.control == c) => t("look.key.waiting").to_owned(),
         Item::Bind(c) => key_text(c),
+        Item::Online(row) => super::online::shown(&s.path, row),
         _ => return None,
     })
 }
@@ -787,6 +803,7 @@ fn about(s: &State, item: Item) -> String {
         Item::Opt(o) => return menu::setting_about(s.opts[o].def).to_owned(),
         Item::Start(i) => return t(&format!("look.start.{}.about", super::extra::STARTS[i].key)).to_owned(),
         Item::Export => return leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
+        Item::Online(row) => return super::online::about(&s.path, row),
         Item::Console => ["look.console.about_s", "look.console.about_x", "look.console.about_pro"][console_now(s)],
         Item::See => "look.see.about",
         Item::MenuSize => "look.menu_size.about",
@@ -811,7 +828,7 @@ fn at_next_start(s: &State, item: Item) -> Option<bool> {
         Item::Start(i) => !start_is_live(super::extra::STARTS[i].key),
         Item::Console | Item::Heap | Item::KeyboardDriving => true,
         Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
-        Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset => return None,
+        Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
     })
 }
 
@@ -906,6 +923,11 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
                 say(t("look.heap.unknown").to_owned(), Tone::Info);
             }
             say(t("look.heap.admin").to_owned(), Tone::Info);
+        }
+        Item::Online(row) => {
+            for (text, tone) in super::online::notes(row) {
+                say(text, tone);
+            }
         }
         _ => {}
     }
@@ -1112,6 +1134,7 @@ mod tests {
             Item::KeyboardDriving => "*keyboard_driving".to_owned(),
             Item::Layout => "*layout".to_owned(),
             Item::KeyReset => "*key_reset".to_owned(),
+            Item::Online(row) => format!("*online_{row:?}"),
         }
     }
 
@@ -1121,8 +1144,12 @@ mod tests {
     fn no_setting_is_lost_with_the_tabs() {
         let s = super::super::cards::tests::state(None);
         let tabs = tabs(&s);
-        assert_eq!(tabs.len(), 6);
-        let mut now: Vec<String> = tabs.iter().flat_map(rows).map(|i| notation(&s, i)).collect();
+        // Six tabs, and online play's (its rows are no settings the menu had) before the last.
+        assert_eq!(tabs.len(), 7);
+        assert_eq!(tabs[5].name, super::super::online::TAB);
+        assert!(rows(&tabs[5]).iter().all(|i| matches!(i, Item::Online(_))));
+        let mut now: Vec<String> =
+            tabs.iter().flat_map(rows).filter(|i| !matches!(i, Item::Online(_))).map(|i| notation(&s, i)).collect();
         now.push("picture_preset".to_owned());
         let untested = s.opts.iter().filter(|o| o.def.page == Page::Untested).map(|o| o.def.key.to_owned());
         let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key));

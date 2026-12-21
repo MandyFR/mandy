@@ -398,6 +398,33 @@ pub unsafe fn install(
     }
 }
 
+/// [`install`] while the title runs, for a hook asked for by the player (F1, Online): only the
+/// cheat update and the deferred call are looked for, and the call changes in one exchange
+/// ([`crate::detour::call_site_live`]). `found` gets where the two functions are, before it does.
+///
+/// # Safety
+/// `base` is the mapped image `info` describes, no other thread writes its code now, and `hook`
+/// may be called from the title's threads and stays valid for the process.
+#[cfg(windows)]
+pub unsafe fn install_live(
+    base: usize,
+    info: &leonida_pe::ImageInfo,
+    hook: usize,
+    found: impl FnOnce(usize, usize),
+) -> Result<(), String> {
+    // SAFETY: forwarded from this function's contract.
+    let sites = unsafe { find(base, info, Some(&[Site::HookCall, Site::Defer])) };
+    let (Some(call), Some(update), Some(defer)) =
+        (sites.get(Site::HookCall), sites.get(Site::CheatsUpdate), sites.get(Site::Defer))
+    else {
+        return Err("the title's cheat update or its deferred call was not found".into());
+    };
+    found(base + update, base + defer);
+    // SAFETY: forwarded from this function's contract; the pattern's own call, as in `install`.
+    unsafe { crate::detour::call_site_live(base + call, &[0xE8, 0x07, 0, 0, 0], hook) }
+        .map_err(|e| format!("the call could not be rewritten: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

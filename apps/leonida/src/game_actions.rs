@@ -45,6 +45,7 @@ use crate::player::mem;
 
 mod effects;
 mod flight;
+pub mod online;
 mod peds;
 mod placed;
 mod weapons;
@@ -2119,6 +2120,7 @@ impl Game {
         unsafe { weapons::step(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { world::step(self) };
+        leonida_hle::online::step();
         let sync = CLOCK_SYNC.load(Ordering::Relaxed);
         let wanted = if sync { Some(local_time()) } else { clock_held() };
         if let Some((hour, minute, second)) = wanted.filter(|_| self.sites.has(CLOCK_SITES)) {
@@ -2187,6 +2189,7 @@ fn work_waits(frame: u64) -> bool {
         || peds::waits(frame)
         || weapons::waits(frame)
         || world::waits()
+        || leonida_hle::online::wants_step()
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.

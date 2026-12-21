@@ -253,6 +253,8 @@ pub fn run(
     // the runtime, which runs there what the trainer (and the Lua mods) ask.
     // SAFETY: the image stays mapped, and nothing of it has run yet.
     let _ = unsafe { crate::game_actions::install(image.base(), image.info()) };
+    // Where F1's Online tab finds the title once the player hosts or joins; nothing before.
+    crate::game_actions::online::provide(&hash, &image);
     dlss(&hash, &image)?;
     if leonida_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = leonida_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)

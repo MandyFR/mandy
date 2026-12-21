@@ -32,6 +32,7 @@ pub mod firstperson;
 mod host;
 pub mod mousehook;
 pub mod modules;
+pub mod online;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;

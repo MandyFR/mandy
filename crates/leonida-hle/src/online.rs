@@ -1,0 +1,675 @@
+//! Playing together (F1 > Online), with the co-op engine of Menyoo DX12 (crate `leonida_coop`;
+//! docs/credits.md): direct over UDP, or with a room code through Menyoo's public relays.
+//!
+//! **Nothing happens for a player who plays alone.** Until Host or Join is chosen in F1 the
+//! engine has neither the title's address nor its table, no thread of it runs, no socket is
+//! open and no byte of the title is changed: [`provide`] only keeps where the title is and how
+//! to hook it. [`go`] is the one way in. `LEONIDA_ONLINE=0` takes the tab away and makes it
+//! refuse too.
+//!
+//! What the first Host or Join does, on a thread of its own: checks that the title is the build
+//! the engine's addresses are for, hands them over ([`attach`]), has the title's update step
+//! call [`step`] (`apps/leonida/src/game_actions/online.rs`), copies the saves aside
+//! (`xgamesave::copy_saves`) and connects.
+//!
+//! What other players cannot do to this one's game: `leonida_coop::guard`.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use leonida_coop::menu::BRIDGE;
+use leonida_coop::{config, coop, hook, trainer::RvaTable};
+use leonida_core::i18n::{format, text as t};
+
+/// The switch: on unless `LEONIDA_ONLINE` is `0` (or `off`).
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled_with(std::env::var("LEONIDA_ONLINE").ok().as_deref()))
+}
+
+fn enabled_with(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// The running title, as the engine needs it.
+pub struct Title {
+    /// Where its image is mapped, and the image's size.
+    pub base: usize,
+    pub size: usize,
+    /// Whether it is the build the engine's addresses are for.
+    pub known: bool,
+    /// Has the title's update step call [`step`]; asked once, at the first session.
+    pub hook: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+static TITLE: OnceLock<Title> = OnceLock::new();
+/// The engine has the title's address and table.
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+/// The title's update step calls [`step`].
+static HOOKED: AtomicBool = AtomicBool::new(false);
+/// A panic in the engine's work: nothing more of it runs in the title.
+static BROKEN: AtomicBool = AtomicBool::new(false);
+/// A connection is being made; and the player left meanwhile.
+static BUSY: AtomicBool = AtomicBool::new(false);
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+/// A session was on at the last look ([`look_for_an_end`]).
+static WAS_ON: AtomicBool = AtomicBool::new(false);
+/// The last thing to tell the player (an error, a session that ended).
+static NOTE: Mutex<String> = Mutex::new(String::new());
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where the title is and how to hook it, before it runs. Keeps it and does nothing else.
+pub fn provide(title: Title) {
+    if enabled() {
+        let _ = TITLE.set(title);
+    }
+}
+
+fn attached() -> bool {
+    ATTACHED.load(Ordering::Acquire)
+}
+
+/// Whether the title's update step has something of ours to do ([`step`]). Lock-free, and one
+/// load while no session was ever asked for.
+pub fn wants_step() -> bool {
+    attached() && !BROKEN.load(Ordering::Relaxed) && hook::leonida_needs_tick()
+}
+
+/// The engine's work of one update, on the title's own thread at its point of rest.
+pub fn step() {
+    static IN_STEP: AtomicBool = AtomicBool::new(false);
+    // The title may run its update on one worker while another is still in ours.
+    if !wants_step() || IN_STEP.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if catch_unwind(AssertUnwindSafe(hook::leonida_tick)).is_err() {
+        BROKEN.store(true, Ordering::Relaxed);
+        tracing::error!(
+            "online: the engine failed; the session is closed and nothing more of it runs"
+        );
+        let _ = catch_unwind(coop::leave_lobby_and_queue_despawns);
+        tell(t("online.err.broken").to_owned());
+    }
+    IN_STEP.store(false, Ordering::Release);
+}
+
+/// The pad as the title last read it (GameInput's buttons, triggers 0 to 1): what the engine
+/// sends of aiming and firing. Kept only once a session was asked for.
+pub(crate) fn pad(buttons: u32, left_trigger: f32, right_trigger: f32) {
+    if !attached() {
+        return;
+    }
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
+    BRIDGE.pad_buttons.store(buttons, Ordering::Relaxed);
+    BRIDGE
+        .pad_lt_u8
+        .store(byte(left_trigger), Ordering::Relaxed);
+    BRIDGE
+        .pad_rt_u8
+        .store(byte(right_trigger), Ordering::Relaxed);
+}
+
+/// Gives the engine the title's address and its table, once, and hooks the title's update.
+fn attach(settings: &Path) -> Result<(), String> {
+    if BROKEN.load(Ordering::Relaxed) {
+        return Err(t("online.err.broken").to_owned());
+    }
+    let title = TITLE
+        .get()
+        .ok_or_else(|| t("online.err.no_game").to_owned())?;
+    if !attached() {
+        let table = RvaTable::leonida_embedded();
+        let there = |at: u64| -> Option<[u8; 5]> {
+            let at = usize::try_from(at).ok().filter(|at| at + 5 <= title.size)?;
+            // SAFETY: five bytes inside the title's mapped image.
+            Some(unsafe { ((title.base + at) as *const [u8; 5]).read_unaligned() })
+        };
+        if !title.known || !table.loaded || !table.leonida_matches(there) {
+            return Err(t("online.err.build").to_owned());
+        }
+        config::leonida_set_stuff_dir(folder(settings));
+        // Nobody pulls the player across the map, and no room of theirs is listed publicly.
+        coop::set_accept_summons(false);
+        coop::set_lobby_public(false);
+        hook::leonida_attach(title.base as u64, table);
+        ATTACHED.store(true, Ordering::Release);
+        tracing::info!("online: the engine has the title's addresses");
+    }
+    if !HOOKED.load(Ordering::Acquire) {
+        (title.hook)().map_err(|why| {
+            tracing::warn!("online: the title's update could not be hooked: {why}");
+            t("online.err.hook").to_owned()
+        })?;
+        HOOKED.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// The folder of what the sessions leave on disk, beside `settings.ini`.
+fn folder(settings: &Path) -> PathBuf {
+    settings.with_file_name("online")
+}
+
+/// What the player asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// A session friends join with a room code.
+    HostCode,
+    /// A session friends join by this PC's address, on this UDP port.
+    HostDirect(u16),
+    /// A room code, an address or an invite, as [`join_text`] gave it.
+    Join(String),
+}
+
+/// Hosts or joins as `name`, on a thread of its own; how it went is in [`status`] and [`note`].
+/// `Err`: not started, and why.
+pub fn go(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
+    if !enabled() {
+        return Err(t("online.err.off").to_owned());
+    }
+    if active() {
+        return Err(t("online.err.already").to_owned());
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return Err(t("online.status.connecting").to_owned());
+    }
+    GIVEN_UP.store(false, Ordering::Release);
+    tell(String::new());
+    let (settings, name) = (settings.to_owned(), name.to_owned());
+    let started = std::thread::Builder::new()
+        .name("leonida-online".into())
+        .spawn(move || {
+            let done = catch_unwind(AssertUnwindSafe(|| connect(&settings, ask, &name)))
+                .unwrap_or_else(|_| Err(t("online.err.broken").to_owned()));
+            if GIVEN_UP.load(Ordering::Acquire) {
+                coop::leave_lobby_and_queue_despawns();
+            } else if let Err(why) = done {
+                tell(why);
+            }
+            WAS_ON.store(active(), Ordering::Release);
+            BUSY.store(false, Ordering::Release);
+        });
+    started.map(|_| ()).map_err(|e| {
+        BUSY.store(false, Ordering::Release);
+        e.to_string()
+    })
+}
+
+/// Whether hosting may ask the router to open a UDP port (UPnP, NAT-PMP): only when the player
+/// ticked it in F1 > Online; set before each [`go`]. A flag the engine reads, nothing more: no
+/// thread, socket or byte of the title before a session.
+pub fn allow_port_mapping(allowed: bool) {
+    coop::set_port_mapping_allowed(allowed);
+}
+
+/// How long a connection is waited for: the engine's own waits (two relays asked in turn, then
+/// a relay on this PC) all end sooner.
+const CONNECT_MAX: Duration = Duration::from_secs(60);
+
+fn connect(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
+    attach(settings)?;
+    keep_saves(&folder(settings)).map_err(|e| {
+        tracing::warn!("online: the saves could not be copied: {e}");
+        format("online.err.saves", &[&e])
+    })?;
+    if GIVEN_UP.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let started = match ask {
+        Ask::HostDirect(port) => {
+            return coop::host_lobby(port, name)
+                .map(|_| ())
+                .map_err(|e| plain(&e));
+        }
+        Ask::HostCode => coop::start_host_session_smart_async(name.to_owned()),
+        Ask::Join(text) => coop::start_join_smart_async(text, name.to_owned()),
+    };
+    if !started {
+        return Err(t("online.status.connecting").to_owned());
+    }
+    let since = Instant::now();
+    while coop::is_connecting() && since.elapsed() < CONNECT_MAX {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if active() {
+        return Ok(());
+    }
+    Err(plain(&last_error()))
+}
+
+/// The engine's last word on why there is no session (English, its own).
+fn last_error() -> String {
+    let said = coop::drain_async_toasts().pop().map(|(_, body)| body);
+    coop::last_connection_error().or(said).unwrap_or_default()
+}
+
+/// The engine's reason in the player's words: the usual ones said plainly, another as it is.
+fn plain(reason: &str) -> String {
+    let low = reason.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    if has(&["not found", "expired"]) {
+        t("online.err.no_room").to_owned()
+    } else if has(&["is full"]) {
+        t("online.err.full").to_owned()
+    } else if has(&["password"]) {
+        t("online.err.password").to_owned()
+    } else if has(&["timed out", "timeout", "no reply", "unreachable", "resolve"]) || low.is_empty()
+    {
+        t("online.err.no_answer").to_owned()
+    } else {
+        format("online.err.other", &[&reason])
+    }
+}
+
+/// How many copies of the saves are kept, the newest ones.
+const COPIES: usize = 5;
+
+/// Copies the title's saves to `<online>\saves-<date>`, before a session changes anything.
+fn keep_saves(online: &Path) -> std::io::Result<()> {
+    let to = online.join(format!("saves-{}", now_text()));
+    let files = crate::modules::xgamesave::copy_saves(&to)?;
+    if files != 0 {
+        tracing::info!(
+            "online: {files} files of the saves copied to {}",
+            to.display()
+        );
+        for old in to_drop(copies(online), COPIES) {
+            let _ = std::fs::remove_dir_all(online.join(old));
+        }
+    }
+    Ok(())
+}
+
+fn copies(online: &Path) -> Vec<String> {
+    let Ok(all) = std::fs::read_dir(online) else {
+        return Vec::new();
+    };
+    all.flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
+/// Of the folders of `online\`, the copies past the `keep` newest: only names [`keep_saves`]
+/// gives, `saves-` then a date whose order is that of the text.
+fn to_drop(names: Vec<String>, keep: usize) -> Vec<String> {
+    let dated = |n: &String| {
+        n.strip_prefix("saves-").is_some_and(|d| {
+            d.len() == 17
+                && d.bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'_')
+        })
+    };
+    let mut names: Vec<String> = names.into_iter().filter(dated).collect();
+    names.sort_unstable();
+    names.truncate(names.len().saturating_sub(keep));
+    names
+}
+
+/// The PC's date and time as `2026-12-21_213005`.
+fn now_text() -> String {
+    // SAFETY: SYSTEMTIME is plain data the call fills.
+    let mut now: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+    format!(
+        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    )
+}
+
+/// Leaves the session, or gives up the connection being made. The other players' characters go
+/// at the title's next update.
+pub fn leave() {
+    GIVEN_UP.store(true, Ordering::Release);
+    WAS_ON.store(false, Ordering::Release);
+    if attached() {
+        coop::leave_lobby_and_queue_despawns();
+    }
+}
+
+/// Whether a session is on. Lock-free.
+pub fn active() -> bool {
+    attached() && coop::is_active()
+}
+
+/// Whether a connection is being made.
+pub fn connecting() -> bool {
+    BUSY.load(Ordering::Acquire)
+}
+
+/// What the player is told last; empty when there is nothing.
+pub fn note() -> String {
+    look_for_an_end();
+    lock(&NOTE).clone()
+}
+
+fn tell(what: String) {
+    *lock(&NOTE) = what;
+}
+
+/// A session that ended without the player leaving it (the host left, the room closed) is said.
+fn look_for_an_end() {
+    if connecting() || !attached() {
+        return;
+    }
+    let on = active();
+    if WAS_ON.swap(on, Ordering::AcqRel) && !on {
+        tell(t("online.done.ended").to_owned());
+    }
+}
+
+/// The session in one line: "2 players · code K7M-9P2 · 24 ms".
+pub fn status() -> String {
+    if connecting() {
+        return t("online.status.connecting").to_owned();
+    }
+    if !active() {
+        return t("online.status.off").to_owned();
+    }
+    let s = coop::status();
+    line(&Shown {
+        host: s.mode == coop::COOP_MODE_HOST,
+        others: s.peer_count,
+        code: s.room_code,
+        address: s.bind_display,
+        rtt_ms: s.rtt_ms,
+    })
+}
+
+/// What the status line says of a session.
+struct Shown {
+    host: bool,
+    /// The other players.
+    others: usize,
+    code: String,
+    address: String,
+    rtt_ms: Option<u32>,
+}
+
+fn line(s: &Shown) -> String {
+    let mut parts = vec![match s.others {
+        0 if s.host => t("online.status.alone").to_owned(),
+        0 => t("online.status.waiting").to_owned(),
+        n => format("online.status.players", &[&(n + 1)]),
+    }];
+    if !s.code.is_empty() {
+        parts.push(format("online.status.code", &[&s.code]));
+    } else if s.host && !s.address.is_empty() {
+        parts.push(s.address.clone());
+    }
+    if let Some(ms) = s.rtt_ms.filter(|_| s.others != 0) {
+        parts.push(format!("{ms} ms"));
+    }
+    parts.join(" · ")
+}
+
+/// What friends need to join, for the clipboard: the room code (after the address of the relay
+/// on this PC, when Menyoo's could not be reached), else this PC's address. `None` for a guest
+/// of a direct session, or with no session.
+pub fn invite() -> Option<String> {
+    if !active() {
+        return None;
+    }
+    let s = coop::status();
+    let relay = s
+        .embedded_relay_port
+        .and_then(|port| Some(format!("{}:{port}", coop::best_shareable_ipv4()?)));
+    match (s.room_code.is_empty(), relay) {
+        (false, Some(relay)) => Some(format!("{relay} {}", s.room_code)),
+        (false, None) => Some(s.room_code),
+        (true, _) => {
+            (s.mode == coop::COOP_MODE_HOST && !s.bind_display.is_empty()).then_some(s.bind_display)
+        }
+    }
+}
+
+/// Another player: the name, and whether they are in a vehicle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Player {
+    pub name: String,
+    pub in_vehicle: bool,
+}
+
+/// The other players.
+pub fn players() -> Vec<Player> {
+    if !active() {
+        return Vec::new();
+    }
+    coop::connected_peers()
+        .into_iter()
+        .map(|p| Player {
+            name: printable(&p.name, NAME_MAX * 2),
+            in_vehicle: p.in_vehicle,
+        })
+        .collect()
+}
+
+/// The chat's last lines, oldest first.
+pub fn chat() -> Vec<String> {
+    if !active() {
+        return Vec::new();
+    }
+    let one = |m: coop::CoopChatMessage| printable(&format!("{}: {}", m.sender, m.text), 200);
+    coop::recent_chat_history().into_iter().map(one).collect()
+}
+
+/// Says `text` to everyone in the session.
+pub fn say(text: &str) -> bool {
+    let text = printable(text, SAY_MAX);
+    active() && !text.is_empty() && coop::send_chat(&text)
+}
+
+/// The most characters of a name and of a chat line (the engine's own limits).
+pub const NAME_MAX: usize = 12;
+pub const SAY_MAX: usize = 120;
+
+/// `text` on one line: no control character, runs of spaces as one, `most` characters at most.
+pub fn printable(text: &str, most: usize) -> String {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .join(" ")
+        .chars()
+        .take(most)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+/// The UDP port of a direct session unless `online.ini` has another.
+pub const PORT: u16 = leonida_mp::DEFAULT_COOP_PORT;
+
+/// A port to host on: 1024 to 65535.
+pub fn port(text: &str) -> Option<u16> {
+    text.trim().parse().ok().filter(|p| *p >= 1024)
+}
+
+/// The room code, address or invite in `text` as the engine takes it; `None` when there is none.
+/// An address without a port is a direct session's ([`PORT`]).
+pub fn join_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Ok(ip) = text
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+    {
+        return Some(std::net::SocketAddr::new(ip, PORT).to_string());
+    }
+    if let Some(found) = coop::extract_strict_clipboard_join_hint(text) {
+        return Some(found);
+    }
+    // A code typed without its dash, alone: in a longer text any six letters would pass for one.
+    if text.is_empty() || text.contains(char::is_whitespace) || text.contains(['.', '/']) {
+        return None;
+    }
+    match coop::parse_coop_join_input(text) {
+        (None, Some(code), Some(password)) => Some(format!("{code}:{password}")),
+        (None, Some(code), None) => Some(code),
+        _ => None,
+    }
+}
+
+/// The clipboard's text, and text put on it.
+pub fn clipboard() -> Option<String> {
+    coop::read_clipboard_text()
+}
+
+pub fn copy(text: &str) -> bool {
+    coop::copy_text_to_clipboard(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_on_unless_told_off() {
+        assert!(enabled_with(None) && enabled_with(Some("1")) && enabled_with(Some("")));
+        assert!(
+            !enabled_with(Some("0")) && !enabled_with(Some(" 0 ")) && !enabled_with(Some("OFF"))
+        );
+    }
+
+    /// Alone, the engine is given nothing: nothing to step, no pad kept, no session, and none of
+    /// the calls the menu makes attaches it.
+    #[test]
+    fn nothing_is_attached_until_a_session_is_asked_for() {
+        assert!(!wants_step());
+        step();
+        pad(0xFFFF, 1.0, 1.0);
+        assert_eq!(BRIDGE.pad_buttons.load(Ordering::Relaxed), 0);
+        assert_eq!(status(), t("online.status.off"));
+        assert!(players().is_empty() && chat().is_empty() && invite().is_none() && !say("x"));
+        leave();
+        assert!(!attached() && !HOOKED.load(Ordering::Relaxed));
+        assert!(!hook::is_installed() && hook::leonida_attached().is_none());
+    }
+
+    #[test]
+    fn without_a_title_or_with_another_build_a_session_is_refused() {
+        let at = Path::new("settings.ini");
+        assert_eq!(attach(at), Err(t("online.err.no_game").to_owned()));
+        assert!(!attached());
+    }
+
+    #[test]
+    fn a_join_text_is_a_code_an_address_or_an_invite() {
+        let is =
+            |text: &str, want: &str| assert_eq!(join_text(text).as_deref(), Some(want), "{text}");
+        is("K7M-9P2", "K7M-9P2");
+        is(" k7m9p2 ", "K7M-9P2");
+        is("K7M-9P2:secret", "K7M-9P2:secret");
+        is("192.168.1.20", "192.168.1.20:7788");
+        is("192.168.1.20:9000", "192.168.1.20:9000");
+        is("[2001:db8::1]", "[2001:db8::1]:7788");
+        is("2001:db8::1", "[2001:db8::1]:7788");
+        is(
+            "Join me! 192.168.1.40:27019 K7M-9P2",
+            "192.168.1.40:27019 K7M-9P2",
+        );
+        for text in [
+            "",
+            "   ",
+            "hello there",
+            "https://example.com/K7M9P2",
+            "example.com",
+            "192.168.1.300",
+            "a.b:0",
+        ] {
+            assert_eq!(join_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_port_is_a_number_a_program_may_take() {
+        assert_eq!(port(" 9000 "), Some(9000));
+        assert_eq!((port("1024"), port("65535")), (Some(1024), Some(65535)));
+        for text in ["", "0", "80", "1023", "65536", "-1", "x"] {
+            assert_eq!(port(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_kept_on_one_line_and_short() {
+        assert_eq!(
+            printable("  Tony\r\n the\t\u{7}great ", 40),
+            "Tony the great"
+        );
+        assert_eq!(printable("abcdefghijklmnop", NAME_MAX), "abcdefghijkl");
+        assert_eq!(
+            printable("ééééééééééééé", NAME_MAX).chars().count(),
+            NAME_MAX
+        );
+        assert_eq!(printable("\u{7}\n", 5), "");
+    }
+
+    #[test]
+    fn the_status_is_one_plain_line() {
+        let s = |host, others, code: &str, address: &str, rtt_ms| {
+            line(&Shown {
+                host,
+                others,
+                code: code.into(),
+                address: address.into(),
+                rtt_ms,
+            })
+        };
+        let players = format("online.status.players", &[&2]);
+        let code = format("online.status.code", &[&"K7M-9P2"]);
+        assert_eq!(
+            s(true, 1, "K7M-9P2", "", Some(24)),
+            format!("{players} · {code} · 24 ms")
+        );
+        assert_eq!(
+            s(true, 0, "", "192.168.1.20:7788", None),
+            format!("{} · 192.168.1.20:7788", t("online.status.alone"))
+        );
+        // A guest: the address is this PC's own end, of no use to anyone.
+        assert_eq!(
+            s(false, 0, "", "Client :50000", Some(3)),
+            t("online.status.waiting")
+        );
+    }
+
+    #[test]
+    fn the_usual_reasons_are_said_plainly() {
+        assert_eq!(
+            plain("Room not found / expired — check 6-char code & host"),
+            t("online.err.no_room")
+        );
+        assert_eq!(
+            plain("UDP port 27019 timed out on relay (check firewall/NAT)"),
+            t("online.err.no_answer")
+        );
+        assert_eq!(plain(""), t("online.err.no_answer"));
+        assert!(plain("Something new").contains("Something new"));
+    }
+
+    #[test]
+    fn only_old_copies_of_the_saves_are_dropped() {
+        let names = [
+            "saves-2026-12-21_213005",
+            "saves-2026-12-20_080000",
+            "saves-mine",
+            "logs",
+            "saves-2026-12-22_000000",
+        ];
+        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        assert_eq!(to_drop(names.clone(), 2), ["saves-2026-12-20_080000"]);
+        assert!(to_drop(names, 5).is_empty());
+        let now = now_text();
+        assert_eq!(now.len(), 17, "{now}");
+    }
+}

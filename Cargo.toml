@@ -23,6 +23,9 @@ leonida-game = { path = "crates/leonida-game" }
 leonida-tracy = { path = "crates/leonida-tracy" }
 leonida-menu = { path = "crates/leonida-menu" }
 leonida-lua = { path = "crates/leonida-lua" }
+leonida-mp = { path = "crates/leonida-mp" }
+leonida-mp-relay = { path = "crates/leonida-mp-relay" }
+leonida-coop = { path = "crates/leonida-coop" }
 
 # External crates
 anyhow = "1.0.104"

@@ -22,6 +22,7 @@ use super::menu::MouseAct;
 fn control_of(item: Item) -> Control {
     match item {
         Item::Bind(_) => Control::Key,
+        Item::Online(row) => super::online::control(row),
         _ => Control::Button,
     }
 }
@@ -411,7 +412,7 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                 Some(_)
                     if matches!(
                         item,
-                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend)
+                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend | Item::Online(_))
                     ) =>
                 {
                     look::act_on(s, CONFIRM)
@@ -752,7 +753,9 @@ pub(super) mod tests {
             assert_eq!(cards.len(), rows.len(), "tab {tab}");
             for (card, &item) in cards.iter().zip(&rows) {
                 assert_eq!(card.label, look::label(&s, item), "tab {tab}");
-                assert_eq!(card.control == Control::Info, look::fixed(&s, item), "tab {tab}: {}", card.label);
+                // Only told: what is set elsewhere, and online play's status and players.
+                let told = matches!(item, Item::Online(super::super::online::Row::Status | super::super::online::Row::Player(_)));
+                assert_eq!(card.control == Control::Info, look::fixed(&s, item) || told, "tab {tab}: {}", card.label);
             }
         }
     }

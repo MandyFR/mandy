@@ -24,6 +24,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+mod online;
 pub mod recommend;
 mod share;
 

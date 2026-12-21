@@ -1,0 +1,286 @@
+//! `--self-test`: each scenario against the simulated host, all at once, on this PC only.
+
+use std::net::UdpSocket;
+use std::time::Duration;
+
+use crate::player::{CAR, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR};
+use crate::sim_host::{Guest, SILENCE, SimHost};
+use crate::{Config, Scenario, run};
+
+/// What must hold after a run: the players' view, then the host's.
+type Check = fn(&[Player], &[Guest]) -> Result<(), String>;
+
+struct Case {
+    title: &'static str,
+    scenario: Scenario,
+    seconds: u64,
+    players: usize,
+    check: Check,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        title: "marche",
+        scenario: Scenario::Walk,
+        seconds: 12,
+        players: 1,
+        check: walk,
+    },
+    Case {
+        title: "visee",
+        scenario: Scenario::Aim,
+        seconds: 6,
+        players: 1,
+        check: aim,
+    },
+    Case {
+        title: "vehicule",
+        scenario: Scenario::Drive,
+        seconds: 12,
+        players: 1,
+        check: drive,
+    },
+    Case {
+        title: "chat",
+        scenario: Scenario::Chat,
+        seconds: 5,
+        players: 1,
+        check: chat,
+    },
+    Case {
+        title: "muet",
+        scenario: Scenario::Mute,
+        seconds: 8,
+        players: 1,
+        check: mute,
+    },
+    Case {
+        title: "coupure",
+        scenario: Scenario::Vanish,
+        seconds: 3,
+        players: 1,
+        check: vanish,
+    },
+    Case {
+        title: "7 joueurs",
+        scenario: Scenario::Walk,
+        seconds: 5,
+        players: 7,
+        check: crowd,
+    },
+];
+
+/// Runs every case and says how each went. True if all passed.
+pub fn run_all() -> bool {
+    println!("Auto-test avec un hôte simulé (sans le jeu), une douzaine de secondes...");
+    let results = std::thread::scope(|scope| {
+        let mut running: Vec<_> = CASES
+            .iter()
+            .map(|case| (case.title, scope.spawn(move || run_case(case))))
+            .collect();
+        running.push(("hôte absent", scope.spawn(no_host)));
+        running
+            .into_iter()
+            .map(|(title, t)| {
+                (
+                    title,
+                    t.join().unwrap_or_else(|_| Err("arrêt imprévu".into())),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    for (title, result) in &results {
+        match result {
+            Ok(seen) => println!("  ok     {title} : {seen}"),
+            Err(why) => println!("  ÉCHEC  {title} : {why}"),
+        }
+    }
+    let passed = results.iter().filter(|(_, r)| r.is_ok()).count();
+    println!("{passed} réussis sur {}", results.len());
+    passed == results.len()
+}
+
+fn run_case(case: &Case) -> Result<String, String> {
+    let host = SimHost::start().map_err(|e| format!("hôte simulé : {e}"))?;
+    let config = Config {
+        to: host.addr,
+        name: "Testeur".to_owned(),
+        seconds: case.seconds,
+        players: case.players,
+        scenario: case.scenario,
+    };
+    let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
+    let players_ports_closed = case.scenario == Scenario::Vanish;
+    let summary: Vec<String> = players.iter().map(Player::verdict).collect();
+    let guests = if players_ports_closed {
+        // The players are gone for good, as after a crash, when the host notices.
+        let met = players.iter().all(Player::met_host);
+        drop(players);
+        std::thread::sleep(SILENCE + Duration::from_millis(500));
+        let guests = host.finish();
+        ensure(met, "l'hôte n'a pas répondu")?;
+        common(&guests, case.players)?;
+        (case.check)(&[], &guests)?;
+        guests
+    } else {
+        std::thread::sleep(Duration::from_millis(200));
+        let guests = host.finish();
+        ensure(players.iter().all(Player::met_host), &summary.join(" ; "))?;
+        ensure(
+            players.iter().all(Player::has_ping),
+            "pas de réponse au ping",
+        )?;
+        common(&guests, case.players)?;
+        (case.check)(&players, &guests)?;
+        guests
+    };
+    let g = &guests[0];
+    Ok(format!(
+        "{} états à {:.0}/s, {:.1} à {:.1} m de l'hôte, {:.1} m/s au plus",
+        g.states,
+        g.rate(),
+        g.near,
+        g.far,
+        g.top_speed
+    ))
+}
+
+fn ensure(ok: bool, why: &str) -> Result<(), String> {
+    if ok { Ok(()) } else { Err(why.to_owned()) }
+}
+
+/// True of every scenario.
+fn common(guests: &[Guest], players: usize) -> Result<(), String> {
+    ensure(
+        guests.len() == players,
+        &format!("{} joueurs vus sur {players}", guests.len()),
+    )?;
+    for g in guests {
+        ensure(g.hellos >= 1 && g.pings >= 1, "HELLO ou ping absent")?;
+        ensure(
+            (20.0..=32.0).contains(&g.rate()),
+            &format!("{:.1} états par seconde", g.rate()),
+        )?;
+        ensure(g.lost == 0, &format!("{} états perdus", g.lost))?;
+        ensure(
+            g.models.iter().all(|m| PROTAGONISTS.contains(m)),
+            "modèle de personnage inconnu",
+        )?;
+        ensure(
+            g.biggest_step < 2.0,
+            &format!("saut de {:.1} m", g.biggest_step),
+        )?;
+    }
+    Ok(())
+}
+
+fn stays_at(g: &Guest, radius: f32) -> Result<(), String> {
+    ensure(
+        g.near > radius - 0.5 && g.far < radius + 0.5,
+        &format!(
+            "de {:.1} à {:.1} m de l'hôte au lieu de {radius} m",
+            g.near, g.far
+        ),
+    )
+}
+
+fn walk(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    stays_at(g, RADIUS_ON_FOOT)?;
+    ensure(
+        g.walking > 100 && g.running > 50,
+        "il doit marcher puis courir",
+    )?;
+    ensure(
+        g.models == [PROTAGONISTS[1]],
+        "il doit prendre l'autre protagoniste que l'hôte",
+    )?;
+    ensure(
+        g.driving == 0 && g.shots == 0 && g.chats.is_empty(),
+        "il ne doit que marcher",
+    )?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn aim(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    stays_at(g, RADIUS_ON_FOOT)?;
+    ensure(
+        g.aiming == g.states && g.trigger > 0,
+        "il doit viser et presser la détente",
+    )?;
+    ensure(g.weapons == [PISTOL], "arme inattendue")?;
+    ensure(
+        (3..=4).contains(&g.shots),
+        &format!("{} tirs en l'air", g.shots),
+    )?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn drive(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    stays_at(g, RADIUS_WITH_CAR)?;
+    ensure(
+        g.driving > 100 && g.walking > 100,
+        "il doit conduire, à pied avant et après",
+    )?;
+    ensure(g.cars == [CAR], "véhicule inattendu")?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn chat(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(
+        g.chats == ["Bonjour, ici Testeur : message de test."],
+        "message absent ou répété",
+    )?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn mute(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(g.states < 40, "il devait se taire après une seconde")?;
+    ensure(g.timed_out && !g.said_bye, "l'hôte devait l'oublier")
+}
+
+fn vanish(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(
+        g.timed_out && !g.said_bye,
+        "l'hôte devait l'oublier, sans départ annoncé",
+    )
+}
+
+fn crowd(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let mut names: Vec<&str> = guests.iter().map(|g| g.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    ensure(names.len() == players.len(), "deux joueurs ont le même nom")?;
+    ensure(guests.iter().all(|g| g.said_bye), "départ non annoncé")?;
+    ensure(
+        guests.iter().all(|g| stays_at(g, RADIUS_ON_FOOT).is_ok()),
+        "un joueur s'éloigne",
+    )?;
+    // They leave one after the other: the first to go saw the six others.
+    ensure(
+        players[0].others_seen() == players.len() - 1,
+        "les joueurs ne se voient pas tous",
+    )
+}
+
+/// With nobody on the port, the player must say so and not claim a success.
+fn no_host() -> Result<String, String> {
+    let to = UdpSocket::bind("127.0.0.1:0")
+        .and_then(|s| s.local_addr())
+        .map_err(|e| format!("port libre : {e}"))?;
+    let config = Config {
+        to,
+        name: "Testeur".to_owned(),
+        seconds: 2,
+        players: 1,
+        scenario: Scenario::Walk,
+    };
+    let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
+    ensure(!players[0].met_host(), "succès annoncé sans hôte")?;
+    Ok(players[0].verdict())
+}

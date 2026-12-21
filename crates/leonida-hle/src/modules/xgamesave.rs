@@ -89,6 +89,47 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Copies every save of the title to the folder `to` (made if there is one) and gives how many
+/// files; no save is written meanwhile, so the copy is one the title could load. For the
+/// online session about to begin (`crate::online`).
+pub(crate) fn copy_saves(to: &Path) -> std::io::Result<usize> {
+    let from = runtime::title().saves();
+    let _saves = saves_lock();
+    if from.is_dir() { copy_dir(&from, to) } else { Ok(0) }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let mut files = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (at, to) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            files += copy_dir(&at, &to)?;
+        } else {
+            std::fs::copy(&at, &to)?;
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+#[test]
+fn the_saves_are_copied_whole() {
+    let base = std::env::temp_dir().join(format!("leonida-copy-saves-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (from, to) = (base.join("saves"), base.join("online").join("saves-x"));
+    std::fs::create_dir_all(from.join("a").join("v1")).unwrap();
+    std::fs::write(from.join("a").join("v1").join("0"), b"one").unwrap();
+    std::fs::write(from.join("b"), b"two").unwrap();
+    assert_eq!(copy_dir(&from, &to).unwrap(), 2);
+    assert_eq!(std::fs::read(to.join("a").join("v1").join("0")).unwrap(), b"one");
+    assert_eq!(std::fs::read(to.join("b")).unwrap(), b"two");
+    assert!(from.join("b").is_file(), "the saves stay");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {

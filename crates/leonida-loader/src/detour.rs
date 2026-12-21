@@ -56,6 +56,8 @@ pub enum DetourError {
     Length(usize),
     #[error("a displacement at {0} is not inside the displaced bytes")]
     Displacement(usize),
+    #[error("the call at {0:#x} cannot be written in one go while the title runs")]
+    Split(usize),
     #[error("the code at {0:#x} is not the code the hook was written for")]
     OtherCode(usize),
     #[error("no free page near {0:#x}")]
@@ -294,6 +296,45 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+/// [`call_site`] while the title runs: other threads may be executing the call, so its five bytes
+/// change in one 16-byte exchange (a thread fetches the old call or the new one, never a mix), and
+/// a call that crosses a 16-byte boundary is refused. On an error the code is as it was.
+///
+/// # Safety
+/// `target` is a direct call in mapped code whose bytes are `old`; `hook` may be called there from
+/// any thread and lives as long as the process.
+pub unsafe fn call_site_live(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    let (start, offset) = (target & !15, target & 15);
+    if offset + old.len() > 16 || !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+        return Err(DetourError::Split(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if old[0] != 0xE8 || unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let to = reach(target, hook)?;
+    let mut before = 0u32;
+    // SAFETY: the aligned 16 bytes that hold the call, in one page of mapped code; made writable
+    // for the exchange and given their protection back.
+    unsafe {
+        if VirtualProtect(start as *const _, 16, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        let word = start as *mut u128;
+        // Exchanging 0 for 0 reads the 16 bytes whole.
+        let now = std::arch::x86_64::cmpxchg16b(word, 0, 0, Ordering::SeqCst, Ordering::SeqCst);
+        let mut bytes = now.to_le_bytes();
+        let ours = bytes[offset..offset + 5] == *old;
+        bytes[offset + 1..offset + 5].copy_from_slice(&to.to_le_bytes());
+        let next = u128::from_le_bytes(bytes);
+        let written =
+            ours && std::arch::x86_64::cmpxchg16b(word, now, next, Ordering::SeqCst, Ordering::SeqCst) == now;
+        VirtualProtect(start as *const _, 16, before, &mut before);
+        FlushInstructionCache(GetCurrentProcess(), start as *const _, 16);
+        if written { Ok(()) } else { Err(DetourError::OtherCode(target)) }
+    }
 }
 
 /// `len` zeroed, writable bytes of ours that a 32-bit displacement in code
@@ -645,6 +686,41 @@ mod tests {
                 assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
             }
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// The call goes to the hook while another thread keeps calling, and a call across a 16-byte
+    /// boundary is refused.
+    #[test]
+    fn a_call_is_redirected_while_a_thread_runs_it() {
+        extern "system" fn hook() -> u32 {
+            7
+        }
+        // At 0: sub rsp, 28h; call +7 (to 10h); add rsp, 28h; ret. At 10h: mov eax, 5; ret.
+        let mut code = [0xCCu8; 0x40];
+        code[..14].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0xE8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        code[0x10..0x16].copy_from_slice(&[0xB8, 5, 0, 0, 0, 0xC3]);
+        code[0x2D..0x32].copy_from_slice(&[0xE8, 0, 0, 0, 0]);
+        // SAFETY: a private page made executable, called at its start, and left mapped (the relay
+        // page that names the hook is the process's for good).
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            let func: extern "system" fn() -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(), 5);
+            let other = std::thread::spawn(move || while func() != 7 {});
+            let (at, call) = (mem as usize, [0xE8, 7, 0, 0, 0]);
+            let hook = hook as extern "system" fn() -> u32 as usize;
+            assert!(call_site_live(at + 0x2D, &[0xE8, 0, 0, 0, 0], hook).is_err());
+            assert!(call_site_live(at + 4, &[0xE8, 8, 0, 0, 0], hook).is_err());
+            assert_eq!(func(), 5, "refused: the code is as it was");
+            call_site_live(at + 4, &call, hook).expect("redirected");
+            other.join().expect("the other thread saw one call or the other");
+            assert_eq!(func(), 7);
+            assert!(call_site_live(at + 4, &call, hook).is_err(), "not twice");
         }
     }
 }
