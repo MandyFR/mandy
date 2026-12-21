@@ -874,12 +874,15 @@ end
 
 local toggle_on, choice_style, choice_destination, number_speed
 
+-- Where the vehicle stood at the last look and since when; forgotten when the autopilot is turned on.
+local still = nil
+
 local function set_on(value, why)
   if on == value then return end
   on = value
   if toggle_on then toggle_on:set(on) end
   if on then
-    polled = -10
+    polled, still = -10, nil
     tell("Autopilot on")
   else
     release(false)
@@ -1008,7 +1011,6 @@ end
 -- Whether the vehicle stood still for STALL_SECONDS while driven: the title drops a drive task now and then
 -- (its intro scene right after the world loads does), and it is then asked again.
 local STALL_SECONDS = 8
-local still = nil
 local function stalled()
   local x, y = leonida.player_position()
   if not (x and driving) then
