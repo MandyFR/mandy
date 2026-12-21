@@ -636,15 +636,44 @@ pub fn pages_with_mods() -> Vec<Page> {
     with_mods(pages(), crate::mods::enabled())
 }
 
+/// The pages of the mods that ship with the runtime: shown in the Vehicles
+/// page, after "Spawn vehicle", rather than under Mods.
+const VEHICLE_MODS: [(&str, &str); 2] = [
+    ("Autopilot", "The game's own driving AI drives your vehicle."),
+    ("Speedometer", "A speed gauge, shown only while you are in a vehicle."),
+];
+
 fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
     if on {
-        all[MAIN].items.push(page(
-            "go.mods",
-            "Mods",
-            "Pages the Lua mods add, and a reload of them.",
-            MODS,
-        ));
-        all.extend(crate::mods::pages(MODS));
+        let mut mods = crate::mods::pages(MODS);
+        let mut at = 1;
+        for (title, help) in VEHICLE_MODS {
+            let Some(n) = mods.iter().skip(1).position(|p| p.title == title) else {
+                continue;
+            };
+            let to = MODS + 1 + n;
+            all[VEHICLE].items.insert(
+                at,
+                Item::new(
+                    crate::mods::intern(&format!("go.vehmod.{n}")),
+                    title,
+                    help,
+                    Kind::Submenu(to),
+                ),
+            );
+            at += 1;
+            mods[0].items.retain(|item| item.kind != Kind::Submenu(to));
+        }
+        // Mods stays on the main page while another mod has a page.
+        if mods[0].items.len() > 1 || at == 1 {
+            all[MAIN].items.push(page(
+                "go.mods",
+                "Mods",
+                "Pages the Lua mods add, and a reload of them.",
+                MODS,
+            ));
+        }
+        all.extend(mods);
     }
     all
 }
