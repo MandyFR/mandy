@@ -58,11 +58,27 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// Lists opened on it since its reset, and the most between two resets
+    /// ([`Kept::fullest`]).
+    lists: u32,
+    most: u32,
+}
+
+impl State {
+    /// One more list on it since its reset; whether it never had as many.
+    fn count_list(&mut self) -> bool {
+        self.lists += 1;
+        let more = self.lists > self.most;
+        self.most = self.most.max(self.lists);
+        more
+    }
 }
 
 impl Drop for Pooled {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        FULLEST.fetch_sub(u64::from(state.most), Relaxed);
     }
 }
 
@@ -130,7 +146,7 @@ pub(crate) fn lease_for_tests() -> (Lease, Arc<dyn Fn() -> bool + Send + Sync>) 
     let pooled = Arc::new(Pooled {
         allocator,
         kind: DIRECT,
-        state: Mutex::new(State { leases: 1, recording: true, taken: true, frame: 0 }),
+        state: Mutex::new(State { leases: 1, recording: true, taken: true, ..State::default() }),
     });
     std::mem::forget(pooled.clone());
     let free = { let pooled = pooled.clone(); Arc::new(move || !lock(&pooled).recording) };
@@ -149,6 +165,7 @@ fn free(pooled: Arc<Pooled>) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+    lock(&pooled).lists = 0;
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -167,7 +184,17 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{State, drain_preserving_capacity};
+
+    #[test]
+    fn an_allocators_most_lists_outlives_its_resets() {
+        let mut state = State::default();
+        assert_eq!([state.count_list(), state.count_list()], [true, true]);
+        // Reset: the memory stays, so lists up to as many count nothing.
+        state.lists = 0;
+        assert_eq!([state.count_list(), state.count_list(), state.count_list()], [false, false, true]);
+        assert_eq!((state.lists, state.most), (3, 3));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -259,6 +286,9 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     state.recording = true;
     state.leases += 1;
+    if state.count_list() {
+        FULLEST.fetch_add(1, Relaxed);
+    }
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
@@ -321,6 +351,29 @@ const ALIVE: usize = 4;
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); and allocators alive.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The most lists each allocator alive had between two resets, summed: an
+/// allocator keeps the memory of the most ever recorded into it, so this
+/// grows while they do (in lists, which differ in length, not bytes).
+static FULLEST: AtomicU64 = AtomicU64::new(0);
+
+/// The allocators as they stand, for a memory line (`crate::unnamed`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Kept {
+    pub(crate) alive: u64,
+    /// Of them, reset and in no thread's hands.
+    pub(crate) free: usize,
+    /// [`FULLEST`].
+    pub(crate) fullest: u64,
+}
+
+pub(crate) fn kept() -> Kept {
+    Kept {
+        alive: COUNTS[ALIVE].load(Relaxed),
+        free: FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum(),
+        fullest: FULLEST.load(Relaxed),
+    }
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
