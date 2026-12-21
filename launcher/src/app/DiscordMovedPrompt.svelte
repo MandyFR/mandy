@@ -59,14 +59,23 @@
     aria-describedby="discord-moved-body"
     bind:this={card}
   >
-    <b id="discord-moved-title">{t('notice.discord_moved.title')}</b>
-    <div id="discord-moved-body">
-      <p>{t('notice.discord_moved.body')}</p>
-      <p>{t('notice.discord_moved.safety')}</p>
+    <div class="band">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 2.6 22.6 21H1.4Z" />
+        <path class="mark" d="M12 9.2v5.6M12 17.6v.4" />
+      </svg>
+      <span>{t('notice.discord_moved.alert')}</span>
     </div>
-    <div class="acts">
-      <Button variant="ghost" small onclick={close}>{t('notice.discord_moved.got_it')}</Button>
-      <Button variant="primary" small onclick={() => void join()}>{t('notice.discord_moved.join')}</Button>
+    <div class="inner">
+      <h2 id="discord-moved-title">{t('notice.discord_moved.title')}</h2>
+      <div id="discord-moved-body">
+        <p class="lead">{t('notice.discord_moved.body')}</p>
+        <p>{t('notice.discord_moved.safety')}</p>
+      </div>
+      <div class="acts">
+        <Button variant="ghost" onclick={close}>{t('notice.discord_moved.got_it')}</Button>
+        <Button variant="primary" onclick={() => void join()}>{t('notice.discord_moved.join')}</Button>
+      </div>
     </div>
   </div>
 </div>
@@ -78,39 +87,84 @@
     z-index: 10;
     display: grid;
     place-items: center;
-    background: rgb(0 0 0 / 0.35);
+    background: rgb(6 4 6 / 0.82);
+    animation: veil-in var(--dur-update-move) ease both;
   }
   .card {
-    width: var(--update-card-w);
-    padding: var(--update-card-pad);
-    border-radius: var(--r-update);
+    width: min(600px, calc(100% - 48px));
+    overflow: hidden;
+    border-radius: 14px;
     background: var(--surface-update);
-    box-shadow: var(--shadow-update);
+    box-shadow:
+      0 0 0 2px var(--warn),
+      0 0 90px -10px var(--diag-line),
+      0 40px 90px -20px rgb(0 0 0 / 0.9);
     animation: card-in var(--dur-update-move) var(--ease-out) both;
   }
-  b {
-    display: block;
-    font-size: var(--fs-card-title);
-    font-weight: var(--fw-card);
-    margin-bottom: 3px;
+  .band {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 28px;
+    background: var(--warn);
+    color: var(--badge-ink);
+    font-size: 16px;
+    font-weight: var(--fw-heavy);
+  }
+  .band svg {
+    width: 24px;
+    height: 24px;
+    flex: none;
+    fill: var(--badge-ink);
+    stroke: var(--badge-ink);
+    stroke-width: 1.6;
+    stroke-linejoin: round;
+  }
+  .band .mark {
+    fill: none;
+    stroke: var(--warn);
+    stroke-width: 2.4;
+    stroke-linecap: round;
+  }
+  .inner {
+    padding: 26px 28px 24px;
+  }
+  h2 {
+    margin: 0 0 14px;
+    font-size: 28px;
+    line-height: 1.12;
+    font-weight: var(--fw-heavy);
+    letter-spacing: var(--tracking-headline);
   }
   p {
-    font-size: var(--fs-control);
+    margin: 0;
+    font-size: 15.5px;
+    line-height: 1.5;
     color: var(--mute);
   }
+  .lead {
+    color: var(--fg);
+    font-weight: var(--fw-semi);
+  }
   p + p {
-    margin-top: 8px;
+    margin-top: 12px;
   }
   .acts {
     display: flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 10px;
     justify-content: flex-end;
-    margin-top: 14px;
+    margin-top: 24px;
+  }
+  @keyframes veil-in {
+    from {
+      opacity: 0;
+    }
   }
   @keyframes card-in {
     from {
       opacity: 0;
-      transform: translateY(-6px) scale(0.98);
+      transform: translateY(-10px) scale(0.97);
     }
   }
 </style>

@@ -187,6 +187,7 @@
   "nav.settings": "Ajustes",
   "nav.setup": "Configuración del PC",
   "notice.config_failed": "No se pudo leer el archivo de ajustes",
+  "notice.discord_moved.alert": "Aviso importante",
   "notice.discord_moved.body": "NotRexed tomó por la fuerza el control del antiguo Discord oficial y lo vació. Ese servidor ya no es el de Mandy, y lo que se dice allí ya no viene de nuestro equipo.",
   "notice.discord_moved.got_it": "Entendido",
   "notice.discord_moved.join": "Unirse al nuevo Discord",
