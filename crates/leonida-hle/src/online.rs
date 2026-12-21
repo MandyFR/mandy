@@ -590,9 +590,24 @@ pub mod creation {
         leonida_coop::creation::ended(id);
     }
 
-    /// Whether a character is waiting to be made, or being made.
+    /// Whether a character is waiting to be made, or being made. Lock-free.
     pub fn waiting() -> bool {
         attached() && leonida_coop::creation::busy()
+    }
+
+    /// Whether an order waits for its turn to be asked of the title. Lock-free.
+    pub fn queued() -> bool {
+        attached() && leonida_coop::creation::queued()
+    }
+
+    /// Whether nothing was asked of the title in this update yet, by the session or the NPC page.
+    pub fn slot_free(frame: u64) -> bool {
+        leonida_coop::creation::BUDGET.free(frame)
+    }
+
+    /// Something was asked of the title in this update.
+    pub fn claim_slot(frame: u64) {
+        leonida_coop::creation::BUDGET.claim(frame);
     }
 }
 

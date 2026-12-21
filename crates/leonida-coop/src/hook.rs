@@ -41076,9 +41076,11 @@ fn spawn_coop_peer_ped_ex(
     if new_ped <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, new_ped) {
         return 0;
     }
-    // The title's own creation puts the character into the world; the direct one does not.
-    let in_world = !direct
-        && trainer::safe_read::<u16>((new_ped + 0xa4) as usize).is_some_and(|v| (v & 0xFFFE) != 0x7FFE);
+    // The title's own asynchronous creation puts the character into the world and gives it its variation (the
+    // NPC page never calls either for its peds, and they appear); only the direct creation needs both. Not
+    // seen in play: if that is wrong, a made character would stand without its variation or outside the world.
+    // Never both calls twice for one ped: a ped is given once ([`crate::creation::Poll::Ready`]).
+    let in_world = !direct;
     // 1. MUST initialize variation/drawable pipeline BEFORE `add_ped_to_world` on ALL peds
     //    (including MetaPeds!): `fn_set_ped_random_variation` checks `([ped+0xa4] & 0xfffe) == 0x7ffe`
     //    (not yet in world) to create the ped's render/variation component and commit scene drawables!
