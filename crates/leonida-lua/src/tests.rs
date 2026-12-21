@@ -1786,15 +1786,16 @@ fn the_benchmark_mod_ships_disabled_loads_and_waits_for_the_world() {
     assert_eq!(status(&rt, "leonida_benchmark"), Status::Running);
 }
 
-/// The gunfight mod against a title of its own making: time goes by 20 ms a frame, 60 ms every 100th frame of the
-/// fight. The whole run is played, and what it asked and what it measured are read.
+/// The gunfight mod against a title of its own making, at 8 ms a frame: in the fight, one frame of 60 ms and one of
+/// 40 in each 100; one time in 1000, two presents for one frame event. The whole run is played, and what it asked and
+/// what it measured are read.
 #[test]
 fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/leonida_gunfight");
     let manifest = std::fs::read_to_string(source.join("mod.json")).unwrap();
     assert!(!crate::manifest::parse("leonida_gunfight", &manifest).unwrap().enabled);
     let title = r#"
-        local real, now, frame, wanted = leonida, 0, 0, 0
+        local real, now, frame, tick, wanted = leonida, 0, 0, 0, 0
         local leonida = setmetatable({
           time = function() return now end,
           frame = function() return frame end,
@@ -1808,8 +1809,11 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
           exit = function() real.log("exit") end,
         }, { __index = real })
         real.on("frame", function()
-          frame = frame + 1
-          now = now + (wanted > 0 and frame % 100 == 0 and 0.060 or 0.020)
+          tick = tick + 1
+          local two = tick % 1000 == 25
+          frame = frame + (two and 2 or 1)
+          local slow = wanted > 0 and (tick % 100 == 0 and 0.060 or tick % 100 == 50 and 0.040)
+          now = now + (slow or two and 0.016 or 0.008)
         end)
     "#;
     let code = format!("{title}{}", include_str!("../../../mods/leonida_gunfight/main.lua"));
@@ -1817,7 +1821,7 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
     let mut frame = 0;
     while !fake.of("leonida_gunfight").iter().any(|l| l == "exit") {
         frame += 1;
-        assert!(frame < 20_000, "the run never ends: {:?}", fake.last_log());
+        assert!(frame < 60_000, "the run never ends: {:?}", fake.last_log());
         pass(&mut rt, frame);
     }
     assert_eq!(status(&rt, "leonida_gunfight"), Status::Running);
@@ -1831,7 +1835,7 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
     assert!(logs.iter().filter(|l| *l == "game wanted 4").count() >= 35);
     assert!(logs.iter().any(|l| l.contains("refused: weather 1 no weather")), "{logs:?}");
     // The trigger was pulled, and let go at the end.
-    assert!(fake.injected.borrow().iter().any(|k| k == &[b'X']));
+    assert!(fake.injected.borrow().iter().any(|k| k == b"X"));
     assert!(fake.injected.borrow().last().unwrap().is_empty());
     let report = std::fs::read_to_string(dir.path().join("leonida_gunfight/report.txt")).unwrap();
     let row = |name: &str| -> Vec<f64> {
@@ -1840,10 +1844,35 @@ fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
     };
     // frames, fps, p99, p99.9, worst, >33, >50, >100 a minute, merged
     let (calm, fight) = (row("calm"), row("fight"));
-    assert_eq!((calm[1], calm[4], calm[6], calm[8]), (50.0, 20.0, 0.0, 0.0), "{report}");
-    assert_eq!((fight[3], fight[4], fight[7], fight[8]), (60.0, 60.0, 0.0, 0.0), "{report}");
-    // One frame of 60 ms for 99 of 20 ms: 29.4 a minute.
-    assert!((fight[6] - 29.4).abs() < 0.5, "{report}");
+    assert_eq!((calm[1], calm[4], calm[5], calm[6]), (125.0, 8.0, 0.0, 0.0), "{report}");
+    assert_eq!((fight[3], fight[4], fight[7]), (60.0, 60.0, 0.0), "{report}");
+    // 98 frames of 8 ms, one of 40 and one of 60: 67.9 of each a minute.
+    assert!((fight[5] - 135.7).abs() < 1.0 && (fight[6] - 67.9).abs() < 0.5, "{report}");
+    // 60 s and 180 s of them: about 7 and 20 frame events stood for two presents, each counted as two of 8 ms.
+    assert!((6.0..=8.0).contains(&calm[8]) && (19.0..=22.0).contains(&fight[8]), "{report}");
+}
+
+/// A title whose player never comes: the run ends all the same, and says why.
+#[test]
+fn the_gunfight_mod_ends_when_the_player_never_is_in_the_world() {
+    let title = r#"
+        local real, now = leonida, 0
+        local leonida = setmetatable({
+          time = function() return now end,
+          player_position = function() end,
+          game = function() return true end,
+          exit = function() real.log("exit") end,
+        }, { __index = real })
+        real.on("frame", function() now = now + 1 end)
+    "#;
+    let code = format!("{title}{}", include_str!("../../../mods/leonida_gunfight/main.lua"));
+    let (dir, fake, mut rt) = rig(&[("leonida_gunfight", &code)]);
+    for frame in 1..=700 {
+        pass(&mut rt, frame);
+    }
+    assert_eq!(fake.of("leonida_gunfight").iter().filter(|l| *l == "exit").count(), 1);
+    let report = std::fs::read_to_string(dir.path().join("leonida_gunfight/report.txt")).unwrap();
+    assert!(report.contains("never was in the world"), "{report}");
 }
 
 #[test]

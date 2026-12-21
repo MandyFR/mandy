@@ -10,6 +10,7 @@
 --
 -- Needs LEONIDA_GAME_ACTIONS=1 (leonida.game, leonida.exit).
 
+local WORLD = 600            -- seconds the player has to be in the world, or the run ends
 local STILL = 5              -- seconds the player must have stood still before the start
 local SETTLE = 20            -- after the place, the hour and the weather, before the calm: streaming ends
 local CALM = 60              -- seconds measured without police
@@ -135,7 +136,9 @@ leonida.on("frame", function()
       leonida.release_keys()
       release_at = nil
     end
-    if x then
+    if now >= WORLD and not x then
+      finish("the player never was in the world", now)
+    elseif x then
       if not release_at then
         still_from = { x, y, z }
         go("still", now)
