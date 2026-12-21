@@ -4059,6 +4059,45 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// With `LEONIDA_RR_HIT_DISTANCE` (`crate::rr::hit::armed`), the title's reflection resolve is
+    /// bound for a dispatch: the hit distance texture it reads is copied for DLSS Ray
+    /// Reconstruction, ahead of the dispatch on `list`. A program that is not that one costs the
+    /// comparison of its stages' fingerprints; where the views cannot be told, what was
+    /// copied for the frame is dropped.
+    fn observe_rr_hit(&self, list: &HostList, p: &HostPipeline) {
+        if !p.stages.iter().any(|s| s.shader.hash == crate::rr::hit::RESOLVE) {
+            return;
+        }
+        let frame = crate::rr::hit::current_frame();
+        match self.rr_hit_views() {
+            Some((source, size)) => crate::rr::hit::snapshot(list, source, size, frame),
+            None => crate::rr::hit::invalidate(frame),
+        }
+    }
+
+    /// The resolve's hit distance view (the title's texture) and the size its constant buffer
+    /// gives for the region of it that is active, from the compute roots as bound. Only views
+    /// whose records lie in a bound heap are read; a view of memory the title placed is not
+    /// followed.
+    fn rr_hit_views(&self) -> Option<(usize, Option<[f32; 2]>)> {
+        let view = |(slot, dwords): (usize, u64)| {
+            let &Root::Table(base) = self.compute.get(slot)? else { return None };
+            let heap = self.heap_of(base)?;
+            let handle = crate::rr::hit::checked_handle(base, dwords, heap.start, heap.end())?;
+            // Heaps of placed memory can have unreadable backing: probed before the record is read.
+            if !crate::host::read_title(handle as *const u8, &mut [0; 16]) {
+                return None;
+            }
+            crate::descriptor::view(handle)
+        };
+        let View::Shader(source, _) = view(crate::rr::hit::VIEW)? else { return None };
+        let size = match view(crate::rr::hit::REFL_CBV) {
+            Some(View::Constant(address, bytes)) => crate::rr::hit::read_cbv_size(address, bytes),
+            _ => None,
+        };
+        Some((source, size))
+    }
+
     /// The host pipeline of the bound pipeline for a draw: in play, one of depth-tested geometry not made yet is
     /// not waited for when the draw's depth target is at the render size (`crate::pipeline::host_pipeline_for_draw`,
     /// asked only then); a draw into a target of another size (a reflection probe, an impostor's tile, a
@@ -5613,6 +5652,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.first_use_end(false);
             return;
+        }
+        // One relaxed load without `LEONIDA_RR_HIT_DISTANCE` and ray reconstruction.
+        if crate::rr::hit::armed() {
+            self.observe_rr_hit(list, p);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -8695,6 +8738,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH && crate::rr::hit::armed() {
+            self.observe_rr_hit(list, p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

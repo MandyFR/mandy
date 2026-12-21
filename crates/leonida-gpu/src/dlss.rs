@@ -1301,6 +1301,12 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// The render size of the upscaler's latest dispatch (none before the first).
+pub(crate) fn last_render_size() -> Option<[u32; 2]> {
+    let [w, h] = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    (w != 0 && h != 0).then_some([w, h])
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -2092,8 +2098,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::rr::fell_back(found.as_ref().err().copied());
             found.ok()
         } else {
-            // Not asked for (any more): its feature goes.
+            // Not asked for (any more): its feature goes, and so do the textures of its hit distance.
             drop(ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take());
+            crate::rr::hit::idle();
             None
         };
         // The feature for these sizes, made on this list if it is not yet.
@@ -2137,7 +2144,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
         // The guides decoded for the frame, where the feature is there.
         let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, camera))| {
-            match crate::rr::record(list, targets, albedo_srgb, render, &camera) {
+            // The reflections' hit distance of this frame, with `LEONIDA_RR_HIT_DISTANCE` and where
+            // the title's reflection resolve left one (`crate::rr::hit`): a frame without goes
+            // on without, as ray reconstruction does.
+            // SAFETY: the host texture of the title's depth, alive while the title's resource is,
+            // through this call.
+            let depth_view = unsafe { ID3D12Resource::from_raw_borrowed(&depth) };
+            let hit = crate::rr::hit::for_dispatch(
+                depth_view,
+                render,
+                [read(desc, 0x19C), read(desc, 0x1A0)],
+                ctx.flags & FFX_DEPTH_INVERTED != 0,
+            );
+            match crate::rr::record(list, targets, albedo_srgb, render, &camera, hit) {
                 Ok(outputs) => Some((feature, outputs, camera)),
                 Err(why) => {
                     crate::rr::broke(why, "");
@@ -2170,7 +2189,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let title_reset = reset;
         // One evaluation of `feature`, with ray reconstruction's guides and
         // camera where they are given.
-        let evaluate = |feature: &Feature, guides: Option<(&crate::rr::Outputs, &[[[f32; 4]; 4]; 2])>| {
+        let evaluate = |feature: &Feature, guides: Option<(&crate::rr::Decoded, &[[[f32; 4]; 4]; 2])>| {
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             let _held = lock();
             if feature.history.skipped(dispatch) && !title_reset {
@@ -2202,6 +2221,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
                 map.set_pointer(c"WorldToViewMatrix", kept[0].as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", kept[1].as_ptr().cast());
+                if crate::rr::hit::armed() {
+                    // Null where this frame has none: the feature's parameters keep what an
+                    // earlier evaluation set.
+                    map.set_resource(
+                        c"DLSSD.SpecularHitDistance",
+                        outputs.hit.as_ref().map_or(std::ptr::null_mut(), crate::rr::hit::Used::as_raw),
+                    );
+                }
             }
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
@@ -2230,15 +2257,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             (result, reset)
         };
         let (mut feature, mut result, mut reset) = {
-            let guides = rr.as_ref().map(|(_, outputs, camera)| (&**outputs, camera));
+            let guides = rr.as_ref().map(|(_, outputs, camera)| (outputs, camera));
             let (result, reset) = evaluate(&feature, guides);
             (feature, result, reset)
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
-        if rr.is_some() {
+        if let Some((_, decoded, _)) = &rr {
             if succeeded(result) {
                 crate::rr::evaluated();
+                crate::rr::hit::evaluated(decoded.hit.as_ref());
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();
