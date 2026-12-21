@@ -1228,6 +1228,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
       'neural_structure',
       'neural_skin',
       'neural_style',
+      'neural_level',
     ]
     const placed = unplacedDefinitions([...definitions, ...keys.map((key) => def(key, ['off', 'on']))]).map(
       (d) => d.key,
