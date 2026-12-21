@@ -300,6 +300,37 @@ pub(super) fn run(s: &mut State, row: Row) {
     };
 }
 
+/// The session as the tab's rows would, for a test that has no keyboard (the game actions' `online`): `host`
+/// (a room code), `host:<port>` (by this PC's address), `join:<code or address>`, `leave`, `status`. With the
+/// tab's own name and its choice about the router's port. The session in one line, then what was said last.
+pub fn asked(what: &str) -> Result<String, String> {
+    let path = super::state()
+        .as_ref()
+        .map(|s| s.path.clone())
+        .ok_or("the settings menu is not there")?;
+    let c = config(&path);
+    let ask = match what.split_once(':') {
+        None if what == "status" => None,
+        None if what == "leave" => {
+            online::leave();
+            None
+        }
+        None if what == "host" => Some(Ask::HostCode),
+        Some(("host", port)) => Some(Ask::HostDirect(
+            port.parse().map_err(|_| format!("{port} is not a port"))?,
+        )),
+        Some(("join", to)) => Some(Ask::Join(
+            online::join_text(to).ok_or_else(|| t("online.err.join_text").to_owned())?,
+        )),
+        _ => return Err(format!("{what}: not host, host:<port>, join:<code or address>, leave or status")),
+    };
+    if let Some(ask) = ask {
+        online::allow_port_mapping(c.open_port);
+        online::go(&path, ask, &c.name)?;
+    }
+    Ok(format!("{} | {}", online::status(), online::note()))
+}
+
 /// The text typed on `row`, taken with Enter.
 fn take(s: &mut State, row: Row, text: &str) {
     s.menu.note = match row {

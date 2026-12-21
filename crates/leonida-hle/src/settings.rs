@@ -25,6 +25,7 @@ mod file;
 mod look;
 mod menu;
 mod online;
+pub use online::asked as online_asked;
 pub mod recommend;
 mod share;
 
