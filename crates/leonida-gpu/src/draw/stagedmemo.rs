@@ -45,6 +45,10 @@ impl StagedMemoEntry {
     }
 }
 
+/// How many entries [`StagedMemo::ahead`] looks ahead: the look of three takes
+/// about as long as memory does to answer.
+const AHEAD: usize = 3;
+
 /// What an answer stands under: the view heap, the host list, the state's
 /// live serial, the count of staged slots moved (`stage::moved`), and what
 /// [`told`] gives.
@@ -121,6 +125,23 @@ impl StagedMemo {
     #[inline]
     pub(super) fn index(key: u64) -> usize {
         (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
+    }
+
+    /// While a table's list is built from its `records`, at the `i`th: asks the
+    /// processor for what the one [`AHEAD`] further on is looked up in, its place
+    /// here and its entry in the table of all views. By the record read
+    /// already; nothing else is read, and nothing changes. (After a GPL-3.0
+    /// port, see docs/credits.md.)
+    #[inline]
+    pub(super) fn ahead(&self, records: &[[u64; 4]], i: usize) {
+        let Some(r) = records.get(i + AHEAD).and_then(|&words| crate::descriptor::staged_from_words(words)) else { return };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(entry) = self.entries.get(Self::index(Self::key(&r))) {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // SAFETY: a hint, which never faults, of an element of the memo.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+        }
+        crate::descriptor::stage::prefetch(&r);
     }
 
     #[inline]
@@ -248,6 +269,68 @@ mod tests {
         };
         assert_eq!(kept(4), crate::perf_flags::tables_kept_streaming());
         assert!(!kept(5), "a slot moved");
+    }
+
+    /// A record of table entry `i`, as the title's slots hold it.
+    fn record_of(i: u32) -> [u64; 4] {
+        let words = [crate::descriptor::VIEW_TAG, i, 5, 0, 0, 0, 0, 0];
+        // SAFETY: eight u32s and four u64s have identical size and validity.
+        unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(words) }
+    }
+
+    #[test]
+    fn looking_ahead_changes_nothing_and_stops_at_the_end() {
+        let records = [[0; 4], record_of(3), record_of(u32::MAX), [u64::MAX; 4], record_of(3)];
+        for on in [true, false] {
+            let mut memo = StagedMemo::with(on);
+            memo.insert(5 << 32 | 3, 12, false);
+            let before: Vec<(u64, u32, u16)> = memo.entries.iter().map(|e| (e.key, e.slot, e.epoch)).collect();
+            for len in 0..=records.len() {
+                (0..=len).for_each(|i| memo.ahead(&records[..len], i));
+            }
+            assert!(memo.entries.iter().map(|e| (e.key, e.slot, e.epoch)).eq(before));
+        }
+    }
+
+    /// The looks of a table's entries among as many views as a driving scene has.
+    /// `cargo test --release -p leonida-gpu --lib bench_looking_ahead -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_looking_ahead() {
+        const VIEWS: u32 = 80_000;
+        const TABLE: usize = 19;
+        const TABLES: usize = 8_000;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 8) as u32
+        };
+        crate::descriptor::stage::make_pages(VIEWS);
+        let tables: Vec<Vec<[u64; 4]>> = (0..TABLES).map(|_| (0..TABLE).map(|_| record_of(next() % VIEWS)).collect()).collect();
+        let memo = StagedMemo::with(true);
+        for ahead in [false, true, false, true] {
+            let mut best = f64::MAX;
+            for _ in 0..30 {
+                let began = std::time::Instant::now();
+                let mut found = 0;
+                for records in &tables {
+                    for (i, &words) in records.iter().enumerate() {
+                        if ahead {
+                            memo.ahead(records, i);
+                        }
+                        let r = crate::descriptor::staged_from_words(words).unwrap();
+                        let key = StagedMemo::key(&r);
+                        found += u32::from(memo.entries[StagedMemo::index(key)].key == key);
+                        found += u32::from(crate::descriptor::stage::quick(&r).is_some());
+                    }
+                }
+                std::hint::black_box(found);
+                best = best.min(began.elapsed().as_nanos() as f64 / TABLES as f64);
+            }
+            println!("looking ahead {ahead}: {best:.0} ns for a table of {TABLE} entries");
+        }
     }
 
     #[test]

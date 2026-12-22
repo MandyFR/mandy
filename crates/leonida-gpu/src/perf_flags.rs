@@ -1184,6 +1184,15 @@ pub(crate) fn tables_kept_streaming() -> bool {
     env_default_on(&ON, "LEONIDA_TABLES_KEPT_STREAMING", "what a list keeps of its tables by record lasts through the title's streaming")
 }
 
+/// Whether a table's list that is built asks the processor for what the
+/// entries ahead will be looked up in (`crate::draw` `StagedMemo::ahead`; on by
+/// default, `0` turns it off).
+#[inline]
+pub(crate) fn stand_prefetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STAND_PREFETCH", "the staged views of a table's next entries are fetched ahead")
+}
+
 /// Whether a list keeps the staged slots its tables' records named, by record
 /// (`crate::draw::stagedmemo`; on by default, `0` turns it off), not looked up
 /// at every entry. Ported from a GPL-3.0 port (see docs/credits.md).
@@ -1414,7 +1423,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 53] = [
+        let flags: [(&str, fn() -> bool); 54] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1461,6 +1470,7 @@ mod tests {
             ("LEONIDA_TABLE_READ_BATCH", super::table_read_batch),
             ("LEONIDA_STAGED_MEMO", super::staged_memo),
             ("LEONIDA_TABLES_KEPT_STREAMING", super::tables_kept_streaming),
+            ("LEONIDA_STAND_PREFETCH", super::stand_prefetch),
             ("LEONIDA_TABLE_RAW_CACHE", super::table_raw_cache),
             ("LEONIDA_RAW_VIEW_HOLD", super::raw_view_hold),
             ("LEONIDA_ENTRY_BUSY_DIRECT", super::entry_busy_direct),

@@ -7324,7 +7324,11 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            let prefetches = read && staged_here && crate::perf_flags::stand_prefetch();
             for i in 0..built.entries.len() {
+                if prefetches {
+                    self.staged_memo.ahead(&records, i);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;

@@ -594,7 +594,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
