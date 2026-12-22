@@ -10,9 +10,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use leonida_menu::font::Face;
 use leonida_menu::model::Value as MenuValue;
 use leonida_menu::mods::{MAX_ITEMS, MAX_OPTIONS, MAX_PAGES, ModKind};
-use leonida_menu::overlay::{Cmd, DEFAULT_SIZE, MAX_COMMANDS};
+use leonida_menu::overlay::{Align, Base, Cmd, DEFAULT_SIZE, Label, MAX_COMMANDS};
+use leonida_menu::vector::{Ink, Line, Move, PathBuilder, Pen, Shape};
 use mlua::prelude::LuaChunkMode as ChunkMode;
 use mlua::{Function, IntoLua, Lua, LuaString, MultiValue, Result, Table, Value, Variadic};
 
@@ -170,6 +172,108 @@ fn colour(value: &Value, default: [u8; 4]) -> Result<[u8; 4]> {
     }
 }
 
+/// The most colours of a gradient.
+const MAX_STOPS: usize = 32;
+/// The longest path, in characters.
+const MAX_PATH: usize = 8192;
+
+/// What a shape is painted with: a colour, or a gradient between the colours of its `stops` (`{{0, colour}, {1,
+/// colour}}`) along `linear = {x0, y0, x1, y1}`, from circle to circle of `radial = {cx, cy, r0, r1}`, or around
+/// `conic = {cx, cy, angle}`.
+fn ink(value: &Value, default: [u8; 4]) -> Result<Ink> {
+    let Value::Table(t) = value else {
+        return Ok(Ink::Flat(colour(value, default)?));
+    };
+    for (name, count) in [("linear", 4), ("radial", 4), ("conic", 3)] {
+        let Some(at) = t.get::<Option<Vec<f32>>>(name)? else { continue };
+        if at.len() != count {
+            return Err(err(format!("a {name} gradient has {count} numbers")));
+        }
+        let mut stops = Vec::new();
+        for stop in t.get::<Option<Vec<Table>>>("stops")?.unwrap_or_default() {
+            stops.push((stop.get::<f32>(1)?, colour(&stop.get::<Value>(2)?, default)?));
+        }
+        if stops.is_empty() || stops.len() > MAX_STOPS {
+            return Err(err(format!("a gradient has 1 to {MAX_STOPS} stops ({{0, colour}}, {{1, colour}})")));
+        }
+        return Ok(match name {
+            "linear" => Ink::Linear { from: (at[0], at[1]), to: (at[2], at[3]), stops },
+            "radial" => Ink::Radial { centre: (at[0], at[1]), inner: at[2], outer: at[3], stops },
+            _ => Ink::Conic { centre: (at[0], at[1]), from: at[2], stops },
+        });
+    }
+    Ok(Ink::Flat(colour(value, default)?))
+}
+
+/// The options of a shape: its line's ends and its blur.
+fn finish(opts: Option<&Table>) -> Result<(bool, f32)> {
+    let Some(o) = opts else { return Ok((false, 0.0)) };
+    let round = match o.get::<Option<String>>("cap")?.as_deref() {
+        None | Some("butt") => false,
+        Some("round") => true,
+        Some(other) => return Err(err(format!("a cap is \"butt\" or \"round\", not `{other}`"))),
+    };
+    Ok((round, o.get::<Option<f32>>("blur")?.unwrap_or(0.0)))
+}
+
+/// Points of all the shapes of one picture at most; the shapes past it are dropped, as the commands past theirs are.
+const MOST_POINTS: usize = 65_536;
+
+fn push(shared: &Rc_<Shared>, cmd: Cmd) {
+    let mut s = shared.borrow_mut();
+    if s.draw.is_empty() {
+        s.points = 0;
+    }
+    if let Cmd::Shape(shape) = &cmd {
+        let more: usize = shape.lines.iter().map(|l| l.points.len()).sum();
+        if s.points + more > MOST_POINTS {
+            return;
+        }
+        s.points += more;
+    }
+    if s.draw.len() < MAX_COMMANDS {
+        s.draw.push(cmd);
+    }
+}
+
+/// A line of the overlay, stroked.
+fn stroke(shared: &Rc_<Shared>, lines: Vec<Line>, width: Option<f32>, colour: &Value, opts: Option<&Table>) -> Result<()> {
+    let (round, blur) = finish(opts)?;
+    let pen = Some(Pen { width: width.unwrap_or(1.0), round });
+    push(shared, Cmd::Shape(Shape { lines, pen, ink: ink(colour, [255; 4])?, blur }));
+    Ok(())
+}
+
+/// How a text is set, when its options say more than its size and its colour.
+fn set(o: &Table) -> Result<Option<(Face, Align, Base, bool)>> {
+    let (font, align) = (o.get::<Option<String>>("font")?, o.get::<Option<String>>("align")?);
+    let (base, even) = (o.get::<Option<String>>("base")?, o.get::<Option<bool>>("even")?);
+    if font.is_none() && align.is_none() && base.is_none() && even.is_none() {
+        return Ok(None);
+    }
+    let face = match font.as_deref() {
+        None | Some("body") => Face::Body,
+        Some("bold") => Face::Bold,
+        Some("mono") => Face::Mono,
+        Some("light") => Face::Light,
+        Some("digital") => Face::Digital,
+        Some(other) => return Err(err(format!("no font `{other}`: body, bold, mono, light or digital"))),
+    };
+    let align = match align.as_deref() {
+        None | Some("left") => Align::Left,
+        Some("center" | "centre") => Align::Centre,
+        Some("right") => Align::Right,
+        Some(other) => return Err(err(format!("no align `{other}`: left, center or right"))),
+    };
+    let base = match base.as_deref() {
+        None | Some("top") => Base::Top,
+        Some("line") => Base::Line,
+        Some("middle") => Base::Middle,
+        Some(other) => return Err(err(format!("no base `{other}`: top, line or middle"))),
+    };
+    Ok(Some((face, align, base, even.unwrap_or(false))))
+}
+
 /// One value: what a call that worked returns (no trailing nil).
 fn one(lua: &Lua, value: impl IntoLua) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([value.into_lua(lua)?]))
@@ -292,7 +396,9 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
         lua.create_function(
             move |_, (x, y, text, opts): (f64, f64, LuaString, Option<Table>)| {
                 let (mut size, mut colour_v) = (DEFAULT_SIZE as f64, Value::Nil);
+                let mut how = None;
                 if let Some(o) = opts {
+                    how = set(&o)?;
                     if let Some(v) = o.get::<Option<f64>>("size")? {
                         size = v;
                     }
@@ -302,16 +408,14 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
                     }
                 }
                 let colour = colour(&colour_v, [255, 255, 255, 255])?;
-                let mut s = s.borrow_mut();
-                if s.draw.len() < MAX_COMMANDS {
-                    s.draw.push(Cmd::Text {
-                        x: x as f32,
-                        y: y as f32,
-                        text: text.to_string_lossy().chars().take(300).collect(),
-                        size: size as f32,
-                        colour,
-                    });
-                }
+                let (x, y, size) = (x as f32, y as f32, size as f32);
+                let text = text.to_string_lossy().chars().take(300).collect();
+                push(&s, match how {
+                    None => Cmd::Text { x, y, text, size, colour },
+                    Some((face, align, base, even)) => {
+                        Cmd::Label(Label { x, y, text, size, colour, face, align, base, even })
+                    }
+                });
                 Ok(())
             },
         )?,
@@ -330,6 +434,68 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
                     h: h as f32,
                     colour,
                 });
+            }
+            Ok(())
+        })?,
+    )?;
+    let s = shared.clone();
+    t.set(
+        "line",
+        lua.create_function(
+            move |_, (x0, y0, x1, y1, width, colour, opts): (f32, f32, f32, f32, Option<f32>, Value, Option<Table>)| {
+                let points = vec![(x0, y0), (x1, y1)];
+                stroke(&s, vec![Line { points, closed: false }], width, &colour, opts.as_ref())
+            },
+        )?,
+    )?;
+    let s = shared.clone();
+    t.set(
+        "arc",
+        lua.create_function(
+            move |_, (x, y, r, from, to, width, colour, opts): (f32, f32, f32, f32, f32, Option<f32>, Value, Option<Table>)| {
+                let mut path = PathBuilder::default();
+                path.arc((x, y), r, from, to);
+                stroke(&s, path.finish().map_err(err)?, width, &colour, opts.as_ref())
+            },
+        )?,
+    )?;
+    let s = shared.clone();
+    t.set(
+        "disc",
+        lua.create_function(move |_, (x, y, r, colour, opts): (f32, f32, f32, Value, Option<Table>)| {
+            let mut path = PathBuilder::default();
+            path.arc((x, y), r, 0.0, std::f32::consts::TAU);
+            let (_, blur) = finish(opts.as_ref())?;
+            let lines = path.finish().map_err(err)?;
+            push(&s, Cmd::Shape(Shape { lines, pen: None, ink: ink(&colour, [255; 4])?, blur }));
+            Ok(())
+        })?,
+    )?;
+    let s = shared.clone();
+    t.set(
+        "path",
+        lua.create_function(move |_, (d, o): (LuaString, Table)| {
+            let d = d.to_str()?;
+            if d.len() > MAX_PATH {
+                return Err(err(format!("a path is at most {MAX_PATH} characters")));
+            }
+            let number = |name: &str, default: f32| Ok::<_, mlua::Error>(o.get::<Option<f32>>(name)?.unwrap_or(default));
+            let by = Move { x: number("x", 0.0)?, y: number("y", 0.0)?, scale: number("scale", 1.0)?, turn: number("rotate", 0.0)? };
+            let lines = PathBuilder::new(by).read(&d).map_err(err)?;
+            let (round, blur) = finish(Some(&o))?;
+            // A mirrored path (a scale below 0) keeps its width.
+            let size = by.scale.abs();
+            let blur = blur * size;
+            // Filled unless only a stroke is asked for; the stroke over it.
+            let (fill, line) = (o.get::<Value>("fill")?, o.get::<Value>("stroke")?);
+            let stroked = !matches!(line, Value::Nil);
+            if !stroked || !matches!(fill, Value::Nil) {
+                let ink = ink(&fill, [255; 4])?.moved(&by);
+                push(&s, Cmd::Shape(Shape { lines: lines.clone(), pen: None, ink, blur }));
+            }
+            if stroked {
+                let pen = Some(Pen { width: number("width", 1.0)? * size, round });
+                push(&s, Cmd::Shape(Shape { lines, pen, ink: ink(&line, [255; 4])?.moved(&by), blur }));
             }
             Ok(())
         })?,

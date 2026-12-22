@@ -20540,7 +20540,7 @@ impl Host {
         leonida_lua::tick();
         // The trainer menu (F4): its picture handed to the overlay when it
         // changed, before leonida's frame generation may take the present.
-        crate::overlay::trainer::present(height);
+        crate::overlay::trainer::present(width, height);
         // Leonida: for the A/B phase lines, when each frame is handed over to be shown (before
         // frame generation's present and ours alike).
         #[cfg(feature = "diagnostics")]

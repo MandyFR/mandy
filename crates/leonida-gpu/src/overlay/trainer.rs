@@ -37,12 +37,13 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// For each present of an output `height` lines high: starts the menu's
+/// For each present of an output `width` by `height`: starts the menu's
 /// thread the first time the settings' `trainer` option is on (one load
 /// while it is off), and shows, moves or hides its picture. What the Lua
 /// mods draw is shown whether the trainer is on or not ([`mods`]).
-pub(crate) fn present(height: u32) {
+pub(crate) fn present(width: u32, height: u32) {
     leonida_menu::start();
+    leonida_menu::overlay::set_width(width);
     mods();
     let Some(frame) = leonida_menu::frame(height) else {
         if SHOWN.swap(0, Ordering::Relaxed) != 0 {

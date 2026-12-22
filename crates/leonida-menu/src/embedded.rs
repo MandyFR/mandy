@@ -5,7 +5,7 @@
 //! `ab_glyph` (Apache-2.0); a variable face is drawn at the two weights below, a static one at its own weight.
 //!
 //! The characters the face lacks (another script, a sign) and the faces it is not used for ([`Face::Script`],
-//! [`Face::Mono`], [`Face::Icons`]) come from the fallback source (the system's fonts on Windows, the dot font
+//! [`Face::Mono`], [`Face::Icons`]...) come from the fallback source (the system's fonts on Windows, the dot font
 //! elsewhere). With no face built in ([`FACE_FILE`] is `None`), everything is the fallback's.
 
 use std::sync::OnceLock;
@@ -76,7 +76,7 @@ impl<F: FontSource> Embedded<F> {
         match face {
             Face::Body => Some(&faces.body),
             Face::Bold => Some(&faces.bold),
-            Face::Script | Face::Mono | Face::Icons => None,
+            Face::Script | Face::Mono | Face::Icons | Face::Light | Face::Digital => None,
         }
     }
 }
