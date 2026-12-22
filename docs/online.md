@@ -81,7 +81,8 @@ off). No name shows over the pause menu or the map.
 - **Logs.** The default log has no chat, no player's name and no address of a player; only a diagnostics build
   asked for the engine's debug lines (`LEONIDA_LOG=info,leonida_coop=debug`) has the names. For a player's
   character or vehicle that blinks or goes, `LEONIDA_LOG=info,leonida_coop::proxy=debug` in the same build says each
-  time one is made, taken away, put back in place or shown again, and why, with no name and no address.
+  time one is made, taken away, put back in place or shown again, and why, with no name and no address. It also says
+  when a character stays more than 1.5 m over or under where its player is for half a second, and why as far as known.
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save

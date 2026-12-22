@@ -63,6 +63,50 @@ enum Doing {
     Aim { trigger: bool },
     Drive,
     Fly,
+    Jump,
+}
+
+/// How long the round of heights is; it starts again after that.
+pub const HEIGHTS_SECONDS: f32 = 19.0;
+/// The step up made at once.
+pub const HEIGHTS_STEP: f32 = 3.0;
+const SLOPE_SPEED: f32 = 1.5;
+const JUMP_SPEED: f32 = 4.6;
+const GRAVITY: f32 = 9.81;
+
+/// One moment of the round of heights.
+#[derive(Clone, Copy)]
+struct Moment {
+    height: f32,
+    rising: f32,
+    doing: Doing,
+    /// The player's packets are lost.
+    silent: bool,
+}
+
+/// What the player does `t` seconds into the scenario `hauteur`: up and down a slope at a run, a
+/// jump, a drive, 3 m up at once and down again, then a jump cut off for a second near its top.
+fn heights(t: f32) -> Moment {
+    let t = t % HEIGHTS_SECONDS;
+    let at = |height, rising, doing| Moment { height, rising, doing, silent: false };
+    let jump = |since: f32| {
+        let height = JUMP_SPEED * since - GRAVITY / 2.0 * since * since;
+        (height >= 0.0).then(|| at(height, JUMP_SPEED - GRAVITY * since, Doing::Jump))
+    };
+    let flat = at(0.0, 0.0, Doing::Walk);
+    match t {
+        1.0..3.0 => at((t - 1.0) * SLOPE_SPEED, SLOPE_SPEED, Doing::Run),
+        3.0..5.0 => at((5.0 - t) * SLOPE_SPEED, -SLOPE_SPEED, Doing::Run),
+        5.5..7.0 => jump(t - 5.5).unwrap_or(flat),
+        7.0..10.0 => at(0.0, 0.0, Doing::Drive),
+        11.0..13.0 => at(HEIGHTS_STEP, 0.0, Doing::Walk),
+        13.0..15.0 => at((15.0 - t) * HEIGHTS_STEP / 2.0, -HEIGHTS_STEP / 2.0, Doing::Walk),
+        16.0..17.3 => Moment {
+            silent: t >= 16.3,
+            ..jump(t - 16.0).unwrap_or(flat)
+        },
+        _ => flat,
+    }
 }
 
 /// Where the helicopter is `t` seconds into a run of `seconds`: its distance to the host over the
@@ -294,6 +338,7 @@ impl Player {
 
     fn doing(&self, t: f32) -> Doing {
         match self.scenario {
+            Scenario::Heights => heights(t).doing,
             Scenario::Aim => Doing::Aim {
                 trigger: t % SHOT_EVERY >= SHOT_EVERY - TRIGGER_HELD,
             },
@@ -353,6 +398,7 @@ impl Player {
         (self.radius, self.height) = match self.scenario {
             Scenario::Drive => (RADIUS_WITH_CAR, 0.0),
             Scenario::Fly => flight(t, self.seconds),
+            Scenario::Heights => (RADIUS_WITH_CAR, heights(t).height),
             _ => (RADIUS_ON_FOOT, 0.0),
         };
         let mut doing = doing;
@@ -371,6 +417,11 @@ impl Player {
         }
         let state = self.state(doing, host_model, t, dt, now);
         self.pos = Some(state.pos);
+        if self.scenario == Scenario::Heights && heights(t).silent {
+            // As if the network had no packet at all: the next one follows the last.
+            self.seq = self.seq.wrapping_sub(1);
+            return;
+        }
         self.send(&state.encode());
 
         if doing == (Doing::Aim { trigger: true }) && self.shots <= (t / SHOT_EVERY) as u32 {
@@ -415,7 +466,7 @@ impl Player {
         }
         let speed = match doing {
             Doing::Walk => WALK_SPEED,
-            Doing::Run => RUN_SPEED,
+            Doing::Run | Doing::Jump => RUN_SPEED,
             Doing::Drive => CAR_SPEED,
             Doing::Fly => HELICOPTER_SPEED,
             Doing::Aim { .. } => 0.0,
@@ -457,6 +508,12 @@ impl Player {
                 v
             }
         });
+        // The title gives a character's speed, which a step up made at once has none of.
+        let vel = if self.scenario == Scenario::Heights {
+            [vel[0], vel[1], heights(t).rising]
+        } else {
+            vel
+        };
         let speed = vel[0].hypot(vel[1]);
         let was_heading = self.heading;
         // The title's headings: 0 looks along +Y and they grow counter-clockwise.
@@ -478,6 +535,7 @@ impl Player {
         match doing {
             Doing::Walk => s.action_flags = ACT_WALK,
             Doing::Run => s.action_flags = ACT_RUN,
+            Doing::Jump => s.action_flags = ACT_RUN | ACT_JUMP,
             Doing::Aim { trigger } => {
                 s.weapon_hash = PISTOL;
                 s.action_flags = ACT_AIM;
@@ -573,6 +631,31 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_round_of_heights_moves_as_it_says() {
+        let step = 0.001;
+        let mut was = heights(0.0);
+        let (mut jumps, mut steps, mut silent) = (0, 0, 0.0);
+        for i in 1..=(HEIGHTS_SECONDS / step) as u32 {
+            let now = heights(i as f32 * step);
+            let rise = now.height - was.height;
+            if rise.abs() > 0.5 {
+                steps += 1;
+                assert!((rise - HEIGHTS_STEP).abs() < 0.01, "{rise} m at once");
+            } else {
+                let said = was.rising * step;
+                assert!((rise - said).abs() < 0.01, "{rise} m, {said} said");
+            }
+            jumps += u32::from(now.doing == Doing::Jump && was.doing != Doing::Jump);
+            silent += if now.silent { step } else { 0.0 };
+            assert!(now.doing != Doing::Drive || now.height == 0.0);
+            was = now;
+        }
+        assert_eq!((jumps, steps), (2, 1));
+        assert!((silent - 1.0).abs() < 0.01, "{silent} s without a packet");
+        assert!(heights(16.31).height > 0.9, "cut off near the top of the jump");
+    }
 
     #[test]
     fn the_flight_goes_past_the_far_limit_and_comes_back_without_a_jump() {

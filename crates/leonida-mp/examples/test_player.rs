@@ -49,6 +49,9 @@ Faux joueur de test pour le multijoueur.
                                  260 m, revient et se pose (60 s au moins pour tout voir)
                       course     marche, puis fait la course que l'hôte lance (F1 > En ligne >
                                  Course) : en voiture, tout droit, et dit quand il arrive
+                      hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
+                                 3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
+                                 un tour de 19 s, recommencé
                       chat       envoie un message
                       muet       rejoint l'hôte puis n'envoie plus rien
                       coupure    disparaît à la fin sans prévenir
@@ -64,6 +67,7 @@ pub enum Scenario {
     Drive,
     Fly,
     Race,
+    Heights,
     Chat,
     Mute,
     Vanish,
@@ -77,6 +81,7 @@ impl Scenario {
             "vehicule" => Self::Drive,
             "helico" => Self::Fly,
             "course" => Self::Race,
+            "hauteur" => Self::Heights,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
             "coupure" => Self::Vanish,
@@ -344,6 +349,7 @@ mod tests {
         assert_eq!(c.scenario, Scenario::Drive);
         assert_eq!(Scenario::parse("helico"), Some(Scenario::Fly));
         assert_eq!(Scenario::parse("course"), Some(Scenario::Race));
+        assert_eq!(Scenario::parse("hauteur"), Some(Scenario::Heights));
         for no in [
             "",
             "--name Bob",

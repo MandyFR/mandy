@@ -114,8 +114,8 @@ fn hud_view_of(rt: &CoopRuntime, now_ms: u64) -> HudView {
         .iter()
         .map(|p| {
             let at = p.effective_visual_pos(now_ms);
-            // The heights the engine puts its own marks at.
-            let lift = if p.in_vehicle { 1.45 } else { 1.15 };
+            // Just over the head, or over the roof of the vehicle.
+            let lift = if p.in_vehicle { 1.25 } else { 0.92 };
             HudPlayer {
                 id: p.peer_id,
                 name: p.name.clone(),

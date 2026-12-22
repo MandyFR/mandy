@@ -13,10 +13,11 @@ written through `view_heap_layout.hlsli` (below). Some of them are kept but not 
 
 - **Retired** (`crates/leonida-gpu/src/retired_shaders.rs`): found to break the picture. The loader also skips their
   files by name in any folder, so an older package's copy is not taken.
-- **Promoted bindings** (a `.cbvs`, `.srvs`, `.tsrvs` or `.tuavs` beside the source): root views at `b/t128+ space1`
-  and one-dword table views in `space2`, a binding scheme of another port's translator and host that this layer does
-  not have. Every host here would refuse them at their first use, so the build leaves them out. The declarations stay
-  for a port of that scheme.
+
+Some have **promoted bindings** (a `.cbvs`, `.srvs`, `.tsrvs` or `.tuavs` beside the source): root views at
+`b/t128+ space1` and one-descriptor table views in `space2`, bound at each draw or dispatch
+(`shader_replace::Promoted`). The last number of a `.srvs` line is the bytes the program reads at most: no more are
+brought up to date for it, so a source that reads further needs a larger one.
 
 The seven programs of the local shadow atlas (`002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`,
 `96ccb14ef981fd85`, `b1eb5db361c10621`, `c07823591d4c66c0`, `dbdbf36298727135`) write and read the atlas byte as the

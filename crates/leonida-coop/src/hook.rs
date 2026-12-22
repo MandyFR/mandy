@@ -31246,6 +31246,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     if let Ok(mut jp) = COOP_PEER_JUMP_STATE.lock() {
         jp.clear();
     }
+    clear_height_state();
     if let Ok(mut sd) = COOP_LOCAL_STANCE_DEBOUNCE.lock() {
         *sd = (0, 0, 0);
     }
@@ -35790,11 +35791,12 @@ pub(crate) fn compute_pvp_hit_knockback_vel(
 }
 
 /// Pure remote jump-arc predicate (`GH #101`): stays active across the entire airborne jump arc
-/// (`ACT_JUMP` or upward vertical velocity `> 1.2 m/s`) so `task_go_straight_to_coord` never
-/// cancels mid-air leap frames.
+/// (`ACT_JUMP`) so `task_go_straight_to_coord` never cancels mid-air leap frames.
+/// Leonida: the flag alone. A climb above 1.2 m/s counted too, which is a run up a 14 degree street:
+/// the character leapt all the way up.
 #[inline]
-pub(crate) fn is_coop_remote_jumping(action_flags: u16, vel_z: f32) -> bool {
-    (action_flags & crate::coop::ACT_JUMP) != 0 || (vel_z.is_finite() && vel_z > 1.2)
+pub(crate) fn is_coop_remote_jumping(action_flags: u16, _vel_z: f32) -> bool {
+    (action_flags & crate::coop::ACT_JUMP) != 0
 }
 
 /// Pure `IS_PED_JUMPING` / vault detector from `slot25_comp` config (`+0xe40`) & reset (`+0xe58`)
@@ -35872,21 +35874,16 @@ pub(crate) fn compute_coop_swim_catchup_vel(
 
 /// Reads `slot25_comp` jump/vault flags (`+0xe40` & `+0xe58`) cleanly for local `ACT_JUMP` sync.
 fn read_ped_jump_or_vault_active(base: u64, rvas: &RvaTable, ped_ptr: u64, vel_z: f32) -> bool {
-    if ped_ptr > 0x10000
-        && rvas.fn_get_ped_slot25_comp != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((ped_ptr + rvas.ped_entity_id) as usize)
-        && ent_id != 0
-    {
-        let get_s25: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_slot25_comp) as usize) };
-        let s25 = get_s25(ent_id);
-        if s25 > 0x10000 {
-            let cfg_w0 = trainer::safe_read::<u64>((s25 + 0xe40) as usize).unwrap_or(0);
-            let rst_w0 = trainer::safe_read::<u64>((s25 + 0xe58) as usize).unwrap_or(0);
-            return is_local_ped_jumping_from_slot25_words(cfg_w0, rst_w0, vel_z);
-        }
+    says_jump(read_ped_slot25_words(base, rvas, ped_ptr), vel_z)
+}
+
+/// Leonida: the title's own flags when they can be read; how fast the character rises only when they
+/// cannot. Asked together, whoever ran up a stair or stood in a lift was sent as jumping.
+fn says_jump(title_flags: Option<(u64, u64)>, vel_z: f32) -> bool {
+    match title_flags {
+        Some((config, reset)) => is_local_ped_jumping_from_slot25_words(config, reset, 0.0),
+        None => is_local_ped_jumping_from_slot25_words(0, 0, vel_z),
     }
-    vel_z.is_finite() && vel_z > 1.6
 }
 
 /// Pure quantized move-blend classifier aligned with the engine's exact discrete gait thresholds
@@ -36960,9 +36957,6 @@ fn move_coop_vehicle_with_correction(
             dt_s,
         );
     };
-    let drift_sq = (eval.pos[0] - cur_pos[0]).powi(2)
-        + (eval.pos[1] - cur_pos[1]).powi(2)
-        + (eval.pos[2] - cur_pos[2]).powi(2);
     let yaw_err_deg = compute_horizontal_yaw_error_deg(cur_fwd, fwd_v);
     let cur_ang_vel = read_entity_ang_vel_native(base, rvas, veh_ptr).unwrap_or([0.0; 3]);
     let (ang_err_rad, mut pd_ang_vel) = compute_pd_ang_vel_world(
@@ -36975,6 +36969,26 @@ fn move_coop_vehicle_with_correction(
     let has_native_ang_vel =
         rvas.fn_get_phys_sync_comp != 0 && (rvas.fn_phys_comp_set_vel_and_ang_vel != 0 || rvas.fn_phys_comp_set_ang_vel != 0);
     let cur_vel = read_entity_velocity_direct(base, rvas, veh_ptr).unwrap_or(eval.vel);
+    // Leonida: the height is this PC's own where its player's says nothing of here.
+    let own_height = vehicle_keeps_own_height(
+        read_vehicle_type(veh_ptr, rvas),
+        eval.pos[2] - cur_pos[2],
+        eval.extrapolated_ms,
+    );
+    let own_eval;
+    let eval = if own_height {
+        own_eval = crate::coop::EvaluatedPose {
+            pos: [eval.pos[0], eval.pos[1], cur_pos[2]],
+            vel: [eval.vel[0], eval.vel[1], cur_vel[2]],
+            ..*eval
+        };
+        &own_eval
+    } else {
+        eval
+    };
+    let drift_sq = (eval.pos[0] - cur_pos[0]).powi(2)
+        + (eval.pos[1] - cur_pos[1]).powi(2)
+        + (eval.pos[2] - cur_pos[2]).powi(2);
     let speed_mps = (eval.vel[0] * eval.vel[0] + eval.vel[1] * eval.vel[1] + eval.vel[2] * eval.vel[2]).sqrt();
     let max_snap_m = if is_local_passenger {
         28.0f32
@@ -37089,8 +37103,10 @@ fn move_coop_vehicle_with_correction(
                 )
             } else {
                 // Wave 8 (`#1223` companion fix): zero any residual parked coasting speed `> 0.02 m/s`!
-                if has_residual_stationary_veh_vel(cur_vel) {
-                    set_entity_velocity_native(base, rvas, veh_ptr, [0.0; 3]);
+                // Leonida: but not the way down or up of one whose height is its own.
+                let rest = [0.0, 0.0, if own_height { cur_vel[2] } else { 0.0 }];
+                if has_residual_stationary_veh_vel([cur_vel[0], cur_vel[1], cur_vel[2] - rest[2]]) {
+                    set_entity_velocity_native(base, rvas, veh_ptr, rest);
                 }
                 true
             }
@@ -39248,8 +39264,13 @@ fn drive_coop_peer_ped_locomotion(
             );
         }
     }
+    // Leonida: where the last jump began says nothing once it is over. Kept for good, it called a
+    // character in the air at every height above that place.
+    let jumping_air = jumping_air && jump_is_real(ticks_since_jump, vel[2]);
     let proxy_airborne = read_ped_jump_or_vault_active(base, rvas, ped_ptr, live_vel[2])
-        || (jump_ground_z.is_finite() && (cur_pos[2] - jump_ground_z) > 0.15);
+        || (ticks_since_jump < JUMP_STEPS
+            && jump_ground_z.is_finite()
+            && (cur_pos[2] - jump_ground_z) > 0.15);
     if rvas.fn_task_jump != 0
         && should_hold_native_jump_window(
             jumping_air,
@@ -39270,7 +39291,7 @@ fn drive_coop_peer_ped_locomotion(
         let air_vel = [
             vel[0].clamp(-12.0, 12.0),
             vel[1].clamp(-12.0, 12.0),
-            vel[2].max(3.5).min(12.0),
+            jump_arc_speed(vel[2], target_pos[2] - cur_pos[2]),
         ];
         let _ = move_coop_entity_smooth_3d(
             base,
@@ -39307,20 +39328,34 @@ fn drive_coop_peer_ped_locomotion(
         return false;
     }
 
+    // Leonida: on a ladder, or where this PC has nothing under them.
+    let climbs = (ext_action_flags & crate::coop::EXT_ACT_CLIMB) != 0 && !jumping_air;
+    if climbs || (!jumping_air && is_held_up(peer_id, tick)) {
+        hold_at_height(base, rvas, peer_id, ped_ptr, cur_pos, target_pos, target_heading, vel, dt_s);
+        return false;
+    }
+
     // `v4.2.6` + `v4.2.8` (`P2-1`) Car-Roof, Ledge & Pool-Exit Vertical Climb Sync:
     // `TASK_GO_STRAIGHT_TO_COORD` cannot step vertically onto a vehicle roof, elevated ledge, or
     // pool coping (`0.35 m` when exiting water). Clear any stuck walk task and elevate cleanly!
     let is_swimming_now = read_ped_swimming_active(base, rvas, ped_ptr)
         || (ext_action_flags & crate::coop::EXT_ACT_SWIM) != 0;
-    if !is_swimming_now
+    // Leonida: also out of the water when only the character swims. It stayed in it, under a player
+    // who stood on the pontoon or the boat, as long as it was less than 2.2 m away.
+    let out_of_water = is_swimming_now && (ext_action_flags & crate::coop::EXT_ACT_SWIM) == 0;
+    if (!is_swimming_now || out_of_water)
         && should_elevate_coop_ped_to_ledge_ex(
             horiz_dist,
             cur_pos[2],
             target_pos[2],
             jumping_air,
-            was_swimming,
+            was_swimming && !out_of_water,
         )
     {
+        // Leonida: raised onto nothing it falls and is raised again, two or three times a second.
+        if !has_floor(base, rvas, ped_ptr, target_pos) {
+            hold_up(peer_id, tick);
+        }
         let mut was_walk_active = false;
         if let Ok(mut loco) = COOP_PEER_LOCO_STATE.try_lock()
             && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == peer_id)
@@ -39427,7 +39462,10 @@ fn drive_coop_peer_ped_locomotion(
         }
         let mut swim_vel = compute_coop_swim_catchup_vel(cur_pos, target_pos, vel);
         let swim_horiz = swim_vel[0].hypot(swim_vel[1]);
-        if swim_vel[2] == 0.0 && live_vel[2].is_finite() {
+        // Leonida: at the surface the character floats on this PC's water.
+        if (swim_vel[2] == 0.0 || floats_on_own_water(target_pos[2] - cur_pos[2], vel[2]))
+            && live_vel[2].is_finite()
+        {
             swim_vel[2] = live_vel[2].clamp(-3.5, 3.5);
         }
         if dist > 0.35 || swim_horiz > 0.20 || (target_pos[2] - cur_pos[2]).abs() > 0.35 {
@@ -44069,7 +44107,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let mut pvp_proxy_peds: Vec<u64> = Vec::with_capacity(actions.peers.len().min(64));
     let mut peer_live_info: Vec<(u32, u64, u64, u64, u32, bool)> =
         Vec::with_capacity(actions.peers.len());
-    for peer in actions.peers {
+    // Leonida: the boats another player may be standing on.
+    let own_boat = if local_veh > 0x10000 {
+        if seat_idx <= 0 { local_veh } else { 0 }
+    } else {
+        // Not the one this player was a passenger in.
+        let theirs = |v: u64| {
+            actions.peers.iter().any(|p| p.spawned_veh_ptr == v || p.parked_veh_ptr == v)
+        };
+        last_local_veh_opt.map_or(0, |(p, _)| if theirs(p) { 0 } else { p })
+    };
+    let decks = decks_of_this_step(base, rvas, own_boat, &actions.peers);
+    for mut peer in actions.peers {
         // Never spawn/move proxy entities at `[0,0,0]` before the peer's first real `StateV4` pose!
         if !peer.has_valid_pose {
             continue;
@@ -44175,6 +44224,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 pb.retain(|(id, _, _)| *id != peer.peer_id);
             }
             continue;
+        }
+
+        if p_live && !cutscene_paused {
+            report_height(base, rvas, &peer, p_ptr, v_live.then_some(v_ptr), peer_dist, tick);
         }
 
         let parked_live = peer.parked_veh_ptr > 0x10000
@@ -45069,13 +45122,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         return Some((cv, seat_pref));
                     }
                     let mut best: Option<(f32, u64)> = None;
+                    // Leonida: not the vehicle made here for this very player: taken for someone
+                    // else's, nothing moved it any more while it was near them.
+                    let own_proxy = if v_live { v_ptr } else { 0 };
                     for (d, cand_v) in trainer::find_nearby_entities_in_pool(
                         base,
                         rvas,
                         rvas.vehicle_pool,
                         peer.interp_veh_pos,
                         4.5,
-                        &[],
+                        &[own_proxy],
                         8,
                     ) {
                         if peer.veh_model != 0 && read_entity_model_hash64(cand_v) != peer.veh_model {
@@ -45095,6 +45151,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             None
         };
         if let Some((shared_veh, resolved_seat)) = shared_target {
+            // Leonida: they have a vehicle: the wait for one starts over when it is gone.
+            if let Ok(mut wt) = COOP_PEER_VEH_WAIT_SINCE.try_lock() {
+                wt.retain(|(id, _, _)| *id != peer.peer_id);
+            }
             if v_ptr > 0x10000 && v_ptr != shared_veh {
                 let stale_v = v_ptr;
                 note_proxy(peer.peer_id, "vehicle taken away", stale_v, "the player rides another", peer_dist);
@@ -45324,6 +45384,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if shared_veh == local_veh {
                 shared_passenger_seat = (shared_passenger_seat + 1).min(3);
             }
+            // Leonida: no seat took them and they are not on their way to one.
+            if read_ped_vehicle_ptr(base, rvas, p_ptr).is_none()
+                && !COOP_PEER_BOARDING_SINCE
+                    .try_lock()
+                    .is_ok_and(|bs| bs.iter().any(|(id, _, _, _, _)| *id == peer.peer_id))
+            {
+                keep_beside_vehicle(base, rvas, p_ptr, shared_veh, tick_dt_s);
+            }
             if let Some((_, _, _, lp)) = trainer::read_entity_basis_and_pos(shared_veh, rvas) {
                 live_anchors.push((peer.peer_id, lp));
             }
@@ -45406,9 +45474,22 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // `ride_host_peer_id != 0`) while riding in or waiting for their driver's car!
             // (`coop.rs` automatically re-adopts `parked_veh_ptr -> spawned_veh_ptr` within 18 m!)
             let is_passenger_peer = peer.seat_idx > 0 || peer.ride_host_peer_id != 0;
+            // Leonida: a passenger no other player drives gets a vehicle as a driver does, once the
+            // one they are in had the time to be found here. They ride with someone of their own
+            // world, and stood at their seat's place in the air for the whole ride.
+            let rides_alone = is_passenger_peer
+                && peer.ride_host_peer_id == 0
+                && !v_live
+                && COOP_PEER_VEH_WAIT_SINCE.try_lock().is_ok_and(|mut wt| {
+                    let since = wt.iter().find(|(id, _, _)| *id == peer.peer_id).map(|e| e.2);
+                    if since.is_none() {
+                        wt.push((peer.peer_id, peer.veh_model, tick));
+                    }
+                    passenger_gets_a_vehicle(tick.saturating_sub(since.unwrap_or(tick)))
+                });
             if !v_live
                 && !spawn_and_bridge_suspended
-                && !is_passenger_peer
+                && (!is_passenger_peer || rides_alone)
                 && crate::coop::should_spawn_peer_in_bubble(peer_dist, false)
             {
                 // Track how long this driving peer has waited without a live vehicle (`#1031` 2.5s fallback).
@@ -46075,7 +46156,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let is_airborne_aircraft = proxy_is_flying(v_ptr, rvas, peer.vel);
                 report_proxy_moves(peer.peer_id, v_ptr, seated, peer_dist, tick);
                 if !seated && !is_airborne_aircraft {
-                    set_entity_velocity_native(base, rvas, v_ptr, [0.0, 0.0, 0.0]);
+                    // Leonida: a boat still goes up and down with the water it is on.
+                    let rise = if is_boat(read_vehicle_type(v_ptr, rvas)) {
+                        read_entity_velocity_direct(base, rvas, v_ptr).map_or(0.0, |v| v[2])
+                    } else {
+                        0.0
+                    };
+                    set_entity_velocity_native(base, rvas, v_ptr, [0.0, 0.0, rise]);
                     if tick % 10 == 0
                         && let Some((_, _, _, cur_vpos)) =
                             trainer::read_entity_basis_and_pos(v_ptr, rvas)
@@ -46297,6 +46384,20 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             let cur_p_pos = trainer::read_entity_basis_and_pos(p_ptr, rvas)
                 .map(|(_, _, _, p)| p)
                 .unwrap_or(peer.interp_pos);
+            // Leonida: on a boat their place is on it, not over the water where it was.
+            let late = peer
+                .evaluated_ped_pose
+                .as_ref()
+                .is_some_and(|p| packets_are_late(p.extrapolated_ms));
+            let deck = if natural_exiting {
+                None
+            } else {
+                let floating = read_ped_swimming_active(base, rvas, p_ptr);
+                place_on_a_deck(&peer, &decks, cur_p_pos, floating, late)
+            };
+            if let Some(d) = &deck {
+                peer.interp_pos = d.pos;
+            }
             let (stance_changed, rag_changed, should_aim_ik) =
                 if let Ok(mut sr) = COOP_PEER_STANCE_RAG.try_lock() {
                     if let Some(e) = sr.iter_mut().find(|x| x.0 == peer.peer_id) {
@@ -46484,22 +46585,36 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     false
                 } else if !natural_exiting {
+                    let swims = (peer.ext_action_flags & crate::coop::EXT_ACT_SWIM) != 0;
+                    let (want_pos, want_vel, want_flags) = if let Some(d) = &deck {
+                        (d.pos, d.walk, d.flags)
+                    } else if late && !swims {
+                        // Leonida: nothing heard for a while: they are not still going up.
+                        late_on_foot(cur_p_pos, peer.interp_pos, peer.action_flags)
+                    } else {
+                        (peer.interp_pos, peer.vel, peer.action_flags)
+                    };
                     // Frame-rate-independent animated walk/run/sprint + aim-while-moving (`#1608` #1) locomotion!
+                    if let Some(d) = deck.as_ref().filter(|d| d.under_way) {
+                        ride_a_deck(base, rvas, peer.peer_id, p_ptr, cur_p_pos, d, peer.interp_heading_deg, tick_dt_s);
+                        false
+                    } else {
                     drive_coop_peer_ped_locomotion(
                         base,
                         rvas,
                         peer.peer_id,
                         p_ptr,
-                        peer.interp_pos,
+                        want_pos,
                         peer.interp_heading_deg,
-                        peer.vel,
-                        peer.action_flags,
+                        want_vel,
+                        want_flags,
                         peer.ext_action_flags,
                         peer.aim_pos,
                         peer.stance,
                         tick,
                         tick_dt_s,
                     )
+                    }
                 } else {
                     false
                 };
@@ -56971,3 +57086,5 @@ fn invalidate_lock_cash_snapshot() {
 include!("../leonida_tick.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
+include!("../leonida_height.rs");
+include!("../leonida_deck.rs");

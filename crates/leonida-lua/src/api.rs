@@ -656,6 +656,30 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
         })?,
     )?;
 
+    // What the mod keeps from one run to the next, beside the menu's own favourites.
+    let of = files.name();
+    t.set(
+        "kept",
+        lua.create_function(move |_, name: String| Ok(leonida_menu::shelf::kept_for_mod(&of, &name)))?,
+    )?;
+    let of = files.name();
+    t.set(
+        "keep",
+        lua.create_function(move |lua, (name, value): (String, Value)| {
+            let text = match &value {
+                Value::Boolean(b) => b.to_string(),
+                Value::Integer(i) => i.to_string(),
+                Value::Number(n) if n.is_finite() => n.to_string(),
+                Value::String(s) => s.to_string_lossy(),
+                _ => return refused(lua, Value::Boolean(false), "keep(name, value): value is a string, a number or a boolean"),
+            };
+            match leonida_menu::shelf::keep_for_mod(&of, &name, &text) {
+                Ok(()) => one(lua, true),
+                Err(why) => refused(lua, Value::Boolean(false), why),
+            }
+        })?,
+    )?;
+
     // A text of the trainer menu's in the language shown now; as given where there is none.
     t.set(
         "tr",

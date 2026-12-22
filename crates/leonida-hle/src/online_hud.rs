@@ -574,13 +574,42 @@ fn place(
     }
     let s = scale(size.1);
     let margin = (size::MARGIN * s).round() as i32;
+    // Top right: the race, then the card; beside the menu while it is open, if there is room, and
+    // not under the trainer's.
+    let mut corner: Vec<Placed> = Vec::new();
+    // What they cover: names go under it.
+    let mut kept: Option<Area> = None;
+    let mut top = margin;
+    let mut show = |picture: &Arc<Picture>, otherwise: f32| {
+        let wide = picture.width as i32;
+        let opacity = match over.menu {
+            Some(menu) if (size.0 as f32 - menu) / 2.0 >= (wide + 2 * margin) as f32 => 1.0,
+            Some(_) => 0.0,
+            None if over.trainer => 0.0,
+            None => otherwise,
+        };
+        if opacity > 0.0 {
+            let at = (size.0 as i32 - wide - margin, top);
+            corner.push(Placed { picture: picture.clone(), at, opacity });
+            top += picture.height as i32;
+            let widest = kept.map_or(wide, |k| k.2.max(wide));
+            kept = Some((size.0 as i32 - widest - margin, margin, widest, top - margin));
+            top += (2.0 * size::GAP * s).round() as i32;
+        }
+    };
+    if let Some(board) = &scene.board {
+        show(board, 1.0);
+    }
+    if let Some((picture, until)) = &scene.card {
+        show(picture, until.map_or(0.0, |until| fading(until, now)));
+    }
     if over.menu.is_none() {
         let fresh = |v: &&HudView| now.saturating_duration_since(v.at) < FRESH;
         if let Some(view) = view.filter(fresh)
             && !scene.covered
             && let Some(camera) = &view.camera
         {
-            place_tags(scene, view, camera, size, &mut out);
+            place_tags(scene, view, camera, size, kept, &mut out);
         }
         if let Some(big) = &scene.big {
             let x = (size.0 as i32 - big.width as i32) / 2;
@@ -606,32 +635,7 @@ fn place(
             bottom = top - (size::GAP * s).round() as i32;
         }
     }
-    // Top right: the race, then the card; beside the menu while it is open, if there is room, and
-    // not under the trainer's.
-    let mut top = margin;
-    let mut show = |picture: &Arc<Picture>, otherwise: f32| {
-        let wide = picture.width as i32;
-        let opacity = match over.menu {
-            Some(menu) if (size.0 as f32 - menu) / 2.0 >= (wide + 2 * margin) as f32 => 1.0,
-            Some(_) => 0.0,
-            None if over.trainer => 0.0,
-            None => otherwise,
-        };
-        if opacity > 0.0 {
-            out.push(Placed {
-                picture: picture.clone(),
-                at: (size.0 as i32 - wide - margin, top),
-                opacity,
-            });
-            top += picture.height as i32 + (2.0 * size::GAP * s).round() as i32;
-        }
-    };
-    if let Some(board) = &scene.board {
-        show(board, 1.0);
-    }
-    if let Some((picture, until)) = &scene.card {
-        show(picture, until.map_or(0.0, |until| fading(until, now)));
-    }
+    out.extend(corner);
     out
 }
 
@@ -640,6 +644,8 @@ fn place_tags(
     view: &HudView,
     camera: &HudCamera,
     size: (u32, u32),
+    // The place of the race and the player card: names go under it.
+    kept: Option<Area>,
     out: &mut Vec<Placed>,
 ) {
     let s = scale(size.1);
@@ -685,6 +691,7 @@ fn place_tags(
             h as i32,
         );
         let up = seen.in_view || seen.at.1 > size.1 as f32 / 2.0;
+        let area = clear_of(kept.as_slice(), area, false);
         let area = clear_of(&taken, area, up);
         taken.push(area);
         out.push(Placed {
