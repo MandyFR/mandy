@@ -895,6 +895,18 @@ fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Ve
     vec![default]
 }
 
+/// The words of the keys' lines that name no key, each with its control, in the order of [`CONTROLS`]. Such a word
+/// is passed over, and a line with nothing else leaves the control its default key ([`key_list`]): nothing but that
+/// one key is lost.
+fn not_keys(custom: &HashMap<String, String>) -> Vec<(&'static str, String)> {
+    let line = |c: &ControlMeta| std::iter::once(&c.key).chain(c.aliases).find_map(|&name| custom.get(name));
+    let words = CONTROLS.iter().filter_map(|c| Some((c.key, line(c)?))).flat_map(|(control, line)| {
+        line.split(',').map(move |word| (control, word.trim()))
+    });
+    let none = |word: &str| word.is_empty() || word.eq_ignore_ascii_case("none") || word.eq_ignore_ascii_case("unbound");
+    words.filter(|(_, word)| !none(word) && parse_vk(word).is_none()).map(|(control, word)| (control, word.to_owned())).collect()
+}
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
@@ -1243,6 +1255,9 @@ fn store() -> &'static Mutex<LiveStore> {
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
+        for (control, word) in not_keys(&custom) {
+            tracing::warn!(control, word, "controls.ini: no such key, passed over (the other keys are kept)");
+        }
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
@@ -4380,6 +4395,25 @@ pub(crate) mod tests {
         let bound = bound_keys_of(&cfg);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
+    }
+
+    /// One line that cannot be read costs its own key and no other, nor the mouse.
+    #[test]
+    fn a_wrong_line_of_the_keys_file_leaves_the_others() {
+        let wrong = "= \u{fffd}\nthis is no line\njump\n[broken\nsprint = Shfit\nreload = Q, Rr\ninteract = \nmove_up = I\n";
+        let custom = parse_ini_text(wrong);
+        let (b, usual) = (build_bindings(&custom), build_bindings(&HashMap::new()));
+        let keys = |b: &Bindings, bit: u32| b.buttons.iter().filter(|k| k.1 == bit).map(|k| k.0).collect::<Vec<_>>();
+        assert_eq!(b.move_up, [b'I'], "the line after them is taken");
+        assert_eq!((&b.move_down, &b.move_left), (&usual.move_down, &usual.move_left));
+        assert_eq!((b.left_trigger_vk, b.right_trigger_vk), (usual.left_trigger_vk, usual.right_trigger_vk));
+        assert_eq!(b.buttons.len(), usual.buttons.len(), "no key is lost");
+        for bit in [A, X, Y] {
+            assert_eq!(keys(&b, bit), keys(&usual, bit), "{bit:#x}: its default");
+        }
+        assert_eq!(keys(&b, B), [b'Q', 0x08], "what can be read of a line is taken");
+        assert_eq!(not_keys(&custom), [("sprint", "Shfit".to_owned()), ("reload", "Rr".to_owned())]);
+        assert!(not_keys(&parse_ini_text("jump = none\nsprint = LSHIFT, 0x45\n")).is_empty());
     }
 
     #[test]
