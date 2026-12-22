@@ -256,15 +256,44 @@ fn clamp_ultra_setting(key: &str, written: Option<f64>, title: Option<f64>, free
     Some(most)
 }
 
-/// `rt_local_shadows` was at Low at the title's first apply: the title sizes
-/// its pool by it then, once, and a higher value later in the run reads past
-/// that pool, which ends the title ([`within_local_pool`]).
-static RT_LOCAL_STARTED_LOW: AtomicBool = AtomicBool::new(false);
+/// What `rt_local_shadows` was at the title's first apply ([`LocalPool`]).
+static LOCAL_POOL: AtomicU8 = AtomicU8::new(LocalPool::NotYet as u8);
 
-/// `v` for the option `key`, with `rt_local_shadows` left at Low for the rest
-/// of a run that `started_low`.
-fn within_local_pool(key: &str, v: Option<f64>, started_low: bool) -> Option<f64> {
-    if key == "rt_local_shadows" && started_low && v.is_some_and(|v| v > 0.0) { Some(0.0) } else { v }
+/// The title makes the scene its local shadows are traced in once, at its first apply, with one
+/// list of instances at Low and more above it. A change between the two later in the run does not
+/// hold: turned up, the passes read past the one list; turned down, lists that the scene still
+/// fills shrink under it and the heap breaks. Either ends the title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum LocalPool {
+    NotYet,
+    Low,
+    AboveLow,
+}
+
+impl LocalPool {
+    /// Of a first apply at `value`.
+    fn made_at(value: f64) -> LocalPool {
+        if value <= 0.0 { LocalPool::Low } else { LocalPool::AboveLow }
+    }
+
+    fn now() -> LocalPool {
+        match LOCAL_POOL.load(Ordering::Relaxed) {
+            v if v == LocalPool::Low as u8 => LocalPool::Low,
+            v if v == LocalPool::AboveLow as u8 => LocalPool::AboveLow,
+            _ => LocalPool::NotYet,
+        }
+    }
+}
+
+/// `v` for the option `key`, with `rt_local_shadows` kept on the side of Low it started the run
+/// on: at Low, or at the least above it.
+fn within_local_pool(key: &str, v: Option<f64>, pool: LocalPool) -> Option<f64> {
+    match (key, pool, v) {
+        ("rt_local_shadows", LocalPool::Low, Some(v)) if v > 0.0 => Some(0.0),
+        ("rt_local_shadows", LocalPool::AboveLow, Some(v)) if v <= 0.0 => Some(1.0),
+        _ => v,
+    }
 }
 
 pub(crate) fn menu_open() -> bool {
@@ -1456,7 +1485,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
         }
         if o.def.key == "rt_local_shadows" {
             if first {
-                RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
+                LOCAL_POOL.store(LocalPool::made_at(value.unwrap_or(was)) as u8, Ordering::Relaxed);
                 // Said once: what the title started with, what the file asked
                 // and what runs, so a report says where a value above Low came from.
                 println!(
@@ -1465,7 +1494,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
                     value.unwrap_or(was)
                 );
             } else {
-                value = within_local_pool(o.def.key, value, RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed));
+                value = within_local_pool(o.def.key, value, LocalPool::now());
             }
         }
         match value {
@@ -1584,8 +1613,7 @@ pub unsafe fn asking(manager: usize) {
             && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
             && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {
-            let started_low = RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed);
-            let v = within_local_pool(o.def.key, Some(v), started_low).unwrap_or(v);
+            let v = within_local_pool(o.def.key, Some(v), LocalPool::now()).unwrap_or(v);
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -2105,12 +2133,19 @@ mod tests {
     }
 
     #[test]
-    fn the_local_shadows_are_not_raised_in_a_run_that_started_at_low() {
-        use super::within_local_pool;
-        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), true), Some(0.0));
-        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), false), Some(2.0));
-        assert_eq!(within_local_pool("rt_local_shadows", None, true), None);
-        assert_eq!(within_local_pool("local_shadow_quality", Some(2.0), true), Some(2.0));
+    fn the_local_shadows_stay_on_the_side_of_low_the_run_started_on() {
+        use super::{LocalPool, within_local_pool};
+        let within = |v, pool| within_local_pool("rt_local_shadows", v, pool);
+        assert_eq!((LocalPool::made_at(0.0), LocalPool::made_at(1.0)), (LocalPool::Low, LocalPool::AboveLow));
+        for v in [0.0, 1.0, 2.0, 3.0] {
+            assert_eq!(within(Some(v), LocalPool::NotYet), Some(v), "before the scene is made");
+            assert_eq!(within(Some(v), LocalPool::Low), Some(0.0));
+            assert_eq!(within(Some(v), LocalPool::AboveLow), Some(v.max(1.0)));
+        }
+        for pool in [LocalPool::NotYet, LocalPool::Low, LocalPool::AboveLow] {
+            assert_eq!(within(None, pool), None);
+            assert_eq!(within_local_pool("local_shadow_quality", Some(0.0), pool), Some(0.0));
+        }
     }
 
     /// The PS5 Pro preset asks for nothing that is held.

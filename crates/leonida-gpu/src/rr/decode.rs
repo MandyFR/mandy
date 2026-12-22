@@ -22,10 +22,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
-use super::hit;
+use super::{hit, water};
 
 /// A side of the square of pixels a thread group decodes.
-const GROUP: u32 = 8;
+pub(super) const GROUP: u32 = 8;
 /// Descriptor heaps taken in turn, one per evaluation: none is rewritten
 /// while a frame in flight may still read it.
 const HEAPS: usize = 16;
@@ -35,10 +35,10 @@ const VIEWS: u32 = 6;
 const CONSTANTS: usize = 16;
 
 /// The outputs' state between passes and when handed to NGX.
-const READ: D3D12_RESOURCE_STATES =
+pub(super) const READ: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
-const SOURCE: &str = r#"
+pub(super) const SOURCE: &str = r#"
 #define ROOT "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))"
 
 cbuffer Frame : register(b0)
@@ -292,9 +292,9 @@ fn hit_constants(
     words
 }
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(super) struct Pass {
+    pub(super) root: ID3D12RootSignature,
+    pub(super) pso: ID3D12PipelineState,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -320,6 +320,9 @@ fn pass() -> Option<&'static Pass> {
                 drop(MADE.set(make()));
                 if hit::switch_on() {
                     drop(HIT_MADE.set(make_variant()));
+                }
+                if water::switch_on() {
+                    water::make();
                 }
             })
             .is_err()
@@ -370,7 +373,7 @@ fn make() -> Option<Pass> {
 }
 
 /// The root signature and pipeline of compiled `code`, which carries its own root signature.
-fn build(device: &ID3D12Device, code: &[u8]) -> windows::core::Result<Pass> {
+pub(super) fn build(device: &ID3D12Device, code: &[u8]) -> windows::core::Result<Pass> {
     // SAFETY: the compiled code's own bytes and the root signature in them.
     unsafe {
         device.CreateRootSignature::<ID3D12RootSignature>(0, code).and_then(|root| {
@@ -422,19 +425,30 @@ pub(crate) struct Outputs {
     pub(crate) normal_roughness: ID3D12Resource,
     pub(crate) specular: ID3D12Resource,
 }
+impl Outputs {
+    /// Three textures of eight bytes a pixel.
+    fn bytes(&self) -> u64 {
+        u64::from(self.size[0]) * u64::from(self.size[1]) * 8 * 3
+    }
+}
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Outputs {}
 // SAFETY: as above.
 unsafe impl Sync for Outputs {}
 
 static OUTPUTS: Mutex<Option<Arc<Outputs>>> = Mutex::new(None);
-struct Heaps(Vec<ID3D12DescriptorHeap>);
+pub(super) struct Heaps(Vec<ID3D12DescriptorHeap>);
+impl Heaps {
+    pub(super) const fn new() -> Self {
+        Heaps(Vec::new())
+    }
+}
 // SAFETY: as above.
 unsafe impl Send for Heaps {}
-static HEAP_RING: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
+static HEAP_RING: Mutex<Heaps> = Mutex::new(Heaps::new());
 static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
 /// The variant's own ring of heaps (its views are more).
-static HIT_HEAPS: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
+static HIT_HEAPS: Mutex<Heaps> = Mutex::new(Heaps::new());
 static HIT_NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
 
 fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
@@ -472,7 +486,7 @@ fn view_format(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
 
 /// The root constants: the size, then the camera's axes in the world (the
 /// columns of the row-vector world-to-view matrix) with the clip scales.
-fn constants(size: [u32; 2], [to_view, to_clip]: &[[[f32; 4]; 4]; 2]) -> [u32; CONSTANTS] {
+pub(super) fn constants(size: [u32; 2], [to_view, to_clip]: &[[[f32; 4]; 4]; 2]) -> [u32; CONSTANTS] {
     let column = |j: usize| [to_view[0][j], to_view[1][j], to_view[2][j]];
     let [r, u, b] = [column(0), column(1), column(2)];
     let f = [r[0], r[1], r[2], to_clip[0][0], u[0], u[1], u[2], to_clip[1][1], b[0], b[1], b[2], 0.0].map(f32::to_bits);
@@ -490,6 +504,13 @@ pub(crate) struct Decoded {
     pub(crate) hit: Option<hit::Used>,
 }
 
+impl Decoded {
+    /// The scene's size, the guides' own.
+    pub(super) fn size(&self) -> [u32; 2] {
+        self.outputs.size
+    }
+}
+
 impl std::ops::Deref for Decoded {
     type Target = Outputs;
     fn deref(&self) -> &Outputs {
@@ -499,7 +520,7 @@ impl std::ops::Deref for Decoded {
 
 /// The next of a ring of descriptor heaps of `views` views, made as they are asked for: one is
 /// not written again while a frame in flight may still read it.
-fn take_heap(
+pub(super) fn take_heap(
     device: &ID3D12Device,
     ring: &Mutex<Heaps>,
     next: &AtomicUsize,
@@ -540,8 +561,20 @@ fn outputs_for(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<Outputs>, &'
     }
 }
 
+/// Lets go of the guides' textures (some 40 MB at 1707x960, 200 MB at 3840x2160), if they are
+/// held: made again by the next frame that is decoded. A list that names them holds its own
+/// share, so they go once the lists that name them have run.
+pub(super) fn release() {
+    let old = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(old) = old {
+        let mb = old.bytes() >> 20;
+        drop(old);
+        tracing::info!(mb, "DLSS Ray Reconstruction: not in use, the memory of its guides is given back");
+    }
+}
+
 /// A shader view of a whole texture of `format`.
-fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(super) fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -551,7 +584,7 @@ fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 }
 
 /// An unordered access view of a whole texture of `format`.
-fn uav(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(super) fn uav(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -687,6 +720,25 @@ mod tests {
         if let Err(e) = crate::host::compile(SOURCE, s!("decode_guides"), s!("cs_5_1")) {
             panic!("{e}");
         }
+    }
+
+    /// What was held after ray reconstruction stopped stayed on the card for the run. (Turns the
+    /// upscaler asked for to the title's own for the reset, and back.)
+    #[test]
+    #[ignore = "requires D3D12 (device test)"]
+    fn the_guides_go_once_ray_reconstruction_does_not_answer() {
+        let host = crate::host::host().expect("a D3D12 device");
+        let held = || OUTPUTS.lock().unwrap().is_some();
+        let list_share = outputs_for(&host.device, [64, 32]).unwrap();
+        assert!(held());
+        super::super::idle();
+        assert!(!held(), "turned off while DLSS runs");
+        assert_eq!(Arc::strong_count(&list_share), 1, "a list that names them keeps its own share");
+        let again = outputs_for(&host.device, [64, 32]).unwrap();
+        assert!(held() && !Arc::ptr_eq(&again, &list_share));
+        crate::dlss::ask_upscaler(Some(crate::dlss::OWN));
+        crate::dlss::resetting();
+        assert!(!held(), "another upscaler took over at the title's frame reset");
     }
 
     #[test]
@@ -1297,6 +1349,157 @@ mod tests {
                 out
             };
             Some((read(&readbacks[3]), read(&readbacks[0])))
+        }
+    }
+
+    /// The overlay over a scene of 16 by 16 on the software adapter: the water's depth copied from
+    /// the first plane of a depth texture with stencil, as the title's is, and the guides read
+    /// back (the albedo's red, the normal's z and roughness, the specular's red). `None` without
+    /// the adapter.
+    fn run_water(near: impl Fn(u32, u32) -> (u8, f32, f32)) -> Option<Vec<[f32; 4]>> {
+        const N: u32 = 16;
+        let size = [N, N];
+        let mut gpu = warp()?;
+        let code = crate::host::compile(&water::source().unwrap(), s!("water_guides"), s!("cs_5_1")).unwrap();
+        let pass = build(&gpu.device, &code).unwrap();
+        let cells: Vec<(u8, f32, f32)> = (0..N * N).map(|i| near(i % N, i / N)).collect();
+        // The normal along z in 12 and 12 bits (0x800 twice), then six bits of roughness.
+        let surface: Vec<u8> = cells.iter().flat_map(|c| [0x00, 0x08, 0x80, c.0]).collect();
+        let floats = |pick: fn(&(u8, f32, f32)) -> f32| cells.iter().flat_map(|c| pick(c).to_le_bytes()).collect::<Vec<u8>>();
+        let surface = gpu.input(size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &surface);
+        let water_depth = gpu.input(size, DXGI_FORMAT_R32_FLOAT, 4, &floats(|c| c.1));
+        let scene_depth = gpu.input(size, DXGI_FORMAT_R32_FLOAT, 4, &floats(|c| c.2));
+        // There and back through a depth texture with stencil: the copy the keeping makes.
+        let stencil = gpu.texture(
+            size,
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let kept = gpu.texture(size, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let outs: Vec<ID3D12Resource> = (0..3)
+            .map(|_| gpu.texture(size, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, unordered))
+            .collect();
+        let mut to_view = [[0.0f32; 4]; 4];
+        (0..3).for_each(|i| to_view[i][i] = 1.0);
+        let mut to_clip = [[0.0f32; 4]; 4];
+        (to_clip[0][0], to_clip[1][1]) = (1.0, 1.0);
+        let words = constants(size, &[to_view, to_clip]);
+        // SAFETY: an open list of ours; views of our live textures in a heap of ours; buffers that
+        // live through the run and are read within their own length.
+        unsafe {
+            let heap = gpu
+                .device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: water::VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let l = gpu.list.clone();
+            let moved = |t: &ID3D12Resource, from, to| l.ResourceBarrier(&[crate::host::transition(t, from, to)]);
+            moved(&water_depth, READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            l.CopyTextureRegion(&water::whole(&stencil), 0, 0, 0, &water::whole(&water_depth), None);
+            moved(&stencil, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            l.CopyTextureRegion(&water::whole(&kept), 0, 0, 0, &water::whole(&stencil), None);
+            moved(&kept, D3D12_RESOURCE_STATE_COPY_DEST, READ);
+            water::write_views(
+                &gpu.device,
+                &heap,
+                [(&surface, DXGI_FORMAT_R8G8B8A8_UNORM), (&kept, DXGI_FORMAT_R32_FLOAT), (&scene_depth, DXGI_FORMAT_R32_FLOAT)],
+                [Some(&outs[0]), Some(&outs[1]), Some(&outs[2]), None],
+            );
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            l.SetComputeRootSignature(&pass.root);
+            // What the decode wrote before: 0.25 everywhere.
+            let clear = gpu
+                .device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            for (i, out) in outs.iter().enumerate() {
+                let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: clear.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
+                let gpu_at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + ((3 + i) * step) as u64 };
+                gpu.device.CreateUnorderedAccessView(out, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16G16B16A16_FLOAT)), cpu);
+                l.ClearUnorderedAccessViewFloat(gpu_at, cpu, out, &[0.25; 4], &[]);
+            }
+            let global = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            l.ResourceBarrier(&[global]);
+            l.SetPipelineState(&pass.pso);
+            l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, words.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            l.Dispatch(N.div_ceil(GROUP), N.div_ceil(GROUP), 1);
+            let pitch = (N as usize * 8).next_multiple_of(256);
+            let mut readbacks = Vec::new();
+            for out in &outs {
+                let readback = gpu.buffer((pitch * N as usize) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                moved(out, unordered, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                Width: N,
+                                Height: N,
+                                Depth: 1,
+                                RowPitch: pitch as u32,
+                            },
+                        },
+                    },
+                };
+                l.CopyTextureRegion(&dst, 0, 0, 0, &water::whole(out), None);
+                readbacks.push(readback);
+            }
+            gpu.run();
+            let read = |k: usize, channel: usize| -> Vec<f32> {
+                let mut at = std::ptr::null_mut();
+                readbacks[k].Map(0, None, Some(&mut at)).unwrap();
+                let texel = |i: usize| at.cast::<u8>().add(i / N as usize * pitch + i % N as usize * 8 + channel * 2);
+                let out = (0..(N * N) as usize).map(|i| half(u16::from_le_bytes([*texel(i), *texel(i).add(1)]))).collect();
+                readbacks[k].Unmap(0, None);
+                out
+            };
+            let (albedo, z, roughness, specular) = (read(0, 0), read(1, 2), read(1, 3), read(2, 0));
+            Some((0..albedo.len()).map(|i| [albedo[i], z[i], roughness[i], specular[i]]).collect())
+        }
+    }
+
+    #[test]
+    fn on_the_software_adapter_water_is_written_where_it_stands_in_front() {
+        // By rows: water in front of the ground, at the very depth the scene holds, behind it, with
+        // no roughness (nothing drawn there), at no depth, and in front of the sky.
+        let near = |_: u32, y: u32| match y {
+            0..3 => (0x15, 0.5, 0.25),
+            3..6 => (0x15, 0.5, 0.5),
+            6..9 => (0x15, 0.25, 0.5),
+            9..11 => (0x00, 0.5, 0.25),
+            11..13 => (0x15, 0.0, 0.0),
+            // (The two bits over the roughness are something else's.)
+            _ => (0xD5, 0.125, 0.0),
+        };
+        let Some(guides) = run_water(near) else {
+            eprintln!("no WARP adapter: not tested");
+            return;
+        };
+        for (i, [albedo, z, roughness, specular]) in guides.into_iter().enumerate() {
+            let y = i / 16;
+            if matches!(y, 0..6 | 13..) {
+                assert_eq!(albedo, 0.0, "row {y}: no colour of its own");
+                assert!((z - 1.0).abs() < 2e-3, "row {y}: the water's normal, {z}");
+                assert!((roughness - 21.0 / 63.0).abs() < 2e-3, "row {y}: {roughness}");
+                assert!(specular > 0.01 && specular < 0.2, "row {y}: {specular}");
+            } else {
+                assert_eq!([albedo, z, roughness, specular], [0.25; 4], "row {y}: as the decode left it");
+            }
         }
     }
 

@@ -12,6 +12,7 @@ mod fgtools;
 #[cfg(windows)]
 mod first_start;
 mod game_actions;
+mod gi_levels;
 mod header;
 mod heap_events;
 mod hooks;

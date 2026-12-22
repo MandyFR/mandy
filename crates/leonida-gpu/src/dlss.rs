@@ -404,6 +404,10 @@ pub fn resetting() {
     }
     tell_mip_bias(asked);
     let was = TAKEN.swap(asked, Relaxed);
+    if upscaler_of(asked) != DLSS {
+        // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
+        crate::rr::idle();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -469,6 +473,9 @@ const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the preset requested by default (a lighter model than M).
 const PRESET_DEFAULT: u32 = 11;
+/// `.._L` and `.._M`: the models NVIDIA names for Ultra Performance and for Performance.
+const PRESET_L: u32 = 12;
+const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -846,7 +853,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    preset: Preset,
     negate_jitter: bool,
     /// Why DLSS Ray Reconstruction cannot run on this card and driver (no
     /// `nvngx_dlssd.dll`, an old driver); `None` where it can.
@@ -1041,15 +1048,53 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LEONIDA_DLSS_PRESET`: a letter or the number), else K.
+/// What `LEONIDA_DLSS_PRESET` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preset {
+    /// One preset at every quality.
+    Fixed(u32),
+    /// `auto`: by the quality and the card ([`preset_for`]).
+    ByMode,
+}
+
+impl Preset {
+    /// The preset for a perf-quality value ([`perf_quality`]) on this card.
+    fn at(self, quality: i32) -> u32 {
+        match self {
+            Preset::Fixed(preset) => preset,
+            Preset::ByMode => preset_for(crate::mfg::arch(), quality),
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Preset::Fixed(preset) => preset_name(preset),
+            Preset::ByMode => "by quality (auto)".to_owned(),
+        }
+    }
+}
+
+/// NVIDIA's choice by quality: K from DLAA to Balanced, M at Performance, L at Ultra Performance.
+/// Only on RTX 40 and 50 cards: M and L compute in a format older cards do not have, and cost them
+/// more than the smaller scene gives.
+fn preset_for(arch: crate::mfg::Arch, quality: i32) -> u32 {
+    use crate::mfg::Arch;
+    match (arch, quality) {
+        (Arch::Ada | Arch::Blackwell, 0) => PRESET_M,
+        (Arch::Ada | Arch::Blackwell, 3) => PRESET_L,
+        _ => PRESET_DEFAULT,
+    }
+}
+
+/// The preset asked (`LEONIDA_DLSS_PRESET`: a letter, the number or `auto`), else K.
 /// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+fn preset() -> Preset {
     let value = std::env::var("LEONIDA_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
+    asked_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "LEONIDA_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset K is asked"
+            "LEONIDA_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, 0 to 15, or auto): preset K is asked"
         );
-        PRESET_DEFAULT
+        Preset::Fixed(PRESET_DEFAULT)
     })
 }
 
@@ -1071,15 +1116,27 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     }
 }
 
-/// Whether the preset asked is one of DLSS 4.5's models (L, M; K when unset
-/// or refused, as [`preset`] takes it): for the F3 pill's badge, read without
-/// [`preset`]'s warning.
-pub(crate) fn newer_model() -> bool {
-    newer_model_of(std::env::var("LEONIDA_DLSS_PRESET").ok().as_deref())
+/// [`parse_preset`], or `auto`: by the quality.
+fn asked_preset(value: Option<&str>) -> Result<Preset, &str> {
+    match value {
+        Some(v) if v.trim().eq_ignore_ascii_case("auto") => Ok(Preset::ByMode),
+        _ => parse_preset(value).map(Preset::Fixed),
+    }
 }
 
-fn newer_model_of(value: Option<&str>) -> bool {
-    matches!(parse_preset(value).unwrap_or(PRESET_DEFAULT), 12 | 13)
+/// Whether the preset asked is one of DLSS 4.5's models (L, M; K when unset
+/// or refused, as [`preset`] takes it): for the F3 pill's badge, read without
+/// [`preset`]'s warning. With `auto`, the last feature's.
+pub(crate) fn newer_model() -> bool {
+    let made = || last_feature().is_some_and(|made| matches!(made.preset.as_str(), "L" | "M"));
+    newer_model_of(std::env::var("LEONIDA_DLSS_PRESET").ok().as_deref(), made)
+}
+
+fn newer_model_of(value: Option<&str>, made: impl FnOnce() -> bool) -> bool {
+    match asked_preset(value).unwrap_or(Preset::Fixed(PRESET_DEFAULT)) {
+        Preset::Fixed(preset) => matches!(preset, PRESET_L | PRESET_M),
+        Preset::ByMode => made(),
+    }
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1230,7 +1287,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.name(),
         layout.name,
         if negate_jitter { ", jitter negated (LEONIDA_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1726,6 +1783,7 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    let preset = ngx.preset.at(quality);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -1734,7 +1792,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     if rr {
         // One network for upscaling and denoising; roughness packed in the
@@ -1786,12 +1844,12 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
-    note_feature(render, output, quality, ngx.preset);
+    note_feature(render, output, quality, preset);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = rr,
         "DLSS: feature made"
@@ -2217,9 +2275,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::rr::fell_back(found.as_ref().err().copied());
             found.ok()
         } else {
-            // Not asked for (any more): its feature goes, and so do the textures of its hit distance.
+            // Not asked for (any more): its feature goes, and so do the textures of its guides and
+            // of its hit distance.
             drop(ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take());
-            crate::rr::hit::idle();
+            crate::rr::idle();
             None
         };
         // A frame or two without guides: the last picture stays.
@@ -2290,7 +2349,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 ctx.flags & FFX_DEPTH_INVERTED != 0,
             );
             match crate::rr::record(list, targets, albedo_srgb, render, &camera, hit) {
-                Ok(outputs) => Some((feature, outputs, camera)),
+                Ok(outputs) => {
+                    // With `LEONIDA_RR_WATER`, the water of this frame over what the G-buffer has.
+                    crate::rr::water::overlay(list, &outputs, depth_view, ctx.flags & FFX_DEPTH_INVERTED != 0, &camera);
+                    Some((feature, outputs, camera))
+                }
                 Err(why) => {
                     crate::rr::broke(why, "");
                     None
@@ -2664,7 +2727,7 @@ mod tests {
         assert!(!last.stays(8, 100, 200, 1, false) && !last.stays(8, 101, 199, 1, false));
     }
 
-    use super::{History, newer_model_of, parse_negate_jitter, parse_preset};
+    use super::{History, Preset, asked_preset, newer_model_of, parse_negate_jitter, parse_preset, perf_quality, preset_for, preset_name};
     use super::{MaskPlan, mask_plan, parse_reactive, texture_state};
 
     #[test]
@@ -2891,7 +2954,7 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
+        // Unset or blank: K, nothing to say.
         for value in [None, Some(""), Some("  "), Some("\t")] {
             assert_eq!(parse_preset(value), Ok(11), "{value:?}");
         }
@@ -2900,7 +2963,11 @@ mod tests {
         assert_eq!(parse_preset(Some("13")), Ok(13));
         assert_eq!(parse_preset(Some("0")), Ok(0));
         assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        assert_eq!(asked_preset(Some(" Auto ")), Ok(Preset::ByMode));
+        assert_eq!(asked_preset(None), Ok(Preset::Fixed(11)));
+        assert_eq!(asked_preset(Some("m")), Ok(Preset::Fixed(13)));
+        assert_eq!(asked_preset(Some("automatic")), Err("automatic"));
+        // Refused, with the trimmed value for the warning: the caller asks K.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -2912,12 +2979,33 @@ mod tests {
 
     #[test]
     fn the_pill_names_dlss_4_5_for_its_models_l_and_m_only() {
-        assert!(!newer_model_of(None), "K when unset");
+        assert!(!newer_model_of(None, || true), "K when unset");
         for value in ["M", " l ", "12", "13"] {
-            assert!(newer_model_of(Some(value)), "{value:?}");
+            assert!(newer_model_of(Some(value), || false), "{value:?}");
         }
         for value in [Some("K"), Some("J"), Some("0"), Some("11"), Some("O")] {
-            assert!(!newer_model_of(value), "{value:?}");
+            assert!(!newer_model_of(value, || true), "{value:?}");
+        }
+        for made in [false, true] {
+            assert_eq!(newer_model_of(Some("auto"), || made), made, "that of the last feature made");
+        }
+    }
+
+    #[test]
+    fn auto_takes_nvidia_s_model_for_the_quality_on_cards_made_for_it() {
+        use crate::mfg::Arch;
+        // DLAA, Quality, Balanced, Performance, Ultra Performance.
+        let ratios = [1.0, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0];
+        let names = |arch| ratios.map(|r| preset_name(preset_for(arch, perf_quality(r))));
+        for arch in [Arch::Ada, Arch::Blackwell] {
+            assert_eq!(names(arch), ["K", "K", "K", "M", "L"], "{arch:?}");
+        }
+        for arch in [Arch::AmpereTuring, Arch::Other] {
+            assert_eq!(names(arch), ["K"; 5], "{arch:?}");
+        }
+        // One asked for holds at every quality.
+        for r in ratios {
+            assert_eq!(Preset::Fixed(5).at(perf_quality(r)), 5);
         }
     }
 }

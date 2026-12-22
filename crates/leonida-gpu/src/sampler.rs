@@ -3,6 +3,8 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::{Mutex, OnceLock};
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The fields both forms share.
@@ -75,18 +77,148 @@ impl Fields {
     }
 }
 
-/// Secondary bias is signed 1.4. Combine the title fields before the
-/// shared host policy runs, preserving a lone primary (including -0).
-fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
-    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let primary = finite(primary);
-    let secondary = if use_secondary {
-        finite(secondary).clamp(-2.0, 31.0 / 16.0)
-    } else {
-        0.0
-    };
+/// What becomes of the level bias the title sets for its upscaler (`LEONIDA_SECONDARY_MIP_BIAS`):
+/// the second bias of its sampler description, word 12.
+///
+/// The title keeps `log2(render / output) - 1` for its material samplers, whatever upscaler
+/// answers, its own included: the levels are told by the picture's size, one finer than it, and
+/// not by the smaller scene's. It hands that over as the second bias and leaves the first (word
+/// 11) at 0. The console's sampler has both fields and adds both to the level it computed; the
+/// host has one. Where the second is left out, materials are read for the scene's size, and once
+/// scaled up they look soft. The same value makes the title stream finer levels, which nothing
+/// reads then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpscalerBias {
+    /// Left out (the default).
+    Off,
+    /// One level less, never above 0: `log2(render / output)`, the level the picture's own size
+    /// calls for. What shimmers at one level finer (woven cloth, gratings, wet tar under
+    /// headlights) shimmers less.
+    Soft,
+    /// As the title gives it.
+    Title,
+}
+
+impl UpscalerBias {
+    /// The word of `LEONIDA_SECONDARY_MIP_BIAS`; `None` for one it does not know.
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "no" => Some(Self::Off),
+            "soft" => Some(Self::Soft),
+            "title" | "1" | "on" | "true" | "yes" => Some(Self::Title),
+            _ => None,
+        }
+    }
+
+    /// What is added for a second bias of `secondary`, within the console field's range (signed
+    /// 1.4). Only one below 0 is the upscaler's: another is the sampler's own, taken whole unless
+    /// all are left out.
+    fn of(self, secondary: f32) -> f32 {
+        let given = if secondary.is_finite() { secondary } else { 0.0 };
+        let taken = match self {
+            Self::Off => return 0.0,
+            // (Ahead of the range: a third of the output's size gives log2(1/3), not -1.)
+            Self::Soft if given < 0.0 => (given + 1.0).min(0.0),
+            Self::Soft | Self::Title => given,
+        };
+        taken.clamp(-2.0, 31.0 / 16.0)
+    }
+
+    /// Whether the sampler described by `words` gets a bias of the upscaler's.
+    fn given_to(self, words: &[u32; 27]) -> bool {
+        let secondary = f32::from_bits(words[12]);
+        self != Self::Off && secondary.is_finite() && secondary < 0.0
+    }
+}
+
+/// `LEONIDA_SECONDARY_MIP_BIAS`, read and said once.
+pub(crate) fn upscaler_bias() -> UpscalerBias {
+    static MODE: OnceLock<UpscalerBias> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LEONIDA_SECONDARY_MIP_BIAS").unwrap_or_default();
+        let mode = UpscalerBias::parse(&value).unwrap_or_else(|| {
+            tracing::warn!("LEONIDA_SECONDARY_MIP_BIAS={value:?} is none of off, soft and title: off");
+            UpscalerBias::Off
+        });
+        tracing::info!(?mode, "samplers: the level bias the title sets for its upscaler (LEONIDA_SECONDARY_MIP_BIAS)");
+        mode
+    })
+}
+
+/// Whether [`console`] gives the sampler of `words` the title's bias for its upscaler already, so
+/// that `crate::mip_bias` does not add the same curve to it.
+pub(crate) fn has_upscaler_bias(words: &[u32; 27]) -> bool {
+    upscaler_bias().given_to(words)
+}
+
+/// Says each second bias the title asks for once, with the first it came with and what is made of
+/// them: a change of the render size brings another.
+fn say_bias(primary: f32, secondary: f32, mode: UpscalerBias) {
+    const MOST: usize = 24;
+    static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    if secondary == 0.0 {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() >= MOST || said.contains(&secondary.to_bits()) {
+        return;
+    }
+    said.push(secondary.to_bits());
+    drop(said);
+    tracing::info!(
+        primary,
+        secondary,
+        used = level_bias(primary, secondary, mode),
+        "samplers: the title gives a second level bias"
+    );
+}
+
+/// The one level bias of the host for the title's two, ahead of the shared
+/// host policy; a lone first one (-0 included) as it is.
+fn level_bias(primary: f32, secondary: f32, mode: UpscalerBias) -> f32 {
+    let primary = if primary.is_finite() { primary } else { 0.0 };
+    let secondary = mode.of(secondary);
     let sum = if secondary == 0.0 { primary } else { primary + secondary };
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// `LEONIDA_ANISO_16`: the samplers the title makes that filter anisotropically do it at 16 to 1,
+/// not at its own ratio (2 to 8). Off unless asked. Not the ones in the shaders (static samplers):
+/// they are part of the pipelines, which would be made again.
+fn aniso_16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_ANISO_16");
+        if on {
+            tracing::info!("samplers: the title's anisotropic ones filter at 16 to 1 (LEONIDA_ANISO_16)");
+        }
+        on
+    })
+}
+
+/// The ratio of a sampler of `filter` for which the title has `own`: 16 where it filters
+/// anisotropically already, however little. Point, linear, comparison, minimum and maximum
+/// samplers stay.
+fn ratio(filter: D3D12_FILTER, own: u32, aniso_16: bool) -> u32 {
+    if aniso_16 && filter == D3D12_FILTER_ANISOTROPIC { 16 } else { own }
+}
+
+/// `desc`, a sampler the title makes, with the anisotropy asked for.
+pub(crate) fn filtered(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if aniso_16() {
+        let own = desc.MaxAnisotropy;
+        desc.MaxAnisotropy = ratio(desc.Filter, own, true);
+        if desc.MaxAnisotropy != own {
+            static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&own) {
+                said.push(own);
+                drop(said);
+                tracing::info!(own, "samplers: the title's own anisotropy, raised to 16");
+            }
+        }
+    }
+    desc
 }
 
 /// The console's sampler description (27 words): flags, magnification,
@@ -94,6 +226,13 @@ fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    let mode = upscaler_bias();
+    say_bias(f32::from_bits(words[11]), f32::from_bits(words[12]), mode);
+    console_with(words, mode)
+}
+
+/// [`console`] with what becomes of the upscaler's bias given.
+fn console_with(words: &[u32; 27], mode: UpscalerBias) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -103,7 +242,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12), crate::perf_flags::secondary_mip_bias()),
+        bias: level_bias(f(11), f(12), mode),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -115,31 +254,102 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 mod tests {
     use super::*;
 
+    const MODES: [UpscalerBias; 3] = [UpscalerBias::Title, UpscalerBias::Soft, UpscalerBias::Off];
+
     #[test]
     fn combine_bias_words_before_host_policy() {
-        for (primary, secondary, expected) in [
-            (0.0f32, -1.5f32, -1.5f32),
-            (-0.25, -2.0, -2.25),
-            (-0.0, -0.0, -0.0),
-            (1.0, 31.0 / 16.0, 2.9375),
-            (1.0, 3.0, 2.9375),
-            (f32::NAN, -4.0, -2.0),
-            (0.5, f32::INFINITY, 0.5),
-            (f32::NEG_INFINITY, f32::NAN, 0.0),
-            (15.0, 1.0, D3D12_MIP_LOD_BIAS_MAX),
-            (-15.0, -2.0, D3D12_MIP_LOD_BIAS_MIN),
-            (f32::MAX, 0.0, D3D12_MIP_LOD_BIAS_MAX),
+        for (primary, secondary, title, soft, off) in [
+            (0.0f32, -1.5f32, -1.5f32, -0.5f32, 0.0f32),
+            (-0.25, -2.0, -2.25, -1.25, -0.25),
+            (-0.0, -0.0, -0.0, -0.0, -0.0),
+            (-0.0, -1.0, -1.0, -0.0, -0.0),
+            // One above 0 is not the upscaler's.
+            (1.0, 31.0 / 16.0, 2.9375, 2.9375, 1.0),
+            (1.0, 3.0, 2.9375, 2.9375, 1.0),
+            (f32::NAN, -4.0, -2.0, -2.0, 0.0),
+            (0.5, f32::INFINITY, 0.5, 0.5, 0.5),
+            (0.5, f32::NEG_INFINITY, 0.5, 0.5, 0.5),
+            (f32::NEG_INFINITY, f32::NAN, 0.0, 0.0, 0.0),
+            (15.0, 1.0, D3D12_MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MAX, 15.0),
+            (-15.0, -2.0, D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MIN, -15.0),
+            (f32::MAX, 0.0, D3D12_MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MAX),
         ] {
-            assert_eq!(level_bias(primary, secondary, true).to_bits(), expected.to_bits());
+            let mut words = [0; 27];
+            (words[11], words[12]) = (primary.to_bits(), secondary.to_bits());
+            for (mode, expected) in MODES.into_iter().zip([title, soft, off]) {
+                let bias = console_with(&words, mode).MipLODBias;
+                assert_eq!(bias.to_bits(), expected.to_bits(), "{mode:?} of {primary} and {secondary}: {bias}");
+            }
+        }
+    }
+
+    /// At each quality of an upscaler, from the second bias the title has there.
+    #[test]
+    fn the_bias_follows_the_render_size() {
+        for (scale, title, soft) in [
+            (1.0f32, -1.0f32, 0.0f32),
+            (2.0 / 3.0, -1.585, -0.585),
+            (0.58, -1.786, -0.786),
+            (0.5, -2.0, -1.0),
+            // (The console's field ends at -2.)
+            (1.0 / 3.0, -2.0, -1.585),
+        ] {
+            let given = scale.log2() - 1.0;
+            for (mode, expected) in MODES.into_iter().zip([title, soft, 0.0]) {
+                let bias = level_bias(0.0, given, mode);
+                assert!((bias - expected).abs() < 1e-3, "{mode:?} at {scale}: {bias}");
+            }
         }
     }
 
     #[test]
-    fn disabled_secondary_bias_ignores_word_12_and_preserves_primary() {
-        assert_eq!(level_bias(0.0, -1.5, false).to_bits(), 0.0f32.to_bits());
-        assert_eq!(level_bias(-0.0, -1.5, false).to_bits(), (-0.0f32).to_bits());
-        assert_eq!(level_bias(-0.25, -2.0, false).to_bits(), (-0.25f32).to_bits());
-        assert_eq!(level_bias(f32::NAN, -2.0, false).to_bits(), 0.0f32.to_bits());
+    fn the_switch_takes_its_words_and_those_it_had() {
+        for (words, mode) in [
+            (&["title", "1", "on", "true", "yes", " Title ", "1 "][..], Some(UpscalerBias::Title)),
+            (&["soft", "SOFT", " soft\t"][..], Some(UpscalerBias::Soft)),
+            (&["", " ", "off", "0", "false", "no", "OFF"][..], Some(UpscalerBias::Off)),
+            (&["2", "-0.5", "auto", "softer"][..], None),
+        ] {
+            for word in words {
+                assert_eq!(UpscalerBias::parse(word), mode, "{word:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_second_bias_below_zero_is_the_upscaler_s() {
+        let mut words = [0; 27];
+        for (secondary, is) in
+            [(-1.5f32, true), (-4.0, true), (0.0, false), (-0.0, false), (0.5, false), (f32::NAN, false), (f32::NEG_INFINITY, false)]
+        {
+            words[12] = secondary.to_bits();
+            for mode in MODES {
+                assert_eq!(mode.given_to(&words), is && mode != UpscalerBias::Off, "{mode:?} {secondary}");
+            }
+        }
+    }
+
+    #[test]
+    fn sixteen_to_one_is_for_what_the_title_filters_anisotropically() {
+        let sampler = |mag: u32, min: u32, own: u32, change: fn(&mut [u32; 27])| {
+            let mut words = [0; 27];
+            (words[1], words[2], words[3], words[13]) = (mag, min, 2, own);
+            words[10] = 12.0f32.to_bits();
+            change(&mut words);
+            let d = console_with(&words, UpscalerBias::Off);
+            [false, true].map(|on| ratio(d.Filter, d.MaxAnisotropy, on))
+        };
+        for (mag, min) in [(3, 3), (1, 3), (3, 1), (2, 3)] {
+            for own in [1, 2, 4, 8, 16] {
+                assert_eq!(sampler(mag, min, own, |_| ()), [own, 16], "{mag} {min} {own}");
+            }
+        }
+        assert_eq!(sampler(1, 1, 4, |_| ()), [1, 1], "trilinear");
+        assert_eq!(sampler(0, 0, 4, |_| ()), [1, 1], "point");
+        assert_eq!(sampler(2, 2, 1, |_| ()), [1, 1], "anisotropic point at 1 to 1 reads one texel");
+        assert_eq!(sampler(3, 3, 4, |w| w[16] = 4), [4, 4], "comparison");
+        assert_eq!(sampler(3, 3, 4, |w| w[5] = 1), [4, 4], "minimum");
+        assert_eq!(sampler(3, 3, 4, |w| w[5] = 2), [4, 4], "maximum");
     }
 
     #[test]
@@ -150,7 +360,9 @@ mod tests {
             words[1..=3].copy_from_slice(&filters);
             for bias in [-1.5f32, -0.0, 0.5] {
                 words[11] = bias.to_bits();
-                assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
+                for mode in MODES {
+                    assert_eq!(console_with(&words, mode).MipLODBias.to_bits(), words[11]);
+                }
             }
         }
     }
