@@ -12989,7 +12989,8 @@ impl<'a> Lower<'a> {
             && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
             && at / 32 < super::shader::TABLE_LIST_WORDS
             && let slot = self.x.native.layout[a.param].slot
-            && (self.s.table_lists.len() < super::shader::TABLE_LISTS_MOST || self.s.table_lists.iter().any(|t| t.0 == slot))
+            && (self.s.table_lists.len() < super::shader::table_lists_most(self.x.native.stage)
+                || self.s.table_lists.iter().any(|t| t.0 == slot))
         {
             let h = self.s.table_list_handle(slot);
             let row = self.s.m.i32(at / 32 >> 2);

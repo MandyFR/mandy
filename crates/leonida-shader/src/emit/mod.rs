@@ -1202,6 +1202,22 @@ pub(super) fn has_multi_returning_lds_counters(p: &ir::Program) -> bool {
     first_block.is_some_and(|b| block_in_loop(p, b))
 }
 
+/// The dwords of a root signature the program `l` takes: its user data, a root descriptor for each
+/// buffer of its own (two), a table for its lists' raw view and for each title buffer it writes (one).
+fn root_dwords(l: &lower::Lowered) -> u32 {
+    let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    let buffers = l.root_cbvs.len() + l.table_lists.len() + l.root_constants.len() + l.root_srvs.len() + l.root_uavs.len();
+    user + 2 * buffers as u32 - u32::from(l.root_srvs.contains(&SLOT_TABLES))
+}
+
+/// Whether the program `l` of a stage of a draw reads its lists through a root it takes more of
+/// than its share ([`shader::root_share`]).
+// Adapted: see docs/credits.md.
+fn past_share(stage: HwStage, l: &lower::Lowered) -> bool {
+    let shared = stage != HwStage::Cs && shader::draw_roots() != shader::DrawRoots::Listed;
+    shared && !l.table_lists.is_empty() && root_dwords(l) > shader::root_share(stage)
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1292,13 +1308,20 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
-        lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
-            passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || {
-                passes::with_own_rounding(by_hash::own_rounding(c), || lower::lower(&parts))
+    let lowered = || {
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+            lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
+                passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || {
+                    passes::with_own_rounding(by_hash::own_rounding(c), || lower::lower(&parts))
+                })
             })
         })
-    })?;
+    };
+    let mut l = lowered()?;
+    // A stage of a draw past its share of the root: its lists read as before.
+    if past_share(native.stage, &l) {
+        l = shader::without_root_lists(lowered)?;
+    }
     let wave_size = l.wave_size;
     if l.unsafe_split {
         UNSAFE_SPLITS.with_borrow_mut(|of| of.push(*blake3::hash(&l.dxil).as_bytes()));

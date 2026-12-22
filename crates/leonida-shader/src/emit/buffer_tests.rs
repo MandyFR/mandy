@@ -4066,11 +4066,14 @@ mod image_rule_tests {
         assert!(theirs.root_srvs.contains(&SLOT_TABLES) && theirs.root_srvs.contains(&SLOT_SHIFTS), "{:?}", theirs.root_srvs);
     }
 
-    /// The lists through the root: every compute program, the pixel programs listed, no other stage,
-    /// and no program with a replacement.
+    /// The lists through the root: every compute program; of a draw's, the pixel programs listed,
+    /// every pixel program or every one, as [`draw_roots`] says, but for one past its share of the
+    /// root; and no program with a replacement.
     #[test]
     fn the_stages_that_read_their_lists_through_the_root() {
-        use crate::emit::shader::{REPLACED_TEST, ROOT_TABLES_TEST, root_lists};
+        use crate::emit::shader::{
+            DRAW_ROOTS_TEST, DrawRoots, REPLACED_TEST, ROOT_TABLES_TEST, root_lists, without_root_lists,
+        };
         const STAGES: [HwStage; 4] = [HwStage::Cs, HwStage::Ps, HwStage::Ms, HwStage::Vs];
         let of = |root_lists_on: bool, replaced: Option<u64>| {
             let _listed = enter_lowering(Lowering { root_lists: root_lists_on, ..Lowering::default() });
@@ -4084,6 +4087,34 @@ mod image_rule_tests {
         assert_eq!(of(true, None), [true, true, false, false]);
         assert_eq!(of(true, Some(0)), [false; 4], "a replacement's program");
         assert_eq!(STAGES.map(root_lists), [false; 4], "the switch off (as in tests)");
+        let drawn = |roots: DrawRoots, on: bool| {
+            DRAW_ROOTS_TEST.set(Some(roots));
+            ROOT_TABLES_TEST.set(Some(on));
+            let of = (STAGES.map(root_lists), without_root_lists(|| STAGES.map(root_lists)));
+            (ROOT_TABLES_TEST.set(None), DRAW_ROOTS_TEST.set(Some(DrawRoots::Listed)));
+            of
+        };
+        let compute = [true, false, false, false];
+        assert_eq!(drawn(DrawRoots::Listed, true), (compute, compute));
+        assert_eq!(drawn(DrawRoots::Pixel, true), ([true, true, false, false], compute));
+        assert_eq!(drawn(DrawRoots::Every, true), ([true; 4], compute));
+        assert_eq!(drawn(DrawRoots::Every, false), ([false; 4], [false; 4]), "LEONIDA_ROOT_TABLES=0");
+    }
+
+    /// The switch's levels, and the first for anything else.
+    #[test]
+    fn the_levels_of_the_draws_switch() {
+        use crate::emit::shader::{DrawRoots, parse_draw_roots};
+        for (value, roots) in [
+            (None, DrawRoots::Listed),
+            (Some("0"), DrawRoots::Listed),
+            (Some("1"), DrawRoots::Pixel),
+            (Some(" 2 "), DrawRoots::Every),
+            (Some("3"), DrawRoots::Listed),
+            (Some(""), DrawRoots::Listed),
+        ] {
+            assert_eq!(parse_draw_roots(value), roots, "{value:?}");
+        }
     }
 
     /// The cache keeps the two forms of a program apart, and every program without a replacement
