@@ -445,12 +445,12 @@ fn bench() {
         let name = ms(at);
         let mut indexed = Vec::new();
         let at = Instant::now();
-        watched.meeting(&super::joined(changes), |watch| indexed.extend(picks.by_watch[&watch].iter().copied()));
+        watched.meeting(&super::joined(changes), |watch| indexed.extend(picks.by_watch[&watch].iter()));
         let by_index = ms(at);
         assert_eq!(indexed.len(), slots.len());
         let few = [(base + round * SIZE, base + (round + 1) * SIZE)];
         let at = Instant::now();
-        watched.meeting(&few, |watch| indexed.extend(picks.by_watch[&watch].iter().copied()));
+        watched.meeting(&few, |watch| indexed.extend(picks.by_watch[&watch].iter()));
         let one = ms(at);
         let at = Instant::now();
         let spans = picks.published_spans_with(false);
