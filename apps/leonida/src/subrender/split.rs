@@ -1424,9 +1424,6 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
             *((tls + 0x9A5) as *mut u8) = 0;
         }
         bind_common(base, gctx, role == 4);
-        if role == 3 && gctx != 0 {
-            rebind_mirror_cbvs(base, gctx);
-        }
         // Part A2 (`0x15b5120..0x15b59ea`) tests `dil` worked out in A1
         // three times before `0x15b59ed: mov rdi, rbx`; B and C sit after
         // it and expect `rdi == rbx` (`this_ptr`).
@@ -1476,9 +1473,27 @@ extern "C" fn on_light_at_63b4() -> usize {
         }
         3 => {
             LIGHT_SYNC.wait(TLS_EPOCH.get(), Turns::PASSED);
+            // The mirrors' constants are made from what A writes up to mark
+            // 46: not at this piece's start, where A may still be writing it.
+            // (Source: docs/credits.md.)
+            #[cfg(not(test))]
+            mirrors_here();
+            #[cfg(test)]
+            tests::mirrors_here();
             0
         }
         _ => 0,
+    }
+}
+
+/// The mirrors' constants bound in this thread's context.
+#[cfg_attr(test, allow(dead_code))]
+fn mirrors_here() {
+    let gctx = context();
+    if gctx != 0 {
+        // SAFETY: on a piece's recording thread, with its live context; the
+        // places are the build's, byte-verified.
+        unsafe { rebind_mirror_cbvs(BASE.load(Ordering::Relaxed), gctx) };
     }
 }
 

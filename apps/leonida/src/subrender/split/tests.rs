@@ -492,6 +492,16 @@ fn a_piece_is_behind_until_the_ones_it_waits_for_have_begun() {
 
 // The waits.
 
+thread_local! {
+    /// What A had said when this thread bound the mirrors' constants.
+    static MIRRORS_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// In place of the title's functions, which a test has not.
+pub(super) fn mirrors_here() {
+    MIRRORS_AT.set(LIGHT_SYNC.flags.load(Ordering::Acquire));
+}
+
 #[test]
 fn part_c_begins_when_a_is_past_what_they_share_and_not_at_mark_47() {
     let _one = nothing_in_flight();
@@ -502,6 +512,8 @@ fn part_c_begins_when_a_is_past_what_they_share_and_not_at_mark_47() {
             let c = s.spawn(|| {
                 as_role(3, tier);
                 assert_eq!(on_light_at_63b4(), 0);
+                let there = Turns::PASSED_46 | Turns::PASSED;
+                assert_eq!(MIRRORS_AT.get() & there, there, "the mirrors' constants are A's when they are bound");
                 TLS_BLOCKED_US.get()
             });
             std::thread::sleep(std::time::Duration::from_millis(50));
