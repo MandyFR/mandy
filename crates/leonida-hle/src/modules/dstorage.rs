@@ -2118,29 +2118,77 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
     read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), inflate_cache::release_decoded)
 }
 
+/// The waits before a read Windows refused for want of memory is asked again,
+/// in milliseconds: some 1.5 s in all.
+const PRESSURE_WAITS_MS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// Whether Windows refused a read for memory or resources it may have again in
+/// a moment, not for the read itself.
+fn short_of_memory(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_COMMITMENT_LIMIT, ERROR_NO_SYSTEM_RESOURCES, ERROR_NONPAGED_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_OUTOFMEMORY, ERROR_PAGED_SYSTEM_RESOURCES, ERROR_WORKING_SET_QUOTA,
+    };
+    error.raw_os_error().is_some_and(|code| {
+        [
+            ERROR_NOT_ENOUGH_MEMORY,
+            ERROR_OUTOFMEMORY,
+            ERROR_NO_SYSTEM_RESOURCES,
+            ERROR_NONPAGED_SYSTEM_RESOURCES,
+            ERROR_PAGED_SYSTEM_RESOURCES,
+            ERROR_WORKING_SET_QUOTA,
+            ERROR_COMMITMENT_LIMIT,
+        ]
+        .contains(&(code as u32))
+    })
+}
+
 #[inline]
 fn read_exact_with(
     out: &mut [u8],
     offset: u64,
-    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
     release: impl FnOnce(),
 ) -> Result<(), (usize, HRESULT)> {
-    use windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES;
+    read_exact_waiting(out, offset, read, release, std::thread::sleep)
+}
 
+/// [`read_exact_with`], its waits made by `wait`. A read refused for want of
+/// memory is asked again once `release` has given some back, then after each
+/// of [`PRESSURE_WAITS_MS`]: the title takes a failed read of an archive for a
+/// broken one, and stays on its loading screen or ends. Adapted from a
+/// GPL-3.0-or-later port (docs/credits.md).
+#[inline]
+fn read_exact_waiting(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<(), (usize, HRESULT)> {
+    let retries = inflate_cache::retries();
     let mut done = 0;
-    let mut reclaim = inflate_cache::retries().then_some(release);
+    let mut reclaim = retries.then_some(release);
+    let mut waits = PRESSURE_WAITS_MS.iter().take(if retries { usize::MAX } else { 0 });
     while done < out.len() {
         match read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
             // Even sub-KiB archive reads can fail at the Windows commit
             // limit. Shed the decoded cache once and resume at the first
-            // unread byte. A second failure still completes the request.
-            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES as i32) => {
-                let Some(release) = reclaim.take() else {
+            // unread byte; then wait for the memory, for a while.
+            Err(error) if short_of_memory(&error) => {
+                if let Some(release) = reclaim.take() {
+                    release();
+                } else if let Some(&ms) = waits.next() {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(%error, "DirectStorage: Windows has no memory for a read; asked again after a wait (said once)");
+                    });
+                    wait(std::time::Duration::from_millis(ms));
+                } else {
                     return Err((done, from_win32(&error)));
-                };
-                release();
+                }
             }
             Err(error) => return Err((done, from_win32(&error))),
         }
@@ -2444,21 +2492,22 @@ mod queue_tests {
     fn archive_pressure_is_bounded_and_other_errors_pass_through() {
         let pressure = 0x8007_05aau32 as i32;
         let denied = 0x8007_0005u32 as i32;
-        for (first, last, expected, done, reclaims) in [
-            (5, Ok(0), denied, 2, 0),
-            (1450, Err(1450), pressure, 3, 1),
-            (1450, Err(5), denied, 3, 1),
-            (1450, Ok(0), END_OF_FILE, 3, 1),
+        for (first, last, expected, done, reclaims, waited) in [
+            (5, Ok(0), denied, 2, 0, &[][..]),
+            (1450, Err(1450), pressure, 3, 1, &PRESSURE_WAITS_MS[..]),
+            (1450, Err(5), denied, 3, 1, &[]),
+            (1450, Ok(0), END_OF_FILE, 3, 1, &[]),
         ] {
             let mut out = [0; 4];
-            let mut steps = [Ok(2), Err(first), Ok(1), last].into_iter();
+            let mut steps = [Ok(2), Err(first), Ok(1)].into_iter();
             let mut releases = 0;
-            let result = read_exact_with(
+            let mut waits = Vec::new();
+            let result = read_exact_waiting(
                 &mut out,
                 17,
                 |buf, at| {
                     assert_eq!(at + buf.len() as u64, 21);
-                    match steps.next().unwrap() {
+                    match steps.next().unwrap_or(last) {
                         Ok(n) => {
                             buf[..n].fill(1);
                             Ok(n)
@@ -2467,11 +2516,40 @@ mod queue_tests {
                     }
                 },
                 || releases += 1,
+                |time| waits.push(time.as_millis() as u64),
             );
             assert_eq!(result, Err((done, expected)));
             assert_eq!(releases, reclaims);
+            assert_eq!(waits, waited);
             assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
         }
+    }
+
+    #[test]
+    fn a_read_refused_for_memory_is_asked_again_until_it_is_there() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!([8, 14, 1450, 1451, 1452, 1453, 1455].into_iter().all(|code| short_of_memory(&error(code))));
+        assert!([2, 5, 38, 1454].into_iter().all(|code| !short_of_memory(&error(code))));
+        assert!(PRESSURE_WAITS_MS.iter().sum::<u64>() < 2000);
+
+        let mut refusals = [1455, 8, 14].into_iter();
+        let (mut out, mut releases, mut waits) = ([0; 4], 0, Vec::new());
+        let result = read_exact_waiting(
+            &mut out,
+            100,
+            |buf, at| {
+                assert_eq!(at, 100);
+                if let Some(code) = refusals.next() {
+                    return Err(error(code));
+                }
+                buf.copy_from_slice(b"wxyz");
+                Ok(4)
+            },
+            || releases += 1,
+            |time| waits.push(time.as_millis()),
+        );
+        assert_eq!((result, &out, releases), (Ok(()), b"wxyz", 1));
+        assert_eq!(waits, [2, 5]);
     }
 
     /// Held by each test that uses the program's one scheduler: a test that
