@@ -525,7 +525,7 @@ mod leonida_session_tests {
         at += 60_000;
         assert!(!w.look(1, true, false, at));
         let from = at;
-        while !w.look(1, true, false, at) {
+        while at - from < 60_000 && !w.look(1, true, false, at) {
             at += 33;
         }
         assert!((14_000..15_100).contains(&(at - from)), "{}", at - from);
