@@ -111,6 +111,7 @@ use crate::sparse::{Class, Span, Sparse};
 
 mod compact;
 pub(crate) mod gathers;
+mod hold;
 mod nothing;
 
 pub(crate) mod opt;
@@ -1672,6 +1673,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    if hold::held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
@@ -2729,7 +2734,7 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || hold::held() {
         count(hash, P_DROPPED);
         return false;
     }
