@@ -5,6 +5,9 @@
 //! host binaries alike. This crate never modifies anything; patching lives in
 //! `leonida-loader`, which uses the raw offsets exported from [`layout`].
 
+// Built from another checkout into the same target folder, it is built again (`.cargo/config.toml`).
+const _: Option<&str> = option_env!("MANDY_SOURCE_TREE");
+
 mod image;
 pub mod implib;
 pub mod layout;

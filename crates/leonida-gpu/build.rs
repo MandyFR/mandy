@@ -2,6 +2,8 @@
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
 fn main() {
+    // `.cargo/config.toml` says why.
+    println!("cargo:rerun-if-env-changed=MANDY_SOURCE_TREE");
     println!("cargo:rerun-if-changed=d3d12ma");
     // The directory line covers files added or removed; these name the files
     // compiled below and the header both of them include, so an edit of one

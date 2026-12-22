@@ -508,6 +508,8 @@ fn emit_preview_version_res(out_dir: &PathBuf) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // `.cargo/config.toml` says why.
+    println!("cargo:rerun-if-env-changed=MANDY_SOURCE_TREE");
     println!("cargo:rerun-if-changed=rvas-1.0.2.1.json");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
     // No names catalogue: the multiplayer reads names only for Menyoo's menu.
