@@ -199,6 +199,113 @@ fn a_phase_that_needs_the_buffer_pass_waits_for_an_earlier_one_to_take_it() {
     // Due, and the long one is the first that needs it: it would take it in
     // its turn too.
     assert_eq!(pick(&without, due), Pick { at: 1, left: false });
+    // Due, and a lower task being recorded is about to take it: the long one
+    // goes, to wait for it there; not where only a later one comes.
+    let coming = |lower| Now { asking: true, coming: Some(lower), ..due };
+    assert_eq!(pick(&without, coming(1)), Pick { at: 1, left: false });
+    assert_eq!(pick(&without, coming(2)), Pick { at: 2, left: true });
+    // The one in the ring before it does not hold it either: it is behind the
+    // one that comes too.
+    assert_eq!(pick(&queue, coming(0)), Pick { at: 2, left: false });
+}
+
+#[test]
+fn a_long_phase_starts_while_the_lower_one_comes_to_the_pass() {
+    // Tasks 3 (asks for the pass), 4 (does not) and 5, the long one (asks).
+    let made = [5, 9, 1].map(|id| Made { id, us: if id == 1 { 13_000 } else { 100 }, after: None });
+    for (coming, second, left) in [(none_coming as fn() -> Option<u32>, 1, 1), (|| Some(3), 2, 0), (|| Some(6), 1, 1)] {
+        let mut title = Title::new();
+        let mut order = order_of(&mut title);
+        for m in &made {
+            order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, if m.id == 9 { NOTHING } else { ASKED }, 0);
+        }
+        order.coming = coming;
+        title.queue(&made, 3, 2);
+        // Task 3 is taken at its turn, and the pass is still due ...
+        let (first, head) = title.take(Some(&order), 0, true).unwrap();
+        assert_eq!((first, head), (0, Taken { asks: true, ..Taken::default() }));
+        // SAFETY: the test's own memory.
+        assert_eq!(unsafe { order.head_number() }, Some(4));
+        // ... so the long one starts only where a lower one comes to it.
+        let (task, taken) = title.take(Some(&order), 4, true).unwrap();
+        assert_eq!((task, taken.ahead), (second, second == 2));
+        assert_eq!(order.counts[2].load(Ordering::Relaxed), left);
+    }
+}
+
+#[test]
+fn the_longest_phase_is_the_one_recorded_lately_that_took_longest() {
+    let t = Times::new();
+    assert_eq!(t.longest(1), 0, "no history: none");
+    let [a, b, c] = [1, 78, 65].map(|id| key(0x100 * id as usize, id));
+    t.add(a, LONG_US - 1, NOTHING, 1);
+    assert_eq!(t.longest(1), 0, "none is long");
+    t.add(b, 9_000, ASKED, 1);
+    t.add(c, 12_000, NOTHING, 1);
+    assert_eq!(t.longest(2), c);
+    t.add(b, 9_000, NOTHING, 2 + GONE);
+    assert_eq!(t.longest(2 + GONE), b, "one not recorded any more is not it");
+}
+
+#[test]
+fn what_the_longest_phase_stands_behind_adds_up_to_its_start() {
+    let w = Watch::new();
+    assert_eq!(w.text([0; 3], 1.0), None);
+    let us = |i: usize| w.behind[i].load(Ordering::Relaxed);
+    for _ in 0..2 {
+        w.begin(77, 1_000);
+        w.look(Some(Stands::Waits), 3_000);
+        w.look(Some(Stands::Waits), 3_500);
+        w.look(Some(Stands::Pass), 4_000);
+        w.look(Some(Stands::Full), 6_000);
+        w.look(None, 6_500);
+        assert_eq!(w.key.load(Ordering::Relaxed), 0, "no more looked for in this frame");
+    }
+    assert_eq!([0, 1, 2, 3, 4].map(us), [2_000, 4_000, 1_000, 0, 0]);
+    let [frames, seen, start] = w.sums.each_ref().map(|s| s.load(Ordering::Relaxed));
+    assert_eq!((frames, seen, start), (2, 4_000, 11_000));
+    assert_eq!(seen + (0..5).map(us).sum::<u64>(), start);
+    // Taken the first time it is seen.
+    w.begin(77, 10_000);
+    w.look(None, 10_400);
+    let text = w.text([6, 9_000, 3], 3.0).unwrap();
+    assert!(text.starts_with("the longest phase was in the ring 1.47 ms into the phases and started 3.80 ms into them"), "{text}");
+    assert!(text.ends_with("waited 2.00 times for the pass, 3.00 ms, and gave up 1.00 times"), "{text}");
+    assert_eq!(w.text([0; 3], 1.0), None, "taken back to nothing");
+}
+
+#[test]
+fn the_choice_says_how_the_longest_phase_stands() {
+    let mut title = Title::new();
+    let order = order_of(&mut title);
+    let made = [
+        Made { id: 5, us: 100, after: None },
+        Made { id: 6, us: 100, after: None },
+        Made { id: 1, us: 13_000, after: Some(0) },
+        Made { id: 7, us: 100, after: None },
+    ];
+    for m in &made {
+        order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, if m.id == 7 { NOTHING } else { ASKED }, 1);
+    }
+    title.queue(&made, 0, 2);
+    order.watch.begin(order.times.longest(1), 0);
+    assert_eq!(order.watch.key.load(Ordering::Relaxed), key(0x1010, 1));
+    let stands = || order.watch.stood.load(Ordering::Relaxed);
+    let ring = title.ring.clone();
+    // SAFETY: the test's own memory.
+    let look = |most, due, short| unsafe { order.choose(most, || due, || short) };
+    look(4, true, false);
+    assert_eq!(stands(), Stands::Waits as u32);
+    title.waits[2].store(-1, Ordering::Release);
+    look(4, true, false);
+    assert_eq!(stands(), Stands::Pass as u32);
+    look(0, true, false);
+    assert_eq!(stands(), Stands::Full as u32);
+    look(4, false, true);
+    assert_eq!((stands(), &title.ring), (Stands::Pages as u32, &ring));
+    assert!(look(4, false, false).ahead);
+    assert_eq!(order.watch.key.load(Ordering::Relaxed), 0);
+    assert_eq!(order.watch.sums[0].load(Ordering::Relaxed), 1);
 }
 
 #[test]

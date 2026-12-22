@@ -628,7 +628,7 @@ thread_local! {
     static TLS_REPLAYED: Cell<u64> = const { Cell::new(0) };
 }
 
-fn now_us() -> u64 {
+pub(super) fn now_us() -> u64 {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
