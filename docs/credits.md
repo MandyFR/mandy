@@ -452,6 +452,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_AUDIO_FAST_CORES`, `LEONIDA_AUDIO_HIGH_QOS`, `LEONIDA_AUDIO_MMCSS`, `modules/audiothreads.rs`), here for the
   XMA decoder and the title's own threads, this tree having no Opus or convolution workers. Written here: the priority
   given back to the title's threads that make sound (`LEONIDA_AUDIO_TITLE_PRIORITY`) and the count of holes.
+  Its `modules/audio.rs` (as of `v0.9.0`) is the source of the XMA voices decoded ahead of the mixer, which refills
+  their rings as it reads (`LEONIDA_XMA_LEAD_MS`, `modules/audio.rs`). Written here: that a voice's end waits for its
+  last samples, the pass that goes back to the rings between two frames decoded ahead, and the tests.
   Of its storage layer too (`2475487`, `d494eb0`), with the tests: decoded zlib requests kept in memory, inflated into
   memory that is not initialised (`LEONIDA_INFLATE_CACHE_MB`), and failed reads tried again (`LEONIDA_DSTORAGE_RETRY`),
   both in `dstorage/inflate_cache.rs`; the buffers used again (`LEONIDA_DSTORAGE_SCRATCH`, `dstorage/scratch.rs`, itself
