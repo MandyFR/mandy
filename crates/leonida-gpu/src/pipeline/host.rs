@@ -479,6 +479,9 @@ pub(crate) struct Plan {
     pub(crate) lists: bool,
     /// It reads some through root constant buffers, which lie on 256 bytes.
     pub(crate) table_lists: bool,
+    /// Its program has a replacement, so it takes a list's words as slots alone, whether the
+    /// replacement runs or the translation does (`leonida_shader::emit::plain_words`).
+    pub(crate) plain_words: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -526,7 +529,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    fn of(t: &Translated, plain_words: bool) -> Plan {
         use leonida_shader::RootType;
         use leonida_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -604,6 +607,7 @@ impl Plan {
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES) || !host.table_lists.is_empty() || !host.root_constants.is_empty(),
             table_lists: !host.table_lists.is_empty(),
+            plain_words,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -912,7 +916,7 @@ impl HostPipeline {
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::heap_views)
                 },
                 form,
-                plan: Plan::of(translated),
+                plan: Plan::of(translated, u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::plain_words)),
                 promoted: None,
             };
             let dwords = t.user_data_dwords();

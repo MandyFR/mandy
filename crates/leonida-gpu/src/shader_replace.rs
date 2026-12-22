@@ -713,6 +713,27 @@ fn pick_guard_variant_for(file: &File, guard: bool) -> &File {
     }
 }
 
+/// Tells the translator which programs have a replacement (`programs`, their hashes): it keeps those
+/// alone in the form replacements are written for, a table list's word as the slot alone and the
+/// lists read through one raw view (`leonida_shader::emit::set_replaced`), and the draw gives their
+/// stages such lists (`crate::draw`, `write_words`). With `LEONIDA_REPLACE_OWN_FORM` (`asked`) at
+/// `0`, every program is kept in that form, as before the switch
+/// (`leonida_shader::emit::set_replacements_used`). Before the first translation.
+fn keep_their_form(programs: Vec<u64>, asked: Option<&str>) {
+    let theirs_alone = !asked.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+    if theirs_alone {
+        tracing::info!(
+            programs = programs.len(),
+            "shader replacements: the programs they stand in for keep the plain table lists, every other program its own \
+             form (LEONIDA_REPLACE_OWN_FORM)"
+        );
+        leonida_shader::emit::set_replaced(programs);
+    } else {
+        tracing::info!("shader replacements: every program keeps the plain table lists (LEONIDA_REPLACE_OWN_FORM=0)");
+        leonida_shader::emit::set_replacements_used();
+    }
+}
+
 /// Reads the replacements' folder ([`folder`]), if there is one, once.
 /// Called at the start of `leonida run` and `translate`, before any program
 /// is translated; each stops on the error, which names the folder.
@@ -730,15 +751,17 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             };
             tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
-            // They take a table list's word as a slot alone.
-            leonida_shader::emit::set_replacements_used();
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
                 let _ = RAW.set(read_raw(&dir.join("raw")));
             }
-            read(&dir).map(compact)
+            let files = read(&dir).map(compact)?;
+            // They take a table list's word as a slot alone, and their lists through one raw view.
+            let programs = files.keys().map(|k| k.0).chain(RAW.get().into_iter().flat_map(|raw| raw.keys().copied()));
+            keep_their_form(programs.map(|h| h.0).collect(), std::env::var("LEONIDA_REPLACE_OWN_FORM").ok().as_deref());
+            Ok(files)
         })
         .as_ref()
         .map(|_| ())

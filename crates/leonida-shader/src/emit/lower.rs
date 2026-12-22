@@ -3048,7 +3048,7 @@ fn select_root_constants(
 ) -> std::collections::BTreeMap<(u8, u16), super::RootConstants> {
     use std::collections::BTreeMap;
     let mut out = BTreeMap::new();
-    if x.native.stage != HwStage::Cs || !super::root_tables() {
+    if x.native.stage != HwStage::Cs || !super::shader::program_root_tables() {
         return out;
     }
     #[derive(Default)]
@@ -12216,7 +12216,7 @@ impl<'a> Lower<'a> {
         if props != (11, 0) {
             self.note_slot(src);
             // (a texture's slot has no shift; typed, raw and structured buffers: shapes 10 to 12)
-            if matches!(props.0 & 0xFF, 10..=12) && super::shader::packed_shifts() && self.through_tables(src, false) {
+            if matches!(props.0 & 0xFF, 10..=12) && super::shader::program_packed_shifts() && self.through_tables(src, false) {
                 return self.without_shift(index);
             }
             return index;
@@ -12298,7 +12298,7 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let named = if buffer && super::shader::packed_shifts() { self.without_shift(entry) } else { entry };
+        let named = if buffer && super::shader::program_packed_shifts() { self.without_shift(entry) } else { entry };
         let slot = self.s.m.select(c, in_heap, heap_view, named);
         // (The shift drops the flag: offsets are below 2^32 bytes.) With `CBV_RAW_GROUPS`, the
         // host's bound on the units stated in the code ([`super::shader::IN_HEAP_UNITS`]: every
@@ -12743,7 +12743,7 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let shift = if !super::shader::packed_shifts() {
+        let shift = if !super::shader::program_packed_shifts() {
             self.shift_at(index)
         } else if self.through_tables(src, true) {
             let c = self.cur;
@@ -12949,7 +12949,7 @@ impl<'a> Lower<'a> {
             && !sampler
             && self.x.native.stage == HwStage::Cs
             && a.dynamic.is_none()
-            && super::root_tables()
+            && super::shader::program_root_tables()
             && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
             && at / 32 < super::shader::TABLE_LIST_WORDS
             && let slot = self.x.native.layout[a.param].slot

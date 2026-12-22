@@ -838,6 +838,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             *f.finalize().as_bytes()
         }
     };
+    // And the form a replacement takes, for the programs that have one.
+    let digest = super::shader::replaced_keyed(digest, h);
     // (the code is scanned only with the switch on)
     let on = super::lower::cube_grad_sample();
     let cube_grads = on

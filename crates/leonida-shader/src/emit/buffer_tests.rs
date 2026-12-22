@@ -4020,4 +4020,42 @@ mod image_rule_tests {
         assert_eq!((rooted.table_lists, rooted.root_srvs.contains(&crate::emit::SLOT_TABLES)), (vec![1], false));
         assert!(rooted.root_constants.is_empty(), "the table names no constants");
     }
+
+    /// A program with a replacement keeps the form replacements are written for: its lists through
+    /// one raw view and the shifts from the host's own table, whatever the other programs take.
+    #[test]
+    fn a_program_with_a_replacement_reads_plain_lists() {
+        use crate::emit::shader::{REPLACED_TEST, ROOT_TABLES_TEST};
+        use crate::emit::{SLOT_SHIFTS, SLOT_TABLES};
+        // (outside [`by_hash::enter_hash`] the program lowered has the hash 0)
+        let w = mubuf_store_raw(0, 3, 0);
+        let lowered = |replaced: Option<u64>| {
+            ROOT_TABLES_TEST.set(Some(true));
+            REPLACED_TEST.set(replaced);
+            let low = lower_cs_wave64(&w, 0, Lowering::default()).0;
+            (ROOT_TABLES_TEST.set(None), REPLACED_TEST.set(None));
+            low
+        };
+        let (own, theirs, other) = (lowered(None), lowered(Some(0)), lowered(Some(1)));
+        for low in [&own, &other] {
+            assert_eq!(low.table_lists, [1]);
+            assert!(!low.root_srvs.contains(&SLOT_TABLES) && !low.root_srvs.contains(&SLOT_SHIFTS), "{:?}", low.root_srvs);
+        }
+        assert!(theirs.table_lists.is_empty() && theirs.root_constants.is_empty());
+        assert!(theirs.root_srvs.contains(&SLOT_TABLES) && theirs.root_srvs.contains(&SLOT_SHIFTS), "{:?}", theirs.root_srvs);
+    }
+
+    /// The cache keeps the two forms of a program apart, and every program without a replacement
+    /// keeps its key.
+    #[test]
+    fn a_program_with_a_replacement_has_a_key_of_its_own() {
+        use crate::emit::shader::{REPLACED_TEST, replaced_keyed};
+        let rules = [7; 32];
+        REPLACED_TEST.set(Some(5));
+        let (theirs, other) = (replaced_keyed(rules, 5), replaced_keyed(rules, 6));
+        REPLACED_TEST.set(None);
+        assert_ne!(theirs, rules);
+        assert_eq!(other, rules);
+        assert_eq!(replaced_keyed(rules, 5), rules, "no replacement: its key");
+    }
 }

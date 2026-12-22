@@ -57,8 +57,9 @@ pub fn constants_as_cbv() -> u32 {
 }
 
 /// Whether compute programs read their table lists, and the constants those name, through root
-/// constant buffers where the code fixes the place: unless `LEONIDA_ROOT_TABLES` is `0` or
-/// replacement shaders are used ([`set_replacements_used`]).
+/// constant buffers where the code fixes the place: unless `LEONIDA_ROOT_TABLES` is `0` or every
+/// program is kept in the form replacement shaders take ([`set_replacements_used`]). A program
+/// with a replacement is not translated so ([`program_root_tables`]).
 pub fn root_tables() -> bool {
     #[cfg(test)]
     if let Some(on) = ROOT_TABLES_TEST.get() {
@@ -71,6 +72,12 @@ pub fn root_tables() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| !std::env::var("LEONIDA_ROOT_TABLES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
         && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`root_tables`] for the program being translated on this thread: not where a replacement is
+/// kept for it ([`replaced`]), whose code reads the lists through [`SLOT_TABLES`].
+pub(super) fn program_root_tables() -> bool {
+    root_tables() && !replaced(super::by_hash::current_hash())
 }
 
 #[cfg(test)]
@@ -311,19 +318,75 @@ pub fn pack_shift(word: u32, shift_of: impl FnOnce(u32) -> u32) -> u32 {
 
 static REPLACEMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Says that replacement shaders are used, which take a list's word as the slot alone:
-/// [`packed_shifts`] is then off. Before the first translation.
+/// The programs replacement shaders stand in for, sorted ([`set_replaced`]).
+static REPLACED: std::sync::OnceLock<Box<[u64]>> = std::sync::OnceLock::new();
+
+/// Says that every program is to keep the form replacement shaders are written for: a list's word
+/// is the slot alone and is read through [`SLOT_TABLES`], so [`packed_shifts`] and [`root_tables`]
+/// are off (`LEONIDA_REPLACE_OWN_FORM=0`). Before the first translation.
 pub fn set_replacements_used() {
     REPLACEMENTS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Says which programs (their hashes, `by_hash::hash`) replacement shaders stand in for. A
+/// replacement takes a list's word as the slot alone and the program's translated interface as its
+/// own, so these programs are translated in that form ([`replaced`]) and the host gives their
+/// stages lists in it; every other program keeps the forms of its own. Before the first
+/// translation; a later call changes nothing.
+pub fn set_replaced(mut programs: Vec<u64>) {
+    programs.sort_unstable();
+    programs.dedup();
+    let _ = REPLACED.set(programs.into_boxed_slice());
+}
+
+/// Whether the program of hash `hash` is one replacement shaders stand in for ([`set_replaced`]).
+pub fn replaced(hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some(of) = REPLACED_TEST.get() {
+        return of == hash;
+    }
+    REPLACED.get().is_some_and(|programs| programs.binary_search(&hash).is_ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the one program [`replaced`] names on this thread.
+    pub(crate) static REPLACED_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the host puts the shifts of raw views into the words of table lists
 /// ([`PACKED_SHIFT_BITS`]) and translations take them from there: unless
-/// `LEONIDA_PACKED_SHIFTS` is `0` or replacement shaders are used ([`set_replacements_used`]).
+/// `LEONIDA_PACKED_SHIFTS` is `0` or every program is kept in the form replacement shaders take
+/// ([`set_replacements_used`]). A program with a replacement does not take them, and its stages
+/// are given lists without them ([`plain_words`]).
 pub fn packed_shifts() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| !std::env::var("LEONIDA_PACKED_SHIFTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
         && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the stages of the program of hash `hash` take a list's words without the shifts the
+/// others' hold ([`packed_shifts`]): where a replacement is kept for it ([`replaced`]), whether it
+/// runs or the translation does.
+pub fn plain_words(hash: u64) -> bool {
+    packed_shifts() && replaced(hash)
+}
+
+/// [`packed_shifts`] for the program being translated on this thread.
+pub(super) fn program_packed_shifts() -> bool {
+    packed_shifts() && !replaced(super::by_hash::current_hash())
+}
+
+/// `rules` (`by_hash::rules_for`) for the shader cache's key of the program of hash `hash`: marked
+/// where a replacement is kept for it, as its translation is then another one ([`replaced`]).
+pub(super) fn replaced_keyed(rules: [u8; 32], hash: u64) -> [u8; 32] {
+    if !(replaced(hash) && (packed_shifts() || root_tables())) {
+        return rules;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"leonida: in the form its replacement takes");
+    h.update(&rules);
+    *h.finalize().as_bytes()
 }
 
 /// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
