@@ -272,6 +272,15 @@ fn the_switches_leave_out_what_they_say() {
     assert_eq!(shown(true, true, false), (1, true, 1));
 }
 
+/// A name that falls on the player card goes under it, whole on the picture.
+#[test]
+fn a_name_makes_way_for_the_card() {
+    let taken = [(1500, 28, 200, 180)];
+    let b = clear_of(&taken, (1550, 60, 80, 20), false);
+    assert_eq!(b, (1550, 210, 80, 20));
+    assert_eq!(clear_of(&taken, (100, 60, 80, 20), false), (100, 60, 80, 20));
+}
+
 #[test]
 fn names_are_placed_over_the_heads_and_not_over_a_menu_or_an_old_picture() {
     let now = Instant::now();

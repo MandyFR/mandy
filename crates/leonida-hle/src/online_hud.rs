@@ -480,13 +480,28 @@ fn place(
     }
     let s = scale(size.1);
     let margin = (size::MARGIN * s).round() as i32;
+    let card = scene.card.as_ref().and_then(|(picture, until)| {
+        let wide = picture.width as i32;
+        let opacity = match over.menu {
+            // Beside the menu while it is open, if there is room.
+            Some(menu) if (size.0 as f32 - menu) / 2.0 >= (wide + 2 * margin) as f32 => 1.0,
+            Some(_) => 0.0,
+            None if over.trainer => 0.0,
+            None => until.map_or(0.0, |until| fading(until, now)),
+        };
+        let at = (size.0 as i32 - wide - margin, margin);
+        (opacity > 0.0).then(|| Placed { picture: picture.clone(), at, opacity })
+    });
     if over.menu.is_none() {
         let fresh = |v: &&HudView| now.saturating_duration_since(v.at) < FRESH;
         if let Some(view) = view.filter(fresh)
             && !scene.covered
             && let Some(camera) = &view.camera
         {
-            place_tags(scene, &view.players, camera, size, &mut out);
+            let kept: Option<Area> = card
+                .as_ref()
+                .map(|c| (c.at.0, c.at.1, c.picture.width as i32, c.picture.height as i32));
+            place_tags(scene, &view.players, camera, size, kept, &mut out);
         }
         // From the line being typed up to the oldest message.
         let mut bottom = (size.1 as f32 * size::MESSAGES_AT) as i32;
@@ -504,23 +519,7 @@ fn place(
             bottom = top - (size::GAP * s).round() as i32;
         }
     }
-    if let Some((picture, until)) = &scene.card {
-        let wide = picture.width as i32;
-        let opacity = match over.menu {
-            // Beside the menu while it is open, if there is room.
-            Some(menu) if (size.0 as f32 - menu) / 2.0 >= (wide + 2 * margin) as f32 => 1.0,
-            Some(_) => 0.0,
-            None if over.trainer => 0.0,
-            None => until.map_or(0.0, |until| fading(until, now)),
-        };
-        if opacity > 0.0 {
-            out.push(Placed {
-                picture: picture.clone(),
-                at: (size.0 as i32 - wide - margin, margin),
-                opacity,
-            });
-        }
-    }
+    out.extend(card);
     out
 }
 
@@ -529,6 +528,8 @@ fn place_tags(
     players: &[HudPlayer],
     camera: &HudCamera,
     size: (u32, u32),
+    // The player card's place: names go under it.
+    card: Option<Area>,
     out: &mut Vec<Placed>,
 ) {
     let s = scale(size.1);
@@ -570,6 +571,7 @@ fn place_tags(
             h as i32,
         );
         let up = seen.in_view || seen.at.1 > size.1 as f32 / 2.0;
+        let area = clear_of(card.as_slice(), area, false);
         let area = clear_of(&taken, area, up);
         taken.push(area);
         out.push(Placed {
