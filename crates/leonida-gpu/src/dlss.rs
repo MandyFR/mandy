@@ -1332,6 +1332,59 @@ impl Drop for Feature {
     }
 }
 
+/// The features that may be alive when another is made: the one it replaces,
+/// which the lists still to run hold.
+const FEATURES_ALIVE: u64 = 1;
+
+/// `LEONIDA_DLSS_REMAKE_WAIT_MS`: the longest a new feature waits for the
+/// ones before it to go ([`one_more_waits`]); 0 makes it at once. Read once.
+fn remake_wait_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LEONIDA_DLSS_REMAKE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000)
+    })
+}
+
+/// Whether a feature that is needed is made later, with `alive` of them not
+/// released and `waited` milliseconds since the first dispatch that needed
+/// it. A feature takes hundreds of megabytes of the card's memory and goes
+/// with the last list that holds it: with the upscaler's mode changed again
+/// before that, each change left one more beside the others, and a card of
+/// 8 GB was taken past its budget, from which Windows is slow to bring the
+/// rest back. One is replaced as before (two alive for a few frames); a
+/// third waits until the first of them has gone, for `most` at the longest,
+/// as a list that never runs would hold one for good.
+///
+/// The defect and the idea are from a GPL-3.0-or-later port (docs/credits.md).
+fn one_more_waits(alive: u64, waited: u64, most: u64) -> bool {
+    alive > FEATURES_ALIVE && waited < most
+}
+
+/// Since when a feature waits to be made ([`now_ms`] and one; 0: none does).
+static REMAKE_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// [`one_more_waits`], now.
+fn remake_waits() -> bool {
+    // (Read in this order, a release between the two only counts one more.)
+    let released = RELEASED.load(Relaxed);
+    let alive = CREATED.load(Relaxed).saturating_sub(released);
+    let now = now_ms() + 1;
+    let since = match REMAKE_SINCE.compare_exchange(0, now, Relaxed, Relaxed) {
+        Ok(_) => now,
+        Err(since) => since,
+    };
+    // Ray reconstruction's own feature stands beside Super Resolution's.
+    let beside = u64::from(crate::rr::wanted());
+    let waits = one_more_waits(alive.saturating_sub(beside), now.saturating_sub(since), remake_wait_ms());
+    if waits && since == now {
+        tracing::info!(alive, "DLSS: a new feature waits for the ones before it to go (LEONIDA_DLSS_REMAKE_WAIT_MS)");
+    }
+    if !waits {
+        REMAKE_SINCE.store(0, Relaxed);
+    }
+    waits
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -2257,6 +2310,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if !rr && *refused == Some(asked) {
                 return (None, slot.take());
             }
+            // The context's own share of the one it replaces goes first; with no list left that
+            // holds it, the feature too.
+            let given_up = slot.take().filter(|old| Arc::strong_count(old) > 1);
+            if remake_waits() {
+                return (None, given_up);
+            }
             made_here.set(true);
             crate::cardzones::own(list, CARD_UPSCALING);
             let made = {
@@ -2267,8 +2326,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 *refused = made.is_none().then_some(asked);
             }
             let feature = made.map(Arc::new);
-            let old = std::mem::replace(&mut *slot, feature.clone());
-            (feature, old)
+            slot.clone_from(&feature);
+            (feature, given_up)
         };
         let rr_feature = rr_inputs.as_ref().and_then(|_| {
             let (feature, old) = take_feature(true);
@@ -2818,6 +2877,18 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn a_third_feature_waits_for_the_first_to_go_and_never_for_ever() {
+        use super::one_more_waits;
+        // The first of all, and one that replaces another, as before.
+        assert!(!one_more_waits(0, 0, 3000) && !one_more_waits(1, 0, 3000));
+        // Changed again before that one went.
+        assert!(one_more_waits(2, 0, 3000) && one_more_waits(3, 2999, 3000));
+        assert!(!one_more_waits(1, 200, 3000), "it went");
+        assert!(!one_more_waits(2, 3000, 3000), "held for good by a list that never runs");
+        assert!(!one_more_waits(5, 0, 0), "the switch");
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
