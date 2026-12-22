@@ -230,8 +230,11 @@ pub(super) fn by_hand(s: &State, i: usize) -> Option<(usize, String)> {
         let kept = controls_value(o.key)?;
         (kept.clone(), kept)
     } else {
-        // (Text that is no number is not taken at the start either: the option is at its default.)
-        let mb = menu::value(s, o.key).filter(|_| in_mb(o.key))?.parse::<u64>().ok().filter(|&mb| mb > 0)?;
+        // (What the start does not take either, `parse_budget_mb`, leaves the option at its default.)
+        let mb = menu::value(s, o.key).filter(|_| in_mb(o.key))?.parse::<u64>().ok()?;
+        if !(1..=1 << 20).contains(&mb) {
+            return None;
+        }
         (mb.to_string(), format!("{mb} MB"))
     };
     let now: f32 = kept.parse().ok()?;
@@ -663,7 +666,7 @@ mod tests {
         super::super::look::set_to(&mut s, super::super::look::Item::Start(i), 0);
         assert_eq!(menu::value(&s, "card_budget"), None, "Auto again");
         // What the start does not take either leaves the default.
-        for no in ["a lot", "0", "-3"] {
+        for no in ["a lot", "0", "-3", "1048577"] {
             menu::set_value(&mut s, "card_budget", Some(no));
             assert_eq!(shown(&s).0, auto, "{no}");
         }
