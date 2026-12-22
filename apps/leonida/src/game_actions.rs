@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use leonida_core::title_code::Code;
 use leonida_loader::game_actions::{self as places, Site, Sites};
 use leonida_loader::natives::{self, Natives};
 use leonida_menu::model::Value;
@@ -292,6 +293,64 @@ const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
 /// IS_VEHICLE_SIREN_ON: its code gives a script reference's object and where the object keeps its id.
 const IS_VEHICLE_SIREN_ON: u64 = 0x2BD8_340A_7E06_12F6;
+
+/// The code of IS_VEHICLE_SIREN_ON that its calls are found by, each the first of its kind where it is looked for.
+struct SirenCode {
+    /// In the handler: the entity is copied for the handler's own call, and that call's opcode.
+    copy: Code,
+    /// In what it calls: the address of a local in the first argument, and the opcode of the call that gives the
+    /// entity's object.
+    entity: Code,
+    /// After that: the id is read from the object, at the 32-bit offset that follows; then the call that gives the
+    /// siren's component from it.
+    id: Code,
+}
+
+const SIREN: SirenCode = SirenCode {
+    copy: Code::new(5, 0x0286_628a_e9b8_1c9a),
+    entity: Code::new(6, 0xa673_57bc_0745_8f86),
+    id: Code::new(2, 0x0a03_9607_b676_19c6),
+};
+
+impl SirenCode {
+    /// [`Game::entity_lookup`] from the handler at `handler`: `read` gives so many bytes of the title at an address,
+    /// `inside` says whether an address is in its image.
+    fn read(
+        &self,
+        handler: usize,
+        read: impl Fn(usize, usize) -> Option<Vec<u8>>,
+        inside: impl Fn(usize) -> bool,
+    ) -> Result<(usize, usize, usize), String> {
+        const CALL: u8 = 0xe8;
+        // Where the call whose opcode is at `op` of `code`, which is at `from`, goes.
+        let rel = |code: &[u8], from: usize, op: usize| -> Option<usize> {
+            let d = i32::from_le_bytes(code.get(op + 1..op + 5)?.try_into().ok()?);
+            Some((from + op + 5).wrapping_add_signed(d as isize)).filter(|a| inside(*a))
+        };
+        let code = read(handler, 0x60).ok_or("IS_VEHICLE_SIREN_ON: not readable")?;
+        if matches!(code[0], 0xe9 | 0xff) {
+            return Err("IS_VEHICLE_SIREN_ON is hooked".into());
+        }
+        let at = self.copy.find(&code).ok_or("the siren native has changed")? + self.copy.length();
+        let inner = rel(&code, handler, at - 1).ok_or("the siren native has changed")?;
+        let code = read(inner, 0x40).ok_or("the siren code is not readable")?;
+        let at = self.entity.find(&code[..0x36]).ok_or("the siren code has changed")? + self.entity.length();
+        let lookup = rel(&code, inner, at - 1).ok_or("the siren code has changed")?;
+        let from = at + 4;
+        let after = &code[from..(from + 0x20).min(code.len())];
+        let read_id = self.id.find(after).ok_or("the siren code has changed")? + self.id.length();
+        let id = after
+            .get(read_id..read_id + 4)
+            .filter(|_| after.get(read_id + 4) == Some(&CALL))
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
+            .filter(|id| *id < 0x1000)
+            .ok_or("the siren code has changed")?;
+        // The call after it: the vehicle's lights component (siren, indicators, headlights), from its id.
+        let lights = rel(&code, inner, from + read_id + 4).ok_or("the siren code has changed")?;
+        Ok((lookup, id, lights))
+    }
+}
+
 /// Not a native of the title: Mandy's own call a script makes as a native (`leonida.natives`), with a vehicle's
 /// two slots: its gearbox and engine ([`Game::vehicle_dash`]). "LEONDASH" in ASCII.
 pub const VEHICLE_DASH: u64 = 0x4C45_4F4E_4441_5348;
@@ -1924,40 +1983,12 @@ impl Game {
         static FOUND: OnceLock<Result<(usize, usize, usize), String>> = OnceLock::new();
         FOUND
             .get_or_init(|| {
-                let inside = |at: usize| (self.base..self.base + self.size).contains(&at);
-                let rel = |code: &[u8], from: usize, op: usize| -> Option<usize> {
-                    let d = i32::from_le_bytes(code.get(op + 1..op + 5)?.try_into().ok()?);
-                    Some((from + op + 5).wrapping_add_signed(d as isize))
-                };
-                let find = |code: &[u8], want: &[u8]| code.windows(want.len()).position(|w| w == want);
                 let handler = self.base
                     + self
                         .natives
                         .find(IS_VEHICLE_SIREN_ON)
                         .ok_or("IS_VEHICLE_SIREN_ON: not found in this executable")? as usize;
-                let code = mem::read_vec(handler, 0x60).ok_or("IS_VEHICLE_SIREN_ON: not readable")?;
-                if matches!(code[0], 0xe9 | 0xff) {
-                    return Err("IS_VEHICLE_SIREN_ON is hooked".into());
-                }
-                // vmovaps [rcx], xmm0; call (the handler's own call, after it copies the entity)
-                let at = find(&code, &[0xc5, 0xf8, 0x29, 0x01, 0xe8]).ok_or("the siren native has changed")?;
-                let inner = rel(&code, handler, at + 4).filter(|a| inside(*a)).ok_or("the siren native has changed")?;
-                let code = mem::read_vec(inner, 0x40).ok_or("the siren code is not readable")?;
-                // lea rcx, [rsp + 28h]; call (the entity's object)
-                let at = find(&code[..0x36], &[0x48, 0x8d, 0x4c, 0x24, 0x28, 0xe8]).ok_or("the siren code has changed")?;
-                let lookup = rel(&code, inner, at + 5).filter(|a| inside(*a)).ok_or("the siren code has changed")?;
-                // mov ecx, [rax + id]; call (the siren's component)
-                let after = &code[at + 10..(at + 10 + 0x20).min(code.len())];
-                let id = find(after, &[0x8b, 0x88])
-                    .filter(|p| after.get(p + 6) == Some(&0xe8))
-                    .and_then(|p| after.get(p + 2..p + 6))
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
-                    .filter(|id| *id < 0x1000)
-                    .ok_or("the siren code has changed")?;
-                // The call after it: the vehicle's lights component (siren, indicators, headlights), from its id.
-                let call = find(after, &[0x8b, 0x88]).map(|p| at + 10 + p + 6).ok_or("the siren code has changed")?;
-                let lights = rel(&code, inner, call).filter(|a| inside(*a)).ok_or("the siren code has changed")?;
-                Ok((lookup, id, lights))
+                SIREN.read(handler, mem::read_vec, |at| (self.base..self.base + self.size).contains(&at))
             })
             .clone()
     }
@@ -3214,8 +3245,8 @@ fn start(
 #[cfg(test)]
 mod spawn_tests {
     use super::{
-        CallContext, call_native, closest_vehicle_search, model_key, murmur3_x64_128_low,
-        reference_of_entity, spawn_call_target, spawned_id_and_entity_of,
+        CallContext, Code, IS_VEHICLE_SIREN_ON, SIREN, SirenCode, call_native, closest_vehicle_search, model_key,
+        murmur3_x64_128_low, places, reference_of_entity, spawn_call_target, spawned_id_and_entity_of,
     };
 
     /// Writes the sum of its arguments, their count and whether both slot arrays are 16-byte aligned (0) into
@@ -3287,6 +3318,81 @@ mod spawn_tests {
     fn aim(code: &mut [u8], at: usize, field: usize, end: usize, to: usize) {
         let rel = to as i64 - (at + end) as i64;
         code[field..field + 4].copy_from_slice(&i32::try_from(rel).unwrap().to_le_bytes());
+    }
+
+    #[test]
+    fn the_siren_s_calls_are_read_from_its_code_or_refused() {
+        // Code of ours in the shape looked for: a handler at 0, what it calls at 100h.
+        const OURS: SirenCode = SirenCode {
+            copy: Code::of(&[b'c', b'o', b'p', b'y', 0xE8]),
+            entity: Code::of(&[b'o', b'b', b'j', b'e', b'c', 0xE8]),
+            id: Code::of(b"id"),
+        };
+        const AT: usize = 0x1_0010_0000;
+        let title = || {
+            let mut code = vec![0x90; 0x200];
+            code[0x20..0x25].copy_from_slice(b"copy\xE8");
+            aim(&mut code, AT, 0x25, 0x29, AT + 0x100);
+            code[0x110..0x116].copy_from_slice(b"objec\xE8");
+            aim(&mut code, AT, 0x116, 0x11A, AT + 0x1000);
+            code[0x11D..0x11F].copy_from_slice(b"id");
+            code[0x11F..0x123].copy_from_slice(&0x9Cu32.to_le_bytes());
+            code[0x123] = 0xE8;
+            aim(&mut code, AT, 0x124, 0x128, AT + 0x2000);
+            code
+        };
+        let read = |code: &[u8]| {
+            OURS.read(
+                AT,
+                |at, len| code.get(at - AT..at - AT + len).map(<[u8]>::to_vec),
+                |at| (AT..AT + 0x10_0000).contains(&at),
+            )
+        };
+        assert_eq!(read(&title()), Ok((AT + 0x1000, 0x9C, AT + 0x2000)));
+        // Any other byte of the code looked for, no call after the id, an id too far, a handler that is hooked.
+        for (at, byte) in [
+            (0x20, b'C'), (0x24, 0xE9), (0x110, b'O'), (0x115, 0xE9), (0x11D, b'I'), (0x123, 0xE9), (0x120, 0x10),
+            (0, 0xE9), (0, 0xFF),
+        ] {
+            let mut other = title();
+            other[at] = byte;
+            assert!(read(&other).is_err(), "byte {at:#x}");
+        }
+        // A call that leaves the image, each in turn.
+        for (field, end) in [(0x25, 0x29), (0x116, 0x11A), (0x124, 0x128)] {
+            let mut other = title();
+            aim(&mut other, AT, field, end, AT + 0x20_0000);
+            assert!(read(&other).is_err(), "the call at {field:#x}");
+        }
+        // The first read of an id is the one, and what is not followed by a call is refused, not passed over.
+        let mut other = title();
+        other[0x11B..0x11D].copy_from_slice(b"id");
+        assert!(read(&other).is_err());
+        // The title's own code is not code of ours.
+        let code = title();
+        let there = |at: usize, len: usize| code.get(at - AT..at - AT + len).map(<[u8]>::to_vec);
+        assert!(SIREN.read(AT, there, |_| true).is_err());
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable): the calls are read from it.
+    #[test]
+    #[ignore = "reads the player's copy of the title"]
+    fn the_siren_s_calls_are_in_the_players_copy() {
+        use leonida_core::title_code::{in_file, player_copy};
+        use leonida_loader::natives;
+        let Some(file) = player_copy() else { return };
+        let info = leonida_pe::ImageInfo::parse(&file).expect("a PE image");
+        let bytes = |name: &str| {
+            let s = info.sections.iter().find(|s| s.name == name).expect(name);
+            (s.rva as usize, in_file(&file, s.rva as usize, s.file_size.min(s.virtual_size) as usize).expect(name))
+        };
+        let (code, table) = (bytes(".text"), bytes(".pdata"));
+        let inside = |at: usize| (code.0..code.0 + code.1.len()).contains(&at);
+        let handler = natives::scan(&[code], &natives::functions_of(table.1)).find(IS_VEHICLE_SIREN_ON);
+        let handler = handler.expect("the native") as usize;
+        let read = |at: usize, len: usize| in_file(&file, at, len).map(<[u8]>::to_vec);
+        let (lookup, id, lights) = SIREN.read(handler, read, inside).expect("its code");
+        assert!(lookup != lights && id == places::ENTITY_ID_AT, "{lookup:#x} {id:#x} {lights:#x}");
     }
 
     #[test]

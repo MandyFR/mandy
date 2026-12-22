@@ -309,7 +309,8 @@ extern "C" {
 #define MYRL_ROOM_FLAG_WORLD_POLICY_AUTH (1u << 5)
 
 #define MYRL_MAX_PUBLIC_ROOMS       16u
-#define MYRL_MAX_LOBBY_PLAYERS      16u
+#define MYRL_MAX_LOBBY_PLAYERS      8u  /* Mandy's sessions; 16 in Menyoo DX12 */
+#define MYRL_MAX_LISTED_PEERS       16u /* the peers one ROOM_JOINED lists */
 #define MYRL_MAX_RELAY_NAME_BYTES   23u
 #define MYRL_MAX_ROOM_NAME_BYTES    24u
 #define MYRL_MAX_HOST_NAME_BYTES    20u
@@ -748,7 +749,7 @@ typedef struct myrl_room_joined_t {
     uint8_t              peer_count;
     uint32_t             host_peer_id;
     myrl_wire_addr_t     public_addr;
-    myrl_peer_endpoint_t peers[MYRL_MAX_LOBBY_PLAYERS];
+    myrl_peer_endpoint_t peers[MYRL_MAX_LISTED_PEERS];
 } myrl_room_joined_t;
 
 typedef struct myrl_relay_forward_view_t {
@@ -2581,7 +2582,7 @@ static inline size_t myrl_encode_room_joined(const myrl_room_joined_t *msg, uint
     size_t plen;
     size_t i;
     if (!msg || !out_buf) return 0u;
-    count = msg->peer_count > MYRL_MAX_LOBBY_PLAYERS ? MYRL_MAX_LOBBY_PLAYERS : (size_t)msg->peer_count;
+    count = msg->peer_count > MYRL_MAX_LISTED_PEERS ? MYRL_MAX_LISTED_PEERS : (size_t)msg->peer_count;
     plen = 32u + count * MYRL_PEER_ENDPOINT_SIZE;
     if (out_cap < 8u + plen || 8u + plen > MYCP_MAX_UDP_PAYLOAD) return 0u;
     myrl_write_header(out_buf, MYRL_MSG_ROOM_JOINED, (uint16_t)plen);
@@ -2605,7 +2606,7 @@ static inline bool myrl_decode_room_joined(const uint8_t *buf, size_t len, myrl_
     }
     if (hdr.payload_len < 32u || !myrl_room_code_is_valid_raw(buf + 8)) return false;
     count = (size_t)buf[15];
-    if (count > MYRL_MAX_LOBBY_PLAYERS || hdr.payload_len < 32u + count * MYRL_PEER_ENDPOINT_SIZE) {
+    if (count > MYRL_MAX_LISTED_PEERS || hdr.payload_len < 32u + count * MYRL_PEER_ENDPOINT_SIZE) {
         return false;
     }
     memset(out_msg, 0, sizeof(*out_msg));

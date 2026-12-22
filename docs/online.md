@@ -30,7 +30,9 @@ see your IP address, so play only with people you know.
     (`share = 0` in `online.ini`, beside `settings.ini`).
   - **Host directly**: friends join your PC itself, with the same kind of invite (`192.168.1.20:7788#4HTQ-XB7P`). On the
     same network the one shown is enough; over the internet put your public address in the place of that one, before the
-    `#`, and open UDP port 7788 on your router (`port = ...` in `online.ini` for another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in.
+    `#`, and open UDP port 7788 on your router (`port = ...` in `online.ini` for another). Windows asks whether the game
+    may be reached: click *Allow*, or nobody can get in. A session with a code does not need that: the PC calls the relay
+    first, and only answers come in.
   - **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with a
     code asks your router to open a UDP port for the session.
 - In a session: **Do not get hit**, **Share everything**, and what is shown in game.
@@ -73,8 +75,9 @@ Chosen before hosting, in *Create a session*:
   the others go along. Both are dimmed, and the help of that row says "soon", until `STORY_READY` in `crates/leonida-hle/src/online.rs` is true: it needs
   the host's cars and people, whose sharing still stops a guest's title. `LEONIDA_ONLINE_STORY=1` opens it for tests
   (on every PC of the session) and shares them for that session.
-- **Players**: 2 to 8, the host included (`players` in `online.ini`). `PLAYERS_MOST` is the limit; the engine
-  and its relays take 16. A story has its own number.
+- **Players**: 2 to 8, the host included (`players` in `online.ini`; more is brought down to 8). The engine and the
+  relay in it hold to the same limit (`MAX_LOBBY_PLAYERS` in `crates/leonida-mp/src/myrl.rs`), also in a room or on a
+  server another engine opened for more: this game shows 7 others at most. A story has its own number.
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
   the tab while it is on and are told when it changes.
 
@@ -265,7 +268,7 @@ of the first tries, so that friends take several attempts to get in.
   the name of a player who is in.
 - **Who finds the short code** gets nothing of the game, but the relay tells them how many players are in the room, their
   public addresses and their numbers in the room; every player is called « Player » there. The host sends them out of the
-  room after 15 seconds.
+  room after 15 seconds. Until then they take a place in it: several who come back again and again can keep it full.
 - **A friend who passes the invite on**: it is the same for all, and nobody can be shut out but by a new session.
 
 ## What a stranger can do
