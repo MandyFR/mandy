@@ -1286,6 +1286,8 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// The last picture ray reconstruction made ([`RrPicture`]).
+    last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1423,6 +1425,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
+        last_rr: Mutex::new(None),
         fsr,
     };
     crate::indirect::renders([ctx.max_render, ctx.max_upscale]);
@@ -1736,6 +1739,46 @@ fn make_feature(
         output,
         auto_exposure,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+    })
+}
+
+/// The last picture ray reconstruction made: the context's dispatch, the
+/// presents so far, and the texture it is in.
+///
+/// Super Resolution's feature is not kept while ray reconstruction answers. A
+/// single frame without guides made it again, a stall and a picture with no
+/// history, and ray reconstruction's own history began again behind it. Where
+/// the miss is that short, nothing is recorded and the output keeps the last
+/// picture ([`Self::stays`]). Adapted from a GPL-3.0-or-later port
+/// (docs/credits.md).
+#[derive(Clone, Copy)]
+struct RrPicture {
+    dispatch: u64,
+    present: u64,
+    output: usize,
+}
+
+/// Frames held so far.
+static RR_HELD: AtomicU64 = AtomicU64::new(0);
+
+impl RrPicture {
+    /// Whether the picture stays for `dispatch`: within `most` dispatches of
+    /// it, and two presents whatever `most` is (a loading screen presents
+    /// hundreds of frames between two dispatches), in the same texture, and
+    /// with no Super Resolution at hand to upscale the frame instead.
+    fn stays(self, most: u64, dispatch: u64, present: u64, output: usize, sr_there: bool) -> bool {
+        !sr_there
+            && output == self.output
+            && dispatch.checked_sub(self.dispatch).is_some_and(|n| (1..=most).contains(&n))
+            && present.checked_sub(self.present).is_some_and(|n| n <= 2)
+    }
+}
+
+/// `LEONIDA_RR_HOLD_FRAMES` (8; 0: never, at most 60), read once.
+fn rr_hold_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("LEONIDA_RR_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).min(60)
     })
 }
 
@@ -2109,6 +2152,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::rr::hit::idle();
             None
         };
+        // A frame or two without guides: the last picture stays.
+        if rr_inputs.is_none() && crate::rr::wanted() {
+            let last = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
+            let sr_there = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            let present = crate::queue::presented();
+            if last.is_some_and(|last| last.stays(rr_hold_frames(), dispatch, present, out as usize, sr_there)) {
+                let held = RR_HELD.fetch_add(1, Relaxed) + 1;
+                if held <= 5 || held.is_multiple_of(100) {
+                    tracing::info!(held, "DLSS Ray Reconstruction: a frame without its guides, the last picture stays");
+                }
+                code = FFX_OK;
+                return;
+            }
+        }
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -2271,6 +2328,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         state.after_foreign(list);
         if let Some((_, decoded, _)) = &rr {
             if succeeded(result) {
+                *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(RrPicture { dispatch, present: crate::queue::presented(), output: out as usize });
                 crate::rr::evaluated();
                 crate::rr::hit::evaluated(decoded.hit.as_ref());
                 crate::raw_shadows::took(true);
@@ -2507,6 +2566,19 @@ fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_short_miss_of_ray_reconstruction_keeps_its_last_picture() {
+        let last = super::RrPicture { dispatch: 100, present: 200, output: 1 };
+        assert!(last.stays(8, 101, 201, 1, false) && last.stays(8, 102, 202, 1, false));
+        // Three presents on; one dispatch on, but behind a loading screen.
+        assert!(!last.stays(8, 103, 203, 1, false) && !last.stays(60, 101, 410, 1, false));
+        // Another texture, Super Resolution there, off, too many dispatches,
+        // the picture of this very dispatch, a count that went back.
+        assert!(!last.stays(8, 101, 201, 2, false) && !last.stays(8, 101, 201, 1, true));
+        assert!(!last.stays(0, 101, 201, 1, false) && !last.stays(8, 109, 201, 1, false));
+        assert!(!last.stays(8, 100, 200, 1, false) && !last.stays(8, 101, 199, 1, false));
+    }
+
     use super::{History, newer_model_of, parse_negate_jitter, parse_preset};
     use super::{MaskPlan, mask_plan, parse_reactive, texture_state};
 
