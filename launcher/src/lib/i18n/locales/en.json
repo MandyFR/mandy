@@ -1077,7 +1077,7 @@
   "settings.advanced.textureSharpness.option.default": "Original",
   "settings.advanced.vramBudget.hint": "The video memory the game counts on. Empty: chosen for your card",
   "settings.advanced.vramBudget.label": "Video memory budget",
-  "settings.advanced.workers.hint": "The game’s threads that prepare each frame. 5 is the console’s own count",
+  "settings.advanced.workers.hint": "The game’s threads that prepare each frame. 5 is the console’s own count, 8 follows your processor (6 on six cores)",
   "settings.advanced.workers.label": "Subrender workers",
   "settings.apply": "Apply",
   "settings.clear_cache.button": "Clear",

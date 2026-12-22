@@ -1077,7 +1077,7 @@
   "settings.advanced.textureSharpness.option.default": "Original",
   "settings.advanced.vramBudget.hint": "La memoria de vídeo con la que cuenta el juego. Vacío: elegido para tu tarjeta",
   "settings.advanced.vramBudget.label": "Presupuesto de memoria de vídeo",
-  "settings.advanced.workers.hint": "Los hilos del juego que preparan cada fotograma. 5 es el número de la consola",
+  "settings.advanced.workers.hint": "Los hilos del juego que preparan cada fotograma. 5 es el número de la consola, 8 se adapta al procesador (6 con seis núcleos)",
   "settings.advanced.workers.label": "Hilos de subrender",
   "settings.apply": "Aplicar",
   "settings.clear_cache.button": "Vaciar",

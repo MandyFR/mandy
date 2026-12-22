@@ -1077,7 +1077,7 @@
   "settings.advanced.textureSharpness.option.default": "Original",
   "settings.advanced.vramBudget.hint": "Der Videospeicher, mit dem das Spiel rechnet. Leer: passend zu Ihrer Karte",
   "settings.advanced.vramBudget.label": "Videospeicher-Budget",
-  "settings.advanced.workers.hint": "Die Threads des Spiels, die jeden Frame vorbereiten. 5 ist die Zahl der Konsole",
+  "settings.advanced.workers.hint": "Die Threads des Spiels, die jeden Frame vorbereiten. 5 ist die Zahl der Konsole, 8 richtet sich nach dem Prozessor (6 bei sechs Kernen)",
   "settings.advanced.workers.label": "Subrender-Worker",
   "settings.apply": "Übernehmen",
   "settings.clear_cache.button": "Leeren",

@@ -1083,7 +1083,7 @@
   "settings.advanced.textureSharpness.option.default": "Исходная",
   "settings.advanced.vramBudget.hint": "Видеопамять, на которую рассчитывает игра. Пусто: подобрано под вашу карту",
   "settings.advanced.vramBudget.label": "Бюджет видеопамяти",
-  "settings.advanced.workers.hint": "Потоки игры, которые готовят каждый кадр. 5, как на консоли",
+  "settings.advanced.workers.hint": "Потоки игры, которые готовят каждый кадр. 5, как на консоли, 8 подстраивается под процессор (6 на шести ядрах)",
   "settings.advanced.workers.label": "Потоки субрендера",
   "settings.apply": "Применить",
   "settings.clear_cache.button": "Очистить",

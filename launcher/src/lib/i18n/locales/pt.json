@@ -1077,7 +1077,7 @@
   "settings.advanced.textureSharpness.option.default": "Original",
   "settings.advanced.vramBudget.hint": "A memória de vídeo com que o jogo conta. Vazio: escolhido para a sua placa",
   "settings.advanced.vramBudget.label": "Orçamento de memória de vídeo",
-  "settings.advanced.workers.hint": "As threads do jogo que preparam cada quadro. 5 é o número do console",
+  "settings.advanced.workers.hint": "As threads do jogo que preparam cada quadro. 5 é o número do console, 8 se adapta ao processador (6 com seis núcleos)",
   "settings.advanced.workers.label": "Workers de subrender",
   "settings.apply": "Aplicar",
   "settings.clear_cache.button": "Limpar",
