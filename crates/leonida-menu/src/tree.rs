@@ -725,7 +725,7 @@ impl Backend for Leonida {
             ("menu.scale", Value::Number(v)) => knobs::MENU_SCALE.set(v as f32),
             ("settings.about", _) => {
                 return Ok(Some(format!(
-                    "Mandy Trainer, Leonida {}. F4 opens and closes it. Single player only.",
+                    "Mandy Trainer, Leonida {}. F4 opens and closes it.",
                     option_env!("LEONIDA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
                 )));
             }

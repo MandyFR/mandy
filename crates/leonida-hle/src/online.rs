@@ -66,8 +66,6 @@ static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static WAS_ON: AtomicBool = AtomicBool::new(false);
 /// The last thing to tell the player (an error, a session that ended), and when it was told.
 static NOTE: Mutex<(String, Option<Instant>)> = Mutex::new((String::new(), None));
-/// [`set_share_everything`].
-static SHARE: AtomicBool = AtomicBool::new(true);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -155,8 +153,9 @@ fn attach(settings: &Path) -> Result<(), String> {
             return Err(t("online.err.build").to_owned());
         }
         config::leonida_set_stuff_dir(folder(settings));
-        // Nobody pulls the player across the map, and no room of theirs is listed publicly.
-        coop::set_accept_summons(false);
+        // Whether « everybody here » of a host takes this player along, or only asks them, is
+        // `leonida_coop::guard`'s to say. No room of theirs is listed publicly.
+        coop::set_accept_summons(true);
         coop::set_lobby_public(false);
         // Off: a guest's title stopped right after a dozen of the host's passers-by were made in it
         // at once, twice out of two sessions.
@@ -315,14 +314,14 @@ pub fn allow_port_mapping(allowed: bool) {
 }
 
 /// Whether what one player does for everybody reaches this one: what they spawn, being brought to
-/// another, the wanted level, the radio, games and effects. The player's choice in F1 > Online, set before each
-/// [`go`] and at once when it changes. Kept here ([`shares_everything`]): the engine does not ask yet.
+/// another, the wanted level, the radio, games and effects ([`share::set_everything`]). The player's choice in
+/// F1 > Online, set before each [`go`] and at once when it changes.
 pub fn set_share_everything(on: bool) {
-    SHARE.store(on, Ordering::Relaxed);
+    share::set_everything(on);
 }
 
 pub fn shares_everything() -> bool {
-    SHARE.load(Ordering::Relaxed)
+    share::everything()
 }
 
 /// How long a connection is waited for: the engine's own waits (two relays asked in turn, then
@@ -823,10 +822,11 @@ pub mod share {
         guard::everything()
     }
 
-    /// Takes effect at once, in a session too: turned off, what came of it is given back, and a guest is out of the
-    /// shooting between players again.
+    /// Takes effect at once, in a session too: turned off, what came of it is given back, the others' things go, and a
+    /// guest is out of the shooting between players again.
     pub fn set_everything(on: bool) {
         guard::set_everything(on);
+        set_sees(on);
         if !on && self::on() && !coop::is_world_sync_authority() {
             coop::set_passive_mode(true);
         }
@@ -974,6 +974,13 @@ mod tests {
         assert!(!share::on() && share::sees(), "alone nothing is shared");
         assert_eq!(share::asked("share").as_deref(), Ok("others: 0 said, 0 here, 0 to go; own: 0"));
         assert!(share::asked("share:see:2").is_err() && share::asked("share:give").is_err());
+        // F1's « Share everything » is the engine's, with the others' things.
+        assert!(shares_everything(), "on by itself");
+        set_share_everything(false);
+        assert!(!share::everything() && !share::sees() && !shares_everything());
+        assert!(!coop::passive_mode_enabled(), "no session, nobody to stay out of the way of");
+        set_share_everything(true);
+        assert!(share::everything() && share::sees());
         assert!(hook::leonida_race_said().is_none() && !wants_step());
     }
 

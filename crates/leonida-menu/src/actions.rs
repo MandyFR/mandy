@@ -17,8 +17,7 @@ use crate::knobs::{self, NO_PLAYER};
 use crate::model::{Id, Value};
 use crate::shelf;
 
-/// The features that need the title's scripts. Single player only: nothing
-/// here touches other players, money or anything online.
+/// The features that need the title's scripts.
 pub trait GameActions: Send {
     /// `Err` with why the feature cannot work now.
     fn available(&self, id: Id) -> Result<(), String>;

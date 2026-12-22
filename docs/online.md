@@ -26,8 +26,8 @@ see your IP address, so play only with people you know.
 
 - On *Create a session*:
   - **Share everything**, on: cars and things from the F4 menu, teleporting, wanted stars, radio, games and effects
-    pass from one player to another. Turn it off to play with strangers (`share = 0` in `online.ini`, beside
-    `settings.ini`).
+    pass from one player to another ([what exactly](#share-everything)). Turn it off to play with strangers
+    (`share = 0` in `online.ini`, beside `settings.ini`).
   - **Host directly**: friends join your address, without a code. On the same network the one shown is enough; over the
     internet they need your public address and UDP port 7788 open on your router (`port = ...` in `online.ini` for
     another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in.
@@ -72,6 +72,8 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
 - **The vehicle of the F4 menu** is there for the others as soon as you make it: where it stands, its colours, moved,
   driven by any of you, wrecked, gone. The title keeps one at a time for each player, so a new one takes the place of
   the one before, unless somebody sits in that one: then it goes once they are out.
+- **The people and animals of the F4 menu**: the first 20 of yours, where they walk at yours. One who dies is gone at the
+  others'.
 - **Objects**: « Copy the object ahead » (F4 > Together) makes another of the closest object in front of you, 20 a
   player. The names of the title's objects are not known here, so there is no list to pick from.
 - **A weapon you put down** (F4 > Weapons > Drop this weapon, or the game's own gesture) lies there for the others as
@@ -80,13 +82,14 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
   « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys) or in F4 > Together, within 20
   seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes.
 
-All of it goes at the end of the session, at everybody's, with what each had before left alone. *See what the others
-make appear*, off, takes the others' things away on your side at once.
+The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
+placed; one you are sitting in goes once you are out. Your own vehicle and people stay with you. A host with an older
+version does not pass these things on from one guest to another.
 
 ### Share everything
 
-On by default, for playing between friends. It lets the others do more to your game, each within its limits
-(`crates/leonida-coop/src/guard/open.rs`):
+On by default (*More options*), for playing between friends. The others' things above are there only with it, and it lets
+them do more to your game, each within its limits (`crates/leonida-coop/src/guard/open.rs`):
 
 | What | How much, and what is given back |
 | --- | --- |
@@ -100,8 +103,8 @@ On by default, for playing between friends. It lets the others do more to your g
 | In a story: the host's cutscenes and camera, being put at the partner's place | 300 m around the host; let go 8 s after its last word, or after 15 minutes |
 
 A guest then also plays by the host's rule on shooting each other. **Off**, for playing with people you do not know:
-none of the above passes, « Bring everyone here » only asks you, and a guest joins out of the shooting between players.
-What came of it until then is given back at once.
+none of the above passes, « Bring everyone here » only asks you, and a guest is out of the shooting between players.
+What came of it until then is given back at once. A gift still needs your yes, as always.
 
 Never, whatever is shared: your money or your things set or taken by somebody else, commands of a server (money,
 vehicles, teleports), being made another character, and effects that would stay in your save (a random weapon, outfit
@@ -195,9 +198,11 @@ behind.
   players join as before; a client that does not answer it cannot join. A PC that runs such an engine answers for its
   own address, so this does not stop someone who targets one of them.
 - **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second.
-  Things made to appear: 3 vehicles, 24 objects and 6 weapons a player, within 150 m of their character, a few new ones
-  at a time, each of a model the game has of that kind. Only somebody who is in the session and seen in it is heard, and
-  only for themselves.
+  Things made to appear: 3 vehicles, 24 objects, 20 people and 6 weapons a player, within 150 m of their character, a few
+  new ones at a time, each of a model the game has of that kind. Only somebody who is in the session and seen in it is
+  heard, and only for themselves.
+- **From behind the same router.** A player is known by their address. Two who share one (a home, a shared connection) look
+  the same to the others: once the address of the second has answered the host, they can speak for the first.
 - **On your network.** In a session with a code, a private address speaks for a player only when that player is on
   the same network as you.
 - Nothing is encrypted or signed: someone on the path between two players can still read and forge.

@@ -229,6 +229,7 @@ pub(super) fn step() {
     }
     if let Some(it) = coop::leonida_tag()
         && std::mem::replace(&mut *lock(&IT), it) != it
+        && super::shares_everything()
     {
         tell(match it {
             Some(0) => t("online.hud.tag.you").to_owned(),

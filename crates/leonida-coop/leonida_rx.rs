@@ -1090,14 +1090,77 @@ mod leonida_rx_tests {
         assert_eq!(ask(&guest, GUEST), 0);
     }
 
+    /// In a process of its own too: this player is the guest, of a host that is a socket.
     #[test]
-    fn with_everything_shared_only_the_players_there_are_heard() {
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_a_guest_is_taken_along_only_when_everything_is_shared() {
+        use menyoo_mp_proto::OfferKind;
+        crate::guard::set(true);
+        const HOST: u32 = 0x5354_4F02;
+        const PLACE: [f32; 3] = [600.0, 300.0, 18.0];
+        let host = guest_socket();
+        join_lobby(&host.local_addr().unwrap().to_string(), "Guest").expect("join");
+        // What the engine does when the application attaches it.
+        set_accept_summons(true);
+        let mut buf = [0u8; 2048];
+        let (mut seq, mut to) = (0, None);
+        let mut step = |kind: Option<CoopEventKind>| {
+            seq += 1;
+            while let Ok((_, src)) = host.recv_from(&mut buf) {
+                to = Some(src);
+            }
+            if let Some(to) = to {
+                let flags = FLAG_IS_HOST;
+                let state = CoopPacket { peer_id: HOST, pos: PLACE, flags, ..guest_at(PKT_STATE, seq, 0.0) };
+                let _ = host.send_to(&state.encode(), to);
+                if let Some(kind) = kind {
+                    let _ = host.send_to(&CoopEvent { peer_id: HOST, kind }.encode(), to);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let mut a = tick_network_and_peers(&LocalPlayerSnapshot { pos: SPOT, ..Default::default() });
+            crate::guard::keep(&mut a);
+            a
+        };
+        let come = |a: &CoopTickActions| {
+            a.shared.iter().any(|c| match c.msg {
+                menyoo_mp_proto::ShareMsg::Offer { offer, .. } => c.peer_id == HOST && offer.kind == OfferKind::Come,
+                _ => false,
+            })
+        };
+        assert!((0..40).any(|_| !step(None).peers.is_empty()), "never met");
+        let summon = || Some(CoopEventKind::SummonAll { pos: PLACE });
+        let taken = (0..8).map(|_| step(summon())).filter(|a| a.summon_pos.is_some() && !come(a)).count();
+        assert_eq!(taken, 1, "taken along, once");
+        // An invitation of the original engine is a question, whatever is shared.
+        let invite = step(Some(CoopEventKind::TeleportInvite { pos: PLACE }));
+        assert!(come(&invite) && invite.summon_pos.is_none());
+        // Without it « everybody here » is one too.
+        crate::guard::set_everything(false);
+        COOP_RUNTIME.lock().unwrap().last_summon_rx_ms = 0;
+        let all: Vec<_> = (0..8).map(|_| step(summon())).collect();
+        assert!(all.iter().all(|a| a.summon_pos.is_none()) && all.iter().any(come));
+        let _ = leave_lobby();
+    }
+
+    /// Runs one of the tests above that needs a process of its own.
+    fn alone(test: &str) {
         let run = std::process::Command::new(std::env::current_exe().expect("this test"))
-            .args(["--exact", "--ignored", "coop::leonida_rx_tests::alone_only_the_players_there_are_heard"])
+            .args(["--exact", "--ignored", &format!("coop::leonida_rx_tests::{test}")])
             .output()
             .expect("run");
         let said = String::from_utf8_lossy(&run.stdout);
         let why = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+
+    #[test]
+    fn with_everything_shared_only_the_players_there_are_heard() {
+        alone("alone_only_the_players_there_are_heard");
+    }
+
+    #[test]
+    fn being_taken_along_is_a_question_unless_everything_is_shared() {
+        alone("alone_a_guest_is_taken_along_only_when_everything_is_shared");
     }
 }

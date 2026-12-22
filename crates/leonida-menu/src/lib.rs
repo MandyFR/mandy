@@ -26,8 +26,8 @@
 //!   picture, and the "Mods" page they add to the menu.
 //! - [`png`]: an encoder for the previews.
 //!
-//! Single player only: nothing here reaches other players or anything
-//! online.
+//! Nothing here reaches other players or anything online but [`together`], in a session the player
+//! joined.
 
 pub mod actions;
 mod app;
