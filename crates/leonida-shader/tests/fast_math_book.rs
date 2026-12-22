@@ -6,19 +6,17 @@
 //! Fails when a mode loses a translation or a valid one.
 //!
 //! Ignored: it needs a book. `LEONIDA_TEST_BOOK=<folder of the book>`, optionally
-//! `LEONIDA_TEST_JOBS=<threads>` (4), `LEONIDA_TEST_VALIDATE=1`, `LEONIDA_TEST_NVIDIA=1` (the host
-//! taken as an NVIDIA card with waves of 32 and 16-bit operations of its own) and
-//! `LEONIDA_TEST_OUT=<file>` (a line per program: its hash, its stage, its legacy products, and for
-//! each mode the zero tests, the sums and products, those left to the host's compiler, the multiply
-//! adds, the bytes and the start of the BLAKE3 of its DXIL).
+//! `LEONIDA_TEST_JOBS=<threads>` (4), `LEONIDA_TEST_EVERY=<n>,<k>` (one program of `n` from the
+//! `k`th on, the pipelines to make again then counted short), `LEONIDA_TEST_VALIDATE=1`,
+//! `LEONIDA_TEST_NVIDIA=1` (the host taken as an NVIDIA card with waves of 32 and 16-bit operations
+//! of its own) and `LEONIDA_TEST_OUT=<file>` (a line per program: its hash, its stage, its legacy
+//! products, and for each mode the zero tests, the sums and products, those left to the host's
+//! compiler, the multiply adds, the bytes and the start of the BLAKE3 of its DXIL).
 //!
 //! What a player makes again: the pipelines of the book (`known-pipelines.bin`,
 //! `learned-pipelines.bin`) with a program that comes out otherwise, but for the programs that have
-//! a replacement in the folder `LEONIDA_TEST_REPLACED` names. And that a mode is what a run had:
-//! `LEONIDA_TEST_KEPT=<folders>` (separated by `;`, each `cache/shaders/translator-...` of a run)
-//! counts the translations of each mode found there byte for byte; the run's own limits go with it,
-//! `LEONIDA_TEST_VIEW_LIMITS=<null slot>,<end of the title's slots>`, and the replacements in use
-//! with `LEONIDA_TEST_REPLACED`.
+//! a replacement in the folder `LEONIDA_TEST_REPLACED` names. A run's own limits are set with
+//! `LEONIDA_TEST_VIEW_LIMITS=<null slot>,<end of the title's slots>`.
 //! `cargo test -p leonida-shader --release --test fast_math_book -- --ignored --nocapture`.
 
 use std::collections::{BTreeMap, HashSet};
@@ -67,24 +65,6 @@ fn pipelines(book: &Path) -> Vec<Vec<[u8; 32]>> {
             }
             out.push(programs);
             at += 4 + size;
-        }
-    }
-    out
-}
-
-/// The BLAKE3 of the DXIL of every translation a run kept in the folder of its translator.
-fn kept(folder: &Path) -> HashSet<blake3::Hash> {
-    let mut out = HashSet::new();
-    for inner in std::fs::read_dir(folder).expect("a translator's folder").flatten() {
-        let Ok(files) = std::fs::read_dir(inner.path()) else { continue };
-        for file in files.flatten() {
-            // `VSH1`, the stage, the length, the DXIL.
-            let Ok(entry) = std::fs::read(file.path()) else { continue };
-            if entry.get(..4) != Some(b"VSH1") {
-                continue;
-            }
-            let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
-            out.extend(entry.get(12..12 + size).map(blake3::hash));
         }
     }
     out
@@ -145,20 +125,18 @@ fn each_float_mode_translates_the_book() {
         let names = std::fs::read_dir(folder).expect("the replacements' folder").flatten();
         names.filter_map(|f| u64::from_str_radix(f.file_name().to_str()?.get(..16)?, 16).ok()).collect()
     });
-    let runs: Vec<(String, HashSet<blake3::Hash>)> = std::env::var("LEONIDA_TEST_KEPT").map_or_else(
-        |_| Vec::new(),
-        |folders| folders.split(';').map(|f| (f.rsplit(['/', '\\']).next().unwrap().to_owned(), kept(Path::new(f)))).collect(),
-    );
     let dll = set("LEONIDA_TEST_VALIDATE").then(Validator::default_path).flatten();
     let validate = set("LEONIDA_TEST_VALIDATE");
-    let all = shaders(Path::new(&book));
+    let part = std::env::var("LEONIDA_TEST_EVERY").unwrap_or_else(|_| "1".to_owned());
+    let mut part = part.split(',').map(|n| n.trim().parse::<usize>().expect("LEONIDA_TEST_EVERY"));
+    let (every, from) = (part.next().unwrap_or(1).max(1), part.next().unwrap_or(0));
+    let all: Vec<_> = shaders(Path::new(&book)).into_iter().skip(from).step_by(every).collect();
     let next = AtomicUsize::new(0);
     // By stage and mode; and what differs or goes wrong, a line each.
     let sums: Mutex<BTreeMap<String, [Sum; 3]>> = Mutex::default();
     let lines: Mutex<Vec<String>> = Mutex::default();
-    // The keys of the programs each mode changes, and each run's translations a mode gives.
+    // The keys of the programs each mode changes.
     let changed: [Mutex<HashSet<[u8; 32]>>; 3] = Default::default();
-    let found: Mutex<Vec<[usize; 3]>> = Mutex::new(vec![[0; 3]; runs.len()]);
     let wrong: Mutex<Vec<String>> = Mutex::default();
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -166,7 +144,12 @@ fn each_float_mode_translates_the_book() {
             // (a deep program recurses further than a test thread's stack)
             let work = || {
                 let mut validator = validate.then(|| Validator::load(dll.as_deref()).expect("dxil.dll"));
-                while let Some((stage, key, container)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((stage, key, container)) = all.get(at) else { break };
+                    if at % 1000 == 999 {
+                        println!("{} of {} programs after {:.0} s", at + 1, all.len(), started.elapsed().as_secs_f64());
+                    }
                     // (the hash the translator and the log name a program by)
                     let hash = Container::parse(container).map_or(0, |c| u64::from_be_bytes(blake3::hash(c.raw).as_bytes()[..8].try_into().unwrap()));
                     let forms = MODES.map(|(_, mode)| made(mode, container));
@@ -177,10 +160,6 @@ fn each_float_mode_translates_the_book() {
                     });
                     for (k, form) in forms.iter().enumerate() {
                         let Ok(m) = form else { continue };
-                        let digest = blake3::hash(&m.dxil);
-                        for (n, run) in runs.iter().enumerate() {
-                            found.lock().unwrap()[n][k] += usize::from(run.1.contains(&digest));
-                        }
                         let otherwise = forms[0].as_ref().map_or(true, |e| e.dxil != m.dxil);
                         if otherwise && !replaced.contains(&hash) {
                             changed[k].lock().unwrap().insert(*key);
@@ -216,6 +195,9 @@ fn each_float_mode_translates_the_book() {
                                 }
                             }
                         }
+                    }
+                    if let Some(e) = &valid[0] {
+                        println!("{hash:016x} {name}: refused in 0: {}", e.lines().next().unwrap_or_default());
                     }
                     for k in 1..MODES.len() {
                         let mode = MODES[k].0;
@@ -266,9 +248,6 @@ fn each_float_mode_translates_the_book() {
         let changed = changed.lock().unwrap();
         let again = pipelines.iter().filter(|p| p.iter().any(|k| changed.contains(k))).count();
         println!("pipelines {mode}: {again} of {} hold one of {} programs that come out otherwise than in 0", pipelines.len(), changed.len());
-    }
-    for ((name, kept), n) in runs.iter().zip(found.lock().unwrap().iter()) {
-        println!("kept {name}: {} translations; of this book's, in 0 {}, flm3 {}, full {}", kept.len(), n[0], n[1], n[2]);
     }
     if let Some(out) = std::env::var_os("LEONIDA_TEST_OUT") {
         let mut lines = lines.into_inner().unwrap();
