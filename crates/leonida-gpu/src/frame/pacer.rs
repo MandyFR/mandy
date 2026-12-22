@@ -1,5 +1,5 @@
-//! `LEONIDA_FRAME_PACER=1` (off by default; `frame_pacer` in settings.ini and
-//! F1, live): shows the title's frames at even intervals while they come
+//! `LEONIDA_FRAME_PACER=1` (`frame_pacer` in settings.ini and F1 turn it off
+//! and on, live): shows the title's frames at even intervals while they come
 //! slower than its cap.
 //!
 //! The title waits for the flip event on its submit thread before each
@@ -38,8 +38,8 @@
 //! A hold ends at the last present plus the target, [`MOST_US`] at most, so the
 //! pacer itself never makes a longer interval than that.
 //!
-//! `LEONIDA_FRAME_PACER=steady` has [`super::steady`] do it instead, by other
-//! rules. The switch, the log's line and the menu's are here for both.
+//! `LEONIDA_FRAME_PACER=steady`, the default, has [`super::steady`] do it
+//! instead, by other rules. The switch, the log's line and the menu's are here for both.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -416,11 +416,11 @@ pub(super) enum Mode {
     Steady,
 }
 
-/// `LEONIDA_FRAME_PACER`'s value: this one for `1`, `on`, `true`, `yes`, the
-/// other for `steady`, else none.
+/// `LEONIDA_FRAME_PACER`'s value: the other for `steady` or nothing said, this
+/// one for `1`, `on`, `true`, `yes`, else none.
 fn parse(value: Option<&str>) -> Mode {
     let is = |word: &str| value.is_some_and(|v| v.trim().eq_ignore_ascii_case(word));
-    if is("steady") {
+    if value.is_none_or(|v| v.trim().is_empty()) || is("steady") {
         Mode::Steady
     } else if ["1", "on", "true", "yes"].into_iter().any(is) {
         Mode::Even
@@ -429,18 +429,18 @@ fn parse(value: Option<&str>) -> Mode {
     }
 }
 
-/// What the variable asks for.
+/// What the variable asks for: unset, `steady`.
 static ASKED: LazyLock<Mode> =
     LazyLock::new(|| parse(std::env::var("LEONIDA_FRAME_PACER").ok().as_deref()));
 
-/// Whether the variable asks for `steady`, for the whole run: what comes with
+/// Whether `steady` is the mode of this run, as it is unless the variable names another: what comes with
 /// that mode ([`comes_along`]) does not follow the menu's on and off.
 pub(super) fn steady_asked() -> bool {
     *ASKED == Mode::Steady
 }
 
 /// Whether the switch `variable` is on: as it says, or, where it says
-/// nothing, with `LEONIDA_FRAME_PACER=steady`. Read anew at each call.
+/// nothing, with the steady mode ([`steady_asked`]). Read anew at each call.
 pub(super) fn comes_along(variable: &str) -> bool {
     comes(variable, std::env::var_os(variable).as_deref(), steady_asked())
 }
