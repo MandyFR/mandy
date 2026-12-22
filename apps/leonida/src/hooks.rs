@@ -3063,6 +3063,38 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Takes out the title's limit on the camera's turn between two frames, in
+/// the image at `base`, if it is a build we have it for
+/// (`leonida_game::hooks::Hooks::turn_limit`). Above about 330 degrees a second
+/// the title turns the last frame's camera towards this one's, and makes the
+/// motion vectors from it: at 30 frames a second a quick flick of the mouse
+/// is past it, the vectors tell a part of the motion, and what they are for
+/// (DLSS, FSR, XeSS, frame generation) draws edges twice or breaks up what
+/// the camera follows. `LEONIDA_TURN_LIMIT=1` leaves the limit. Call before
+/// the title runs.
+///
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    if leonida_core::switch::on("LEONIDA_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LEONIDA_TURN_LIMIT=1)");
+        return;
+    }
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (camera turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, no title code runs
+    // yet and the patch compares the code first; the six bytes are one whole `ja rel32`, whose
+    // fall-through is the way of a slower turn, and no branch lands inside them.
+    match unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
+        Ok(()) => tracing::info!(
+            "hook: motion vectors follow the camera through fast turns (title+{:#x}; LEONIDA_TURN_LIMIT=1 leaves the title's limit)",
+            l.rva
+        ),
+        Err(e) => tracing::warn!("hook: camera turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+    }
+}
+
 /// `LEONIDA_GI_PROBE_LATCH`: on unless `0` (or `off`, `false`).
 fn gi_probe_latch_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
