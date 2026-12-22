@@ -1007,6 +1007,15 @@ pub(crate) fn smart_split() -> bool {
     env_default_on(&ON, "LEONIDA_SMART_SPLIT", "large indirect dispatches in as many parts as the picture needs")
 }
 
+/// Whether the transitions of one barrier call of the title's go to the host
+/// as one texture group, in place of one host barrier call each
+/// (`LEONIDA_BARRIER_GROUPS`; on by default, `0` turns it off;
+/// `crate::barriers::title_transitions`). From another port (docs/credits.md).
+pub(crate) fn barrier_groups() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_BARRIER_GROUPS", "the transitions of one title barrier call in one host barrier call")
+}
+
 /// How far the waits of the title's barriers and of the layer's buffer
 /// copies are narrowed (`LEONIDA_DEEP_BARRIERS`; off unless asked for). `1`:
 /// what the DirectX specification shows to order the same work
