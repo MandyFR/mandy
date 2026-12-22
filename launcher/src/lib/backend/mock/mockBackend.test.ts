@@ -129,7 +129,7 @@ describe('mock backend', () => {
     }
   })
 
-  test('scenarios cover the 12 play screens plus the four screen scenarios', () => {
+  test('scenarios cover the 12 play screens, the four screen scenarios, SETTINGS by card, what the launcher says by itself and the reports', () => {
     expect([...SCENARIO_NAMES].sort()).toEqual(
       [
         'first-run',
@@ -148,6 +148,17 @@ describe('mock backend', () => {
         'settings-loaded',
         'console-busy',
         'runtime-missing',
+        'card-8gb',
+        'card-12gb',
+        'card-unknown',
+        'memory-over',
+        'memory-brief',
+        'memory-changed',
+        'message',
+        'news',
+        'message-and-news',
+        'report-many',
+        'report-offline',
       ].sort(),
     )
   })
@@ -193,7 +204,8 @@ describe('mock backend', () => {
   })
 
   test('mock data holds no game paths or http(s) urls', () => {
-    const text = JSON.stringify(scenarios)
+    // The sample message's button is Mandy's own Discord, the kind of page it may open.
+    const text = JSON.stringify(scenarios).replaceAll('https://discord.gg/GrandTheftPC', '')
     expect(text).not.toMatch(/https?:\/\//)
     expect(text).not.toMatch(/Users[\\/]|GTA|Documents/i)
   })

@@ -11,11 +11,14 @@
   let {
     page,
     onnavigate,
+    onnews,
     introing,
     uiin,
   }: {
     page: Page
     onnavigate: (page: Page) => void
+    /** Opens the last version's news; none when there is nothing to show. */
+    onnews?: () => void
     /** The intro is on: the bar waits (invisible) until `uiin`, then slides in. */
     introing: boolean
     uiin: boolean
@@ -137,9 +140,15 @@
     {#if setup.diagnostic}
       <span class="diag" data-tauri-drag-region>{t('top.diagnostic')}</span>
     {/if}
-    <button type="button" class="discord" title={t('top.discord')} onclick={() => void openDiscord()}>Discord</button>
-    <StatusChip />
-    <UpdatePill />
+    {#if onnews}
+      <button type="button" class="link" onclick={onnews}>{t('top.news')}</button>
+    {/if}
+    <button type="button" class="link discord" title={t('top.discord')} onclick={() => void openDiscord()}>
+      Discord
+    </button>
+    <!-- The other pages have the state and the version at their foot, beside PLAY. -->
+    {#if page === 'play'}<StatusChip />{/if}
+    <UpdatePill version={page === 'play'} />
     <WindowButtons />
   </div>
 </header>
@@ -206,7 +215,7 @@
     flex: 1;
     min-width: 0;
     height: 100%;
-    margin-left: clamp(42px, calc(7vw - 15px), 78px);
+    margin-left: clamp(54px, calc(7vw - 15px), 78px);
   }
   .tabs {
     width: max-content;
@@ -286,7 +295,7 @@
     gap: clamp(4px, calc(2vw - 13px), 14px);
     height: 100%;
   }
-  .discord {
+  .link {
     font-size: var(--fs-badge);
     font-weight: var(--fw-label);
     letter-spacing: var(--tracking-badge);
@@ -295,8 +304,8 @@
     border-radius: var(--r-diag);
     transition: color var(--dur-button) ease;
   }
-  .discord:hover,
-  .discord:focus-visible {
+  .link:hover,
+  .link:focus-visible {
     color: var(--fg);
   }
   @media (max-width: 990px) {

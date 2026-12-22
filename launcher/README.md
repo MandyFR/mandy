@@ -16,6 +16,35 @@ results and the adapter reported by the runtime. Only completed, measured runs o
 selected together in the comparison. VIrage captures presentation intervals, so the launcher turns off frame
 generation during benchmarks. The history and notes are stored locally.
 
+## What the launcher says by itself
+
+- **The news of a version.** One file, `src/lib/news/releases/<version>.json`: a title, a line under it and up to six
+  lines, in the launcher's six languages. That is all there is to do: the launcher of that version shows them once after
+  an update (never after a first install), and _What's new_ in the top bar opens them again. `news.test.ts` refuses a
+  file that lacks a language or whose text does not fit. An item with `"needs": "liveCount"` shows only in a launcher
+  that counts its games. `"draft": true` marks a text that still has to be read over: take it out once it was.
+- **A message to every player**, without a release: [docs/launcher-message.md](../docs/launcher-message.md).
+- **How many people play.** While a game runs the launcher tells the team's relay its version, every ten minutes, unless
+  the player turned _Count my games_ off (SETTINGS › Launcher). `src-tauri/src/live_count.rs` has what is sent,
+  [tools/live-count](../tools/live-count/README.md) the relay. A launcher that runs from where cargo built it, the
+  preview (`pnpm dev:mock`) and the tests send nothing.
+
+## Bug reports
+
+After a crash, _Send the report_ in its notice, or _Report a bug_ on PC SETUP: a window with two optional fields, the
+text that would leave, and _Send_. Nothing leaves without that press. `src-tauri/src/report.rs` makes it: the version,
+which bug it is (a module and an offset, or a panic without what changes from one PC to the next), the PC, and the end
+of the last game's log, within the relay's limits. `src-tauri/src/scrub.rs` first takes out what names the player and
+what belongs to the game; each rule has a test there, and **a new line of the game's log that names a player, a folder
+or an address needs one**. To read what a log becomes, from `src-tauri`:
+
+```powershell
+$env:MANDY_LOG = 'C:\path\launcher.log'; $env:MANDY_LOG_OUT = 'C:\path\report.txt'
+cargo test --offline report_of_a_log -- --ignored
+```
+
+A launcher that is not a released one makes the report and shows it, but sends nothing.
+
 ## Releases
 
 GitHub (`MandyFR/mandy`, the `GITHUB_REPO` constant of `src-tauri/src/updater.rs`) is the one source for versions and

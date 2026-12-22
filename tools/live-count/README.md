@@ -1,0 +1,77 @@
+# Live count and bug reports
+
+A small relay (a Cloudflare Worker) that counts how many people play Mandy, by version, and writes it in the names of
+four locked voice channels of a Discord server:
+
+```text
+Playing now: 84
+Players today: 612
+2.2.0: 71%
+Other versions: 29%
+```
+
+The names change every ten minutes at most: Discord takes two new names in ten minutes for a channel.
+
+## What the launcher sends
+
+When a game starts, and every ten minutes while it runs, `POST /v1/play` with
+
+```json
+{ "v": "2.2.0", "last": "2026-12-21" }
+```
+
+- `v`: the version.
+- `last`: the last day this relay counted this launcher under, as it answered then. Left out the first time.
+
+The answer, `{ "day": "2026-12-22" }`, is the day it is counted under now, which the launcher keeps for next time. That
+is all: no name, no number for the player or the installation, no hardware. "Now" is the messages of the last ten
+minutes; a day's players are the messages whose `last` is another day.
+
+The sender's address reaches Cloudflare as with any web request. The relay holds it in memory for at most ten minutes to
+refuse floods, writes it nowhere and has request logs off. A launcher whose player turned the count off sends nothing.
+
+Somebody who wants to can send made-up counts: these are figures to look at, not proof of anything.
+
+## Bug reports
+
+`POST /v1/report`, when a player presses *Send* in the launcher and never otherwise:
+
+```json
+{
+  "v": "2.2.0",
+  "bug": "crash:nvwgf2umx.dll+1a2b",
+  "title": "Crash in nvwgf2umx.dll",
+  "pc": "RTX 4060, driver 591.10, 16 GB, Windows 11",
+  "said": "what the player was doing, if they wrote it",
+  "reply": "a Discord name, if they want an answer",
+  "log": "the end of the game's log"
+}
+```
+
+`bug` tells one bug from another: the reports of one make one message of the channel, with their number and versions, and
+each of them goes in its thread with its log as a text file. All of it is text, bounded (200 000 characters), shown in
+code blocks and mentioning nobody. The launcher takes the user's name and folders out and shows what it sends first. An
+address may send four in an hour, everybody together 400 in a day. The answer is `{ "number": 3 }`, or 503 when Discord
+did not take it.
+
+The relay keeps, for a bug, its title, versions and number, and nothing of the reports.
+
+## Setting it up
+
+1. In the Discord server, a category with four voice channels that nobody may join.
+2. A bot of our own (discord.com/developers, New application, Bot), invited without any permission on the server. In the
+   permissions of that category alone, give it View channel, Manage channel and Connect: a token that leaks can then
+   touch these four names and nothing else.
+3. The channels' ids in `wrangler.toml`. For bug reports, a private text channel where the bot has View channel, Send
+   messages, Create public threads, Send messages in threads and Attach files.
+4. In this folder: `npx wrangler login`, then `npx wrangler deploy`. The address it prints, plus `/v1/play`, is what the
+   launcher is built with.
+5. `npx wrangler secret put DISCORD_BOT_TOKEN`, and paste the bot's token. It is a secret: it goes there and nowhere
+   else, never in the repository or the launcher.
+
+A relay without the secret counts and shows nothing. The Free plan allows 100 000 requests a day: with games of two
+hours, about 7 000 players a day. Past it the launcher's messages are refused and the game does not notice.
+
+## Tests
+
+`node --test tools/live-count/test/index.test.mjs tools/live-count/test/reports.test.mjs`, with Node 22.13 or later. No account and no network.

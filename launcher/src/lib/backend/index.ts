@@ -50,9 +50,12 @@ async function withStatusRecording(backend: Backend): Promise<Backend> {
 async function openBackend(): Promise<Backend> {
   if ('__TAURI_INTERNALS__' in window) return createTauriBackend()
   if (import.meta.env.MODE === 'mock') {
-    const { createMockBackend, scenarioFromSearch, gpuFromSearch } = await import('./mock/mockBackend')
+    const { createMockBackend, scenarioFromSearch, gpuFromSearch, langFromSearch } = await import('./mock/mockBackend')
     const search = window.location.search
-    return createMockBackend(scenarioFromSearch(search), { gpu: gpuFromSearch(search) })
+    return createMockBackend(scenarioFromSearch(search), {
+      gpu: gpuFromSearch(search),
+      lang: langFromSearch(search),
+    })
   }
   throw new Error('No Tauri backend: run the launcher, or `pnpm dev:mock` for the mock')
 }

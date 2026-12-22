@@ -64,6 +64,8 @@
   --ui-track: rgba(255, 255, 255, 0.06);
   --ui-switch-off: rgba(255, 255, 255, 0.16);
   --ui-scroll-thumb: rgba(255, 255, 255, 0.16);
+  --stepper-bar: rgba(255, 255, 255, 0.18);
+  --row-line: rgba(255, 255, 255, 0.07);
   --ui-pill-count-on: #6a6370;
   --notice-icon-bg: rgba(255, 142, 142, 0.16);
   --notice-icon-bg-warn: rgba(255, 167, 122, 0.16);
@@ -109,6 +111,8 @@
   --fs-drawer-title: 24px;
   --fs-play-label: 20px;
   --fs-play-label-busy: 15px;
+  --fs-playbar-label: 16px;
+  --fs-playbar-label-busy: 13px;
   --fs-card-title: 15px;
   --fs-notice-title: 14px;
   --fs-row: 13.5px;
@@ -157,8 +161,13 @@
   --topbar-pad-left: 22px;
   --page-margin: 50px;
   --page-head-top: 86px;
-  --page-content-top: 196px;
-  --page-content-bottom: 34px;
+  --page-content-top: 178px;
+  /* The bar with PLAY at the foot of every page but PLAY, and the room those pages leave above it. */
+  --playbar-h: 68px;
+  --playbar-play-w: 226px;
+  --playbar-play-h: 48px;
+  --surface-playbar: rgba(8, 6, 10, 0.92);
+  --page-content-bottom: calc(var(--playbar-h) + 12px);
   --console-toolbar-top: 186px;
   --console-log-top: 234px;
   --play-w: 320px;
@@ -184,15 +193,26 @@
   --side-fade-h: 20px;
   --side-fade: linear-gradient(rgba(8, 6, 9, 0), rgba(8, 6, 9, 0.6));
   --card-pad: 16px;
-  --snav-w: 200px;
-  --spanel-left: 270px;
-  --spanel-pad: 4px 24px 20px;
+  /* SETTINGS: the profiles, then the tabs, the rows and the side column (video memory, help) down to the PLAY bar */
+  --settings-head-top: 74px;
+  --profiles-top: 158px;
+  --profiles-h: 84px;
+  --profile-cut: 13px;
+  --surface-profile: rgba(14, 11, 17, 0.78);
+  /* Opaque: the gradient of the chosen profile's frame lies under it. */
+  --surface-profile-on: #130f17;
+  --settings-top: 260px;
+  --settings-gap: 18px;
+  --snav-w: 160px;
+  --help-w: 248px;
   --drawer-w: 392px;
   --drawer-pad: 70px 28px 28px;
   --update-card-top: 52px;
   --update-card-right: 150px;
   --update-card-w: 330px;
   --update-card-pad: 18px;
+  --news-w: 612px;
+  --report-w: 520px;
   --button-h: 36px;
   --button-h-small: 28px;
   --button-pad: 0 15px;
@@ -204,11 +224,13 @@
   --text-field-h: 34px;
   --search-w: 220px;
   --search-h: 36px;
+  --stepper-w: 188px;
+  --stepper-h: 34px;
   --switch-w: 40px;
   --switch-h: 22px;
   --switch-knob: 16px;
   --switch-travel: 18px;
-  --row-min-h: 50px;
+  --row-min-h: 46px;
   --row-min-h-drawer: 52px;
   --wc-w: 46px;
   --wc-h: 34px;
@@ -323,7 +345,6 @@
   --swatch-ocean: linear-gradient(100deg, #0a6ed7, #22b5c9, #5fe0c0);
   --swatch-mono: linear-gradient(100deg, #8d8a93, #d9d5dc, #8d8a93);
   --dim-opacity: 0.42;
-  --path-field-w: 250px;
   --callout-bg: rgba(255, 255, 255, 0.05);
   --range-thumb-ring: rgba(0, 0, 0, 0.25);
 }

@@ -1,5 +1,6 @@
 import type {
   Bootstrap,
+  BugReport,
   BenchmarkOverview,
   BenchmarkRequest,
   Config,
@@ -18,7 +19,9 @@ import type {
   SelfInstallDone,
   SelfInstallTarget,
   SavedLogs,
+  SentReport,
   SetupCheck,
+  TeamMessage,
   UpdateInfo,
   Values,
 } from './types'
@@ -56,6 +59,9 @@ export const COMMAND_NAMES: readonly string[] = [
   'save_benchmark_report',
   'copy_info',
   'save_logs',
+  'prepare_report',
+  'send_report',
+  'save_report',
   'check_game_files',
   'cancel_game_files_check',
   'runtime_status',
@@ -67,6 +73,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'remove_mod',
   'open_mod_page',
   'check_update',
+  'team_message',
+  'open_message_link',
   'install_update',
   'open_logs',
   'open_link',
@@ -99,6 +107,10 @@ export interface Commands {
   saveConfig(config: Config): Promise<void>
   checkPath(key: string, path: string): Promise<void>
   checkUpdate(): Promise<UpdateInfo>
+  /** The team's message to show now, or null: none, not for this version, or a file that is not as it should be. */
+  teamMessage(): Promise<TeamMessage | null>
+  /** Opens a message's page: only Mandy's Discord and GitHub, checked again by the backend. */
+  openMessageLink(url: string): Promise<void>
   installUpdate(leonidaExe: string): Promise<UpdateInfo>
   checkGameFiles(config: Config): Promise<GameFilesCheck>
   cancelGameFilesCheck(): Promise<void>
@@ -125,6 +137,12 @@ export interface Commands {
   clearShaderCache(config: Config): Promise<number>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
+  /** Makes the report to show, on the last run's crash or on nothing in particular; nothing is sent. */
+  prepareReport(config: Config, diagnostic: boolean, crash: boolean): Promise<BugReport>
+  /** Sends the report last made, with what the player wrote. */
+  sendReport(said: string, reply: string): Promise<SentReport>
+  /** Writes it in the logs folder and shows it in Explorer; resolves with the file. */
+  saveReport(said: string, reply: string): Promise<string>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
   /**
@@ -173,6 +191,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     saveConfig: (config) => call('save_config', { config }),
     checkPath: (key, path) => call('check_path', { key, path }),
     checkUpdate: () => call('check_update'),
+    teamMessage: () => call('team_message'),
+    openMessageLink: (url) => call('open_message_link', { url }),
     installUpdate: (leonidaExe) => call('install_update', { leonidaExe }),
     checkGameFiles: (config) => call('check_game_files', { config }),
     cancelGameFilesCheck: () => call('cancel_game_files_check'),
@@ -192,6 +212,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     clearShaderCache: (config) => call('clear_shader_cache', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
+    prepareReport: (config, diagnostic, crash) => call('prepare_report', { config, diagnostic, crash }),
+    sendReport: (said, reply) => call('send_report', { said, reply }),
+    saveReport: (said, reply) => call('save_report', { said, reply }),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),

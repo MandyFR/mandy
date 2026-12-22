@@ -8,7 +8,7 @@ import { compile } from 'svelte/compiler'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { i18n, LANGS, t, type MessageId } from '../i18n/index.svelte'
 import type { PlayScreen } from '../state/playScreen'
-import PlayButton, { cutPath, ringSides } from './PlayButton.svelte'
+import PlayButton, { COMPACT, FULL, cutPath, ringSides } from './PlayButton.svelte'
 
 const SCREENS: PlayScreen[] = [
   'first-run',
@@ -541,6 +541,17 @@ describe('ring run: the mockup dash, once round the whole outline', () => {
 describe('shape "Cut"', () => {
   test('inset 0: corner cut 16', () => {
     expect(cutPath(0)).toBe('M16,0 H320 V60 L304,76 H0 V16 Z')
+  })
+
+  test('the compact one of the bar has the same shape at its own size, the one its tokens give', () => {
+    const tokens = readFileSync(resolve(process.cwd(), 'src', 'styles', 'tokens.css'), 'utf8')
+    const px = (name: string) => Number(new RegExp(`--${name}: (\\d+)px`).exec(tokens)?.[1])
+    expect([COMPACT.w, COMPACT.h]).toEqual([px('playbar-play-w'), px('playbar-play-h')])
+    expect([FULL.w, FULL.h]).toEqual([px('play-w'), px('play-h')])
+    expect(cutPath(0, COMPACT)).toBe('M12,0 H226 V36 L214,48 H0 V12 Z')
+    const sides = ringSides(0, 1, COMPACT)
+    expect(sides).toHaveLength(6)
+    expect(sides[0]).toMatchObject({ x: 12, y: 0, angle: 0, length: 214 })
   })
 
   test('c = 16 - i * (2 - sqrt 2), 320 x 76', () => {

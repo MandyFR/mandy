@@ -116,6 +116,17 @@ export interface Config {
    * Absent while it is not on.
    */
   ps5ProReplaced?: { before: Values; wrote: Values } | null
+  /**
+   * The player's own values of the settings a profile sets (`PROFILE_KEYS`), from before a profile was chosen: "Custom"
+   * puts them back. Absent while no profile replaced any.
+   */
+  ownSettings?: Values | null
+  /** The last version whose news were closed; '' or absent in a config of a launcher that had none. */
+  newsSeen?: string
+  /** The ids of the team's messages already closed, the newest last. */
+  messagesSeen?: string[]
+  /** Count this player's games by version (live_count.rs); absent reads as on. */
+  countPlays?: boolean
 }
 
 /**
@@ -177,6 +188,21 @@ export interface Bootstrap {
   notice: string | null
   /** Absent (an older backend, the tests' fixtures): installed. */
   selfInstall?: SelfInstallStatus
+  /** This launcher can count its games by version (it has a relay to tell): the switch is shown. */
+  liveCount?: boolean
+}
+
+/** A text by language; English is always there. */
+export type Texts = Record<string, string>
+
+/** The team's message to every player (message.rs): plain text, and a button to Mandy's Discord or GitHub at most. */
+export interface TeamMessage {
+  id: string
+  title: Texts
+  text: Texts
+  button: { label: Texts; url: string } | null
+  /** Its first day, in seconds since 1970. */
+  date: number | null
 }
 
 export interface UpdateInfo {
@@ -394,6 +420,22 @@ export interface GameFilesCheck {
   checkedAt: number
 }
 
+/**
+ * `prepare_report`: a bug report as it would be sent, already without what names the player (scrub.rs). The backend
+ * keeps it: what is sent or saved is this one, with what the player adds.
+ */
+export interface BugReport {
+  v: string
+  /** What tells one bug from another; `manual` for one the player reports by hand. */
+  bug: string
+  title: string
+  pc: string
+  log: string
+}
+
+/** `send_report`: how it went. `development` is a launcher that is not a released one, which sends nothing. */
+export type SentReport = { kind: 'sent'; number: number } | { kind: 'many' | 'failed' | 'development' }
+
 export interface SavedLogs {
   path: string
   warning: string | null
@@ -408,6 +450,21 @@ export interface PreparedFor {
   cacheDir: string
 }
 
+/** How much of the card's memory the last game took at its tightest moment (video_memory.rs). */
+export interface VideoMemory {
+  gpu: string
+  driver: string
+  /** In use, and what Windows let the game have, at that moment. */
+  usedMb: number
+  budgetMb: number
+  /** How many times the game said its figures, and how many of those over its budget. */
+  samples: number
+  over: number
+  at: number
+  /** The settings it was measured with; one that is not there was at its default. */
+  settings: Values
+}
+
 /** The launcher's record of the last runs (launcher-stats.json, stats.rs): Unix times in seconds. */
 export interface LauncherStats {
   known?: number | null
@@ -420,6 +477,8 @@ export interface LauncherStats {
   lastFullPrecompileMade?: number | null
   lastStartAt?: number | null
   lastStopAt?: number | null
+  /** Absent until a game ran for a minute or so. */
+  videoMemory?: VideoMemory | null
   preparedFor: PreparedFor | null
 }
 
@@ -439,6 +498,8 @@ export interface ProcessStatus {
   playedSecs: number | null
   /** PLAY only, when it failed: the mods the game had loaded. */
   mods?: string[]
+  /** It ended on something the team can look into: a report on it can be sent. */
+  reportable?: boolean
 }
 
 /** `prepare_status`: whether the pipelines on record fit this exe, card and driver. */

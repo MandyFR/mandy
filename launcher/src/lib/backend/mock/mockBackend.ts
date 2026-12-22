@@ -3,6 +3,7 @@ import type { Commands } from '../commands'
 import type { Dialogs } from '../dialogs'
 import type { Events, Unlisten } from '../events'
 import type {
+  BugReport,
   GameFilesProgress,
   LauncherStats,
   LogLine,
@@ -42,7 +43,14 @@ export function gpuFromSearch(search: string): string | null {
   return Object.hasOwn(GPU_ALIASES, alias) ? GPU_ALIASES[alias]! : raw
 }
 
+/** The window's language named by `?lang=`, for a preview; null when absent. */
+export function langFromSearch(search: string): string | null {
+  return new URLSearchParams(search).get('lang')
+}
+
 export interface MockOptions {
+  /** Replaces the scenario's saved language. */
+  lang?: string | null
   /** Replaces the scenario's `hardware.gpu` (and the prepared-for card); the prepare state stays the scenario's. */
   gpu?: string | null
 }
@@ -58,6 +66,28 @@ const ended: ProcessStatus = {
   diagnostic: false,
   reason: null,
   playedSecs: null,
+}
+
+/** What `prepare_report` makes, in the shape of a real one. */
+function sampleReport(crash: boolean): BugReport {
+  const seconds = (at: number) => String(at % 60).padStart(2, '0')
+  return {
+    v: '2.2.0',
+    bug: crash ? 'gpu:887a0005' : 'manual',
+    title: crash ? 'Graphics device lost (0x887a0005)' : 'Sent by a player',
+    pc: [
+      'System: Windows 11 (25H2)',
+      'GPU: NVIDIA GeForce RTX 4070, 12 GB VRAM, driver 999.99',
+      'RAM: 32 GB',
+      'CPU: Sample processor',
+      'Profile: Series X',
+      'Upscaler: dlss (quality)',
+    ].join('\n'),
+    log: [
+      '[launcher] Play • <mandy>\\leonida.exe',
+      ...Array.from({ length: 60 }, (_, i) => `[stderr] 05:52:${seconds(i)}  INFO sample line ${i + 1}, folder=<data>`),
+    ].join('\n'),
+  }
 }
 
 function bus<T>(): { on(h: (p: T) => void): Unlisten; emit(p: T): void } {
@@ -141,7 +171,11 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     startBenchmark: () => Promise.reject(new Error('VIrage is available in the desktop launcher.')),
     stopBenchmark: () => Promise.resolve(),
     saveBenchmarkReport: () => Promise.resolve(false),
-    bootstrap: () => Promise.resolve(scenario.bootstrap),
+    bootstrap: () => {
+      const boot = scenario.bootstrap
+      const { lang } = options
+      return Promise.resolve(lang ? { ...boot, config: { ...boot.config, language: lang } } : boot)
+    },
     startProcess: (_config, kind, diagnostic) => {
       loaded = true
       const script = scenario.statusScript.map((s) =>
@@ -186,12 +220,19 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     pcFix: (_config, id) => Promise.resolve(`Fixed ${id} (sample).`),
     loadSettings: () => Promise.resolve(settings),
     saveSettings: (_dataDir, changes) => {
-      settings = { ...settings, ...changes }
+      // As the file: a setting at its default is not in it.
+      settings = Object.fromEntries(
+        Object.entries({ ...settings, ...changes }).filter(
+          ([key, value]) => value !== 'default' || key === 'resolution',
+        ),
+      )
       return Promise.resolve(settings)
     },
     saveConfig: () => Promise.resolve(),
     checkPath: () => Promise.resolve(),
     checkUpdate: () => Promise.resolve(scenario.update),
+    teamMessage: () => Promise.resolve(scenario.message),
+    openMessageLink: () => Promise.resolve(),
     installUpdate: () => {
       updateBus.emit({ stage: 'downloading', message: 'Downloading (sample)', bytes: 1_048_576, total: 12_582_912 })
       return Promise.resolve({
@@ -291,6 +332,9 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     clearShaderCache: () => Promise.resolve(1234),
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),
     saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),
+    prepareReport: (_config, _diagnostic, crash) => Promise.resolve(sampleReport(crash)),
+    sendReport: () => new Promise((resolve) => setTimeout(() => resolve(scenario.sent), 300)),
+    saveReport: () => Promise.resolve('C:\\Example\\Logs\\mandy-report-1765000000.txt'),
     openLogs: () => Promise.resolve(),
     openLink: () => Promise.resolve(),
     createShortcuts: () =>

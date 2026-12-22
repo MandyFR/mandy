@@ -13,7 +13,7 @@ describe('what a failed update check, update or install says', () => {
     expect(releaseError(limited)).toMatch(/Try again in an hour\.$/)
     i18n.setLang('fr')
     expect(releaseError(unreachable)).toMatch(/est injoignable/)
-    expect(releaseError(limited)).toMatch(/Réessayez dans une heure\.$/)
+    expect(releaseError(limited)).toMatch(/Réessaie dans une heure\.$/)
   })
 
   test('any other message is shown as it is', () => {

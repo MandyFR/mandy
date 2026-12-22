@@ -106,7 +106,7 @@ impl Default for Theme {
 /// source text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
 pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de", "ru"];
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
@@ -130,6 +130,39 @@ pub struct Config {
     /// another console is chosen; none while PS5 Pro is not on.
     #[serde(rename = "ps5ProReplaced", skip_serializing_if = "Option::is_none")]
     pub ps5_pro_replaced: Option<Replaced>,
+    /// The player's own values of the settings a profile sets, by key, from before a profile was chosen: "Custom" puts
+    /// them back (the window's `SettingsStore.applyProfile`). None while no profile replaced any.
+    #[serde(rename = "ownSettings", skip_serializing_if = "Option::is_none")]
+    pub own_settings: Option<settings::Values>,
+    /// The last version whose news were closed; empty in a config of a launcher that had none. A first start has its own
+    /// version here ([`Config::initial`]): the news are for a player who comes from another one.
+    #[serde(rename = "newsSeen")]
+    pub news_seen: String,
+    /// The ids of the team's messages already closed (message.rs), the newest last.
+    #[serde(rename = "messagesSeen", skip_serializing_if = "Vec::is_empty")]
+    pub messages_seen: Vec<String>,
+    /// Count this player's games by version (live_count.rs). On unless turned off, also in a config saved before.
+    #[serde(rename = "countPlays")]
+    pub count_plays: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            paths: Paths::default(),
+            launch: LaunchOptions::default(),
+            theme: Theme::default(),
+            language: String::new(),
+            shortcuts_asked: false,
+            install_dir: PathBuf::new(),
+            saves_offered: false,
+            ps5_pro_replaced: None,
+            own_settings: None,
+            news_seen: String::new(),
+            messages_seen: Vec::new(),
+            count_plays: true,
+        }
+    }
 }
 
 /// Settings a choice wrote, by key, each with the value it had before.
@@ -181,6 +214,7 @@ impl Config {
                 console: crate::pcsetup::initial_console(vram_bytes).into(),
                 ..LaunchOptions::default()
             },
+            news_seen: crate::updater::CURRENT_VERSION.into(),
             ..Self::default()
         }
     }
@@ -640,6 +674,30 @@ fn search_roots() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A player who comes from an older launcher is shown the news, and is counted unless they say no; a first start has
+    /// nothing new to be told.
+    #[test]
+    fn an_older_config_has_not_seen_the_news_and_a_first_one_has() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("launcher-config.json"), r#"{"launch": {"console": "series-x"}, "shortcutsAsked": true}"#).unwrap();
+        let older = Config::load(dir.path()).unwrap();
+        assert_eq!(older.news_seen, "");
+        assert!(older.count_plays && older.messages_seen.is_empty() && older.own_settings.is_none());
+        let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new() };
+        let first = Config::initial_with(dir.path(), &search, None);
+        assert_eq!(first.news_seen, crate::updater::CURRENT_VERSION);
+        assert!(first.count_plays);
+        // Kept as they are.
+        let mut changed = older;
+        changed.count_plays = false;
+        changed.news_seen = "2.2.0".into();
+        changed.messages_seen = vec!["a".into(), "b".into()];
+        changed.own_settings = Some(settings::Values::from([("upscaler".to_owned(), "fsr".to_owned())]));
+        changed.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap(), changed);
+    }
+
 
     #[test]
     fn cache_folder_is_the_packages_one_the_bat_files_use() {
@@ -764,7 +822,7 @@ mod tests {
         // No config saved yet: load builds the first one from the memory it is given.
         assert_eq!(Config::load_with(dir.path(), &search, || gib(16)).unwrap().launch.console, "series-x");
         // A saved Series S config on a 32 GB card: unchanged, and the card is not even read.
-        let mut config = Config::initial_with(dir.path(), &search, gib(8));
+        let config = Config::initial_with(dir.path(), &search, gib(8));
         config.save(dir.path()).unwrap();
         let before = fs::read(dir.path().join("launcher-config.json")).unwrap();
         let loaded = Config::load_with(dir.path(), &search, || panic!("a saved config does not read the card")).unwrap();

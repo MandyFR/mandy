@@ -135,7 +135,6 @@
   .path-cell {
     display: flex;
     flex-direction: column;
-    align-items: flex-end;
     gap: 4px;
   }
   .path {
@@ -144,7 +143,8 @@
     gap: 10px;
   }
   .field {
-    width: var(--path-field-w);
+    flex: 1;
+    min-width: 0;
     height: var(--button-h-small);
     padding: 0 10px;
     border-radius: var(--r-control);
@@ -174,9 +174,7 @@
     background: var(--bad);
   }
   .err {
-    max-width: 360px;
     font-size: var(--fs-hint);
     color: var(--bad);
-    text-align: right;
   }
 </style>

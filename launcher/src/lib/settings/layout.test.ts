@@ -44,23 +44,24 @@ const def = (key: string): Definition => ({
 const sameSource = (a: FieldSource, b: FieldSource) => a.kind === b.kind && a.key === b.key
 
 describe('the tabs', () => {
-  test('are the mockup’s, without Keybinds: the keys are set in the game’s own menu (F1)', () => {
-    expect(TABS).toEqual(['graphics', 'upscaling', 'paths', 'advanced'])
+  test('are the mockup’s, without the controls: the keys are set in the game’s own menu (F1)', () => {
+    expect(TABS).toEqual(['image', 'display', 'paths', 'launcher', 'advanced'])
   })
-  test('hold the sections of the mockup, in order', () => {
+  test('hold their sections, in order', () => {
     const titles = Object.fromEntries(TABS.map((tab) => [tab, SETTINGS_LAYOUT[tab].map((s) => s.id)]))
     expect(titles).toEqual({
-      graphics: ['display', 'image', 'post_processing'],
-      upscaling: ['upscaling', 'frame_generation'],
-      paths: ['language', 'in_game', 'appearance', 'folders', 'driver'],
+      image: ['quality', 'smoothness', 'post_processing'],
+      display: ['screen'],
+      paths: ['folders', 'in_game', 'driver'],
+      launcher: ['appearance', 'behaviour'],
       advanced: ['engine', 'overrides', 'launch_options'],
     })
   })
-  test('every section has rows and a title id', () => {
+  test('every section has rows and a title that ends with its id', () => {
     for (const tab of TABS) {
       for (const section of SETTINGS_LAYOUT[tab]) {
         expect(section.rows.length).toBeGreaterThan(0)
-        expect(section.title).toBe(`settings.${tab}.section.${section.id}`)
+        expect(section.title).toMatch(new RegExp(`^settings\\.(?:\\w+\\.)?section\\.${section.id}$`))
       }
     }
   })
@@ -91,26 +92,29 @@ describe('the rows', () => {
       expect(new Set(ids).size).toBe(ids.length)
     }
   })
-  test('language, minimize while playing, UI size and theme are app rows', () => {
-    const app = rowsOf('paths').filter((r) => r.source.kind === 'app')
-    expect(app.map((r) => r.source.key)).toEqual(['language', 'minimizeWhilePlaying', 'uiSize', 'theme'])
-    expect(app.find((r) => r.source.key === 'minimizeWhilePlaying')!.control).toBe('switch')
-    expect(app.find((r) => r.source.key === 'theme')!.control).toBe('themes')
+  test('the window’s own settings are app rows, all of them on Launcher', () => {
+    const app = allRows.filter(({ row }) => row.source.kind === 'app')
+    expect(new Set(app.map(({ tab }) => tab))).toEqual(new Set(['launcher']))
+    const rows = app.map(({ row }) => row)
+    expect(rows.map((r) => r.source.key)).toEqual(['language', 'uiSize', 'theme', 'minimizeWhilePlaying', 'countPlays'])
+    expect(rows.find((r) => r.source.key === 'minimizeWhilePlaying')!.control).toBe('switch')
+    expect(rows.find((r) => r.source.key === 'countPlays')!.control).toBe('switch')
+    expect(rows.find((r) => r.source.key === 'theme')!.control).toBe('themes')
   })
-  test('Display mode and HDR are segmented launch rows of Graphics › Display, after the preset, the game’s default first', () => {
-    const display = SETTINGS_LAYOUT.graphics.find((section) => section.id === 'display')!.rows
-    expect(display.slice(0, 3).map((r) => r.id)).toEqual(['console', 'displayMode', 'hdr'])
-    const [, mode, hdr] = display
+  test('Display mode and HDR are launch rows of Display, the game’s default first', () => {
+    const display = rowsOf('display')
+    expect(display.map((r) => r.id)).toEqual(['displayMode', 'resolution', 'frame_rate', 'hdr', 'gamma'])
+    const [mode, , , hdr] = display
     expect(mode).toMatchObject({ source: { kind: 'launch', key: 'displayMode' }, control: 'segmented' })
-    expect(hdr).toMatchObject({ source: { kind: 'launch', key: 'hdr' }, control: 'segmented' })
+    expect(hdr).toMatchObject({ source: { kind: 'launch', key: 'hdr' }, control: 'switch' })
     expect(mode!.options!.map((o) => o.value)).toEqual(['default', 'borderless', 'windowed'])
-    expect(hdr!.options!.map((o) => o.value)).toEqual(['off', 'on'])
     expect([mode!.hint, hdr!.hint]).toEqual(['settings.graphics.displayMode.hint', 'settings.graphics.hdr.hint'])
   })
   test('the trainer menu (F4) is the setting row of Game & Paths › In game, off by default in settings.rs', () => {
     const inGame = SETTINGS_LAYOUT.paths.find((section) => section.id === 'in_game')!.rows
     expect(inGame.map((r) => [r.id, r.source, r.control])).toEqual([
-      ['trainer', { kind: 'setting', key: 'trainer' }, 'segmented'],
+      ['skipIntro', { kind: 'launch', key: 'skipIntro' }, 'switch'],
+      ['trainer', { kind: 'setting', key: 'trainer' }, 'switch'],
     ])
     expect(definitionKeys).toContain('trainer')
     expect(rust).toMatch(/Target::Trainer => Some\("off"\)/)
@@ -130,14 +134,13 @@ describe('the rows', () => {
       else expect(row.options, `${tab}/${row.id}`).toBeUndefined()
     }
   })
-  test('option ids follow settings.<tab>.<id>.option.<slug> with the slug rule of choiceId, and are in the six languages', () => {
+  test('option ids end with <id>.option.<slug>, with the slug rule of choiceId', () => {
     const slug = (value: string) => choiceId('x', value).replace('setting.x.choice.', '')
-    for (const { tab, row } of allRows) {
+    for (const { row } of allRows) {
       for (const option of row.options ?? []) {
         if (option.label === undefined) continue
-        expect(option.label).toBe(
-          `settings.${tab}.${row.id}.option.${option.value === '' ? 'auto' : slug(option.value)}`,
-        )
+        const end = `.${row.id}.option.${option.value === '' ? 'auto' : slug(option.value)}`
+        expect(option.label.endsWith(end), option.label).toBe(true)
       }
     }
   })
@@ -149,7 +152,6 @@ describe('the rows', () => {
     expect(values('dlssPreset')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssPreset')!.choices)
     expect(values('textureSharpness')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'textureSharpness')!.choices)
     expect(values('displayMode')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'displayMode')!.choices)
-    expect(values('hdr')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'hdr')!.choices)
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
     expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de', 'ru'])
     expect(values('uiSize')).toEqual(['auto', '90', '100', '115', '130'])
@@ -170,15 +172,16 @@ describe('dependencies', () => {
       }
     }
   })
-  test('the dimmed rows are the ones of the mockup', () => {
+  test('the rows another one switches off', () => {
     const dimmed = allRows.filter(({ row }) => row.dimWhen !== undefined).map(({ row }) => row.id)
     expect(dimmed).toEqual([
-      'motion_blur_limit',
-      'motion_blur_scale',
       'upscaler_mode',
       'upscaler_sharpening',
+      'dlss_rr',
       'dlssPreset',
       'frame_generator',
+      'motion_blur_limit',
+      'motion_blur_scale',
     ])
   })
   test('isDimmed: one value, a list of values, a boolean, several conditions', () => {
@@ -195,7 +198,7 @@ describe('dependencies', () => {
     expect(isDimmed(rows.reflex!, () => 'off')).toBe(false)
   })
   test('the layout dims the Upscaling rows exactly where the legacy rules (getFieldDimState) do', () => {
-    const rows = Object.fromEntries(rowsOf('upscaling').map((r) => [r.id, r]))
+    const rows = Object.fromEntries(rowsOf('image').map((r) => [r.id, r]))
     for (const upscaler of ['default', 'off', 'dlss', 'fsr', 'dittosr']) {
       for (const frame_generation of ['default', 'off', '2x', '6x']) {
         for (const frame_generator of ['default', 'dlss', 'fsr', 'mvfg', 'ditto']) {
@@ -220,7 +223,7 @@ describe('dependencies', () => {
 
 describe('unplacedDefinitions', () => {
   test('returns exactly the definitions no row names, save those of NOT_LISTED', () => {
-    // NOT_LISTED: DLSS 5's keys, shown by their own section in Upscaling (DlssNrSection) or left to F1.
+    // NOT_LISTED: DLSS 5's keys, shown by their own section in Image (DlssNrSection) or left to F1.
     const placed = new Set([
       ...NOT_LISTED,
       ...allRows
@@ -279,21 +282,27 @@ describe('texts', () => {
     return ids
   }
 
+  test('every row says what it does, for the help card', () => {
+    for (const { tab, row } of allRows) expect(en[row.hint as keyof typeof en], `${tab}/${row.id}`).toBeTruthy()
+  })
   test('every id the data references is in the six languages', () => {
     for (const id of referenced()) {
       for (const [lang, table] of Object.entries(tables)) expect(Object.hasOwn(table, id), `${lang}: ${id}`).toBe(true)
     }
   })
-  test('ids follow the naming of the brief', () => {
-    for (const { tab, row } of allRows) {
+  test('the texts of a row are those of its setting, or named after its id', () => {
+    for (const { row } of allRows) {
       if (row.source.kind === 'setting') {
-        expect(row.label).toBe(`setting.${row.source.key}.label`)
+        // The setting's own name is "Mode", which says too little among the other rows.
+        const label = row.id === 'upscaler_mode' ? 'settings.image.mode' : `setting.${row.source.key}.label`
+        expect(row.label).toBe(label)
         expect(row.hint).toBe(`setting.${row.source.key}.hint`)
         if (row.off) expect(row.off).toBe(`setting.${row.source.key}.off`)
       } else {
-        expect(row.label).toBe(`settings.${tab}.${row.id}.label`)
-        if (row.hint) expect(row.hint).toBe(`settings.${tab}.${row.id}.hint`)
-        if (row.off) expect(row.off).toBe(`settings.${tab}.${row.id}.off`)
+        const stem = row.label.replace(/\.label$/, '')
+        expect(stem).toMatch(new RegExp(`^settings\\.\\w+\\.${row.id}$`))
+        if (row.hint) expect(row.hint).toBe(`${stem}.hint`)
+        if (row.off) expect(row.off).toBe(`${stem}.off`)
       }
     }
   })

@@ -1,30 +1,38 @@
 <script lang="ts" module>
-  const W = 320
-  const H = 76
+  /** The button's box and its cut corners, in px. */
+  export interface PlayShape {
+    w: number
+    h: number
+    cut: number
+  }
+  /** On the PLAY page, and on the bar at the foot of the others (the tokens --play-* and --playbar-play-*). */
+  export const FULL: PlayShape = { w: 320, h: 76, cut: 16 }
+  export const COMPACT: PlayShape = { w: 226, h: 48, cut: 12 }
+
   const round = (n: number): number => +n.toFixed(2)
   const fine = (n: number): number => +n.toFixed(3)
 
   type Point = [number, number]
 
   /**
-   * The corners of shape "Cut" (320 x 76, top-left and bottom-right corners cut) inset by `i` px, in the order its
-   * outline runs: from the end of the top-left cut, clockwise (INVENTORY 3.1).
+   * The corners of shape "Cut" (320 x 76 on PLAY, top-left and bottom-right corners cut) inset by `i` px, in the order
+   * its outline runs: from the end of the top-left cut, clockwise (INVENTORY 3.1).
    */
-  function cutCorners(i: number): [Point, Point, Point, Point, Point, Point] {
-    const c = round(16 - i * (2 - Math.SQRT2))
+  function cutCorners(i: number, { w, h, cut }: PlayShape): [Point, Point, Point, Point, Point, Point] {
+    const c = round(cut - i * (2 - Math.SQRT2))
     return [
       [round(i + c), i],
-      [W - i, i],
-      [W - i, round(H - i - c)],
-      [round(W - i - c), H - i],
-      [i, H - i],
+      [w - i, i],
+      [w - i, round(h - i - c)],
+      [round(w - i - c), h - i],
+      [i, h - i],
       [i, round(i + c)],
     ]
   }
 
   /** The outline of shape "Cut" inset by `i` px. */
-  export function cutPath(i: number): string {
-    const [a, b, c, d, e, f] = cutCorners(i)
+  export function cutPath(i: number, shape: PlayShape = FULL): string {
+    const [a, b, c, d, e, f] = cutCorners(i, shape)
     return `M${a[0]},${a[1]} H${b[0]} V${c[1]} L${d[0]},${d[1]} H${e[0]} V${f[1]} Z`
   }
 
@@ -46,8 +54,8 @@
   }
 
   /** The sides of the outline of shape "Cut" inset by `i` px, in the order it runs. */
-  export function ringSides(i: number, margin: number): RingSide[] {
-    const corners = cutCorners(i)
+  export function ringSides(i: number, margin: number, shape: PlayShape = FULL): RingSide[] {
+    const corners = cutCorners(i, shape)
     const sides = corners.map((p, k) => {
       const q = corners[(k + 1) % corners.length] ?? p
       const length = Math.hypot(q[0] - p[0], q[1] - p[1])
@@ -90,10 +98,6 @@
   const RING_STROKE = 1.5
   /** How far either side of the outline the dash and its glow show. */
   const RUN_REACH = 14
-  const SIDES = ringSides(RING_INSET, RUN_REACH)
-  const LAP = SIDES.reduce((sum, side) => sum + side.length, 0)
-  /** The mockup's dash: 7 % of the outline (`stroke-dasharray: 7 93` on `pathLength="100"`). */
-  const DASH = round(0.07 * LAP)
 
   /**
    * The frame a side's dash moves in: x is the length along the outline from its first point, y the depth into the
@@ -117,6 +121,7 @@
     screen,
     progress,
     disabled = false,
+    compact = false,
     onplay,
     onstop,
   }: {
@@ -124,11 +129,19 @@
     /** 0..1 while compiling, else null (a compile without a known progress is null too). */
     progress: number | null
     disabled?: boolean
+    /** The smaller one, for the bar at the foot of the other pages. */
+    compact?: boolean
     onplay: () => void
     onstop: () => void
   } = $props()
 
   const uid = $props.id()
+
+  const shape = $derived(compact ? COMPACT : FULL)
+  const sides = $derived(ringSides(RING_INSET, RUN_REACH, shape))
+  const lap = $derived(sides.reduce((sum, side) => sum + side.length, 0))
+  /** The mockup's dash: 7 % of the outline (`stroke-dasharray: 7 93` on `pathLength="100"`). */
+  const dash = $derived(round(0.07 * lap))
 
   // Written out in full so that `pnpm i18n` sees every id.
   const LABEL: Record<PlayScreen, MessageId> = {
@@ -193,9 +206,9 @@
     if (typeof document.fonts?.ready?.then === 'function') void document.fonts.ready.then(fitLabel)
   })
 
-  const ring = cutPath(RING_INSET)
-  const coreClip = `path("${cutPath(1.5)}")`
-  const fillClip = `path("${cutPath(0)}")`
+  const ring = $derived(cutPath(RING_INSET, shape))
+  const coreClip = $derived(`path("${cutPath(1.5, shape)}")`)
+  const fillClip = $derived(`path("${cutPath(0, shape)}")`)
   const gradId = `${uid}-edge`
   const bandId = (k: number): string => `${uid}-band-${k}`
 
@@ -214,6 +227,7 @@
 <button
   type="button"
   class="play"
+  class:compact
   class:idle
   class:busy={compiling || screen === 'starting'}
   class:playing={screen === 'playing'}
@@ -227,9 +241,9 @@
     <span class="fill" class:loop={screen === 'starting'} class:full={screen === 'starting'}></span>
   </span>
   <!-- Decoration: a button's children are presentational, so the percentage is in the button's name (the label). -->
-  <svg class="ring" viewBox="0 0 {W} {H}" aria-hidden="true">
+  <svg class="ring" viewBox="0 0 {shape.w} {shape.h}" aria-hidden="true">
     <defs>
-      <linearGradient id={gradId} gradientUnits="userSpaceOnUse" x1="0" y1="8" x2={W} y2="68">
+      <linearGradient id={gradId} gradientUnits="userSpaceOnUse" x1="0" y1="8" x2={shape.w} y2={shape.h - 8}>
         <stop offset="0" style="stop-color: var(--pg-0)" />
         <stop offset=".18" style="stop-color: var(--pg-1)" />
         <stop offset=".36" style="stop-color: var(--pg-2)" />
@@ -242,22 +256,22 @@
     <path class="edge" d={ring} stroke="url(#{gradId})" />
     {#if inviting}
       <defs>
-        {#each SIDES as side, k (k)}
+        {#each sides as side, k (k)}
           <clipPath id={bandId(k)} clipPathUnits="userSpaceOnUse">
             <polygon points={side.band.map((p) => p.join(',')).join(' ')} />
           </clipPath>
         {/each}
       </defs>
       <!-- One copy of the dash per side, moved along that side and cut to its band (trackFrame, ringSides). -->
-      <g class="run loop" style:--ring-lap="{round(LAP)}px">
-        {#each SIDES as side, k (k)}
+      <g class="run loop" style:--ring-lap="{round(lap)}px">
+        {#each sides as side, k (k)}
           <g clip-path="url(#{bandId(k)})">
             <g transform={trackFrame(side)}>
               <g class="track loop">
-                <rect class="dash" x="0" y="0" width={DASH} height={RING_STROKE} />
+                <rect class="dash" x="0" y="0" width={dash} height={RING_STROKE} />
                 {#if k === 0}
                   <!-- Where the run ends, the dash crosses the outline's first point back onto the first side. -->
-                  <rect class="dash" x={-round(LAP)} y="0" width={DASH} height={RING_STROKE} />
+                  <rect class="dash" x={-round(lap)} y="0" width={dash} height={RING_STROKE} />
                 {/if}
               </g>
             </g>
@@ -292,6 +306,10 @@
       filter var(--dur-play-filter) ease,
       opacity var(--dur-play-opacity) ease;
   }
+  .play.compact {
+    width: var(--playbar-play-w);
+    height: var(--playbar-play-h);
+  }
   .play:active:not(:disabled) {
     transform: scale(0.975);
   }
@@ -306,6 +324,9 @@
   }
   .core {
     background: var(--surface-play-core);
+  }
+  /* The scene is behind it on PLAY; the bar of the other pages is nearly opaque. */
+  .play:not(.compact) .core {
     backdrop-filter: var(--blur-play-core);
   }
   .fill {
@@ -422,6 +443,15 @@
     font-size: calc(var(--fs-play-label-busy) * var(--label-fit, 1));
     letter-spacing: var(--tracking-play-label-busy);
   }
+  .compact .lbl {
+    padding: 0 22px 0 26px;
+  }
+  .compact .t {
+    font-size: calc(var(--fs-playbar-label) * var(--label-fit, 1));
+  }
+  .play.compact.busy .t {
+    font-size: calc(var(--fs-playbar-label-busy) * var(--label-fit, 1));
+  }
   /* Out of the row (the label and the arrow keep their places), unseen; its width is the widest text's. */
   .sizer {
     position: absolute;
@@ -440,6 +470,11 @@
     fill: none;
     stroke-width: 2;
     transition: transform var(--dur-arrow) var(--ease-out);
+  }
+  .compact .arrow {
+    width: 20px;
+    height: 20px;
+    stroke-width: 2.2;
   }
   .play:not(:disabled):hover .arrow {
     transform: translateX(5px);

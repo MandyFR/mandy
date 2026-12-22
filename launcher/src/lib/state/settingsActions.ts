@@ -25,12 +25,14 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
         stores.settings.setGraphicsPreset(String(input), stores.hardware.current)
         return
       }
-      const value = source.key === 'subrenderWorkers' ? Number(input) : input
+      const text = source.key === 'hdr' && typeof input === 'boolean' ? (input ? 'on' : 'off') : input
+      const value = source.key === 'subrenderWorkers' ? Number(input) : text
       stores.settings.setLaunch(source.key, value as LaunchOptions[typeof source.key])
       return
     }
     case 'setting': {
-      const value = String(input)
+      // A switch writes the choice it stands for.
+      const value = typeof input === 'boolean' ? (input ? 'on' : 'off') : String(input)
       // XeFG off an Intel card makes 2× only: a 3× or more already set comes down to 2× (`xefgWrites`).
       const more = xefgWrites(source.key, value, stores.settings.values, stores.hardware.current)
       stores.settings.setValue(source.key, value)
@@ -41,6 +43,7 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
       if (source.key === 'language') stores.settings.setLanguage(String(input) as '' | Lang)
       else if (source.key === 'theme') stores.settings.setTheme(String(input) as ThemeId)
       else if (source.key === 'minimizeWhilePlaying') stores.playWindow.set(input === true || input === 'true')
+      else if (source.key === 'countPlays') stores.settings.setCountPlays(input === true || input === 'true')
       else stores.uiScale.set(input === 'auto' ? 'auto' : Number(input) / 100)
       return
     case 'path':

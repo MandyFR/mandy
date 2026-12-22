@@ -2,7 +2,7 @@
 // drawer offers for each. The full lists are SETTINGS's (T17); a value outside the short list shows as an extra choice.
 
 import type { Config, LaunchOptions, Values } from '../../lib/backend/types'
-import { t, tId } from '../../lib/i18n/index.svelte'
+import { t, tId, type MessageId } from '../../lib/i18n/index.svelte'
 import { choiceId } from '../../lib/settings/choices'
 import { SETTINGS_LAYOUT, isDimmed, type LayoutRow } from '../../lib/settings/layout'
 import { PS5_PRO, graphicsPreset } from '../../lib/settings/profile'
@@ -18,13 +18,16 @@ export const QUICK_IDS = [
   'frame_rate',
 ] as const
 
-const ALL_ROWS: LayoutRow[] = [...SETTINGS_LAYOUT.graphics, ...SETTINGS_LAYOUT.upscaling].flatMap((s) => s.rows)
+const ALL_ROWS: LayoutRow[] = [...SETTINGS_LAYOUT.image, ...SETTINGS_LAYOUT.display].flatMap((s) => s.rows)
 
-/** The layout's rows for the QUICK ids, in the drawer's order. */
+/** The layout's rows for the QUICK ids in the drawer's order, with the settings' own names ("Mode") and lists. */
 export const QUICK_ROWS: LayoutRow[] = QUICK_IDS.map((id) => {
   const row = ALL_ROWS.find((r) => r.id === id)
   if (!row) throw new Error(`quick settings: no layout row "${id}"`)
-  return row
+  const control = row.control === 'stepper' ? 'select' : row.control
+  return row.source.kind === 'setting'
+    ? { ...row, control, label: `setting.${row.source.key}.label` as MessageId }
+    : row
 })
 
 /** The sizes the backend accepts (settings.rs), for when the definitions are not there. */

@@ -14,8 +14,10 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{
     config::{self, Config, GAME_EXE},
+    live_count,
+    report::{Crash, Ending},
     settings::{self, DEFAULT, SETTINGS, Values},
-    stats,
+    stats, video_memory,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -27,7 +29,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
@@ -35,6 +37,9 @@ impl Kind {
         }
     }
 }
+
+/// Every kind of run, as the log says where one starts (`<label> • <exe>`).
+pub(crate) const RUNS: [Kind; 3] = [Kind::Play, Kind::Shaders, Kind::Profile];
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +58,8 @@ struct Status {
     played_secs: Option<u64>,
     /// PLAY only, set when it failed: the mods the game had loaded, for the interface to say to try without them.
     mods: Vec<String>,
+    /// It ended on something the team can look into ([`Runner::crash`]): the interface offers to send a report.
+    reportable: bool,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -102,6 +109,8 @@ struct Active {
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
+    /// How the last run crashed, for a report on it (`report.rs`); none once another starts.
+    crash: Arc<Mutex<Option<Crash>>>,
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -1159,11 +1168,37 @@ struct RunReport {
     compatibility_mode: bool,
     /// The first Rust panic Mandy printed (`panicked at <file>:<line>`), if any.
     panic: Option<String>,
+    /// The line after it: what a panic says.
+    panic_said: Option<String>,
     /// Mandy's own crash report lines (`leonida: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
+    /// The calls under that fault (`  #0  <module>+<offset>`).
+    frames: Vec<String>,
+    /// The last `Error: …` leonida.exe gave up with.
+    error: Option<String>,
     /// The mods the game said it loaded (`Mod <name> loaded (<path>).`).
     mods: Vec<String>,
+}
+
+impl RunReport {
+    /// What a report to the team calls the way this run of `kind` ended; `None` when it ended well.
+    fn crash(&self, kind: Kind) -> Option<Crash> {
+        if self.exit.success() {
+            return None;
+        }
+        Crash::of(
+            kind,
+            Ending {
+                code: self.exit.code(),
+                panic: self.panic.clone(),
+                panic_said: self.panic_said.clone(),
+                fault: self.fault.first().cloned(),
+                frames: self.frames.clone(),
+                error: self.error.clone(),
+            },
+        )
+    }
 }
 
 struct Output {
@@ -1202,6 +1237,8 @@ struct Taken {
     precompile: Precompile,
     /// The first start left its list unmade ([`unmade`]): what a Prepare shaders run says at its end ([`run_end`]).
     unmade: Option<Unmade>,
+    /// PLAY only: how much of the card's memory this game takes, for the record.
+    memory: Option<video_memory::Watch>,
 }
 
 impl Taken {
@@ -1218,7 +1255,30 @@ impl Taken {
             precompiling: false,
             precompile: Precompile::default(),
             unmade: None,
+            memory: None,
         }
+    }
+
+    /// Measures the card's memory for a game of `config` (PLAY).
+    fn watch_memory(&mut self, config: &Config) {
+        self.memory = self.play.then(|| video_memory::Watch::new(config));
+    }
+
+    /// The game's figures of its card's memory at `now`: true when the record took the measure (to save and tell).
+    fn memory(&mut self, figures: (u64, u64), now: Instant, unix: u64) -> bool {
+        let measured = self.memory.as_mut().and_then(|watch| watch.take(figures, now, unix));
+        self.record_memory(measured)
+    }
+
+    /// Puts a measure in the record, with the card and driver it was made on.
+    fn record_memory(&mut self, measured: Option<video_memory::VideoMemory>) -> bool {
+        let (Some(mut measured), Some((_, record))) = (measured, self.record.as_mut()) else { return false };
+        if let Some(identity) = &self.identity {
+            measured.gpu = identity.gpu.clone().unwrap_or_default();
+            measured.driver = identity.driver.clone().unwrap_or_default();
+        }
+        record.video_memory = Some(measured);
+        true
     }
 
     /// Reads this exe, card, driver and cache folder with `read` (`stats::Identity::of`: it hashes the exe) for a run of
@@ -1272,6 +1332,10 @@ impl Taken {
     /// The game's start or end (`start`) at Unix time `now`, into the record: PLAY only (a Prepare shaders run starts
     /// no game). True when it was taken (to save and tell).
     fn time(&mut self, start: bool, now: u64) -> bool {
+        if !start {
+            let measured = self.memory.take().and_then(|watch| watch.end());
+            self.record_memory(measured);
+        }
         let Some((_, record)) = self.record.as_mut().filter(|_| self.play) else { return false };
         if start {
             record.last_start_at = Some(now);
@@ -1305,7 +1369,16 @@ impl Output {
     /// Takes a line of leonida.exe in ([`Taken::line`]): saves the record and tells the interface when it changed, and
     /// gives the line's status message.
     fn take(&mut self, text: &str) -> Option<String> {
-        let (message, changed) = self.taken.line(&mut self.status, Instant::now(), text);
+        let (message, mut changed) = self.taken.line(&mut self.status, Instant::now(), text);
+        // The game says its card's memory every few seconds once it draws: it is running.
+        if self.status.kind == Kind::Play
+            && let Some(figures) = video_memory::parse(text)
+        {
+            changed |= self.taken.memory(figures, Instant::now(), stats::now());
+            if let Some((base, _)) = &self.taken.record {
+                live_count::playing(base);
+            }
+        }
         if changed {
             self.save_record();
         }
@@ -1338,6 +1411,11 @@ impl Output {
 impl Runner {
     pub fn busy(&self) -> bool {
         self.active.lock().unwrap().kind.is_some()
+    }
+
+    /// How the last run crashed, while no other has started.
+    pub fn crash(&self) -> Option<Crash> {
+        self.crash.lock().unwrap().clone()
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -1402,6 +1480,7 @@ impl Runner {
                 reason: None,
                 played_secs: None,
                 mods: Vec::new(),
+                reportable: false,
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
@@ -1412,6 +1491,7 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
+        *self.crash.lock().unwrap() = None;
         output.message(format!("Starting {}", kind.label()));
         output.record_time(true);
         thread::spawn(move || {
@@ -1429,9 +1509,13 @@ impl Runner {
             output
                 .taken
                 .read_identity(&config, stats::Identity::of);
+            output.taken.watch_memory(&config);
             let result = runner.run(first, &config, &root, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
+            let crash = result.as_ref().ok().filter(|_| !active.cancelled).and_then(|report| report.crash(kind));
+            output.status.reportable = crash.is_some();
+            *runner.crash.lock().unwrap() = crash;
             let message = run_end(
                 kind,
                 active.cancelled,
@@ -1540,7 +1624,10 @@ impl Runner {
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
         let mut panic: Option<String> = None;
+        let mut panic_said: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
+        let mut frames: Vec<String> = Vec::new();
+        let mut error: Option<String> = None;
         let mut mods: Vec<String> = Vec::new();
         let mut exit = None;
         let mut disconnected = false;
@@ -1568,15 +1655,21 @@ impl Runner {
                     update = Some(message);
                 }
                 let lower = line.text.to_ascii_lowercase();
-                if panic.is_none()
-                    && let Some(at) = lower.find("panicked at ")
-                {
-                    panic = Some(line.text[at..].trim().to_owned());
+                if panic.is_none() {
+                    panic = lower.find("panicked at ").map(|at| line.text[at..].trim().to_owned());
+                } else if panic_said.is_none() && line.source == "stderr" && !lower.trim().is_empty() && !lower.starts_with("note: ") {
+                    panic_said = Some(line.text.trim().to_owned());
+                }
+                if lower.starts_with("error: ") {
+                    error = Some(line.text.trim().to_owned());
                 }
                 if (fault.is_empty() && lower.contains("leonida: unhandled exception"))
                     || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
+                }
+                if !fault.is_empty() && frames.len() < 40 && lower.trim_start().starts_with('#') {
+                    frames.push(line.text.trim().to_owned());
                 }
                 if let Some(name) = loaded_mod(&line.text)
                     && mods.len() < 6
@@ -1621,7 +1714,10 @@ impl Runner {
             unknown_prepare,
             compatibility_mode: false,
             panic,
+            panic_said,
             fault,
+            frames,
+            error,
             mods,
         })
     }
@@ -1914,6 +2010,7 @@ mod tests {
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            reportable: false,
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2170,6 +2267,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 reason: None,
                 played_secs: None,
                 mods: Vec::new(),
+                reportable: false,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2195,6 +2293,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            reportable: false,
         }
     }
 
@@ -2274,6 +2373,34 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             })
             .collect();
         (got, taken)
+    }
+
+    /// A game's figures of its card's memory reach the record during it and at its end, with the card they are of; the
+    /// one before stays until this game has something to say, and a run that is no game measures nothing.
+    #[test]
+    fn a_game_records_the_card_memory_it_took() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = folder.path().join("data");
+        let older = video_memory::VideoMemory { used_mb: 1, budget_mb: 2, samples: 99, ..Default::default() };
+        let start = Instant::now();
+        for (kind, lines, kept) in [(Kind::Play, 20, Some((6000, 7000, 20))), (Kind::Play, 5, None), (Kind::Shaders, 20, None)] {
+            stats::save(folder.path(), &stats::Stats { video_memory: Some(older.clone()), ..Default::default() }).unwrap();
+            let mut taken = Taken::new(kind, folder.path(), start);
+            taken.read_identity(&config, |_, _| identity());
+            taken.watch_memory(&config);
+            let saves = (1..=lines).filter(|&i| taken.memory((6000, 7000), start + Duration::from_secs(i * 5), 50 + i)).count();
+            assert_eq!(saves, if kept.is_some() { 2 } else { 0 }, "{kind:?}: written twice a minute, not at each line");
+            taken.time(false, 900);
+            let measured = taken.record.unwrap().1.video_memory.unwrap();
+            match kept {
+                Some((used, budget, samples)) => {
+                    assert_eq!((measured.used_mb, measured.budget_mb, measured.samples), (used, budget, samples));
+                    assert_eq!((measured.gpu.as_str(), measured.driver.as_str(), measured.at), ("RTX", "572.16", 70));
+                }
+                None => assert_eq!(measured, older, "{kind:?}, {lines} lines"),
+            }
+        }
     }
 
     /// PLAY and Prepare shaders (Compile only, Compile now) mark the record made, so both read the identity it is
@@ -2577,7 +2704,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new(), mods: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), frames: Vec::new(), error: None, mods: Vec::new() }
     }
 
     /// What a run of `kind` whose leonida.exe said `lines` then exited with code 0 says at its end (`cancelled`: the
@@ -2674,6 +2801,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             last_full_precompile_made: Some(1234),
             last_start_at: Some(500),
             last_stop_at: Some(600),
+            video_memory: None,
             prepared_for: None,
         }
     }
@@ -3809,7 +3937,10 @@ mod run_end_and_precompile_lines {
             unknown_prepare: false,
             compatibility_mode: false,
             panic: panic.map(str::to_owned),
+            panic_said: None,
             fault: Vec::new(),
+            frames: Vec::new(),
+            error: None,
             mods: Vec::new(),
         })
     }
@@ -3827,6 +3958,7 @@ mod run_end_and_precompile_lines {
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            reportable: false,
         }
     }
 

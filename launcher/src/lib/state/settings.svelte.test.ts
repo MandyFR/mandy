@@ -147,7 +147,7 @@ describe('the starting state', () => {
     const store = new SettingsStore({ commands: commands as never }, b)
     expect(store.config.launch.displayMode).toBe('default')
     expect(store.config.launch.hdr).toBe('off')
-    expect(store.modifiedCount('graphics')).toBe(0)
+    expect(store.modifiedCount('display')).toBe(0)
     store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     const saved = commands.saveConfig.mock.calls[0]![0] as Config
@@ -156,15 +156,15 @@ describe('the starting state', () => {
 })
 
 describe('Display mode and HDR', () => {
-  test('a choice is a launch option saved with config.json, and counts as a change of Graphics', async () => {
+  test('a choice is a launch option saved with config.json, and counts as a change of Display', async () => {
     const { store, commands } = setup()
     store.setLaunch('displayMode', 'windowed')
     store.setLaunch('hdr', 'on')
     await store.flush()
     const saved = commands.saveConfig.mock.calls.at(-1)![0] as Config
     expect(saved.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
-    expect(store.modifiedCount('graphics')).toBe(2)
-    await store.resetTab('graphics')
+    expect(store.modifiedCount('display')).toBe(2)
+    await store.resetTab('display')
     expect(store.config.launch).toMatchObject({ displayMode: 'default', hdr: 'off' })
   })
 })
@@ -234,7 +234,7 @@ describe("the resolution, shared with the game's F1 menu in settings.ini", () =>
     await store.flush()
     expect(file.resolution).toBe('3840x2160')
 
-    await store.resetTab('graphics')
+    await store.resetTab('display')
     expect(commands.saveSettings).toHaveBeenLastCalledWith('C:/data', { resolution: 'default' })
     expect(file.resolution).toBe('default')
     expect(store.config.launch.resolution).toBe('default')
@@ -338,18 +338,20 @@ describe('setGraphicsPreset', () => {
     expect(file).toEqual({})
   })
 
-  test('Reset on Graphics ends it, with what it set', async () => {
+  test('Reset on Image ends it, with what it set', async () => {
     const file: Values = {}
     const { store } = setup({}, {}, file)
     store.setGraphicsPreset('ps5-pro', card)
     await store.flush()
-    // The preset, and the frame-rate cap.
-    expect(store.modifiedCount('graphics')).toBe(2)
+    // The preset, DLSS with its mode and model, 2× with its generator and Reflex; the frame-rate cap is on Display.
+    expect(store.modifiedCount('image')).toBe(7)
+    expect(store.modifiedCount('display')).toBe(1)
     expect(store.modifiedCount('advanced')).toBe(0)
-    await store.resetTab('graphics')
+    await store.resetTab('image')
     expect(store.config.launch.console).toBe('series-s')
     expect(file).toEqual({})
-    expect(store.modifiedCount('graphics')).toBe(0)
+    expect(store.modifiedCount('image')).toBe(0)
+    expect(store.modifiedCount('display')).toBe(0)
   })
 })
 
@@ -842,11 +844,11 @@ describe('setLanguage', () => {
 describe('modifiedCount', () => {
   test('counts launch options and settings of the tab against the defaults', async () => {
     const { store } = setup()
-    expect(store.modifiedCount('graphics')).toBe(0)
+    expect(store.modifiedCount('image')).toBe(0)
     store.setLaunch('console', 'series-x')
-    store.setValue('frame_rate', '60')
-    expect(store.modifiedCount('graphics')).toBe(2)
-    expect(store.modifiedCount('upscaling')).toBe(0)
+    store.setValue('motion_blur', 'off')
+    expect(store.modifiedCount('image')).toBe(2)
+    expect(store.modifiedCount('display')).toBe(0)
     await vi.advanceTimersByTimeAsync(300)
     await store.flush()
   })
@@ -867,12 +869,12 @@ describe('resetTab', () => {
     store.setLaunch('console', 'series-x')
     await store.flush()
     commands.saveConfig.mockClear()
-    await store.resetTab('graphics')
+    await store.resetTab('image')
     expect(store.config.launch.console).toBe('series-s')
     expect(commands.saveConfig).toHaveBeenCalledTimes(1)
-    expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { frame_rate: 'default', motion_blur: 'default' })
+    expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { upscaler: 'default', motion_blur: 'default' })
     // another tab's value stays
-    expect(store.values).toEqual({ upscaler: 'dlss' })
+    expect(store.values).toEqual({ frame_rate: '60' })
   })
   test('the Advanced tab also resets the definitions no row shows', async () => {
     const { store, commands } = setup(

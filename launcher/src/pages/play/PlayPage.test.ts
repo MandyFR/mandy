@@ -569,7 +569,7 @@ describe('the buttons', () => {
     await toPlaying(t)
     await userEvent.setup().click(playButton())
     await waitFor(() => expect(stores.notices.items).toHaveLength(1))
-    expect(stores.notices.items[0]?.body).toBe('Choisissez d’abord le dossier du jeu dans Réglages → Jeu et dossiers.')
+    expect(stores.notices.items[0]?.body).toBe('Choisis d’abord le dossier du jeu dans Réglages → Jeu et dossiers.')
   })
 
   test('PLAY waits while an NVIDIA profile run is active, as the other operations do', async () => {
@@ -1786,15 +1786,16 @@ describe('the recommended settings line', () => {
     await userEvent.setup().click(link)
     expect(await within(hint()).findByText('Recommended settings ✓')).toBeInTheDocument()
     expect(stores.settings.config.launch.console).toBe('series-s')
-    expect(stores.settings.values).toMatchObject({
+    // The profile of an 8 GB card (recommend.rs); frame generation only from 10 GB, and Reflex is on by itself.
+    expect(stores.settings.values).toEqual({
       upscaler: 'dlss',
-      upscaler_mode: 'quality',
-      frame_generation: '2x',
-      frame_generator: 'dlss',
-      reflex: 'on',
+      upscaler_mode: 'balanced',
+      texture_detail: '1 level down',
     })
     expect(stores.settings.config.launch.useMfgUnlocker).not.toBe(true)
-    expect(under()).toHaveTextContent(/^Series S · 1080p · DLSS Quality · FG 2×/)
+    expect(under()).toHaveTextContent(/^Series S · 1080p · DLSS Balanced/)
+    // What was there is not lost: "Custom" on SETTINGS puts it back.
+    expect(stores.settings.config.ownSettings).toMatchObject({ console: 'series-x', upscaler_mode: 'quality' })
   })
 
   test('already as advised: only the discreet ✓ line, no link', async () => {
@@ -1803,10 +1804,8 @@ describe('the recommended settings line', () => {
         ...nvidia8(),
         loadSettings: async () => ({
           upscaler: 'dlss',
-          upscaler_mode: 'quality',
-          frame_generation: '2x',
-          frame_generator: 'dlss',
-          reflex: 'on',
+          upscaler_mode: 'balanced',
+          texture_detail: '1 level down',
         }),
       } as never,
     })

@@ -1,0 +1,683 @@
+//! A bug report the player sends to the team: after a crash, or from PC SETUP's help card. Nothing leaves without a press
+//! of Send, and the window shows what will, word for word. `tools/live-count/README.md` ("Bug reports") has the relay
+//! and the format.
+//!
+//! Sent: the version, which bug it is, the PC in a few lines, the end of the last game's log, and what the player wrote.
+//! What names the player or belongs to the game is taken out first (`scrub.rs`). The report shown is kept here and is
+//! the one sent. A development build builds it and shows it, but sends nothing (`live_count::released`).
+
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    config::Config,
+    diagnostics::{self, PcFacts},
+    live_count, pcsetup,
+    process::{Kind, RUNS},
+    scrub::Private,
+    settings::{self, Values},
+    updater,
+};
+
+const RELAY: &str = "https://mandy-live-count.mandy-live.workers.dev/v1/report";
+const TIMEOUT: Duration = Duration::from_secs(15);
+/// `{"number":3}` and some room.
+const MAX_ANSWER: u64 = 256;
+
+// The relay's limits (`tools/live-count/src/reports.js`), in UTF-16 units as it counts them. It would cut what is longer:
+// cut here, the window shows what arrives.
+const MAX_REPORT: usize = 200_000;
+const MAX_LOG: usize = 150_000;
+const MAX_BUG: usize = 80;
+const MAX_TITLE: usize = 90;
+const MAX_PC: usize = 800;
+const MAX_SAID: usize = 900;
+const MAX_REPLY: usize = 40;
+/// Kept free in the whole for what the player writes, each character of it escaped, and the names of the fields.
+const ROOM: usize = 2 * (MAX_SAID + MAX_REPLY) + 200;
+
+/// The report as the window shows it, before what the player adds.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Report {
+    v: String,
+    /// What tells one bug from another, the same on every PC.
+    bug: String,
+    title: String,
+    pc: String,
+    log: String,
+}
+
+/// What the relay is sent: a [`Report`] and the player's words.
+#[derive(Serialize)]
+struct Body<'a> {
+    #[serde(flatten)]
+    report: &'a Report,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    said: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    reply: &'a str,
+}
+
+/// How it went, for the window to word.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Sent {
+    /// It arrived: the bug's report number `number`.
+    Sent { number: u64 },
+    /// This player sent several already.
+    Many,
+    /// It did not leave: no network, or the relay cannot take it now.
+    Failed,
+    /// Nothing is sent from a development build.
+    Development,
+}
+
+// ---------------------------------------------------------------------------
+// Which bug
+// ---------------------------------------------------------------------------
+
+/// A run that ended badly, for a report on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Crash {
+    kind: Kind,
+    end: Ending,
+}
+
+/// What a run's exit code and lines say of its end.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ending {
+    pub code: Option<i32>,
+    /// `panicked at <file>:<line>:<column>:`, and the line after it.
+    pub panic: Option<String>,
+    pub panic_said: Option<String>,
+    /// `unhandled exception <code> at <module>+<offset> …`, and the frames under it.
+    pub fault: Option<String>,
+    pub frames: Vec<String>,
+    /// `Error: …`, what leonida.exe says when it gives up by itself.
+    pub error: Option<String>,
+}
+
+/// Windows' own: an exception raised there (every C++ one is) belongs to whoever called.
+const SYSTEM: &[&str] = &[
+    "ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll",
+    "vcruntime140_1.dll", "msvcp140.dll", "user32.dll", "win32u.dll",
+];
+
+impl Crash {
+    /// The end of a run of `kind`; `None` for what is no bug: the NVIDIA profile step, and a card that cannot run the game.
+    pub fn of(kind: Kind, end: Ending) -> Option<Self> {
+        (kind != Kind::Profile && end.code != Some(78)).then_some(Self { kind, end })
+    }
+
+    /// What tells this bug from another, and its title. What the run said is cleaned before a name is made of it: a
+    /// name whose digits are gone would no longer be known.
+    fn named(&self, private: &Private) -> (String, String) {
+        let clean = |said: &Option<String>| said.as_deref().map(|said| private.scrub(said));
+        let end = Ending { panic_said: clean(&self.end.panic_said), error: clean(&self.end.error), ..self.end.clone() };
+        let (mut bug, mut title) = name(&end);
+        if self.kind == Kind::Shaders {
+            // This step has ends of its own; a module's place is the same bug in both.
+            if !bug.starts_with("crash:") {
+                bug.insert_str(0, "prepare-");
+            }
+            title.insert_str(0, "Preparing shaders: ");
+        }
+        bug.truncate(MAX_BUG);
+        (bug, plain(&private.scrub(&title), MAX_TITLE, false))
+    }
+}
+
+fn name(end: &Ending) -> (String, String) {
+    if let Some(panic) = &end.panic {
+        return panicked(panic, end.panic_said.as_deref().unwrap_or(""));
+    }
+    let code = end.code.map(|code| code as u32);
+    if let Some((said, at)) = end.fault.as_deref().and_then(fault) {
+        let outside = |at: &str| place(at).filter(|(module, _)| !SYSTEM.contains(&module.as_str()));
+        let under = |frame: &String| outside(frame.trim().strip_prefix('#')?.split_once(' ')?.1);
+        return match outside(at).or_else(|| end.frames.iter().find_map(under)) {
+            Some((module, offset)) => {
+                (format!("crash:{module}+{offset}"), format!("Crash {said} in {module}+0x{offset}"))
+            }
+            // Nowhere with a name: the address changes at every start.
+            None => (format!("crash:{}", key(said.trim_start_matches("0x"))), format!("Crash {said}")),
+        };
+    }
+    match code {
+        Some(code @ (0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)) => {
+            (format!("gpu:{code:x}"), format!("Graphics device lost ({code:#x})"))
+        }
+        Some(code) if code >= 0x8000_0000 => (format!("exit:{code:x}"), format!("Ended with {code:#x}")),
+        code => match end.error.as_deref().map(steady).filter(|said| !said.is_empty()) {
+            Some(said) => (format!("error:{}", key(&said)), format!("Error: {said}")),
+            None => {
+                let code = code.map_or("none".to_owned(), |code| code.to_string());
+                (format!("exit:{code}"), format!("Ended with exit code {code}"))
+            }
+        },
+    }
+}
+
+/// The code and the place of `unhandled exception 0xc0000005 at <place>`.
+fn fault(line: &str) -> Option<(&str, &str)> {
+    let at = line.to_ascii_lowercase().find("unhandled exception ")? + "unhandled exception ".len();
+    line.get(at..)?.split_once(" at ")
+}
+
+/// `<module>+0x<offset>`: both in lower case, the game's own image as `game` (its file's name is a hash).
+fn place(text: &str) -> Option<(String, String)> {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*([\w.@-]{1,48})\+0x([0-9a-f]{1,16})\b").unwrap());
+    let found = PLACE.captures(text)?;
+    let module = found[1].to_ascii_lowercase();
+    let module = if module.starts_with("leonida-image-") { "game".to_owned() } else { module.replace('@', "-") };
+    Some((module, found[2].to_ascii_lowercase()))
+}
+
+/// A Rust panic: the file and the message, without what changes from one PC or version to the next.
+fn panicked(at: &str, said: &str) -> (String, String) {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)([\w-]+\.rs):(\d+)").unwrap());
+    let place = PLACE.captures(at);
+    let file = place.as_ref().map_or("unknown", |found| found.get(1).map_or("unknown", |m| m.as_str()));
+    // An old message is on the line itself, after the place.
+    let said = steady(said);
+    // These say nothing of what went wrong: the line does.
+    let bare = ["called `", "index out of bounds", "attempt to ", "explicit panic", "internal error", "not implemented"];
+    let line = place.as_ref().map_or("", |found| found.get(2).map_or("", |m| m.as_str()));
+    let line = if said.is_empty() || bare.iter().any(|start| said.starts_with(start)) { line } else { "" };
+    let bug = [file, line, &said].iter().map(|part| key(part)).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(":");
+    let title = if said.is_empty() { format!("Panic in {file}:{line}") } else { format!("Panic in {file}: {said}") };
+    (format!("panic:{bug}"), title)
+}
+
+/// A message without its numbers, its paths and what it quotes: the same on every PC.
+fn steady(said: &str) -> String {
+    static CHANGES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#""[^"]*"?|(?i:\b[a-z]:[\\/][^"<>|*?:\r\n\t]*)|[\w.-]*[\\/][\w.\\/-]+|\b0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8,}\b"#,
+            r"|\b\d[\w.,]*"
+        ))
+        .unwrap()
+    });
+    let said = said.trim();
+    let said = said.strip_prefix("Error:").unwrap_or(said);
+    let said = CHANGES.replace_all(said, "_");
+    said.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` as a part of [`Report::bug`], which the relay takes in `a-z 0-9 _ . : + -` only.
+fn key(text: &str) -> String {
+    let mut key = String::new();
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
+            key.push(c);
+        } else if !key.ends_with('-') {
+            key.push('-');
+        }
+    }
+    key.trim_matches(['-', '.', '_']).to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// What it says
+// ---------------------------------------------------------------------------
+
+/// The report on `crash`, or on nothing in particular (the player reports a bug): the log is that of the last game.
+pub fn prepare(config: &Config, base: &Path, diagnostic: bool, crash: Option<&Crash>) -> Report {
+    let values = settings::load(&config.paths.data_dir).unwrap_or_default();
+    let cpu = pcsetup::reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString");
+    let pc = pc_text(&diagnostics::pc_facts(), cpu.as_deref(), config, &values, diagnostic);
+    let logs = diagnostics::read_tail(&base.join("logs").join("launcher.log"), 8 << 20).unwrap_or_default();
+    let log = last_run(&logs, crash.map_or(Kind::Play, |crash| crash.kind));
+    build(updater::CURRENT_VERSION, crash, &pc, log, &Private::of(config, base))
+}
+
+fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &str, private: &Private) -> Report {
+    let (bug, title) =
+        crash.map_or_else(|| ("manual".to_owned(), "Sent by a player".to_owned()), |crash| crash.named(private));
+    let mut report = Report {
+        v: version.to_owned(),
+        bug,
+        title,
+        pc: plain(&private.scrub(pc), MAX_PC, true),
+        log: String::new(),
+    };
+    // Cleaned first, then cut: a name that the cut goes through would no longer be known. Twice the end is plenty, and
+    // a very long log is not read whole for it.
+    let near = tail(log, 2 * MAX_LOG, usize::MAX);
+    let log: String = private.scrub(near).chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let others = escaped(&serde_json::to_string(&report).unwrap_or_default());
+    report.log = tail(log.trim_end(), MAX_LOG, MAX_REPORT.saturating_sub(others + ROOM)).to_owned();
+    report
+}
+
+/// The PC, what PLAY passes the game and what the player changed, in a few lines.
+fn pc_text(pc: &PcFacts, cpu: Option<&str>, config: &Config, values: &Values, diagnostic: bool) -> String {
+    let info = diagnostics::info_text("", pc, config, values, &[], diagnostic);
+    let said = ["Mandy launcher info", "Launcher:", "Game folder found:", "leonida.exe found: yes"];
+    let mut lines: Vec<String> =
+        info.lines().filter(|line| !said.iter().any(|said| line.starts_with(said))).map(str::to_owned).collect();
+    if let Some(cpu) = cpu.map(str::trim).filter(|cpu| !cpu.is_empty()) {
+        lines.insert(lines.len().min(3), format!("CPU: {cpu}"));
+    }
+    let told = [
+        "upscaler", "upscaler_mode", "frame_generation", "resolution", "texture_detail", "picture_preset",
+        settings::NEURAL_RENDERING,
+    ];
+    let changed: Vec<String> = values
+        .iter()
+        .filter(|(key, value)| *value != settings::DEFAULT && !told.contains(&key.as_str()))
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    if !changed.is_empty() {
+        lines.push(format!("Changed: {}", changed.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// The lines of the last run of `kind` in the launcher's log; all of it when its start is further back.
+fn last_run(log: &str, kind: Kind) -> &str {
+    let starts = |line: &str, kind: Kind| {
+        line.strip_prefix("[launcher] ").and_then(|line| line.strip_prefix(kind.label())).is_some_and(|line| line.starts_with(" • "))
+    };
+    let (mut from, mut to, mut at) = (0, log.len(), 0);
+    for line in log.split_inclusive('\n') {
+        if starts(line, kind) {
+            (from, to) = (at, log.len());
+        } else if to == log.len() && RUNS.iter().any(|&other| starts(line, other)) {
+            to = at;
+        }
+        at += line.len();
+    }
+    if to < from { &log[from..] } else { &log[from..to] }
+}
+
+/// The end of `text`, from the start of a line: `most` UTF-16 units at most, and `room` once written as JSON.
+fn tail(text: &str, most: usize, room: usize) -> &str {
+    let (mut units, mut written) = (0, 0);
+    for (at, c) in text.char_indices().rev() {
+        units += c.len_utf16();
+        written += escaped_char(c);
+        if units > most || written > room {
+            let kept = &text[at + c.len_utf8()..];
+            return kept.split_once('\n').map_or(kept, |(_, whole)| whole);
+        }
+    }
+    text
+}
+
+fn escaped_char(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf16(),
+    }
+}
+
+/// The UTF-16 units of `json`, which is written already.
+fn escaped(json: &str) -> usize {
+    json.encode_utf16().count()
+}
+
+/// `text` as the relay writes it on Discord (`plain` in reports.js): no control character, and no way out of a block.
+fn plain(text: &str, most: usize, lines: bool) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let kept: String = text
+        .chars()
+        .map(|c| match c {
+            '\n' if lines => '\n',
+            '`' => '\'',
+            c if c.is_control() => ' ',
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => ' ',
+            c => c,
+        })
+        .collect();
+    let kept = kept.trim();
+    if kept.encode_utf16().count() <= most {
+        return kept.to_owned();
+    }
+    let mut units = 0;
+    let start: String = kept
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units < most
+        })
+        .collect();
+    format!("{start}…")
+}
+
+// ---------------------------------------------------------------------------
+// Sending it, or keeping it
+// ---------------------------------------------------------------------------
+
+/// Sends `report` with what the player wrote. Called for a press of Send, and by nothing else.
+pub fn send(report: &Report, said: &str, reply: &str, base: &Path) -> Sent {
+    if !live_count::released() {
+        return Sent::Development;
+    }
+    post(RELAY, report, said, reply, TIMEOUT).unwrap_or_else(|error| {
+        updater::log_line(base, &format!("The bug report did not leave: {error:#}"));
+        Sent::Failed
+    })
+}
+
+fn post(relay: &str, report: &Report, said: &str, reply: &str, timeout: Duration) -> Result<Sent> {
+    // The tests have a relay of their own: none of them writes to the team.
+    #[cfg(test)]
+    ensure!(relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
+    let (said, reply) = (plain(said, MAX_SAID, true), plain(reply, MAX_REPLY, false));
+    let answer = Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(updater::user_agent())
+        .build()?
+        .post(relay)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&Body { report, said: &said, reply: &reply })?)
+        .send()?;
+    match answer.status().as_u16() {
+        200 => {}
+        429 => return Ok(Sent::Many),
+        status => bail!("HTTP {status}"),
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        number: u64,
+    }
+    let mut bytes = Vec::new();
+    answer.take(MAX_ANSWER + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_ANSWER, "too long an answer");
+    let Answer { number } = serde_json::from_slice(&bytes)?;
+    Ok(Sent::Sent { number })
+}
+
+/// The report as a text file in the logs folder, for a player whose report did not leave.
+pub fn save(report: &Report, said: &str, reply: &str, base: &Path, now: u64) -> Result<PathBuf> {
+    let logs = base.join("logs");
+    fs::create_dir_all(&logs)?;
+    let path = logs.join(format!("mandy-report-{now}.txt"));
+    fs::write(&path, text(report, &plain(said, MAX_SAID, true), &plain(reply, MAX_REPLY, false)))
+        .with_context(|| format!("Writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// The report to read: each field under its name, as the window shows it (`reportText` in src/lib/state/report.ts).
+fn text(report: &Report, said: &str, reply: &str) -> String {
+    let fields = [
+        ("v", report.v.as_str()),
+        ("bug", &report.bug),
+        ("title", &report.title),
+        ("said", said),
+        ("reply", reply),
+        ("pc", &report.pc),
+        ("log", &report.log),
+    ];
+    let fields = fields.iter().filter(|(_, text)| !text.is_empty());
+    fields.map(|(name, text)| format!("{name}:{}{text}\n", if text.contains('\n') { "\n" } else { " " })).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use live_count::fake::{ok, relay};
+
+    fn frames(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|&line| line.to_owned()).collect()
+    }
+
+    fn crash(end: Ending) -> (String, String) {
+        let (bug, title) = Crash::of(Kind::Play, end).unwrap().named(&nobody());
+        // What the relay takes (`KEY` in reports.js).
+        assert!(Regex::new("^[a-z0-9][a-z0-9_.:+-]{2,79}$").unwrap().is_match(&bug), "{bug}");
+        (bug, title)
+    }
+
+    fn named(bug: &str, title: &str) -> (String, String) {
+        (bug.to_owned(), title.to_owned())
+    }
+
+    #[test]
+    fn a_crash_is_named_by_its_module_and_offset() {
+        let at = |fault: &str| crash(Ending { code: Some(0xC000_0005_u32 as i32), fault: Some(fault.into()), ..Ending::default() });
+        assert_eq!(
+            at("unhandled exception 0xc0000005 at nvwgf2umx.dll+0x1A2b (read 0x7ff612345678: nothing mapped there)"),
+            named("crash:nvwgf2umx.dll+1a2b", "Crash 0xc0000005 in nvwgf2umx.dll+0x1a2b")
+        );
+        // The game's image has a hash for a name, and the line may begin with a capital.
+        assert_eq!(
+            at("Leonida: unhandled exception 0x80000003 at leonida-image-b99f876b74d4a77f.dll+0x2279daa"),
+            named("crash:game+2279daa", "Crash 0x80000003 in game+0x2279daa")
+        );
+    }
+
+    #[test]
+    fn an_exception_raised_by_windows_belongs_to_its_caller() {
+        let thrown = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0x12345 (C++ std::bad_alloc thrown)";
+        let calls = frames(&["#0  KERNELBASE.dll+0x12345", "#1  VCRUNTIME140.dll+0x66", "#2  sl.dlss_g.dll+0xabc", "#3  ntdll.dll+0x1"]);
+        let end = Ending { fault: Some(thrown.into()), frames: calls.clone(), ..Ending::default() };
+        assert_eq!(crash(end), named("crash:sl.dlss_g.dll+abc", "Crash 0xe06d7363 in sl.dlss_g.dll+0xabc"));
+        // Nothing with a name: a bare address changes at every start.
+        let end = Ending { fault: Some("unhandled exception 0xc0000005 at 0x1055ed49 (execute)".into()), frames: calls[..2].to_vec(), ..Ending::default() };
+        assert_eq!(crash(end), named("crash:c0000005", "Crash 0xc0000005"));
+    }
+
+    #[test]
+    fn a_panic_is_named_by_its_file_and_message_without_what_changes() {
+        let at = |panic: &str, said: &str| {
+            crash(Ending { code: Some(101), panic: Some(panic.into()), panic_said: Some(said.into()), ..Ending::default() })
+        };
+        let one = at(r"panicked at crates\leonida-gpu\src\host.rs:1204:9:", r#"no heap of 4096 bytes for "C:\Users\Jane\x" at 0x7ff6123"#);
+        assert_eq!(one, named("panic:host.rs:no-heap-of-_-bytes-for-_-at", "Panic in host.rs: no heap of _ bytes for _ at _"));
+        assert_eq!(one.0, at("panicked at src/host.rs:1310:9:", r#"no heap of 8 bytes for "D:\y" at 0x1"#).0);
+        // Rust's own words say nothing: the line does.
+        assert_eq!(
+            at("panicked at /rustc/48a2/library/x.rs:7:5:", "called `Option::unwrap()` on a `None` value"),
+            named("panic:x.rs:7:called-option-unwrap-on-a-none-value", "Panic in x.rs: called 'Option::unwrap()' on a 'None' value")
+        );
+        assert_eq!(at("panicked at src/a.rs:12:1:", ""), named("panic:a.rs:12", "Panic in a.rs:12"));
+        let long = "word ".repeat(60);
+        assert_eq!(at("panicked at src/a.rs:12:1:", &long).0.len(), MAX_BUG);
+    }
+
+    #[test]
+    fn an_end_without_a_place_is_named_by_its_code_or_its_error() {
+        let code = |code: u32| crash(Ending { code: Some(code as i32), ..Ending::default() });
+        assert_eq!(code(0x887A_0005), named("gpu:887a0005", "Graphics device lost (0x887a0005)"));
+        assert_eq!(code(0xC000_0409), named("exit:c0000409", "Ended with 0xc0000409"));
+        assert_eq!(code(3), named("exit:3", "Ended with exit code 3"));
+        assert_eq!(crash(Ending::default()), named("exit:none", "Ended with exit code none"));
+        let error = Ending { code: Some(1), error: Some(r"Error: opening D:\Games\x.rpf: 3 of 5".into()), ..Ending::default() };
+        assert_eq!(crash(error), named("error:opening-folder-_-_-of", "Error: opening <folder>_: _ of _"));
+    }
+
+    #[test]
+    fn some_ends_are_no_bug_and_the_shader_step_has_its_own() {
+        assert_eq!(Crash::of(Kind::Play, Ending { code: Some(78), ..Ending::default() }), None);
+        assert_eq!(Crash::of(Kind::Profile, Ending { code: Some(2), ..Ending::default() }), None);
+        let step = Crash::of(Kind::Shaders, Ending { code: Some(3), ..Ending::default() }).unwrap();
+        assert_eq!(step.named(&nobody()), named("prepare-exit:3", "Preparing shaders: Ended with exit code 3"));
+    }
+
+    const LOG: &str = "[launcher] Play • C:\\a.exe\n[stdout] first\n[launcher] Play • C:\\a.exe\n[stdout] second\n\
+        [launcher] Play finished\n[launcher] Prepare Shaders • C:\\a.exe\n[stdout] third\n";
+
+    #[test]
+    fn the_log_is_that_of_the_last_run_of_its_kind() {
+        assert_eq!(last_run(LOG, Kind::Play), "[launcher] Play • C:\\a.exe\n[stdout] second\n[launcher] Play finished\n");
+        assert_eq!(last_run(LOG, Kind::Shaders), "[launcher] Prepare Shaders • C:\\a.exe\n[stdout] third\n");
+        // Its start is further back than what was read, up to where another run starts.
+        assert_eq!(last_run("[stdout] x\n", Kind::Play), "[stdout] x\n");
+        assert_eq!(last_run("[stdout] x\n[launcher] Prepare Shaders • a\n", Kind::Play), "[stdout] x\n");
+        assert_eq!(last_run("", Kind::Play), "");
+    }
+
+    /// Nobody's PC: nothing but the rules that need no name.
+    fn nobody() -> Private {
+        Private::of(&Config::default(), Path::new(""))
+    }
+
+    fn report(log: &str) -> Report {
+        build("2.2.0", None, "GPU: a card", log, &nobody())
+    }
+
+    #[test]
+    fn a_long_log_keeps_its_end_within_the_relays_limits() {
+        // Quotes and backslashes take two characters each once written.
+        for line in ["plain line of the log\n".to_owned(), "\"\\\"\\\"\\ \\\"\\\"\\\"\n".to_owned(), "é😀 \u{1b}[0m\n".to_owned()] {
+            let log = format!("first\n{}last", line.repeat(400_000 / line.len()));
+            let report = report(&log);
+            assert!(report.log.ends_with("last") && !report.log.contains("first"));
+            assert!(!report.log.contains('\u{1b}'));
+            assert!(report.log.starts_with(line.replace('\u{1b}', "").trim_end()), "it starts with a line: {line}");
+            let units = report.log.encode_utf16().count();
+            assert!(units <= MAX_LOG, "{units}");
+            let worst = "\\".repeat(MAX_SAID);
+            let body = serde_json::to_string(&Body { report: &report, said: &worst, reply: &worst[..MAX_REPLY] }).unwrap();
+            let whole = escaped(&body);
+            assert!(whole <= MAX_REPORT, "{whole}");
+            // And as much as there is room for: one of the two limits is near.
+            assert!(units > MAX_LOG - 100 || whole > MAX_REPORT - 400, "{units} {whole}");
+        }
+        assert_eq!(report("short\n").log, "short");
+    }
+
+    #[test]
+    fn the_pc_is_a_few_lines_and_what_the_player_changed() {
+        let mut config = Config::default();
+        config.launch.console = "series-x".into();
+        let pc = PcFacts {
+            os: "Windows 11 (25H2)".into(),
+            gpu: "NVIDIA GeForce RTX 4070".into(),
+            vram_gb: 11.7,
+            driver: Some("621.40".into()),
+            ram_gb: 31.8,
+        };
+        let values: Values = [("upscaler", "dlss"), ("sharpness", "0.4"), ("crowd", "default"), ("vsync", "off")]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        let text = pc_text(&pc, Some(" Intel(R) Core(TM) Ultra 7 "), &config, &values, false);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [
+                "System: Windows 11 (25H2)",
+                "GPU: NVIDIA GeForce RTX 4070, 12 GB VRAM, driver 621.40",
+                "RAM: 32 GB",
+                "CPU: Intel(R) Core(TM) Ultra 7",
+                "Profile: Series X",
+                "Upscaler: dlss",
+                "Frame generation: default",
+                "Resolution: default",
+                "Texture detail: default",
+                "leonida.exe found: no",
+                "Changed: sharpness=0.4, vsync=off",
+            ]
+        );
+        assert!(text.encode_utf16().count() < MAX_PC / 2);
+        assert_eq!(plain(&"é`\u{7}\n".repeat(400), MAX_PC, true).encode_utf16().count(), MAX_PC);
+        assert_eq!(plain(" a`b\r\nc\u{202e}d ", 40, false), "a'b c d");
+    }
+
+    #[test]
+    fn nothing_of_the_player_is_left_in_any_field() {
+        let private = "at 192.168.1.20, token=abc, room K7M-9P2, C:\\Users\\Jane\\x.log";
+        let end = Ending { code: Some(1), error: Some(format!("Error: {private}")), ..Ending::default() };
+        let crash = Crash::of(Kind::Play, end).unwrap();
+        let report = build("2.2.0", Some(&crash), private, &format!("{private}\n  code 48 8b 01\n"), &nobody());
+        let clean = "at <address>, token=<removed>, room <invite>, <folder>\\x.log";
+        assert_eq!(report.pc, clean);
+        assert_eq!(report.title, "Error: at <address>, token=<removed>, room <invite>, <folder>_");
+        assert_eq!(report.bug, "error:at-address-token-removed-room-invite-folder");
+        assert_eq!(report.log, format!("{clean}\n[game data left out]"));
+    }
+
+    fn sent(report: &Report, said: &str, reply: &str, answer: &str) -> (Result<Sent>, serde_json::Value) {
+        let (address, server) = relay("/v1/report", &[answer]);
+        let sent = post(address, report, said, reply, TIMEOUT);
+        let asked = server.join().unwrap().remove(0);
+        let (head, body) = asked.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /v1/report HTTP/1.1\r\n"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("content-type: application/json"), "{head}");
+        (sent, serde_json::from_str(body).unwrap())
+    }
+
+    #[test]
+    fn what_is_sent_is_what_is_shown() {
+        let report = report("the end\nof \"the\" log\n");
+        let (answer, body) = sent(&report, " I drove `fast`\nat night ", "jany", &ok(r#"{"number":3}"#));
+        assert_eq!(answer.unwrap(), Sent::Sent { number: 3 });
+        let shown = serde_json::to_value(&report).unwrap();
+        let mut want = shown.clone();
+        want["said"] = "I drove 'fast'\nat night".into();
+        want["reply"] = "jany".into();
+        assert_eq!(body, want);
+        // Nothing written: the two fields are not there, and nothing else is.
+        let (_, body) = sent(&report, "  ", "", &ok(r#"{"number":4}"#));
+        assert_eq!(body, shown);
+        let fields: Vec<&String> = body.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["bug", "log", "pc", "title", "v"]);
+    }
+
+    #[test]
+    fn an_answer_is_a_number_several_already_or_a_failure() {
+        let report = report("x");
+        let answer = |answer: &str| sent(&report, "", "", answer).0;
+        let status = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(answer(&status("429 Too Many Requests")).unwrap(), Sent::Many);
+        for refused in ["503 Service Unavailable", "400 Bad Request", "413 Too Large", "307 Moved"] {
+            assert!(answer(&status(refused)).unwrap_err().to_string().starts_with("HTTP "), "{refused}");
+        }
+        for odd in ["", "<html>", r#"{"number":-1}"#, r#"{"n":1}"#, &format!(r#"{{"number":1,"x":"{}"}}"#, "x".repeat(300))] {
+            assert!(answer(&ok(odd)).is_err(), "{odd}");
+        }
+        // Nobody there, and somebody who never answers.
+        assert!(post("http://127.0.0.1:9/v1/report", &report, "", "", TIMEOUT).is_err());
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1/report", silent.local_addr().unwrap());
+        assert!(post(&address, &report, "", "", Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn no_test_and_no_development_build_reaches_the_teams_relay() {
+        assert!(RELAY.starts_with("https://") && RELAY.ends_with("/v1/report"));
+        let base = tempfile::tempdir().unwrap();
+        // As the window calls it.
+        assert_eq!(send(&report("x"), "", "", base.path()), Sent::Development);
+        assert!(!base.path().join("logs").exists(), "it was not even tried");
+        let error = post(RELAY, &report("x"), "", "", TIMEOUT).unwrap_err();
+        assert!(error.to_string().starts_with("a test reached for"), "{error}");
+    }
+
+    #[test]
+    fn a_report_that_did_not_leave_can_be_kept() {
+        let base = tempfile::tempdir().unwrap();
+        let path = save(&report("one\ntwo"), "driving", "", base.path(), 5).unwrap();
+        assert_eq!(path, base.path().join("logs").join("mandy-report-5.txt"));
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "v: 2.2.0\nbug: manual\ntitle: Sent by a player\nsaid: driving\npc: GPU: a card\nlog:\none\ntwo\n"
+        );
+    }
+
+    /// `prepare` on a real log, to read what it leaves: `MANDY_LOG` names the log, `MANDY_LOG_OUT` where the report goes.
+    #[test]
+    #[ignore = "reads the log of a game"]
+    fn report_of_a_log() {
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir_all(base.path().join("logs")).unwrap();
+        fs::copy(std::env::var("MANDY_LOG").unwrap(), base.path().join("logs").join("launcher.log")).unwrap();
+        let report = prepare(&Config::default(), base.path(), false, None);
+        fs::write(std::env::var("MANDY_LOG_OUT").unwrap(), text(&report, "", "")).unwrap();
+    }
+}
