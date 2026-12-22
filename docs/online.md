@@ -1,7 +1,8 @@
 # Playing together (F1 > Online)
 
 The Online tab opens or joins a session with other players: they appear in your world with their looks, moves,
-weapons and vehicles, and share the host's time and weather (not its traffic: `LEONIDA_ONLINE_TRAFFIC`). The engine is Menyoo DX12's
+weapons and vehicles, and share the host's time and weather (not its traffic: `LEONIDA_ONLINE_TRAFFIC`). What you make
+appear with the F4 menu, they see too, and you can give each other things. The engine is Menyoo DX12's
 ([credits](credits.md)), so its players and ours can meet.
 
 ## Starting
@@ -50,6 +51,49 @@ waits at the door until the mode is known: for up to 2.5 s with a host whose gam
 Menyoo's does. If it is a story the guest is shown nothing of the host's world and nothing of theirs changes until they
 choose *Join: Story for 2* (Enter twice, with the text beside it). A host too old to say a mode is free roam.
 
+## What you make appear, and what you give
+
+- **The vehicle of the F4 menu** is there for the others as soon as you make it: where it stands, its colours, moved,
+  driven by any of you, wrecked, gone. The title keeps one at a time for each player, so a new one takes the place of
+  the one before, unless somebody sits in that one: then it goes once they are out.
+- **Objects**: « Copy the object ahead » (F4 > Together) makes another of the closest object in front of you, 20 a
+  player. The names of the title's objects are not known here, so there is no list to pick from.
+- **A weapon you put down** (F4 > Weapons > Drop this weapon, or the game's own gesture) lies there for the others as
+  well. Who comes to it takes it with the key, the first one gets it. The game's own pickup stays on your side.
+- **Gifts** (F4 > Together > Give something): the weapon in your hand, health and armour, money. The other one is told
+  « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys) or in F4 > Together, within 20
+  seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes.
+
+All of it goes at the end of the session, at everybody's, with what each had before left alone. *See what the others
+make appear*, off, takes the others' things away on your side at once.
+
+### Share everything
+
+On by default, for playing between friends. It lets the others do more to your game, each within its limits
+(`crates/leonida-coop/src/guard/open.rs`):
+
+| What | How much, and what is given back |
+| --- | --- |
+| « Bring everyone here » of the host | beside the host only, every 10 s at most |
+| Effects for everyone (sky, gravity, speed, size, cars, clothes, meteors) | the host's; a minute at most; undone at their end, and at the end of the session |
+| Shared stars, if the host turns them on | 5 at most; your own come back at the end; those you lost are not given back at once |
+| The radio of the car you ride in | your own station comes back at the end |
+| A clock that stands still, snow | given back at the end |
+| Your shots on the host's passers-by and cars, and theirs on yours | only while the host shares its traffic; the kills count for the host's statistics |
+| Objects a host of the original engine places | 80, as one of ours' |
+| In a story: the host's cutscenes and camera, being put at the partner's place | 300 m around the host; let go 8 s after its last word, or after 15 minutes |
+
+A guest then also plays by the host's rule on shooting each other. **Off**, for playing with people you do not know:
+none of the above passes, « Bring everyone here » only asks you, and a guest joins out of the shooting between players.
+What came of it until then is given back at once.
+
+Never, whatever is shared: your money or your things set or taken by somebody else, commands of a server (money,
+vehicles, teleports), being made another character, and effects that would stay in your save (a random weapon, outfit
+or walk).
+
+The F4 menu's **Together** page is there only during a session: go to a player, bring everyone, give, and for the host
+the effects, the game of tag (who is « it » passes it on by coming within 5.5 m) and shared stars.
+
 ## In game
 
 - **Names**: each other player's name over their head with a thin bar of health (pink under a quarter), smaller and
@@ -60,6 +104,7 @@ choose *Join: Story for 2* (Enter twice, with the text beside it). A host too ol
 - **Messages**, bottom left over the minimap: who joined or left and the chat, 6 seconds each, 5 at most.
 - **Y** writes to everyone without opening F1 (`online_chat` in F1 > Keys): Enter sends, Esc cancels, and the game gets
   none of what you type.
+- **U** takes what is held out to you, or the weapon a friend put down at your feet (`online_accept`).
 
 The three can be turned off in the tab, under "Shown in game" (`names`, `card` and `messages` in `online.ini`, `0` for
 off). No name shows over the pause menu or the map.
@@ -93,15 +138,19 @@ moves you next to the host, and what you spend, lose or do counts. So before eac
 start; if there is no save to copy yet, it starts and F1 says that there is no copy. To go back: close the game, and
 put the content of that folder in place of the `saves` folder beside `settings.ini`.
 
-A guest joins out of the shooting between players (the engine's passive mode): a host's word alone does not get them
-hurt by the others, nor the others by them.
+What you accept is yours and is saved: a weapon, money (20 000 $ at most on you, the game's own limit), health. So are the
+kills and the damage of what you do together, and where you are when you are brought somewhere. The others' vehicles and
+objects are the session's; not checked in game: a save the game writes by itself while you drive one of them.
+
+With *Share everything* off, a guest joins out of the shooting between players (the engine's passive mode): a host's word
+alone does not get them hurt by the others, nor the others by them.
 
 Of what a host, a player or a server sends, only what is named in `crates/leonida-coop/src/guard.rs` reaches the
 game, by the mode **this player** agreed to. In free roam: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather
-(given back to the game when the session ends). Everything else the original engine does is left out: a host or
-server setting your money or wanted level, giving effects, placing props or vehicles by command, pulling you across
-the map, fading your screen or holding your camera, opening or locking doors, and its story mode, which ends the
-guests' own missions. Joining still takes you next to the host, once.
+(given back to the game when the session ends), what the players make appear and give, and what
+[*Share everything*](#share-everything) opens. Everything else the original engine does is left out: a host or server
+setting your money, placing vehicles by command, fading your screen, opening or locking doors, and its story mode, which
+ends the guests' own missions. Joining still takes you next to the host, once.
 
 In a story, a guest who said yes takes these from the host only, during a mission of the host's and within 300 m of the
 host's player:
@@ -119,9 +168,8 @@ The engine also ends **the guest's own mission** (the checkpoint is lost), keeps
 guest's own partner out of sight and under the ground until the session ends: a save written meanwhile may have both
 as they were at that moment (not checked in game). The copy made before the session has neither.
 
-Refused in every mode: money, a wanted level, chaos effects, being summoned, being put somewhere at the host's word (the
-engine's partner orders, which also change the character), props placed by command, the host's camera and cutscenes. So
-a guest does not see the host's cutscenes, and a mission that moves the partner leaves them behind.
+With *Share everything* off a guest does not see the host's cutscenes, and a mission that moves the partner leaves them
+behind.
 
 ## What a stranger can do
 
@@ -131,6 +179,9 @@ a guest does not see the host's cutscenes, and a mission that moves the partner 
   players join as before; a client that does not answer it cannot join. A PC that runs such an engine answers for its
   own address, so this does not stop someone who targets one of them.
 - **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second.
+  Things made to appear: 3 vehicles, 24 objects and 6 weapons a player, within 150 m of their character, a few new ones
+  at a time, each of a model the game has of that kind. Only somebody who is in the session and seen in it is heard, and
+  only for themselves.
 - **On your network.** In a session with a code, a private address speaks for a player only when that player is on
   the same network as you.
 - Nothing is encrypted or signed: someone on the path between two players can still read and forge.

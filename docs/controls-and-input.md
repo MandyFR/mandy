@@ -63,7 +63,7 @@ When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the 
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in `F1` → Keys or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
-In an [online session](online.md), **Y** opens the chat over the game (`online_chat`): type, Enter sends, Esc cancels. The game gets none of what you type. Out of a session the key does nothing. If your own layout already uses Y, the chat has no key until you give it one.
+In an [online session](online.md), **Y** opens the chat over the game (`online_chat`): type, Enter sends, Esc cancels. The game gets none of what you type. Out of a session the key does nothing. If your own layout already uses Y, the chat has no key until you give it one. **U** (`online_accept`) takes what another player holds out to you, on the same terms.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
