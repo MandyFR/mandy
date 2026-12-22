@@ -320,7 +320,7 @@
         "online.err.invite_wrong": "Diese Einladung gehört nicht zu dieser Sitzung. Fragen Sie Ihren Freund nach der aktuellen.",
         "online.invite_old": "Die ganze Einladung kopieren (Mandy 2.2.0+)",
         "online.err.not_said": "Die Nachricht wurde nicht gesendet.",
-        "online.warning": "Nichts ist verschlüsselt, und Ihre IP-Adresse sehen die anderen Spieler, der Server für die Codes, Cloudflare und Google: Spielen Sie nur mit Leuten, die Sie kennen.",
+        "online.warning": "Ihre IP-Adresse sehen die anderen Spieler, der Server für die Codes, Cloudflare und Google: Spielen Sie nur mit Leuten, die Sie kennen.",
         "online.open_port.label": "Port am Router öffnen (UPnP)",
         "online.open_port.about": "Ihr Router lässt Ihre Freunde herein, falls der Code nicht reicht. Beim Verlassen wird der Port geschlossen.",
         "online.names.label": "Namen über den Spielern",

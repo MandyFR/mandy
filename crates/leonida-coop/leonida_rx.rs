@@ -7,8 +7,8 @@
 // address a player joined from), so that a stranger who learned an address, or one player of the
 // lobby, cannot speak for another player, for the host or for a server. In a session with a door
 // (`leonida_door.rs`: every one this PC hosts, or joins with a whole invitation) that is the
-// address a player proved to be at; the rest here is for a guest of an older host. A forged source
-// address still passes: only a mark on every packet would stop that.
+// address a player proved to be at, and every packet is sealed besides; the rest here is for a
+// guest of an older host, where a forged source address still passes.
 
 /// Where the engine's sockets listen: everywhere, or in the tests on this PC alone, from where
 /// Windows lets nothing out to the network.
@@ -820,41 +820,54 @@ mod leonida_rx_tests {
         assert!(!ok(&rt), "not known: no");
     }
 
-    /// Somebody who says to be the host is answered only from where the host is: else they would
-    /// pass its question on to this player, and the answer to it, and be this player there.
+    /// Somebody who says to be the host is answered only at the very address where the host is known
+    /// to be: else they would pass its question on to this player, and the answer to it, and be
+    /// this player there. One who may be the host at another port is asked in turn.
     #[test]
-    fn a_question_is_answered_only_from_where_the_player_may_be() {
+    fn a_question_is_answered_only_at_an_address_known_for_the_player_it_speaks_for() {
         let mut rt = session(COOP_MODE_CLIENT);
-        let secret = leonida_invite::Secret::parse("4HTQ-XB7P").unwrap();
-        rt.door = leonida_invite::Door::guest(secret, &[], GUEST, Way::Relay(HOST), HOST);
-        let mut ask = [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 1, 1]].concat();
+        let secret = || leonida_invite::Secret::parse("4HTQ-XB7P").unwrap();
+        rt.door = leonida_invite::Door::guest(secret(), b"K7M9P2", GUEST, Way::Relay(HOST), HOST);
+        let mut ask =
+            [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 2, 1]].concat();
         ask.extend([HOST.to_le_bytes(), GUEST.to_le_bytes()].concat());
         ask.extend([0; 64]);
-        let answered = |rt: &CoopRuntime, from: &str| {
-            let mut seen = Vec::new();
-            assert!(!door_lets_in(rt, addr(from), &ask, &mut seen), "not for the engine");
-            matches!(seen[..], [AtDoor::Said { likely: true, .. }])
+        // (Answered there; asked in turn.)
+        let does = |rt: &CoopRuntime, from: &str| {
+            let (mut seen, mut buf, mut n) = (Vec::new(), ask.clone(), ask.len());
+            assert!(!door_lets_in(rt, addr(from), &mut buf, &mut n, &mut seen), "for the engine");
+            (
+                matches!(seen[0], AtDoor::Said { known: true, .. }),
+                matches!(seen[1..], [AtDoor::Stranger { id: HOST, .. }]),
+            )
         };
-        let both = |rt: &CoopRuntime| {
-            (answered(rt, "203.0.113.5:9000"), answered(rt, "198.51.100.9:4000"))
-        };
+        let (there, beside, elsewhere) =
+            ("203.0.113.5:4000", "203.0.113.5:9000", "198.51.100.9:4000");
+        let all = |rt: &CoopRuntime| [there, beside, elsewhere].map(|from| does(rt, from));
+        const NO: (bool, bool) = (false, false);
         // In a room, by the relay's word.
         rt.relay_addr = Some(addr(OFFICIAL_PUBLIC_RELAY_ADDR));
-        assert_eq!(both(&rt), (false, false), "not known yet");
+        assert_eq!(all(&rt), [NO; 3], "not known yet");
         rt.pending_punch_targets.push(PendingPunchMeta {
             peer_id: HOST,
-            public_addr: addr("203.0.113.5:4000"),
+            public_addr: addr(there),
             lan_addr: None,
             nat_type: NAT_UNKNOWN,
             last_tx_ms: 0,
             burst_count: 0,
         });
-        assert_eq!(both(&rt), (true, false));
-        // In a direct session, the address they joined; as its host, who showed they are there.
-        (rt.relay_addr, rt.host_addr) = (None, Some(addr("203.0.113.5:7788")));
-        assert_eq!(both(&rt), (true, false));
+        assert_eq!(all(&rt), [(true, false), NO, NO], "nor in, for a port nobody knows");
+        // On the network they share, the address the player gave through the relay.
+        rt.pending_punch_targets[0].lan_addr = Some(addr("192.168.1.20:7788"));
+        assert_eq!(does(&rt, "192.168.1.20:7788"), (true, false));
+        assert_eq!(does(&rt, "192.168.1.66:7788"), NO);
+        // In a direct session, the address this player joined.
+        rt.door = leonida_invite::Door::guest(secret(), &[], GUEST, Way::Straight(addr(there)), 0);
+        (rt.relay_addr, rt.host_addr) = (None, Some(addr(there)));
+        assert_eq!(all(&rt), [(true, false), (false, true), NO]);
+        // Its host knows of nobody where they are before they have shown it.
         rt.mode = COOP_MODE_HOST;
-        assert_eq!(both(&rt), (false, false));
+        assert_eq!(all(&rt), [NO; 3]);
     }
 
     #[test]

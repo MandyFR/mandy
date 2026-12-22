@@ -16,6 +16,10 @@
 //!    drawn by the PC), sealed for this guest.
 //! 4. From there that key is what the players show each other (`crypto::RoomKey`): each one to
 //!    each other one, at every address they speak from, after a cut and once the host has changed.
+//!    A player shows it only where the one who asks is known to be, never back to where a question
+//!    just came from: somebody in between could else pass the question on, and the answer.
+//! 5. And with it every packet of the game is sealed (`crypto::Voice`): who has not got it reads
+//!    nothing, changes nothing and sends nothing in a player's name, whatever address they have.
 //!
 //! Who listens gets nothing to try secrets on. Who answers in the host's place (somebody on the
 //! path, the relay) gets one proof they can try secrets on at home, at the slow derivation's
@@ -38,4 +42,4 @@ mod wire;
 pub use crypto::{ROUNDS, Secret};
 pub use door::{Door, News, Way, Why};
 pub use text::{Found, split, whole};
-pub use wire::{KIND, is_ours};
+pub use wire::{KIND, SEALING, is_ours, is_sealed, who_asks};

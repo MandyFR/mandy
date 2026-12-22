@@ -1937,10 +1937,11 @@ struct CoopRuntime {
     loopback: Option<LoopbackHandle>,
     /// Leonida: what each player sent this second (`leonida_rx.rs`).
     rx_budgets: Vec<RxBudget>,
-    /// Leonida: who showed the invitation, and the players there at the last update
-    /// (`leonida_door.rs`).
+    /// Leonida: who showed the invitation, the players there at the last update, and the host the
+    /// relay named who has not shown it yet (`leonida_door.rs`).
     door: Option<Door>,
     door_peers: Vec<u32>,
+    door_host: Option<(RoomCode, u32, u32)>,
     /// Leonida: where each player went (`leonida_rx.rs`).
     moves: Vec<Moves>,
 }
@@ -2160,6 +2161,7 @@ impl CoopRuntime {
             rx_budgets: Vec::new(),
             door: None,
             door_peers: Vec::new(),
+            door_host: None,
             moves: Vec::new(),
         }
     }
@@ -7139,8 +7141,8 @@ pub fn status() -> CoopStatus {
 }
 
 fn send_udp_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
-    // Leonida: only to who showed the invitation (`leonida_door.rs`).
-    door_sends(rt, bytes, dst).unwrap_or_else(|| udp_out_locked(rt, bytes, dst))
+    // Leonida: only to who showed the invitation, and sealed (`leonida_door.rs`).
+    door_sends(rt, bytes, dst)
 }
 
 fn udp_out_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
@@ -13229,6 +13231,10 @@ pub fn start_host_session_smart_async(player_name: String) -> bool {
 
 /// Helper: resolves a cached `[DEDICATED]` entry's direct UDP address by its displayed room code.
 fn find_cached_dedicated_addr_by_code(code_str: &str) -> Option<(String, String)> {
+    // Leonida: an invitation leads to the room it names, not to a server a list says has its code.
+    if held(&CARRIED).is_some() {
+        return None;
+    }
     let parsed = RoomCode::parse(code_str)?;
     let rooms = PUBLIC_ROOMS_CACHE.try_lock().ok()?;
     rooms
@@ -17229,10 +17235,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         };
         for _ in 0..MAX_UDP_DRAIN_PER_SOCKET {
             match sock.recv_from(&mut buf) {
-                Ok((n, raw_src)) if n >= 8 => {
+                Ok((mut n, raw_src)) if n >= 8 => {
                     let src = canonicalize_socket_addr(raw_src);
                     // Leonida: only from who showed the invitation (`leonida_door.rs`).
-                    if !door_lets_in(&rt, src, &buf[..n], &mut at_door) {
+                    if !door_lets_in(&rt, src, &mut buf, &mut n, &mut at_door) || n < 8 {
                         continue;
                     }
                     if buf[0..4] == RELAY_MAGIC && buf[4] == RELAY_PROTO_VER {
@@ -17458,7 +17464,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         return actions;
     }
     // Leonida: who may come in (`leonida_door.rs`).
-    let door = door_step(&mut rt, at_door, now_ms);
+    let mut named = NamedHost { moved: host_migrated, rejoined: rejoined_room };
+    let door = door_step(&mut rt, at_door, &mut named, now_ms);
+    let NamedHost { moved: host_migrated, rejoined: rejoined_room } = named;
     if let Some(why) = door.refused {
         let embedded =
             teardown_runtime_for_disconnect_locked(&mut rt, &mut actions, turned_away(why));
@@ -17475,6 +17483,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         if !late_join_party_targets.iter().any(|(pid, _)| *pid == id) {
             late_join_party_targets.push((id, None));
         }
+        send_room_meta_locked(&rt, true);
     }
     if let Some((meta_rc, meta_pid, flags, max_players, name)) = incoming_room_meta
         && rt.mode == COOP_MODE_CLIENT

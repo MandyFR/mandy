@@ -319,7 +319,7 @@
         "online.err.invite_wrong": "這個邀請不是此連線場次的。請向朋友要現在的邀請。",
         "online.invite_old": "請複製完整的邀請 (Mandy 2.2.0+)",
         "online.err.not_said": "訊息未傳送。",
-        "online.warning": "所有內容都不加密，其他玩家、代碼伺服器、Cloudflare 和 Google 看得到你的 IP 位址：只和你認識的人一起玩。",
+        "online.warning": "其他玩家、代碼伺服器、Cloudflare 和 Google 看得到你的 IP 位址：只和你認識的人一起玩。",
         "online.open_port.label": "在我的路由器上開放連接埠（UPnP）",
         "online.open_port.about": "代碼不夠用時，讓路由器放朋友進來。你離開時連接埠會關閉。",
         "online.names.label": "玩家頭上的名字",

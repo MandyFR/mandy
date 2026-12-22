@@ -161,7 +161,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
             // invitation.
             let way = Way::Straight(src);
             if leonida_invite::is_ours(bytes) {
-                door.hear(way, true, bytes, ms);
+                door.hear(way, false, bytes, ms);
                 continue;
             }
             if door.at(src).is_none() {
@@ -170,8 +170,10 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                 }
                 continue;
             }
+            let Some(opened) = door.opens(way, bytes, ms) else { continue };
+            let bytes = opened.as_slice();
             if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
-                let _ = sock.send_to(&RelayMessage::Pong { nonce, client_ms }.encode(), src);
+                send(sock, &door, src, &RelayMessage::Pong { nonce, client_ms }.encode());
                 if let Some(g) = guests.iter_mut().find(|g| g.addr == src) {
                     g.pings += 1;
                 }
@@ -191,7 +193,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                 }
                 MycpPacket::State(s) => {
                     if s.kind == PKT_STATE {
-                        pass_on(sock, &guests, s.peer_id, &s.encode());
+                        pass_on(sock, &door, &guests, s.peer_id, &s.encode());
                     }
                     if !guests.iter().any(|g| g.id == s.peer_id) {
                         // One player for one address: a new id from the same one replaces it.
@@ -213,7 +215,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                     }
                 }
                 MycpPacket::Event(e) => {
-                    pass_on(sock, &guests, e.peer_id, bytes);
+                    pass_on(sock, &door, &guests, e.peer_id, bytes);
                     if let CoopEventKind::DamageHit { target_peer_id: HOST_ID, damage, .. } = e.kind {
                         health = health.saturating_sub(damage as u8);
                     }
@@ -230,13 +232,13 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                     }
                 }
                 MycpPacket::Chat(c) => {
-                    pass_on(sock, &guests, c.sender_peer_id, bytes);
+                    pass_on(sock, &door, &guests, c.sender_peer_id, bytes);
                     if let Some(g) = guests.iter_mut().find(|g| g.id == c.sender_peer_id) {
                         g.chats.push(c.text);
                     }
                 }
                 MycpPacket::PartySync(p) => {
-                    pass_on(sock, &guests, p.peer_id, bytes);
+                    pass_on(sock, &door, &guests, p.peer_id, bytes);
                     if let PartySyncMsg::RaceProgress {
                         race_id: 1,
                         dist_to_finish_m,
@@ -249,11 +251,11 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                     }
                 }
                 MycpPacket::Share(p) => {
-                    pass_on(sock, &guests, p.peer_id, bytes);
+                    pass_on(sock, &door, &guests, p.peer_id, bytes);
                     if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id && g.addr == src) {
                         g.shared += 1;
                         if let Some(answer) = note_share(g, &p) {
-                            let _ = sock.send_to(&answer.encode(), src);
+                            send(sock, &door, src, &answer.encode());
                         }
                     }
                 }
@@ -280,7 +282,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                 };
                 races += 1;
                 let said = PartySyncPacket { peer_id: HOST_ID, seq: races as u16, flags: 0, msg };
-                pass_on(sock, &guests, HOST_ID, &said.encode());
+                pass_on(sock, &door, &guests, HOST_ID, &said.encode());
             }
         }
         while let Some(i) = guests
@@ -297,7 +299,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
             if plays == Plays::Car && seq.is_multiple_of(30) {
                 let car = Thing { id: 1, model: HOST_CAR, pos, ..Thing::default() };
                 let msg = ShareMsg::Things { kind: ThingKind::Vehicle, things: vec![car] };
-                pass_on(sock, &guests, HOST_ID, &SharePacket { peer_id: HOST_ID, seq, msg }.encode());
+                pass_on(sock, &door, &guests, HOST_ID, &SharePacket { peer_id: HOST_ID, seq, msg }.encode());
             }
             let state = CoopStatePacket {
                 veh_model: if in_car { HOST_CAR } else { 0 },
@@ -315,7 +317,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                 seq,
                 ..CoopStatePacket::default()
             };
-            pass_on(sock, &guests, HOST_ID, &state.encode());
+            pass_on(sock, &door, &guests, HOST_ID, &state.encode());
         }
         std::thread::sleep(Duration::from_millis(3));
     }
@@ -324,9 +326,16 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
 }
 
 /// Sends a packet to every player but the one it comes from.
-fn pass_on(sock: &UdpSocket, guests: &[Guest], from: u32, bytes: &[u8]) {
+fn pass_on(sock: &UdpSocket, door: &Door, guests: &[Guest], from: u32, bytes: &[u8]) {
     for g in guests.iter().filter(|g| g.id != from) {
-        let _ = sock.send_to(bytes, g.addr);
+        send(sock, door, g.addr, bytes);
+    }
+}
+
+/// To a player who is in, sealed; to nobody else.
+fn send(sock: &UdpSocket, door: &Door, to: SocketAddr, bytes: &[u8]) {
+    if let Some(sealed) = door.at(to).and_then(|id| door.seals(id, bytes)) {
+        let _ = sock.send_to(&sealed, to);
     }
 }
 

@@ -320,7 +320,7 @@
         "online.err.invite_wrong": "这个邀请不是此会话的。请向朋友要现在的邀请。",
         "online.invite_old": "请复制完整的邀请 (Mandy 2.2.0+)",
         "online.err.not_said": "消息未发送。",
-        "online.warning": "所有内容都不加密，其他玩家、代码服务器、Cloudflare 和 Google 能看到你的 IP 地址：只和你认识的人一起玩。",
+        "online.warning": "其他玩家、代码服务器、Cloudflare 和 Google 能看到你的 IP 地址：只和你认识的人一起玩。",
         "online.open_port.label": "在我的路由器上开放端口（UPnP）",
         "online.open_port.about": "代码不够用时，让路由器放朋友进来。你离开时端口会关闭。",
         "online.names.label": "玩家头顶的名字",

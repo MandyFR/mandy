@@ -263,7 +263,18 @@ impl Player {
         now.duration_since(self.born).as_millis() as u64 + 1
     }
 
+    /// To the host, sealed as the game does; as it is, with no invitation (an older game).
     fn send(&mut self, bytes: &[u8]) {
+        let sealed = match &self.door {
+            Some(door) => door.at(self.to).and_then(|host| door.seals(host, bytes)),
+            None => Some(bytes.to_vec()),
+        };
+        if let Some(bytes) = sealed {
+            self.send_as_it_is(&bytes);
+        }
+    }
+
+    fn send_as_it_is(&mut self, bytes: &[u8]) {
         match self.sock.send(bytes) {
             Ok(_) => self.sent += 1,
             Err(e) => self.note_error(e.kind()),
@@ -299,7 +310,7 @@ impl Player {
         door.step(ms);
         let (out, news) = (door.take_out(), door.take_news());
         for (_, bytes) in out {
-            self.send(&bytes);
+            self.send_as_it_is(&bytes);
         }
         for said in news {
             if let News::Refused(why) = said {
@@ -322,11 +333,17 @@ impl Player {
             (self.received, self.port_closed) = (self.received + 1, false);
             let (ms, way) = (self.clock_ms(now), Way::Straight(self.to));
             match &mut self.door {
-                Some(door) => door.hear(way, true, bytes, ms),
+                Some(door) => door.hear(way, false, bytes, ms),
                 None => self.out = Some("refusé : l'hôte demande l'invitation entière (--invite)"),
             }
             return;
         }
+        let opened = match &self.door {
+            Some(door) => door.opens(Way::Straight(self.to), bytes, self.clock_ms(now)),
+            None => Some(bytes.to_vec()),
+        };
+        let Some(opened) = opened else { return };
+        let bytes = opened.as_slice();
         // As the game does, whoever asks: a direct host lets nobody in who does not answer.
         if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
             self.send(&RelayMessage::Pong { nonce, client_ms }.encode());
