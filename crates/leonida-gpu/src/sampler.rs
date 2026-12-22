@@ -182,6 +182,45 @@ fn level_bias(primary: f32, secondary: f32, mode: UpscalerBias) -> f32 {
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
+/// `LEONIDA_ANISO_16`: the samplers the title makes that filter anisotropically do it at 16 to 1,
+/// not at its own ratio (2 to 8). Off unless asked. Not the ones in the shaders (static samplers):
+/// they are part of the pipelines, which would be made again.
+fn aniso_16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_ANISO_16");
+        if on {
+            tracing::info!("samplers: the title's anisotropic ones filter at 16 to 1 (LEONIDA_ANISO_16)");
+        }
+        on
+    })
+}
+
+/// The ratio of a sampler of `filter` for which the title has `own`: 16 where it filters
+/// anisotropically already, however little. Point, linear, comparison, minimum and maximum
+/// samplers stay.
+fn ratio(filter: D3D12_FILTER, own: u32, aniso_16: bool) -> u32 {
+    if aniso_16 && filter == D3D12_FILTER_ANISOTROPIC { 16 } else { own }
+}
+
+/// `desc`, a sampler the title makes, with the anisotropy asked for.
+pub(crate) fn filtered(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if aniso_16() {
+        let own = desc.MaxAnisotropy;
+        desc.MaxAnisotropy = ratio(desc.Filter, own, true);
+        if desc.MaxAnisotropy != own {
+            static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&own) {
+                said.push(own);
+                drop(said);
+                tracing::info!(own, "samplers: the title's own anisotropy, raised to 16");
+            }
+        }
+    }
+    desc
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -288,6 +327,29 @@ mod tests {
                 assert_eq!(mode.given_to(&words), is && mode != UpscalerBias::Off, "{mode:?} {secondary}");
             }
         }
+    }
+
+    #[test]
+    fn sixteen_to_one_is_for_what_the_title_filters_anisotropically() {
+        let sampler = |mag: u32, min: u32, own: u32, change: fn(&mut [u32; 27])| {
+            let mut words = [0; 27];
+            (words[1], words[2], words[3], words[13]) = (mag, min, 2, own);
+            words[10] = 12.0f32.to_bits();
+            change(&mut words);
+            let d = console_with(&words, UpscalerBias::Off);
+            [false, true].map(|on| ratio(d.Filter, d.MaxAnisotropy, on))
+        };
+        for (mag, min) in [(3, 3), (1, 3), (3, 1), (2, 3)] {
+            for own in [1, 2, 4, 8, 16] {
+                assert_eq!(sampler(mag, min, own, |_| ()), [own, 16], "{mag} {min} {own}");
+            }
+        }
+        assert_eq!(sampler(1, 1, 4, |_| ()), [1, 1], "trilinear");
+        assert_eq!(sampler(0, 0, 4, |_| ()), [1, 1], "point");
+        assert_eq!(sampler(2, 2, 1, |_| ()), [1, 1], "anisotropic point at 1 to 1 reads one texel");
+        assert_eq!(sampler(3, 3, 4, |w| w[16] = 4), [4, 4], "comparison");
+        assert_eq!(sampler(3, 3, 4, |w| w[5] = 1), [4, 4], "minimum");
+        assert_eq!(sampler(3, 3, 4, |w| w[5] = 2), [4, 4], "maximum");
     }
 
     #[test]

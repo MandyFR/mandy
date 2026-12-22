@@ -250,14 +250,16 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust_beside(crate::sampler::console(words), || crate::sampler::has_upscaler_bias(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// The sampler the title made, with the anisotropy asked for
+/// (`crate::sampler::filtered`) and the switch's offset on its bias. Both off
+/// (the default): `desc` as it came, at the cost of two `OnceLock` reads.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     adjust_beside(desc, || false)
 }
 
 /// [`adjust`], and whether `desc` has the title's own bias for its upscaler.
 fn adjust_beside(desc: D3D12_SAMPLER_DESC, own: impl FnOnce() -> bool) -> D3D12_SAMPLER_DESC {
+    let desc = crate::sampler::filtered(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;
