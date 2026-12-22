@@ -897,12 +897,36 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     if proxied {
         tracing::info!(buffers = buffers(), "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
+        warn_of_rtss();
         read_most();
     } else {
         FG_READY.store(false, Release);
         let error = error.map(|e| e.to_string()).unwrap_or_default();
         fell_back(Fallback::Failed(format!("the swap chain could not be made through its proxy: {error}")));
     }
+}
+
+/// RivaTuner Statistics Server's overlay hooks the presents DLSS-G makes, and
+/// can end the game there, with a fault that names NVIDIA's driver or
+/// Streamline and not the overlay: said once, where its module is in this
+/// process as the swap chain is made or frame generation is first on. Adapted
+/// from a GPL-3.0-or-later port (docs/credits.md).
+fn warn_of_rtss() {
+    if !rtss_loaded(|name| {
+        // SAFETY: a module looked up by its name, null-terminated.
+        unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(name) }.is_ok()
+    }) {
+        return;
+    }
+    once!(
+        warn,
+        "Streamline: RivaTuner Statistics Server (RTSSHooks64.dll) is in the game with DLSS Frame Generation; if the game crashes, close RTSS, or set its Application detection level to None for leonida.exe, and start again (MSI Afterburner can stay, without its overlay)"
+    );
+}
+
+/// Whether the overlay's module is `there`.
+fn rtss_loaded(there: impl Fn(windows::core::PCWSTR) -> bool) -> bool {
+    there(windows::core::w!("RTSSHooks64.dll"))
 }
 
 /// Asks DLSS-G, before any frame is generated, for the most it generates, for
@@ -1795,6 +1819,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         }
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
+            warn_of_rtss();
         }
         state.on = on;
         state.generated = generated;
@@ -2607,6 +2632,19 @@ mod tests {
         present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(taken(), [on]);
         assert!(state.holds);
+    }
+
+    #[test]
+    fn the_overlay_is_looked_for_by_its_own_module() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        // SAFETY: a literal of the function's.
+        let name = |n: windows::core::PCWSTR| unsafe { n.to_string() }.unwrap();
+        assert!(!rtss_loaded(|n| {
+            asked.borrow_mut().push(name(n));
+            false
+        }));
+        assert!(rtss_loaded(|_| true));
+        assert_eq!(*asked.borrow(), ["RTSSHooks64.dll"]);
     }
 
     #[test]
