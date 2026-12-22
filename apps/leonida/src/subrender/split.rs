@@ -82,13 +82,14 @@
 //! **The whole phase stays** (and is counted) when the pieces of the frame
 //! before are not done, the list is not as expected, the nested scene is on,
 //! in the first [`names::LEARN`] frames, and for good once [`names`] found a
-//! name the pieces lack. If one of the places below is not the build's, byte
-//! by byte, nothing is replaced.
+//! name the pieces lack. If the code at one of the places below is not the
+//! build's (its length and hash), nothing is replaced.
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
+use leonida_core::title_code::{Code, call_bytes};
 use leonida_game::subrender::Subrender;
 
 mod names;
@@ -100,37 +101,45 @@ const RUN_PHASES_RVA: usize = 0x43C_38A0;
 struct ByteCheck {
     name: &'static str,
     rva: usize,
-    expected: &'static [u8],
+    expected: Code,
 }
 
 #[derive(Clone, Copy)]
 struct CallSitePatch {
     name: &'static str,
     rva: usize,
-    expected: [u8; 5],
+    /// What the call there calls.
+    target: usize,
+}
+
+impl CallSitePatch {
+    /// The title's `call target`.
+    const fn expected(&self) -> [u8; 5] {
+        call_bytes(self.rva, self.target)
+    }
 }
 
 const FREE_PHASE_RVA: usize = 0x4EA_5B20;
-const FREE_PHASE_ENTRY: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+const FREE_PHASE_ENTRY: Code = Code::new(7, 0xe38b_79e4_3fe6_f432);
 const FREE_PHASE_CHECKS: [ByteCheck; 2] = [
-    ByteCheck { name: "free_phase entry", rva: FREE_PHASE_RVA, expected: &FREE_PHASE_ENTRY },
+    ByteCheck { name: "free_phase entry", rva: FREE_PHASE_RVA, expected: FREE_PHASE_ENTRY },
     // `mov qword ptr [rax + 0x10e8], 0`, done by `safe_free_phase` too.
     ByteCheck {
         name: "free_phase tls clear",
         rva: 0x4EA_5B43,
-        expected: &[0x48, 0xC7, 0x80, 0xE8, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        expected: Code::new(11, 0xc863_5068_d23f_fec8),
     },
 ];
 
-const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x15B_4B71, expected: [0xE8, 0xDA, 0x4E, 0xDB, 0xFE] };
-const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x15B_5120, expected: [0xE8, 0x4B, 0x7A, 0xB1, 0x03] };
-const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0x15B_58AE, expected: [0xE8, 0x9D, 0x41, 0xDB, 0xFE] };
-const SITE_LIGHT_5A86: CallSitePatch = CallSitePatch { name: "light_at_5a86", rva: 0x15B_5A86, expected: [0xE8, 0x75, 0x70, 0xA5, 0x00] };
-const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x15B_5C66, expected: [0xE8, 0xE5, 0x3D, 0xDB, 0xFE] };
-const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva: 0x15B_6207, expected: [0xE8, 0x04, 0x23, 0xCE, 0x01] };
-const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x15B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
-const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x15B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
-const SITE_LIGHT_6C53: CallSitePatch = CallSitePatch { name: "light_at_6c53", rva: 0x15B_6C53, expected: [0xE8, 0x78, 0x2B, 0xB7, 0x03] };
+const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x15B_4B71, target: 0x36_9A50 };
+const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x15B_5120, target: 0x50C_CB70 };
+const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0x15B_58AE, target: 0x36_9A50 };
+const SITE_LIGHT_5A86: CallSitePatch = CallSitePatch { name: "light_at_5a86", rva: 0x15B_5A86, target: 0x200_CB00 };
+const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x15B_5C66, target: 0x36_9A50 };
+const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva: 0x15B_6207, target: 0x329_8510 };
+const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x15B_63B4, target: 0x52D_22E0 };
+const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x15B_644A, target: 0x36_9A50 };
+const SITE_LIGHT_6C53: CallSitePatch = CallSitePatch { name: "light_at_6c53", rva: 0x15B_6C53, target: 0x512_97D0 };
 
 const LIGHT_FN: usize = 0x15B_4AA0;
 const LIGHT_BODY: usize = 0x15B_4AB0;
@@ -142,58 +151,52 @@ const LIGHT_C: usize = 0x15B_63AB;
 /// The functions a piece calls at its start, by their first bytes, and where
 /// a context keeps what is bound by name.
 const CALLED_CHECKS: [ByteCheck; 9] = [
-    ByteCheck { name: "mark", rva: 0x36_9A50, expected: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28] },
-    ByteCheck { name: "begin the list", rva: 0x18_8430, expected: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28] },
-    ByteCheck { name: "bind the g-buffer", rva: 0x50D_0D10, expected: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28] },
-    ByteCheck { name: "bind depth", rva: 0x50C_CB70, expected: &[0x48, 0x83, 0xEC, 0x38] },
-    ByteCheck { name: "bind constants 1", rva: 0x1D_9C50, expected: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28] },
-    ByteCheck { name: "bind constants 2", rva: 0x1D_9CF0, expected: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28] },
-    ByteCheck { name: "bind constants 3", rva: 0x357_4440, expected: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28] },
-    ByteCheck { name: "note a binding", rva: 0x4DA_8E20, expected: &[0x0F, 0xB7, 0xD2, 0x41, 0xB1, 0x01, 0xC1, 0xEA, 0x02] },
+    ByteCheck { name: "mark", rva: 0x36_9A50, expected: Code::new(6, 0x8f01_0f00_e3b4_ee83) },
+    ByteCheck { name: "begin the list", rva: 0x18_8430, expected: Code::new(9, 0x1c97_65a5_486c_d103) },
+    ByteCheck { name: "bind the g-buffer", rva: 0x50D_0D10, expected: Code::new(9, 0x1c97_65a5_486c_d103) },
+    ByteCheck { name: "bind depth", rva: 0x50C_CB70, expected: Code::new(4, 0x841e_77da_4041_ff78) },
+    ByteCheck { name: "bind constants 1", rva: 0x1D_9C50, expected: Code::new(6, 0x8f01_0f00_e3b4_ee83) },
+    ByteCheck { name: "bind constants 2", rva: 0x1D_9CF0, expected: Code::new(6, 0x8f01_0f00_e3b4_ee83) },
+    ByteCheck { name: "bind constants 3", rva: 0x357_4440, expected: Code::new(6, 0x8f01_0f00_e3b4_ee83) },
+    ByteCheck { name: "note a binding", rva: 0x4DA_8E20, expected: Code::new(9, 0xddfa_5418_928a_1ff7) },
     // What clears the slots by name at every phase's end: the starts of the
     // five arrays (0x40, 0x39c0, 0x5540, 0x6200, 0x70c0).
     ByteCheck {
         name: "the slots by name",
         rva: 0x4E8_AA10,
-        expected: &[
-            0x48, 0x8D, 0x41, 0x40, 0x4C, 0x8D, 0x91, 0xC0, 0x39, 0x00, 0x00, 0x4C, 0x8D, 0x89, 0x40, 0x55, 0x00, 0x00, 0x4C, 0x8D,
-            0x81, 0x00, 0x62, 0x00, 0x00, 0x48, 0x8D, 0x91, 0xC0, 0x70, 0x00, 0x00,
-        ],
+        expected: Code::new(32, 0xcc65_cdaa_0207_f9bb),
     },
 ];
 const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 9] = [
-    ByteCheck { name: "lighting entry", rva: LIGHT_FN, expected: &[0xE9, 0x0B, 0x00, 0x00, 0x00] },
-    ByteCheck { name: "lighting body", rva: LIGHT_BODY, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
-    ByteCheck { name: "lighting epilog", rva: LIGHT_EPILOG, expected: &[0xE8, 0xF7, 0x65, 0xA7, 0x00, 0xE8, 0xD2, 0xD3, 0xA4, 0x03] },
+    ByteCheck { name: "lighting entry", rva: LIGHT_FN, expected: Code::new(5, 0x0a97_e4ec_9849_6a1f) },
+    ByteCheck { name: "lighting body", rva: LIGHT_BODY, expected: Code::new(8, 0x1d8c_6e68_bc55_19d1) },
+    ByteCheck { name: "lighting epilog", rva: LIGHT_EPILOG, expected: Code::new(10, 0x8662_0d7d_47ba_9796) },
     // `mov rdi, rbx` (`this`), which B and C are entered behind.
-    ByteCheck { name: "lighting rdi", rva: 0x15B_59ED, expected: &[0x48, 0x89, 0xDF] },
+    ByteCheck { name: "lighting rdi", rva: 0x15B_59ED, expected: Code::new(3, 0x4ac1_9f19_ced3_307f) },
     // The nested scene's switch: `movsxd rcx, [index]; lea rax, [records];
     // xor rcx, 1; imul rcx, rcx, 0x3360; test byte [rcx + rax + 0x61b0], 1`.
     ByteCheck {
         name: "nested scene",
         rva: 0xFE_46E7,
-        expected: &[
-            0x48, 0x63, 0x0D, 0xA2, 0x33, 0x54, 0x07, 0x48, 0x8D, 0x05, 0xCB, 0x82, 0x4F, 0x07, 0x48, 0x83, 0xF1, 0x01, 0x48, 0x69,
-            0xC9, 0x60, 0x33, 0x00, 0x00, 0xF6, 0x84, 0x01, 0xB0, 0x61, 0x00, 0x00, 0x01,
-        ],
+        expected: Code::new(33, 0xdb8f_c85e_bc1c_eecd),
     },
     // The thread's words: `mov [rax + 0x9a0], ecx`; `[rax + 0x9a4] = 1`, `[rax + 0x9a5] = 0`.
-    ByteCheck { name: "reflections' quality", rva: 0x358_F5C3, expected: &[0x89, 0x88, 0xA0, 0x09, 0x00, 0x00] },
+    ByteCheck { name: "reflections' quality", rva: 0x358_F5C3, expected: Code::new(6, 0xaece_a032_325f_ac97) },
     ByteCheck {
         name: "reflections' words",
         rva: 0x359_8F09,
-        expected: &[0xC6, 0x80, 0xA4, 0x09, 0x00, 0x00, 0x01, 0xC6, 0x80, 0xA5, 0x09, 0x00, 0x00, 0x00],
+        expected: Code::new(14, 0x46a2_8f20_ef51_554d),
     },
-    ByteCheck { name: "upload constants", rva: 0x4E3_D460, expected: &[0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9] },
-    ByteCheck { name: "bind a write view", rva: 0x202_E7D0, expected: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38] },
+    ByteCheck { name: "upload constants", rva: 0x4E3_D460, expected: Code::new(8, 0x9747_9509_2a90_b41c) },
+    ByteCheck { name: "bind a write view", rva: 0x202_E7D0, expected: Code::new(6, 0x8f00_ff00_e3b4_d353) },
 ];
 /// `0x15b5c3c`: `mov eax, [rip + 0x5852eea]` (strict), then the title's TLS
 /// array load at `0x15b5c42`, which `leonida_loader::tls` rewrites when the
 /// image's TLS index is not 0.
 const LIGHT_49_TARGET_CHECK: TlsLoadCheck =
-    TlsLoadCheck { name: "lighting 0x49 target", rva: LIGHT_B, prefix: &[0x8B, 0x05, 0xEA, 0x2E, 0x85, 0x05] };
+    TlsLoadCheck { name: "lighting 0x49 target", rva: LIGHT_B, prefix: Code::new(6, 0x8272_37fd_c35c_402b) };
 const LIGHT_3WAY_TARGET_CHECKS: [ByteCheck; 1] =
-    [ByteCheck { name: "lighting 0x63ab target", rva: LIGHT_C, expected: &[0x49, 0x8B, 0x4D, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00] }];
+    [ByteCheck { name: "lighting 0x63ab target", rva: LIGHT_C, expected: Code::new(9, 0xaca9_6dec_d42d_dc6f) }];
 /// `0x15b4dd8`: `mov rax, [rip + 0x7a27791]` (`0x08fd_c570`), `cmp qword ptr [rax + 0x248], 0`,
 /// `setne dil`, `cmp dword ptr [rax + 0x8], 0`, `setne sil`. The final AND and
 /// all three uses of the value `on_light_at_3f` gives A2 are looked at too.
@@ -201,19 +204,16 @@ const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
     ByteCheck {
         name: "lighting dil load",
         rva: 0x15B_4DD8,
-        expected: &[
-            0x48, 0x8B, 0x05, 0x91, 0x77, 0xA2, 0x07, 0x48, 0x83, 0xB8, 0x48, 0x02, 0x00, 0x00, 0x00, 0x40, 0x0F, 0x95, 0xC7, 0x83,
-            0x78, 0x08, 0x00, 0x40, 0x0F, 0x95, 0xC6,
-        ],
+        expected: Code::new(27, 0x946f_dab5_ef21_8caf),
     },
-    ByteCheck { name: "lighting and dil, sil", rva: 0x15B_4E09, expected: &[0x40, 0x20, 0xF7] },
-    ByteCheck { name: "lighting test dil 1", rva: 0x15B_57E8, expected: &[0x40, 0x84, 0xFF] },
-    ByteCheck { name: "lighting test dil 2", rva: 0x15B_5875, expected: &[0x40, 0x84, 0xFF] },
-    ByteCheck { name: "lighting test dil 3", rva: 0x15B_59EA, expected: &[0x40, 0x84, 0xFF] },
+    ByteCheck { name: "lighting and dil, sil", rva: 0x15B_4E09, expected: Code::new(3, 0x0418_7f19_a66b_1f4e) },
+    ByteCheck { name: "lighting test dil 1", rva: 0x15B_57E8, expected: Code::new(3, 0x01ea_7719_a490_6dfa) },
+    ByteCheck { name: "lighting test dil 2", rva: 0x15B_5875, expected: Code::new(3, 0x01ea_7719_a490_6dfa) },
+    ByteCheck { name: "lighting test dil 3", rva: 0x15B_59EA, expected: Code::new(3, 0x01ea_7719_a490_6dfa) },
 ];
 
-const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
-const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
+const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x125_8B62, target: 0x36_9A50 };
+const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x125_90BA, target: 0x36_9A50 };
 const P11_FN: usize = 0x125_8AD0;
 const P11_BODY: usize = 0x125_8AE0;
 const P11_B: usize = 0x125_90B2;
@@ -222,46 +222,34 @@ const P11_B: usize = 0x125_90B2;
 /// there and not behind it, or its thread's next phase would find that pass open.
 const P11_END: usize = 0x125_9370;
 const P11_TARGET_CHECKS: [ByteCheck; 6] = [
-    ByteCheck { name: "p11 entry", rva: P11_FN, expected: &[0xE9, 0x0B, 0x00, 0x00, 0x00] },
-    ByteCheck { name: "p11 body", rva: P11_BODY, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57] },
-    ByteCheck { name: "p11 0x6d target", rva: P11_B, expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6D, 0x00, 0x00, 0x00] },
+    ByteCheck { name: "p11 entry", rva: P11_FN, expected: Code::new(5, 0x0a97_e4ec_9849_6a1f) },
+    ByteCheck { name: "p11 body", rva: P11_BODY, expected: Code::new(8, 0x25e7_4468_c0f9_decc) },
+    ByteCheck { name: "p11 0x6d target", rva: P11_B, expected: Code::new(8, 0x4cee_661e_b56e_3919) },
     ByteCheck {
         name: "p11 end",
         rva: P11_END,
-        expected: &[0xE8, 0x9B, 0x62, 0xDB, 0x00, 0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F],
+        expected: Code::new(13, 0xdd5b_8be7_8bc9_bae9),
     },
     // `EndRenderTargets`: clears `byte [rcx + 0x1237c]` from 1 to 0, as `on_p11_at_6d` does.
     ByteCheck {
         name: "p11 end_rt",
         rva: 0x4A_DDF0,
-        expected: &[0x80, 0xB9, 0x7C, 0x23, 0x01, 0x00, 0x01, 0x75, 0x07, 0xC6, 0x81, 0x7C, 0x23, 0x01, 0x00, 0x00, 0xC3],
+        expected: Code::new(17, 0x6aa7_5157_9da3_2121),
     },
-    ByteCheck { name: "set the viewport", rva: 0x500_3EE0, expected: &[0x48, 0x85, 0xC9, 0x74, 0x07, 0xB2, 0x01, 0xE9] },
+    ByteCheck { name: "set the viewport", rva: 0x500_3EE0, expected: Code::new(8, 0x55c6_45ab_7e27_dd60) },
 ];
 
-/// Formats bytes as lowercase hex for mismatch diagnostics.
-fn hex_bytes(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Verifies every expected byte signature at `base + rva` before any patch is
+/// Verifies every expected code signature at `base + rva` before any patch is
 /// written. Fails closed with a descriptive error on the first mismatch.
 ///
 /// # Safety
-/// Every `[base + check.rva .. base + check.rva + check.expected.len()]` range
+/// Every `[base + check.rva .. base + check.rva + check.expected.length()]` range
 /// must point to readable mapped memory.
 unsafe fn verify_byte_checks(base: usize, checks: &[ByteCheck]) -> Result<(), String> {
     for check in checks {
         // SAFETY: caller guarantees readable mapped memory for this image.
-        let actual = unsafe { std::slice::from_raw_parts((base + check.rva) as *const u8, check.expected.len()) };
-        if actual != check.expected {
-            return Err(format!(
-                "{} at title+{:#x} byte mismatch (expected {}, got {})",
-                check.name,
-                check.rva,
-                hex_bytes(check.expected),
-                hex_bytes(actual),
-            ));
+        if unsafe { check.expected.read(base + check.rva) }.is_none() {
+            return Err(format!("{} at title+{:#x} is not the code expected", check.name, check.rva));
         }
     }
     Ok(())
@@ -275,30 +263,21 @@ unsafe fn verify_byte_checks(base: usize, checks: &[ByteCheck]) -> Result<(), St
 /// readable mapped memory.
 unsafe fn verify_call_sites(base: usize, sites: &[CallSitePatch]) -> Result<(), String> {
     for site in sites {
-        if site.expected[0] != 0xE8 {
-            return Err(format!("{} at title+{:#x} is not a direct call (E8)", site.name, site.rva));
-        }
         // SAFETY: caller guarantees readable mapped memory for this image.
         let actual = unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, 5) };
-        if actual != site.expected {
-            return Err(format!(
-                "{} at title+{:#x} byte mismatch (expected {}, got {})",
-                site.name,
-                site.rva,
-                hex_bytes(&site.expected),
-                hex_bytes(actual),
-            ));
+        if actual != site.expected() {
+            return Err(format!("{} at title+{:#x} is not the call of title+{:#x} expected", site.name, site.rva, site.target));
         }
     }
     Ok(())
 }
 
-/// A strict byte prefix followed by one 9-byte `mov rcx, gs:[0x58]`.
+/// A strict prefix followed by one 9-byte `mov rcx, gs:[0x58]`.
 #[derive(Clone, Copy)]
 struct TlsLoadCheck {
     name: &'static str,
     rva: usize,
-    prefix: &'static [u8],
+    prefix: Code,
 }
 
 /// Length of `mov rcx, gs:[0x58]` (`65 48 8B 0C 25 58 00 00 00`).
@@ -367,7 +346,7 @@ fn is_tls_rcx_load_at(load_addr: usize, bytes: &[u8]) -> bool {
     is_tls_rcx_thunk(unsafe { std::slice::from_raw_parts(target as *const u8, TLS_RCX_THUNK_LEN) })
 }
 
-/// Verifies `check.prefix` byte for byte and the `rcx` TLS array load after it in
+/// Verifies `check.prefix` and the `rcx` TLS array load after it in
 /// either of its two forms (see [`is_tls_rcx_load_at`]).
 ///
 /// # Safety
@@ -375,15 +354,12 @@ fn is_tls_rcx_load_at(load_addr: usize, bytes: &[u8]) -> bool {
 unsafe fn verify_tls_load_check(base: usize, check: &TlsLoadCheck) -> Result<(), String> {
     let site_addr = base + check.rva;
     // SAFETY: caller guarantees readable mapped memory for this image.
-    let actual = unsafe { std::slice::from_raw_parts(site_addr as *const u8, check.prefix.len() + TLS_LOAD_LEN) };
-    let (prefix, load) = actual.split_at(check.prefix.len());
-    if prefix != check.prefix || !is_tls_rcx_load_at(site_addr + check.prefix.len(), load) {
+    let actual = unsafe { std::slice::from_raw_parts(site_addr as *const u8, check.prefix.length() + TLS_LOAD_LEN) };
+    let (prefix, load) = actual.split_at(check.prefix.length());
+    if !check.prefix.is(prefix) || !is_tls_rcx_load_at(site_addr + check.prefix.length(), load) {
         return Err(format!(
-            "{} at title+{:#x} byte mismatch (expected {} + mov rcx, gs:[0x58] or validated TLS thunk call, got {})",
-            check.name,
-            check.rva,
-            hex_bytes(check.prefix),
-            hex_bytes(actual),
+            "{} at title+{:#x} is not the code expected, then mov rcx, gs:[0x58] or a validated TLS thunk call",
+            check.name, check.rva,
         ));
     }
     Ok(())
@@ -410,13 +386,13 @@ unsafe fn place_site(base: usize, site: &CallSitePatch, hook: SiteHook) -> Resul
     let at = base + site.rva;
     match hook {
         // SAFETY: as this function's contract.
-        SiteHook::Call(f) => unsafe { leonida_loader::call_site(at, &site.expected, f) },
+        SiteHook::Call(f) => unsafe { leonida_loader::call_site(at, &site.expected(), f) },
         // `replace` writes `jmp rel32` over exactly these five bytes after
         // comparing them: one whole instruction that no branch enters but at
         // its first byte, never run again, which is all it needs. The
         // jumped-to stub replays the call.
         // SAFETY: as this function's contract.
-        SiteHook::Jump(f) => unsafe { leonida_loader::replace(at, &site.expected, f) },
+        SiteHook::Jump(f) => unsafe { leonida_loader::replace(at, &site.expected(), f) },
     }
 }
 
@@ -429,7 +405,7 @@ unsafe fn restore_site(base: usize, site: &CallSitePatch) -> Result<(), leonida_
     // SAFETY: the five bytes `place_site` wrote, in mapped code.
     let now: [u8; 5] = unsafe { std::ptr::read_unaligned(at as *const [u8; 5]) };
     // SAFETY: as this function's contract.
-    unsafe { leonida_loader::patch(at, &now, &site.expected) }
+    unsafe { leonida_loader::patch(at, &now, &site.expected()) }
 }
 
 /// Places every hook of one feature tier, or none: all its call sites are

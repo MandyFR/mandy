@@ -11,11 +11,11 @@ fn the_switch_is_off_unless_asked() {
 
 #[test]
 fn byte_signature_verification_fails_closed_on_mismatched_bytes() {
+    let site = CallSitePatch { name: "site", rva: 0x10, target: 0x1234_5678 };
     let mut image = vec![0u8; 0x100];
-    image[0x10..0x15].copy_from_slice(&[0xE8, 1, 2, 3, 4]);
+    image[0x10..0x15].copy_from_slice(&site.expected());
     let base = image.as_ptr() as usize;
-    let site = CallSitePatch { name: "site", rva: 0x10, expected: [0xE8, 1, 2, 3, 4] };
-    let check = ByteCheck { name: "check", rva: 0x10, expected: &[0xE8, 1, 2] };
+    let check = ByteCheck { name: "check", rva: 0x10, expected: Code::of(&site.expected()[..3]) };
     // SAFETY: inside `image`.
     unsafe {
         assert!(verify_call_sites(base, &[site]).is_ok());
@@ -23,16 +23,16 @@ fn byte_signature_verification_fails_closed_on_mismatched_bytes() {
         let err = verify_call_sites(base, &[site, CallSitePatch { rva: 0x20, ..site }]).unwrap_err();
         assert!(err.contains("title+0x20"), "{err}");
         assert!(verify_byte_checks(base, &[check, ByteCheck { rva: 0x11, ..check }]).is_err());
-        assert!(verify_call_sites(base, &[CallSitePatch { expected: [0xE9, 1, 2, 3, 4], ..site }]).is_err());
+        assert!(verify_call_sites(base, &[CallSitePatch { target: 0x1234_5679, ..site }]).is_err());
     }
 }
 
 #[test]
 fn a_group_with_one_wrong_site_replaces_nothing() {
+    let site = CallSitePatch { name: "site", rva: 0x10, target: 0x1234_5678 };
     let mut image = vec![0u8; 0x100];
-    image[0x10..0x15].copy_from_slice(&[0xE8, 1, 2, 3, 4]);
+    image[0x10..0x15].copy_from_slice(&site.expected());
     let before = image.clone();
-    let site = CallSitePatch { name: "site", rva: 0x10, expected: [0xE8, 1, 2, 3, 4] };
     let other = CallSitePatch { name: "other", rva: 0x40, ..site };
     let hook = SiteHook::Call(call_body as *const () as usize);
     // SAFETY: `image` is the test's; the second site is not as expected, so nothing is written.
@@ -43,10 +43,7 @@ fn a_group_with_one_wrong_site_replaces_nothing() {
 
 #[test]
 fn the_calls_replaced_name_the_functions_the_hooks_call() {
-    let named = |s: CallSitePatch| {
-        let rel = i32::from_le_bytes([s.expected[1], s.expected[2], s.expected[3], s.expected[4]]);
-        (s.rva + 5).wrapping_add_signed(rel as isize)
-    };
+    let named = |s: CallSitePatch| s.target;
     for site in [SITE_LIGHT_3F, SITE_LIGHT_47, SITE_LIGHT_49, SITE_LIGHT_4E, SITE_P11_58, SITE_P11_6D] {
         assert_eq!(named(site), 0x36_9A50, "{}", site.name);
     }
@@ -62,11 +59,13 @@ fn the_calls_replaced_name_the_functions_the_hooks_call() {
 
 #[test]
 fn lighting_49_target_accepts_original_and_tls_relocated_load_and_fails_closed_otherwise() {
-    assert_eq!(LIGHT_49_TARGET_CHECK.prefix, &[0x8B, 0x05, 0xEA, 0x2E, 0x85, 0x05]);
-    let check = TlsLoadCheck { name: "light_49", rva: 0x10, prefix: LIGHT_49_TARGET_CHECK.prefix };
+    assert_eq!(LIGHT_49_TARGET_CHECK.prefix.length(), 6);
+    // Six bytes of ours before the load.
+    let prefix = [1u8, 2, 3, 4, 5, 6];
+    let check = TlsLoadCheck { name: "light_49", rva: 0x10, prefix: Code::of(&prefix) };
     let original = TLS_RCX_LOAD;
     let mut image = vec![0xCCu8; 0x80];
-    image[0x10..0x16].copy_from_slice(check.prefix);
+    image[0x10..0x16].copy_from_slice(&prefix);
     image[0x16..0x1F].copy_from_slice(&original);
     // A valid thunk for `rcx` (index = 2 -> disp = 16) at offset 0x40.
     let mut rcx_thunk = [0u8; TLS_RCX_THUNK_LEN];
@@ -130,34 +129,13 @@ fn lighting_49_target_accepts_original_and_tls_relocated_load_and_fails_closed_o
     assert!(!is_tls_rcx_load_at(image.as_ptr() as usize + 0x16, &original[..8]));
 }
 
-/// The bytes at `rva` of the executable `file`, by its section table.
-fn at_rva(file: &[u8], rva: usize, len: usize) -> Option<&[u8]> {
-    let word = |at: usize| file.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    let half = |at: usize| word(at).map(|w| w & 0xFFFF);
-    let pe = word(0x3C)?;
-    let sections = pe + 24 + half(pe + 20)?;
-    (0..half(pe + 6)?).find_map(|n| {
-        let at = sections + n * 40;
-        let (start, size, from) = (word(at + 12)?, word(at + 16)?, word(at + 20)?);
-        (rva >= start && rva + len <= start + size).then(|| file.get(from + rva - start..from + rva - start + len))?
-    })
-}
-
 /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable); skipped without.
 #[test]
 fn every_place_is_the_builds() {
-    let Some(game) = std::env::var_os("LEONIDA_GAME_DIR").map(std::path::PathBuf::from) else {
-        println!("SKIP: LEONIDA_GAME_DIR is not set");
-        return;
-    };
-    let exe = if game.is_dir() { game.join("game_scarlett_master.exe") } else { game };
-    let Ok(file) = std::fs::read(&exe) else {
-        println!("SKIP: {} cannot be read", exe.display());
-        return;
-    };
+    let Some(file) = leonida_core::title_code::player_copy() else { return };
     let mut looked = 0;
-    let mut is = |name: &str, rva: usize, expected: &[u8]| {
-        assert_eq!(at_rva(&file, rva, expected.len()), Some(expected), "{name} at title+{rva:#x}");
+    let mut is = |name: &str, rva: usize, expected: Code| {
+        assert!(leonida_core::title_code::in_file(&file, rva, expected.length()).is_some_and(|found| expected.is(found)), "{name} at title+{rva:#x}");
         looked += 1;
     };
     for check in [&CALLED_CHECKS[..], &FREE_PHASE_CHECKS, &LIGHT_2WAY_TARGET_CHECKS, &LIGHT_3WAY_TARGET_CHECKS, &LIGHT_4WAY_TARGET_CHECKS, &P11_TARGET_CHECKS]
@@ -169,10 +147,11 @@ fn every_place_is_the_builds() {
         SITE_LIGHT_3F, SITE_LIGHT_5120, SITE_LIGHT_47, SITE_LIGHT_5A86, SITE_LIGHT_49, SITE_LIGHT_49B, SITE_LIGHT_63B4, SITE_LIGHT_4E,
         SITE_LIGHT_6C53, SITE_P11_58, SITE_P11_6D,
     ] {
-        is(site.name, site.rva, &site.expected);
+        is(site.name, site.rva, Code::of(&site.expected()));
     }
-    is(LIGHT_49_TARGET_CHECK.name, LIGHT_49_TARGET_CHECK.rva, &[LIGHT_49_TARGET_CHECK.prefix, &TLS_RCX_LOAD].concat());
-    assert_eq!(looked, 44);
+    is(LIGHT_49_TARGET_CHECK.name, LIGHT_49_TARGET_CHECK.rva, LIGHT_49_TARGET_CHECK.prefix);
+    is("its load", LIGHT_49_TARGET_CHECK.rva + LIGHT_49_TARGET_CHECK.prefix.length(), Code::of(&TLS_RCX_LOAD));
+    assert_eq!(looked, 45);
 }
 
 // The title's list.
