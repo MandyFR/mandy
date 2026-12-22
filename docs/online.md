@@ -58,8 +58,8 @@ not, spaces and dashes do not matter, and no letter looks like another (no `I`, 
 - **It lasts as long as the session**, also when the host leaves and another player becomes the host: the same invite
   still works. The next session has another.
 - **An older Mandy, or Menyoo DX12**, cannot show it, and does not get into a session of this version. The player is told
-  so in the chat, in the host's language and in English. The other way round nothing changes: with the short code or the
-  address of an older host, this version joins it as before.
+  so in the chat, in the host's language and in English. The other way round nothing changes: with the short code,
+  `CODE:password` or the address of an older host, this version joins it as before.
 - **It is in no log**, no report and no captured frame: `***` stands for it there, and in F1 while the game may write
   frames (`LEONIDA_CAPTURE`, a diagnostics build), where *Copy the invite* still gives it. Treat it as a key to your
   session: who has it can come in and pass it on.
