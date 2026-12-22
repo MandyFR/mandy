@@ -546,7 +546,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   - `LEONIDA_STAND_PREFETCH` (its `d1bcdd2`; `ahead` in `crates/leonida-gpu/src/draw/stagedmemo.rs`, `prefetch` in `crates/leonida-gpu/src/descriptor/stage.rs`);
   - `LEONIDA_DESCRIPTOR_COARSE_STRIPES` (its `e0a93bd`; `stripe_by` and `copy_slots` in `crates/leonida-gpu/src/descriptor.rs`);
   - `LEONIDA_PIECES_READ_IN_PLACE` (its `72b2921`; `read_system` in `crates/leonida-gpu/src/pieces.rs`);
-  - `LEONIDA_SKIP_TITLE_CLWB` (its `34f5be7`; `written_back` in `apps/leonida/src/heap_events.rs`).
+  - `LEONIDA_SKIP_TITLE_CLWB` (its `34f5be7`; `written_back` in `apps/leonida/src/heap_events.rs`);
+  - the count of placed views left to texture objects in diagnostics builds alone (its `7d50450`, after Davery239's vodka#3592; `crates/leonida-gpu/src/texevents.rs`, `left`).
 
   Its `5d661a0` keeps transient tables through streaming too; `LEONIDA_TABLES_KEPT_STREAMING` was written here without it, by the count our standing lists go by, for the staged slots kept by record as well. Written here: the code in these files' words, the switches and the tests.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza, after uttogg's vodka#3051, iPixzl's vodka#3186 and #3666 and ZakME's larp-more-better#245: `apps/larp/src/subrender.rs` of its v0.9.0-rc.4 is the source of three corrections of the split render phases (`apps/leonida/src/subrender/split.rs`): a viewport for each piece of the lighting (`on_light_vp` and its stub), the last of four pieces held until the first has left the title, and the use of the scene's colour stated again for the second piece of phase 11 (`track_scene_colour`). Written here: the wait as one more of our turns, its place in the model of the orders, and the tests' words.
