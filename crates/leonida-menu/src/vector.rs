@@ -16,6 +16,9 @@ const TOLERANCE: f32 = 0.04;
 pub const MAX_POINTS: usize = 8192;
 /// The most pixels (of a 1080-line picture) a shape is blurred over.
 pub const MAX_BLUR: f32 = 64.0;
+/// The pixels looked at for one picture's shapes at most, some tenths of a second's work: the shapes past it are not
+/// painted. A whole dash looks at a small part of it. (Less in this crate's tests, for their time.)
+pub(crate) const MOST_WORK: u64 = if cfg!(test) { 24 << 20 } else { 256 << 20 };
 /// Coordinates are kept within this.
 const FAR: f32 = 1e5;
 
@@ -70,7 +73,7 @@ impl Ink {
             Ink::Flat(c) => Ink::Flat(c),
             Ink::Linear { from, to, stops } => Ink::Linear { from: by.point(from), to: by.point(to), stops },
             Ink::Radial { centre, inner, outer, stops } => {
-                Ink::Radial { centre: by.point(centre), inner: inner * by.scale, outer: outer * by.scale, stops }
+                Ink::Radial { centre: by.point(centre), inner: inner * by.scale.abs(), outer: outer * by.scale.abs(), stops }
             }
             Ink::Conic { centre, from, stops } => Ink::Conic { centre: by.point(centre), from: from + by.turn, stops },
         }
@@ -222,7 +225,9 @@ impl Shape {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        mask.reset((x1 - x0) as usize, (y1 - y0) as usize);
+        if !mask.reset((x1 - x0) as usize, (y1 - y0) as usize) {
+            return;
+        }
         let place = |(x, y): Point| (x * scale - x0 as f32, y * scale - y0 as f32);
         match self.pen {
             None => {
@@ -237,6 +242,8 @@ impl Shape {
             }
             Some(pen) => {
                 let half = pen.width * scale / 2.0;
+                // An end is cut square over all that is in the mask: each line then has it for itself.
+                let apart = !pen.round && self.lines.len() > 1;
                 for line in &self.lines {
                     let points = &line.points;
                     for pair in points.windows(2) {
@@ -256,12 +263,21 @@ impl Shape {
                         }
                         _ => {}
                     }
+                    if apart {
+                        mask.set_aside();
+                    }
+                }
+                if apart {
+                    mask.take_back();
                 }
             }
         }
         let sigma = self.sigma(scale);
         if sigma >= 0.5 {
             mask.blur(sigma);
+        }
+        if mask.spent > MOST_WORK {
+            return;
         }
         let shade = Shade::new(&self.ink);
         for (y, &(lo, hi)) in mask.spans.iter().enumerate() {
@@ -298,15 +314,53 @@ pub(crate) struct Mask {
     cover: Vec<f32>,
     /// In each row, the pixels touched: from, to (past the last).
     spans: Vec<(usize, usize)>,
+    /// What the lines of a shape painted before this one cover ([`Mask::set_aside`]).
+    aside: Vec<f32>,
+    /// The pixels looked at for this picture so far, [`MOST_WORK`] at most.
+    pub(crate) spent: u64,
 }
 
 impl Mask {
-    fn reset(&mut self, w: usize, h: usize) {
+    /// Counts `pixels` more; false once the picture has had its share of work.
+    fn spend(&mut self, pixels: usize) -> bool {
+        self.spent = self.spent.saturating_add(pixels as u64);
+        self.spent <= MOST_WORK
+    }
+
+    /// Ready for a shape in a box of `w` by `h`; false: no work left for it.
+    fn reset(&mut self, w: usize, h: usize) -> bool {
+        if !self.spend(w * h) {
+            return false;
+        }
+        self.aside.clear();
         (self.w, self.h, self.stride) = (w, h, w + 2);
         self.cover.clear();
         self.cover.resize(self.stride * h, 0.0);
         self.spans.clear();
         self.spans.resize(h, (usize::MAX, 0));
+        true
+    }
+
+    /// Puts what is covered so far aside, and clears the mask for the shape's next line.
+    fn set_aside(&mut self) {
+        let touched: usize = self.spans.iter().map(|&(lo, hi)| hi.saturating_sub(lo)).sum();
+        if !self.spend(self.h + touched) {
+            return;
+        }
+        self.aside.resize(self.cover.len(), 0.0);
+        for (y, &(lo, hi)) in self.spans.iter().enumerate() {
+            let cells = y * self.stride + lo.min(hi)..y * self.stride + hi;
+            for (kept, cell) in self.aside[cells.clone()].iter_mut().zip(&mut self.cover[cells]) {
+                *kept = kept.max(std::mem::take(cell));
+            }
+        }
+    }
+
+    /// The mask is all that was put aside.
+    fn take_back(&mut self) {
+        if self.aside.len() == self.cover.len() {
+            std::mem::swap(&mut self.aside, &mut self.cover);
+        }
     }
 
     fn touch(&mut self, y: usize, lo: usize, hi: usize) {
@@ -329,7 +383,11 @@ impl Mask {
         let (way, top, bottom) = if a.1 < b.1 { (1.0, a, b) } else { (-1.0, b, a) };
         let slope = (bottom.0 - top.0) / (bottom.1 - top.1);
         let w = self.w as f32;
-        for y in self.rows(top.1, bottom.1) {
+        let rows = self.rows(top.1, bottom.1);
+        if !self.spend(rows.len()) {
+            return;
+        }
+        for y in rows {
             let (from, to) = (top.1.max(y as f32), bottom.1.min(y as f32 + 1.0));
             if to <= from {
                 continue;
@@ -342,6 +400,7 @@ impl Mask {
             let first = x0.floor();
             let i = first as usize;
             let last = x1.ceil() as usize;
+            self.spent += (last - i) as u64;
             self.touch(y, i, last + 1);
             let row = &mut self.cover[y * self.stride..][..self.stride];
             if last <= i + 1 {
@@ -387,6 +446,9 @@ impl Mask {
         let (ux, uy) = if len > 1e-4 { (dx / len, dy / len) } else { (1.0, 0.0) };
         let w = self.w as f32;
         for y in self.rows(a.1.min(b.1) - reach, a.1.max(b.1) + reach) {
+            if self.spent > MOST_WORK {
+                return;
+            }
             let cy = y as f32 + 0.5;
             // The part of the piece within reach of this row.
             let (t0, t1) = if dy.abs() > 1e-4 {
@@ -398,6 +460,7 @@ impl Mask {
             let (p, q) = (a.0 + dx * t0, a.0 + dx * t1);
             let lo = (p.min(q) - reach).floor().clamp(0.0, w) as usize;
             let hi = (p.max(q) + reach).ceil().clamp(0.0, w) as usize;
+            self.spent += 1 + hi.saturating_sub(lo) as u64;
             if hi <= lo {
                 continue;
             }
@@ -420,7 +483,11 @@ impl Mask {
         let w = self.w as f32;
         let lo = (end.0 - reach).floor().clamp(0.0, w) as usize;
         let hi = (end.0 + reach).ceil().clamp(0.0, w) as usize;
-        for y in self.rows(end.1 - reach, end.1 + reach) {
+        let rows = self.rows(end.1 - reach, end.1 + reach);
+        if !self.spend(rows.len() * hi.saturating_sub(lo)) {
+            return;
+        }
+        for y in rows {
             let row = &mut self.cover[y * self.stride..][..self.stride];
             for (x, cell) in row.iter_mut().enumerate().take(hi).skip(lo) {
                 let (dx, dy) = (x as f32 + 0.5 - end.0, y as f32 + 0.5 - end.1);
@@ -433,6 +500,10 @@ impl Mask {
 
     /// Three box blurs each way: near a Gaussian of deviation `sigma`.
     fn blur(&mut self, sigma: f32) {
+        // Three means each way, the columns out of order in memory.
+        if !self.spend(self.w * self.h * 8) {
+            return;
+        }
         // Three boxes of `2 r + 1` pixels have the variance r (r + 1).
         let r = (((sigma * sigma + 0.25).sqrt() - 0.5).round() as usize).max(1);
         let mut line = Vec::new();
@@ -706,6 +777,20 @@ mod tests {
 
     fn alpha(c: &Canvas, x: i32, y: i32) -> u8 {
         c.px[((y * c.w + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn a_square_end_cuts_its_own_line_alone() {
+        // A T: the end of its foot is in the middle of its bar, which stays whole.
+        let pen = Some(Pen { width: 4.0, round: false });
+        let bar = painted(&shape("M2 10H38", pen), 40, 40, 1.0);
+        let t = painted(&shape("M2 10H38M20 10V36", pen), 40, 40, 1.0);
+        for y in 8..12 {
+            for x in 0..40 {
+                assert_eq!(alpha(&t, x, y), alpha(&bar, x, y), "{x} {y}");
+            }
+        }
+        assert_eq!((alpha(&t, 20, 30), alpha(&t, 20, 38), alpha(&t, 26, 30)), (255, 0, 0));
     }
 
     /// The area covered, in pixels.

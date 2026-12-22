@@ -216,8 +216,21 @@ fn finish(opts: Option<&Table>) -> Result<(bool, f32)> {
     Ok((round, o.get::<Option<f32>>("blur")?.unwrap_or(0.0)))
 }
 
+/// Points of all the shapes of one picture at most; the shapes past it are dropped, as the commands past theirs are.
+const MOST_POINTS: usize = 65_536;
+
 fn push(shared: &Rc_<Shared>, cmd: Cmd) {
     let mut s = shared.borrow_mut();
+    if s.draw.is_empty() {
+        s.points = 0;
+    }
+    if let Cmd::Shape(shape) = &cmd {
+        let more: usize = shape.lines.iter().map(|l| l.points.len()).sum();
+        if s.points + more > MOST_POINTS {
+            return;
+        }
+        s.points += more;
+    }
     if s.draw.len() < MAX_COMMANDS {
         s.draw.push(cmd);
     }
@@ -470,7 +483,9 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
             let by = Move { x: number("x", 0.0)?, y: number("y", 0.0)?, scale: number("scale", 1.0)?, turn: number("rotate", 0.0)? };
             let lines = PathBuilder::new(by).read(&d).map_err(err)?;
             let (round, blur) = finish(Some(&o))?;
-            let blur = blur * by.scale;
+            // A mirrored path (a scale below 0) keeps its width.
+            let size = by.scale.abs();
+            let blur = blur * size;
             // Filled unless only a stroke is asked for; the stroke over it.
             let (fill, line) = (o.get::<Value>("fill")?, o.get::<Value>("stroke")?);
             let stroked = !matches!(line, Value::Nil);
@@ -479,7 +494,7 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
                 push(&s, Cmd::Shape(Shape { lines: lines.clone(), pen: None, ink, blur }));
             }
             if stroked {
-                let pen = Some(Pen { width: number("width", 1.0)? * by.scale, round });
+                let pen = Some(Pen { width: number("width", 1.0)? * size, round });
                 push(&s, Cmd::Shape(Shape { lines, pen, ink: ink(&line, [255; 4])?.moved(&by), blur }));
             }
             Ok(())

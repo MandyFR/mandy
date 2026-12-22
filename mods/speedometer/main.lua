@@ -439,8 +439,9 @@ local function blade()
   if p > 0.005 then
     -- Along the line from one end to the other, the turn (a third of the length) is a fifth of the way.
     local function along(u) return u < 0.33 and u * 0.6 or 0.198 + (u - 0.33) * 1.197 end
+    local bend = math.min(0.33, now.red * 0.6)
     path(ribbon(0, math.min(p, now.red)), { fill = linear(14, 168, 404, 30, { 0, ink(violet) },
-      { along(0.33), ink(mix(violet, pink, 0.33 / now.red)) }, { along(now.red), ink(pink) }) })
+      { along(bend), ink(mix(violet, pink, bend / now.red)) }, { along(now.red), ink(pink) }) })
     if p > now.red then path(ribbon(now.red, p), { fill = ink(RED) }) end
     -- White at its head.
     local tail = math.max(0, p - 0.07)
@@ -738,7 +739,7 @@ local function dash()
   now.gear = gear == 0 and "R" or ((gear < 0 or (not (real and real.gear) and kmh < 1)) and "N" or tostring(gear))
   now.top = TOP_RPM // 1000
   now.every = now.top > 10 and 2 or 1
-  now.rev, now.red, now.hot = clamp(rpm / TOP_RPM, 0, 1), clamp(REDLINE / TOP_RPM, 0.5, 0.98), rpm >= REDLINE
+  now.rev, now.red, now.hot = clamp(rpm / TOP_RPM, 0, 1), clamp(REDLINE / TOP_RPM, 0.15, 0.98), rpm >= REDLINE
   -- The language's decimal mark, and its words.
   now.revs = (string.format("%.1f", rpm / 1000):gsub("%.", (tr("0.0"):gsub("0", ""))))
   now.word, now.rpm = tr("gear"), tr("rpm")

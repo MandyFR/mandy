@@ -1960,12 +1960,42 @@ fn the_speedometer_mod_loads_with_its_page_and_draws_nothing_on_foot() {
     assert_eq!(drawn(&fake), (false, 0));
 }
 
+#[test]
+fn a_mirrored_path_keeps_its_width_and_a_picture_takes_so_many_points() {
+    let long = "h1".repeat(4000);
+    let (_d, fake, mut rt) = rig(&[(
+        "shapes",
+        &format!(
+            r#"leonida.on("frame", function()
+                leonida.path("M0 0H10", {{x = 50, y = 50, scale = -2, width = 3, stroke = "red", blur = 4}})
+                for i = 1, 20 do leonida.path("M0 0{long}", {{stroke = "red"}}) end
+                leonida.text(1, 1, "after")
+            end)"#
+        ).replace("\"red\"", "0xFF0000"),
+    )]);
+    pass(&mut rt, 1);
+    pass(&mut rt, 2);
+    assert_eq!(status(&rt, "shapes"), Status::Running, "{:?}", fake.logs());
+    let cmds = fake.overlay.borrow().last().cloned().unwrap();
+    let Cmd::Shape(first) = &cmds[0] else { panic!("{:?}", cmds[0]) };
+    assert_eq!((first.pen.unwrap().width, first.blur), (6.0, 8.0));
+    // Of the twenty long ones what 65,536 points allow, and the text after them.
+    assert_eq!(cmds.len(), 1 + 16 + 1);
+    assert!(matches!(cmds.last(), Some(Cmd::Text { .. })));
+}
+
 /// What the speedometer draws of `state` (the fields of its DEMO) in style `style` (from 1).
 fn dash(style: usize, state: &str) -> Vec<Cmd> {
     let demo = format!("local DEMO = {{ on = true, style = {style}, {state} }}");
     let code = include_str!("../../../mods/speedometer/main.lua");
     assert!(code.contains("local DEMO = nil"));
-    let (_d, fake, mut rt) = rig(&[("dash", &code.replacen("local DEMO = nil", &demo, 1))]);
+    let mut code = code.replacen("local DEMO = nil", &demo, 1);
+    // A truck's engine: red from 2,500 on.
+    if state.contains("truck") {
+        assert!(code.contains("REDLINE, TOP_RPM = 850, 6800, 8000"));
+        code = code.replacen("850, 6800, 8000", "850, 2500, 8000", 1);
+    }
+    let (_d, fake, mut rt) = rig(&[("dash", &code)]);
     pass(&mut rt, 1);
     assert_eq!(status(&rt, "dash"), Status::Running, "{style} {state}: {:?}", fake.logs());
     fake.overlay.borrow().last().cloned().unwrap_or_default()
@@ -1980,9 +2010,10 @@ fn every_style_of_the_speedometer_shows_all_there_is_inside_the_picture() {
         "kmh = 0, gear = -1, rpm = 0, engine = false".to_owned(),
         format!("kmh = 311.6, gear = 6, rpm = 8000, engine = true, {LAMPS}"),
         format!("kmh = 14, gear = 0, rpm = 2140, engine = true, mph = true, {LAMPS}"),
+        format!("kmh = 60, gear = 4, rpm = 2600, engine = true, truck = true, {LAMPS}"),
     ];
     for style in 1..=10 {
-        for (state, speed, gear) in [(&states[0], "0", "N"), (&states[1], "312", "6"), (&states[2], "9", "R")] {
+        for (state, speed, gear) in [(&states[0], "0", "N"), (&states[1], "312", "6"), (&states[2], "9", "R"), (&states[3], "60", "4")] {
             for (scale, place) in [(0.6, 1), (1.0, 2), (1.6, 3)] {
                 let cmds = dash(style, &format!("{state}, scale = {scale}, place = {place}"));
                 assert!(cmds.len() < 512, "{style}: {}", cmds.len());
@@ -2031,6 +2062,7 @@ fn previews_of_the_speedometer() {
     let states = [
         ("arret", "kmh = 0, gear = -1, rpm = 800, engine = true, headlights = true".to_owned()),
         ("route", format!("kmh = 118, gear = 3, rpm = 4700, engine = true, {lamps}")),
+        ("camion", "kmh = 60, gear = 4, rpm = 2600, engine = true, headlights = true, truck = true".to_owned()),
         ("rouge", "kmh = 228, gear = 5, rpm = 7300, engine = true, headlights = true, high = true, right = true".to_owned()),
     ];
     for style in 1..=10 {
@@ -2045,7 +2077,10 @@ fn previews_of_the_speedometer() {
             for i in 0..count {
                 let _ = painter.paint(if i % 2 == 0 { &cmds } else { &next }, 2.0);
             }
-            println!("{style} {name}: {} commands, {:.2} ms", cmds.len(), start.elapsed().as_secs_f64() * 1e3 / f64::from(count));
+            let ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(count);
+            // Two alike are never painted twice in the game (`publish`), and nothing is kept between them here.
+            let alike = if cmds == next { " (alike: the whole of it)" } else { "" };
+            println!("{style} {name}: {} commands, {ms:.2} ms{alike}", cmds.len());
             let l = painter.paint(&cmds, 2.0).unwrap().layers;
             // Straight colours with their opacity, to lay over any picture.
             let mut out = Vec::new();

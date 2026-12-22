@@ -82,7 +82,8 @@ Coordinates and sizes are pixels of a 1080-line picture and scale with the real 
 at the start of each pass: draw again each frame (in a `frame` handler) for what is to stay. Colours: a table
 `{r, g, b[, a]}` or `{r=, g=, b=, a=}` (0 to 255), a string `"#RRGGBB"` or `"#RRGGBBAA"`, or an integer (`0xRRGGBB`, or
 `0xRRGGBBAA` when it is above 24 bits); the default is white for text and translucent black for a rectangle. At most
-1024 commands, 300 characters a text, text 6 to 200 px. The system's own fonts draw it (Segoe UI on Windows).
+1024 commands and 65,536 points of shapes, 300 characters a text, text 6 to 200 px; shapes that would take some tenths
+of a second to paint (very wide strokes of many points, large blurs by the dozen) are left out. The system's own fonts draw it (Segoe UI on Windows).
 
 - A text's options: `font` is `body` (the default), `bold`, `mono`, `light` (thin, for large figures) or `digital` (thin,
   the shapes of a road sign's); `align` is `left`, `center` or `right`, the part of it that is at `x`; `base` is `top`,

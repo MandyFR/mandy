@@ -9,6 +9,7 @@
 //! A present pays one atomic load (`knobs::work() & LUA_DRAW`) while no mod
 //! draws; the list is painted by the mod's own thread when it changes.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::app::{Frame, height, system_fonts};
@@ -134,8 +135,10 @@ pub struct Painter {
     last: Vec<Cmd>,
     place: Option<Place>,
     /// The picture as it was after so many of that list's commands: a dash whose figures alone change is not painted
-    /// again from its shadow up.
-    kept: Option<(usize, Vec<u8>)>,
+    /// again from its shadow up. With the work it took ([`Mask::spent`]).
+    kept: Option<(usize, Vec<u8>, u64)>,
+    /// The real picture's width and height: nothing is painted past them.
+    within: (i32, i32),
 }
 
 /// A painted list: its top-left corner on the picture and its pixels.
@@ -152,7 +155,15 @@ impl Painter {
             last: Vec::new(),
             place: None,
             kept: None,
+            within: (MAX_W, MAX_H),
         }
+    }
+
+    /// The size of the picture the lists are laid over (0: not known). What passes its edges is cut there: the
+    /// renderer moves a painting that does not fit, or does not show it.
+    pub fn within(&mut self, width: u32, height: u32) {
+        let side = |v: u32, most: i32| if v == 0 { most } else { v.min(most as u32) as i32 };
+        self.within = (side(width, MAX_W), side(height, MAX_H));
     }
 
     fn atlas(&mut self, face: Face, px: u32) -> &Atlas {
@@ -201,15 +212,16 @@ impl Painter {
         }
         // The union of what is drawn, kept on the picture (no negative
         // corner) and within a side's limit.
+        let (right, bottom) = self.within;
         let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         for &(a, b, c, d, _) in boxes.iter().flatten() {
-            if c <= 0 || d <= 0 || a >= MAX_W || b >= MAX_H || c <= a || d <= b {
+            if c <= 0 || d <= 0 || a >= right || b >= bottom || c <= a || d <= b {
                 continue;
             }
             x0 = x0.min(a.max(0));
             y0 = y0.min(b.max(0));
-            x1 = x1.max(c.min(MAX_W));
-            y1 = y1.max(d.min(MAX_H));
+            x1 = x1.max(c.min(right));
+            y1 = y1.max(d.min(bottom));
         }
         if x1 <= x0 || y1 <= y0 {
             return None;
@@ -223,19 +235,20 @@ impl Painter {
             0
         };
         let mut canvas = Canvas::new(w, h);
-        let start = match &self.kept {
-            Some((n, px)) if *n <= same => {
+        let (start, spent) = match &self.kept {
+            Some((n, px, spent)) if *n <= same => {
                 canvas.px.copy_from_slice(px);
-                *n
+                (*n, *spent)
             }
             _ => {
                 self.kept = None;
-                0
+                (0, 0)
             }
         };
+        self.mask.spent = spent;
         for (i, (cmd, at)) in cmds.iter().zip(&boxes).enumerate().skip(start) {
             if i == same && i > start {
-                self.kept = Some((i, canvas.px.clone()));
+                self.kept = Some((i, canvas.px.clone(), self.mask.spent));
             }
             let Some((a, b, c, d, line)) = *at else { continue };
             match cmd {
@@ -277,7 +290,7 @@ struct Current {
     version: u64,
     painted: Option<(Arc<Layers>, (i32, i32))>,
     /// What it was painted from: an unchanged list is not painted again.
-    from: Option<(Vec<Cmd>, u32)>,
+    from: Option<(Vec<Cmd>, (u32, u32))>,
 }
 
 static CURRENT: Mutex<Current> = Mutex::new(Current {
@@ -298,6 +311,16 @@ static LISTS: Mutex<Lists> = Mutex::new(Lists {
     mods: Vec::new(),
     notice: Vec::new(),
 });
+
+/// The width of the picture presented (0: not told yet).
+static WIDTH: AtomicU32 = AtomicU32::new(0);
+
+/// Told by the presenter at each present, with the height it tells [`crate::set_height`].
+pub fn set_width(width: u32) {
+    if WIDTH.load(Ordering::Relaxed) != width {
+        WIDTH.store(width, Ordering::Relaxed);
+    }
+}
 
 /// Sets what the overlay shows from the next present on: `cmds` (an empty
 /// list: nothing), with the renderer's notice ([`notice`]) over them.
@@ -345,8 +368,9 @@ fn show(lists: &Lists, height: u32, source: impl FnOnce() -> Box<dyn FontSource 
 }
 
 fn publish_with(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn FontSource + Send>) {
-    let mut now = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let current = || CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     if cmds.is_empty() {
+        let mut now = current();
         if now.painted.take().is_some() || now.from.take().is_some() {
             now.version += 1;
         }
@@ -354,19 +378,26 @@ fn publish_with(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn Font
         return;
     }
     let cmds = &cmds[..cmds.len().min(MAX_COMMANDS)];
-    if now
+    let size = (WIDTH.load(Ordering::Relaxed), height);
+    if current()
         .from
         .as_ref()
-        .is_some_and(|(c, h)| c == cmds && *h == height)
+        .is_some_and(|(c, s)| c == cmds && *s == size)
     {
         return;
     }
-    let mut painter = PAINTER.lock().unwrap_or_else(|e| e.into_inner());
-    let painter = painter.get_or_insert_with(|| Painter::new(source()));
-    let painted = painter
-        .paint(cmds, height.max(1) as f32 / 1080.0)
-        .map(|p| (Arc::new(p.layers), p.origin));
-    now.from = Some((cmds.to_vec(), height));
+    // Painted with `CURRENT` free: a present ([`frame`]) shows the picture before meanwhile, and never waits for a
+    // painting. Two are not painted at once: the callers hold `LISTS`.
+    let painted = {
+        let mut painter = PAINTER.lock().unwrap_or_else(|e| e.into_inner());
+        let painter = painter.get_or_insert_with(|| Painter::new(source()));
+        painter.within(size.0, size.1);
+        painter
+            .paint(cmds, height.max(1) as f32 / 1080.0)
+            .map(|p| (Arc::new(p.layers), p.origin))
+    };
+    let mut now = current();
+    now.from = Some((cmds.to_vec(), size));
     now.version += 1;
     let seen = painted.is_some();
     now.painted = painted;
@@ -525,7 +556,7 @@ mod tests {
             assert_eq!(kept.origin, fresh.origin);
             assert!(kept.layers.pixels == fresh.layers.pixels, "{i}");
         }
-        assert_eq!(painter.kept.as_ref().map(|(n, _)| *n), Some(2));
+        assert_eq!(painter.kept.as_ref().map(|(n, ..)| *n), Some(2));
         // Another start, another place or another scale: nothing of what was kept.
         let mut other = list(4);
         other[0] = rect(0.0, 0.0, 121.0, 80.0);
@@ -554,6 +585,46 @@ mod tests {
         // Partly off: what is on it.
         let p = painter.paint(&[rect(-5.0, -5.0, 10.0, 10.0)], 1.0).unwrap();
         assert_eq!((p.origin, p.layers.width, p.layers.height), ((0, 0), 5, 5));
+    }
+
+    #[test]
+    fn what_passes_the_pictures_edges_is_cut_there() {
+        use crate::vector::{Ink, Line};
+        let mut painter = Painter::new(Box::new(Dots));
+        // A shadow under a box near the bottom, and something at the top: as high as the picture, not higher.
+        let square = vec![(1800.0, 1000.0), (1900.0, 1000.0), (1900.0, 1060.0), (1800.0, 1060.0)];
+        let lines = vec![Line { points: square, closed: true }];
+        let shadow = Cmd::Shape(Shape { lines, pen: None, ink: Ink::Flat([0, 0, 0, 255]), blur: 48.0 });
+        let cmds = [shadow, rect(100.0, 0.0, 10.0, 10.0)];
+        for (width, height) in [(1920, 1080), (3840, 2160), (1280, 720)] {
+            painter.within(width, height);
+            let p = painter.paint(&cmds, height as f32 / 1080.0).unwrap();
+            let right = p.origin.0 as u32 + p.layers.width;
+            assert_eq!((right, p.origin.1, p.layers.height), (width, 0, height));
+        }
+        painter.within(0, 0);
+        assert!(painter.paint(&cmds, 1.0).unwrap().layers.height > 1080);
+    }
+
+    #[test]
+    fn a_picture_of_too_much_work_is_given_up_and_its_texts_stay() {
+        use crate::vector::{Ink, Line, Pen};
+        let zigzag = (0..4000).map(|i| (if i % 2 == 0 { 0.0 } else { 1920.0 }, 540.0)).collect();
+        let lines = vec![Line { points: zigzag, closed: false }];
+        let huge = Shape { lines, pen: Some(Pen { width: 5000.0, round: true }), ink: Ink::Flat([255; 4]), blur: 64.0 };
+        let mut cmds = vec![Cmd::Shape(huge); 200];
+        cmds.push(rect(0.0, 0.0, 4.0, 4.0));
+        let mut painter = Painter::new(Box::new(Dots));
+        painter.within(1920, 1080);
+        // The same picture with a start kept from the one before (its last command alone changes) as without.
+        for i in 0..3 {
+            cmds[200] = rect(0.0, 0.0, 4.0 + i as f32, 4.0);
+            let p = painter.paint(&cmds, 1.0).unwrap().layers;
+            assert_eq!(p.pixels[..4], [255, 0, 0, 255]);
+            assert_eq!(p.pixels[p.pixels.len() - 4..], [0; 4]);
+            assert!(painter.mask.spent > crate::vector::MOST_WORK);
+        }
+        assert_eq!(painter.kept.as_ref().map(|(n, ..)| *n), Some(200));
     }
 
     #[test]
