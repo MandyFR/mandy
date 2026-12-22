@@ -20,7 +20,7 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
-/// Where a compute program's table lists are bound as root constant buffers ([`root_tables`]):
+/// Where the lists of a program's tables are bound as root constant buffers ([`root_lists`]):
 /// `b<root parameter of the table>` in this space, word `k` of the list at dword `k`.
 pub const TABLE_LIST_SPACE: u32 = 3;
 /// Where the constants its tables name are ([`RootConstants`]): `b<reg>` in this space.
@@ -78,6 +78,27 @@ pub fn root_tables() -> bool {
 /// kept for it ([`replaced`]), whose code reads the lists through [`SLOT_TABLES`].
 pub(super) fn program_root_tables() -> bool {
     root_tables() && !replaced(super::by_hash::current_hash())
+}
+
+/// Whether the program of stage `stage` being translated on this thread reads the words of its
+/// tables' lists at places fixed in its code through root constant buffers ([`TABLE_LIST_SPACE`]):
+/// every compute program ([`program_root_tables`]), and the pixel programs `by_hash::ROOT_LISTS`
+/// names. (The constants the lists name go through the root in compute programs alone,
+/// [`RootConstants`]: a pixel program shares the root's 64 dwords with the stage before it.)
+pub(super) fn root_lists(stage: crate::native::HwStage) -> bool {
+    use crate::native::HwStage;
+    match stage {
+        HwStage::Cs => program_root_tables(),
+        HwStage::Ps => super::by_hash::current_lowering().root_lists && program_root_tables(),
+        _ => false,
+    }
+}
+
+/// `LEONIDA_ROOT_TABLES_PIXEL`, on unless `0`: whether the pixel programs `by_hash::ROOT_LISTS`
+/// names read their lists through the root ([`root_lists`]).
+pub(super) fn root_tables_pixel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LEONIDA_ROOT_TABLES_PIXEL").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
 #[cfg(test)]

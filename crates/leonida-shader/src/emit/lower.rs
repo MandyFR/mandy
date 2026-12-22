@@ -12943,13 +12943,12 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
-        // A table's entry at a place fixed in a compute program's code: its word, through a root
-        // constant buffer.
+        // A table's entry at a place fixed in the code of a program that reads its lists so
+        // ([`super::shader::root_lists`]): its word, through a root constant buffer.
         if root == RootType::Table
             && !sampler
-            && self.x.native.stage == HwStage::Cs
             && a.dynamic.is_none()
-            && super::shader::program_root_tables()
+            && super::shader::root_lists(self.x.native.stage)
             && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
             && at / 32 < super::shader::TABLE_LIST_WORDS
             && let slot = self.x.native.layout[a.param].slot

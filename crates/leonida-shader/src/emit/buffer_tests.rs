@@ -4045,6 +4045,26 @@ mod image_rule_tests {
         assert!(theirs.root_srvs.contains(&SLOT_TABLES) && theirs.root_srvs.contains(&SLOT_SHIFTS), "{:?}", theirs.root_srvs);
     }
 
+    /// The lists through the root: every compute program, the pixel programs listed, no other stage,
+    /// and no program with a replacement.
+    #[test]
+    fn the_stages_that_read_their_lists_through_the_root() {
+        use crate::emit::shader::{REPLACED_TEST, ROOT_TABLES_TEST, root_lists};
+        const STAGES: [HwStage; 4] = [HwStage::Cs, HwStage::Ps, HwStage::Ms, HwStage::Vs];
+        let of = |root_lists_on: bool, replaced: Option<u64>| {
+            let _listed = enter_lowering(Lowering { root_lists: root_lists_on, ..Lowering::default() });
+            ROOT_TABLES_TEST.set(Some(true));
+            REPLACED_TEST.set(replaced);
+            let of = STAGES.map(root_lists);
+            (ROOT_TABLES_TEST.set(None), REPLACED_TEST.set(None));
+            of
+        };
+        assert_eq!(of(false, None), [true, false, false, false]);
+        assert_eq!(of(true, None), [true, true, false, false]);
+        assert_eq!(of(true, Some(0)), [false; 4], "a replacement's program");
+        assert_eq!(STAGES.map(root_lists), [false; 4], "the switch off (as in tests)");
+    }
+
     /// The cache keeps the two forms of a program apart, and every program without a replacement
     /// keeps its key.
     #[test]

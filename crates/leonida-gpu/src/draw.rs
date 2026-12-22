@@ -1156,7 +1156,8 @@ struct Reads<'a> {
     named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
-    /// The stage reads the list through a root constant buffer: a new one lies on 256 bytes.
+    /// The stage, or another of its pipeline, reads the list through a root constant buffer: a new
+    /// one lies on 256 bytes.
     rooted: bool,
     /// It takes a new one's words without the shifts of raw views ([`write_words`]).
     plain: bool,
@@ -6905,8 +6906,9 @@ impl State {
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let _work = crate::phasework::enter(crate::phasework::Kind::Tables);
         let plan = &stage.plan;
-        // Lists read through root constant buffers lie on 256 bytes each.
-        let rooted = plan.table_lists;
+        // Lists read through root constant buffers lie on 256 bytes each; those made here do where
+        // this stage or another of the pipeline reads them so.
+        let (rooted, aligned) = (plan.table_lists, plan.aligned_lists);
         // And hold no shifts where a replacement stands in for the program.
         let plain = plan.plain_words;
         #[cfg(feature = "diagnostics")]
@@ -7012,7 +7014,7 @@ impl State {
                 }
                 &selected[..]
             };
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, rooted, plain };
+            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, rooted: aligned, plain };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -7047,7 +7049,7 @@ impl State {
                          slot"
                     );
                 }
-                let start = if rooted { words.len().next_multiple_of(ROOT_LIST_WORDS) } else { words.len() };
+                let start = if aligned { words.len().next_multiple_of(ROOT_LIST_WORDS) } else { words.len() };
                 words.resize(start, host.title_null());
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
@@ -7115,7 +7117,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words, rooted, plain)?;
+            let (chunk, offset) = self.put(list, heap_key, host, words, aligned, plain)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -7135,12 +7137,12 @@ impl State {
             // (with root constant buffers, also those not on their 256 bytes, each with room to the next)
             let apart =
                 |p: &Placed| p.chunk == 0 || p.chunk != target || rooted && !p.offset.is_multiple_of(4 * ROOT_LIST_WORDS as u64);
-            let room = |len: usize| if rooted { len.next_multiple_of(ROOT_LIST_WORDS) } else { len };
+            let room = |len: usize| if aligned { len.next_multiple_of(ROOT_LIST_WORDS) } else { len };
             let away: usize = starts.iter().filter(|p| apart(p)).map(|p| room(p.len)).sum();
             if away == 0 {
                 break;
             }
-            let (chunk, offset, to) = self.place(list, heap_key, host, away, rooted)?;
+            let (chunk, offset, to) = self.place(list, heap_key, host, away, aligned)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| apart(p)) {
                 {

@@ -270,7 +270,7 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
-    /// The tables (root parameters) whose lists a compute program reads through root constant
+    /// The tables (root parameters) whose lists the program reads through root constant
     /// buffers in [`TABLE_LIST_SPACE`], and the constants those name it reads so
     /// ([`ROOT_CONSTANTS_SPACE`]).
     pub table_lists: Vec<u8>,
