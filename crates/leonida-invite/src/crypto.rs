@@ -134,26 +134,27 @@ impl Half {
         let theirs = agreement::UnparsedPublicKey::new(&agreement::X25519, theirs);
         agreement::agree_ephemeral(self.key, &theirs, |shared| {
             let keys = hkdf::Salt::new(hkdf::HKDF_SHA256, &strong.0).extract(shared);
-            let mut out = [0u8; 96];
-            keys.expand(&info, Len96)
+            let mut out = [0u8; 128];
+            keys.expand(&info, Len128)
                 .and_then(|okm| okm.fill(&mut out))
                 .ok()?;
             let key = |n: usize| hmac::Key::new(hmac::HMAC_SHA256, &out[n * 32..][..32]);
             Some(Agreed {
                 guest: key(0),
                 host: key(1),
-                seal: out[64..].try_into().ok()?,
+                seal: out[64..96].try_into().ok()?,
+                pair: out[96..].try_into().ok()?,
             })
         })
         .ok()?
     }
 }
 
-struct Len96;
+struct Len128;
 
-impl hkdf::KeyType for Len96 {
+impl hkdf::KeyType for Len128 {
     fn len(&self) -> usize {
-        96
+        128
     }
 }
 
@@ -162,6 +163,7 @@ pub(crate) struct Agreed {
     guest: hmac::Key,
     host: hmac::Key,
     seal: [u8; 32],
+    pair: [u8; 32],
 }
 
 fn mac(key: &hmac::Key, what: &[u8]) -> [u8; PROOF] {
@@ -171,6 +173,11 @@ fn mac(key: &hmac::Key, what: &[u8]) -> [u8; PROOF] {
 }
 
 impl Agreed {
+    /// The key these two have from now on, and no other player of the session.
+    pub(crate) fn pair(&self) -> RoomKey {
+        RoomKey::from(self.pair)
+    }
+
     /// The guest knows the secret, and this is its epoch.
     pub(crate) fn guest_proof(&self, epoch: &[u8; EPOCH]) -> [u8; PROOF] {
         mac(&self.guest, &[b"guest", epoch.as_slice()].concat())
@@ -217,8 +224,9 @@ impl Agreed {
     }
 }
 
-/// The session's own key, which the host gives those who proved the secret. Not guessed: the
-/// proofs made with it may be seen by anybody.
+/// The session's own key, which the host gives those who proved the secret; or the one the host
+/// and a guest alone have ([`Agreed::pair`]). Not guessed: the proofs made with it may be seen by
+/// anybody.
 pub(crate) struct RoomKey {
     bytes: [u8; 32],
     key: hmac::Key,
@@ -272,8 +280,8 @@ impl RoomKey {
         hmac::verify(&self.key, &Self::said(from, to, cookie, epoch), proof).is_ok()
     }
 
-    /// The key of the packets that `who` sends in this epoch. Those who have the session's key can
-    /// all work it out: it tells them from strangers, not from each other.
+    /// The key of the packets that `who` sends in this epoch. Those who have this key can all work
+    /// it out: the session's tells them from strangers, not from each other.
     pub(crate) fn of(&self, who: u32, epoch: &[u8; EPOCH]) -> Option<Voice> {
         let keys = hkdf::Salt::new(hkdf::HKDF_SHA256, b"mandy packets v1").extract(&self.bytes);
         let who = who.to_le_bytes();
@@ -349,6 +357,11 @@ impl Came {
         let (at, bit) = Self::bit(number);
         let late = number > 0 && self.newest.saturating_sub(number) < BEHIND;
         number > self.newest || (late && self.seen[at] & bit == 0)
+    }
+
+    /// Whether any came.
+    pub(crate) fn any(&self) -> bool {
+        self.newest > 0
     }
 
     pub(crate) fn note(&mut self, number: u64) {

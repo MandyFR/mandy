@@ -248,6 +248,8 @@ nothing of the session goes to them: no name, no place, no chat. The secret itse
    number that is taken once. Whoever does not have the session's key reads nothing of them, changes nothing in them, and
    cannot send one again or send one in a player's name - whatever address they have or forge, the relay included. The
    addresses the players give each other, to talk straight, go the same way.
+6. The host and each guest it let in seal and show themselves with a key those two alone have, from their exchange. No other
+   player is taken for the host, nor for a guest by the host.
 
 A proof overheard is worth nothing: it is for one exchange, one address and one session. Finding the secret later does not
 open what was recorded. The parts are those of [`ring`](https://crates.io/crates/ring); none was made here.
@@ -278,16 +280,19 @@ of the first tries, so that friends take several attempts to get in.
 
 **What it does not protect:**
 
-- **From each other, the players are not protected.** All have the session's key: one of them could speak in another's name.
-  The number and the address of a player who is there are not given to somebody else meanwhile; for the rest, invite only
+- **From each other, two guests are not protected.** Between them it is the session's key, which all the players have: one
+  who shares a home, a public address or a virtual network with a guest can pass for them with the other guests, even while
+  they play. So it is for everybody with a player who became the host later, but for those that player let in. Invite only
   people you trust.
 - **What the relay reads stays readable**: its own frame, who is in the room and from which address, when and how much each
   one says.
 - **A dishonest relay**, or somebody behind the same public address as a player of the room (a home, a shared connection:
   the relay goes by it), can cut the session, hold packets back, send a player away, and name another host. The players
   take for their host only one who has shown the invitation: if the relay names a stranger, they go on together without a
-  host - the time and the weather are no longer shared, and nobody new gets in - until it names one of them. To do without
-  a relay, *Host directly*.
+  host - the time and the weather are no longer shared, and nobody new gets in - until it names one of them. Who comes with
+  the invite meanwhile shows that stranger one proof to try secrets on, as in the last line of the table; who was coming in
+  when the host changed shows none: they are told that the session has ended, and may come again. To do without a relay,
+  *Host directly*.
 - **In a session of an older game**, joined with the short code, nothing is encrypted, as before. When its host leaves and
   the relay names this PC, it leaves too: this version hosts no session without an invite.
 - **Who finds the short code** gets nothing of the game, but the relay tells them how many players are in the room, their

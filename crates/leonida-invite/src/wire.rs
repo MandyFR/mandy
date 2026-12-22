@@ -16,7 +16,7 @@ pub const KIND: u8 = 0xA8;
 const SEALED_KIND: u8 = 0xA9;
 const SEALED_WHOLE: u8 = 0xAA;
 /// Leonida's mark, then the version of these packets; another version is not read.
-const MARK: [u8; 2] = [b'M', 2];
+const MARK: [u8; 2] = [b'M', 3];
 const HEAD: usize = 17;
 /// The start of the guest's half: which exchange an answer is for.
 pub(crate) const ECHO: usize = 8;

@@ -829,7 +829,7 @@ mod leonida_rx_tests {
         let secret = || leonida_invite::Secret::parse("4HTQ-XB7P").unwrap();
         rt.door = leonida_invite::Door::guest(secret(), b"K7M9P2", GUEST, Way::Relay(HOST), HOST);
         let mut ask =
-            [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 2, 1]].concat();
+            [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 3, 1]].concat();
         ask.extend([HOST.to_le_bytes(), GUEST.to_le_bytes()].concat());
         ask.extend([0; 64]);
         // (Answered there; asked in turn.)

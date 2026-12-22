@@ -20,6 +20,8 @@
 //!    just came from: somebody in between could else pass the question on, and the answer.
 //! 5. And with it every packet of the game is sealed (`crypto::Voice`): who has not got it reads
 //!    nothing, changes nothing and sends nothing in a player's name, whatever address they have.
+//! 6. All the players have that key. The host and a guest it let in use one of their own instead,
+//!    from their exchange: no other player is taken for the host, nor for a guest by it.
 //!
 //! Who listens gets nothing to try secrets on. Who answers in the host's place (somebody on the
 //! path, the relay) gets one proof they can try secrets on at home, at the slow derivation's
@@ -40,6 +42,6 @@ mod text;
 mod wire;
 
 pub use crypto::{ROUNDS, Secret};
-pub use door::{Door, News, Way, Why};
+pub use door::{ASKS, Door, News, Way, Why};
 pub use text::{Found, split, whole};
 pub use wire::{KIND, SEALING, is_ours, is_sealed, who_asks};

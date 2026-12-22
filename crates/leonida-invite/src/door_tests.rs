@@ -627,8 +627,8 @@ fn to_a_room_one_comes_by_its_relay() {
     assert_eq!(net.host_hears(Way::Relay(ANA), &knock).len(), 1);
 }
 
-/// All who are in have the same key. The number of one who is there stays theirs all the same,
-/// and so does their address.
+/// The number of a player who is there stays theirs, and so does their address, even for who has
+/// their key.
 #[test]
 fn nobody_takes_the_number_or_the_address_of_a_player_who_is_there() {
     let mut net = Net::direct();
@@ -642,13 +642,13 @@ fn nobody_takes_the_number_or_the_address_of_a_player_who_is_there() {
         let way = Way::Straight(addr(id));
         net.door(HOST).opens(way, &sealed, now).expect("heard");
     };
-    // He says to be her, with the key they have: from an address of his own, and from hers.
+    // He says to be her, with her key: from an address of his own, and from hers.
     let shows = |net: &mut Net, as_id: u32, way: Way| {
         let now = net.now_ms;
         let cookie = net.door(HOST).cookies.make(&way.bytes(), as_id, now);
         let epoch = net.door(if as_id == ANA { ANA } else { BOB }).epoch;
-        let room = net.door(BOB).room.as_ref().unwrap();
-        let proof = room.prove(as_id, HOST, &cookie, &epoch);
+        let key = net.door(as_id).key_with(HOST).unwrap();
+        let proof = key.prove(as_id, HOST, &cookie, &epoch);
         let say = Say::Here {
             cookie,
             proof,
@@ -691,6 +691,127 @@ fn nobody_takes_the_number_or_the_address_of_a_player_who_is_there() {
     net.run(THERE_MS);
     shows(&mut net, ANA, Way::Straight(beside));
     assert_eq!(net.door(HOST).at(beside), Some(ANA));
+}
+
+/// All the players have the session's key, and one may be at home with another, where the relay
+/// takes him for either. He is not taken for the host all the same, nor for a guest by the host.
+#[test]
+fn no_player_is_taken_for_the_host_nor_for_another_by_it() {
+    let mut net = Net::room();
+    net.enters(ANA, secret());
+    net.enters(BOB, secret());
+    net.run(3_000);
+    let far = Way::Straight(SocketAddr::new(addr(BOB).ip(), 9_999));
+    let says = |net: &mut Net, as_id: u32, to: u32| {
+        let now = net.now_ms;
+        let sealed = net.door(as_id).seals(to, b"MYCP\x03\x02 here").unwrap();
+        let heard = net.door(to).opens(Way::Relay(as_id), &sealed, now);
+        heard.expect("the player themselves");
+    };
+    // Everything a member can work out: a proof and a packet with the session's key.
+    let lies = |net: &mut Net, as_id: u32, to: u32| {
+        let (now, epoch) = (net.now_ms, net.door(as_id).epoch);
+        for way in [far, Way::Relay(as_id)] {
+            let cookie = net.door(to).cookies.make(&way.bytes(), as_id, now);
+            let room = net.door(BOB).room.as_ref().unwrap();
+            let proof = room.prove(as_id, to, &cookie, &epoch);
+            let mut sealed = crate::wire::to_seal(1 << 40, b"MYCP\x03\x02 lies");
+            let voice = room.of(as_id, &epoch).unwrap();
+            assert!(voice.seal(1 << 40, to, &mut sealed, SEALED_HEAD));
+            let say = Say::Here {
+                cookie,
+                proof,
+                epoch,
+            };
+            let here = Packet {
+                from: as_id,
+                to,
+                say,
+            };
+            net.door(to).hear(way, true, &here.encode(), now);
+            assert_eq!(net.door(to).opens(way, &sealed, now), None);
+            assert_eq!(net.door(to).whose(&sealed, true), None);
+        }
+    };
+    for (as_id, to) in [(HOST, ANA), (ANA, HOST)] {
+        // Just heard, by the relay; and for long not.
+        says(&mut net, as_id, to);
+        lies(&mut net, as_id, to);
+        net.run(2 * THERE_MS);
+        lies(&mut net, as_id, to);
+        assert!(net.door(to).members.iter().all(|m| m.at.is_empty()));
+        // The relay says that somebody with that number just came in.
+        let now = net.now_ms;
+        net.door(to).introduced(as_id, Some(addr(BOB).ip()), now);
+        lies(&mut net, as_id, to);
+        assert!(!net.door(to).knows(as_id), "{as_id}, by another");
+        // It was the player themselves.
+        net.run(1_100);
+        assert!(net.door(to).knows(as_id));
+        says(&mut net, as_id, to);
+    }
+    // Nor with the secret, in an exchange of his own in her name.
+    let now = net.now_ms;
+    net.door(HOST).introduced(ANA, Some(addr(BOB).ip()), now);
+    let ana = net.pcs.iter().position(|p| p.id == ANA).unwrap();
+    let hers = net.pcs.remove(ana);
+    net.pcs.push(Pc {
+        id: ANA,
+        at: addr(BOB),
+        door: Door::guest(secret(), CODE, ANA, Way::Relay(HOST), HOST).unwrap(),
+    });
+    net.run(4_000);
+    assert!(!net.door(HOST).knows(ANA) && !net.door(ANA).is_in());
+    net.pcs.pop();
+    net.pcs.push(hers);
+    net.run(6_000);
+    says(&mut net, ANA, HOST);
+}
+
+/// However many come and go in one session, who stays is still heard.
+#[test]
+fn who_stays_is_heard_after_many_came_and_went() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    for id in 100..200 {
+        let host = net.door(HOST);
+        host.shares(id, RoomKey::random().unwrap());
+        host.admit(id, Way::Straight(addr(id)), [0; EPOCH]);
+        host.gone(id);
+        assert!(host.pairs.len() <= EARS && host.ears.borrow().len() <= EARS);
+    }
+    let now = net.now_ms;
+    let state = b"MYCP\x03\x02 here";
+    let sealed = net.door(ANA).seals(HOST, state).unwrap();
+    let hers = Way::Straight(addr(ANA));
+    assert!(net.door(HOST).opens(hers, &sealed, now).is_some());
+    let sealed = net.door(HOST).seals(ANA, state).unwrap();
+    let host = Way::Straight(addr(HOST));
+    assert!(net.door(ANA).opens(host, &sealed, now).is_some());
+}
+
+/// Who is not in yet when the host leaves gives nothing to the next one the relay names: it may
+/// be anybody with the short code, and a proof is something to try secrets on.
+#[test]
+fn who_is_not_in_yet_proves_nothing_to_another_host() {
+    let mut net = Net::room();
+    net.lose = Box::new(|_| true);
+    net.enters(EVE, wrong());
+    net.enters(ANA, secret());
+    net.run(500);
+    net.pcs.remove(0);
+    net.lose = Box::new(|_| false);
+    net.said.clear();
+    for id in [EVE, ANA] {
+        net.door(id).gone(HOST);
+        net.door(id).host_is(EVE);
+    }
+    net.run(2_000);
+    assert!(net.door(EVE).hosts);
+    assert_eq!(net.door(ANA).take_news(), [News::Refused(Why::Over)]);
+    let to_her = net.said.iter().filter(|s| s.0 == ANA && s.1 == EVE);
+    assert_eq!(to_her.count(), 0);
 }
 
 /// What the players say to each other: read by the one it is for, once, and by nobody else.
@@ -783,7 +904,7 @@ fn what_was_sealed_before_a_cut_a_new_port_or_a_new_host_does_not_come_twice() {
         old.push(sealed);
         for sealed in &old {
             assert_eq!(net.door(BOB).opens(way, sealed, now), None);
-            assert_eq!(net.door(BOB).whose(sealed), None);
+            assert_eq!(net.door(BOB).whose(sealed, true), None);
         }
     };
     speaks(&mut net, hers);
@@ -797,8 +918,8 @@ fn what_was_sealed_before_a_cut_a_new_port_or_a_new_host_does_not_come_twice() {
     // Straight, from a port nobody knows: whose it is is seen, and they are asked.
     let port = SocketAddr::new(addr(ANA).ip(), 40_001);
     let sealed = net.door(ANA).seals(BOB, b"MYCP\x03\x02 six").unwrap();
-    assert_eq!(net.door(BOB).whose(&sealed), Some(ANA));
-    assert_eq!(net.door(HOST).whose(&sealed), None, "for him alone");
+    assert_eq!(net.door(BOB).whose(&sealed, true), Some(ANA));
+    assert_eq!(net.door(HOST).whose(&sealed, true), None, "for him alone");
     net.pcs.iter_mut().find(|p| p.id == ANA).unwrap().at = port;
     let now = net.now_ms;
     net.door(BOB).stranger(Way::Straight(port), ANA, now);
@@ -858,6 +979,30 @@ fn a_forged_question_from_the_hosts_address_ends_nothing() {
     assert!(net.door(ANA).is_in() && net.door(ANA).take_news().is_empty());
     let knocks = net.said.iter().filter(|s| s.0 == ANA && whats(&s.3) == 2);
     assert!((1..=7).contains(&knocks.count()));
+}
+
+/// The game reads 128 packets of each of its two sockets in an update: each may be answered, the
+/// last as the first, and there are no more answers than that.
+#[test]
+fn every_packet_of_an_update_may_be_answered() {
+    let mut net = Net::direct();
+    let knock = |from: u32| {
+        let say = Say::Open {
+            cookie: [0; COOKIE],
+            share: [1; SHARE],
+        };
+        Packet { from, to: 0, say }.encode()
+    };
+    for _ in 0..3 {
+        net.run(16);
+        for n in 1..256u32 {
+            let at = SocketAddr::from((Ipv4Addr::from(0x0A00_0000 + n), 1));
+            assert_eq!(net.host_hears(Way::Straight(at), &knock(EVE)).len(), 1);
+        }
+        let hers = Way::Straight(addr(ANA));
+        assert_eq!(net.host_hears(hers, &knock(ANA)).len(), 1, "the last read");
+        assert!(net.host_hears(hers, &knock(ANA)).is_empty());
+    }
 }
 
 /// Ten thousand strangers a second knock at the host's port, each from an address of their own.
@@ -1108,7 +1253,7 @@ fn hostile_packets_change_nothing() {
         if n % 5 == 0 && bytes.len() > 5 {
             bytes[5] = 0xA9 + (n % 2) as u8;
         }
-        assert!(door.opens(way, &bytes, now).is_none() && door.whose(&bytes).is_none());
+        assert!(door.opens(way, &bytes, now).is_none() && door.whose(&bytes, n % 2 == 0).is_none());
         if n % 50 == 0 {
             door.step(now);
             door.take_out();
