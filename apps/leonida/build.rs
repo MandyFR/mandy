@@ -18,6 +18,8 @@
 //! only on a committed triangle hit) is also compiled with it defined 0 into
 //! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
 //! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`.
+//! A compiled file of an older source, or of a variant its source no longer
+//! has, is taken out of the folder, which a release is made of.
 //!
 //! A retired replacement's source (`crates/leonida-gpu/src/retired_shaders.rs`,
 //! which the loader shares) is kept but not compiled. The folder also gets
@@ -84,7 +86,7 @@ fn source_commit() {
 
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
-use shader_sources::source_files;
+use shader_sources::{prune, source_files};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -297,6 +299,8 @@ fn replacements() {
     }
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    // Every file of a replacement this build makes, made again now or not.
+    let mut made: Vec<PathBuf> = Vec::new();
     let in_place = files.iter().map(|p| (p, &sources, &out));
     for (path, sources, out) in in_place.chain(raw_files.iter().map(|p| (p, &raw_sources, &raw_out))) {
         let (Some(name), Some(kind)) =
@@ -334,6 +338,7 @@ fn replacements() {
             {
                 failed.push(format!("{}: {e}", to.display()));
             }
+            made.push(to);
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -357,6 +362,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag, unguarded) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            made.push(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
@@ -388,6 +394,20 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    let is_ours = |file: &str| {
+        file.rsplit_once('.').is_some_and(|(name, kind)| {
+            let kinds = ["dxil", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"];
+            kinds.contains(&kind) && profile(name).is_some()
+        })
+    };
+    match prune(&out, &made, &is_ours) {
+        Ok(gone) => {
+            for path in gone {
+                println!("cargo:warning={}: no source makes it any more, taken out", path.display());
+            }
+        }
+        Err(e) => failed.push(e),
     }
     let mark = out.join(ATLAS_MARK);
     let said = "the local shadow atlas: round(63 sqrt(v)) << 2 | min(class, 3)\n";

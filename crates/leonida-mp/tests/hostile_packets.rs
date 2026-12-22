@@ -243,7 +243,7 @@ fn check_myrl(m: &RelayMessage) {
             assert_line("name", n, MAX_RELAY_NAME_BYTES);
         }
         RelayMessage::RoomJoined { peers, .. } => {
-            assert!(peers.len() <= usize::from(MAX_LOBBY_PLAYERS));
+            assert!(peers.len() <= MAX_LISTED_PEERS);
             for p in peers {
                 assert_line("peer", &p.name, MAX_RELAY_NAME_BYTES);
                 if let Some(sa) = p.public_addr.to_peer_socket_addr() {

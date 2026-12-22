@@ -17328,7 +17328,7 @@ fn finish_ped_spawn_now(
         }
         // Wave 5 (`#ticket-0001` `@goodsmarts`): CRITICAL — NEVER pre-write `[new_pc + 0x2b]` (`bit 1`)
         // BEFORE `ChangePlayerPed`! `0x01dd5fa0` (`SetIsPlayerPed`) compares `old_bit1` vs `new_bit1`
-        // (`cmp r15b, bpl; je 0x1dd606f`) and SKIPS player locomotion/input/phone/weapon-wheel/picker
+        // and SKIPS player locomotion/input/phone/weapon-wheel/picker
         // activation whenever `bit 1` was already set prior to `ChangePlayerPed`! All protagonist handle
         // & component rebinding runs strictly AFTER `ChangePlayerPed` succeeds via
         // `rebind_protag_identity_after_swap` + `rebind_ped_to_persistent_story_inv`.
@@ -30834,7 +30834,7 @@ fn populate_coop_veh_params_3d(
         return false;
     }
     params.0[model_off..model_off + 4].copy_from_slice(&model_id.to_le_bytes());
-    // `movabs rdx, 0x500000004; mov [rsi+0x634], rdx`: POPTYPE_MISSION (4) at +0x634, mode (5) at +0x638!
+    // As the title's own creation does: POPTYPE_MISSION (4) at +0x634, mode (5) at +0x638!
     params.0[pop_off..pop_off + 4].copy_from_slice(&4u32.to_le_bytes());
     params.0[pop_off + 4..pop_off + 8].copy_from_slice(&5u32.to_le_bytes());
     let (right, fwd, up) = build_basis_from_yaw_pitch_roll(heading_deg, pitch_deg, roll_deg);
