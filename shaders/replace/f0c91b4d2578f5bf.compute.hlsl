@@ -507,7 +507,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint gbufType = gbMetaY & 7u;
         bool isType2 = (gbufType == 2u);
 
-        float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
+        // The console code squares first: x^2 * (2 - x^2).
+        float3 specSq  = gbSpec.xyz * gbSpec.xyz;
+        float3 baseAlb = specSq * (2.0f - specSq);
         float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
         // Eyes and cars can blend before lobe selection. Otherwise a dry

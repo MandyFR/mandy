@@ -2299,6 +2299,20 @@ mod tests {
         }
     }
 
+    /// The G-buffer's specular colour is stored so that `x^2 * (2 - x^2)` gives it back: the
+    /// material masks and ray reconstruction's guides (`crate::rr`) read the same texture.
+    #[test]
+    fn the_material_masks_decode_the_specular_colour_as_the_title_does() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let masks = std::fs::read_to_string(dir.join("../../shaders/replace/f0c91b4d2578f5bf.compute.hlsl")).unwrap();
+        for line in ["float3 specSq  = gbSpec.xyz * gbSpec.xyz;", "float3 baseAlb = specSq * (2.0f - specSq);"] {
+            assert_eq!(masks.matches(line).count(), 1, "{line}");
+        }
+        assert!(!masks.contains("(2.0f - gbSpec"), "the colour is not squared first");
+        let guides = std::fs::read_to_string(dir.join("src/rr/decode.rs")).unwrap();
+        assert!(guides.contains("float3 f0 = e2 * (2.0 - e2);"));
+    }
+
     /// `LEONIDA_HLSL_COMMITTED_GUARD`: on unset and on any value but the off ones.
     #[test]
     fn the_committed_guard_switch_is_on_unless_turned_off() {
