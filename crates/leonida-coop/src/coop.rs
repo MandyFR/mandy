@@ -7515,6 +7515,19 @@ pub fn report_local_gunshot(
     send_raw_to_all_locked(&rt, &evt.encode())
 }
 
+/// Leonida: whether a player is at the wheel of `veh`, as this PC has it; `None` when that cannot be asked now.
+pub fn drives(peer_id: u32, veh: u64) -> Option<bool> {
+    let rt = COOP_RUNTIME.try_lock().ok()?;
+    Some(rt.peers.iter().any(|p| {
+        p.peer_id == peer_id
+            && p.spawned_veh_ptr == veh
+            && p.in_vehicle
+            && p.seat_idx <= 0
+            && p.ride_host_peer_id == 0
+            && (p.action_flags & ACT_DEAD) == 0
+    }))
+}
+
 /// Leonida: how far behind a player their character is drawn here, in ms.
 pub fn drawn_behind_ms(peer_id: u32) -> u32 {
     let Ok(rt) = COOP_RUNTIME.try_lock() else {
