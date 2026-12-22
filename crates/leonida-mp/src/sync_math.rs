@@ -27,6 +27,15 @@ pub const MIN_ADAPTIVE_INTERP_DELAY_MS: f32 = 60.0;
 /// one-way RTT so playout delay tracks `1.5 * tx_interval_ms + 2.5 * jitter_ms` without double-counting RTT!
 pub const MAX_ADAPTIVE_INTERP_DELAY_MS: f32 = 180.0;
 
+/// The most a remote player is shown late, for how often their game sends: 140 ms, but 180 ms
+/// ([`MAX_ADAPTIVE_INTERP_DELAY_MS`]) for one that sends less than about 22 times a second. At 17
+/// frames a second three sends are 176 ms: with less, their moves would be guessed past the last one
+/// received and corrected at the next.
+#[inline]
+pub fn playout_ceiling_ms(observed_tx_ms: f32) -> u32 {
+    if observed_tx_ms > 45.0 { MAX_ADAPTIVE_INTERP_DELAY_MS as u32 } else { 140 }
+}
+
 /// Baseline 30 Hz state transmit interval (`33.3 ms`) used in `AdaptiveJitterEstimator`.
 pub const DEFAULT_TX_INTERVAL_MS: f32 = 33.3;
 
@@ -820,17 +829,17 @@ impl<const N: usize> SnapshotJitterBuffer<N> {
                 }
                 return CorrectionMode::VelocityBlend(pull);
             }
-            // Gently critically-damped spring-damper velocity convergence (omega = 3.6 rad/s, zeta = 1.0)
-            // prevents 30-60 Hz velocity ringing when remote vehicle physics substeps lag by 1 frame.
-            let omega = 3.6f32;
+            // Tighter critically-damped spring-damper velocity convergence (omega = 5.2 rad/s, zeta = 1.0)
+            // keeps remote vehicles closer without waiting for a hard snap.
+            let omega = 5.2f32;
             let vel_err = vec3_sub(target.vel, current_vel);
             let spring_acc =
                 vec3_add(vec3_scale(delta, omega * omega), vec3_scale(vel_err, 2.0 * omega));
             let mut blended = vec3_add(current_vel, vec3_scale(spring_acc, dt));
-            // Anchor cleanly to target velocity + mild proportional pull (2.5 s^-1) so cruise speeds stay silky smooth.
+            // Anchor cleanly to target velocity + stronger proportional pull (4.0 s^-1) so cruise stays tight.
             blended = vec3_add(
-                vec3_scale(blended, 0.50),
-                vec3_scale(vec3_add(target.vel, vec3_scale(delta, 2.5)), 0.50),
+                vec3_scale(blended, 0.42),
+                vec3_scale(vec3_add(target.vel, vec3_scale(delta, 4.0)), 0.58),
             );
             let max_speed = target_spd + 10.0;
             let spd = vec3_len(blended);
@@ -965,11 +974,11 @@ pub fn update_stationary_ped_settle(
     }
 }
 
-/// Wave 10 distance-tiered `PKT_STATE` transmit pacing interval (ms) per remote peer:
+/// Distance-tiered `PKT_STATE` transmit pacing interval (ms) per remote peer:
 /// - `< 35 m`: `25 ms` (`40 Hz`) for razor-sharp close-quarters combat & tandem driving
 /// - `35..=150 m`: `33 ms` (`30 Hz`) for mid-range visibility
-/// - `150..=260 m`: `66 ms` (`15 Hz`) near bubble edge
-/// - `> 260 m`: `250 ms` (`4 Hz`) out-of-bubble compass/map tracking (-87% bandwidth!)
+/// - `150..=260 m`: `50 ms` (`20 Hz`) near bubble edge (was 15 Hz — too sparse for highway passes)
+/// - `> 260 m`: `125 ms` (`8 Hz`) out-of-bubble compass/map tracking
 #[inline]
 pub fn distance_tiered_tx_interval_ms(dist_m: f32) -> u64 {
     if !dist_m.is_finite() || dist_m < 0.0 {
@@ -979,9 +988,9 @@ pub fn distance_tiered_tx_interval_ms(dist_m: f32) -> u64 {
     } else if dist_m <= 150.0 {
         33
     } else if dist_m <= 260.0 {
-        66
+        50
     } else {
-        250
+        125
     }
 }
 

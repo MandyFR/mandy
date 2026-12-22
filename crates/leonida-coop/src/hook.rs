@@ -36860,7 +36860,7 @@ pub(crate) fn should_apply_velocity_blend_pose_snap_guarded(
 /// via proportional velocity between snaps unless `drift > 6.0 m` or `ticks_since_snap >= 15`.
 #[inline]
 pub(crate) fn should_apply_smooth_lerp_pose_snap(drift_sq: f32, ticks_since_snap: u64) -> bool {
-    const LARGE_LERP_DRIFT_SQ_M: f32 = 6.0 * 6.0;
+    const LARGE_LERP_DRIFT_SQ_M: f32 = 4.0 * 4.0;
     const SNAP_COOLDOWN_TICKS: u64 = 15;
     !drift_sq.is_finite()
         || drift_sq > LARGE_LERP_DRIFT_SQ_M
@@ -37137,7 +37137,7 @@ fn move_coop_vehicle_with_correction(
                         is_local_passenger,
                     )
                 } else if is_local_passenger {
-                    let severe_drift = 8.0f32.max(speed_mps * 0.25);
+                    let severe_drift = 6.0f32.max(speed_mps * 0.20);
                     !drift_sq.is_finite()
                         || drift_sq > severe_drift * severe_drift
                         || (ang_err_rad > 1.35 && ticks_since_snap >= 20)
@@ -37235,7 +37235,7 @@ fn move_coop_vehicle_with_correction(
                 .and_then(|v| v.iter().find(|&&(p, _)| p == veh_ptr).map(|&(_, t)| now_tick.saturating_sub(t)))
                 .unwrap_or(u64::MAX);
             let want_lerp_snap = if is_local_passenger {
-                let severe_drift = 8.0f32.max(speed_mps * 0.25);
+                let severe_drift = 6.0f32.max(speed_mps * 0.20);
                 !drift_sq.is_finite()
                     || drift_sq > severe_drift * severe_drift
                     || (ang_err_rad > 1.35 && ticks_since_snap >= 20)
@@ -39675,11 +39675,11 @@ fn drive_coop_peer_ped_locomotion(
             [-rad.sin(), rad.cos()]
         };
         let lead_dist = if aim_while_moving {
-            (horiz_speed * 0.45).clamp(0.6, 1.5)
+            (horiz_speed * 0.35).clamp(0.5, 1.2)
         } else if sprinting {
-            (horiz_speed * 1.85).clamp(6.0, 14.0)
+            (horiz_speed * 0.85).clamp(2.2, 5.0)
         } else {
-            (horiz_speed * 1.40).clamp(3.0, 9.0)
+            (horiz_speed * 0.70).clamp(1.2, 3.0)
         };
         let lead_pos = [
             target_pos[0] + vel_dir[0] * lead_dist,
@@ -39701,11 +39701,12 @@ fn drive_coop_peer_ped_locomotion(
                 let elapsed_ms = now_inst.saturating_duration_since(entry.last_dispatch).as_millis() as u64;
                 let dir_dot = (entry.last_vel_dir[0] * vel_dir[0] + entry.last_vel_dir[1] * vel_dir[1])
                     .clamp(-1.0, 1.0);
-                let gait_changed = entry.last_blend_tier != eff_tier && elapsed_ms >= if aim_while_moving { 100 } else { 220 };
-                let sharp_turn = dir_dot < 0.82 && elapsed_ms >= 300;
-                let near_goal = ped_to_goal_d2 < 2.5 * 2.5 && elapsed_ms >= 250;
-                let periodic_refresh = elapsed_ms >= if aim_while_moving { 200 } else { 2500 };
-                if !entry.was_moving || gait_changed || sharp_turn || near_goal || periodic_refresh {
+                let gait_changed = entry.last_blend_tier != eff_tier && elapsed_ms >= if aim_while_moving { 80 } else { 140 };
+                let sharp_turn = dir_dot < 0.90 && elapsed_ms >= 160;
+                let near_goal = ped_to_goal_d2 < 1.4 * 1.4 && elapsed_ms >= 180;
+                let periodic_refresh = elapsed_ms >= if aim_while_moving { 160 } else { 450 };
+                let cross_track = horiz_dist > 1.05 && elapsed_ms >= 180;
+                if !entry.was_moving || gait_changed || sharp_turn || near_goal || periodic_refresh || cross_track {
                     tier_changed = entry.last_blend_tier != eff_tier;
                     entry.goal_pos = lead_pos;
                     entry.last_dispatch = now_inst;
@@ -39802,7 +39803,7 @@ fn drive_coop_peer_ped_locomotion(
         // through genuine native footstep root motion (zero physics-velocity stomps!). When drift
         // exceeds `2.5 m`, apply smooth `dt_s`-scaled per-tick position convergence (no `tick % 6`
         // jerky steps!) so running/sprinting peers glide seamlessly.
-        if dist > 2.5
+        if dist > 1.05
             && let Some(raw_nudge) = eval_coop_ped_walk_nudge_pos(cur_pos, target_pos, dt_s, dist)
             && let Some(vtable) = trainer::safe_read::<u64>(ped_ptr as usize)
             && vtable > 0x10000
@@ -40102,7 +40103,7 @@ fn drive_world_sync_npc_locomotion(
     let dz_abs = (cur_pos[2] - target_pos[2]).abs();
     let dist_xy = dx.hypot(dy);
     let dist = (dx * dx + dy * dy + dz_abs * dz_abs).sqrt();
-    if !dist.is_finite() || !dz_abs.is_finite() || dist > 12.0 || dz_abs > 2.5 {
+    if !dist.is_finite() || !dz_abs.is_finite() || dist > 6.5 || dz_abs > 2.5 {
         let (right, fwd_v, _) = build_basis_from_yaw_pitch_roll(target_heading, 0.0, 0.0);
         let _ = teleport_entity_native(base, rvas, ped_ptr, target_pos, Some((right, fwd_v)), false);
         if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock() {
@@ -57236,7 +57237,7 @@ pub(crate) fn classify_coop_ped_locomotion_hysteresis(
     dz_abs: f32,
     was_moving: bool,
 ) -> u8 {
-    if !dist.is_finite() || !dz_abs.is_finite() || dist > 12.0 || dz_abs > 2.5 {
+    if !dist.is_finite() || !dz_abs.is_finite() || dist > 6.5 || dz_abs > 2.5 {
         return 2;
     }
     if desired_blend > 0.05 {
@@ -57357,12 +57358,12 @@ pub(crate) fn should_hard_snap_veh_with_pd_ang_vel_ex(
         0.0
     };
     if is_local_passenger {
-        let severe_drift = 8.0f32.max(spd * 0.25);
+        let severe_drift = 6.0f32.max(spd * 0.20);
         return drift_sq > severe_drift * severe_drift
-            || (ang_err_rad > 1.35 && ticks_since_snap >= 20);
+            || (ang_err_rad > 1.20 && ticks_since_snap >= 16);
     }
-    let large_drift = (1.8 + spd * 0.06).clamp(1.8, 6.0);
-    let small_drift = (0.90 + spd * 0.03).clamp(0.90, 3.0);
+    let large_drift = (1.35 + spd * 0.05).clamp(1.35, 4.5);
+    let small_drift = (0.70 + spd * 0.025).clamp(0.70, 2.4);
     drift_sq > large_drift * large_drift
         || (ang_err_rad > 1.05 && ticks_since_snap >= 12)
         || (drift_sq > small_drift * small_drift && ticks_since_snap >= 15)
@@ -57380,7 +57381,7 @@ pub(crate) fn eval_coop_ped_walk_nudge_pos(
 ) -> Option<[f32; 3]> {
     if !dist.is_finite()
         || dist <= 0.14
-        || dist > 12.0
+        || dist > 6.5
         || !cur_pos.iter().all(|c| c.is_finite())
         || !target_pos.iter().all(|c| c.is_finite())
     {

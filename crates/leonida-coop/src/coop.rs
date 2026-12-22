@@ -9973,11 +9973,11 @@ fn submit_host_world_sync_inner(
     // Adaptive proximity sync cadence under high RTT so WAN tunnels never queue-bloat.
     let rtt_ms = rt.last_rtt_ms.unwrap_or(0);
     let min_interval_ms = if rtt_ms >= 150 {
-        150
+        120
     } else if rtt_ms >= 80 {
-        125
-    } else {
         95
+    } else {
+        70
     };
     if let Some(prev) = rt.last_world_sync_tx
         && now.duration_since(prev) < Duration::from_millis(min_interval_ms)
@@ -21983,16 +21983,17 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         // 10 ms LAN friend and a 150 ms WAN friend NEVER cross-pollute each other's playout delay!
         let peer_jit_ms = peer.net_jitter.jitter_ms();
         let peer_base_delay_ms = peer.net_jitter.interp_delay_u32();
+        let ceiling_ms = menyoo_mp_proto::playout_ceiling_ms(peer.observed_tx_ms);
         let peer_delay_ms = if peer.direct_verified
             && peer.observed_tx_ms <= 22.0
             && peer_jit_ms < 6.0
         {
             ((peer.observed_tx_ms * 1.9 + peer_jit_ms * 2.5).round() as u32)
-                .clamp(60, peer_base_delay_ms.min(adaptive_delay_ms).clamp(60, 180))
+                .clamp(60, peer_base_delay_ms.min(adaptive_delay_ms).clamp(60, ceiling_ms))
         } else if peer.direct_verified {
-            peer_base_delay_ms.clamp(60, 180)
+            peer_base_delay_ms.clamp(60, ceiling_ms)
         } else {
-            peer_base_delay_ms.max(adaptive_delay_ms).clamp(60, 180)
+            peer_base_delay_ms.max(adaptive_delay_ms).clamp(60, ceiling_ms)
         };
         peer.ped_jitter.set_playout_delay_ms(peer_delay_ms);
         peer.veh_jitter.set_playout_delay_ms(peer_delay_ms);
@@ -22116,9 +22117,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     // `v4.1.5` (P0-1) velocity-predicted lockstep Hermite on-foot: scale smoothly with
                     // `spd * dt` so sprinting / jumping / falling stays in exact Hermite lockstep!
                     let ped_lockstep_thresh = (spd * dt * 1.6 + 0.45).clamp(0.45, 2.5);
-                    peer.interp_pos = if !ped_extrap_recovering && drift <= ped_lockstep_thresh {
+                    peer.interp_pos = if !ped_extrap_recovering && drift <= ped_lockstep_thresh.max(1.8) {
                         ep.pos
                     } else {
+                        // One light follow toward the already-interpolated pose; hook.rs locomotion
+                        // owns the remaining on-foot convergence so we do not spring twice.
                         spring_converge_pos(
                             peer.interp_pos,
                             ep.pos,
@@ -27937,8 +27940,8 @@ mod tests {
         // 2. Distance-tiered TX intervals match Wave 10 budget (40 / 30 / 15 / 4 Hz).
         assert_eq!(distance_tiered_tx_interval_ms(12.0), 25);
         assert_eq!(distance_tiered_tx_interval_ms(95.0), 33);
-        assert_eq!(distance_tiered_tx_interval_ms(210.0), 66);
-        assert_eq!(distance_tiered_tx_interval_ms(400.0), 250);
+        assert_eq!(distance_tiered_tx_interval_ms(210.0), 50);
+        assert_eq!(distance_tiered_tx_interval_ms(400.0), 125);
 
         // 3. `start_host_session_smart_async` against a live loopback relay creates a room cleanly
         //    with always-on LAN v2 beacon socket + `"Online Co-Op"` toast + `status().session_mode`!
