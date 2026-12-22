@@ -2,7 +2,7 @@
 //! function here is a closure over one mod (its index, its folder), so what a
 //! mod does is its own: its handlers, its drawing, its pages, its held keys.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
@@ -391,6 +391,7 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
 
     // Overlay.
     let s = shared.clone();
+    let told = Cell::new(false);
     t.set(
         "text",
         lua.create_function(
@@ -398,7 +399,14 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
                 let (mut size, mut colour_v) = (DEFAULT_SIZE as f64, Value::Nil);
                 let mut how = None;
                 if let Some(o) = opts {
-                    how = set(&o)?;
+                    // A text took any option in silence before it had these: a mod written then is drawn as it was.
+                    match set(&o) {
+                        Ok(asked) => how = asked,
+                        Err(e) if !told.replace(true) => {
+                            s.borrow().log(idx, &format!("leonida.text: {e}: drawn without it (said once)"));
+                        }
+                        Err(_) => {}
+                    }
                     if let Some(v) = o.get::<Option<f64>>("size")? {
                         size = v;
                     }

@@ -83,12 +83,14 @@ at the start of each pass: draw again each frame (in a `frame` handler) for what
 `{r, g, b[, a]}` or `{r=, g=, b=, a=}` (0 to 255), a string `"#RRGGBB"` or `"#RRGGBBAA"`, or an integer (`0xRRGGBB`, or
 `0xRRGGBBAA` when it is above 24 bits); the default is white for text and translucent black for a rectangle. At most
 1024 commands and 65,536 points of shapes, 300 characters a text, text 6 to 200 px; shapes that would take some tenths
-of a second to paint (very wide strokes of many points, large blurs by the dozen) are left out. The system's own fonts draw it (Segoe UI on Windows).
+of a second to paint (very wide strokes of many points, large blurs by the dozen) are left out. The system's own fonts
+draw the texts (Segoe UI on Windows).
 
 - A text's options: `font` is `body` (the default), `bold`, `mono`, `light` (thin, for large figures) or `digital` (thin,
   the shapes of a road sign's); `align` is `left`, `center` or `right`, the part of it that is at `x`; `base` is `top`,
   `line` (what the letters stand on) or `middle` (of a figure), the part that is at `y`; `even` gives every figure the
-  width of a 0, so that a number that changes does not move.
+  width of a 0, so that a number that changes does not move. With another value for one of these four, the text is drawn
+  without them and the log says why, once.
 - Lines, arcs, discs and paths have smooth edges. A `cap` is `butt` (the default) or `round`; joins are round. `blur`
   spreads the shape as a canvas's `shadowBlur` does (64 at most): a shadow, a glow.
 - `path` reads SVG's letters M L H V C S Q T Z and their small ones, not A; 8192 characters and points at most. It is

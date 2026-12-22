@@ -849,12 +849,30 @@ fn a_shape_that_cannot_be_read_is_a_mod_error() {
         "leonida.path('M0 0h1', {stroke = {conic = {0, 0, 1}}})",
         "leonida.line(0, 0, 1, 1, 1, 0, {cap = 'pointed'})",
         "leonida.line(0, 0)",
-        "leonida.text(0, 0, 'a', {font = 'gothic'})",
-        "leonida.text(0, 0, 'a', {align = 'up'})",
     ] {
         let (_d, _fake, rt) = rig(&[("a", bad)]);
         assert!(matches!(status(&rt, "a"), Status::Failed(_)), "{bad}");
     }
+}
+
+#[test]
+fn a_mod_written_before_a_text_had_a_font_draws_what_it_drew() {
+    let code = r##"
+        leonida.on("frame", function()
+            leonida.text(1, 2, "a", {size = 30, color = "#FF8000", font = 4})
+            leonida.text(1, 2, "a", {size = 30, color = "#FF8000", align = true, base = "up"})
+            leonida.text(1, 2, "a", {size = 30, color = "#FF8000", shadow = 1})
+        end)
+    "##;
+    let (_d, fake, mut rt) = rig(&[("a", code)]);
+    pass(&mut rt, 1);
+    pass(&mut rt, 2);
+    assert_eq!(status(&rt, "a"), Status::Running, "{:?}", fake.logs());
+    let plain = Cmd::Text { x: 1.0, y: 2.0, text: "a".into(), size: 30.0, colour: [255, 128, 0, 255] };
+    assert_eq!(fake.overlay.borrow().last().unwrap(), &vec![plain; 3]);
+    // Why is said, once.
+    let told = fake.of("a");
+    assert!(told.len() == 1 && told[0].contains("no font `4`"), "{told:?}");
 }
 
 #[test]
