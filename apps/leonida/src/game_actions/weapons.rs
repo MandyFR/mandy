@@ -33,6 +33,7 @@ const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
 /// The title drops only the weapon in hand, and takes its time to bring it there.
 struct Swap {
     wanted: u32,
+    rounds: u32,
     /// Those that may go, in order, and the one in hand now.
     others: Vec<u32>,
     /// What comes next, and at which of the title's updates.
@@ -77,17 +78,26 @@ fn in_its_place(wanted: u32, carried: &[u32]) -> Vec<u32> {
 
 /// The weapons of the menu's list the player carries.
 unsafe fn carried(game: &Game) -> Result<Vec<u32>, String> {
-    // SAFETY: forwarded from this function's contract.
-    let [p0, p1] = unsafe { game.player_ref() }?;
     let mut out = Vec::new();
     for weapon in leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all) {
-        // SAFETY: the ped, a hash, an int and a BOOL.
-        let has = unsafe { game.native(HAS_PED_GOT_WEAPON, &[p0, p1, u64::from(weapon.hash), 0, 0]) }?;
-        if has[0] & 0xFF != 0 {
+        // SAFETY: forwarded from this function's contract.
+        if unsafe { carries(game, weapon.hash) }? {
             out.push(weapon.hash);
         }
     }
     Ok(out)
+}
+
+/// Whether the player carries this weapon, in the hand or not.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn carries(game: &Game, weapon: u32) -> Result<bool, String> {
+    // SAFETY: forwarded from this function's contract.
+    let [p0, p1] = unsafe { game.player_ref() }?;
+    // SAFETY: the ped, a hash, an int and a BOOL.
+    let has = unsafe { game.native(HAS_PED_GOT_WEAPON, &[p0, p1, u64::from(weapon), 0, 0]) }?;
+    Ok(has[0] & 0xFF != 0)
 }
 
 /// Whether a swap has a step to take at this update.
@@ -114,7 +124,7 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
             unsafe { game.on_player(MAKE_PED_DROP_WEAPON, &[1, 0, 0, 0]) }.err().map(Err)
         }
         // SAFETY: forwarded from this function's contract.
-        Next::Give => match unsafe { give(game, &[now.wanted]) } {
+        Next::Give => match unsafe { give(game, &[now.wanted], now.rounds) } {
             Ok((1, _)) => Some(Ok(())),
             Ok(_) => {
                 now.others.remove(0);
@@ -181,7 +191,8 @@ const REQUEST_AMMO: usize = 0x74;
 const REQUEST_SLOT: usize = 0x78;
 const FROM_PICKUP: u32 = 0xBC93_F7C8;
 const ANY_SLOT: u32 = 0xA121_2100;
-const AMMO: u32 = 9999;
+/// The rounds the menu gives with a weapon.
+pub(super) const AMMO: u32 = 9999;
 
 /// A block handed to the title, aligned as its own structures are.
 #[repr(C, align(16))]
@@ -222,22 +233,22 @@ fn weapons_of(all: &[u8], count: usize) -> Vec<u32> {
 pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
     let items = weapon_items(game.base)?;
     // SAFETY: forwarded from this function's contract.
-    let (given, full) = unsafe { give(game, &items) }?;
+    let (given, full) = unsafe { give(game, &items, AMMO) }?;
     let all = items.len();
     Ok(format!("{given} of {all} weapons given ({full} not taken: carried, or that kind full)"))
 }
 
-/// Gives the player one weapon, with ammunition.
+/// Gives the player one weapon, with so many rounds.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-pub(super) unsafe fn give_one(game: &Game, hash: u32) -> Result<String, String> {
+pub(super) unsafe fn give_one(game: &Game, hash: u32, rounds: u32) -> Result<String, String> {
     if !weapon_items(game.base)?.contains(&hash) {
         leonida_menu::knobs::tell("The game does not have this weapon.", true);
         return Err(format!("weapon {hash:08x} is not in the registry"));
     }
     // SAFETY: forwarded from this function's contract.
-    let (given, full) = unsafe { give(game, &[hash]) }?;
+    let (given, full) = unsafe { give(game, &[hash], rounds) }?;
     if given == 0 {
         // SAFETY: as above.
         let carried = unsafe { carried(game) }?;
@@ -253,17 +264,17 @@ pub(super) unsafe fn give_one(game: &Game, hash: u32) -> Result<String, String> 
             return Ok(format!("weapon {hash:08x}: no change of weapons in a vehicle"));
         }
         *SWAP.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Swap { wanted: hash, others, next: Next::Equip, at: 0 });
+            Some(Swap { wanted: hash, rounds, others, next: Next::Equip, at: 0 });
         return Ok(format!("weapon {hash:08x}: its place is taken, making room"));
     }
     Ok(format!("weapon {hash:08x}: {given} given, {full} not taken"))
 }
 
-/// Gives `items` one after the other: how many were added, and how many the inventory did not take.
+/// Gives `items` one after the other, each with `rounds`: how many were added, and how many the inventory did not take.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
+unsafe fn give(game: &Game, items: &[u32], rounds: u32) -> Result<(usize, usize), String> {
     if !super::effects::known_build(game) {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
     }
@@ -321,7 +332,7 @@ unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
             for (at, value) in [
                 (REQUEST_WEAPON, *hash),
                 (REQUEST_SOURCE, FROM_PICKUP),
-                (REQUEST_AMMO, AMMO),
+                (REQUEST_AMMO, rounds),
                 (REQUEST_SLOT, ANY_SLOT),
             ] {
                 request.0[at..at + 4].copy_from_slice(&value.to_le_bytes());

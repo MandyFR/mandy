@@ -16,6 +16,8 @@ mod player;
 mod race;
 #[path = "test_player/self_test.rs"]
 mod self_test;
+#[path = "test_player/share.rs"]
+mod share;
 #[path = "test_player/sim_host.rs"]
 mod sim_host;
 
@@ -42,6 +44,8 @@ Faux joueur de test pour le multijoueur.
   --name NOM          nom affiché, 12 octets au plus (Testeur)
   --seconds N         durée avant de partir (60)
   --players N         nombre de faux joueurs en même temps, 1 à 7 (1)
+  --objet 0xCLE       modèle de l'objet du scénario objets, par sa clé de 64 bits ; sans elle, celui
+                      du premier objet que l'hôte partage
   --scenario NOM      marche     marche puis court en cercle à 4 m de l'hôte (par défaut)
                       visee      vise et tire en l'air
                       vehicule   monte en voiture, tourne à 12 m, redescend
@@ -52,6 +56,11 @@ Faux joueur de test pour le multijoueur.
                       hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
                                  3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
                                  un tour de 19 s, recommencé
+                      objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
+                                 l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
+                      cadeau     propose une arme à l'hôte jusqu'à sa réponse, puis de l'argent
+                      hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
+                                 trop, trop loin, trop souvent, faux modèles, paquets abîmés
                       chat       envoie un message
                       muet       rejoint l'hôte puis n'envoie plus rien
                       coupure    disparaît à la fin sans prévenir
@@ -68,6 +77,9 @@ pub enum Scenario {
     Fly,
     Race,
     Heights,
+    Things,
+    Gift,
+    HostileShare,
     Chat,
     Mute,
     Vanish,
@@ -82,6 +94,9 @@ impl Scenario {
             "helico" => Self::Fly,
             "course" => Self::Race,
             "hauteur" => Self::Heights,
+            "objets" => Self::Things,
+            "cadeau" => Self::Gift,
+            "hostile-partage" => Self::HostileShare,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
             "coupure" => Self::Vanish,
@@ -102,6 +117,8 @@ pub struct Config {
     pub seconds: u64,
     pub players: usize,
     pub scenario: Scenario,
+    /// The model of the object of [`Scenario::Things`].
+    pub object: Option<u64>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -140,6 +157,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut seconds = 60;
     let mut players = 1;
     let mut scenario = Scenario::Walk;
+    let mut object = None;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -169,6 +187,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                     .filter(|n| (1..=MAX_PLAYERS).contains(n))
                     .ok_or("--players : un nombre de 1 à 7")?;
             }
+            "--objet" => {
+                let v = value()?;
+                let key = v.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok());
+                object = Some(key.ok_or_else(|| format!("--objet : {v} n'est pas une clé 0x..."))?);
+            }
             "--scenario" => {
                 let v = value()?;
                 scenario = Scenario::parse(&v).ok_or_else(|| format!("scénario inconnu : {v}"))?;
@@ -183,6 +206,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         seconds,
         players,
         scenario,
+        object,
     }))
 }
 
@@ -350,6 +374,11 @@ mod tests {
         assert_eq!(Scenario::parse("helico"), Some(Scenario::Fly));
         assert_eq!(Scenario::parse("course"), Some(Scenario::Race));
         assert_eq!(Scenario::parse("hauteur"), Some(Scenario::Heights));
+        assert_eq!(Scenario::parse("hostile-partage"), Some(Scenario::HostileShare));
+        let Ok(Command::Join(c)) = parse("--to 127.0.0.1 --scenario objets --objet 0xAB") else {
+            panic!("an object by its key must be read");
+        };
+        assert_eq!((c.scenario, c.object), (Scenario::Things, Some(0xAB)));
         for no in [
             "",
             "--name Bob",
@@ -358,6 +387,7 @@ mod tests {
             "--to 127.0.0.1 --players 0",
             "--to 127.0.0.1 --seconds 0",
             "--to 127.0.0.1 --scenario vole",
+            "--to 127.0.0.1 --objet borne",
             "--to 127.0.0.1 --what",
             "--to",
         ] {

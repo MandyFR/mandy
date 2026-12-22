@@ -417,11 +417,19 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         aliases: &["onlinechat"],
         default_text: CHAT_KEY,
     },
+    // Takes what another player holds out (`crate::online::together`); nothing without that.
+    ControlMeta {
+        key: "online_accept",
+        aliases: &["onlineaccept"],
+        default_text: ACCEPT_KEY,
+    },
 ];
 
 /// The key that writes to an online session's players: Y has no use in either
 /// ready-made layout (T is the phone in Classic PC).
 const CHAT_KEY: &str = "Y";
+/// The key that takes what another player holds out: U has no use in them either.
+const ACCEPT_KEY: &str = "U";
 
 /// The keys that fly an aircraft from the pilot's seat (`flight_*`,
 /// `flight_gear` in `controls.ini`). All unbound by default (the Modern PC
@@ -509,6 +517,8 @@ struct Bindings {
     flight: FlightBinds,
     /// Opens the online chat over the game ([`chat_key_held`]).
     chat_vks: Vec<u8>,
+    /// Takes what another player holds out ([`accept_key_held`]).
+    accept_vks: Vec<u8>,
 }
 
 impl Bindings {
@@ -537,8 +547,16 @@ impl Bindings {
 
 /// Whether a key that opens the online chat is among the keys down, `vks`.
 pub(crate) fn chat_key_held(vks: &[u8]) -> bool {
-    let cfg = load_config();
-    vks.iter().any(|vk| cfg.chat_vks.contains(vk) || side_of(*vk).is_some_and(|both| cfg.chat_vks.contains(&both)))
+    any_held(&load_config().chat_vks, vks)
+}
+
+/// Whether a key that takes what another player holds out is among the keys down.
+pub(crate) fn accept_key_held(vks: &[u8]) -> bool {
+    any_held(&load_config().accept_vks, vks)
+}
+
+fn any_held(keys: &[u8], vks: &[u8]) -> bool {
+    vks.iter().any(|vk| keys.contains(vk) || side_of(*vk).is_some_and(|both| keys.contains(&both)))
 }
 
 /// Either Shift, Ctrl or Alt as the key that names both.
@@ -1000,15 +1018,15 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             gear: flight_keys(&["flight_gear", "flightgear"]),
         },
         chat_vks: optional_keys(&["online_chat", "onlinechat"]),
+        accept_vks: optional_keys(&["online_accept", "onlineaccept"]),
     };
-    // The key it has by itself gives way to what a player's own layout does with it.
-    if !custom.contains_key("online_chat")
-        && !custom.contains_key("onlinechat")
-        && let Some(vk) = parse_vk(CHAT_KEY)
-        && !bindings.plays(vk)
-    {
-        bindings.chat_vks.push(vk);
-    }
+    // The keys these have by themselves give way to what a player's own layout does with them.
+    let own = |key: &str, alias: &str| custom.contains_key(key) || custom.contains_key(alias);
+    let free = |key: &str| parse_vk(key).filter(|vk| !bindings.plays(*vk));
+    let chat = free(CHAT_KEY).filter(|_| !own("online_chat", "onlinechat"));
+    let accept = free(ACCEPT_KEY).filter(|_| !own("online_accept", "onlineaccept"));
+    bindings.chat_vks.extend(chat);
+    bindings.accept_vks.extend(accept.filter(|vk| !bindings.chat_vks.contains(vk)));
     bindings
 }
 
@@ -1432,6 +1450,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
         None if meta.key == "online_chat" && guard.bindings.chat_vks.is_empty() => "(unbound)".to_owned(),
+        None if meta.key == "online_accept" && guard.bindings.accept_vks.is_empty() => "(unbound)".to_owned(),
         None => meta.default_text.to_owned(),
     }
 }
@@ -4144,6 +4163,7 @@ pub(crate) mod tests {
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
             chat_vks: vec![b'Y'],
+            accept_vks: vec![b'U'],
         }
     }
 
@@ -4153,7 +4173,13 @@ pub(crate) mod tests {
             let b = build_bindings(&preset_entries(p));
             assert!(!b.plays(b'Y'), "{p:?}");
             assert_eq!(b.chat_vks, [b'Y'], "{p:?}");
+            assert_eq!((b.plays(b'U'), &b.accept_vks[..]), (false, &[b'U'][..]), "{p:?}");
         }
+        let accept = |entries: &[(&str, &str)]| {
+            build_bindings(&entries.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()).accept_vks
+        };
+        assert!(accept(&[("horn", "U")]).is_empty() && accept(&[("online_chat", "U")]).is_empty());
+        assert_eq!(accept(&[("online_accept", "K")]), [b'K']);
         let with = |entries: &[(&str, &str)]| {
             build_bindings(&entries.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()).chat_vks
         };

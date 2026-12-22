@@ -28,6 +28,8 @@ pub fn leonida_needs_tick() -> bool {
         || crate::coop::is_active()
         || crate::coop::has_pending_despawns()
         || crate::creation::busy()
+        || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire)
+        || share_waits()
 }
 
 /// The next character the session's queue has the title make, for the application's drain (one per
@@ -74,7 +76,10 @@ pub fn leonida_tick() {
     let has_coop = crate::coop::is_active()
         || crate::coop::has_pending_despawns()
         || crate::coop::has_pending_auto_join()
-        || crate::creation::busy();
+        || crate::creation::busy()
+        // One asked of the title before the session ended.
+        || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire);
+    let shares = share_waits();
 
     let mut batch: Vec<MainThreadCmd> = Vec::new();
     if HAS_QUEUED_CMDS.load(Ordering::Acquire)
@@ -90,7 +95,7 @@ pub fn leonida_tick() {
         }
         HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
-    if batch.is_empty() && !has_coop {
+    if batch.is_empty() && !has_coop && !shares {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     }
@@ -120,8 +125,20 @@ pub fn leonida_tick() {
         step_coop_main_tick(base, &rvas, tick);
         step_direct_creation(base, &rvas);
     }
+    if has_coop || shares {
+        step_share(base, &rvas, tick);
+    }
+    if has_coop {
+        step_together(base, &rvas, tick);
+    }
+    // « Share everything » was turned off: what came of it goes at once.
+    let all = crate::guard::everything();
+    if WAS_ALL.swap(all, Ordering::AcqRel) && !all {
+        leonida_give_back(base, &rvas);
+    }
     // The engine's own step took the session away: nothing of its mode is left either.
     if crate::coop::leonida_just_ended() {
+        leonida_give_back(base, &rvas);
         if was_in_story && crate::guard::left_black() {
             request_cam_fade_safe(base, &rvas, 350, true, false);
         }
@@ -129,6 +146,9 @@ pub fn leonida_tick() {
     }
     MAIN_TICKS.store(tick, Ordering::Release);
 }
+
+/// Everything was shared at the last step.
+static WAS_ALL: AtomicBool = AtomicBool::new(true);
 
 /// The host's story ended and the session goes on: its marks and things go now.
 fn leonida_forget_story(base: u64, rvas: &RvaTable) {

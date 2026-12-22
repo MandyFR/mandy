@@ -66,8 +66,6 @@ static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static WAS_ON: AtomicBool = AtomicBool::new(false);
 /// The last thing to tell the player (an error, a session that ended), and when it was told.
 static NOTE: Mutex<(String, Option<Instant>)> = Mutex::new((String::new(), None));
-/// [`set_share_everything`].
-static SHARE: AtomicBool = AtomicBool::new(true);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,6 +114,7 @@ pub fn step() {
         }
         tell(why);
     }
+    together::step();
     IN_STEP.store(false, Ordering::Release);
 }
 
@@ -154,8 +153,9 @@ fn attach(settings: &Path) -> Result<(), String> {
             return Err(t("online.err.build").to_owned());
         }
         config::leonida_set_stuff_dir(folder(settings));
-        // Nobody pulls the player across the map, and no room of theirs is listed publicly.
-        coop::set_accept_summons(false);
+        // Whether « everybody here » of a host takes this player along, or only asks them, is
+        // `leonida_coop::guard`'s to say. No room of theirs is listed publicly.
+        coop::set_accept_summons(true);
         coop::set_lobby_public(false);
         // Off: a guest's title stopped right after a dozen of the host's passers-by were made in it
         // at once, twice out of two sessions.
@@ -314,14 +314,14 @@ pub fn allow_port_mapping(allowed: bool) {
 }
 
 /// Whether what one player does for everybody reaches this one: what they spawn, being brought to
-/// another, the wanted level, the radio, games and effects. The player's choice in F1 > Online, set before each
-/// [`go`] and at once when it changes. Kept here ([`shares_everything`]): the engine does not ask yet.
+/// another, the wanted level, the radio, games and effects ([`share::set_everything`]). The player's choice in
+/// F1 > Online, set before each [`go`] and at once when it changes.
 pub fn set_share_everything(on: bool) {
-    SHARE.store(on, Ordering::Relaxed);
+    share::set_everything(on);
 }
 
 pub fn shares_everything() -> bool {
-    SHARE.load(Ordering::Relaxed)
+    share::everything()
 }
 
 /// How long a connection is waited for: the engine's own waits (two relays asked in turn, then
@@ -342,6 +342,7 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
         return Ok(());
     }
     let host = !matches!(ask, Ask::Join(_));
+    together::forget();
     coop::leonida_begin(host.then(|| rules.for_engine()), story_open());
     let started = match ask {
         Ask::HostDirect(port) => {
@@ -352,9 +353,10 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
         Ask::HostCode => coop::start_host_session_smart_async(name.to_owned()),
         Ask::Join(text) => {
             // A host may let the players shoot each other, a changed one at any time, and what
-            // that costs stays in this player's save: a guest neither hurts nor is hurt until they
-            // say otherwise themselves.
-            coop::set_passive_mode(true);
+            // that costs stays in this player's save. Among friends (everything shared) a guest
+            // plays by the host's rule; else they neither hurt nor are hurt until they say
+            // otherwise themselves.
+            coop::set_passive_mode(!share::everything());
             coop::start_join_smart_async(text, name.to_owned())
         }
     };
@@ -780,6 +782,100 @@ pub fn copy(text: &str) -> bool {
     coop::copy_text_to_clipboard(text)
 }
 
+pub mod together;
+
+/// What the players make appear with the F4 menu, for the others to see (`leonida_coop::share`).
+pub mod share {
+    use super::attached;
+    pub use leonida_coop::hook::ObjectSaid;
+    use leonida_coop::{coop, guard, hook, share};
+
+    /// Whether a session is on, so that what this player makes appear is to be told. Lock-free.
+    pub fn on() -> bool {
+        attached() && coop::is_active()
+    }
+
+    /// The vehicle the title keeps as its spawn's last one, 0 for none; on the title's thread, before
+    /// [`super::step`].
+    pub fn own_vehicle(entity: usize) {
+        hook::leonida_own_vehicle(entity as u64);
+    }
+
+    /// The people and animals the player made appear, by their addresses; as [`own_vehicle`].
+    pub fn own_people(people: &[usize]) {
+        hook::leonida_own_people(people);
+    }
+
+    /// Whether this player sees what the others make appear.
+    pub fn sees() -> bool {
+        share::sees()
+    }
+
+    /// Takes effect at once, in a session too: turned off, what is there of the others' goes.
+    pub fn set_sees(on: bool) {
+        share::set_sees(on);
+    }
+
+    /// Whether this player shares everything (`leonida_coop::guard`): the host's scenes and camera in a story, the
+    /// radio of the car they ride in, shared stars, being taken to the host, effects, hits on what is in their world.
+    pub fn everything() -> bool {
+        guard::everything()
+    }
+
+    /// Takes effect at once, in a session too: turned off, what came of it is given back, the others' things go, and a
+    /// guest is out of the shooting between players again.
+    pub fn set_everything(on: bool) {
+        guard::set_everything(on);
+        set_sees(on);
+        if !on && self::on() && !coop::is_world_sync_authority() {
+            coop::set_passive_mode(true);
+        }
+    }
+
+    /// Another of the closest object in front of the player, for all to see; [`object_said`] tells how that went.
+    pub fn copy_object() {
+        hook::leonida_ask_object(hook::ObjectAsk::Copy);
+    }
+
+    /// Takes away the last object placed, or all of them. They go with the session anyway.
+    pub fn take_objects(all: bool) {
+        hook::leonida_ask_object(if all { hook::ObjectAsk::Clear } else { hook::ObjectAsk::TakeBack });
+    }
+
+    /// A weapon that left this player's hand, for which [`weapon_gone`] is to be told whether they still carry it.
+    pub fn weapon_put_away() -> Option<u32> {
+        hook::leonida_weapon_put_away()
+    }
+
+    /// `gone`: it lies on the ground, for the others to see and take.
+    pub fn weapon_gone(weapon: u32, gone: bool) {
+        hook::leonida_weapon_gone(weapon, gone);
+    }
+
+    pub fn object_said() -> Option<ObjectSaid> {
+        hook::leonida_object_said()
+    }
+
+    /// For tests, `share` and what follows it: nothing (what is shared, in one line: how many things the others said,
+    /// how many of them are here, how many wait to go, how many this player says), `:see:<0 or 1>`, `:all:<0 or 1>`, or in a session
+    /// `:object:<copy, undo or clear>`.
+    pub fn asked(what: &str) -> Result<String, String> {
+        match what.split(':').collect::<Vec<_>>()[..] {
+            ["share"] => {}
+            ["share", "see", n @ ("0" | "1")] => set_sees(n == "1"),
+            ["share", "all", n @ ("0" | "1")] => set_everything(n == "1"),
+            ["share", "object", "copy"] if on() => copy_object(),
+            ["share", "object", n @ ("undo" | "clear")] if on() => take_objects(n == "clear"),
+            _ => {
+                return Err(format!(
+                    "{what}: not share, share:see:<0 or 1>, share:all:<0 or 1> or, in a session, share:object:<copy, undo or clear>"
+                ));
+            }
+        }
+        Ok(hook::leonida_share_line())
+    }
+}
+
 /// The session's characters (the other players', the passers-by) are made one per update by the application, with
 /// the title's own asynchronous creation, from the queue the engine fills (`leonida_coop::creation`). The
 /// application asks for the next one here at each update of the title, after the session's step, and tells how it went.
@@ -875,6 +971,16 @@ mod tests {
         assert!(!hosting() && !shooting() && !untouched() && !racing() && !accept_story());
         assert!(mode().is_none() && story_offered().is_none());
         assert!(!coop::friendly_fire_enabled() && !coop::passive_mode_enabled());
+        assert!(!share::on() && share::sees(), "alone nothing is shared");
+        assert_eq!(share::asked("share").as_deref(), Ok("others: 0 said, 0 here, 0 to go; own: 0"));
+        assert!(share::asked("share:see:2").is_err() && share::asked("share:give").is_err());
+        // F1's « Share everything » is the engine's, with the others' things.
+        assert!(shares_everything(), "on by itself");
+        set_share_everything(false);
+        assert!(!share::everything() && !share::sees() && !shares_everything());
+        assert!(!coop::passive_mode_enabled(), "no session, nobody to stay out of the way of");
+        set_share_everything(true);
+        assert!(share::everything() && share::sees());
         assert!(hook::leonida_race_said().is_none() && !wants_step());
     }
 

@@ -1136,6 +1136,15 @@ fn cash_amount_at(base: usize) -> Option<usize> {
 /// Fills the cash the player carries up to the title's cap (20 000 $). Only that amount is written: writing
 /// other copies too had broken purchases in fro-trainer's runs, the amount alone kept them working.
 unsafe fn cash(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { add_cash(game, CASH_CAP) }
+}
+
+/// Adds `dollars` to the cash the player carries, up to the title's cap; written as [`cash`] says.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn add_cash(game: &Game, dollars: u32) -> Result<String, String> {
     use crate::player::mem;
     if !known_build(game) {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
@@ -1149,10 +1158,11 @@ unsafe fn cash(game: &Game) -> Result<String, String> {
             "cash already {before} $ (the game's cap is {CASH_CAP})"
         ));
     }
-    if !mem::write(at, &CASH_CAP.to_le_bytes()) {
+    let after = before.saturating_add(dollars).min(CASH_CAP);
+    if !mem::write(at, &after.to_le_bytes()) {
         return Err("the cash could not be written".into());
     }
-    Ok(format!("cash {before} -> {CASH_CAP} $"))
+    Ok(format!("cash {before} -> {after} $"))
 }
 
 /// 1.0.2.1: where the title keeps its local player's ped; the places below are this build's only, so a build whose

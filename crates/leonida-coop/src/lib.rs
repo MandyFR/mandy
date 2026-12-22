@@ -7,10 +7,13 @@
 pub mod config;
 pub mod coop;
 pub mod creation;
+pub mod gifts;
 pub mod guard;
 pub mod hook;
 pub mod names;
 pub mod seating;
+pub mod share;
 pub mod trainer;
+pub use menyoo_mp_proto::{Offer, OfferKind};
 mod shim;
 pub use shim::*;

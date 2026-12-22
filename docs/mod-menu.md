@@ -1,7 +1,9 @@
 # The trainer menu (F4)
 
-An in-game menu drawn by the runtime over the presented picture, against its right side. Single player only:
-nothing in it touches other players, money or anything online.
+An in-game menu drawn by the runtime over the presented picture, against its right side. In a session with other players
+([online](online.md#what-you-make-appear-and-what-you-give)) they see the vehicle, the people and the objects made with
+it, and a page *Together* comes first: go to a player, bring them, give them something. Alone, nothing in it touches
+anything online.
 
 It is **off by default**: F4 opens nothing, and no key or pad button is kept from the game, until the *Trainer menu
 (F4)* option is on: in the F1 menu (*HUD and stats* tab, *Menu*), in the launcher (*Game & Paths*, *In game*) or as
@@ -48,7 +50,7 @@ one in the trainer.
 | `LEONIDA_MENU_OPEN=1` | the menu on, and open on its first page from the start, for a run that cannot press F4 |
 | `LEONIDA_GAME_ACTIONS=1` | the game actions (below) on even with the trainer off at the start, for the Lua mods or a test |
 | `LEONIDA_GAME_ACTIONS=0` | the game actions off even with the trainer on: the menu's items that need them say why not |
-| `LEONIDA_GAME_ACTIONS_RUN` | commands with their times, `<seconds>:<command>` parts between `;`. Camera: `lookpush <x> <y> <seconds>` pushes the right stick by x and y (each -1 to 1; a turning speed, not an angle; 0 to 60 s, then it ends; 0 seconds leaves the push on with no end, until the next `lookpush` or `leonida.look`), for example `120:lookpush 0.4 0;122:info`. `info` writes `camera: heading ... deg, tilt ... deg` (heading clockwise from +Y with Z up, tilt positive up; read from the last frame drawn, `camera: not read` if none; the axes are to be confirmed in the game). `online host`, `online host:<port>`, `online join:<code or address>`, `online leave` and `online status` do what F1's Online tab does, for a test with no keyboard (also `online mode:free`, `shoot:1`, `untouched:0`, `race:1`, `story:yes`; `online point:<x>,<y>` is where the next race ends, in metres, in place of the point on the game's map, which stays as it is), and log the session in one line (a room code included: keep that log to yourself); a Lua mod cannot |
+| `LEONIDA_GAME_ACTIONS_RUN` | commands with their times, `<seconds>:<command>` parts between `;`. Camera: `lookpush <x> <y> <seconds>` pushes the right stick by x and y (each -1 to 1; a turning speed, not an angle; 0 to 60 s, then it ends; 0 seconds leaves the push on with no end, until the next `lookpush` or `leonida.look`), for example `120:lookpush 0.4 0;122:info`. `info` writes `camera: heading ... deg, tilt ... deg` (heading clockwise from +Y with Z up, tilt positive up; read from the last frame drawn, `camera: not read` if none; the axes are to be confirmed in the game). `online host`, `online host:<port>`, `online join:<code or address>`, `online leave` and `online status` do what F1's Online tab does, for a test with no keyboard (also `online mode:free`, `shoot:1`, `untouched:0`, `race:1`, `story:yes`; `online share` says in one line what the players made appear, `share:object:<copy, undo or clear>` places and removes objects, `share:all:<0 or 1>` is *Share everything*; `online together:<goto, bring, effect:0 to 8 or off, tag:1, stars:1, give:<weapon, heal or dollars>, answer:<0 or 1>>` does what the *Together* page does with the first of the others; `online point:<x>,<y>` is where the next race ends, in metres, in place of the point on the game's map, which stays as it is), and log the session in one line (a room code included: keep that log to yourself); a Lua mod cannot |
 | `LEONIDA_GAME_ACTIONS_WARP=1` | an experiment, apart: where the title's teleport native was not found, a teleport writes the ped's position instead |
 | `LEONIDA_VICE_CITY=x,y,z` | another place for Teleport, To Vice City to go to, in metres |
 

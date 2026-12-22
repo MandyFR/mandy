@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use leonida_mp::*;
 
 use crate::race::Race;
+use crate::share::Share;
 use crate::{Config, Scenario};
 
 /// The two protagonists' models (`protag_model_hash_0` and `_1` of `leonida-coop`'s address table).
@@ -154,6 +155,7 @@ pub struct Player {
     shots: u32,
     chat_sent: bool,
     race: Race,
+    pub share: Share,
 
     sent: u64,
     received: u64,
@@ -207,6 +209,7 @@ impl Player {
             shots: 0,
             chat_sent: false,
             race: Race::default(),
+            share: Share::new(config.object),
             sent: 0,
             received: 0,
             ping_ms: None,
@@ -328,6 +331,7 @@ impl Player {
                     "renvoyé par l'hôte"
                 });
             }
+            MycpPacket::Share(p) => self.share.heard(&p, self.id),
             // Only the host starts and stops a race.
             MycpPacket::PartySync(p) if self.host_id == Some(p.peer_id) => {
                 self.race.told(&p.msg, now);
@@ -424,6 +428,10 @@ impl Player {
         }
         self.send(&state.encode());
 
+        let host_id = self.host_id.unwrap_or(0);
+        for bytes in self.share.due(self.scenario, (t, self.seconds), (self.id, host_id), host_pos, now) {
+            self.send(&bytes);
+        }
         if doing == (Doing::Aim { trigger: true }) && self.shots <= (t / SHOT_EVERY) as u32 {
             self.shots += 1;
             let origin = [state.pos[0], state.pos[1], state.pos[2] + 0.6];
@@ -605,13 +613,20 @@ impl Player {
         let ping = self
             .ping_ms
             .map_or_else(|| "?".to_owned(), |ms| ms.to_string());
-        format!(
+        let mut line = format!(
             "{} : {link} | hôte {host} | envoyés {} | reçus {} | ping {ping} ms | autres joueurs {}",
             self.name,
             self.sent,
             self.received,
             self.others_seen()
-        )
+        );
+        if self.share.host_things > 0 {
+            line.push_str(&format!(" | choses de l'hôte {}", self.share.host_things));
+        }
+        for yes in &self.share.answers {
+            line.push_str(if *yes { " | cadeau pris" } else { " | cadeau refusé" });
+        }
+        line
     }
 
     pub fn verdict(&self) -> String {

@@ -578,6 +578,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
 
     // The online chat over the game, F1 closed: its key, then what is typed. None of it is the title's.
+    if !s.menu.open {
+        crate::online::together::poll_key(raw_vks, super::online::chatting() || leonida_menu::typing());
+    }
     if !s.menu.open
         && super::online::over_game(s, held, pad_buttons, raw_vks, now)
     {

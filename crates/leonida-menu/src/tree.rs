@@ -5,7 +5,7 @@
 use crate::actions::GameActions;
 use crate::knobs;
 use crate::model::{Backend, Id, Item, Kind, Page, Value};
-use crate::{places, shelf};
+use crate::{places, shelf, together};
 
 const MAIN: usize = 0;
 const PLAYER: usize = 1;
@@ -39,7 +39,12 @@ const SAVE_AS: usize = SAVED + 1;
 const FORGET: usize = SAVE_AS + 1;
 const PLACES: usize = FORGET + 1;
 const SEARCH_ALL: usize = PLACES + 1;
-const SKIN_MODELS: usize = SEARCH_ALL + 1;
+/// What the players of a session do with each other (`crate::together`).
+const TOGETHER: usize = SEARCH_ALL + 1;
+const TOGETHER_GO_TO: usize = TOGETHER + 1;
+const TOGETHER_GIVE: usize = TOGETHER_GO_TO + 1;
+const TOGETHER_EFFECTS: usize = TOGETHER_GIVE + 1;
+const SKIN_MODELS: usize = TOGETHER_EFFECTS + 1;
 const PEDS_MODELS: usize = SKIN_MODELS + crate::peds::PAGES;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
 const VEHICLES: usize = PEDS_MODELS + crate::peds::PAGES;
@@ -131,7 +136,7 @@ pub const SEARCHES: [(usize, fn(&str) -> Vec<Item>); 5] = [
 ];
 
 /// The pages whose items are made as they open, what makes them, and what is said when there is none.
-pub const LISTS: [(usize, fn() -> Vec<Item>, &str); 3] = [
+pub const LISTS: [(usize, fn() -> Vec<Item>, &str); 7] = [
     (
         FAVOURITES,
         || shelf::favourites(section("Last spawned")),
@@ -139,7 +144,15 @@ pub const LISTS: [(usize, fn() -> Vec<Item>, &str); 3] = [
     ),
     (SAVED, || positions("teleport.slot.", "Go there."), "Nothing saved yet: use Save position first."),
     (FORGET, || positions("teleport.forget.", "Deletes it at once."), "Nothing saved yet: use Save position first."),
+    (TOGETHER, || together::items(TOGETHER_PAGES), NOBODY),
+    (TOGETHER_GO_TO, together::go_to_items, NOBODY),
+    (TOGETHER_GIVE, together::give_items, NOBODY),
+    (TOGETHER_EFFECTS, together::effect_items, NOBODY),
 ];
+
+const NOBODY: &str = "Nobody else is here yet.";
+const TOGETHER_PAGES: together::Pages =
+    together::Pages { go_to: TOGETHER_GO_TO, give: TOGETHER_GIVE, effects: TOGETHER_EFFECTS };
 
 /// The positions kept, the last saved first; an item's id is `id` and its position's number.
 fn positions(id: &str, help: &'static str) -> Vec<Item> {
@@ -313,6 +326,14 @@ pub fn pages() -> Vec<Page> {
         ],
     };
     pages[MAIN].items.retain(|i| APPEARANCE || !of_appearance(i.id));
+    if together::on() {
+        let help = "Go to your friends, call them, give them things.";
+        pages[MAIN].items.insert(0, page("go.together", "Together", help, TOGETHER));
+    }
+    pages[TOGETHER] = Page { title: "Together", items: Vec::new() };
+    pages[TOGETHER_GO_TO] = Page { title: "Go to a player", items: Vec::new() };
+    pages[TOGETHER_GIVE] = Page { title: "Give something", items: Vec::new() };
+    pages[TOGETHER_EFFECTS] = Page { title: "Effects for everyone", items: Vec::new() };
     let mut skins = vec![
         page("go.skin.search", "Search by name", "Type part of a name to find it.", SKIN_SEARCH),
         action("skin.closest", "Copy the closest NPC", "Take the looks of the person or animal closest to you (15 m)."),
@@ -704,7 +725,7 @@ impl Backend for Leonida {
             ("menu.scale", Value::Number(v)) => knobs::MENU_SCALE.set(v as f32),
             ("settings.about", _) => {
                 return Ok(Some(format!(
-                    "Mandy Trainer, Leonida {}. F4 opens and closes it. Single player only.",
+                    "Mandy Trainer, Leonida {}. F4 opens and closes it.",
                     option_env!("LEONIDA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
                 )));
             }

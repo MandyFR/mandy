@@ -1181,14 +1181,33 @@ unsafe fn few(game: &Game, frame: u64) {
 /// # Safety
 /// On the title's thread, from the deferred call.
 unsafe fn there(game: &Game, ped: [u64; 2]) -> bool {
-    let Some(at) = game.removal() else { return true };
+    // SAFETY: forwarded from this function's contract.
+    game.removal().is_none() || unsafe { entity_of(game, ped) } != 0
+}
+
+/// The entities of our peds that are still there, for the others of a session.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn mine(game: &Game) -> Vec<usize> {
+    let mine = locked(&MINE).clone();
+    // SAFETY: forwarded from this function's contract.
+    mine.into_iter().map(|ped| unsafe { entity_of(game, ped) }).filter(|e| *e != 0).collect()
+}
+
+/// The entity a reference stands for, 0 when it is gone or cannot be looked up here.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn entity_of(game: &Game, ped: [u64; 2]) -> usize {
+    let Some(at) = game.removal() else { return 0 };
     // SAFETY: the function DELETE_PED looks its entity up with, found in its code.
     let entity_of =
         unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(*const [u64; 2]) -> usize>(at.entity_of) };
     #[repr(C, align(16))]
     struct Two([u64; 2]);
     // SAFETY: as above, on the title's thread; a reference whose entity is gone gives 0.
-    unsafe { entity_of(&Two(ped).0) != 0 }
+    unsafe { entity_of(&Two(ped).0) }
 }
 
 /// Has our peds taken away.

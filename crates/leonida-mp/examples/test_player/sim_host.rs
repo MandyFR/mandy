@@ -42,6 +42,11 @@ pub struct Guest {
     pub chats: Vec<String>,
     /// The race as the player told it: the way left, whether it arrived, its time.
     pub race: Vec<(f32, bool, u32)>,
+    /// The things the player said it has, by kind, each time the number changed.
+    pub things: Vec<(ThingKind, usize)>,
+    pub offers: Vec<Offer>,
+    /// The packets of what it shares that were read.
+    pub shared: u32,
     /// Nearest and farthest from the host, flat distance.
     pub near: f32,
     pub far: f32,
@@ -212,6 +217,15 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, race: bool) -> Vec<Guest> {
                         g.race.push((dist_to_finish_m, finished, elapsed_ms));
                     }
                 }
+                MycpPacket::Share(p) => {
+                    pass_on(sock, &guests, p.peer_id, bytes);
+                    if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id && g.addr == src) {
+                        g.shared += 1;
+                        if let Some(answer) = note_share(g, &p) {
+                            let _ = sock.send_to(&answer.encode(), src);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -302,6 +316,9 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         models: Vec::new(),
         chats: Vec::new(),
         race: Vec::new(),
+        things: Vec::new(),
+        offers: Vec::new(),
+        shared: 0,
         near: f32::MAX,
         far: 0.0,
         high: 0.0,
@@ -311,6 +328,27 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         last_pos: None,
         said_bye: false,
         timed_out: false,
+    }
+}
+
+/// Notes what a player shares. A gift is taken the second time it is held out, money never.
+fn note_share(g: &mut Guest, p: &SharePacket) -> Option<SharePacket> {
+    match &p.msg {
+        ShareMsg::Things { kind, things } => {
+            let last = g.things.iter().rev().find(|t| t.0 == *kind).map_or(0, |t| t.1);
+            if things.len() != last {
+                g.things.push((*kind, things.len()));
+            }
+            None
+        }
+        ShareMsg::Offer { to: HOST_ID, id, offer } => {
+            g.offers.push(*offer);
+            let yes = offer.kind != OfferKind::Money;
+            let again = g.offers.iter().filter(|o| *o == offer).count() == 2;
+            let msg = ShareMsg::Answer { to: g.id, id: *id, yes };
+            again.then_some(SharePacket { peer_id: HOST_ID, seq: *id, msg })
+        }
+        _ => None,
     }
 }
 

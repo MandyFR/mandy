@@ -18,8 +18,27 @@ use crate::coop::{
     WS_PED_FLAG_DEAD, WorldEnvSyncCmd, WorldNpcCombatStateCmd,
 };
 use crate::hook::MainThreadCmd;
+use crate::share::SharedCmd;
+use menyoo_mp_proto::{Offer, OfferKind, ShareMsg, Thing, ThingKind};
+
+mod open;
+pub use open::EFFECTS;
+use open::Open;
 
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// « Share everything » ([`open`]): what friends may do to this game.
+static EVERYTHING: AtomicBool = AtomicBool::new(true);
+
+pub fn everything() -> bool {
+    EVERYTHING.load(Ordering::Acquire)
+}
+
+/// On, all the engine can share passes, within its limits; off, only what [`allowed`] names. At
+/// once, in a session too: what was changed is given back at the title's next update.
+pub fn set_everything(on: bool) {
+    EVERYTHING.store(on, Ordering::Release);
+}
 
 pub(crate) fn set(on: bool) {
     ON.store(on, Ordering::Release);
@@ -85,17 +104,54 @@ pub(crate) fn keep(actions: &mut CoopTickActions) {
     if !on() {
         return;
     }
-    let mode = mode();
-    *actions = allowed(std::mem::take(actions), mode);
+    let (mode, all, now) = (mode(), everything(), Instant::now());
+    if !all && actions.summon_pos.take().is_some() {
+        // « Everybody here » of a host this player does not let pull them about: they are asked.
+        let host = actions.peers.iter().find(|p| p.is_host).map(|p| p.peer_id);
+        let ask = |id| crate::coop::leonida_invitation(id, crate::coop::local_peer_id());
+        actions.shared.extend(host.map(ask));
+    }
+    *actions = allowed(std::mem::take(actions), mode, all);
+    // Whoever is not here speaks for nobody: a player is somebody who came in and whose game says
+    // where they are.
+    let there: Vec<Player> = actions.peers.iter().filter(|p| p.has_valid_pose).map(player_of).collect();
+    if all && mode != Mode::Door {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.hold(actions, &there, (mode, crate::hook::leonida_stars()), now);
+    }
+    let shared = std::mem::take(&mut actions.shared);
+    if !shared.is_empty() {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        actions.shared = made.hold(shared, &there, crate::coop::local_peer_id(), now);
+    }
     let mut bounds = BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
     if mode == Mode::StoryGuest {
-        let host = actions.peers.iter().find(|p| p.is_host && p.has_valid_pose);
-        let host = host.map(|p| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos });
-        bounds.hold(actions, host, crate::coop::is_story_mission_active(), Instant::now());
+        let host = there.iter().find(|p| p.host).map(|p| p.at);
+        bounds.hold(actions, host, crate::coop::is_story_mission_active(), now);
     } else if bounds.used {
         // (A black picture is left to `hook::leonida_tick`, which gives it back at the end.)
         *bounds = Bounds { black: bounds.black, ..Bounds::NEW };
     }
+}
+
+/// Another player of the session, where they are, and whether they are its host.
+#[derive(Clone, Copy, Debug)]
+struct Player {
+    id: u32,
+    at: [f32; 3],
+    host: bool,
+}
+
+fn player_of(p: &RemotePeerRenderState) -> Player {
+    let at = if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
+    Player { id: p.peer_id, at, host: p.is_host }
+}
+
+static OPEN: Mutex<Open> = Mutex::new(Open::NEW);
+
+/// A session is over: nothing of its players is left for the next one.
+pub(crate) fn forget() {
+    *OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Open::NEW;
 }
 
 /// Whether the host's black picture was on this player's screen when the story ended: told once.
@@ -127,19 +183,30 @@ const MAX_TOASTS: usize = 8;
 /// Beside these, the engine stops the guest's **own mission** (its checkpoint is lost), keeps new
 /// ones from starting and puts the guest's own partner out of the way until the session ends.
 ///
-/// Left out in every mode, and why:
+/// `shared` is what the players make appear (`share.rs`), each their own things only and as many,
+/// as near and as often as [`Made`] says.
+///
+/// Only with `all` shared ([`open`], which holds each to its limits), and why it does not go by
+/// itself:
 /// - `summon_pos`, `sync_wanted_level`, `party_*`, `chaos_stop`: pulls the player about, gives
 ///   wanted stars, effects and props;
-/// - `partner_control`: puts the player anywhere and changes their character at the host's word;
+/// - `partner_control`: puts the player anywhere at the host's word;
 /// - `cutscene_*`, `script_cam_fallback`: a host could hold the camera;
 /// - `story_enemy_hits`, `mission_veh_claims`: a guest's word about the host's missions;
 /// - `world_npc_damage`, `world_veh_damage_from_guest`: a guest names any character or car of the
 ///   host's, a mission's too, and the host's player is blamed (stars, statistics). A guest's
 ///   shots are fired in the host's world anyway (`incoming_gunshots`);
-/// - `synced_radio_station`: sets this player's own station.
+/// - `synced_radio_station`: sets this player's own station;
+/// - a clock that stands still and snow, of `world_env_sync`; and of `world_npc_combat_states`,
+///   that a passer-by fights this player.
 ///
-/// At the door ([`Mode::Door`]) only the engine's own work passes.
-fn allowed(from: CoopTickActions, mode: Mode) -> CoopTickActions {
+/// At the door ([`Mode::Door`]) only the engine's own work passes, whatever is shared.
+fn allowed(mut from: CoopTickActions, mode: Mode, all: bool) -> CoopTickActions {
+    if all {
+        let more = open::opened(&mut from, mode);
+        let kept = allowed(from, mode, false);
+        return if mode == Mode::Door { kept } else { open::with(kept, more) };
+    }
     // The engine's own step and its own characters to take away.
     let own = CoopTickActions {
         tick_dt_s: from.tick_dt_s,
@@ -198,6 +265,7 @@ fn allowed(from: CoopTickActions, mode: Mode) -> CoopTickActions {
             snow_active: false,
             ..e
         }),
+        shared: from.shared,
         ..own
     };
     if !guest {
@@ -360,6 +428,204 @@ impl Bounds {
             fades.push(ScreenFadeCmd { fade_in: true, duration_ms: 400, hold_faded: false });
         }
     }
+}
+
+/// The most things of a kind one player may have in this game, and all of them together. The F4 menu
+/// makes one vehicle at a time and places 20 objects; a map a host of the original engine sends has
+/// more.
+const fn most(kind: ThingKind) -> (usize, usize) {
+    match kind {
+        ThingKind::Vehicle => (3, 12),
+        ThingKind::Object => (80, 160),
+        ThingKind::Person => (20, 40),
+        ThingKind::Weapon => (6, 24),
+    }
+}
+
+/// How far from the player who makes it a thing may be, in metres.
+const MADE_NEAR_M: f32 = 150.0;
+/// A thing its maker went away from may still roll or fall: this fast, in metres a second, and this
+/// far at once.
+const ROLLS_M_S: f32 = 60.0;
+const ROLLS_M: f32 = 5.0;
+/// New things of one player: so many at once, then one more each so many seconds.
+const NEW_AT_ONCE: f32 = 8.0;
+const NEW_EVERY_S: f32 = 1.5;
+
+/// A thing another player has here.
+#[derive(Clone, Copy, Debug)]
+struct Known {
+    owner: u32,
+    kind: ThingKind,
+    id: u16,
+    model: u64,
+    pos: [f32; 3],
+    at: Instant,
+}
+
+/// So many of something at once, then one more each while.
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    left: f32,
+    at: Instant,
+}
+
+impl Bucket {
+    /// Counts one; false when there were too many lately.
+    fn take(&mut self, most: f32, every_s: f32, now: Instant) -> bool {
+        let gained = now.saturating_duration_since(self.at).as_secs_f32() / every_s;
+        (self.left, self.at) = ((self.left + gained).min(most), now);
+        let may = self.left >= 1.0;
+        self.left -= if may { 1.0 } else { 0.0 };
+        may
+    }
+}
+
+/// A gift of a player's, said again until it is answered.
+#[derive(Clone, Copy, Debug)]
+struct Offered {
+    by: u32,
+    id: u16,
+    at: Instant,
+}
+
+/// New gifts of one player: so many at once, then one more each so many seconds; and how long one
+/// is the same one said again.
+const OFFERS_AT_ONCE: f32 = 3.0;
+const OFFER_EVERY_S: f32 = 4.0;
+const OFFER_KNOWN: Duration = Duration::from_secs(30);
+/// The most of a gift: the rounds with a weapon, and what the title lets a player carry in dollars.
+const MOST_ROUNDS: u32 = 500;
+const MOST_DOLLARS: u32 = 20_000;
+
+/// A gift as it can be given, or none. It stays a question: `crate::gifts` waits for this player's
+/// yes, and the weapon is looked for in the title's own list then.
+fn giveable(offer: Offer) -> Option<Offer> {
+    let Offer { kind, item, amount } = offer;
+    let plain = Offer { kind, item: 0, amount: 0 };
+    match kind {
+        OfferKind::Weapon if item != 0 => Some(Offer { item, amount: amount.clamp(1, MOST_ROUNDS), ..plain }),
+        OfferKind::Money if amount != 0 => Some(Offer { amount: amount.min(MOST_DOLLARS), ..plain }),
+        OfferKind::Health | OfferKind::Come => Some(plain),
+        // Nothing of the title's is known to give these.
+        OfferKind::Weapon | OfferKind::Money | OfferKind::Ammo | OfferKind::Armour | OfferKind::Bag => None,
+    }
+}
+
+/// What the other players' things in this game are held to, whatever their packets say.
+struct Made {
+    known: Vec<Known>,
+    /// What each player may make now, and give.
+    new: Vec<(u32, Bucket)>,
+    gifts: Vec<(u32, Bucket)>,
+    offered: Vec<Offered>,
+}
+
+static MADE: Mutex<Made> = Mutex::new(Made::NEW);
+
+impl Made {
+    const NEW: Made = Made { known: Vec::new(), new: Vec::new(), gifts: Vec::new(), offered: Vec::new() };
+
+    /// Of what `players` say, by where they are: their own things, no more of them than [`most`],
+    /// made near them and not all at once. One that is said to be where it cannot be stays where it
+    /// was. Gifts and answers for `me` only.
+    fn hold(&mut self, said: Vec<SharedCmd>, players: &[Player], me: u32, now: Instant) -> Vec<SharedCmd> {
+        let here = |id: u32| players.iter().any(|p| p.id == id);
+        self.known.retain(|k| here(k.owner));
+        self.new.retain(|n| here(n.0));
+        self.gifts.retain(|g| here(g.0));
+        self.offered.retain(|o| here(o.by) && now.saturating_duration_since(o.at) < OFFER_KNOWN);
+        said.into_iter()
+            .filter_map(|cmd| {
+                let maker = players.iter().find(|p| p.id == cmd.peer_id)?;
+                let msg = match cmd.msg {
+                    ShareMsg::Things { kind, things } => {
+                        ShareMsg::Things { kind, things: self.things(*maker, kind, things, now) }
+                    }
+                    ShareMsg::Offer { to, id, offer } if to == me => {
+                        let offer = giveable(offer).filter(|_| self.may_offer(maker.id, id, now))?;
+                        ShareMsg::Offer { to, id, offer }
+                    }
+                    ShareMsg::Answer { to, .. } if to == me => cmd.msg,
+                    // For one of this player's weapons on the ground, and the owner's word on one
+                    // this player asked for: `crate::gifts` and the hook look whether it is so.
+                    ShareMsg::Take { owner, .. } if owner == me => cmd.msg,
+                    ShareMsg::Taken { by, .. } if by == me => cmd.msg,
+                    // For another player.
+                    ShareMsg::Offer { .. }
+                    | ShareMsg::Answer { .. }
+                    | ShareMsg::Take { .. }
+                    | ShareMsg::Taken { .. } => return None,
+                };
+                Some(SharedCmd { msg, ..cmd })
+            })
+            .collect()
+    }
+
+    fn things(
+        &mut self,
+        Player { id: owner, at: place, .. }: Player,
+        kind: ThingKind,
+        said: Vec<Thing>,
+        now: Instant,
+    ) -> Vec<Thing> {
+        let (own, all) = most(kind);
+        let of = |k: &Known| (k.owner, k.kind) == (owner, kind);
+        let others = self.known.iter().filter(|k| k.kind == kind && !of(k)).count();
+        let room = own.min(all.saturating_sub(others));
+        let mut kept: Vec<Known> = Vec::new();
+        let mut out = Vec::new();
+        for mut t in said {
+            let named = t.model != 0 || kind == ThingKind::Weapon;
+            if out.len() >= room || !named || kept.iter().any(|k| k.id == t.id) {
+                continue;
+            }
+            let was = self.known.iter().find(|k| of(k) && (k.id, k.model) == (t.id, t.model)).copied();
+            let near = within(place, t.pos, MADE_NEAR_M);
+            match was {
+                Some(was) if !near => {
+                    let since = now.saturating_duration_since(was.at).as_secs_f32().min(2.0);
+                    if !within(was.pos, t.pos, ROLLS_M + ROLLS_M_S * since) {
+                        (t.pos, t.vel) = (was.pos, [0.0; 3]);
+                    }
+                }
+                None if !near || !self.may_make(owner, now) => continue,
+                _ => {}
+            }
+            kept.push(Known { owner, kind, id: t.id, model: t.model, pos: t.pos, at: now });
+            out.push(t);
+        }
+        self.known.retain(|k| !of(k));
+        self.known.extend(kept);
+        out
+    }
+
+    /// Counts one new thing of `owner`'s; false when they made too many lately.
+    fn may_make(&mut self, owner: u32, now: Instant) -> bool {
+        bucket(&mut self.new, owner, NEW_AT_ONCE, now).take(NEW_AT_ONCE, NEW_EVERY_S, now)
+    }
+
+    /// Counts a gift the first time it is said.
+    fn may_offer(&mut self, by: u32, id: u16, now: Instant) -> bool {
+        if let Some(known) = self.offered.iter_mut().find(|o| (o.by, o.id) == (by, id)) {
+            known.at = now;
+            return true;
+        }
+        let may = bucket(&mut self.gifts, by, OFFERS_AT_ONCE, now).take(OFFERS_AT_ONCE, OFFER_EVERY_S, now);
+        if may {
+            self.offered.push(Offered { by, id, at: now });
+        }
+        may
+    }
+}
+
+/// The one of player `id`, full when they had none.
+fn bucket(all: &mut Vec<(u32, Bucket)>, id: u32, full: f32, now: Instant) -> &mut Bucket {
+    let i = all.iter().position(|b| b.0 == id).unwrap_or_else(|| {
+        all.push((id, Bucket { left: full, at: now }));
+        all.len() - 1
+    });
+    &mut all[i].1
 }
 
 fn within(a: [f32; 3], b: [f32; 3], metres: f32) -> bool {
@@ -541,12 +807,19 @@ mod tests {
                 rain_level: 0.5,
             }),
             seated_mission_occupants: Some(vec![]),
+            shared: vec![things(7, ThingKind::Vehicle, vec![Thing { model: 1, pos: at, ..Thing::default() }])],
         }
+    }
+
+    fn things(peer_id: u32, kind: ThingKind, things: Vec<Thing>) -> SharedCmd {
+        SharedCmd { peer_id, msg: ShareMsg::Things { kind, things } }
     }
 
     /// What is left of [`hostile`] in `mode`: looked at field by field, each named again, so that
     /// what a new one becomes in every mode has to be written down here.
     fn check(mode: Mode) {
+        // At the door it is the same with everything shared: this player has not come in yet.
+        let all = mode == Mode::Door;
         let CoopTickActions {
             peers,
             despawn_entities,
@@ -591,9 +864,10 @@ mod tests {
             script_cam_fallback,
             world_env_sync,
             seated_mission_occupants,
-        } = allowed(hostile(), mode);
+            shared,
+        } = allowed(hostile(), mode, all);
 
-        // In no mode: money, stars, effects, props, being pulled or put somewhere, the camera, a
+        // In no mode, not everything being shared: money, stars, effects, props, being pulled or put somewhere, the camera, a
         // guest's word on the host's people and cars, the radio.
         assert!(summon_pos.is_none() && sync_wanted_level.is_none() && partner_control.is_empty());
         assert!(story_enemy_hits.is_empty() && mission_veh_claims.is_empty());
@@ -628,6 +902,7 @@ mod tests {
         assert_eq!((incoming_veh_damage.len(), incoming_veh_ownership.len()), (there, there));
         assert_eq!(auto_teleport_pos.is_some(), there == 1);
         assert_eq!(toasts.len(), MAX_TOASTS * there);
+        assert_eq!(shared.len(), there);
         let kinds: Vec<_> = events.into_iter().map(|e| e.kind).collect();
         let traffic: Vec<_> = world_sync_entities.iter().flatten().map(|e| e.net_id).collect();
         if mode == Mode::Door {
@@ -644,6 +919,27 @@ mod tests {
         let env = world_env_sync.expect("the time and the weather");
         assert_eq!((env.weather_id, env.hour, env.minute), (3, 5, 6));
         assert!(!env.clock_paused && !env.snow_active, "these would stay");
+    }
+
+    /// With everything shared the rest comes too, what is the story's in the story only; [`open`]
+    /// holds it to its limits. Money and what a server says never do.
+    #[test]
+    fn with_everything_shared_the_rest_passes_where_it_belongs() {
+        for mode in [Mode::Free, Mode::StoryHost, Mode::StoryGuest] {
+            let a = allowed(hostile(), mode, true);
+            assert!(a.summon_pos.is_some() && a.sync_wanted_level.is_some() && a.chaos_stop);
+            assert!(a.party_chaos_events.len() == 1 && a.party_spooner_batches.len() == 1);
+            assert!(a.synced_radio_station.is_some() && a.world_env_sync.is_some_and(|e| e.snow_active));
+            assert!(a.world_npc_damage.len() == 1 && a.world_veh_damage_from_guest.len() == 1);
+            let (guest, host) = (mode == Mode::StoryGuest, mode == Mode::StoryHost);
+            assert_eq!((a.cutscene_cmd.is_some(), a.script_cam_fallback.is_some()), (guest, guest));
+            assert_eq!((a.partner_control.len() == 1, a.mission_lifecycle.is_some()), (guest, guest));
+            assert_eq!((a.story_enemy_hits.len() == 1, a.mission_veh_claims.len() == 1), (host, host));
+            assert_eq!(a.cutscene_paused, guest || host);
+            assert!(a.events.iter().all(|e| player_event(&e.kind)), "{mode:?}");
+            // What passes anyway passes as before.
+            assert!(a.sync_clock.is_some() && a.shared.len() == 1 && a.toasts.len() == MAX_TOASTS);
+        }
     }
 
     #[test]
@@ -717,6 +1013,136 @@ mod tests {
         assert_eq!(left(Some(HOST), true), (1, 1, 1, 2, 2));
         assert_eq!(left(Some(HOST), false), (0, 0, 0, 1, 1), "no mission: only taking away");
         assert_eq!(left(None, true), (0, 0, 0, 1, 2), "the host is nowhere");
+    }
+
+    /// This player's own number.
+    const ME: u32 = 1;
+
+    #[test]
+    fn a_gift_is_for_this_player_one_that_can_be_given_and_not_all_the_time() {
+        let there = [Player { id: 7, at: AT, host: true }];
+        let start = Instant::now();
+        let offer = |to, id, kind, item, amount| SharedCmd {
+            peer_id: 7,
+            msg: ShareMsg::Offer { to, id, offer: Offer { kind, item, amount } },
+        };
+        let one = |m: &mut Made, cmd: SharedCmd, at| match m.hold(vec![cmd], &there, ME, at).pop().map(|c| c.msg) {
+            Some(ShareMsg::Offer { offer, .. }) => Some((offer.item, offer.amount)),
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        let new = || Made::NEW;
+        let fresh = |cmd| one(&mut new(), cmd, start);
+        use OfferKind::*;
+        assert_eq!(fresh(offer(ME, 1, Money, u32::MAX, u32::MAX)), Some((0, MOST_DOLLARS)));
+        assert_eq!(fresh(offer(ME, 1, Weapon, 77, u32::MAX)), Some((77, MOST_ROUNDS)));
+        assert_eq!(fresh(offer(ME, 1, Come, 5, 5)), Some((0, 0)));
+        for no in [
+            offer(2, 1, Money, 0, 5),
+            offer(ME, 1, Money, 0, 0),
+            offer(ME, 1, Weapon, 0, 5),
+            offer(ME, 1, Bag, 5, 5),
+            SharedCmd { peer_id: 9, ..offer(ME, 1, Money, 0, 5) },
+        ] {
+            assert_eq!(fresh(no.clone()), None, "{no:?}");
+        }
+        // Another each time: a few, then one each while; the same one said again always passes.
+        let mut m = Made::NEW;
+        let at = |i: u16| start + Duration::from_millis(u64::from(i) * 50);
+        let passed = (1..=100).filter(|i| one(&mut m, offer(ME, *i, Money, 0, 5), at(*i)).is_some()).count();
+        assert_eq!(passed, 4, "in five seconds");
+        assert!((101..=200).all(|i| one(&mut m, offer(ME, 1, Money, 0, 5), at(i)).is_some()));
+        // Only what is said to this player.
+        let of = |msg| SharedCmd { peer_id: 7, msg };
+        let rest = vec![
+            of(ShareMsg::Take { owner: 2, id: 1 }),
+            of(ShareMsg::Taken { by: 2, id: 1 }),
+            of(ShareMsg::Answer { to: 2, id: 1, yes: true }),
+            of(ShareMsg::Take { owner: ME, id: 1 }),
+            of(ShareMsg::Taken { by: ME, id: 1 }),
+            of(ShareMsg::Answer { to: ME, id: 1, yes: true }),
+        ];
+        assert_eq!(new().hold(rest.clone(), &there, ME, start), rest[3..]);
+    }
+
+    #[test]
+    fn a_player_makes_things_near_them_few_and_not_all_at_once() {
+        const MAKER: [f32; 3] = [500.0, 500.0, 20.0];
+        let player = |id| Player { id, at: MAKER, host: false };
+        let there = [player(7), player(8)];
+        let start = Instant::now();
+        let thing = |id: u16, x: f32| Thing { id, model: 1, pos: [500.0 + x, 500.0, 20.0], ..Thing::default() };
+        let new = || Made::NEW;
+        let ids = |out: &[SharedCmd]| match out {
+            [] => None,
+            [SharedCmd { msg: ShareMsg::Things { things, .. }, .. }] => {
+                Some(things.iter().map(|t| t.id).collect::<Vec<_>>())
+            }
+            other => panic!("{other:?}"),
+        };
+        let vehicle = ThingKind::Vehicle;
+        // Someone who is not in the session, or not seen yet, has nothing.
+        assert_eq!(ids(&new().hold(vec![things(9, vehicle, vec![thing(1, 0.0)])], &there, ME, start)), None);
+        // Too many, too far, no model, the same number twice.
+        let mut m = new();
+        let no_model = Thing { model: 0, ..thing(3, 0.0) };
+        let nowhere = Thing { pos: [f32::NAN; 3], ..thing(9, 0.0) };
+        let said = vec![
+            thing(1, 0.0),
+            thing(1, 5.0),
+            thing(2, 9_000.0),
+            no_model,
+            nowhere,
+            thing(4, 1.0),
+            thing(5, 2.0),
+            thing(6, 3.0),
+        ];
+        assert_eq!(ids(&m.hold(vec![things(7, vehicle, said)], &there, ME, start)), Some(vec![1, 4, 5]));
+        // Said again they stay; an empty list always passes: it takes them away.
+        let again = |m: &mut Made, at| ids(&m.hold(vec![things(7, vehicle, vec![thing(1, 0.0)])], &there, ME, at));
+        assert_eq!(again(&mut m, start), Some(vec![1]));
+        assert_eq!(ids(&m.hold(vec![things(7, vehicle, vec![])], &there, ME, start)), Some(vec![]));
+        // One after the other without an end: a few, then one each while.
+        let mut m = new();
+        let made = (1..=100u16)
+            .filter(|i| {
+                let list = vec![things(7, vehicle, vec![thing(*i, 0.0)])];
+                ids(&m.hold(list, &there, ME, start + Duration::from_millis(u64::from(*i) * 30))) == Some(vec![*i])
+            })
+            .count();
+        assert!((9..=10).contains(&made), "{made} in three seconds");
+        // Everybody's together.
+        let mut m = new();
+        let crowd: Vec<Player> = (1..=9).map(player).collect();
+        for Player { id, .. } in &crowd {
+            let three = (1..=3).map(|i| thing(i, 0.0)).collect();
+            m.hold(vec![things(*id, vehicle, three)], &crowd, ME, start);
+        }
+        assert_eq!(m.known.len(), most(vehicle).1);
+        // The players who left leave room.
+        m.hold(vec![things(9, vehicle, vec![thing(1, 0.0)])], &crowd[8..], ME, start);
+        assert_eq!(m.known.len(), 1);
+    }
+
+    #[test]
+    fn a_thing_stays_where_it_was_when_its_maker_puts_it_where_it_cannot_be() {
+        let start = Instant::now();
+        let at = |m: &mut Made, place: [f32; 3], x: f32, now| {
+            let thing = Thing { model: 1, pos: [x, 0.0, 0.0], vel: [9.0; 3], ..Thing::default() };
+            let there = [Player { id: 7, at: place, host: false }];
+            let out = m.hold(vec![things(7, ThingKind::Vehicle, vec![thing])], &there, ME, now);
+            match &out[0].msg {
+                ShareMsg::Things { things, .. } => things.first().map(|t| t.pos[0]),
+                _ => None,
+            }
+        };
+        let mut m = Made::NEW;
+        assert_eq!(at(&mut m, [0.0; 3], 10.0, start), Some(10.0));
+        // Its maker is far away now: it may roll on, not jump to another player.
+        let away = [5_000.0, 0.0, 0.0];
+        assert_eq!(at(&mut m, away, 12.0, start + seconds(1)), Some(12.0));
+        assert_eq!(at(&mut m, away, 4_000.0, start + seconds(2)), Some(12.0));
+        assert_eq!(at(&mut m, away, 5_010.0, start + seconds(3)), Some(5_010.0), "beside its maker again");
     }
 
     #[test]
