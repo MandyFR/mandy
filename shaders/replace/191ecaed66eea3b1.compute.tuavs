@@ -1,0 +1,4 @@
+# u0 is the tile list, a typed buffer of dwords (bufu: a missing one is null as such)
+0 0 60 bufu
+1 0 63 tex2d
+2 0 62 tex2d
