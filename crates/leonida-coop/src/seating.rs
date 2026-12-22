@@ -11,8 +11,12 @@
 //! pause when the seat did not take ([`RETRY_DELAYS`]); after the last try the car stays without a driver
 //! ([`Step::Drop`], told once) and a key made too often is set aside for a while ([`Seating::arrived`]).
 
-/// Updates a character waits after it arrived before it is seated.
-pub const ARRIVAL_WAIT: u64 = 1;
+/// Updates a character waits after it arrived before it is seated (about a quarter of a second). The crash
+/// seen came 16 ms (one update) after the character was made; that this wait is what mends it is a
+/// supposition, and nothing here checks that the character is complete: the pool only says the slot is in use.
+pub const ARRIVAL_WAIT: u64 = 10;
+/// Updates a character may stay pending, whatever happens to the car's slot: then it is taken away.
+pub const PENDING_MAX: u64 = 600;
 /// Updates to wait after the 1st, 2nd, ... failed seating before the next try; the last failure gives up.
 pub const RETRY_DELAYS: [u64; 3] = [10, 20, 40];
 /// A key whose character arrived more than `MAX_ARRIVALS` times within `ARRIVAL_WINDOW` updates is set aside
@@ -59,6 +63,7 @@ struct Pending {
     key: u64,
     veh: u64,
     ped: u64,
+    since: u64,
     due: u64,
     failures: usize,
 }
@@ -102,19 +107,20 @@ impl Seating {
     }
 
     /// The title gave the character `ped` for the car `veh`, in update `now`.
-    pub fn arrived(&mut self, key: u64, veh: u64, ped: u64, now: u64) -> Arrival {
+    /// A character already pending for the key is replaced and handed back (to be taken away).
+    pub fn arrived(&mut self, key: u64, veh: u64, ped: u64, now: u64) -> (Arrival, Option<u64>) {
         self.arrivals.retain(|&(_, at)| now.saturating_sub(at) < ARRIVAL_WINDOW);
         let made = self.arrivals.iter().filter(|&&(k, _)| k == key).count();
         if made >= MAX_ARRIVALS {
             self.arrivals.retain(|&(k, _)| k != key);
             self.aside.retain(|&(k, _)| k != key);
             self.aside.push((key, now + ASIDE_FOR));
-            return Arrival::SetAside;
+            return (Arrival::SetAside, None);
         }
         self.arrivals.push((key, now));
-        self.pending.retain(|p| p.key != key);
-        self.pending.push(Pending { key, veh, ped, due: now + ARRIVAL_WAIT, failures: 0 });
-        Arrival::Accepted
+        let old = self.cancel(key).filter(|&o| o != ped);
+        self.pending.push(Pending { key, veh, ped, since: now, due: now + ARRIVAL_WAIT, failures: 0 });
+        (Arrival::Accepted, old)
     }
 
     /// The seating did not take. The character stays for another try, or goes ([`Step::Drop`] is not given:
@@ -148,11 +154,17 @@ impl Seating {
         self.pending.retain(|p| p.key != key);
     }
 
-    /// Characters whose car is gone from the title: they are not seated, and are to be taken away.
-    pub fn sweep(&mut self, veh_live: impl Fn(u64) -> bool) -> Vec<u64> {
+    /// The car no longer wants a driver: the pending character, if any, is handed back to be taken away.
+    pub fn cancel(&mut self, key: u64) -> Option<u64> {
+        let i = self.pending.iter().position(|p| p.key == key)?;
+        Some(self.pending.remove(i).ped)
+    }
+
+    /// Characters whose car is gone from the title, or that waited too long: not seated, to be taken away.
+    pub fn sweep(&mut self, now: u64, veh_live: impl Fn(u64) -> bool) -> Vec<u64> {
         let mut gone = Vec::new();
         self.pending.retain(|p| {
-            if veh_live(p.veh) {
+            if veh_live(p.veh) && now.saturating_sub(p.since) < PENDING_MAX {
                 true
             } else {
                 gone.push(p.ped);
@@ -172,6 +184,10 @@ impl Seating {
         peds
     }
 
+    pub fn waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn len(&self) -> usize {
         self.pending.len()
     }
@@ -186,7 +202,7 @@ mod tests {
     const PED: u64 = 0x2_0000_0000;
 
     fn arrived_at(s: &mut Seating, now: u64) {
-        assert_eq!(s.arrived(CAR, VEH, PED, now), Arrival::Accepted);
+        assert_eq!(s.arrived(CAR, VEH, PED, now), (Arrival::Accepted, None));
     }
 
     #[test]
@@ -200,14 +216,15 @@ mod tests {
         let mut s = Seating::new();
         arrived_at(&mut s, 100);
         assert_eq!(s.step(CAR, 100, true, |_| true), Step::Wait);
-        assert_eq!(s.step(CAR, 101, true, |_| true), Step::Seat(PED));
+        assert_eq!(s.step(CAR, 100 + ARRIVAL_WAIT - 1, true, |_| true), Step::Wait);
+        assert_eq!(s.step(CAR, 100 + ARRIVAL_WAIT, true, |_| true), Step::Seat(PED));
     }
 
     #[test]
     fn the_pause_grows_with_each_failure() {
         let mut s = Seating::new();
         arrived_at(&mut s, 0);
-        let mut now = 1;
+        let mut now = ARRIVAL_WAIT;
         let mut waits = Vec::new();
         for _ in 0..RETRY_DELAYS.len() {
             assert_eq!(s.step(CAR, now, true, |_| true), Step::Seat(PED));
@@ -226,7 +243,7 @@ mod tests {
     fn the_tries_are_capped_and_the_gap_is_told_once() {
         let mut s = Seating::new();
         arrived_at(&mut s, 0);
-        let mut now = 1;
+        let mut now = ARRIVAL_WAIT;
         for d in RETRY_DELAYS {
             assert!(matches!(s.failed(CAR, now), (Failure::Retry { .. }, None)));
             now += d;
@@ -250,22 +267,22 @@ mod tests {
         let mut s = Seating::new();
         let mut now = 0;
         for _ in 0..MAX_ARRIVALS {
-            assert_eq!(s.arrived(CAR, VEH, PED, now), Arrival::Accepted);
+            assert_eq!(s.arrived(CAR, VEH, PED, now), (Arrival::Accepted, None));
             s.seated(CAR);
             now += 10;
         }
-        assert_eq!(s.arrived(CAR, VEH, PED, now), Arrival::SetAside);
+        assert_eq!(s.arrived(CAR, VEH, PED, now), (Arrival::SetAside, None));
         assert_eq!(s.step(CAR, now + 1, true, |_| true), Step::Hold);
         assert_eq!(s.len(), 0, "a character set aside is not kept");
         assert_eq!(s.step(CAR, now + ASIDE_FOR, true, |_| true), Step::Free);
-        assert_eq!(s.arrived(CAR, VEH, PED, now + ASIDE_FOR), Arrival::Accepted);
+        assert_eq!(s.arrived(CAR, VEH, PED, now + ASIDE_FOR), (Arrival::Accepted, None));
     }
 
     #[test]
     fn arrivals_spread_over_time_are_not_a_loop() {
         let mut s = Seating::new();
         for i in 0..(MAX_ARRIVALS as u64 * 3) {
-            assert_eq!(s.arrived(CAR, VEH, PED, i * ARRIVAL_WINDOW / 2), Arrival::Accepted);
+            assert_eq!(s.arrived(CAR, VEH, PED, i * ARRIVAL_WINDOW / 2), (Arrival::Accepted, None));
             s.seated(CAR);
         }
     }
@@ -284,8 +301,8 @@ mod tests {
     fn a_car_that_vanishes_unseen_is_swept() {
         let mut s = Seating::new();
         arrived_at(&mut s, 0);
-        assert_eq!(s.arrived(CAR + 1, VEH + 1, PED + 1, 0), Arrival::Accepted);
-        let gone = s.sweep(|v| v != VEH);
+        assert_eq!(s.arrived(CAR + 1, VEH + 1, PED + 1, 0), (Arrival::Accepted, None));
+        let gone = s.sweep(5, |v| v != VEH);
         assert_eq!(gone, vec![PED]);
         assert_eq!(s.len(), 1);
         assert_eq!(s.clear(), vec![PED + 1]);
@@ -297,5 +314,90 @@ mod tests {
         let mut s = Seating::new();
         arrived_at(&mut s, 0);
         assert_eq!(s.step(CAR, 50, true, |_| false), Step::Drop(PED));
+    }
+
+    #[test]
+    fn a_second_arrival_for_a_waiting_key_hands_back_the_first() {
+        let mut s = Seating::new();
+        arrived_at(&mut s, 0);
+        assert_eq!(s.arrived(CAR, VEH, PED + 7, 5), (Arrival::Accepted, Some(PED)));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.step(CAR, 5 + ARRIVAL_WAIT, true, |_| true), Step::Seat(PED + 7));
+    }
+
+    #[test]
+    fn a_failure_for_an_unknown_key_changes_nothing() {
+        let mut s = Seating::new();
+        assert_eq!(s.failed(CAR, 3), (Failure::GaveUp { first: false }, None));
+        assert_eq!(s.step(CAR, 4, true, |_| true), Step::Free);
+    }
+
+    #[test]
+    fn clear_forgets_given_up_aside_and_arrivals() {
+        let mut s = Seating::new();
+        // Given up on.
+        arrived_at(&mut s, 0);
+        for _ in 0..=RETRY_DELAYS.len() {
+            s.failed(CAR, 1);
+        }
+        assert_eq!(s.step(CAR, 2, true, |_| true), Step::Hold);
+        // Set aside, another key.
+        for i in 0..=MAX_ARRIVALS as u64 {
+            s.arrived(CAR + 1, VEH, PED, i);
+            s.seated(CAR + 1);
+        }
+        assert_eq!(s.step(CAR + 1, 10, true, |_| true), Step::Hold);
+        arrived_at(&mut s, 3);
+        let peds = s.clear();
+        assert_eq!(peds, vec![PED]);
+        assert_eq!(s.step(CAR, 11, true, |_| true), Step::Free);
+        assert_eq!(s.step(CAR + 1, 11, true, |_| true), Step::Free);
+        // The arrivals are forgotten too: the key is accepted again at once.
+        for i in 0..MAX_ARRIVALS as u64 {
+            assert_eq!(s.arrived(CAR + 1, VEH, PED, 12 + i).0, Arrival::Accepted);
+            s.seated(CAR + 1);
+        }
+    }
+
+    #[test]
+    fn what_is_told_is_remembered_for_a_bounded_number_of_cars() {
+        let mut s = Seating::new();
+        for k in 0..(TOLD_KEPT as u64 + 5) {
+            s.arrived(k, VEH, PED, 0);
+            for _ in 0..RETRY_DELAYS.len() {
+                s.failed(k, 1);
+            }
+            assert_eq!(s.failed(k, 1), (Failure::GaveUp { first: true }, Some(PED)));
+        }
+        assert!(s.told.len() <= TOLD_KEPT);
+        // The oldest was forgotten: it is told again; the newest is not.
+        s.arrived(0, VEH, PED, 5000);
+        for _ in 0..RETRY_DELAYS.len() {
+            s.failed(0, 5001);
+        }
+        assert_eq!(s.failed(0, 5001), (Failure::GaveUp { first: true }, Some(PED)));
+        let last = TOLD_KEPT as u64 + 4;
+        s.arrived(last, VEH, PED, 5000);
+        for _ in 0..RETRY_DELAYS.len() {
+            s.failed(last, 5001);
+        }
+        assert_eq!(s.failed(last, 5001), (Failure::GaveUp { first: false }, Some(PED)));
+    }
+
+    #[test]
+    fn a_character_pending_too_long_is_swept_even_with_its_car_alive() {
+        let mut s = Seating::new();
+        arrived_at(&mut s, 0);
+        assert!(s.sweep(PENDING_MAX - 1, |_| true).is_empty());
+        assert_eq!(s.sweep(PENDING_MAX, |_| true), vec![PED]);
+        assert!(!s.waiting());
+    }
+
+    #[test]
+    fn a_car_without_a_driver_any_more_gives_back_its_character() {
+        let mut s = Seating::new();
+        arrived_at(&mut s, 0);
+        assert_eq!(s.cancel(CAR), Some(PED));
+        assert_eq!(s.cancel(CAR), None);
     }
 }
