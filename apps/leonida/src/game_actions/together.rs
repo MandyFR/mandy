@@ -9,7 +9,7 @@ use leonida_menu::knobs::tell;
 use leonida_menu::model::Value;
 use leonida_menu::together as page;
 
-use super::{Game, effects, log, weapons};
+use super::{Game, effects, log, peds, weapons};
 
 /// The title's updates between two looks at who is there.
 const LOOK_EVERY: u64 = 10;
@@ -33,6 +33,10 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
     }
     if frame.is_multiple_of(LOOK_EVERY) {
         SHOWN.store(on, Ordering::Relaxed);
+        if on {
+            // SAFETY: forwarded from this function's contract.
+            share::own_people(&unsafe { peds::mine(game) });
+        }
         page::set(on.then(|| page::Session {
             decides: together::decides(),
             friends: together::friends(),

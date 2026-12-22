@@ -767,6 +767,11 @@ pub mod share {
         hook::leonida_own_vehicle(entity as u64);
     }
 
+    /// The people and animals the player made appear, by their addresses; as [`own_vehicle`].
+    pub fn own_people(people: &[usize]) {
+        hook::leonida_own_people(people);
+    }
+
     /// Whether this player sees what the others make appear.
     pub fn sees() -> bool {
         share::sees()

@@ -437,7 +437,7 @@ const fn most(kind: ThingKind) -> (usize, usize) {
     match kind {
         ThingKind::Vehicle => (3, 12),
         ThingKind::Object => (80, 160),
-        ThingKind::Person => (10, 30),
+        ThingKind::Person => (20, 40),
         ThingKind::Weapon => (6, 24),
     }
 }

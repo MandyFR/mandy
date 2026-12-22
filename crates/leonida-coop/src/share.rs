@@ -189,6 +189,9 @@ pub(crate) trait World {
     fn room(&self, kind: ThingKind, thing: &Thing) -> bool;
     fn make(&mut self, uid: u32, kind: ThingKind, thing: &Thing) -> Make;
     fn put(&mut self, kind: ThingKind, entity: u64, thing: &Thing);
+    /// Somebody made to appear walks as their maker's does, who said so `ago` seconds ago; at each
+    /// update.
+    fn walk(&mut self, uid: u32, entity: u64, thing: &Thing, ago: f32);
     fn remove(&mut self, kind: ThingKind, entity: u64);
 }
 
@@ -437,6 +440,10 @@ fn step_copy(h: &mut Held, w: &mut impl World, me: [f32; 3], now: Instant) -> Op
     if apart(h.thing.pos, me) > FAR_M {
         return Some(now);
     }
+    if h.kind == ThingKind::Person {
+        w.walk(h.uid, h.entity, &h.thing, now.saturating_duration_since(h.heard).as_secs_f32());
+        return None;
+    }
     if h.used.is_some_and(|at| now.saturating_duration_since(at) < LEFT_ALONE) {
         return None;
     }
@@ -523,6 +530,7 @@ mod tests {
         model_loads: bool,
         asked: Vec<u32>,
         put: Vec<u64>,
+        walked: Vec<u64>,
         removed: Vec<u64>,
     }
 
@@ -560,6 +568,9 @@ mod tests {
             if !self.blocked {
                 self.entities.insert(entity, (t.pos, t.turn));
             }
+        }
+        fn walk(&mut self, _: u32, entity: u64, _: &Thing, _: f32) {
+            self.walked.push(entity);
         }
         fn remove(&mut self, _: ThingKind, entity: u64) {
             self.entities.remove(&entity);
@@ -679,6 +690,17 @@ mod tests {
         w.used.clear();
         t.step(&mut w, ME, now + ms(60_100), true);
         assert!(w.removed == [0x1001] && t.is_empty());
+    }
+
+    #[test]
+    fn a_person_walks_at_each_update_and_is_never_put_back() {
+        let (mut t, mut w, now) = (Theirs::default(), Fake::default(), Instant::now());
+        t.hear(5, ThingKind::Person, &[car(1)], now);
+        t.step(&mut w, ME, now, true);
+        finish(&mut t, &mut w);
+        w.entities.insert(0x1001, ([111.0, 101.0, 10.0], [90.0; 3]));
+        (0..3).for_each(|_| t.step(&mut w, ME, now, true));
+        assert!(w.walked == [0x1001; 3] && w.put.is_empty());
     }
 
     #[test]

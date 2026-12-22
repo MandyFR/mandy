@@ -57423,6 +57423,7 @@ include!("../leonida_give_back.rs");
 include!("../leonida_together.rs");
 include!("../leonida_share_objects.rs");
 include!("../leonida_share_weapons.rs");
+include!("../leonida_share_people.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");

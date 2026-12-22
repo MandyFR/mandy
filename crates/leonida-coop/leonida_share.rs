@@ -45,6 +45,8 @@ struct Title<'a> {
     base: u64,
     rvas: &'a RvaTable,
     tick: u64,
+    /// Since the last step, in seconds.
+    dt_s: f32,
     local_ped: u64,
     local_veh: u64,
     players: Vec<crate::coop::SharePlayer>,
@@ -122,8 +124,7 @@ impl World for Title<'_> {
             ThingKind::Object => is_object_model(self.base, self.rvas, id),
             // A weapon on the ground is shown as the object it is.
             ThingKind::Weapon => thing.item != 0 && is_object_model(self.base, self.rvas, id),
-            // Not made yet by this version.
-            ThingKind::Person => false,
+            ThingKind::Person => is_ped_model(self.base, self.rvas, id),
         }
     }
 
@@ -167,6 +168,9 @@ impl World for Title<'_> {
     }
 
     fn make(&mut self, uid: u32, kind: ThingKind, thing: &Thing) -> Make {
+        if kind == ThingKind::Person {
+            return make_person(self, uid, thing);
+        }
         if kind != ThingKind::Vehicle {
             let made = make_object(self, &mut objects(), uid, thing);
             OBJECTS_ON.store(true, Ordering::Release);
@@ -191,6 +195,10 @@ impl World for Title<'_> {
         if teleport_entity_native(self.base, self.rvas, entity, thing.pos, Some((right, fwd)), still) && !still {
             set_entity_velocity_native(self.base, self.rvas, entity, thing.vel);
         }
+    }
+
+    fn walk(&mut self, uid: u32, entity: u64, thing: &Thing, ago: f32) {
+        walk_person(self, uid, entity, thing, ago);
     }
 
     fn remove(&mut self, kind: ThingKind, entity: u64) {
@@ -242,10 +250,13 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     let Some(players) = crate::coop::leonida_share_players() else { return };
     SHARE_ON.store(session, Ordering::Release);
     let now = Instant::now();
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
     let mut title = Title {
         base,
         rvas,
         tick,
+        dt_s: last.map_or(1.0 / 30.0, |at| (now - at).as_secs_f32().clamp(1.0 / 240.0, 0.1)),
         local_ped,
         local_veh: read_current_vehicle(base, rvas).unwrap_or(0),
         players,
@@ -271,6 +282,7 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
                 (ThingKind::Vehicle, own_vehicle(&title)),
                 (ThingKind::Object, own_objects(&title)),
                 (ThingKind::Weapon, own_weapons(&title, me)),
+                (ThingKind::Person, own_people(&title)),
             ]
         });
     if session {
