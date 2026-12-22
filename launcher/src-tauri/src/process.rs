@@ -14,8 +14,9 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{
     config::{self, Config, GAME_EXE},
+    live_count,
     settings::{self, DEFAULT, SETTINGS, Values},
-    stats,
+    stats, video_memory,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -1202,6 +1203,8 @@ struct Taken {
     precompile: Precompile,
     /// The first start left its list unmade ([`unmade`]): what a Prepare shaders run says at its end ([`run_end`]).
     unmade: Option<Unmade>,
+    /// PLAY only: how much of the card's memory this game takes, for the record.
+    memory: Option<video_memory::Watch>,
 }
 
 impl Taken {
@@ -1218,7 +1221,30 @@ impl Taken {
             precompiling: false,
             precompile: Precompile::default(),
             unmade: None,
+            memory: None,
         }
+    }
+
+    /// Measures the card's memory for a game of `config` (PLAY).
+    fn watch_memory(&mut self, config: &Config) {
+        self.memory = self.play.then(|| video_memory::Watch::new(config));
+    }
+
+    /// The game's figures of its card's memory at `now`: true when the record took the measure (to save and tell).
+    fn memory(&mut self, figures: (u64, u64), now: Instant, unix: u64) -> bool {
+        let measured = self.memory.as_mut().and_then(|watch| watch.take(figures, now, unix));
+        self.record_memory(measured)
+    }
+
+    /// Puts a measure in the record, with the card and driver it was made on.
+    fn record_memory(&mut self, measured: Option<video_memory::VideoMemory>) -> bool {
+        let (Some(mut measured), Some((_, record))) = (measured, self.record.as_mut()) else { return false };
+        if let Some(identity) = &self.identity {
+            measured.gpu = identity.gpu.clone().unwrap_or_default();
+            measured.driver = identity.driver.clone().unwrap_or_default();
+        }
+        record.video_memory = Some(measured);
+        true
     }
 
     /// Reads this exe, card, driver and cache folder with `read` (`stats::Identity::of`: it hashes the exe) for a run of
@@ -1272,6 +1298,10 @@ impl Taken {
     /// The game's start or end (`start`) at Unix time `now`, into the record: PLAY only (a Prepare shaders run starts
     /// no game). True when it was taken (to save and tell).
     fn time(&mut self, start: bool, now: u64) -> bool {
+        if !start {
+            let measured = self.memory.take().and_then(|watch| watch.end());
+            self.record_memory(measured);
+        }
         let Some((_, record)) = self.record.as_mut().filter(|_| self.play) else { return false };
         if start {
             record.last_start_at = Some(now);
@@ -1305,7 +1335,16 @@ impl Output {
     /// Takes a line of leonida.exe in ([`Taken::line`]): saves the record and tells the interface when it changed, and
     /// gives the line's status message.
     fn take(&mut self, text: &str) -> Option<String> {
-        let (message, changed) = self.taken.line(&mut self.status, Instant::now(), text);
+        let (message, mut changed) = self.taken.line(&mut self.status, Instant::now(), text);
+        // The game says its card's memory every few seconds once it draws: it is running.
+        if self.status.kind == Kind::Play
+            && let Some(figures) = video_memory::parse(text)
+        {
+            changed |= self.taken.memory(figures, Instant::now(), stats::now());
+            if let Some((base, _)) = &self.taken.record {
+                live_count::playing(base);
+            }
+        }
         if changed {
             self.save_record();
         }
@@ -1429,6 +1468,7 @@ impl Runner {
             output
                 .taken
                 .read_identity(&config, stats::Identity::of);
+            output.taken.watch_memory(&config);
             let result = runner.run(first, &config, &root, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
@@ -2276,6 +2316,34 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         (got, taken)
     }
 
+    /// A game's figures of its card's memory reach the record during it and at its end, with the card they are of; the
+    /// one before stays until this game has something to say, and a run that is no game measures nothing.
+    #[test]
+    fn a_game_records_the_card_memory_it_took() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = folder.path().join("data");
+        let older = video_memory::VideoMemory { used_mb: 1, budget_mb: 2, samples: 99, ..Default::default() };
+        let start = Instant::now();
+        for (kind, lines, kept) in [(Kind::Play, 20, Some((6000, 7000, 20))), (Kind::Play, 5, None), (Kind::Shaders, 20, None)] {
+            stats::save(folder.path(), &stats::Stats { video_memory: Some(older.clone()), ..Default::default() }).unwrap();
+            let mut taken = Taken::new(kind, folder.path(), start);
+            taken.read_identity(&config, |_, _| identity());
+            taken.watch_memory(&config);
+            let saves = (1..=lines).filter(|&i| taken.memory((6000, 7000), start + Duration::from_secs(i * 5), 50 + i)).count();
+            assert_eq!(saves, if kept.is_some() { 2 } else { 0 }, "{kind:?}: written twice a minute, not at each line");
+            taken.time(false, 900);
+            let measured = taken.record.unwrap().1.video_memory.unwrap();
+            match kept {
+                Some((used, budget, samples)) => {
+                    assert_eq!((measured.used_mb, measured.budget_mb, measured.samples), (used, budget, samples));
+                    assert_eq!((measured.gpu.as_str(), measured.driver.as_str(), measured.at), ("RTX", "572.16", 70));
+                }
+                None => assert_eq!(measured, older, "{kind:?}, {lines} lines"),
+            }
+        }
+    }
+
     /// PLAY and Prepare shaders (Compile only, Compile now) mark the record made, so both read the identity it is
     /// marked for when they start; the NVIDIA profile step has no record and reads nothing (the exe is not hashed).
     #[test]
@@ -2674,6 +2742,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             last_full_precompile_made: Some(1234),
             last_start_at: Some(500),
             last_stop_at: Some(600),
+            video_memory: None,
             prepared_for: None,
         }
     }

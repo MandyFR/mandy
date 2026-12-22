@@ -33,6 +33,8 @@ use std::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::video_memory::VideoMemory;
+
 pub const FILE: &str = "launcher-stats.json";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -57,6 +59,9 @@ pub struct Stats {
     /// Unix time PLAY last started the game, and when that game ended.
     pub last_start_at: Option<u64>,
     pub last_stop_at: Option<u64>,
+    /// How much of the card's memory the last game took (video_memory.rs); absent until one ran long enough.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_memory: Option<VideoMemory>,
     /// What the pipelines were last made for: this exe, this card, this driver, in this cache folder (the game has
     /// no read-only query for it, so the launcher keeps its own record). Absent in older files; older launchers
     /// ignore it.

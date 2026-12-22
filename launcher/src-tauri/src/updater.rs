@@ -298,6 +298,12 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     })
 }
 
+/// Whether `text` is a version as Mandy's releases have them: three numbers.
+pub(crate) fn is_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|part| (1..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn is_newer(current: &str, latest: &str) -> bool {
     match (parse_semver(current), parse_semver(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
@@ -405,6 +411,11 @@ fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// What the launcher calls itself in every request: its name and its version, nothing of the PC.
+pub(crate) fn user_agent() -> String {
+    format!("Mandy-Launcher/{CURRENT_VERSION}")
+}
+
 pub(crate) fn http_client(timeout: Duration) -> Result<Client> {
     http_client_with(Duration::from_secs(15), timeout)
 }
@@ -415,7 +426,7 @@ fn http_client_with(connect: Duration, timeout: Duration) -> Result<Client> {
         .timeout(timeout)
         .redirect(redirect_policy())
         // GitHub's API refuses a request without one; no token is sent (its public API).
-        .user_agent(format!("Mandy-Launcher/{CURRENT_VERSION}"))
+        .user_agent(user_agent())
         .build()
         .context("Creating HTTP client for updater")
 }

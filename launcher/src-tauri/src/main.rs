@@ -7,6 +7,8 @@ mod diagnostics;
 mod dll_search;
 mod foreground;
 mod hardware;
+mod live_count;
+mod message;
 mod mods;
 mod pcsetup;
 mod process;
@@ -16,6 +18,7 @@ mod settings;
 mod shortcuts;
 mod stats;
 mod updater;
+mod video_memory;
 
 use std::{
     fs,
@@ -63,6 +66,8 @@ struct Bootstrap {
     notice: Option<String>,
     /// Whether the first start offers to install Mandy in its own folder (`selfinstall.rs`).
     self_install: selfinstall::Status,
+    /// The games can be counted (`live_count.rs`): its switch is shown.
+    live_count: bool,
 }
 
 #[tauri::command]
@@ -80,6 +85,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        live_count: live_count::available(),
     }
 }
 
@@ -469,6 +475,29 @@ async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> 
         .map_err(|error| error.to_string())?
 }
 
+/// The team's message to every player, when there is one to show now (`message.rs`). Its failures are for nobody.
+#[tauri::command]
+async fn team_message(state: State<'_, Launcher>) -> Reply<Option<message::Message>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        message::current().unwrap_or_else(|error| {
+            updater::log_line(&base, &format!("No message from the team: {error:#}"));
+            None
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Opens the address of a message's button: checked again, only what a message may open.
+#[tauri::command]
+fn open_message_link(url: String) -> Reply<()> {
+    reply((|| {
+        ensure!(message::allowed_link(&url), "Unknown link");
+        open_in_browser(&url)
+    })())
+}
+
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
@@ -497,6 +526,8 @@ async fn install_update(
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("virage", "https://github.com/VIrage-bench/VIrage"),
     ("mandy-releases", "https://github.com/MandyFR/mandy/releases"),
+    // This version's own page: everything it changes ("See every change" in the news).
+    ("release-notes", concat!("https://github.com/MandyFR/mandy/releases/tag/v", env!("CARGO_PKG_VERSION"))),
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
@@ -1046,6 +1077,8 @@ fn main() {
             remove_mod,
             open_mod_page,
             check_update,
+            team_message,
+            open_message_link,
             install_update,
             open_logs,
             open_link,

@@ -1,0 +1,311 @@
+//! How many people play, by version: while a game runs, the launcher tells a relay of the team its version, every ten
+//! minutes. `tools/live-count/README.md` has the relay and the format.
+//!
+//! Sent: the version, and the day the relay answered last time (so that a player is counted once a day). Nothing else:
+//! no name, no number for the player or this installation, nothing about the PC. The player turns it off in SETTINGS ›
+//! Launcher (config.rs `count_plays`), and it never runs in a development build or without a relay ([`RELAY`]).
+//!
+//! It is of no use to the game or the player, so it stays out of their way: a thread of its own, five seconds at most,
+//! no second try, and a failure is not even logged.
+
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Result, ensure};
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+
+use crate::{message, settings, stats, updater};
+
+/// The relay's address, `https://<worker>/v1/play`. Empty while there is none: nothing is sent and the switch is not
+/// shown ([`available`]).
+const RELAY: &str = "";
+
+/// What is kept between two sends, beside the launcher's config.
+const FILE: &str = "live-count.json";
+/// Never two sends closer than this, in seconds, whatever restarted in between.
+const EVERY: u64 = 10 * 60;
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// `{"day":"2026-12-22"}` and some room.
+const MAX_ANSWER: u64 = 256;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Kept {
+    /// The day the relay last counted this launcher under, as it answered it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    day: Option<String>,
+    /// When the last message left, sent or not, in seconds since 1970.
+    sent_at: u64,
+}
+
+#[derive(Serialize)]
+struct Play<'a> {
+    v: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    day: String,
+}
+
+/// One writer of [`FILE`] at a time: the game's lines and the thread that waits for the answer.
+static KEPT: Mutex<()> = Mutex::new(());
+
+/// There is a relay for this launcher to tell, and it is a released one: the switch is shown.
+pub fn available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        usable(RELAY) && !cfg!(debug_assertions) && !std::env::current_exe().is_ok_and(|exe| built_here(&exe))
+    })
+}
+
+fn usable(relay: &str) -> bool {
+    relay.len() > "https://".len() && relay.starts_with("https://")
+}
+
+/// Whether `exe` is where cargo puts what it builds: a developer's launcher, not a player's.
+fn built_here(exe: &Path) -> bool {
+    exe.ancestors().any(|dir| dir.join("CACHEDIR.TAG").is_file() || dir.join(".leonida-root").is_file())
+}
+
+/// Tells the relay about the game that is running, when it is time to. Called with each report of the game (every few
+/// seconds): it returns at once.
+pub fn playing(base: &Path) {
+    if available() {
+        let _ = tell(base, RELAY, updater::CURRENT_VERSION, stats::now());
+    }
+}
+
+/// [`playing`] at `now` to `relay`; the thread that sends, or `None` when it is not time or the player turned it off.
+fn tell(base: &Path, relay: &'static str, version: &'static str, now: u64) -> Option<thread::JoinHandle<()>> {
+    let last = {
+        let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = load(base);
+        // A clock set back by a lot is a new start, not a wait of years.
+        if now.abs_diff(kept.sent_at) < EVERY || !wanted(base) {
+            return None;
+        }
+        // Written first: a message that cannot be noted could be sent again at once.
+        kept.sent_at = now;
+        save(base, &kept).ok()?;
+        kept.day
+    };
+    let base = base.to_owned();
+    Some(thread::spawn(move || {
+        let Ok(day) = send(relay, version, last.as_deref()) else { return };
+        let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = save(&base, &Kept { day: Some(day), ..load(&base) });
+    }))
+}
+
+/// The player's choice as it is saved now, on unless it says no: turned off during a game, the next message is not sent.
+fn wanted(base: &Path) -> bool {
+    match fs::read(base.join("launcher-config.json")) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(settings::without_bom(&bytes))
+            .is_ok_and(|config| config.get("countPlays").is_none_or(|on| *on == serde_json::Value::Bool(true))),
+        // Nothing saved yet: the default.
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn path(base: &Path) -> PathBuf {
+    base.join(FILE)
+}
+
+fn load(base: &Path) -> Kept {
+    let kept: Kept =
+        fs::read(path(base)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    Kept { day: kept.day.filter(|day| message::parse_day(day).is_some()), ..kept }
+}
+
+fn save(base: &Path, kept: &Kept) -> Result<()> {
+    settings::atomic_write(&path(base), &serde_json::to_vec(kept)?)
+}
+
+/// One message to `relay`, and the day it answers. No redirect is followed.
+fn send(relay: &str, version: &str, last: Option<&str>) -> Result<String> {
+    let answer = Client::builder()
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(updater::user_agent())
+        .build()?
+        .post(relay)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&Play { v: version, last })?)
+        .send()?;
+    ensure!(answer.status().as_u16() == 200, "HTTP {}", answer.status());
+    let mut bytes = Vec::new();
+    answer.take(MAX_ANSWER + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_ANSWER, "too long an answer");
+    let Answer { day } = serde_json::from_slice(&bytes)?;
+    ensure!(message::parse_day(&day).is_some(), "not a day");
+    Ok(day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const NOW: u64 = 1_797_940_800;
+
+    /// A relay on this PC that answers `answers` in turn and gives the requests it was sent.
+    fn relay(answers: &[&str]) -> (&'static str, thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1/play", listener.local_addr().unwrap());
+        let answers: Vec<String> = answers.iter().map(|&a| a.to_owned()).collect();
+        let server = thread::spawn(move || {
+            answers
+                .into_iter()
+                .map(|answer| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut asked = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    // The headers, then as many bytes as they say.
+                    loop {
+                        let n = stream.read(&mut buffer).unwrap();
+                        asked.extend_from_slice(&buffer[..n]);
+                        let text = String::from_utf8_lossy(&asked).to_ascii_lowercase();
+                        let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                            let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap();
+                            body.len() >= length.parse::<usize>().unwrap()
+                        });
+                        if whole || n == 0 {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(answer.as_bytes());
+                    String::from_utf8(asked).unwrap()
+                })
+                .collect()
+        });
+        (Box::leak(address.into_boxed_str()), server)
+    }
+
+    fn ok(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    /// `tell`, waited for; whether a message left.
+    fn told(base: &Path, relay: &'static str, now: u64) -> bool {
+        tell(base, relay, "2.2.0", now).map(|sent| sent.join().unwrap()).is_some()
+    }
+
+    #[test]
+    fn the_message_is_the_version_and_the_last_day_and_nothing_else() {
+        let base = tempfile::tempdir().unwrap();
+        let (address, server) = relay(&[&ok(r#"{"day":"2026-12-22"}"#), &ok(r#"{"day":"2026-12-23"}"#)]);
+        assert!(told(base.path(), address, NOW));
+        assert!(told(base.path(), address, NOW + EVERY));
+        let asked = server.join().unwrap();
+        for (text, body) in asked.iter().zip([r#"{"v":"2.2.0"}"#, r#"{"v":"2.2.0","last":"2026-12-22"}"#]) {
+            let (head, sent) = text.split_once("\r\n\r\n").unwrap();
+            assert_eq!(sent, body);
+            let mut lines: Vec<String> = head.lines().map(str::to_ascii_lowercase).collect();
+            assert_eq!(lines.remove(0), "post /v1/play http/1.1");
+            lines.sort();
+            let host = address.trim_start_matches("http://").trim_end_matches("/v1/play");
+            assert_eq!(
+                lines,
+                [
+                    "accept: */*".to_owned(),
+                    format!("content-length: {}", body.len()),
+                    "content-type: application/json".to_owned(),
+                    format!("host: {host}"),
+                    format!("user-agent: {}", updater::user_agent().to_ascii_lowercase()),
+                ]
+            );
+        }
+        assert_eq!(load(base.path()), Kept { day: Some("2026-12-23".into()), sent_at: NOW + EVERY });
+    }
+
+    #[test]
+    fn never_two_messages_within_ten_minutes_even_after_a_restart() {
+        let base = tempfile::tempdir().unwrap();
+        // Refused, and nobody there: a message that failed counts, it is not sent again.
+        let (address, server) = relay(&["HTTP/1.1 429 Too Many\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]);
+        assert!(told(base.path(), address, NOW));
+        assert_eq!(server.join().unwrap().len(), 1);
+        for later in [0, 1, EVERY - 1] {
+            assert!(!told(base.path(), address, NOW + later), "{later} s later");
+        }
+        // Everything that lasts is in the file: this is what another launcher, or the next game, reads.
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW });
+        assert!(told(base.path(), "http://127.0.0.1:9/v1/play", NOW + EVERY), "tried, with no relay there");
+        assert!(!told(base.path(), address, NOW + EVERY + 5));
+        // The clock put right by a few seconds, then set back by a day.
+        assert!(!told(base.path(), address, NOW + EVERY - 3));
+        assert!(told(base.path(), "http://127.0.0.1:9/v1/play", NOW - 86_400));
+    }
+
+    #[test]
+    fn a_doubtful_answer_keeps_the_day_there_was() {
+        let long = format!(r#"{{"day":"2026-12-24","more":"{}"}}"#, "x".repeat(400));
+        let moved = "HTTP/1.1 307 Moved\r\nLocation: http://127.0.0.1:9/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let answers = [
+            ok(r#"{"day":"2026-12-22"}"#),
+            ok(r#"{"day":"2026-02-31"}"#),
+            ok(r#"{"day":"22/12/2026"}"#),
+            ok(r#"{"day":"2026-12-24T00:00:00Z"}"#),
+            ok(r#"{"day":5}"#),
+            ok("<html>"),
+            ok(""),
+            ok(&long),
+            "HTTP/1.1 500 Oops\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"day\":\"2026-12-24\"}".to_owned(),
+            moved.to_owned(),
+        ];
+        let base = tempfile::tempdir().unwrap();
+        let (address, server) = relay(&answers.iter().map(String::as_str).collect::<Vec<_>>());
+        for i in 0..answers.len() as u64 {
+            assert!(told(base.path(), address, NOW + i * EVERY));
+            assert_eq!(load(base.path()).day.as_deref(), Some("2026-12-22"), "answer {i}");
+        }
+        assert_eq!(server.join().unwrap().len(), answers.len());
+        // A day written by hand that is not one is not sent.
+        fs::write(path(base.path()), r#"{"day":"<script>","sentAt":3}"#).unwrap();
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: 3 });
+    }
+
+    #[test]
+    fn turned_off_nothing_is_sent_nor_kept() {
+        let base = tempfile::tempdir().unwrap();
+        let config = base.path().join("launcher-config.json");
+        let nobody = "http://127.0.0.1:9/v1/play";
+        for off in [r#"{"countPlays":false}"#, r#"{"countPlays":"yes"}"#, "not json"] {
+            fs::write(&config, off).unwrap();
+            assert!(!told(base.path(), nobody, NOW), "{off}");
+        }
+        assert!(!path(base.path()).exists());
+        // On by default: an older launcher's config, and one that says so.
+        fs::write(&config, r#"{"language":"fr"}"#).unwrap();
+        assert!(told(base.path(), nobody, NOW));
+        fs::write(&config, r#"{"countPlays":true}"#).unwrap();
+        assert!(told(base.path(), nobody, NOW + EVERY));
+    }
+
+    #[test]
+    fn without_a_relay_or_in_a_development_build_it_is_off() {
+        assert!(!available(), "a test is a development build");
+        assert!(!usable("") && !usable("https://") && !usable("http://relay.example/v1/play"));
+        assert!(usable("https://relay.example/v1/play"));
+        assert!(RELAY.is_empty() || usable(RELAY), "the relay's address is https");
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("release").join("Mandy.exe");
+        assert!(!built_here(&exe));
+        fs::write(dir.path().join("CACHEDIR.TAG"), "").unwrap();
+        assert!(built_here(&exe));
+        // Called as the game's lines call it: nothing is written.
+        playing(dir.path());
+        assert!(!path(dir.path()).exists());
+    }
+}
