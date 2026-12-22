@@ -33,6 +33,35 @@ pub struct HudChat {
     pub text: String,
 }
 
+/// Where a race stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HudRacePhase {
+    Countdown { left_ms: u32 },
+    /// Since the start.
+    Live { ms: u32 },
+    /// Everybody arrived, or the time for the last ones is up.
+    Over,
+}
+
+/// One of a race, this player among them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudRacer {
+    pub name: String,
+    pub own: bool,
+    /// The time, once arrived.
+    pub done_ms: Option<u32>,
+    pub metres: f32,
+}
+
+/// The race on, as far as this player's game knows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudRace {
+    pub phase: HudRacePhase,
+    pub finish: [f32; 3],
+    /// The first one first; none before the start.
+    pub rows: Vec<HudRacer>,
+}
+
 /// The session as it was at the title's last update.
 #[derive(Clone, Debug)]
 pub struct HudView {
@@ -46,6 +75,9 @@ pub struct HudView {
     pub players: Vec<HudPlayer>,
     /// The last lines, oldest first.
     pub chat: Vec<HudChat>,
+    /// Whether the players may shoot each other, as the host has it.
+    pub shoot: bool,
+    pub race: Option<HudRace>,
 }
 
 static HUD_VIEW: Mutex<Option<Arc<HudView>>> = Mutex::new(None);
@@ -107,7 +139,34 @@ fn hud_view_of(rt: &CoopRuntime, now_ms: u64) -> HudView {
         camera,
         players,
         chat,
+        shoot: effective_friendly_fire(),
+        race: hud_race_of(rt, now_ms),
     }
+}
+
+fn hud_race_of(rt: &CoopRuntime, now_ms: u64) -> Option<HudRace> {
+    let ms = |from: u64, to: u64| to.saturating_sub(from).min(u64::from(u32::MAX)) as u32;
+    let race = &rt.race;
+    let phase = match race.phase {
+        RACE_PHASE_COUNTDOWN => {
+            HudRacePhase::Countdown { left_ms: ms(now_ms, race.countdown_end_ms) }
+        }
+        RACE_PHASE_LIVE => HudRacePhase::Live { ms: ms(race.race_start_ms, now_ms) },
+        RACE_PHASE_FINISHED => HudRacePhase::Over,
+        _ => return None,
+    };
+    let mut finish = race.finish_pos;
+    if finish[2].abs() < 0.01 {
+        // A place on the map has no height: shown at the camera's.
+        finish[2] = COOP_CAM_CACHE.try_lock().map_or(0.0, |c| c.pos[2]);
+    }
+    let rows = race.standings.iter().map(|r| HudRacer {
+        name: r.name.clone(),
+        own: r.peer_id == rt.local_peer_id,
+        done_ms: r.finished.then_some(r.elapsed_ms),
+        metres: r.dist_to_finish_m,
+    });
+    Some(HudRace { phase, finish, rows: rows.collect() })
 }
 
 /// The number of the last chat line of the run (0: none yet).

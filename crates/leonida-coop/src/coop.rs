@@ -2956,7 +2956,8 @@ pub fn set_proximity_traffic_sync(on: bool) {
 
 #[inline]
 pub fn proximity_traffic_sync_enabled() -> bool {
-    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) {
+    // (The story's cars and people come with the traffic.)
+    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) && !crate::guard::story() {
         return false;
     }
     let (locked, host_sync, host_empty) = coop_world_policy_status();
@@ -6501,8 +6502,8 @@ pub fn set_story_sync(on: bool) {
 
 #[inline]
 pub fn story_sync_enabled() -> bool {
-    if crate::guard::on() {
-        return false; // Leonida: no missions together (`guard`).
+    if crate::guard::on() && !crate::guard::story() {
+        return false; // Leonida: no missions together unless this player agreed (`guard`).
     }
     COOP_STORY_SYNC.load(Ordering::Relaxed)
         || (is_active()
@@ -9336,11 +9337,14 @@ pub fn start_street_race(start_pos: [f32; 3], finish_pos: [f32; 3]) -> bool {
         finish_pos[1],
         finish_pos[2]
     );
-    push_chat_locked(
-        &mut rt,
-        "Race".to_owned(),
-        "Street Race started! 3... 2... 1... GO!".to_owned(),
-    );
+    if !crate::guard::on() {
+        // Leonida's own display says it (`leonida_hud.rs`).
+        push_chat_locked(
+            &mut rt,
+            "Race".to_owned(),
+            "Street Race started! 3... 2... 1... GO!".to_owned(),
+        );
+    }
     true
 }
 
@@ -19600,7 +19604,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         max_players,
                         designated_partner_peer_id,
                     } => {
-                        if sender_is_story_auth && !crate::guard::on() {
+                        if sender_is_story_auth
+                            && leonida_story_told(*story_coop, *max_players, *designated_partner_peer_id)
+                        {
                             let clamped = (*max_players).clamp(2, 4);
                             rt.story_coop_mode = *story_coop;
                             rt.story_coop_max_players = clamped;
@@ -22274,6 +22280,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
 include!("../leonida_rx.rs");
 include!("../leonida_hud.rs");
+include!("../leonida_session.rs");
 
 #[cfg(test)]
 mod tests {

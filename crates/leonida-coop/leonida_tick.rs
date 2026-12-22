@@ -78,6 +78,14 @@ pub fn leonida_tick() {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     };
+    let was_in_story = crate::guard::story();
+    if crate::coop::leonida_session_step() {
+        leonida_forget_story(base, &rvas);
+    }
+    if RACE_ASKED.swap(false, Ordering::AcqRel) {
+        let said = leonida_start_race(base, &rvas);
+        *RACE_SAID.lock().unwrap_or_else(|e| e.into_inner()) = Some(said);
+    }
     for cmd in batch {
         run_cmd_on_main_thread(base, &rvas, cmd);
         CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
@@ -85,5 +93,68 @@ pub fn leonida_tick() {
     if has_coop {
         step_coop_main_tick(base, &rvas, tick);
     }
+    // The engine's own step took the session away: nothing of its mode is left either.
+    if crate::coop::leonida_just_ended() {
+        if was_in_story && crate::guard::left_black() {
+            request_cam_fade_safe(base, &rvas, 350, true, false);
+        }
+        crate::coop::leonida_over();
+    }
     MAIN_TICKS.store(tick, Ordering::Release);
+}
+
+/// The host's story ended and the session goes on: its marks and things go now.
+fn leonida_forget_story(base: u64, rvas: &RvaTable) {
+    let ped = read_local_ped(base, rvas).unwrap_or(0);
+    clear_guest_mission_blips(base, rvas);
+    clear_guest_mission_feeds(base, rvas, false);
+    clear_guest_interior_pins(base, rvas);
+    clear_guest_mission_objects(base, rvas);
+    clear_guest_seated_mission_occupants(base, rvas, ped);
+    COOP_GUEST_LAST_MISSION_RETRY_SEQ.store(0, Ordering::Relaxed);
+    COOP_GUEST_HOST_FADED_OUT.store(false, Ordering::Relaxed);
+    if crate::guard::left_black() {
+        request_cam_fade_safe(base, rvas, 350, true, false);
+    }
+}
+
+/// How a race this player asked for went ([`leonida_ask_race`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaceSaid {
+    Started,
+    /// There is no point placed on the map, or it is where the player stands.
+    NoPoint,
+    /// Not the host, or no character to start from.
+    Not,
+}
+
+static RACE_ASKED: AtomicBool = AtomicBool::new(false);
+static RACE_SAID: Mutex<Option<RaceSaid>> = Mutex::new(None);
+
+/// Asks for a race to the point placed on the map; the title's next update starts it, and
+/// [`leonida_race_said`] says how that went.
+pub fn leonida_ask_race() {
+    RACE_ASKED.store(true, Ordering::Release);
+}
+
+pub fn leonida_race_said() -> Option<RaceSaid> {
+    RACE_SAID.try_lock().ok().and_then(|mut said| said.take())
+}
+
+/// The least way to the finish, in metres: a player within 18 of it has arrived.
+const RACE_LEAST_M: f32 = 50.0;
+
+/// Nobody is moved: each starts from where they are.
+fn leonida_start_race(base: u64, rvas: &RvaTable) -> RaceSaid {
+    let from = read_local_ped(base, rvas)
+        .map(|ped| read_current_vehicle(base, rvas).unwrap_or(ped))
+        .and_then(|at| trainer::read_entity_basis_and_pos(at, rvas));
+    let Some((_, _, _, from)) = from else { return RaceSaid::Not };
+    let to = trainer::leonida_placed_point(base, rvas)
+        .filter(|to| (to[0] - from[0]).hypot(to[1] - from[1]) >= RACE_LEAST_M);
+    match to {
+        Some(to) if crate::coop::start_street_race(from, to) => RaceSaid::Started,
+        Some(_) => RaceSaid::Not,
+        None => RaceSaid::NoPoint,
+    }
 }

@@ -1,0 +1,500 @@
+// What a session is for (free roam or the story), its rules and its race, as Leonida's tab asks
+// for them: included into `coop.rs` so it can reach the session. Written for Leonida; nothing of
+// it changes a byte of the protocol.
+//
+// The story is asked for twice. The host's `StoryModeConfig` opens nothing by itself: a guest
+// waits at the door (`guard::Mode::Door`) until this player said yes ([`leonida_story_yes`]), and
+// only then takes what a story session brings. A host that says nothing of a story, any older one
+// among them, is free roam as before.
+
+use crate::guard;
+
+/// What a host asks for, before the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostRules {
+    /// The story, for this many players (2 or 4); free roam without.
+    pub story: Option<u8>,
+    /// The most players, the host included.
+    pub players: u8,
+    /// Whether the players may shoot each other.
+    pub shoot: bool,
+}
+
+/// The host's story, as far as a guest was told: for how many, and who has the partner's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Told {
+    players: u8,
+    partner: u32,
+}
+
+/// A session as its two sides agreed on it.
+struct Agreed {
+    /// This player's game may play the story with others ([`leonida_begin`]).
+    open: bool,
+    told: Option<Told>,
+    yes: bool,
+    /// When a guest first saw its host in the world.
+    met_ms: u64,
+    /// When the host last said that it is the story.
+    said_ms: u64,
+    /// The race whose start was said again, and when its stop is to be.
+    race_again: u32,
+    stop_again_ms: u64,
+}
+
+static AGREED: Mutex<Agreed> = Mutex::new(Agreed::NEW);
+
+impl Agreed {
+    const NEW: Agreed = Agreed {
+        open: false,
+        told: None,
+        yes: false,
+        met_ms: 0,
+        said_ms: 0,
+        race_again: 0,
+        stop_again_ms: 0,
+    };
+}
+
+fn agreed() -> std::sync::MutexGuard<'static, Agreed> {
+    AGREED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How often a story's host says that it is one: a packet may be lost, and a guest at the door
+/// waits [`DOOR_MS`] for it.
+const STORY_SAID_EVERY_MS: u64 = 1_000;
+const DOOR_MS: u64 = 2_500;
+/// A race's start and its stop are said once more after this long, for a guest who missed them.
+const RACE_AGAIN_MS: u64 = 500;
+
+/// Before a session: what it is to be, for its host (`Some`) or a guest. `story_open`: whether
+/// this game plays the story with others at all; without it a guest of a story session plays in
+/// free roam beside it, as before there were modes.
+pub fn leonida_begin(host: Option<HostRules>, story_open: bool) {
+    leonida_over();
+    WAS_ON.store(false, Ordering::Release);
+    *agreed() = Agreed { open: story_open, ..Agreed::NEW };
+    let Some(rules) = host else {
+        guard::enter(if story_open { guard::Mode::Door } else { guard::Mode::Free });
+        return;
+    };
+    let story = rules.story.filter(|_| story_open).map(|n| n.clamp(2, 4));
+    // What this host's state says of its missions: only a story shares them.
+    set_story_sync(story.is_some());
+    COOP_STORY_COOP_ACTIVE_MODE.store(story.is_some(), Ordering::Release);
+    COOP_STORY_COOP_MAX_PLAYERS.store(story.unwrap_or(2), Ordering::Release);
+    set_lobby_max_players(story.unwrap_or(rules.players));
+    set_friendly_fire(rules.shoot);
+    guard::enter(if story.is_some() { guard::Mode::StoryHost } else { guard::Mode::Free });
+}
+
+/// After a session, and before one: nothing of its mode and rules is left.
+pub fn leonida_over() {
+    guard::enter(guard::Mode::Free);
+    *agreed() = Agreed::NEW;
+    COOP_STORY_COOP_ACTIVE_MODE.store(false, Ordering::Release);
+    COOP_STORY_MISSION_ACTIVE.store(false, Ordering::Release);
+    COOP_PASSIVE_MODE.store(false, Ordering::Release);
+    COOP_FRIENDLY_FIRE.store(false, Ordering::Release);
+    set_story_sync(true);
+}
+
+/// A session was on at the last update.
+static WAS_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether a session just ended: told once, and not once another one was begun ([`leonida_begin`]).
+pub(crate) fn leonida_just_ended() -> bool {
+    !is_active() && WAS_ON.swap(false, Ordering::AcqRel)
+}
+
+/// The story of the session on, for how many: what this player plays, or what the host plays.
+pub fn leonida_story() -> Option<u8> {
+    match guard::mode() {
+        guard::Mode::StoryHost | guard::Mode::StoryGuest => Some(story_coop_max_players()),
+        guard::Mode::Free | guard::Mode::Door => None,
+    }
+}
+
+/// The host's story this player was not asked into, or has not said yes to.
+pub fn leonida_story_offered() -> Option<u8> {
+    let a = agreed();
+    a.told.filter(|_| guard::mode() != guard::Mode::StoryGuest).map(|t| t.players)
+}
+
+/// Whether a guest waits: for the host's mode, or for this player's yes.
+pub fn leonida_at_the_door() -> bool {
+    is_active() && guard::mode() == guard::Mode::Door
+}
+
+/// This player says yes to the host's story. False when there is none to say yes to.
+pub fn leonida_story_yes() -> bool {
+    let mut a = agreed();
+    a.yes = a.open && a.told.is_some();
+    a.yes
+}
+
+/// The host's word on the story, kept for [`leonida_session_step`]. True when the engine may take
+/// it as it stands: only its own tests, which run without Leonida's limits.
+fn leonida_story_told(story: bool, players: u8, partner: u32) -> bool {
+    if !guard::on() {
+        return true;
+    }
+    let mut a = agreed();
+    a.told = story.then(|| Told { players: players.clamp(2, 4), partner });
+    a.yes &= story;
+    false
+}
+
+/// What a guest's mode becomes. `met`: for how long the host has been seen; `story`: whether its
+/// own state says that missions are shared (a Menyoo host's does in free roam too).
+fn guest_mode(now: guard::Mode, a: &Agreed, met: Option<u64>, story: bool) -> guard::Mode {
+    use guard::Mode::{Door, Free, StoryGuest};
+    match (now, a.told) {
+        (_, Some(_)) if a.yes && story => StoryGuest,
+        (StoryGuest, _) => Free,
+        (Door, told) if met.is_some_and(|ms| !story || (told.is_none() && ms >= DOOR_MS)) => Free,
+        (as_is, _) => as_is,
+    }
+}
+
+/// The session's share of an update, before the engine's. True when the host's story just ended
+/// for this guest while the session goes on: its marks are to be taken away.
+pub(crate) fn leonida_session_step() -> bool {
+    if !is_active() || !guard::on() {
+        return false;
+    }
+    WAS_ON.store(true, Ordering::Release);
+    let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
+        return false;
+    };
+    let now_ms = coop_now_ms();
+    match rt.mode {
+        COOP_MODE_HOST => {
+            host_says_again(&mut rt, now_ms);
+            false
+        }
+        COOP_MODE_CLIENT => guest_step(&mut rt, now_ms),
+        _ => false,
+    }
+}
+
+fn host_says_again(rt: &mut CoopRuntime, now_ms: u64) {
+    let mut a = agreed();
+    if guard::mode() == guard::Mode::StoryHost
+        && !rt.peers.is_empty()
+        && now_ms.saturating_sub(a.said_ms) >= STORY_SAID_EVERY_MS
+    {
+        a.said_ms = now_ms;
+        let _ = send_story_mode_config_locked(rt);
+    }
+    let left = rt.race.countdown_end_ms.saturating_sub(now_ms);
+    if rt.race.phase == RACE_PHASE_COUNTDOWN {
+        a.stop_again_ms = 0;
+        if a.race_again != rt.race.race_id && left > 0 && left <= 3_000 - RACE_AGAIN_MS {
+            a.race_again = rt.race.race_id;
+            send_race(rt, left as u16);
+        }
+    } else if a.stop_again_ms != 0 && now_ms >= a.stop_again_ms {
+        a.stop_again_ms = 0;
+        if rt.race.phase == RACE_PHASE_IDLE {
+            send_race(rt, 0);
+        }
+    }
+}
+
+/// The race as it is, to every guest.
+fn send_race(rt: &mut CoopRuntime, countdown_ms: u16) {
+    rt.party_seq = rt.party_seq.wrapping_add(1);
+    let msg = PartySyncMsg::RaceControl {
+        phase: rt.race.phase,
+        start_pos: rt.race.start_pos,
+        finish_pos: rt.race.finish_pos,
+        countdown_ms,
+        race_id: rt.race.race_id,
+    };
+    let pkt = PartySyncPacket { peer_id: rt.local_peer_id, seq: rt.party_seq, flags: 0, msg };
+    let _ = send_raw_to_all_locked(rt, &pkt.encode());
+}
+
+fn guest_step(rt: &mut CoopRuntime, now_ms: u64) -> bool {
+    let mut a = agreed();
+    let host = rt.host_peer_id;
+    if a.met_ms == 0 && host != 0 && rt.peers.iter().any(|p| p.peer_id == host && p.has_valid_pose) {
+        a.met_ms = now_ms.max(1);
+    }
+    let met = (a.met_ms != 0).then(|| now_ms.saturating_sub(a.met_ms));
+    let was = guard::mode();
+    let story = COOP_HOST_STORY_SYNC.load(Ordering::Acquire);
+    let is = guest_mode(was, &a, met, story);
+    if is == guard::Mode::StoryGuest
+        && let Some(told) = a.told
+        && (was != is || rt.designated_story_partner_peer_id != told.partner)
+    {
+        rt.story_coop_mode = true;
+        rt.story_coop_max_players = told.players;
+        rt.designated_story_partner_peer_id = told.partner;
+        rt.story.enabled = true;
+        COOP_STORY_COOP_MAX_PLAYERS.store(told.players, Ordering::Release);
+        COOP_DESIGNATED_PARTNER_PEER_ID.store(told.partner, Ordering::Release);
+        COOP_STORY_COOP_ACTIVE_MODE.store(true, Ordering::Release);
+    }
+    if was == is {
+        return false;
+    }
+    guard::enter(is);
+    let ended = was == guard::Mode::StoryGuest;
+    if ended {
+        a.yes = false;
+        rt.story_coop_mode = false;
+        rt.story.active = false;
+        COOP_STORY_COOP_ACTIVE_MODE.store(false, Ordering::Release);
+        COOP_STORY_MISSION_ACTIVE.store(false, Ordering::Release);
+    }
+    if was == guard::Mode::Door {
+        // What came once while this player was at the door comes again: the place beside the host,
+        // its time, weather and traffic.
+        rt.pending_auto_tp_to_host = COOP_AUTO_TP_HOST.load(Ordering::Relaxed);
+        rt.last_world_sync_hour_min = (255, 255);
+        rt.last_world_sync_weather = -999;
+        rt.client_last_ws_digest = 0;
+    }
+    ended
+}
+
+/// Stops the race of the session, for everybody.
+pub fn leonida_stop_race() -> bool {
+    let stopped = stop_street_race();
+    if stopped {
+        agreed().stop_again_ms = coop_now_ms() + RACE_AGAIN_MS;
+    }
+    stopped
+}
+
+/// Whether a race is on (its countdown counts).
+pub fn leonida_racing() -> bool {
+    hud_view().is_some_and(|v| v.race.as_ref().is_some_and(|r| r.phase != HudRacePhase::Over))
+}
+
+#[cfg(test)]
+mod leonida_session_tests {
+    use super::*;
+    use crate::guard::Mode::{Door, Free, StoryGuest};
+
+    fn told(yes: bool) -> Agreed {
+        Agreed { open: true, told: Some(Told { players: 2, partner: 9 }), yes, ..Agreed::NEW }
+    }
+
+    #[test]
+    fn a_guest_waits_at_the_door_until_the_mode_is_known_and_the_story_is_agreed_to() {
+        let silent = Agreed { open: true, ..Agreed::NEW };
+        assert_eq!(guest_mode(Door, &silent, None, false), Door, "the host is not seen yet");
+        assert_eq!(guest_mode(Door, &silent, Some(0), false), Free, "it shares no missions");
+        assert_eq!(guest_mode(Door, &silent, Some(100), true), Door, "it may still say so");
+        assert_eq!(guest_mode(Door, &silent, Some(DOOR_MS), true), Free);
+        // Told and not agreed to: at the door for as long as it takes, whatever the host sends.
+        assert_eq!(guest_mode(Door, &told(false), Some(600_000), true), Door);
+        assert_eq!(guest_mode(Door, &told(true), Some(600_000), true), StoryGuest);
+        assert_eq!(guest_mode(Door, &told(false), Some(9), false), Free, "it shares none after all");
+        // Told in the middle of a session: free roam goes on until agreed to.
+        assert_eq!(guest_mode(Free, &told(false), Some(9), true), Free);
+        assert_eq!(guest_mode(Free, &told(true), Some(9), true), StoryGuest);
+        // The host is done with it.
+        assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), false), Free);
+        assert_eq!(guest_mode(StoryGuest, &silent, Some(9), true), Free);
+        assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), true), StoryGuest);
+    }
+
+    /// A race over this PC's own loopback, the guest being a socket: the start is said twice, the
+    /// view has the countdown, the finish and the standings, and the stop is said.
+    #[test]
+    fn a_race_is_said_and_shown_and_stopped() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        assert!(!start_street_race([0.0; 3], [10.0; 3]) && !leonida_racing(), "without a session");
+        let bound = host_lobby(0, "RaceHost").expect("host lobby");
+        let port: u16 = bound.rsplit(':').next().unwrap().parse().unwrap();
+        let guest = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("a socket");
+        guest.set_nonblocking(true).unwrap();
+        let state = CoopPacket {
+            kind: PKT_STATE,
+            peer_id: 0x5241_4345,
+            name: "Racer".into(),
+            pos: [100.0, 205.0, 10.0],
+            health_pct: 100,
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        let to = (Ipv6Addr::LOCALHOST, port);
+        let _ = guest.send_to(&state.encode(), to);
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        for _ in 0..200 {
+            let _ = tick_network_and_peers(&local);
+            if hud_view().is_some_and(|v| !v.players.is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (A waypoint has no height.)
+        assert!(start_street_race([100.0, 200.0, 10.0], [100.0, 500.0, 0.0]));
+        let actions = tick_network_and_peers(&local);
+        assert!(actions.auto_teleport_pos.is_none() && actions.summon_pos.is_none());
+        let race = hud_view().and_then(|v| v.race.clone()).expect("the race");
+        assert!(matches!(race.phase, HudRacePhase::Countdown { left_ms: 1..=3_000 }), "{race:?}");
+        assert!(leonida_racing() && race.finish[1] == 500.0);
+        {
+            let mut rt = COOP_RUNTIME.lock().unwrap();
+            // Half a second on, and the start is said again, once.
+            rt.race.countdown_end_ms -= RACE_AGAIN_MS;
+            let now = coop_now_ms();
+            host_says_again(&mut rt, now);
+            host_says_again(&mut rt, now);
+            rt.race.countdown_end_ms = now;
+        }
+        let _ = tick_network_and_peers(&local);
+        let race_id = COOP_RUNTIME.lock().unwrap().race.race_id;
+        let msg = PartySyncMsg::RaceProgress {
+            race_id,
+            dist_to_finish_m: 120.0,
+            finished: false,
+            elapsed_ms: 0,
+        };
+        let progress = PartySyncPacket { peer_id: 0x5241_4345, seq: 1, flags: 0, msg };
+        let _ = guest.send_to(&progress.encode(), to);
+        let mut rows = Vec::new();
+        for _ in 0..100 {
+            let _ = tick_network_and_peers(&local);
+            rows = hud_view().and_then(|v| v.race.clone()).map_or(Vec::new(), |r| r.rows);
+            if rows.len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shown: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.own)).collect();
+        assert_eq!(shown, [("Racer", false), ("RaceHost", true)], "the nearer first");
+        assert!((rows[1].metres - 300.0).abs() < 1.0 && rows[1].done_ms.is_none());
+        assert!(leonida_stop_race());
+        let _ = tick_network_and_peers(&local);
+        assert!(!leonida_racing());
+        let mut said = Vec::new();
+        let mut buf = [0u8; 1500];
+        while let Ok(n) = guest.recv(&mut buf) {
+            if let Some(MycpPacket::PartySync(p)) = MycpPacket::decode(&buf[..n])
+                && let PartySyncMsg::RaceControl { phase, .. } = p.msg
+            {
+                said.push(phase);
+            }
+        }
+        assert_eq!(said, [RACE_PHASE_COUNTDOWN, RACE_PHASE_COUNTDOWN, RACE_PHASE_IDLE]);
+        let _ = leave_lobby();
+        *agreed() = Agreed::NEW;
+    }
+
+    /// In a process of its own ([`a_story_is_played_once_agreed_to`]): Leonida's limits are on or
+    /// off for all of one.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_a_guest_agrees_to_a_story_and_it_ends() {
+        crate::guard::set(true);
+        const HOST: u32 = 0x5354_4F01;
+        let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+        host.set_nonblocking(true).unwrap();
+        let to = host.local_addr().unwrap();
+        leonida_begin(None, true);
+        join_lobby(&to.to_string(), "Guest").expect("join");
+        assert!(leonida_at_the_door());
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        let mut buf = [0u8; 1500];
+        let mut seq = 0u16;
+        let mut step = |story: bool, told: Option<bool>| {
+            seq += 1;
+            let mut from = None;
+            while let Ok((_, src)) = host.recv_from(&mut buf) {
+                from = Some(src);
+            }
+            if let Some(src) = from {
+                let state = CoopPacket {
+                    kind: PKT_STATE,
+                    peer_id: HOST,
+                    name: "Host".into(),
+                    pos: [600.0, 200.0, 10.0],
+                    flags: FLAG_IS_HOST | if story { FLAG_STORY_COOP } else { 0 },
+                    health_pct: 100,
+                    seq,
+                    ..CoopPacket::default()
+                };
+                let _ = host.send_to(&state.encode(), src);
+                let mut say = |msg| {
+                    let pkt = StorySyncPacket { peer_id: HOST, seq, flags: 0, msg };
+                    let _ = host.send_to(&pkt.encode(), src);
+                };
+                if let Some(story_coop) = told {
+                    say(StorySyncMsg::StoryModeConfig {
+                        story_coop,
+                        max_players: 2,
+                        designated_partner_peer_id: 5,
+                    });
+                }
+                say(StorySyncMsg::MissionLifecycle {
+                    active: true,
+                    script_hash: 7,
+                    stage: 1,
+                    mission_retry_seq: 0,
+                    host_pos: [600.0, 200.0, 10.0],
+                    partner_pos: [600.0, 200.0, 10.0],
+                    partner_veh_nid: 0,
+                    partner_seat: -1,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            leonida_session_step();
+            let mut actions = tick_network_and_peers(&local);
+            crate::guard::keep(&mut actions);
+            actions
+        };
+        // At the door: told what it is, and nothing of the host's gets in, for as long as it takes.
+        for _ in 0..260 {
+            let a = step(true, Some(true));
+            assert!(a.peers.is_empty() && a.auto_teleport_pos.is_none());
+            assert!(a.mission_lifecycle.is_none() && !story_sync_enabled() && !is_story_coop_mode());
+        }
+        assert_eq!((leonida_story_offered(), leonida_story()), (Some(2), None));
+        assert!(leonida_at_the_door(), "longer than a host may take to say its mode");
+        // Yes: beside the host, and its mission comes.
+        assert!(leonida_story_yes());
+        let (mut beside, mut mission) = (false, false);
+        for _ in 0..40 {
+            let a = step(true, Some(true));
+            beside |= a.auto_teleport_pos.is_some();
+            mission |= a.mission_lifecycle.is_some();
+        }
+        assert!(beside && mission && !leonida_at_the_door());
+        assert_eq!((leonida_story_offered(), leonida_story()), (None, Some(2)));
+        assert!(is_story_coop_mode() && story_sync_enabled() && is_story_mission_active());
+        // The host is done with the story: free roam, and another one is asked about again.
+        for _ in 0..40 {
+            step(false, Some(false));
+        }
+        assert!(leonida_story().is_none() && !leonida_at_the_door());
+        assert!(!is_story_coop_mode() && !is_story_mission_active() && !story_sync_enabled());
+        for _ in 0..40 {
+            assert!(step(true, Some(true)).mission_lifecycle.is_none());
+        }
+        assert_eq!((leonida_story_offered(), leonida_story()), (Some(2), None));
+        let _ = leave_lobby();
+        assert!(leonida_just_ended() && !leonida_just_ended());
+        leonida_over();
+        assert!(leonida_story_offered().is_none() && crate::guard::mode() == Free);
+    }
+
+    #[test]
+    fn a_story_is_played_once_agreed_to() {
+        let run = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--ignored"])
+            .arg("coop::leonida_session_tests::alone_a_guest_agrees_to_a_story_and_it_ends")
+            .output()
+            .expect("run");
+        let said = String::from_utf8_lossy(&run.stdout);
+        let why = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+}

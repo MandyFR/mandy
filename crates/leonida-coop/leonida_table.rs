@@ -42,3 +42,11 @@ mod leonida_table_tests {
         assert!(!RvaTable::default().leonida_matches(|_| Some([0xE8, 0, 0, 0, 0])));
     }
 }
+
+/// The point the player placed on the map, and no route or mark of a mission's; its height is 0
+/// where the map does not say it.
+pub(crate) fn leonida_placed_point(base: u64, rvas: &RvaTable) -> Option<[f32; 3]> {
+    let mut reader = FastSafeReader::new();
+    read_active_waypoint_with_reader(&mut reader, base, rvas, true, None, false, None, true)
+        .map(|(pos, _)| pos)
+}
