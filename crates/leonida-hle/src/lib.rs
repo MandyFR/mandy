@@ -35,6 +35,8 @@ pub mod modules;
 pub mod online;
 mod online_hud;
 pub mod inputnames;
+#[cfg(windows)]
+mod rear_speakers;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

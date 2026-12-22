@@ -306,6 +306,26 @@ fn with_backoff(
     ret
 }
 
+/// The title's initializer, after a look at the speakers of the device it is
+/// given (`crate::rear_speakers`).
+unsafe extern "system" fn init_on(
+    this: *mut c_void,
+    device: *mut c_void,
+    headphones: u32,
+    device_changed: u32,
+    config: *const c_void,
+) -> u32 {
+    // SAFETY: `ORIGINAL` holds the trampoline created by `leonida_loader::detour`
+    // for `SpatialInitFn`, seen by `hook_spatial_init` before it passes this on;
+    // `device` is the title's own live `IMMDevice`, or one the fallback holds.
+    unsafe {
+        #[cfg(windows)]
+        crate::rear_speakers::watch(device);
+        let orig: SpatialInitFn = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
+        orig(this, device, headphones, device_changed, config)
+    }
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -313,13 +333,10 @@ unsafe extern "system" fn hook_spatial_init(
     device_changed: u32,
     config: *const c_void,
 ) -> u32 {
-    let orig_addr = ORIGINAL.load(Ordering::Acquire);
-    if orig_addr == 0 {
+    if ORIGINAL.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    // SAFETY: `ORIGINAL` holds the trampoline created by `leonida_loader::detour`
-    // for `SpatialInitFn`.
-    let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
+    let orig: SpatialInitFn = init_on;
 
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
