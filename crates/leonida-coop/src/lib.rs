@@ -10,6 +10,7 @@ pub mod creation;
 pub mod gifts;
 pub mod guard;
 pub mod hook;
+pub mod meter;
 pub mod names;
 pub mod seating;
 pub mod share;

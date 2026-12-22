@@ -670,6 +670,11 @@ pub fn traffic_shared() -> bool {
     active() && coop::leonida_traffic_shared(hosting())
 }
 
+/// Whether this game's own cars and passers-by are to stay away: a guest's, while the host's are in their streets.
+pub fn own_streets_away() -> bool {
+    active() && coop::leonida_streets_are_the_hosts()
+}
+
 /// Whether the time and the weather are the host's for everybody.
 pub fn world_shared() -> bool {
     active() && coop::effective_sync_world()

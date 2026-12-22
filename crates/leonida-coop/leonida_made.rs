@@ -155,61 +155,97 @@ fn stays_with_the_guest(base: u64, rvas: &RvaTable, entity: u64) -> bool {
             && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT
 }
 
-/// One of the guest's own streets the title was asked to take away.
+/// One of the guest's own streets: a car or somebody, and where.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Asked {
+struct Own {
     entity: u64,
     number: u32,
+    car: bool,
+    place: [f32; 3],
+}
+
+/// One the title was asked to take away: when it was first, when it was last, and how many times.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Asked {
+    own: Own,
+    first: u64,
     at: u64,
     times: u8,
 }
 
 static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
-/// In updates of the title: how long one asked for is waited for before it is asked again, how soon another at its address
-/// is the same one made anew, and for how long one that stays all the same is let be.
+/// In updates of the title: how long one asked for is waited for before it is asked again, after how many one that is still
+/// there is kept out of sight meanwhile, and for how long the title is not asked again after [`ASK_TIMES`].
 const ASK_AGAIN: u64 = 300;
-const MADE_ANEW: u64 = 120;
+const GONE_BY: u64 = 60;
 const LET_BE: u64 = 3_600;
 const ASK_TIMES: u8 = 3;
+/// Another one this near to where one was taken away is that one, made again on the spot, in metres.
+const ON_THE_SPOT_M: f32 = 3.0;
 
-/// Whether to ask the title to take this one away now, at the update `tick`. It takes a character away some updates later,
-/// and some it keeps, or makes again on the spot: those are asked for three times and let be for a while.
-fn may_ask(asked: &mut Vec<Asked>, entity: u64, number: u32, tick: u64) -> bool {
-    asked.retain(|a| tick.saturating_sub(a.at) < LET_BE);
-    let Some(a) = asked.iter_mut().find(|a| a.entity == entity) else {
-        asked.push(Asked { entity, number, at: tick, times: 1 });
-        return true;
-    };
-    let since = tick.saturating_sub(a.at);
-    let anew = a.number != number;
-    if anew && since >= MADE_ANEW && a.times < ASK_TIMES {
-        // Another one altogether.
-        *a = Asked { entity, number, at: tick, times: 1 };
-        return true;
-    }
-    if a.times >= ASK_TIMES || !anew && since < ASK_AGAIN {
-        return false;
-    }
-    a.times += 1;
-    if a.times == ASK_TIMES {
-        let why = if anew { "is made again on the spot" } else { "stays" };
-        tracing::info!(target: "leonida_coop::proxy", "one of this game's own streets {why}: let be for a while");
-    }
-    (a.number, a.at) = (number, tick);
-    true
+/// What to do with one of them now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Answer {
+    ask: bool,
+    hide: bool,
 }
 
-/// Leaves in `goes` what the title may be asked to take away ([`may_ask`]).
-fn ask_once(base: u64, rvas: &RvaTable, goes: &mut Vec<u64>, tick: u64) {
+/// What to do with `own` at the update `tick`. The title takes a character away some updates later, and some it keeps, or
+/// makes again on the spot: those are asked for three times, and what stays all the same is kept out of sight, not left
+/// beside what the host has there. Known by itself and by its place, never by its address alone: the title gives an address
+/// to another soon, somewhere else, and that one was never asked for. `stands`: whether that very one is still there.
+fn may_ask(asked: &mut Vec<Asked>, own: Own, tick: u64, stands: impl Fn(&Own) -> bool) -> Answer {
+    asked.retain(|a| tick.saturating_sub(a.at) < LET_BE);
+    let itself = |a: &Asked| (a.own.entity, a.own.number) == (own.entity, own.number);
+    if let Some(a) = asked.iter_mut().find(|a| itself(a)) {
+        let ask = a.times < ASK_TIMES && tick.saturating_sub(a.at) >= ASK_AGAIN;
+        if ask {
+            (a.at, a.times) = (tick, a.times + 1);
+        }
+        return Answer { ask, hide: tick.saturating_sub(a.first) >= GONE_BY };
+    }
+    let again = |a: &Asked| a.own.car == own.car && near(a.own.place, own.place, ON_THE_SPOT_M) && !stands(&a.own);
+    // (Of several that stood there, the one asked for the most.)
+    let Some(a) = asked.iter_mut().filter(|a| again(a)).max_by_key(|a| a.times) else {
+        asked.push(Asked { own, first: tick, at: tick, times: 1 });
+        return Answer { ask: true, hide: false };
+    };
+    let ask = a.times < ASK_TIMES;
+    if ask {
+        a.times += 1;
+        if a.times == ASK_TIMES {
+            let what = if own.car { "car" } else { "passer-by" };
+            tracing::info!(target: "leonida_coop::proxy", "a {what} of this game's own streets is made again on the spot: out of sight if it comes back");
+        }
+    }
+    (a.own, a.first, a.at) = (own, tick, tick);
+    Answer { ask, hide: !ask }
+}
+
+/// Leaves in `goes` what the title may be asked to take away ([`may_ask`]). What is to be out of sight.
+fn ask_once(base: u64, rvas: &RvaTable, goes: &mut Vec<u64>, tick: u64) -> Vec<u64> {
+    let mut hide = Vec::new();
     if goes.is_empty() {
-        return;
+        return hide;
     }
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    goes.retain(|e| {
-        let going = trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, *e)
-            && is_ped_destroying_or_missing_ecs_comp(base, rvas, *e);
-        !going && may_ask(&mut asked, *e, entity_number(rvas, *e), tick)
+    goes.retain(|&e| {
+        let car = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, e);
+        if !car
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, e)
+            && is_ped_destroying_or_missing_ecs_comp(base, rvas, e)
+        {
+            return false;
+        }
+        let Some((_, _, _, place)) = trainer::read_entity_basis_and_pos(e, rvas) else { return false };
+        let own = Own { entity: e, number: entity_number(rvas, e), car, place };
+        let answer = may_ask(&mut asked, own, tick, |o| still_stands(base, rvas, o.entity, o.number));
+        if answer.hide {
+            hide.push(e);
+        }
+        answer.ask
     });
+    hide
 }
 
 /// The entities the engine kept from the update before, by address, with the title's number of each.
@@ -537,8 +573,11 @@ mod leonida_made_tests {
             }
         }
         assert_eq!([asks[&slow], asks[&kept], asks[&anew]], [1, 3, 3]);
-        // Another one altogether at an address of before.
-        assert!(may_ask(&mut vec![Asked { entity: 7, number: 1, at: 0, times: 1 }], 7, 2, 200));
+        // Another one altogether at an address of before: somewhere else, and whatever was asked there.
+        let own = Own { entity: 7, number: 1, car: false, place: HERE };
+        let elsewhere = Own { number: 2, place: [HERE[0] + 40.0, HERE[1], HERE[2]], ..own };
+        let before = Asked { own, first: 0, at: 0, times: ASK_TIMES };
+        assert_eq!(may_ask(&mut vec![before], elsewhere, 200, |_| false), Answer { ask: true, hide: false });
         ASKED.lock().unwrap().clear();
     }
 
