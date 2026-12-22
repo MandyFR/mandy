@@ -24,7 +24,8 @@
 //!   `menu <menu id> [value]` gives any item of the menu a value as its keys would, `check` logs the items that
 //!   cannot be done. `online <host|host:<port>|join:<code or address>|leave|status>` hosts, joins or leaves a
 //!   session as F1's Online tab would (with its name), and logs the session in one line; `online share` logs what the
-//!   players made appear, and `online share:see:<0|1>` hides or shows the others'.
+//!   players made appear, `online share:see:<0|1>` hides or shows the others', `online share:all:<0|1>` is « share
+//!   everything », and `online together:<...>` does what the F4 menu's page of that name does.
 //! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -50,6 +51,7 @@ mod flight;
 pub mod online;
 mod peds;
 mod placed;
+mod together;
 mod weapons;
 mod world;
 
@@ -1093,6 +1095,7 @@ fn run_command(command: Command) {
             let kind = what.split(':').next().unwrap_or_default();
             let said = match kind {
                 "share" => leonida_hle::online::share::asked(&what),
+                "together" => leonida_hle::online::together::asked(&what),
                 _ => leonida_hle::settings::online_asked(&what),
             };
             return log(&format!("online {kind}: {said:?}"));
@@ -1637,7 +1640,7 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
             // SAFETY: forwarded from this function's contract.
-            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash) },
+            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash, weapons::AMMO) },
             Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }
@@ -2358,6 +2361,8 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             unsafe { peds::coop_step(self, frame) };
         }
+        // SAFETY: as above.
+        unsafe { together::step(self, frame) };
         let sync = CLOCK_SYNC.load(Ordering::Relaxed);
         let wanted = if sync { Some(local_time()) } else { clock_held() };
         if let Some((hour, minute, second)) = wanted.filter(|_| self.sites.has(CLOCK_SITES)) {
@@ -2427,6 +2432,7 @@ fn work_waits(frame: u64) -> bool {
         || weapons::waits(frame)
         || world::waits()
         || leonida_hle::online::wants_step()
+        || together::waits(frame)
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -2821,6 +2827,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         }),
         _ => {
             return peds::available(game, id)
+                .or_else(|| together::available(id))
                 .or_else(|| world::available(game, id))
                 .or_else(|| effects::available(game, id));
         }
@@ -2859,14 +2866,17 @@ fn value(id: &str) -> Option<Value> {
         "weather.index" => Value::Number(game.weather().map_or(0.0, |w| f64::from(w.next))),
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
         _ => {
-            return peds::value(id).or_else(|| world::value(id)).or_else(|| effects::value(id).map(Value::Bool));
+            return peds::value(id)
+                .or_else(|| together::value(id))
+                .or_else(|| world::value(id))
+                .or_else(|| effects::value(id).map(Value::Bool));
         }
     })
 }
 
 fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
     let game = GAME.get()?;
-    if let Some(done) = peds::apply(id, value).or_else(|| world::apply(id, value)) {
+    if let Some(done) = together::apply(id, value).or_else(|| peds::apply(id, value)).or_else(|| world::apply(id, value)) {
         return Some(done);
     }
     let asked = |request: Request, line: String| -> Result<Option<String>, String> {

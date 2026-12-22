@@ -18726,6 +18726,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             .map_or_else(|| "Friend".to_owned(), |p| p.name.clone());
                         rt.last_teleport_invite = Some((sname.clone(), *pos));
                         push_chat_locked(&mut rt, sname, "Invited you to Teleport!".to_owned());
+                        // Leonida: held out to this player as an invitation of ours.
+                        actions.shared.push(leonida_invitation(evt.peer_id, rt.local_peer_id));
                     }
                     CoopEventKind::SummonAll { pos } => {
                         let eff_host_id = if rt.is_dedicated_server {

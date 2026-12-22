@@ -57,6 +57,7 @@ pub mod settings;
 pub mod shelf;
 pub mod shown;
 pub mod style;
+pub mod together;
 pub mod tree;
 mod vehicle_signs;
 pub mod vehicles;

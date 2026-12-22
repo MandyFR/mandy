@@ -250,13 +250,14 @@ pub struct App {
     last: Option<(View, f32)>,
     painted_at: Option<Instant>,
     /// The generation of the Lua mods' pages the menu was made from.
-    mods_seen: u64,
+    /// The mods' and the Together page's.
+    mods_seen: (u64, u64),
 }
 
 impl App {
     pub fn new(source: Box<dyn FontSource + Send>) -> App {
         App {
-            mods_seen: crate::mods::generation(),
+            mods_seen: (crate::mods::generation(), crate::together::generation()),
             menu: {
                 let mut menu = Menu::new(pages_with_mods(), VISIBLE);
                 for (page, find) in crate::tree::SEARCHES {
@@ -275,9 +276,9 @@ impl App {
         }
     }
 
-    /// Takes in the Lua mods' pages if they changed; whether they did.
+    /// Takes in the Lua mods' pages, and the Together page's line, if they changed; whether they did.
     pub fn refresh_mods(&mut self) -> bool {
-        let now = crate::mods::generation();
+        let now = (crate::mods::generation(), crate::together::generation());
         if now == self.mods_seen {
             return false;
         }

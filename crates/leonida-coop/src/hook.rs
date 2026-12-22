@@ -57420,6 +57420,7 @@ include!("../leonida_tick.rs");
 include!("../leonida_updates.rs");
 include!("../leonida_share.rs");
 include!("../leonida_give_back.rs");
+include!("../leonida_together.rs");
 include!("../leonida_share_objects.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_model.rs");

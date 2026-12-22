@@ -255,6 +255,7 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     } else {
         me
     };
+    WEAPON_IN_HAND.store(weapon_in_hand(base, rvas, local_ped), Ordering::Relaxed);
     let settled = !is_world_transition_or_loading_live(base, rvas)
         && (!session || COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed) == 0);
     // One entity asked of the title in an update, the players' own before the copies.
@@ -264,7 +265,8 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     }
     let own = (session && tick % LOOK_EVERY == 0)
         .then(|| [(ThingKind::Vehicle, own_vehicle(&title)), (ThingKind::Object, own_objects(&title))]);
-    let say = crate::share::with(|s| {
+    let there: Vec<u32> = title.players.iter().map(|p| p.id).collect();
+    let mut say = crate::share::with(|s| {
         if !session {
             s.mine = Default::default();
             s.theirs.clear();
@@ -273,7 +275,6 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
                 s.mine.look(kind, own);
             }
             if crate::share::sees() {
-                let there: Vec<u32> = title.players.iter().map(|p| p.id).collect();
                 s.theirs.keep(&there, now);
             } else {
                 s.theirs.clear();
@@ -286,6 +287,9 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
         }
         if session { s.mine.say(now) } else { Vec::new() }
     });
+    if session {
+        say.extend(crate::gifts::say(&there));
+    }
     crate::coop::leonida_share(say);
     let gone = std::mem::take(&mut title.gone);
     if !gone.is_empty() {
@@ -319,17 +323,13 @@ fn own_vehicle(title: &Title<'_>) -> Vec<Seen> {
 
 /// What the others said this step, as `crate::guard` left it.
 fn take_shared(shared: Vec<crate::share::SharedCmd>) {
-    if shared.is_empty() || !crate::share::sees() {
-        return;
-    }
-    let now = Instant::now();
-    crate::share::with(|s| {
-        for cmd in shared {
-            match cmd.msg {
-                menyoo_mp_proto::ShareMsg::Things { kind, things } => s.theirs.hear(cmd.peer_id, kind, &things, now),
-                // Not by this version.
-                _ => {}
+    for crate::share::SharedCmd { peer_id, msg } in shared {
+        match msg {
+            menyoo_mp_proto::ShareMsg::Things { kind, things } if crate::share::sees() => {
+                crate::share::with(|s| s.theirs.hear(peer_id, kind, &things, Instant::now()));
             }
+            menyoo_mp_proto::ShareMsg::Things { .. } => {}
+            msg => crate::gifts::hear(peer_id, &msg),
         }
-    });
+    }
 }

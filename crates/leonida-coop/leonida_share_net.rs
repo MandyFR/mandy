@@ -1,7 +1,7 @@
 // What the players make appear, between the packets and `share.rs`: included into `coop.rs` so it
 // can read its session. Written for Leonida.
 
-use menyoo_mp_proto::{ShareMsg, SharePacket};
+use menyoo_mp_proto::{Offer, OfferKind, ShareMsg, SharePacket};
 
 /// Hands a player's packet to the title's update; a direct host passes it on to the others first,
 /// as it does the players' other packets (a room's relay does so by itself).
@@ -16,6 +16,13 @@ fn leonida_shared(rt: &CoopRuntime, passes_on: bool, packet: SharePacket, action
         }
     }
     actions.shared.push(crate::share::SharedCmd { peer_id: packet.peer_id, msg: packet.msg });
+}
+
+/// The original engine's invitation to come beside player `from`, as one of ours; its number 0 is not
+/// answered.
+pub(crate) fn leonida_invitation(from: u32, to: u32) -> crate::share::SharedCmd {
+    let offer = Offer { kind: OfferKind::Come, item: 0, amount: 0 };
+    crate::share::SharedCmd { peer_id: from, msg: ShareMsg::Offer { to, id: 0, offer } }
 }
 
 /// Says `messages` to the others.
@@ -39,6 +46,8 @@ pub(crate) fn leonida_share(messages: Vec<ShareMsg>) {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SharePlayer {
     pub(crate) id: u32,
+    /// Where they are, once their game said so.
+    pub(crate) at: Option<[f32; 3]>,
     /// The vehicle they are in here, and the one they left.
     pub(crate) in_vehicle: u64,
     pub(crate) left: u64,
@@ -49,10 +58,19 @@ pub(crate) fn leonida_share_players() -> Option<Vec<SharePlayer>> {
     let rt = COOP_RUNTIME.try_lock().ok()?;
     let one = |p: &RemotePeer| SharePlayer {
         id: p.peer_id,
+        at: p.has_valid_pose.then_some(if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos }),
         in_vehicle: if p.in_vehicle { p.spawned_veh_ptr } else { 0 },
         left: p.parked_veh_ptr,
     };
     Some(rt.peers.iter().map(one).collect())
+}
+
+/// Who is « it » in the game of tag: this player (0), another, or nobody; `None` when the session is
+/// held by another thread.
+pub fn leonida_tag() -> Option<Option<u32>> {
+    let rt = COOP_RUNTIME.try_lock().ok()?;
+    let it = rt.tag.active.then_some(rt.tag.it_peer_id);
+    Some(it.map(|id| if id == rt.local_peer_id { 0 } else { id }))
 }
 
 /// A copy goes: the engine no longer has it as a vehicle some player left.
@@ -76,7 +94,7 @@ pub(crate) fn leonida_forget_vehicle(entity: u64) {
 #[cfg(test)]
 mod leonida_share_net_tests {
     use super::*;
-    use menyoo_mp_proto::{Offer, OfferKind, Thing, ThingKind};
+    use menyoo_mp_proto::{Thing, ThingKind};
 
     /// Over this PC's own loopback, two guests being sockets: what one makes appear reaches the
     /// host's game and the other guest, and nobody makes anything in another's name.

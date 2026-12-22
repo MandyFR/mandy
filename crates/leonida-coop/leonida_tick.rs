@@ -128,6 +128,9 @@ pub fn leonida_tick() {
     if has_coop || shares {
         step_share(base, &rvas, tick);
     }
+    if has_coop {
+        step_together(base, &rvas, tick);
+    }
     // « Share everything » was turned off: what came of it goes at once.
     let all = crate::guard::everything();
     if WAS_ALL.swap(all, Ordering::AcqRel) && !all {

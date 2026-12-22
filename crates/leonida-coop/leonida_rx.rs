@@ -1071,7 +1071,7 @@ mod leonida_rx_tests {
         // A player who came in: what a guest may do is done, and nothing of what is a host's.
         let guest = guest_socket();
         assert_eq!(hear(&guest, &guest_at(PKT_STATE, 2, 2.0).encode()).peers.len(), 1);
-        assert_eq!(ask(&guest, GUEST), 3, "a car, and two hits on what is the host's");
+        assert_eq!(ask(&guest, GUEST), 4, "a car, a gift, and two hits on what is the host's");
 
         // In the name of somebody else: from another address, and the player who is in as another
         // one, as the host, as nobody.
@@ -1083,7 +1083,7 @@ mod leonida_rx_tests {
         for id in [STRANGER, host, 0] {
             assert_eq!(ask(&guest, id), 0, "{id:#x}");
         }
-        assert_eq!(ask(&guest, GUEST), 3, "still in");
+        assert_eq!(ask(&guest, GUEST), 4, "still in");
 
         // Gone: what still arrives of them does nothing.
         assert!(hear(&guest, &guest_at(PKT_BYE, 3, 2.0).encode()).peers.is_empty());

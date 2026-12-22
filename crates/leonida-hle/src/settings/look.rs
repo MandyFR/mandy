@@ -175,7 +175,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             ("look.section.dpad", &["=menu", "=view", "=dpad_up", "=dpad_down", "=dpad_left", "=dpad_right"]),
             ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag"]),
-            ("online.tab", &["=online_chat"]),
+            ("online.tab", &["=online_chat", "=online_accept"]),
         ],
     ),
     // The last tab: also where every option without a place of its own goes.

@@ -114,6 +114,7 @@ pub fn step() {
         }
         tell(why);
     }
+    together::step();
     IN_STEP.store(false, Ordering::Release);
 }
 
@@ -329,6 +330,7 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
         return Ok(());
     }
     let host = !matches!(ask, Ask::Join(_));
+    together::forget();
     coop::leonida_begin(host.then(|| rules.for_engine()), story_open());
     let started = match ask {
         Ask::HostDirect(port) => {
@@ -746,9 +748,12 @@ pub fn copy(text: &str) -> bool {
     coop::copy_text_to_clipboard(text)
 }
 
+pub mod together;
+
 /// What the players make appear with the F4 menu, for the others to see (`leonida_coop::share`).
 pub mod share {
     use super::attached;
+    pub use leonida_coop::hook::ObjectSaid;
     use leonida_coop::{coop, guard, hook, share};
 
     /// Whether a session is on, so that what this player makes appear is to be told. Lock-free.
@@ -797,7 +802,7 @@ pub mod share {
         hook::leonida_ask_object(if all { hook::ObjectAsk::Clear } else { hook::ObjectAsk::TakeBack });
     }
 
-    pub fn object_said() -> Option<hook::ObjectSaid> {
+    pub fn object_said() -> Option<ObjectSaid> {
         hook::leonida_object_said()
     }
 
