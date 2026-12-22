@@ -118,6 +118,23 @@ impl Turns {
         order.next += 1;
         Place { turns: self, number: order.next - 1 }
     }
+
+    /// Waits, `most` at most, for every place asked for by now to be given up; whether they were.
+    fn settled(&self, most: std::time::Duration) -> bool {
+        let order = self.order();
+        let last = order.next;
+        let (order, _) =
+            self.moved.wait_timeout_while(order, most, |order| order.now < last).unwrap_or_else(|e| e.into_inner());
+        order.now >= last
+    }
+}
+
+/// Before the process ends: a save being written beside the title's threads ([`submit_from`]) is finished, or it would
+/// be lost, the one before it kept. Three seconds at most, a slow disk's; at once when none is under way.
+pub fn settle() {
+    if !SAVES.settled(std::time::Duration::from_secs(3)) {
+        tracing::warn!("game save: still being written after three seconds, the game ends without it");
+    }
 }
 
 impl Place<'_> {
@@ -2576,6 +2593,24 @@ fn places_come_up_in_the_order_they_were_asked_for() {
     });
     assert_eq!(came.into_inner().unwrap(), [0, 1, 2, 4, 5, 6, 8, 9, 10, 11]);
     turns.ask().wait();
+}
+
+/// The end of the process waits for the save under way, not for one that never ends.
+#[cfg(test)]
+#[test]
+fn the_end_waits_for_the_save_under_way() {
+    use std::time::Duration;
+    let turns = Turns { state: Mutex::new(Order { next: 0, now: 0, over: BTreeSet::new() }), moved: Condvar::new() };
+    assert!(turns.settled(Duration::ZERO), "nothing under way");
+    let place = turns.ask();
+    assert!(!turns.settled(Duration::from_millis(5)));
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(place);
+        });
+        assert!(turns.settled(Duration::from_secs(20)));
+    });
 }
 
 /// Saves asked for one after the other, each handle closed at once and none

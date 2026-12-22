@@ -27,6 +27,7 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     leonida_loader::log_crash(&format!("leonida: host GPU failure: {what}"));
     // The pipelines noted in the last seconds, for the next run (Mandy's).
     leonida_gpu::pipeline::known::flush_on_gpu_failure();

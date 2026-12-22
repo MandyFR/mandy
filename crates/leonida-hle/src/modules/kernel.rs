@@ -352,6 +352,7 @@ pub(crate) fn title_said_to(text: &str, keep: fn(&str)) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     host::exit(code)
 }
 
@@ -359,6 +360,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     host::abort()
 }
 
@@ -367,6 +369,7 @@ pub extern "C" fn abort() -> ! {
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title: calls terminate");
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     host::abort()
 }
 
@@ -445,6 +448,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        super::xgamesave::settle();
     }
     host::terminate_process(process, code)
 }

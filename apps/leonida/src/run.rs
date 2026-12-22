@@ -176,12 +176,13 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     leonida_hle::modules::xmem::reserve_low4g_cushion();
-    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
-    // normally or unwinds after startup.
+    // Release DualSense adaptive triggers and stop pad rumble, and let a save under way be written, if `run`
+    // returns normally or unwinds after startup.
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
             leonida_hle::modules::gameinput::shutdown();
+            leonida_hle::modules::xgamesave::settle();
         }
     }
     let _pad_release = PadReleaseGuard;
