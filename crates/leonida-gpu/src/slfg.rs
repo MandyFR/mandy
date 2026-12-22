@@ -380,8 +380,7 @@ fn load_and_init() -> Result<(), String> {
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
-    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let search_dirs = plugin_search_paths(&dir, &ngx_folders());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LEONIDA_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
@@ -596,22 +595,35 @@ fn wide(path: &Path) -> Vec<u16> {
 
 /// Plugin and NGX feature search folders passed to `slInit`: Streamline's own
 /// folder always comes first (so Streamline loads its plugins from there),
-/// followed by the DLSS model folder (`LEONIDA_DLSS_PATH` / `<exe>\dlss`) when
-/// distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
+/// followed by those of [`ngx_folders`] that are distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
 /// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
 /// omitting the DLSS folder causes leonida's subsequent NGX DLSS Super Resolution
 /// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
-/// is duplicated into `<exe>\streamline` (issue #1080).
-fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
-    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
-    let mut dirs = vec![primary.clone()];
-    if let Some(dlss) = dlss_dir {
-        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
-        if !same_path(&primary, &secondary) {
-            dirs.push(secondary);
+/// is duplicated into `<exe>\streamline` (issue #1080). A feature whose own
+/// folder is left out is refused the same way (DLSS 5: `0xBAD0000B`, #3857).
+fn plugin_search_paths(streamline_dir: &Path, ngx_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in std::iter::once(streamline_dir).chain(ngx_dirs.iter().map(PathBuf::as_path)) {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !dirs.iter().any(|known| same_path(known, &dir)) {
+            dirs.push(dir);
         }
     }
     dirs
+}
+
+/// The folders leonida's own NGX init names (`dlss.rs`), in its order: the
+/// DLSS model folder (`LEONIDA_DLSS_PATH` / `<exe>\dlss`), DLSS 5's
+/// (`LEONIDA_DLSS_NR_DIR`), Frame Warp's. Streamline starts NGX before that
+/// init, so it is given them too. Never the DLSS 5 compatibility build's
+/// folder, which NGX must not search.
+fn ngx_folders() -> Vec<PathBuf> {
+    [crate::dlss::model_folder(), crate::dlssnr::folder(), crate::framewarp::folder()]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -726,8 +738,7 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// Streamline takes NVIDIA's own copies (`ProgramData\NVIDIA\NGX\models`,
 /// put there by the driver's updates) over those of its folder.
 fn log_plugins() {
-    let dlss = crate::dlss::model_folder().map(PathBuf::from);
-    let ours = plugin_search_paths(&dir().unwrap_or_default(), dlss.as_deref());
+    let ours = plugin_search_paths(&dir().unwrap_or_default(), &ngx_folders());
     for name in PLUGINS {
         let Some(path) = crate::dlssfg::loaded_from(name) else { continue };
         let version = crate::dlssfg::file_version_at(&path).map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
@@ -2581,7 +2592,7 @@ mod tests {
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
         let sl = Path::new(r"C:\Leonida\bin\streamline");
         let dlss = Path::new(r"C:\Leonida\bin\dlss");
-        let paths = plugin_search_paths(sl, Some(dlss));
+        let paths = plugin_search_paths(sl, &[dlss.to_path_buf()]);
         assert_eq!(paths.len(), 2);
         assert!(same_path(&paths[0], sl));
         assert!(same_path(&paths[1], dlss));
@@ -2591,8 +2602,27 @@ mod tests {
     fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
         let sl = Path::new(r"C:\Leonida\bin\streamline");
         let sl_variant = Path::new(r"c:/leonida/bin/streamline/");
-        assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
-        assert_eq!(plugin_search_paths(sl, None).len(), 1);
+        assert_eq!(plugin_search_paths(sl, &[sl_variant.to_path_buf()]).len(), 1);
+        assert_eq!(plugin_search_paths(sl, &[]).len(), 1);
+    }
+
+    /// Streamline starts NGX first: DLSS 5's folder has to be among its
+    /// folders, or NGX refuses the feature though the DLL is there (#3857).
+    #[test]
+    fn plugin_search_paths_keeps_every_ngx_folder_once_and_in_order() {
+        let sl = Path::new(r"C:\Leonida\bin\streamline");
+        let given = [
+            r"C:\Leonida\bin\dlss",
+            r"C:\Leonida\bin\dlssnr",
+            r"c:/leonida/bin/dlss/",
+            r"C:\Leonida\bin\latewarp",
+        ];
+        let paths = plugin_search_paths(sl, &given.map(PathBuf::from));
+        let expected = [r"C:\Leonida\bin\streamline", given[0], given[1], given[3]];
+        assert_eq!(paths.len(), expected.len(), "{paths:?}");
+        for (path, expected) in paths.iter().zip(expected) {
+            assert!(same_path(path, Path::new(expected)), "{path:?} for {expected}");
+        }
     }
 
     /// DLSS-G took the options and shows one frame a present: off for one
