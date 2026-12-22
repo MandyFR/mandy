@@ -1944,6 +1944,27 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
+    /// The same on an AMD host ([`super::super::amd::SPLIT_JOINS`]): the skip is each lane's own, the
+    /// handle non-uniform, and the program still translates. No other host's answer moves.
+    #[test]
+    fn a_join_after_a_per_lane_skip_is_each_lanes_own_on_an_amd_host() {
+        use super::super::amd::TEST_HOST_AMD;
+        TEST_HOST_AMD.set(Some(true));
+        let amd = [
+            translated(&per_lane_skip(), 32, false, true),
+            translated(&per_lane_skip64(), 64, true, false),
+        ];
+        TEST_HOST_AMD.set(Some(false));
+        let other = translated(&per_lane_skip64(), 64, true, false);
+        TEST_HOST_AMD.set(None);
+        for (handles, widened) in &amd {
+            assert_eq!(*widened, 0, "{handles:?}");
+            assert!(all_non_uniform(handles), "{handles:?}");
+        }
+        assert_eq!(other.1, 1, "{:?}", other.0);
+        assert!(all_uniform(&other.0), "{:?}", other.0);
+    }
+
     /// The same joins in groups of several console waves (four of 32 lanes, on either host;
     /// two of 64 on a wave64 host): each wave would take the skip on its own, so it is not
     /// taken wave-wide. Each lane keeps its own descriptor (non-uniform), nothing is asked of
