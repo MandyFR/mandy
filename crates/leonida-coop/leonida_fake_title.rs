@@ -277,6 +277,10 @@ pub(crate) mod fake_title {
         DID.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
+        // What another test left of the engine's own notes.
+        MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        LENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        ANY_LENT.store(false, Ordering::SeqCst);
         *PENDING_WP_SETTLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         HAS_PENDING_WP_SETTLE.store(false, Ordering::SeqCst);
         for mark in [&TELEPORT_FALL_SHIELD_UNTIL_US, &TELEPORT_FALL_SHIELD_PED, &WP_SETTLE_FROZEN_ENT, &WP_SETTLE_RAGDOLL_PED] {

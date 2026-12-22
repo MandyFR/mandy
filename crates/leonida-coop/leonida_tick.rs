@@ -31,6 +31,7 @@ pub fn leonida_needs_tick() -> bool {
         || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire)
         || share_waits()
         || settle_waits()
+        || ANY_LENT.load(Ordering::Acquire)
 }
 
 /// The next character the session's queue has the title make, for the application's drain (one per
@@ -96,7 +97,7 @@ pub fn leonida_tick() {
         }
         HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
-    if batch.is_empty() && !has_coop && !shares && !settle_waits() {
+    if batch.is_empty() && !has_coop && !shares && !settle_waits() && !ANY_LENT.load(Ordering::Acquire) {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     }
@@ -133,6 +134,7 @@ pub fn leonida_tick() {
     if has_coop {
         step_together(base, &rvas, tick);
     }
+    step_lent(base, &rvas);
     // « Share everything » was turned off: what came of it goes at once.
     let all = crate::guard::everything();
     if WAS_ALL.swap(all, Ordering::AcqRel) && !all {

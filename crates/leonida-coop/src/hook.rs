@@ -30893,6 +30893,7 @@ extern "system" fn coop_on_veh_spawned(ctx: *const u64, _a2: u64, veh_ptr: u64) 
     {
         return;
     }
+    leonida_note_made(veh_ptr); // Leonida: the session's, not this world's own (`leonida_made.rs`).
     let peer_id = unsafe { std::ptr::read_unaligned(ctx) };
     COOP_DIAG_VEH_OK.fetch_add(1, Ordering::Relaxed);
     if COOP_VEH_INFLIGHT_PEER.load(Ordering::Relaxed) == peer_id {
@@ -31561,11 +31562,28 @@ fn purge_coop_entity_pointer_caches(ptrs: &[u64]) {
     }
 }
 
+/// Leonida: takes away what the title made for the session among `ptrs`, and nothing else: a vehicle of this world that
+/// a player had borrowed, or a character of its own that a player stood for, stays (`leonida_made.rs`).
+fn despawn_coop_entities(
+    base: u64,
+    rvas: &RvaTable,
+    ptrs: &[u64],
+    local_ped: u64,
+    local_veh: u64,
+    active_peer_peds: &[u64],
+) {
+    purge_coop_entity_pointer_caches(ptrs);
+    let mut ours = ptrs.to_vec();
+    keep_own(base, rvas, &mut ours);
+    despawn_any_entities(base, rvas, &ours, local_ped, local_veh, active_peer_peds);
+}
+
 /// Strictly ordered zero-leak Co-Op entity teardown: ALWAYS detaches & clears tasks on seated remote
 /// peds FIRST, then destroys `CVehicle*` via `call_damage_proof(false) -> fn_delete_vehicle_helper(veh)`
 /// (serialized engine `DELETE_VEHICLE` queue, zero `CVehicleFactory` ring-buffer race!) and `CPed*`
 /// via `fn_destroy_ped_deferred(ped)`, and NEVER touches `local_ped` or `local_veh`!
-fn despawn_coop_entities(
+/// Leonida: whatever it is given: for the session's own see [`despawn_coop_entities`].
+fn despawn_any_entities(
     base: u64,
     rvas: &RvaTable,
     ptrs: &[u64],
@@ -36777,7 +36795,7 @@ fn sync_coop_ambient_world_suppression(
         ped_culled += 1;
     }
     if !to_cull.is_empty() {
-        despawn_coop_entities(base, rvas, &to_cull, local_ped, local_veh, &keep_ptrs);
+        despawn_any_entities(base, rvas, &to_cull, local_ped, local_veh, &keep_ptrs);
     }
 }
 
@@ -37584,10 +37602,7 @@ fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
         return;
     }
     // If local player was riding passenger inside a friend's car being despawned, detach cleanly FIRST!
-    if local_veh > 0x10000 && local_ped > 0x10000 && to_despawn.contains(&local_veh) {
-        detach_ped_from_vehicle(base, rvas, local_ped);
-        local_veh = 0;
-    }
+    local_veh = leave_what_goes(base, rvas, &mut to_despawn, local_ped, local_veh);
     despawn_coop_entities(base, rvas, &to_despawn, local_ped, local_veh, &[]);
 }
 
@@ -41724,6 +41739,32 @@ fn apply_remote_ped_emote_action(base: u64, rvas: &RvaTable, remote_ped: u64, an
     }
 }
 
+/// Leonida: what is left of a session that is over goes: its characters, vehicles, models and all it kept of them. (The
+/// engine's own, a function of its own so that it can be done after the engine failed too: `leonida_clean_up`.)
+fn step_after_session(base: u64, rvas: &RvaTable) {
+    let mut pending = crate::coop::drain_pending_despawns();
+    for ptr in drain_all_coop_world_sync_ptrs() {
+        if ptr > 0x10000 && !pending.contains(&ptr) {
+            pending.push(ptr);
+        }
+    }
+    for ptr in drain_and_clear_coop_veh_pins(base, rvas) {
+        if ptr > 0x10000 && !pending.contains(&ptr) {
+            pending.push(ptr);
+        }
+    }
+    let local_ped = read_local_ped(base, rvas).unwrap_or(0);
+    if COOP_LOCAL_PVP_LOCKON_ACTIVE.swap(false, Ordering::AcqRel) && local_ped > 0x10000 {
+        set_ped_config_flag(base, rvas, local_ped, 9, false);
+    }
+    clear_all_coop_runtime_caches(base, rvas, local_ped);
+    if !pending.is_empty() {
+        let local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
+        let local_veh = leave_what_goes(base, rvas, &mut pending, local_ped, local_veh);
+        despawn_coop_entities(base, rvas, &pending, local_ped, local_veh, &[]);
+    }
+}
+
 /// Main-thread 60 Hz tick pump for Multiplayer v4 (`0.00 ms` when OFF!).
 fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     COOP_LAST_MAIN_TICK.store(tick, Ordering::Relaxed);
@@ -41777,33 +41818,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         for (t_title, t_body) in crate::coop::drain_async_toasts() {
             push_coop_toast(t_title, t_body);
         }
-        let mut pending = crate::coop::drain_pending_despawns();
-        for ptr in drain_all_coop_world_sync_ptrs() {
-            if ptr > 0x10000 && !pending.contains(&ptr) {
-                pending.push(ptr);
-            }
-        }
-        for ptr in drain_and_clear_coop_veh_pins(base, rvas) {
-            if ptr > 0x10000 && !pending.contains(&ptr) {
-                pending.push(ptr);
-            }
-        }
-        let local_ped = read_local_ped(base, rvas).unwrap_or(0);
-        if COOP_LOCAL_PVP_LOCKON_ACTIVE.swap(false, Ordering::AcqRel) && local_ped > 0x10000 {
-            set_ped_config_flag(base, rvas, local_ped, 9, false);
-        }
-        clear_all_coop_runtime_caches(base, rvas, local_ped);
-        if !pending.is_empty() {
-            let mut local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
-            if local_veh > 0x10000 && pending.contains(&local_veh) {
-                if local_ped > 0x10000 {
-                    detach_ped_from_vehicle(base, rvas, local_ped);
-                }
-                crate::coop::set_ride_along_peer(0);
-                local_veh = 0;
-            }
-            despawn_coop_entities(base, rvas, &pending, local_ped, local_veh, &[]);
-        }
+        step_after_session(base, rvas);
         return;
     }
 
@@ -42609,6 +42624,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
     take_shared(std::mem::take(&mut actions.shared));
+    forget_what_another_has(
+        rvas,
+        actions.peers.iter_mut().map(|p| (p.peer_id, [&mut p.spawned_ped_ptr, &mut p.spawned_veh_ptr, &mut p.parked_veh_ptr])),
+    );
     remember_own(base, rvas, &actions);
     let tick_dt_s = clamp_coop_tick_dt_s(actions.tick_dt_s);
     // `v4.3.1` (`#1862` / `#1863` Bug #1): Suspend Co-Op entity/vehicle spawning, model streaming
@@ -42928,11 +42947,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         clear_all_coop_runtime_caches(base, rvas, ped);
         if !actions.despawn_entities.is_empty() {
-            if local_veh > 0x10000 && actions.despawn_entities.contains(&local_veh) {
-                detach_ped_from_vehicle(base, rvas, ped);
-                crate::coop::set_ride_along_peer(0);
-                local_veh = 0;
-            }
+            local_veh = leave_what_goes(base, rvas, &mut actions.despawn_entities, ped, local_veh);
             despawn_coop_entities(base, rvas, &actions.despawn_entities, ped, local_veh, &[]);
         }
         return;
@@ -43894,11 +43909,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
     if !actions.despawn_entities.is_empty() {
         // If we were riding passenger inside a remote vehicle being despawned, detach local ped FIRST!
-        if local_veh > 0x10000 && actions.despawn_entities.contains(&local_veh) {
-            detach_ped_from_vehicle(base, rvas, ped);
-            crate::coop::set_ride_along_peer(0);
-            local_veh = 0;
-        }
+        local_veh = leave_what_goes(base, rvas, &mut actions.despawn_entities, ped, local_veh);
         let active_peds: Vec<u64> = actions
             .peers
             .iter()
@@ -44369,11 +44380,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if !to_despawn.is_empty() {
                 let gone = if v_live { v_ptr } else { p_ptr };
                 note_proxy(peer.peer_id, "taken away", gone, "past the far limit", peer_dist);
-                if local_veh > 0x10000 && to_despawn.contains(&local_veh) {
-                    detach_ped_from_vehicle(base, rvas, ped);
-                    crate::coop::set_ride_along_peer(0);
-                    local_veh = 0;
-                }
+                local_veh = leave_what_goes(base, rvas, &mut to_despawn, ped, local_veh);
                 despawn_coop_entities(base, rvas, &to_despawn, ped, local_veh, &[]);
             }
             if p_ptr > 0x10000 || v_ptr > 0x10000 {
@@ -46032,6 +46039,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     false
                 };
                 if veh_proof_changed {
+                    note_lent(base, rvas, v_ptr);
                     apply_coop_proxy_vehicle_pvp_targetable(base, rvas, v_ptr, want_veh_proof);
                     if !want_veh_proof {
                         // `GH #138`: Re-assert occupant hostile relationship + friendly-lockon clearance
@@ -57437,5 +57445,6 @@ include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
+include!("../leonida_made.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");

@@ -1,0 +1,342 @@
+// Whose a thing is: included into `hook.rs`. Written for Leonida.
+//
+// The engine takes a vehicle that already stands in this world for a player who drives one like it: this player's own car,
+// which a friend borrows. It then counts as that friend's, and what is a friend's goes when they do. So what the title made
+// for the session is written down here, and nothing else is ever taken away or emptied by the engine
+// ([`despawn_coop_entities`]): a borrowed vehicle stays, with whoever sits in it, and is given back as it was.
+//
+// Everything is known by its address and the title's number of it: the title uses an address again.
+
+/// A borrowed vehicle, and what kept it from harm before.
+struct Lent {
+    entity: u64,
+    number: u32,
+    proofs: u32,
+}
+
+/// The vehicles and characters the title made for the session.
+static MADE_HERE: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+/// This world's own vehicles a player is in.
+static LENT: Mutex<Vec<Lent>> = Mutex::new(Vec::new());
+static ANY_LENT: AtomicBool = AtomicBool::new(false);
+
+/// The title made `entity` for the session: told before anything else is done with it.
+pub(crate) fn leonida_note_made(entity: u64) {
+    if let Some((_, rvas)) = leonida_attached() {
+        note_made(&rvas, entity);
+    }
+}
+
+fn note_made(rvas: &RvaTable, entity: u64) {
+    let mut made = MADE_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    // (Those whose address another entity has since are of no use any more.)
+    made.retain(|(e, number)| *e != entity && entity_number(rvas, *e) == *number);
+    made.push((entity, entity_number(rvas, entity)));
+}
+
+/// Whether the title made this one for the session.
+fn made_here(rvas: &RvaTable, entity: u64) -> bool {
+    let made = MADE_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    made.iter().any(|(e, number)| *e == entity && entity_number(rvas, entity) == *number)
+}
+
+/// Leaves of `ptrs`, which the engine is about to take away, only what the title made for the session. A vehicle of this
+/// world among them is no longer borrowed.
+fn keep_own(base: u64, rvas: &RvaTable, ptrs: &mut Vec<u64>) {
+    ptrs.retain(|&ptr| {
+        let ours_to_take = ptr <= 0x10000 || made_here(rvas, ptr);
+        if !ours_to_take && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
+            tracing::debug!("online: a vehicle of this world stays: a player had borrowed it");
+            give_back_vehicle(base, rvas, ptr);
+        }
+        ours_to_take
+    });
+}
+
+/// A player is in this vehicle: noted, unless the title made it for the session, before the engine changes what keeps it
+/// from harm.
+fn note_lent(base: u64, rvas: &RvaTable, entity: u64) {
+    if made_here(rvas, entity) {
+        return;
+    }
+    let number = entity_number(rvas, entity);
+    let mut lent = LENT.lock().unwrap_or_else(|e| e.into_inner());
+    if lent.iter().any(|l| (l.entity, l.number) == (entity, number)) {
+        return;
+    }
+    lent.retain(|l| l.entity != entity);
+    let proofs = proofs_of(base, rvas, number)
+        .and_then(|comp| trainer::safe_read::<u32>((comp + 0x10) as usize))
+        .unwrap_or(0);
+    lent.push(Lent { entity, number, proofs });
+    ANY_LENT.store(true, Ordering::Release);
+}
+
+/// What keeps the entity with this number from harm, if the title has anything.
+fn proofs_of(base: u64, rvas: &RvaTable, number: u32) -> Option<u64> {
+    if rvas.fn_get_damage_proof_comp == 0 || number == 0 {
+        return None;
+    }
+    // SAFETY: the title's own look-up, by the number of an entity.
+    let of: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_damage_proof_comp) as usize) };
+    Some(of(number)).filter(|comp| *comp > 0x10000)
+}
+
+/// Nobody has borrowed it any more: what keeps it from harm is what did before.
+fn give_back_vehicle(base: u64, rvas: &RvaTable, entity: u64) {
+    let mut lent = LENT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = lent.iter().position(|l| l.entity == entity) else { return };
+    let was = lent.swap_remove(i);
+    ANY_LENT.store(!lent.is_empty(), Ordering::Release);
+    drop(lent);
+    if let Ok(mut known) = COOP_PEER_VEH_FF_PROOF.try_lock() {
+        known.retain(|k| k.1 != entity);
+    }
+    if entity_number(rvas, entity) != was.number || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity) {
+        return;
+    }
+    let _ = call_damage_proof(base, rvas, entity, false);
+    if was.proofs != 0
+        && rvas.fn_set_damage_proof_comp_flag != 0
+        && let Some(comp) = proofs_of(base, rvas, was.number)
+    {
+        // SAFETY: the title's own call, as `call_damage_proof` makes it.
+        let set: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
+        (0..32u32).filter(|bit| was.proofs & (1 << bit) != 0).for_each(|bit| set(comp, bit, 1));
+    }
+}
+
+/// Gives back what no player is in any more: they got out, left, or the session is over.
+fn step_lent(base: u64, rvas: &RvaTable) {
+    if !ANY_LENT.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(players) = crate::coop::leonida_share_players() else { return };
+    let lent: Vec<u64> = LENT.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|l| l.entity).collect();
+    for entity in lent.into_iter().filter(|e| players.iter().all(|p| p.in_vehicle != *e)) {
+        give_back_vehicle(base, rvas, entity);
+    }
+}
+
+/// If `gone` has the vehicle the player is in, gets them out of it: before it goes, so that nothing of the title's holds
+/// on to it. A borrowed one is not among them ([`keep_own`]). The vehicle they are in afterwards.
+fn leave_what_goes(base: u64, rvas: &RvaTable, gone: &mut Vec<u64>, local_ped: u64, local_veh: u64) -> u64 {
+    keep_own(base, rvas, gone);
+    if local_veh <= 0x10000 || !gone.contains(&local_veh) {
+        return local_veh;
+    }
+    if local_ped > 0x10000 {
+        detach_ped_from_vehicle(base, rvas, local_ped);
+    }
+    crate::coop::set_ride_along_peer(0);
+    0
+}
+
+/// The entities the engine kept from the update before, by address, with the title's number of each.
+static KEPT: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+/// The look at them of one update.
+struct Kept<'a> {
+    rvas: &'a RvaTable,
+    before: Vec<(u64, u32)>,
+    now: Vec<(u64, u32)>,
+}
+
+impl Kept<'_> {
+    /// Whether another entity has this address since the last update. `forget`: lets go of it, and says whether it could;
+    /// it is asked again at the next update if not.
+    fn another_has(&mut self, ptr: u64, forget: impl FnOnce() -> bool) -> bool {
+        if ptr <= 0x10000 {
+            return false;
+        }
+        let is = entity_number(self.rvas, ptr);
+        let was = self.before.iter().find(|b| b.0 == ptr).map_or(is, |b| b.1);
+        if was == is || !forget() {
+            self.now.push((ptr, was));
+        }
+        was != is
+    }
+}
+
+/// The engine knows the players' characters and vehicles and the host's traffic by their addresses alone. The title empties
+/// and fills its tables while it loads a save or changes its world, and one of its own may have such an address after
+/// that: the engine lets go of those before it does anything with them, and makes the session's again.
+/// `peers`: each player's number, and their character, vehicle and parked vehicle.
+fn forget_what_another_has<'p>(rvas: &RvaTable, peers: impl Iterator<Item = (u32, [&'p mut u64; 3])>) {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut look = Kept { rvas, before: std::mem::take(&mut *kept), now: Vec::new() };
+    for (id, theirs) in peers {
+        for (which, ptr) in theirs.into_iter().enumerate() {
+            let [ped, veh, parked] = [0, 1, 2].map(|i| i != which);
+            if look.another_has(*ptr, || crate::coop::reconcile_stale_peer_entity_ptrs(id, ped, veh, parked)) {
+                *ptr = 0;
+            }
+        }
+    }
+    if let Ok(mut traffic) = COOP_WORLD_SYNC_ENTS.try_lock() {
+        for one in traffic.iter_mut() {
+            if look.another_has(one.ent_ptr, || true) {
+                one.ent_ptr = 0;
+            }
+        }
+    } else {
+        // Not looked at: as before.
+        let not_seen = |b: &&(u64, u32)| look.now.iter().all(|n| n.0 != b.0);
+        let not_seen: Vec<_> = look.before.iter().filter(not_seen).copied().collect();
+        look.now.extend(not_seen);
+    }
+    if let Ok(mut drivers) = COOP_WS_DRIVER_PEDS.try_lock() {
+        drivers.retain(|&(_, _, driver)| !look.another_has(driver, || true));
+    }
+    *kept = look.now;
+}
+
+#[cfg(test)]
+mod leonida_made_tests {
+    use super::fake_title::{BASE, Kind, proofs, set_proofs, sits_in, title};
+    use super::*;
+
+    const HERE: [f32; 3] = [100.0, 100.0, 20.0];
+
+    /// The host's own car, which a friend drives, and a car and the character the title made for that friend.
+    fn a_friend_borrows(t: &fake_title::Title) -> [u64; 4] {
+        let host = t.player(HERE);
+        let own = t.make(Kind::Vehicle, HERE);
+        let (friend, theirs) = (t.make(Kind::Ped, HERE), t.make(Kind::Vehicle, HERE));
+        note_made(&t.table, friend);
+        note_made(&t.table, theirs);
+        t.sit(friend, own, 0);
+        [host, own, friend, theirs]
+    }
+
+    #[test]
+    fn a_friend_who_leaves_in_the_hosts_car_leaves_it_there() {
+        let t = title();
+        let [host, own, friend, theirs] = a_friend_borrows(&t);
+        despawn_coop_entities(BASE, &t.table, &[friend, own, theirs], host, 0, &[]);
+        let mut gone = t.deleted();
+        gone.sort_unstable();
+        let mut made = [friend, theirs];
+        made.sort_unstable();
+        assert_eq!(gone, made);
+        assert!(t.live(own));
+    }
+
+    #[test]
+    fn the_host_who_took_their_car_back_goes_on_driving_it() {
+        let t = title();
+        let [host, own, friend, theirs] = a_friend_borrows(&t);
+        t.sit(friend, own, 1);
+        t.sit(host, own, 0);
+        let mut gone = vec![friend, own];
+        let veh = leave_what_goes(BASE, &t.table, &mut gone, host, own);
+        despawn_coop_entities(BASE, &t.table, &gone, host, veh, &[]);
+        assert!(veh == own && gone == [friend]);
+        assert_eq!((sits_in(host), t.live(own), t.deleted()), (Some(own), true, vec![friend]));
+        // Out of a friend's, which goes.
+        t.sit(host, theirs, 1);
+        let mut gone = vec![theirs];
+        assert_eq!(leave_what_goes(BASE, &t.table, &mut gone, host, theirs), 0);
+        assert_eq!((sits_in(host), gone), (None, vec![theirs]));
+    }
+
+    #[test]
+    fn the_host_riding_in_their_own_car_stays_in_it() {
+        let t = title();
+        let [host, own, friend, _] = a_friend_borrows(&t);
+        t.sit(host, own, 1);
+        // Even where the vehicle was not looked at first.
+        despawn_coop_entities(BASE, &t.table, &[own, friend], host, 0, &[]);
+        assert_eq!((sits_in(host), t.live(own)), (Some(own), true));
+    }
+
+    #[test]
+    fn what_has_the_address_of_one_made_for_the_session_is_not_taken_for_it() {
+        let t = title();
+        let [host, _, _, theirs] = a_friend_borrows(&t);
+        fake_title::remove(theirs);
+        let new = t.make(Kind::Vehicle, HERE);
+        assert_eq!(new, theirs, "the title has another there");
+        despawn_coop_entities(BASE, &t.table, &[theirs], host, 0, &[]);
+        assert!(t.live(new) && t.deleted().is_empty());
+    }
+
+    #[test]
+    fn the_engine_lets_go_of_an_address_another_has_since() {
+        let t = title();
+        let [_, _, friend, theirs] = a_friend_borrows(&t);
+        let look = |t: &fake_title::Title| {
+            let [mut ped, mut veh, mut parked] = [friend, theirs, 0];
+            forget_what_another_has(&t.table, [(5, [&mut ped, &mut veh, &mut parked])].into_iter());
+            [ped, veh]
+        };
+        KEPT.lock().unwrap().clear();
+        assert_eq!([look(&t), look(&t)], [[friend, theirs]; 2]);
+        fake_title::remove(friend);
+        assert_eq!(t.make(Kind::Ped, HERE), friend, "somebody of the title's own is there");
+        // (No session holds that player here: nobody to be told, so it is asked again.)
+        assert_eq!([look(&t), look(&t)], [[0, theirs]; 2]);
+        // The host's traffic: a car, and one whose address the title gave away.
+        let slot = |ent_ptr| CoopWorldSyncSlot { ent_ptr, ..traffic_slot() };
+        let kept = t.make(Kind::Vehicle, HERE);
+        let lost = t.make(Kind::Vehicle, HERE);
+        *COOP_WORLD_SYNC_ENTS.lock().unwrap() = vec![slot(kept), slot(lost)];
+        look(&t);
+        fake_title::remove(lost);
+        t.make(Kind::Vehicle, HERE);
+        look(&t);
+        let there: Vec<u64> = COOP_WORLD_SYNC_ENTS.lock().unwrap().drain(..).map(|s| s.ent_ptr).collect();
+        assert_eq!(there, [kept, 0]);
+        KEPT.lock().unwrap().clear();
+    }
+
+    fn traffic_slot() -> CoopWorldSyncSlot {
+        CoopWorldSyncSlot {
+            net_id: 1,
+            is_veh: true,
+            model_hash: 1,
+            is_mission: false,
+            ent_ptr: 0,
+            prev_pos: HERE,
+            target_pos: HERE,
+            last_vel: [0.0; 3],
+            last_disp_speed: 0.0,
+            last_hdg: 0.0,
+            last_rx_instant: Instant::now(),
+            last_spawn_try_tick: 0,
+            spawned_at_tick: 0,
+            last_hp: 0.0,
+            last_veh_hp: 0.0,
+            last_weapon_hash: 0,
+            last_dead: false,
+            outfit_hash: 0,
+            applied_outfit_hash: 0,
+            veh_flags: 0,
+            applied_veh_flags: 0,
+            dead_at: None,
+            pending_dead: false,
+            applied_dmg: crate::coop::VehDamageSnapshot::default(),
+            repair_latched: false,
+        }
+    }
+
+    #[test]
+    fn a_borrowed_car_can_be_hurt_again_as_before() {
+        let t = title();
+        let [_, own, _, theirs] = a_friend_borrows(&t);
+        set_proofs(own, 1 << 1);
+        for car in [own, theirs] {
+            note_lent(BASE, &t.table, car);
+            call_damage_proof(BASE, &t.table, car, true);
+        }
+        note_lent(BASE, &t.table, own);
+        assert_eq!(LENT.lock().unwrap().len(), 1, "the friend's own is not borrowed");
+        // Nobody of the session is in it any more: there is none.
+        step_lent(BASE, &t.table);
+        assert_eq!(proofs(own), 1 << 1);
+        assert_ne!(proofs(theirs), 0);
+        assert!(!ANY_LENT.load(Ordering::SeqCst));
+    }
+}

@@ -151,6 +151,8 @@ impl World for Title<'_> {
         let left = self.players.iter().find(|p| p.id == owner).map(|p| p.left)?;
         let near = |at: [f32; 3]| (0..3).map(|i| (at[i] - thing.pos[i]).powi(2)).sum::<f32>() < 100.0;
         (left > 0x10000
+            // (Not one of this world they had borrowed.)
+            && made_here(self.rvas, left)
             && !self.copies.contains(&left)
             && self.live(ThingKind::Vehicle, left)
             && read_entity_model_hash64(left) == thing.model
