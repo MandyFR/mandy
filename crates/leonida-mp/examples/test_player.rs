@@ -20,6 +20,8 @@ mod self_test;
 mod share;
 #[path = "test_player/sim_host.rs"]
 mod sim_host;
+#[path = "test_player/visit.rs"]
+mod visit;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::process::ExitCode;
@@ -59,6 +61,12 @@ Faux joueur de test pour le multijoueur.
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       cadeau     propose une arme à l'hôte jusqu'à sa réponse, puis de l'argent
+                      loin       reste à 300 m de l'hôte ; quand il vient (F4 > Ensemble > Aller à),
+                                 le touche 10 s plus tard et dit si sa vie a baissé (il faut que les
+                                 joueurs puissent se tirer dessus)
+                      emprunt    prend la voiture d'où l'hôte vient de descendre, la conduit 10 s et
+                                 quitte la partie dedans ; les autres joueurs (--players 2) disent
+                                 combien de voitures du menu F4 l'hôte a encore
                       hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
                                  trop, trop loin, trop souvent, faux modèles, paquets abîmés
                       chat       envoie un message
@@ -79,6 +87,8 @@ pub enum Scenario {
     Heights,
     Things,
     Gift,
+    Far,
+    Borrow,
     HostileShare,
     Chat,
     Mute,
@@ -96,6 +106,8 @@ impl Scenario {
             "hauteur" => Self::Heights,
             "objets" => Self::Things,
             "cadeau" => Self::Gift,
+            "loin" => Self::Far,
+            "emprunt" => Self::Borrow,
             "hostile-partage" => Self::HostileShare,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
@@ -375,6 +387,8 @@ mod tests {
         assert_eq!(Scenario::parse("course"), Some(Scenario::Race));
         assert_eq!(Scenario::parse("hauteur"), Some(Scenario::Heights));
         assert_eq!(Scenario::parse("hostile-partage"), Some(Scenario::HostileShare));
+        assert_eq!(Scenario::parse("loin"), Some(Scenario::Far));
+        assert_eq!(Scenario::parse("emprunt"), Some(Scenario::Borrow));
         let Ok(Command::Join(c)) = parse("--to 127.0.0.1 --scenario objets --objet 0xAB") else {
             panic!("an object by its key must be read");
         };

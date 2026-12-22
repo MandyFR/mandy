@@ -35,6 +35,8 @@ pub struct Share {
     pub answers: Vec<Reply>,
     /// The most things of a kind the host said it has.
     pub host_things: usize,
+    /// The vehicles of the F4 menu it said it has, at first and last.
+    pub host_cars: Option<(usize, usize)>,
 }
 
 impl Share {
@@ -48,11 +50,18 @@ impl Share {
             seq: 0,
             answers: Vec::new(),
             host_things: 0,
+            host_cars: None,
         }
     }
 
     /// A packet of another player of the session.
-    pub fn heard(&mut self, p: &SharePacket, me: u32) {
+    pub fn heard(&mut self, p: &SharePacket, me: u32, host: Option<u32>) {
+        if let ShareMsg::Things { kind: ThingKind::Vehicle, things } = &p.msg
+            && host == Some(p.peer_id)
+        {
+            let first = self.host_cars.map_or(things.len(), |c| c.0);
+            self.host_cars = Some((first, things.len()));
+        }
         match &p.msg {
             ShareMsg::Answer { to, id, reply } if *to == me && usize::from(*id) == self.answers.len() + 1 => {
                 self.answers.push(*reply);
@@ -64,6 +73,13 @@ impl Share {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn says_cars(&self) -> String {
+        match self.host_cars {
+            None => "l'hôte n'a partagé aucune voiture".to_owned(),
+            Some((first, now)) => format!("voitures de l'hôte : {first} au début, {now} maintenant"),
         }
     }
 

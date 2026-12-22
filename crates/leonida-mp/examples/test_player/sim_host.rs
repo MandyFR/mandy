@@ -74,6 +74,22 @@ impl Guest {
     }
 }
 
+/// What the host does besides strolling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Plays {
+    Nothing,
+    /// Starts a race a second after the first player came, as the game's host does.
+    Race,
+    /// Is in a car of its own for [`IN_CAR`] from then on, gets out and leaves it there.
+    Car,
+    /// Goes to the first player after [`VISITS_AFTER`].
+    Visits,
+}
+
+const IN_CAR: Duration = Duration::from_secs(2);
+const VISITS_AFTER: Duration = Duration::from_secs(2);
+pub const HOST_CAR: u64 = 0x0CA2;
+
 pub struct SimHost {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -84,14 +100,13 @@ pub struct SimHost {
 pub const RACE_LENGTH: f32 = 60.0;
 
 impl SimHost {
-    /// `race`: starts one a second after the first player came, as the game's host does.
-    pub fn start(race: bool) -> std::io::Result<Self> {
+    pub fn start(plays: Plays) -> std::io::Result<Self> {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         sock.set_nonblocking(true)?;
         let addr = sock.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || serve(&sock, &stopped, race));
+        let thread = std::thread::spawn(move || serve(&sock, &stopped, plays));
         Ok(Self { addr, stop, thread })
     }
 
@@ -104,7 +119,7 @@ impl SimHost {
     }
 }
 
-fn serve(sock: &UdpSocket, stop: &AtomicBool, race: bool) -> Vec<Guest> {
+fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays) -> Vec<Guest> {
     let start = Instant::now();
     let mut guests: Vec<Guest> = Vec::new();
     let mut gone: Vec<Guest> = Vec::new();
@@ -113,13 +128,24 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, race: bool) -> Vec<Guest> {
     let mut seq = 0u16;
     let mut next_state = start;
     let mut race_at: Option<Instant> = None;
+    let mut met: Option<Instant> = None;
+    let (mut visiting, mut health) = (None, 100u8);
     let mut races = 0;
     let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let t = now.duration_since(start).as_secs_f32();
         // Strolls along X.
-        let pos = [100.0 + 0.5 * t, 200.0, 10.0];
+        let strolls = [100.0 + 0.5 * t, 200.0, 10.0];
+        if met.is_none() && guests.iter().any(|g| g.states > 0) {
+            met = Some(now);
+        }
+        let since = met.map(|at| now.duration_since(at));
+        if plays == Plays::Visits && visiting.is_none() && since.is_some_and(|s| s > VISITS_AFTER) {
+            visiting = guests.first().and_then(|g| g.last_pos).map(|[x, y, z]| [x + 2.0, y, z]);
+        }
+        let pos = visiting.unwrap_or(strolls);
+        let in_car = plays == Plays::Car && since.is_none_or(|s| s < IN_CAR);
         let mut answer_now = false;
         for _ in 0..256 {
             // A player that closed its port makes Windows fail a receive: go on with the others.
@@ -186,6 +212,9 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, race: bool) -> Vec<Guest> {
                 }
                 MycpPacket::Event(e) => {
                     pass_on(sock, &guests, e.peer_id, bytes);
+                    if let CoopEventKind::DamageHit { target_peer_id: HOST_ID, damage, .. } = e.kind {
+                        health = health.saturating_sub(damage as u8);
+                    }
                     if let CoopEventKind::Gunshot {
                         target,
                         weapon_hash,
@@ -230,7 +259,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, race: bool) -> Vec<Guest> {
             }
         }
         // The start is said twice, the second time with what is left of the countdown.
-        if race && races < 2 && guests.iter().any(|g| g.states > 0) {
+        if plays == Plays::Race && races < 2 && guests.iter().any(|g| g.states > 0) {
             let since = now.duration_since(*race_at.get_or_insert(now)).as_millis();
             if since >= 1_000 + 500 * races {
                 let msg = PartySyncMsg::RaceControl {
@@ -257,8 +286,18 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, race: bool) -> Vec<Guest> {
         if answer_now || now >= next_state {
             next_state = now + Duration::from_millis(33);
             seq = seq.wrapping_add(1);
+            if plays == Plays::Car && seq.is_multiple_of(30) {
+                let car = Thing { id: 1, model: HOST_CAR, pos, ..Thing::default() };
+                let msg = ShareMsg::Things { kind: ThingKind::Vehicle, things: vec![car] };
+                pass_on(sock, &guests, HOST_ID, &SharePacket { peer_id: HOST_ID, seq, msg }.encode());
+            }
             let state = CoopStatePacket {
-                flags: FLAG_IS_HOST | FLAG_WORLD_POLICY_AUTH,
+                veh_model: if in_car { HOST_CAR } else { 0 },
+                seat_idx: if in_car { 0 } else { -1 },
+                veh_pos: pos,
+                veh_heading_deg: 90.0,
+                health_pct: health,
+                flags: FLAG_IS_HOST | FLAG_WORLD_POLICY_AUTH | if in_car { FLAG_IN_VEHICLE } else { 0 },
                 peer_id: HOST_ID,
                 name: "Hote".to_owned(),
                 ped_model: crate::player::PROTAGONISTS[0],
