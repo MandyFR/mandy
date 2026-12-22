@@ -115,6 +115,14 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         SYNTHETIC_HITS.set(SYNTHETIC_HITS.get() + 1);
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
+        // (a normal of no length, a corner not finite: exact in every float mode)
+        let first = self.s.m.instruction_count();
+        self.synthetic_step(inst, b, i, s, site)?;
+        self.s.m.keep_exact_from(first);
+        Ok(())
+    }
+
+    fn synthetic_step(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &'static sites::Site) -> Result<(), Why> {
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);

@@ -246,6 +246,12 @@ pub(crate) fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
     if full_fast_math() { with_fast_math(FastMath::Flm3, sound) } else { sound() }
 }
 
+/// Runs `f` without [`FastMath::Full`] when `on`: as [`FastMath::Flm3`] instead
+/// (`by_hash::own_rounding`).
+pub(crate) fn with_own_rounding<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    if on && full_fast_math() { with_fast_math(FastMath::Flm3, f) } else { f() }
+}
+
 /// Whether the host has native 16-bit shader operations (`D3D12_OPTIONS4`): 0 not said (a tool
 /// without a host: none), 1 yes, 2 no.
 static HOST_NATIVE_16BIT: AtomicU8 = AtomicU8::new(0);
@@ -374,6 +380,11 @@ mod tests {
                     assert!(super::flm_fmad_enabled() && super::legacy_mul_zero_sign_enabled());
                 });
                 with_sound_legacy_muls(false, || assert_eq!(fast_math(), mode));
+                super::with_own_rounding(true, || {
+                    assert_eq!(fast_math(), want, "{mode:?}");
+                    assert!(!super::flm_fmad_enabled());
+                });
+                super::with_own_rounding(false, || assert_eq!(fast_math(), mode));
             });
         }
     }
