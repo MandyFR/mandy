@@ -326,8 +326,9 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
 /// A frame presented through NVAPI's mode ([`around_present`]): the
 /// CPU-bound verdict, and the pause it asks for.
 fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
-    let held = crate::dlssfg::streamline_count() != 0 || crate::xefg::presents();
-    let want = crate::reflex_cpu::presented(frame, present_us, held, |results| {
+    let held = crate::reflex_cpu::needs_sleep();
+    let issued = crate::reflex_cpu::whole().then(|| LAST.load(Relaxed));
+    let want = crate::reflex_cpu::presented(frame, crate::reflex_cpu::load(present_us), held, issued, |results| {
         // SAFETY: the host device and a structure of the version it names.
         api.latency.map(|latency| unsafe { latency(api.device as *mut c_void, results) })
     });
@@ -690,6 +691,10 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let mut frame = if every_frame(placement(), api.streamline) { number() } else { 0 };
+    if crate::reflex_cpu::whole() && crate::reflex_cpu::skips_sleep() && crate::reflex_cpu::needs_sleep() {
+        // Frame generation was asked for since the last present.
+        pause_driver(api, false, crate::reflex_cpu::generation());
+    }
     if sleep_enabled() && crate::reflex_cpu::skips_sleep() {
         // The CPU limits the frame rate: the mode is paused, no sleep.
         crate::reflex_cpu::skipped();

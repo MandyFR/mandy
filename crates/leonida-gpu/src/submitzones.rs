@@ -235,6 +235,16 @@ pub(crate) fn to(place: Place) {
 pub(crate) struct Within {
     _zone: Zone,
     _clock: Option<stats::Call>,
+    /// A wait for the card that Reflex's verdict goes by, since when.
+    card: Option<std::time::Instant>,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        if let Some(since) = self.card {
+            crate::reflex_cpu::waited_for_card(since.elapsed().as_micros() as u64);
+        }
+    }
 }
 
 /// A wait or host call, a zone until it goes.
@@ -250,7 +260,8 @@ pub(crate) fn within(kind: Kind) -> Within {
     } else {
         Zone::off()
     };
-    Within { _zone: zone, _clock: clock }
+    let card = (matches!(kind, Kind::Landings) && crate::reflex_cpu::whole()).then(std::time::Instant::now);
+    Within { _zone: zone, _clock: clock, card }
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).

@@ -500,6 +500,7 @@ fn ticked(kind: u32, limit: Duration) -> Waited {
     }
     // The frame before a present, let go by the clock: the pacer may hold it
     // longer (`LEONIDA_FRAME_PACER`).
+    let capped = wait.min(limit);
     let paced = kind == FLIP && blocking && wait <= limit && pacer::mode() == pacer::Mode::Even;
     let mut held = None;
     if paced {
@@ -510,6 +511,7 @@ fn ticked(kind: u32, limit: Duration) -> Waited {
         }
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    crate::reflex_cpu::waited_for_tick(capped.as_micros() as u64);
     let mut late = None;
     let mut spun = Duration::ZERO;
     let hr = if wait > limit {
