@@ -5,8 +5,11 @@ every six hours while it stays open:
 
 `https://raw.githubusercontent.com/MandyFR/mandy/news/launcher-message.json`
 
-The file is on a branch of its own, `news`, so a message is not a commit of the code. While the branch or the file is
-not there, the launcher shows nothing. Each player sees a message once (its `id` is kept in their configuration), in a
+The file is on a branch of its own, `news`, so a message is not a commit of the code. **The branch lives on the forge**
+(`git.leonida.now`), whose mirror copies it to GitHub, where the launcher reads it. The mirror deletes every branch of
+GitHub that the forge does not have, so a `news` made or changed on GitHub alone is lost at the next copy.
+
+While the branch or the file is not there, the launcher shows nothing, and no error either. Each player sees a message once (its `id` is kept in their configuration), in a
 small window with "Got it" and, if the message has one, a button that opens a page.
 
 [launcher-message.example.json](launcher-message.example.json) is a whole one to start from.
@@ -36,7 +39,8 @@ misspelt field included, is ignored whole**, so check it first.
    ```
 
    `ok: <id>` means the launcher takes it.
-2. The first time, make the branch, empty but for this file:
+2. The first time, make the branch, empty but for this file, and push it to the forge (`origin` below is the forge's
+   remote: `git remote -v` says so):
 
    ```powershell
    git switch --orphan news
@@ -47,19 +51,24 @@ misspelt field included, is ignored whole**, so check it first.
    git switch main
    ```
 
-   After that, the file can be edited on GitHub's website, on the branch `news`.
-3. GitHub serves the new file within about five minutes. A launcher that is open sees it within six hours, the others
-   when they open.
+   After that, the file can be edited on the forge's website, on the branch `news`. Never on GitHub's.
+3. The mirror copies the branch to GitHub at each push, or else every eight hours. Open the address above to see that the
+   new file is there: GitHub may serve the old one for about five minutes more. A launcher that is open sees it within
+   six hours, the others when they open.
 
-To take a message back, delete the file or give it an `end` that has passed. Whoever can push to `news` can write to
-every player: protect the branch as `main` is.
+To take a message back, delete the file or give it an `end` that has passed, on the forge too, with the same delay. A
+message that must stop on a given day is safer with its `end` written from the start. Whoever can push to `news` can
+write to every player: protect the branch on the forge as `main` is.
 
 ## En français, en bref
 
 - Copie l'exemple, change l'`id` (jamais deux fois le même), les textes et les dates, puis vérifie le fichier avec la
   commande de l'étape 1.
-- Mets-le sur la branche `news` du dépôt GitHub : tout le monde le voit à la prochaine ouverture du launcher, une seule
-  fois chacun.
+- Mets-le sur la branche `news` **du forge**, jamais directement sur GitHub : le miroir recopie le forge et efface sur
+  GitHub toute branche que le forge n'a pas.
+- Le miroir copie à chaque envoi, sinon toutes les 8 h. Ensuite, tout le monde voit le message à la prochaine ouverture
+  du launcher, une seule fois chacun (dans les 6 h si le launcher est resté ouvert).
 - Texte simple seulement, et le bouton n'ouvre que notre Discord ou notre GitHub. Une faute dans un nom de champ et
   rien ne s'affiche.
-- Pour le retirer : supprime le fichier, ou mets une date de fin passée.
+- Pour le retirer : supprime le fichier sur le forge, ou mets une date de fin passée. Pas de branche ou pas de fichier :
+  le launcher n'affiche rien, sans erreur.
