@@ -190,9 +190,7 @@ fn attach(settings: &Path) -> Result<(), String> {
         // `leonida_coop::guard`'s to say. No room of theirs is listed publicly.
         coop::set_accept_summons(true);
         coop::set_lobby_public(false);
-        // Off: a guest's title stopped right after a dozen of the host's passers-by were made in it
-        // at once, twice out of two sessions.
-        coop::leonida_share_traffic(std::env::var("LEONIDA_ONLINE_TRAFFIC").is_ok_and(|v| v == "1"));
+        coop::leonida_share_traffic(shares_traffic(shares_everything()));
         hook::leonida_attach(title.base as u64, table);
         ATTACHED.store(true, Ordering::Release);
         tracing::info!("online: the engine has the title's addresses");
@@ -347,6 +345,14 @@ pub fn allow_port_mapping(allowed: bool) {
 /// F1 > Online, set before each [`go`] and at once when it changes.
 pub fn set_share_everything(on: bool) {
     share::set_everything(on);
+    coop::leonida_share_traffic(shares_traffic(on));
+}
+
+/// Whether the host's passers-by and traffic are everybody's, « share everything » being on or not:
+/// with it, unless `LEONIDA_ONLINE_TRAFFIC=0`.
+fn shares_traffic(everything: bool) -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    everything && *ALLOWED.get_or_init(|| enabled_with(std::env::var("LEONIDA_ONLINE_TRAFFIC").ok().as_deref()))
 }
 
 pub fn shares_everything() -> bool {
@@ -1017,9 +1023,11 @@ mod tests {
         assert!(shares_everything(), "on by itself");
         set_share_everything(false);
         assert!(!share::everything() && !share::sees() && !shares_everything());
+        assert!(!coop::proximity_traffic_sync_enabled(), "the host's streets are not everybody's either");
         assert!(!coop::passive_mode_enabled(), "no session, nobody to stay out of the way of");
         set_share_everything(true);
         assert!(share::everything() && share::sees());
+        assert_eq!(coop::proximity_traffic_sync_enabled(), shares_traffic(true));
         assert!(hook::leonida_race_said().is_none() && !wants_step());
     }
 

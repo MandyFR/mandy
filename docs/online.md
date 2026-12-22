@@ -1,7 +1,7 @@
 # Playing together (F1 > Online)
 
 The Online tab opens or joins a session with other players: they appear in your world with their looks, moves,
-weapons and vehicles, and share the host's time and weather (not its traffic: `LEONIDA_ONLINE_TRAFFIC`). What you make
+weapons and vehicles, and share the host's time, weather, passers-by and traffic. What you make
 appear with the F4 menu, they see too, and you can give each other things. The engine is Menyoo DX12's
 ([credits](credits.md)), so its players and ours can meet.
 
@@ -103,6 +103,7 @@ them do more to your game, each within its limits (`crates/leonida-coop/src/guar
 | Shared stars, if the host turns them on | 5 at most; your own come back at the end; those you lost are not given back at once |
 | The radio of the car you ride in | your own station comes back at the end |
 | A clock that stands still, snow | given back at the end |
+| The host's passers-by and traffic, in place of yours around the host | each player's own come back with it off, and at the end; `LEONIDA_ONLINE_TRAFFIC=0` leaves them out alone |
 | Your shots on the host's passers-by and cars, and theirs on yours | only while the host shares its traffic; the kills count for the host's statistics |
 | Objects a host of the original engine places | 80, as one of ours' |
 | In a story: the host's cutscenes and camera, being put at the partner's place | 300 m around the host; let go 8 s after its last word, or after 15 minutes |

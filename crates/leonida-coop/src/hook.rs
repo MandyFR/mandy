@@ -36636,7 +36636,7 @@ fn sync_coop_ambient_world_suppression(
         true,
         crate::coop::current_mode(),
         crate::coop::effective_empty_world(),
-        crate::coop::proximity_traffic_sync_enabled(),
+        crate::coop::proximity_traffic_sync_enabled() && crate::coop::leonida_host_traffic_comes(),
         crate::coop::is_world_sync_active(),
     );
     if !suppress {

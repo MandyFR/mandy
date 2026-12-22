@@ -96,6 +96,7 @@ pub fn leonida_over() {
     *agreed() = Agreed::NEW;
     COOP_STORY_COOP_ACTIVE_MODE.store(false, Ordering::Release);
     COOP_STORY_MISSION_ACTIVE.store(false, Ordering::Release);
+    LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::Release);
     COOP_PASSIVE_MODE.store(false, Ordering::Release);
     COOP_FRIENDLY_FIRE.store(false, Ordering::Release);
     COOP_SHARED_WANTED.store(false, Ordering::Release);
@@ -358,6 +359,84 @@ mod leonida_session_tests {
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), false), Free);
         assert_eq!(guest_mode(StoryGuest, &silent, Some(9), true), Free);
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), true), StoryGuest);
+    }
+
+    /// A host who keeps their streets to themselves: in the story too. What the missions need goes by itself
+    /// (`mission_only_mode`), and a guest's own streets stay as long as only that comes.
+    #[test]
+    fn the_hosts_streets_stay_theirs_in_a_story_too() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for story in [guard::Mode::Free, guard::Mode::StoryHost, guard::Mode::StoryGuest] {
+            guard::enter(story);
+            leonida_share_traffic(false);
+            assert!(!proximity_traffic_sync_enabled(), "{story:?}");
+            leonida_share_traffic(true);
+            assert!(proximity_traffic_sync_enabled(), "{story:?}");
+        }
+        guard::enter(guard::Mode::Free);
+        LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::SeqCst);
+        assert!(!leonida_host_traffic_comes(), "nothing but a mission's came");
+        LEONIDA_HOST_TRAFFIC_MS.store(coop_now_ms().max(1), Ordering::SeqCst);
+        assert!(leonida_host_traffic_comes());
+        LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::SeqCst);
+    }
+
+    /// Over this PC's own loopback: of a host in a mission who keeps their streets, only the mission's cars go out.
+    #[test]
+    fn a_mission_brings_its_own_cars_and_no_others() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        host_lobby_inner(0, "MissionHost").expect("a session");
+        let host = SocketAddr::from(([127, 0, 0, 1], status().remote_port));
+        let guest = UdpSocket::bind("127.0.0.1:0").expect("a socket");
+        guest.set_nonblocking(true).unwrap();
+        let state = CoopPacket {
+            kind: PKT_STATE,
+            peer_id: 0x7788_99AA,
+            name: "Guest".into(),
+            platform: PlatformTag::PcWindows,
+            ped_model: 0x0D71_14C9,
+            pos: [525.0, 300.0, 20.0],
+            health_pct: 100,
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        guest.send_to(&state.encode(), host).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let me = LocalCoopFrame { pos: [500.0, 300.0, 20.0], health_pct: 100, ..LocalCoopFrame::default() };
+        let _ = tick_network_and_peers(&me);
+        assert_eq!(status().peer_count, 1);
+        let car = |net_id: u32, flags: u8| WorldSyncEntity {
+            net_id,
+            is_veh: true,
+            model_hash: 0xCAFE,
+            pos: [540.0 + net_id as f32 * 10.0, 330.0, 20.0],
+            heading_deg: 0.0,
+            vel: [0.0; 3],
+            flags,
+        };
+        guard::enter(guard::Mode::StoryHost);
+        for (shares, goes) in [(false, vec![2]), (true, vec![1, 2])] {
+            leonida_share_traffic(shares);
+            {
+                let mut rt = COOP_RUNTIME.lock().unwrap();
+                rt.story.active = true;
+                rt.last_world_sync_tx = None;
+                rt.ws_delta.reset();
+            }
+            assert!(submit_host_world_sync_inner(me.pos, &[car(1, 0), car(2, WORLD_ENT_FLAG_MISSION)], &[], &[], &[]));
+            std::thread::sleep(Duration::from_millis(25));
+            let (mut got, mut buf) = (Vec::new(), [0u8; MAX_UDP_PAYLOAD + 64]);
+            while let Ok((n, _)) = guest.recv_from(&mut buf) {
+                if let Some(MycpPacket::WorldSync(ws)) = MycpPacket::decode(&buf[..n]) {
+                    got.extend(ws.entities.iter().map(|e| e.net_id));
+                }
+            }
+            got.sort_unstable();
+            assert_eq!(got, goes, "shared: {shares}");
+        }
+        guard::enter(guard::Mode::Free);
+        let _ = leave_lobby();
     }
 
     #[test]

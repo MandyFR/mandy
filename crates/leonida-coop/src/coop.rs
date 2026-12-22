@@ -2276,9 +2276,23 @@ static COOP_PROXIMITY_TRAFFIC_SYNC: AtomicBool = AtomicBool::new(true);
 static LEONIDA_SHARE_TRAFFIC: AtomicBool = AtomicBool::new(true);
 
 /// Leonida: off, each player keeps the passers-by and traffic of their own world, and none is sent
-/// or taken; the players, their vehicles, the time and the weather are shared as before.
+/// or taken but what a mission needs of its own; the players, their vehicles, the time and the
+/// weather are shared as before.
 pub fn leonida_share_traffic(on: bool) {
     LEONIDA_SHARE_TRAFFIC.store(on, Ordering::Relaxed);
+}
+
+/// Leonida: when a guest last heard of a passer-by or a car of the host's that is no mission's, by [`coop_now_ms`];
+/// 0: never.
+static LEONIDA_HOST_TRAFFIC_MS: AtomicU64 = AtomicU64::new(0);
+/// How long the host's streets may be empty before they are taken for not shared.
+const HOST_TRAFFIC_FOR_MS: u64 = 10_000;
+
+/// Leonida: whether the host's traffic is what a guest sees, so that their own goes. In a mission of a host who keeps
+/// their traffic only the mission's cars and people come, and the guest's streets are to stay theirs.
+pub(crate) fn leonida_host_traffic_comes() -> bool {
+    let heard = LEONIDA_HOST_TRAFFIC_MS.load(Ordering::Relaxed);
+    heard != 0 && coop_now_ms().saturating_sub(heard) < HOST_TRAFFIC_FOR_MS
 }
 /// Wave 4 Personal Autonomy Invariant: Wanted Level / Police Stars stay strictly independent per player
 /// unless the user explicitly enables Story Mission Wanted Sync (`false` by default).
@@ -2966,8 +2980,8 @@ pub fn set_proximity_traffic_sync(on: bool) {
 
 #[inline]
 pub fn proximity_traffic_sync_enabled() -> bool {
-    // (The story's cars and people come with the traffic.)
-    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) && !crate::guard::story() {
+    // Leonida: in a story too, whose missions still bring their own (`story_mission_active` where this is asked).
+    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) {
         return false;
     }
     let (locked, host_sync, host_empty) = coop_world_policy_status();
@@ -20950,6 +20964,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     effective_npc_sync_cap()
                 };
                 let mut ped_kept = 0usize;
+                if !ws_mission_only_rx && ents.iter().any(|e| !e.is_mission()) {
+                    LEONIDA_HOST_TRAFFIC_MS.store(now_ms.max(1), Ordering::Relaxed);
+                }
                 let raw_was_empty = ents.is_empty();
                 // Always prioritize `WORLD_ENT_FLAG_MISSION` entities first before applying `npc_cap`!
                 ents.sort_by_key(|e| !e.is_mission());
