@@ -121,12 +121,12 @@ describe('labels', () => {
   // The form of address of the SETTINGS page: tu in French, tú in Spanish, você in Portuguese, Sie in German, вы in
   // Russian.
   test.each([
-    ['fr', /\b(?:vous|votre|vos)\b/i],
+    ['fr', /\b(?:vous|votre|vos|(?!assez)\w+ez)\b/i],
     ['de', /\b(?:du|dich|dir|dein\w*)\b/i],
     ['ru', /(?:^|\s)(?:ты|тебя|тебе|тво\S+)(?=\s|$|[.,])/i],
   ] as const)('%s: one form of address on the SETTINGS page', async (lang, other) => {
     const table = (await import(`./locales/${lang}.json`)).default as Record<string, string>
-    const page = Object.entries(table).filter(([id]) => /^(?:settings|news|message|playbar)\./.test(id))
+    const page = Object.entries(table).filter(([id]) => /^(?:settings?|news|message|playbar)\./.test(id))
     expect(page.length).toBeGreaterThan(150)
     for (const [id, text] of page) expect(text, id).not.toMatch(other)
   })
