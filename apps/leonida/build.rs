@@ -90,6 +90,8 @@ use shader_sources::{prune, source_files};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The shaders go into this checkout's own folder (`.cargo/config.toml`).
+    println!("cargo:rerun-if-env-changed=MANDY_SOURCE_TREE");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");

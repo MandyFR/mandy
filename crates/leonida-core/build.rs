@@ -208,6 +208,9 @@ impl<'a> Parser<'a> {
 }
 
 fn main() {
+    // Another checkout's catalogs, built into the same target folder, are not this one's
+    // (`.cargo/config.toml`), whichever files are newer.
+    println!("cargo:rerun-if-env-changed=MANDY_SOURCE_TREE");
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<_> = std::fs::read_dir(dir)
