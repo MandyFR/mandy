@@ -82,12 +82,22 @@ fn read_plain(png: &[u8]) -> Option<Picture> {
     Some(Picture { w, h, px: px.collect() })
 }
 
+/// How many pixels wide the logo is `high` pixels tall.
+fn wide_for(high: usize) -> usize {
+    (high * logo().w + logo().h / 2) / logo().h
+}
+
+/// How wide [`paint_logo`] paints the logo `height` pixels tall.
+pub(crate) fn logo_width(height: f32) -> f32 {
+    wide_for(height.round().max(1.0) as usize) as f32
+}
+
 /// The logo `height` pixels tall, its top left corner at (`x`, `top`); its right edge. Each pixel is the mean of what it
 /// covers of the picture, which is larger than any menu shows it.
 pub(crate) fn paint_logo(c: &mut Canvas, x: f32, top: f32, height: f32) -> f32 {
     let logo = logo();
     let high = height.round().max(1.0) as usize;
-    let wide = (high * logo.w + logo.h / 2) / logo.h;
+    let wide = wide_for(high);
     let (left, top) = (x.round() as i32, top.round() as i32);
     // How much of pixel `i` of `from` pixels lies in place `at` of `to` places.
     let share = |i: usize, at: usize, from: usize, to: usize| {

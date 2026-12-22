@@ -919,7 +919,7 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    // The F3 pill and panel speak the menu's language from here on.
+    // The notices and the trainer speak the menu's language from here on.
     leonida_menu::i18n::set_host_language(leonida_core::i18n::language);
     // The menus' size, as the F1 menu last set it.
     leonida_menu::knobs::MENU_SCALE.set(
@@ -1052,6 +1052,7 @@ pub fn load(path: PathBuf) {
         Preset::NotHere => println!("picture preset PS5 Pro: not used, it is for the Series X console"),
         Preset::Ps5Pro(n) => {
             println!("picture preset PS5 Pro: {n} of {} options, those left at default", PS5_PRO.len());
+            leonida_gpu::overlay::ps5_pro_preset();
             if !ran_before {
                 menu::set_value(&mut loaded, PRESET_RAN, Some("1"));
             }

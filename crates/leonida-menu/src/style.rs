@@ -1,12 +1,9 @@
-//! Leonida: the launcher's look for the renderer's own overlays, the F3
-//! stats panel and the F1 settings menu (`leonida-gpu`, `host/hud.rs` and
-//! `host/menu.rs`): its colours, rounded boxes, the violet-to-pink bar and
-//! text in Segoe UI from the system's fonts ([`crate::gdi`]; the dot font
-//! where there are none), painted on the CPU into premultiplied RGBA that
-//! the GPU side lays over the picture as it does the trainer menu.
-//!
-//! `LEONIDA_PANEL_STYLE=classic` keeps the old white-on-black dot-letter
-//! panel and menu (read by `leonida-gpu`'s `host/hud.rs`).
+//! Leonida: what the overlays are painted with, on the CPU, into premultiplied
+//! RGBA that the GPU side lays over the picture: rounded boxes, lines and
+//! text ([`Type`]: the letters by face and size), for the F1 menu
+//! ([`crate::settings`]), what F3 shows ([`crate::hud`]; both in the colours
+//! of [`crate::settings::ink`]) and the trainer menu (F4,
+//! [`crate::paint`], in those of [`colour`]).
 
 use std::collections::HashMap;
 
@@ -15,26 +12,20 @@ use crate::font::{Atlas, Face, FontSource, Glyph};
 /// Straight RGBA.
 pub type Rgba = [u8; 4];
 
-/// The launcher's colours.
+/// The trainer menu's colours.
 pub mod colour {
     use super::Rgba;
-    /// The panel's and the menu's ground, at about 92 % opacity.
+    /// The menu's ground, at about 92 % opacity.
     pub const GROUND: Rgba = [0x15, 0x12, 0x2b, 235];
     pub const RAIL: Rgba = [0x10, 0x0d, 0x22, 255];
     pub const SURFACE: Rgba = [0x1f, 0x1a, 0x3d, 255];
-    pub const SURFACE_2: Rgba = [0x26, 0x20, 0x49, 255];
     pub const HAIRLINE: Rgba = [0x35, 0x2d, 0x63, 255];
     pub const TEXT: Rgba = [0xec, 0xe9, 0xff, 255];
     pub const MUTED: Rgba = [0xa5, 0x9f, 0xcf, 255];
     pub const VIOLET: Rgba = [0x8b, 0x5c, 0xf6, 255];
     pub const PRIMARY: Rgba = [0x7c, 0x3a, 0xed, 255];
-    /// Only for the DLSS value, and the bar's end.
     pub const PINK: Rgba = [0xec, 0x48, 0x99, 255];
-    pub const OK: Rgba = [0x34, 0xd3, 0x99, 255];
     pub const WARN: Rgba = [0xfb, 0xbf, 0x24, 255];
-    pub const BAD: Rgba = [0xf8, 0x71, 0x71, 255];
-    /// A grey line of the history graphs.
-    pub const GRAPH: Rgba = [0x8f, 0x89, 0xb8, 255];
     /// Keycaps: top and bottom of their face, and their edge.
     pub const KEY_TOP: Rgba = [0x2e, 0x27, 0x57, 255];
     pub const KEY_BOTTOM: Rgba = [0x24, 0x1e, 0x48, 255];
@@ -398,17 +389,6 @@ impl Canvas {
         let x = right - atlas.measure(text) as f32;
         self.text(atlas, x, y, text, colour);
         x
-    }
-
-    /// Runs of text of their own colours, ending at `right`; where they start.
-    pub fn runs_right(&mut self, atlas: &Atlas, right: f32, y: f32, runs: &[(&str, Rgba)]) -> f32 {
-        let width: i32 = runs.iter().map(|(t, _)| atlas.measure(t)).sum();
-        let mut x = right - width as f32;
-        let start = x;
-        for (t, c) in runs {
-            x = self.text(atlas, x, y, t, *c);
-        }
-        start
     }
 }
 

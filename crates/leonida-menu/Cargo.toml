@@ -24,5 +24,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# The words of the host's catalogue, for the previews and the tests of what fits.
+leonida-core.workspace = true
+
 [lints]
 workspace = true
