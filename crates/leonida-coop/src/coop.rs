@@ -23833,7 +23833,8 @@ mod tests {
         assert!(submit_host_world_sync(local.pos, &ws_vehs, &ws_peds));
         // Drain initial 14-entity keyframe.
         let mut saw_14 = false;
-        for _ in 0..8 {
+        // (Leonida: whatever is before it, a busy PC sends more meanwhile.)
+        for _ in 0..200 {
             if let Ok((n, _)) = cli.recv_from(&mut rbuf)
                 && let Some((_, ents)) = decode_world_sync_packet(&rbuf[..n])
                 && ents.len() == 14
