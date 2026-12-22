@@ -518,10 +518,10 @@ impl Title {
     }
 
     /// What a recording thread takes: its place in the list.
-    fn take(&mut self, order: Option<&Order>, most: u32, pass_due: bool) -> Option<(usize, Taken)> {
+    fn take(&mut self, order: Option<&Order>, room: impl Into<Room>, pass_due: bool) -> Option<(usize, Taken)> {
         assert!(*self.count > 0, "a thread takes only what its semaphore counted");
         // SAFETY: this memory, by one thread.
-        let taken = order.map_or_else(Taken::default, |o| unsafe { o.choose(most, || pass_due, || false) });
+        let taken = order.map_or_else(Taken::default, |o| unsafe { o.choose(room, || pass_due, || false) });
         *self.read = (*self.read + 1) % PLACES as u32;
         *self.count -= 1;
         let task = self.ring[*self.read as usize];
@@ -540,11 +540,20 @@ struct Frame {
 
 /// A batch run by `threads` recording threads, in the title's order
 /// (`order` none) or with the choice, its times noted as the hook does.
-fn run(title: &mut Title, made: &[Made], threads: usize, order: Option<(&Order, u32)>) -> Frame {
+fn run(title: &mut Title, made: &[Made], threads: usize, order: Option<(&Order, Room)>) -> Frame {
+    run_as_they_come(title, made, threads, order, 0)
+}
+
+/// [`run`] with the tasks put in the ring one by one, `every` microseconds
+/// apart, while the threads take the first (0: all are there at the start).
+fn run_as_they_come(title: &mut Title, made: &[Made], threads: usize, order: Option<(&Order, Room)>, every: u32) -> Frame {
     title.queue(made, 0, threads);
+    let (all, mut taken) = (*title.count, 0);
+    let there = |now: u32| now.checked_div(every).map_or(all, |n| all.min(n + 1));
     let records = title.tasks.clone();
     if let Some((o, _)) = order {
-        o.frame.fetch_add(1, Ordering::Relaxed);
+        let frame = o.frame.fetch_add(1, Ordering::Relaxed) + 1;
+        o.watch.begin(o.times.longest(frame), 0);
     }
     let n = made.len();
     let mut done: Vec<Option<u32>> = vec![None; n];
@@ -584,11 +593,13 @@ fn run(title: &mut Title, made: &[Made], threads: usize, order: Option<(&Order, 
             }
         }
         let mut took = false;
+        *title.count = there(now) - taken;
         for thread in 0..threads {
-            if free[thread].is_some_and(|at| at <= now) {
+            if *title.count > 0 && free[thread].is_some_and(|at| at <= now) {
                 took = true;
+                taken += 1;
                 free[thread] = None;
-                if let Some((task, taken)) = title.take(order.map(|o| o.0), order.map_or(0, |o| o.1), false) {
+                if let Some((task, taken)) = title.take(order.map(|o| o.0), order.map_or_else(Room::default, |o| o.1), false) {
                     began.push(task);
                     let end = made[task].after.is_none().then_some(now + made[task].us);
                     running.push((end, task, thread, taken));
@@ -597,6 +608,9 @@ fn run(title: &mut Title, made: &[Made], threads: usize, order: Option<(&Order, 
         }
         if !took {
             let next = running.iter().filter_map(|r| r.0).filter(|&end| end > now).min();
+            // The next task to come, where a thread waits for one.
+            let comes = (there(now) < all && free.iter().any(Option::is_some)).then(|| there(now) * every);
+            let next = next.into_iter().chain(comes).min();
             let released = running.iter().any(|r| r.0.is_none() && done[made[r.1].after.unwrap()].is_some());
             match next {
                 _ if released => {}
@@ -657,21 +671,99 @@ const RECORDED: [&[(u32, u32)]; 2] = [
     ],
 ];
 
+/// A line of a drive (22 December, the same PC, 1440p, 94 frames), the
+/// phases of 1 ms or more, as many tasks as they had; the order was not
+/// recorded here either.
+const AT_THE_WHEEL: &[(u32, u32)] = &[
+    (1, 30_670), (69, 19_780), (65, 16_960), (11, 16_520), (78, 15_160), (76, 7_280), (70, 6_880), (15, 4_990), (14, 4_980),
+    (73, 4_510), (74, 4_170), (75, 4_050), (17, 4_030), (83, 3_900), (67, 3_200), (67, 3_200), (67, 3_200), (67, 3_200),
+    (13, 3_570), (36, 2_100), (36, 2_100), (77, 1_970), (71, 1_320), (18, 1_250), (19, 1_260), (19, 1_260), (66, 1_210),
+    (81, 1_120), (21, 620), (21, 620), (21, 620), (21, 620), (21, 620), (21, 620), (21, 620), (21, 620), (21, 620), (21, 620),
+];
+
 fn independent(list: &[(u32, u32)]) -> Vec<Made> {
     list.iter().map(|&(id, us)| Made { id, us, after: None }).collect()
 }
 
-/// The frame after a few that gave the choice its history.
+/// The places ahead of their turn, with one for the longest phase or not.
+fn room(threads: usize, place: bool) -> Room {
+    let live = Live::new(&QUEUE, 0x1_4000_0000, FEW, threads, false);
+    if place { live.a_place_for_the_longest(threads).room() } else { live.room() }
+}
+
+/// The frame after a few that gave the choice its history: in the title's
+/// order, and long first, with a place of its own for the longest.
 fn both(made: &[Made], threads: usize) -> (Frame, Frame) {
     let mut title = Title::new();
-    let order = order_of(&mut title);
-    let most = most_ahead(FEW, threads) as u32;
-    let mut long_first = run(&mut title, made, threads, Some((&order, most)));
-    for _ in 0..2 {
-        long_first = run(&mut title, made, threads, Some((&order, most)));
-    }
-    assert_eq!(order.ahead.load(Ordering::Relaxed), 0, "every task ahead of its turn was counted as done");
+    let [_, long_first] = [false, true].map(|place| {
+        let order = order_of(&mut title);
+        let room = room(threads, place);
+        let mut frame = run(&mut title, made, threads, Some((&order, room)));
+        for _ in 0..2 {
+            frame = run(&mut title, made, threads, Some((&order, room)));
+        }
+        assert_eq!(order.ahead.load(Ordering::Relaxed), 0, "every task ahead of its turn was counted as done");
+        frame
+    });
     (run(&mut title, made, threads, None), long_first)
+}
+
+#[test]
+fn the_longest_has_a_place_of_its_own_and_two_threads_take_the_oldest() {
+    let moves = |threads: usize, place: bool, awaited: bool| -> Vec<Moves> {
+        (0..=threads as u32).map(|ahead| room(threads, place).moves(ahead, awaited)).collect()
+    };
+    use Moves::{Any, Longest, None};
+    // Eight threads: four of any, then the longest, up to six.
+    assert_eq!(moves(8, true, true), [Any, Any, Any, Any, Longest, Longest, None, None, None]);
+    // Once it has started, or with none known, or with the switch off: four.
+    let four = [Any, Any, Any, Any, None, None, None, None, None];
+    assert_eq!([moves(8, true, false), moves(8, false, true), moves(8, false, false)], [four; 3]);
+    // The title's own five: three in all, one of them the longest's until it starts.
+    assert_eq!(moves(5, true, true), [Any, Any, Longest, None, None, None]);
+    assert_eq!(moves(5, true, false), [Any, Any, Any, None, None, None]);
+    // None where nothing is moved, the switch or not.
+    assert_eq!([moves(2, true, true), moves(2, false, true)], [[None; 3]; 2]);
+    let off = Live::new(&QUEUE, 0x1_4000_0000, 0, 8, false).a_place_for_the_longest(8).room();
+    assert_eq!(off, Room::default());
+    // The title's order until the card is known, and on a card where that is the default.
+    let live = Live::new(&QUEUE, 0x1_4000_0000, FEW, 8, false).a_place_for_the_longest(8).left_to_the_card();
+    assert_eq!(live.room(), Room::default());
+    live.ask_card(|| Some(8_188));
+    assert_eq!(live.room(), Room { most: 4, all: 6 });
+}
+
+#[test]
+fn the_longest_does_not_stand_behind_four_shorter_ones_that_ran_ahead() {
+    // Two short ones, five long ones, then lighting and one more: the ring as it fills.
+    let made: Vec<Made> = [(20, 2_000), (21, 2_000), (65, 17_000), (69, 16_000), (78, 15_000), (67, 11_000), (76, 7_000), (1, 30_000), (11, 16_500)]
+        .map(|(id, us)| Made { id, us, after: None })
+        .to_vec();
+    let place = |id: u32| made.iter().position(|m| m.id == id).unwrap();
+    for own in [false, true] {
+        let mut title = Title::new();
+        let order = order_of(&mut title);
+        for m in &made {
+            order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, NOTHING, 1);
+        }
+        order.watch.begin(order.times.longest(1), 0);
+        title.queue(&made, 0, 8);
+        let all = *title.count;
+        let room = room(8, own);
+        // Lighting is not in the ring yet: four go ahead of the two short ones.
+        *title.count = 7;
+        let ahead: Vec<_> = (0..4).map(|_| title.take(Some(&order), room, false).unwrap()).collect();
+        assert_eq!(ahead.iter().map(|t| t.0).collect::<Vec<_>>(), [65, 69, 78, 67].map(place));
+        assert!(ahead.iter().all(|t| t.1.ahead));
+        *title.count += all - 7;
+        let next = title.take(Some(&order), room, false).unwrap();
+        assert_eq!((next.0, next.1.ahead), if own { (place(1), true) } else { (0, false) });
+        assert_eq!(order.counts[4].load(Ordering::Relaxed), u64::from(own));
+        // The next longest gets no fifth place, and with lighting under way nobody waits for one.
+        let then = title.take(Some(&order), room, false).unwrap();
+        assert_eq!((then.0, then.1.ahead), (usize::from(!own), false));
+        assert_eq!(order.watch.key.load(Ordering::Relaxed) == 0, own, "it has started");
+    }
 }
 
 #[test]
@@ -845,5 +937,41 @@ fn over_every_kind_of_order_the_frame_is_shorter_and_rarely_a_little_longer() {
         );
         assert!(ours_us * 100 < title_us * 85, "{ours_us} for {title_us}");
         assert!(later <= 50, "{later} of 1000 orders end later");
+    }
+}
+
+#[test]
+fn queued_late_the_longest_starts_as_it_comes_and_the_frame_ends_sooner() {
+    // Lighting in the later half of the list, the others in any order, a task
+    // every 25 or 150 us: it comes 0.5 to 1 ms after the first, or 3 to 6 ms
+    // after it, as it did at the wheel.
+    let mut seed = 0x9E37_79B9_7F4A_7C15;
+    for (threads, every) in [5, 6, 7, 8].into_iter().flat_map(|threads| [(threads, 25), (threads, 150)]) {
+        let (mut us, mut later, mut most_later) = ([0u64; 2], 0, 0);
+        const ORDERS: u64 = 500;
+        for _ in 0..ORDERS {
+            let mut list = shuffled(AT_THE_WHEEL[1..].to_vec(), &mut seed);
+            let half = list.len() / 2;
+            list.insert(half + (rng(&mut seed) % (half as u64)) as usize, AT_THE_WHEEL[0]);
+            let made = independent(&list);
+            let frames = [false, true].map(|place| {
+                let mut title = Title::new();
+                let order = order_of(&mut title);
+                let room = room(threads, place);
+                (0..4).map(|_| run_as_they_come(&mut title, &made, threads, Some((&order, room)), every)).last().unwrap()
+            });
+            assert_eq!(frames[0].submitted, frames[1].submitted);
+            for (sum, frame) in us.iter_mut().zip(&frames) {
+                *sum += u64::from(frame.us);
+            }
+            later += usize::from(frames[1].us > frames[0].us);
+            most_later = most_later.max(frames[1].us.saturating_sub(frames[0].us));
+        }
+        let [common, own] = us.map(|us| us / ORDERS);
+        println!(
+            "{threads} threads, a task every {every} us, {ORDERS} orders: {common} us with the common places, {own} us with one for the longest, {later} \
+             longer (by {most_later} us at most)"
+        );
+        assert!(own <= common, "{threads} threads, a task every {every} us: {own} for {common}");
     }
 }
