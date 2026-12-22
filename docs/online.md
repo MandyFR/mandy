@@ -30,7 +30,8 @@ see your IP address, so play only with people you know.
     (`share = 0` in `online.ini`, beside `settings.ini`).
   - **Host directly**: friends join your address, without a code. On the same network the one shown is enough; over the
     internet they need your public address and UDP port 7788 open on your router (`port = ...` in `online.ini` for
-    another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in.
+    another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in. A session with a code
+    does not need that: the PC calls the relay first, and only answers come in.
   - **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with a
     code asks your router to open a UDP port for the session.
 - In a session: **Do not get hit**, **Share everything**, and what is shown in game.
