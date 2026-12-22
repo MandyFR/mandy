@@ -759,7 +759,7 @@ pub(super) mod tests {
             for (card, &item) in cards.iter().zip(&rows) {
                 assert_eq!(card.label, look::label(&s, item), "tab {tab}");
                 // Only told: what is set elsewhere, and online play's status and players.
-                let told = matches!(item, Item::Online(super::super::online::Row::Status | super::super::online::Row::Player(_)));
+                let told = matches!(item, Item::Online(row) if row.is_told());
                 assert_eq!(card.control == Control::Info, look::fixed(&s, item) || told, "tab {tab}: {}", card.label);
             }
         }
@@ -1454,6 +1454,35 @@ pub(super) mod tests {
         }
         let png = leonida_menu::png::encode(w, h, 3, (w * 3) as usize, &rgb);
         std::fs::write(path, png).expect("the preview is written");
+    }
+
+    /// Writes the Online tab before a session and in one, as its host, as a guest and as a guest asked into a story,
+    /// in French and some of it in other languages, as PNGs into the folder `LEONIDA_F1_SHOTS` names:
+    /// `cargo test -p leonida-hle --lib modes_previews -- --ignored`, alone (it changes the language).
+    /// `LEONIDA_ONLINE_STORY=1` shows the story open.
+    #[test]
+    #[ignore = "writes PNG previews of the Online tab: set LEONIDA_F1_SHOTS to a folder"]
+    fn modes_previews() {
+        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "modes".to_owned());
+        std::fs::create_dir_all(&dir).expect("the folder");
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        let mut s = state(None);
+        for (lang, all) in [("fr", true), ("en", false), ("de", false), ("ru", false), ("zh-CN", false)] {
+            leonida_core::i18n::set_language(Some(lang));
+            super::super::online::tests::in_each_state(|name, row| {
+                if !all && !matches!(name, "mode" | "host-race" | "door") {
+                    return;
+                }
+                let tabs = look::tabs(&s);
+                let tab = tabs.iter().position(|t| t.name == super::super::online::TAB).expect("the tab");
+                let at = look::rows(&tabs[tab]).iter().position(|i| *i == Item::Online(row)).expect("the row");
+                look::select(&mut s, tab, at);
+                write_preview(&s, (1920, 1080), 1.0, &dir.join(format!("{tag}-{lang}-{name}.png")));
+            });
+        }
     }
 
     /// Writes every tab of the menu in French, the last one's end, a value being picked, the question before a reset,

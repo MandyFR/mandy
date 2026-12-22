@@ -15,6 +15,9 @@
 //! What a session shows over the game, F1 closed: `crate::online_hud`.
 //!
 //! What other players cannot do to this one's game: `leonida_coop::guard`.
+//!
+//! A session is free roam or the host's story ([`Mode`]); a guest says yes to a story twice, by
+//! joining and once told that it is one ([`accept_story`]). The story waits for [`STORY_READY`].
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -100,6 +103,17 @@ pub fn step() {
         let _ = catch_unwind(coop::leave_lobby_and_queue_despawns);
         tell(t("online.err.broken").to_owned());
     }
+    if let Some(said) = hook::leonida_race_said() {
+        let why = match said {
+            hook::RaceSaid::Started => String::new(),
+            hook::RaceSaid::NoPoint => t("online.err.no_point").to_owned(),
+            hook::RaceSaid::Not => t("online.err.no_race").to_owned(),
+        };
+        if !why.is_empty() {
+            crate::online_hud::tell(why.clone());
+        }
+        tell(why);
+    }
     IN_STEP.store(false, Ordering::Release);
 }
 
@@ -163,6 +177,85 @@ fn folder(settings: &Path) -> PathBuf {
     settings.with_file_name("online")
 }
 
+/// Whether missions may be played together. Not yet: they come with the host's traffic, which
+/// stops a guest's title (`LEONIDA_ONLINE_TRAFFIC`). `LEONIDA_ONLINE_STORY=1` opens them for our
+/// own tests.
+pub const STORY_READY: bool = false;
+
+pub fn story_open() -> bool {
+    static OPEN: OnceLock<bool> = OnceLock::new();
+    *OPEN.get_or_init(|| story_open_with(std::env::var("LEONIDA_ONLINE_STORY").ok().as_deref()))
+}
+
+fn story_open_with(value: Option<&str>) -> bool {
+    STORY_READY || value.map(str::trim) == Some("1")
+}
+
+/// What a session is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Free,
+    /// The host's missions, for this many players.
+    Story(u8),
+}
+
+impl Mode {
+    /// In the order the tab shows them.
+    pub const ALL: [Mode; 3] = [Mode::Free, Mode::Story(2), Mode::Story(4)];
+
+    pub fn can_be_chosen(self) -> bool {
+        self == Mode::Free || story_open()
+    }
+
+    /// Its name, as in "Story for 2".
+    pub fn text(self) -> String {
+        match self {
+            Mode::Free => t("online.mode.free").to_owned(),
+            Mode::Story(n) => format("online.mode.story", &[&n]),
+        }
+    }
+}
+
+/// The fewest and the most players of a session, the host included. The engine takes up to 16.
+pub const PLAYERS_LEAST: u8 = 2;
+pub const PLAYERS_MOST: u8 = 8;
+
+/// What a host chose for the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rules {
+    pub mode: Mode,
+    /// The most players; a story has its own number.
+    pub players: u8,
+    /// Whether the players may shoot each other.
+    pub shoot: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Rules {
+        Rules {
+            mode: Mode::Free,
+            players: PLAYERS_MOST,
+            shoot: false,
+        }
+    }
+}
+
+impl Rules {
+    /// As the engine takes them: a story only where it can be chosen, a number within the limits.
+    fn for_engine(self) -> coop::HostRules {
+        let story = match self.mode {
+            Mode::Story(n) if self.mode.can_be_chosen() => Some(n),
+            _ => None,
+        };
+        coop::HostRules {
+            story,
+            players: self.players.clamp(PLAYERS_LEAST, PLAYERS_MOST),
+            shoot: self.shoot,
+        }
+    }
+}
+
 /// What the player asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
@@ -174,9 +267,9 @@ pub enum Ask {
     Join(String),
 }
 
-/// Hosts or joins as `name`, on a thread of its own; how it went is in [`status`] and [`note`].
-/// `Err`: not started, and why.
-pub fn go(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
+/// Hosts (by `rules`) or joins as `name`, on a thread of its own; how it went is in [`status`] and
+/// [`note`]. `Err`: not started, and why.
+pub fn go(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), String> {
     if !enabled() {
         return Err(t("online.err.off").to_owned());
     }
@@ -192,7 +285,7 @@ pub fn go(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
     let started = std::thread::Builder::new()
         .name("leonida-online".into())
         .spawn(move || {
-            let done = catch_unwind(AssertUnwindSafe(|| connect(&settings, ask, &name)))
+            let done = catch_unwind(AssertUnwindSafe(|| connect(&settings, ask, &name, rules)))
                 .unwrap_or_else(|_| Err(t("online.err.broken").to_owned()));
             if GIVEN_UP.load(Ordering::Acquire) {
                 coop::leave_lobby_and_queue_despawns();
@@ -222,7 +315,7 @@ pub fn allow_port_mapping(allowed: bool) {
 /// a relay on this PC) all end sooner.
 const CONNECT_MAX: Duration = Duration::from_secs(60);
 
-fn connect(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
+fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), String> {
     attach(settings)?;
     keep_saves(&folder(settings)).map_err(|e| {
         tracing::warn!("online: the saves could not be copied: {e}");
@@ -231,6 +324,8 @@ fn connect(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
     if GIVEN_UP.load(Ordering::Acquire) {
         return Ok(());
     }
+    let host = !matches!(ask, Ask::Join(_));
+    coop::leonida_begin(host.then(|| rules.for_engine()), story_open());
     let started = match ask {
         Ask::HostDirect(port) => {
             return coop::host_lobby(port, name)
@@ -386,7 +481,71 @@ fn look_for_an_end() {
     }
 }
 
-/// The session in one line: "2 players · code K7M-9P2 · 24 ms".
+/// Whether this player hosts the session on.
+pub fn hosting() -> bool {
+    active() && coop::current_mode() == coop::COOP_MODE_HOST
+}
+
+/// What the session on is for this player; none at the door ([`story_offered`]) or without one.
+pub fn mode() -> Option<Mode> {
+    (active() && !coop::leonida_at_the_door())
+        .then(|| coop::leonida_story().map_or(Mode::Free, Mode::Story))
+}
+
+/// The host's story this player has not said yes to, for how many: while it is not, a guest just
+/// come is shown nothing of the host's world and nothing of it is changed.
+pub fn story_offered() -> Option<u8> {
+    active().then(coop::leonida_story_offered).flatten()
+}
+
+/// Says yes to the host's story. False when there is none, or none can be played yet.
+pub fn accept_story() -> bool {
+    active() && story_open() && coop::leonida_story_yes()
+}
+
+/// Whether the players may shoot each other: the host's word.
+pub fn shooting() -> bool {
+    active() && coop::effective_friendly_fire()
+}
+
+/// The host lets the players shoot each other, or not.
+pub fn set_shooting(on: bool) {
+    if hosting() {
+        coop::set_friendly_fire(on);
+    }
+}
+
+/// Whether nobody may hurt this player, nor they anybody.
+pub fn untouched() -> bool {
+    active() && coop::passive_mode_enabled()
+}
+
+pub fn set_untouched(on: bool) {
+    if active() {
+        coop::set_passive_mode(on);
+    }
+}
+
+/// Whether a race is on.
+pub fn racing() -> bool {
+    active() && coop::leonida_racing()
+}
+
+/// The host starts a race to the point placed on the map (at the title's next update, which says
+/// in [`note`] why not), or stops the one on. Nobody is moved.
+pub fn race(on: bool) {
+    if !hosting() {
+        return;
+    }
+    if on {
+        tell(String::new());
+        hook::leonida_ask_race();
+    } else {
+        coop::leonida_stop_race();
+    }
+}
+
+/// The session in one line: "2 players · Free roam · code K7M-9P2 · 24 ms".
 pub fn status() -> String {
     if connecting() {
         return t("online.status.connecting").to_owned();
@@ -398,6 +557,8 @@ pub fn status() -> String {
     line(&Shown {
         host: s.mode == coop::COOP_MODE_HOST,
         others: s.peer_count,
+        mode: mode(),
+        offered: story_offered(),
         code: s.room_code,
         address: s.bind_display,
         rtt_ms: s.rtt_ms,
@@ -409,6 +570,9 @@ struct Shown {
     host: bool,
     /// The other players.
     others: usize,
+    mode: Option<Mode>,
+    /// The story a guest is asked into.
+    offered: Option<u8>,
     code: String,
     address: String,
     rtt_ms: Option<u32>,
@@ -420,6 +584,11 @@ fn line(s: &Shown) -> String {
         0 => t("online.status.waiting").to_owned(),
         n => format("online.status.players", &[&(n + 1)]),
     }];
+    match (s.mode, s.offered) {
+        (Some(mode), _) => parts.push(mode.text()),
+        (None, Some(n)) => parts.push(format("online.status.offered", &[&Mode::Story(n).text()])),
+        (None, None) => {}
+    }
     if !s.code.is_empty() {
         parts.push(format("online.status.code", &[&s.code]));
     } else if s.host && !s.address.is_empty() {
@@ -559,6 +728,30 @@ mod tests {
         assert!(
             !enabled_with(Some("0")) && !enabled_with(Some(" 0 ")) && !enabled_with(Some("OFF"))
         );
+    }
+
+    #[test]
+    fn the_story_is_closed_but_for_our_own_tests() {
+        assert!(!story_open_with(None) && !story_open_with(Some("0")) && story_open_with(Some("1")));
+        let rules = |mode, players| Rules { mode, players, shoot: true }.for_engine();
+        let story = rules(Mode::Story(2), 8).story;
+        assert_eq!(story, story_open().then_some(2), "closed, it is hosted as free roam");
+        assert_eq!(rules(Mode::Free, 1).players, PLAYERS_LEAST);
+        assert_eq!(rules(Mode::Free, 99).players, PLAYERS_MOST);
+        assert_eq!(Rules::default().for_engine(), coop::HostRules { story: None, players: 8, shoot: false });
+    }
+
+    /// Without a session no rule can be set and no race asked for.
+    #[test]
+    fn no_rule_acts_without_a_session() {
+        set_shooting(true);
+        set_untouched(true);
+        race(true);
+        race(false);
+        assert!(!hosting() && !shooting() && !untouched() && !racing() && !accept_story());
+        assert!(mode().is_none() && story_offered().is_none());
+        assert!(!coop::friendly_fire_enabled() && !coop::passive_mode_enabled());
+        assert!(hook::leonida_race_said().is_none() && !wants_step());
     }
 
     /// Alone, the engine is given nothing: nothing to step, no pad kept, no session, and none of
@@ -716,6 +909,8 @@ mod tests {
             line(&Shown {
                 host,
                 others,
+                mode: Some(if host { Mode::Free } else { Mode::Story(4) }),
+                offered: None,
                 code: code.into(),
                 address: address.into(),
                 rtt_ms,
@@ -725,17 +920,29 @@ mod tests {
         let code = format("online.status.code", &[&"K7M-9P2"]);
         assert_eq!(
             s(true, 1, "K7M-9P2", "", Some(24)),
-            format!("{players} · {code} · 24 ms")
+            format!("{players} · {} · {code} · 24 ms", t("online.mode.free"))
         );
         assert_eq!(
             s(true, 0, "", "192.168.1.20:7788", None),
-            format!("{} · 192.168.1.20:7788", t("online.status.alone"))
+            format!("{} · {} · 192.168.1.20:7788", t("online.status.alone"), t("online.mode.free"))
         );
         // A guest: the address is this PC's own end, of no use to anyone.
         assert_eq!(
             s(false, 0, "", "Client :50000", Some(3)),
-            t("online.status.waiting")
+            format!("{} · {}", t("online.status.waiting"), format("online.mode.story", &[&4]))
         );
+        // At the door: what the host plays, before it is played.
+        let offered = Shown {
+            host: false,
+            others: 1,
+            mode: None,
+            offered: Some(2),
+            code: String::new(),
+            address: String::new(),
+            rtt_ms: None,
+        };
+        let story = format("online.mode.story", &[&2]);
+        assert!(line(&offered).ends_with(&format("online.status.offered", &[&story])));
     }
 
     #[test]

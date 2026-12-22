@@ -19,7 +19,36 @@ Be in the game's world, open F1 and go to Online.
 Until you are in a session the tab says it plainly: nothing is encrypted, the other players and Menyoo's servers see
 your IP address and your name, so play only with people you know.
 
-In a session the tab has the invite to copy, the chat (press Enter, type), the players and Leave.
+In a session the tab has the invite to copy, the chat (press Enter, type), the rules, the race, the players and
+Leave.
+
+## What a session is for
+
+Chosen before hosting, in "Host a session":
+
+- **Game mode**: *Free roam* (the default at every start of the game): together in the host's world, each with their own
+  missions. *Story for 2* and *Story for 4*: **the host plays their missions**, a guest takes the partner's place and
+  the others go along. Both are dimmed, with "soon" under them, until `STORY_READY` in `crates/leonida-hle/src/online.rs` is true: it needs
+  the host's cars and people, whose sharing still stops a guest's title. `LEONIDA_ONLINE_STORY=1` opens it for tests
+  (on every PC of the session) and shares them for that session.
+- **Most players**: 2 to 8, the host included (`players` in `online.ini`). `PLAYERS_MOST` is the limit; the engine
+  and its relays take 16. A story has its own number.
+- **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
+  the tab and are told when it changes.
+
+In a session, everybody has **Do not get hit** (the engine's passive mode: this player neither hurts nor is hurt by the
+others, until the session ends). It does not depend on the story, and neither does the race.
+
+**The race.** The host places a point on the game's map, at least 50 m away, and starts: 3, 2, 1, then the way to the
+finish, who is where and the times at the top right, and a mark on the finish. A player within 18 m of the point has
+arrived; the race ends when all have, or 15 s after the first. Nobody is moved: each starts from where they are, so a
+guest is not asked. Players of Menyoo DX12 4.3.2 and the engines made from it take part; an older Mandy guest
+only has no display of it.
+
+**Joining a story** takes two yeses. The host's PC says that it is one with the first packets of a session, and a guest
+waits at the door until the mode is known: for up to 2.5 s with a host whose game shares missions in every mode, as
+Menyoo's does. If it is a story the guest is shown nothing of the host's world and nothing of theirs changes until they
+choose *Join: Story for 2* (Enter twice, with the text beside it). A host too old to say a mode is free roam.
 
 ## In game
 
@@ -63,11 +92,31 @@ moves you next to the host, and what you spend, lose or do counts. So before eac
 content of that folder in place of the `saves` folder beside `settings.ini`.
 
 Of what a host, a player or a server sends, only what is named in `crates/leonida-coop/src/guard.rs` reaches the
-game: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather
+game, by the mode **this player** agreed to. In free roam: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather
 (given back to the game when the session ends). Everything else the original engine does is left out: a host or
 server setting your money or wanted level, giving effects, placing props or vehicles by command, pulling you across
 the map, fading your screen or holding your camera, opening or locking doors, and its story mode, which ends the
-guests' own missions. Joining still takes you next to the host, once. Missions are not played together.
+guests' own missions. Joining still takes you next to the host, once.
+
+In a story, a guest who said yes takes these from the host only, during a mission of the host's and within 300 m of the
+host's player:
+
+| Opened | What may stay in the guest's save |
+| --- | --- |
+| Objective, subtitles, marks on the map | nothing: taken away at the mission's end |
+| Starting again from the checkpoint: beside the host, once the host is there, every 10 s at most | where the player is |
+| The mission's cars, people and things | nothing from the engine; a car the player goes on driving, if the game counts it as theirs |
+| Doors locked or unlocked | their state, which the game keeps |
+| Rooms kept loaded | nothing |
+| The black between two scenes, 10 s at most | nothing |
+
+The engine also ends **the guest's own mission** (the checkpoint is lost), keeps new ones from starting, and keeps the
+guest's own partner out of sight and under the ground until the session ends: a save written meanwhile may have both
+as they were at that moment (not checked in game). The copy made before the session has neither.
+
+Refused in every mode: money, a wanted level, chaos effects, being summoned, being put somewhere at the host's word (the
+engine's partner orders, which also change the character), props placed by command, the host's camera and cutscenes. So
+a guest does not see the host's cutscenes, and a mission that moves the partner leaves them behind.
 
 ## What a stranger can do
 

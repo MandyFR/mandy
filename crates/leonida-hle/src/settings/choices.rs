@@ -254,6 +254,10 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
             Some(usize::from(row.on_by_default())),
             Control::Switch,
         ),
+        Item::Online(row) if row.has_values() => {
+            let (names, at, default) = super::online::values(&s.path, row);
+            Choices::plain(names, at, Some(default), super::online::control(row))
+        }
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {
             return None;
         }
