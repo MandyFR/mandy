@@ -44095,7 +44095,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let mut pvp_proxy_peds: Vec<u64> = Vec::with_capacity(actions.peers.len().min(64));
     let mut peer_live_info: Vec<(u32, u64, u64, u64, u32, bool)> =
         Vec::with_capacity(actions.peers.len());
-    for peer in actions.peers {
+    // Leonida: the boats another player may be standing on.
+    let own_boat = if local_veh > 0x10000 {
+        if seat_idx <= 0 { local_veh } else { 0 }
+    } else {
+        // Not the one this player was a passenger in.
+        let theirs = |v: u64| {
+            actions.peers.iter().any(|p| p.spawned_veh_ptr == v || p.parked_veh_ptr == v)
+        };
+        last_local_veh_opt.map_or(0, |(p, _)| if theirs(p) { 0 } else { p })
+    };
+    let decks = decks_of_this_step(base, rvas, own_boat, &actions.peers);
+    for mut peer in actions.peers {
         // Never spawn/move proxy entities at `[0,0,0]` before the peer's first real `StateV4` pose!
         if !peer.has_valid_pose {
             continue;
@@ -46329,6 +46340,20 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             let cur_p_pos = trainer::read_entity_basis_and_pos(p_ptr, rvas)
                 .map(|(_, _, _, p)| p)
                 .unwrap_or(peer.interp_pos);
+            // Leonida: on a boat their place is on it, not over the water where it was.
+            let late = peer
+                .evaluated_ped_pose
+                .as_ref()
+                .is_some_and(|p| packets_are_late(p.extrapolated_ms));
+            let deck = if natural_exiting {
+                None
+            } else {
+                let floating = read_ped_swimming_active(base, rvas, p_ptr);
+                place_on_a_deck(&peer, &decks, cur_p_pos, floating, late)
+            };
+            if let Some(d) = &deck {
+                peer.interp_pos = d.pos;
+            }
             let (stance_changed, rag_changed, should_aim_ik) =
                 if let Ok(mut sr) = COOP_PEER_STANCE_RAG.try_lock() {
                     if let Some(e) = sr.iter_mut().find(|x| x.0 == peer.peer_id) {
@@ -46516,18 +46541,20 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     false
                 } else if !natural_exiting {
-                    // Leonida: nothing heard for a while: they are not still going up.
-                    let late = peer
-                        .evaluated_ped_pose
-                        .as_ref()
-                        .is_some_and(|p| packets_are_late(p.extrapolated_ms))
-                        && (peer.ext_action_flags & crate::coop::EXT_ACT_SWIM) == 0;
-                    let (want_pos, want_vel, want_flags) = if late {
+                    let swims = (peer.ext_action_flags & crate::coop::EXT_ACT_SWIM) != 0;
+                    let (want_pos, want_vel, want_flags) = if let Some(d) = &deck {
+                        (d.pos, d.walk, d.flags)
+                    } else if late && !swims {
+                        // Leonida: nothing heard for a while: they are not still going up.
                         late_on_foot(cur_p_pos, peer.interp_pos, peer.action_flags)
                     } else {
                         (peer.interp_pos, peer.vel, peer.action_flags)
                     };
                     // Frame-rate-independent animated walk/run/sprint + aim-while-moving (`#1608` #1) locomotion!
+                    if let Some(d) = deck.as_ref().filter(|d| d.under_way) {
+                        ride_a_deck(base, rvas, peer.peer_id, p_ptr, cur_p_pos, d, peer.interp_heading_deg, tick_dt_s);
+                        false
+                    } else {
                     drive_coop_peer_ped_locomotion(
                         base,
                         rvas,
@@ -46543,6 +46570,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         tick,
                         tick_dt_s,
                     )
+                    }
                 } else {
                     false
                 };
@@ -57015,3 +57043,4 @@ include!("../leonida_tick.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
+include!("../leonida_deck.rs");
