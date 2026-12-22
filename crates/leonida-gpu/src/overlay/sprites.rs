@@ -174,11 +174,10 @@ fn send(host: &crate::host::Host, picture: &Picture, squeeze: (u32, u32), by: (f
         let whole = super::Picture {
             width: picture.width,
             height: picture.height,
-            pixels: picture.pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
-            rgba: Some(picture.pixels.clone()),
+            pixels: Arc::new(picture.pixels.clone()),
         };
         squeezed = super::squeeze(whole, by.0, by.1);
-        ((squeezed.width, squeezed.height), squeezed.rgba.as_ref()?)
+        ((squeezed.width, squeezed.height), &*squeezed.pixels)
     };
     let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pixels.len() as u64 * 4)?;
     // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.

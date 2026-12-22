@@ -786,6 +786,96 @@ fn drawing_is_a_list_cleared_every_frame_and_free_when_nothing_is_drawn() {
 }
 
 #[test]
+fn a_mod_draws_smooth_shapes_and_sets_its_texts() {
+    use leonida_menu::font::Face;
+    use leonida_menu::overlay::{Align, Base, Label};
+    use leonida_menu::vector::{Ink, Pen};
+    let code = r##"
+        leonida.on("frame", function()
+            leonida.line(1, 2, 3, 4)
+            leonida.arc(50, 60, 10, 0, math.pi, 5, "#FF0000", {cap = "round"})
+            leonida.disc(5, 6, 7, {radial = {5, 6, 0, 7}, stops = {{0, 0xFFFFFF}, {1, {1, 2, 3, 0}}}}, {blur = 3})
+            leonida.path("M0 0H10V10Z", {x = 100, y = 200, scale = 2, fill = "#00FF00", stroke = {linear = {0, 0, 10, 0},
+                stops = {{0, "#000000"}, {1, "#FFFFFF"}}}, width = 1.5, blur = 1})
+            leonida.path("M0 0L1 1", {stroke = 0x0000FF})
+            leonida.path("M0 0H1V1Z", {})
+            leonida.text(1, 2, "12", {font = "light", align = "center", base = "line", even = true, size = 30})
+            leonida.text(1, 2, "12", {size = 30})
+        end)
+    "##;
+    let (_d, fake, mut rt) = rig(&[("a", code)]);
+    pass(&mut rt, 1);
+    assert_eq!(status(&rt, "a"), Status::Running, "{:?}", fake.logs());
+    let cmds = fake.overlay.borrow().last().unwrap().clone();
+    let shapes: Vec<_> = cmds.iter().filter_map(|c| if let Cmd::Shape(s) = c { Some(s) } else { None }).collect();
+    assert_eq!((cmds.len(), shapes.len()), (9, 7));
+    assert_eq!(shapes[0].lines[0].points, [(1.0, 2.0), (3.0, 4.0)]);
+    assert_eq!((shapes[0].pen, &shapes[0].ink), (Some(Pen { width: 1.0, round: false }), &Ink::Flat([255; 4])));
+    assert_eq!((shapes[1].pen, &shapes[1].ink), (Some(Pen { width: 5.0, round: true }), &Ink::Flat([255, 0, 0, 255])));
+    let end = *shapes[1].lines[0].points.last().unwrap();
+    assert!((end.0 - 40.0).abs() < 1e-3 && (end.1 - 60.0).abs() < 1e-3, "{end:?}");
+    let stops = vec![(0.0, [255; 4]), (1.0, [1, 2, 3, 0])];
+    assert_eq!(shapes[2].ink, Ink::Radial { centre: (5.0, 6.0), inner: 0.0, outer: 7.0, stops });
+    assert_eq!((shapes[2].pen, shapes[2].blur), (None, 3.0));
+    // The path moved and enlarged, its gradient, its stroke and its blur too: what is filled, then the stroke.
+    assert_eq!(shapes[3].lines[0].points, [(100.0, 200.0), (120.0, 200.0), (120.0, 220.0)]);
+    assert_eq!((shapes[3].pen, &shapes[3].ink, shapes[3].blur), (None, &Ink::Flat([0, 255, 0, 255]), 2.0));
+    assert_eq!(shapes[4].pen, Some(Pen { width: 3.0, round: false }));
+    assert!(matches!(shapes[4].ink, Ink::Linear { from: (100.0, 200.0), to: (120.0, 200.0), .. }), "{:?}", shapes[4].ink);
+    // Only stroked; filled with white when nothing is said.
+    assert_eq!((shapes[5].pen.is_some(), &shapes[5].ink), (true, &Ink::Flat([0, 0, 255, 255])));
+    assert_eq!((shapes[6].pen, &shapes[6].ink), (None, &Ink::Flat([255; 4])));
+    let label = Label {
+        x: 1.0,
+        y: 2.0,
+        text: "12".into(),
+        size: 30.0,
+        colour: [255; 4],
+        face: Face::Light,
+        align: Align::Centre,
+        base: Base::Line,
+        even: true,
+    };
+    assert_eq!(cmds[7], Cmd::Label(label));
+    assert!(matches!(cmds[8], Cmd::Text { .. }));
+}
+
+#[test]
+fn a_shape_that_cannot_be_read_is_a_mod_error() {
+    for bad in [
+        "leonida.path('M0 0X', {})",
+        "leonida.path('M0 0' .. ('h1'):rep(5000), {})",
+        "leonida.path('M0 0h1', {stroke = {linear = {0, 0, 1}, stops = {{0, 0}}}})",
+        "leonida.path('M0 0h1', {stroke = {conic = {0, 0, 1}}})",
+        "leonida.line(0, 0, 1, 1, 1, 0, {cap = 'pointed'})",
+        "leonida.line(0, 0)",
+    ] {
+        let (_d, _fake, rt) = rig(&[("a", bad)]);
+        assert!(matches!(status(&rt, "a"), Status::Failed(_)), "{bad}");
+    }
+}
+
+#[test]
+fn a_mod_written_before_a_text_had_a_font_draws_what_it_drew() {
+    let code = r##"
+        leonida.on("frame", function()
+            leonida.text(1, 2, "a", {size = 30, color = "#FF8000", font = 4})
+            leonida.text(1, 2, "a", {size = 30, color = "#FF8000", align = true, base = "up"})
+            leonida.text(1, 2, "a", {size = 30, color = "#FF8000", shadow = 1})
+        end)
+    "##;
+    let (_d, fake, mut rt) = rig(&[("a", code)]);
+    pass(&mut rt, 1);
+    pass(&mut rt, 2);
+    assert_eq!(status(&rt, "a"), Status::Running, "{:?}", fake.logs());
+    let plain = Cmd::Text { x: 1.0, y: 2.0, text: "a".into(), size: 30.0, colour: [255, 128, 0, 255] };
+    assert_eq!(fake.overlay.borrow().last().unwrap(), &vec![plain; 3]);
+    // Why is said, once.
+    let told = fake.of("a");
+    assert!(told.len() == 1 && told[0].contains("no font `4`"), "{told:?}");
+}
+
+#[test]
 fn a_bad_colour_is_a_mod_error() {
     let (_d, _fake, rt) = rig(&[
         ("a", "leonida.rect(0, 0, 1, 1, 'red')"),
@@ -1882,10 +1972,187 @@ fn the_speedometer_mod_loads_with_its_page_and_draws_nothing_on_foot() {
     assert_eq!(status(&rt, "speedometer"), Status::Running, "{:?}", fake.logs());
     let pages = fake.pages.borrow().last().unwrap().clone();
     let labels: Vec<_> = pages[0].items.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["Speedometer", "Unit", "Position", "Size"]);
+    assert_eq!(labels, ["Speedometer", "Style", "Unit", "Position", "Size"]);
     // Off until the player asks for it.
     assert_eq!(pages[0].items[0].kind, ModKind::Toggle(false));
     assert_eq!(drawn(&fake), (false, 0));
+}
+
+#[test]
+fn a_mirrored_path_keeps_its_width_and_a_picture_takes_so_many_points() {
+    let long = "h1".repeat(4000);
+    let (_d, fake, mut rt) = rig(&[(
+        "shapes",
+        &format!(
+            r#"leonida.on("frame", function()
+                leonida.path("M0 0H10", {{x = 50, y = 50, scale = -2, width = 3, stroke = "red", blur = 4}})
+                for i = 1, 20 do leonida.path("M0 0{long}", {{stroke = "red"}}) end
+                leonida.text(1, 1, "after")
+            end)"#
+        ).replace("\"red\"", "0xFF0000"),
+    )]);
+    pass(&mut rt, 1);
+    pass(&mut rt, 2);
+    assert_eq!(status(&rt, "shapes"), Status::Running, "{:?}", fake.logs());
+    let cmds = fake.overlay.borrow().last().cloned().unwrap();
+    let Cmd::Shape(first) = &cmds[0] else { panic!("{:?}", cmds[0]) };
+    assert_eq!((first.pen.unwrap().width, first.blur), (6.0, 8.0));
+    // Of the twenty long ones what 65,536 points allow, and the text after them.
+    assert_eq!(cmds.len(), 1 + 16 + 1);
+    assert!(matches!(cmds.last(), Some(Cmd::Text { .. })));
+}
+
+/// What the speedometer draws of `state` (the fields of its DEMO) in style `style` (from 1).
+fn dash(style: usize, state: &str) -> Vec<Cmd> {
+    let demo = format!("local DEMO = {{ on = true, style = {style}, {state} }}");
+    let code = include_str!("../../../mods/speedometer/main.lua");
+    assert!(code.contains("local DEMO = nil"));
+    let mut code = code.replacen("local DEMO = nil", &demo, 1);
+    // A truck's engine: red from 2,500 on.
+    if state.contains("truck") {
+        assert!(code.contains("REDLINE, TOP_RPM = 850, 6800, 8000"));
+        code = code.replacen("850, 6800, 8000", "850, 2500, 8000", 1);
+    }
+    let (_d, fake, mut rt) = rig(&[("dash", &code)]);
+    pass(&mut rt, 1);
+    assert_eq!(status(&rt, "dash"), Status::Running, "{style} {state}: {:?}", fake.logs());
+    fake.overlay.borrow().last().cloned().unwrap_or_default()
+}
+
+const LAMPS: &str = "headlights = true, high = true, auto = true, left = true, right = true";
+
+#[test]
+fn every_style_of_the_speedometer_shows_all_there_is_inside_the_picture() {
+    let states = [
+        // Stopped, its engine off; at full speed past the redline; backwards.
+        "kmh = 0, gear = -1, rpm = 0, engine = false".to_owned(),
+        format!("kmh = 311.6, gear = 6, rpm = 8000, engine = true, {LAMPS}"),
+        format!("kmh = 14, gear = 0, rpm = 2140, engine = true, mph = true, {LAMPS}"),
+        format!("kmh = 60, gear = 4, rpm = 2600, engine = true, truck = true, {LAMPS}"),
+    ];
+    for style in 1..=10 {
+        for (state, speed, gear) in [(&states[0], "0", "N"), (&states[1], "312", "6"), (&states[2], "9", "R"), (&states[3], "60", "4")] {
+            for (scale, place) in [(0.6, 1), (1.0, 2), (1.6, 3)] {
+                let cmds = dash(style, &format!("{state}, scale = {scale}, place = {place}"));
+                assert!(cmds.len() < 512, "{style}: {}", cmds.len());
+                let mut texts = Vec::new();
+                let inside = |x: f32, y: f32| (0.0..=1920.0).contains(&x) && (0.0..=1080.0).contains(&y);
+                for cmd in &cmds {
+                    match cmd {
+                        Cmd::Label(l) => {
+                            assert!(inside(l.x, l.y), "{style} {scale}: {l:?}");
+                            texts.push(l.text.as_str());
+                        }
+                        Cmd::Shape(s) => {
+                            let points = s.lines.iter().flat_map(|l| &l.points);
+                            assert!(points.clone().count() > 1, "{style}: an empty shape");
+                            for &(x, y) in points {
+                                assert!(inside(x, y), "{style} {scale}: {x} {y}");
+                            }
+                        }
+                        other => panic!("{style}: {other:?}"),
+                    }
+                }
+                assert!(texts.contains(&speed) && texts.contains(&gear), "{style} {state}: {texts:?}");
+                assert!(texts.contains(&if state.contains("mph") { "mph" } else { "km/h" }), "{style}: {texts:?}");
+            }
+        }
+    }
+    // The lamps: each lit one adds its light and is drawn in its colour.
+    for style in 1..=10 {
+        let dark = "kmh = 50, gear = 2, rpm = 3000, engine = true, headlights = false";
+        let count = |state: &str| dash(style, state).len();
+        for lamp in ["headlights = true", "high = true", "auto = true", "left = true", "right = true"] {
+            assert!(count(&format!("{dark}, {lamp}")) > count(dark), "{style}: {lamp}");
+        }
+        assert!(count(&dark.replace("engine = true", "engine = false")) > count(dark), "{style}: the engine's");
+    }
+}
+
+/// Paints each style to a PNG in the folder `LEONIDA_DASH_PNG` names, with the system's fonts, in the language of
+/// `LEONIDA_LANGUAGE` (French without):
+/// `cargo test -p leonida-lua previews_of_the_speedometer -- --ignored`.
+#[test]
+#[ignore = "writes pictures"]
+fn previews_of_the_speedometer() {
+    let Some(folder) = std::env::var_os("LEONIDA_DASH_PNG").map(std::path::PathBuf::from) else { return };
+    leonida_menu::i18n::set_host_language(|| {
+        static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TAG.get_or_init(|| std::env::var("LEONIDA_LANGUAGE").unwrap_or_else(|_| "fr".into()))
+    });
+    let lamps = "headlights = true, auto = true, left = true";
+    let states = [
+        ("arret", "kmh = 0, gear = -1, rpm = 800, engine = true, headlights = true".to_owned()),
+        ("route", format!("kmh = 118, gear = 3, rpm = 4700, engine = true, {lamps}")),
+        ("camion", "kmh = 60, gear = 4, rpm = 2600, engine = true, headlights = true, truck = true".to_owned()),
+        ("rouge", "kmh = 228, gear = 5, rpm = 7300, engine = true, headlights = true, high = true, right = true".to_owned()),
+    ];
+    for style in 1..=10 {
+        for (name, state) in &states {
+            let cmds = dash(style, state);
+            let mut painter = leonida_menu::overlay::Painter::new(leonida_menu::system_fonts());
+            let _ = painter.paint(&cmds, 2.0);
+            // The second picture, one figure later, is what a frame costs.
+            let next = dash(style, &state.replace("rpm = ", "rpm = 1 + "));
+            let _ = painter.paint(&next, 2.0);
+            let (start, count) = (Instant::now(), 20);
+            for i in 0..count {
+                let _ = painter.paint(if i % 2 == 0 { &cmds } else { &next }, 2.0);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(count);
+            // Two alike are never painted twice in the game (`publish`), and nothing is kept between them here.
+            let alike = if cmds == next { " (alike: the whole of it)" } else { "" };
+            println!("{style} {name}: {} commands, {ms:.2} ms{alike}", cmds.len());
+            // Straight colours with their opacity, to lay over any picture.
+            let p = painter.paint(&cmds, 2.0).unwrap();
+            let png = leonida_menu::png::encode(p.width, p.height, 4, p.width as usize * 4, p.pixels.as_flattened());
+            std::fs::write(folder.join(format!("{style:02}-{name}.png")), png).unwrap();
+        }
+    }
+}
+
+/// The speedometer's page of the F4 menu in each language, at the cursor's place given, to PNGs in the folder
+/// `LEONIDA_DASH_PNG` names: `cargo test -p leonida-lua previews_of_its_page -- --ignored`.
+#[test]
+#[ignore = "writes pictures"]
+fn previews_of_its_page() {
+    use leonida_menu::model::Input;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const TAGS: [&str; 11] = ["fr", "en", "es", "pt-BR", "de", "it", "pl", "tr", "ru", "zh-CN", "zh-TW"];
+    static TAG: AtomicUsize = AtomicUsize::new(0);
+    let Some(folder) = std::env::var_os("LEONIDA_DASH_PNG").map(std::path::PathBuf::from) else { return };
+    let _one = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    leonida_menu::i18n::set_host_language(|| TAGS[TAG.load(Ordering::Relaxed)]);
+    leonida_menu::knobs::provide_game(leonida_menu::knobs::GameHook {
+        available: |_| Some(Ok(())),
+        value: |_| None,
+        apply: |_, _| Some(Ok(None)),
+    });
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_built_in(None);
+    leonida_menu::mods::enable();
+    leonida_menu::mods::set_pages(fake.pages.borrow().last().unwrap().clone());
+    leonida_menu::mods::set_value(1, 0, MenuValue::Bool(true));
+    let all = leonida_menu::tree::pages_with_mods();
+    let vehicles = all[0].items.iter().position(|i| i.id == "go.vehicle").unwrap();
+    let page = all.iter().find(|p| p.title == "Vehicles").unwrap();
+    let dash = page.items.iter().position(|i| i.label == "Speedometer").unwrap();
+    for (n, tag) in TAGS.iter().enumerate() {
+        TAG.store(n, Ordering::Relaxed);
+        for (row, style) in [(1, 0), (1, 9), (4, 9)] {
+            leonida_menu::mods::set_value(1, 1, MenuValue::Index(style));
+            let mut inputs = vec![Input::Down; vehicles];
+            inputs.push(Input::Select);
+            inputs.extend(vec![Input::Down; dash]);
+            inputs.push(Input::Select);
+            inputs.extend(vec![Input::Down; row]);
+            let l = leonida_menu::preview(&inputs, 2.0);
+            let png = leonida_menu::png::encode(l.width, l.height, 4, l.width as usize * 4, &l.over([24, 26, 32, 255]));
+            std::fs::write(folder.join(format!("page-{tag}-{row}-{style}.png")), png).unwrap();
+        }
+    }
+    leonida_menu::mods::set_pages(Vec::new());
 }
 
 /// Plays the player's changes (item, value) on the mod's page.
@@ -1901,14 +2168,16 @@ fn the_speedometer_and_the_autopilot_find_the_players_settings_again() {
     let dash = [("dash_kept", include_str!("../../../mods/speedometer/main.lua"))];
     let (_d, fake, mut rt) = rig(&dash);
     pass(&mut rt, 1);
-    change(&fake, &mut rt, &[(0, MenuValue::Bool(true)), (1, MenuValue::Index(1)), (2, MenuValue::Index(2)), (3, MenuValue::Number(1.3))]);
+    let changes = [MenuValue::Bool(true), MenuValue::Index(9), MenuValue::Index(1), MenuValue::Index(2), MenuValue::Number(130.0)];
+    change(&fake, &mut rt, &changes.into_iter().enumerate().collect::<Vec<_>>());
     let (_d, fake, mut rt) = rig(&dash);
     pass(&mut rt, 1);
     let found = kinds(&fake);
     assert_eq!(found[0], ModKind::Toggle(true));
-    assert!(matches!(found[1], ModKind::Choice { index: 1, .. }), "{found:?}");
-    assert!(matches!(found[2], ModKind::Choice { index: 2, .. }), "{found:?}");
-    assert!(matches!(found[3], ModKind::Number { value, .. } if (value - 1.3).abs() < 1e-3), "{found:?}");
+    for (item, chosen) in [(1, 9), (2, 1), (3, 2)] {
+        assert!(matches!(found[item], ModKind::Choice { index, .. } if index == chosen), "{found:?}");
+    }
+    assert!(matches!(found[4], ModKind::Number { value, .. } if (value - 130.0).abs() < 1e-3), "{found:?}");
 
     let pilot = [("pilot_kept", include_str!("../../../mods/autopilot/main.lua"))];
     let (_d, fake, mut rt) = rig(&pilot);
@@ -1966,8 +2235,8 @@ fn the_executables_own_mods_run_with_no_folder_and_their_texts_are_translated() 
     }
     // The words the dash draws.
     let dash = include_str!("../../../mods/speedometer/main.lua");
-    for word in ["GEAR", "x1000 RPM", "ENGINE ON", "ENGINE OFF"] {
-        assert!(dash.contains(&format!("\"{word}\"")), "{word}");
+    for word in ["gear", "rpm", "(0.0)"] {
+        assert!(dash.contains(&format!("tr(\"{word}\")")), "{word}");
         texts.push(word.to_owned());
     }
     texts.retain(|t| !t.is_empty() && t != "km/h" && t != "mph" && !leonida_menu::i18n_trainer::has(t));

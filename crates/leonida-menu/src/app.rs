@@ -182,9 +182,6 @@ pub struct Frame {
     /// Changes whenever the picture does.
     pub version: u64,
     pub layers: Arc<Layers>,
-    /// Where its top-left corner goes on the picture, for an overlay that
-    /// has its own place (the Lua mods'); `None`: the menu's corner.
-    pub origin: Option<(i32, i32)>,
 }
 
 /// The height of the picture presented: the menu is painted for it. Told
@@ -208,7 +205,6 @@ pub fn frame(height: u32) -> Option<Frame> {
     Some(Frame {
         version: painted.0,
         layers,
-        origin: None,
     })
 }
 
