@@ -73,6 +73,14 @@ const QUEUE: PhaseQueue = PhaseQueue {
     id_at: 0x1C,
     reserve: 0,
     pages: 4,
+    wakes: leonida_game::subrender::BatchWakes {
+        wake: leonida_game::mips::CallSite { rva: 0, target: 0 },
+        lock: leonida_game::mips::CallSite { rva: 0, target: 0 },
+        wait: leonida_game::mips::CallSite { rva: 0, target: 0 },
+        write: 0,
+        woken: 0,
+        around: [const { leonida_game::subrender::Site { rva: 0, old: leonida_core::title_code::Code::of(&[]) } }; 5],
+    },
 };
 
 #[test]

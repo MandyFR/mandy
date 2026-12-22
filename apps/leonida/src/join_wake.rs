@@ -34,7 +34,7 @@ use std::time::Instant;
 use leonida_core::title_code::{Code, Expected, call_bytes};
 use leonida_loader::callhook::{self, Regs};
 
-const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 // ---- the title's code, by offset in the image (its length and hash: none of its bytes are here) ----
 
