@@ -17115,6 +17115,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let mut incoming_spooner_chunks: Vec<(u32, u16, bool, u32, Vec<SpoonerPropEntry>)> = Vec::new();
     let local_pid = rt.local_peer_id;
     let expected_ctrl_addr = rt.relay_addr.or(rt.host_addr).map(canonicalize_socket_addr);
+    let mut relay_heard = false; // Leonida: `leonida_session.rs`.
     if !rt.prefetched_udp_frames.is_empty() {
         let mut prefetched = std::mem::take(&mut rt.prefetched_udp_frames);
         // Process control frames (`MYSA`, `PKT_HELLO`, `PKT_EVENT`, `PKT_STATE_BAG`, etc.)
@@ -17156,6 +17157,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         if let Some(rmsg) = RelayMessage::decode(&buf[..n]) {
                             let from_expected_ctrl =
                                 expected_ctrl_addr.is_some_and(|exp| exp == src);
+                            relay_heard |= from_expected_ctrl;
                             match rmsg {
                                 RelayMessage::RelayForward {
                                     payload, sender_peer_id, ..
@@ -17366,6 +17368,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
         }
     }
+    look_at_the_relay(&rt, relay_heard, now_ms);
     if let Some(reason) = dedicated_disconnect_reason {
         tracing::warn!("[COOP] Dedicated server rejected/disconnected client: {reason}");
         let embedded = teardown_runtime_for_disconnect_locked(&mut rt, &mut actions, &reason);

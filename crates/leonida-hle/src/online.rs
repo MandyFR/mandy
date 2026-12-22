@@ -122,8 +122,21 @@ pub fn step() {
         }
         tell(why);
     }
+    look_at_the_relay();
     together::step();
     IN_STEP.store(false, Ordering::Release);
+}
+
+/// The room's relay says nothing any more, or answers again: said once, in the game and in F1.
+fn look_at_the_relay() {
+    static GONE: AtomicBool = AtomicBool::new(false);
+    let gone = coop::leonida_relay_gone();
+    if GONE.swap(gone, Ordering::Relaxed) == gone || !active() {
+        return;
+    }
+    let said = t(if gone { "online.relay.gone" } else { "online.relay.back" });
+    crate::online_hud::tell(said.to_owned());
+    tell(said.to_owned());
 }
 
 /// The engine's work ended in a panic: the session is closed at once, the next updates of the title take back what it had
@@ -644,6 +657,7 @@ pub fn status() -> String {
         mode: mode(),
         offered: story_offered(),
         code: s.room_code,
+        code_works: !coop::leonida_relay_gone(),
         address: s.bind_display,
         rtt_ms: s.rtt_ms,
     })
@@ -658,6 +672,8 @@ struct Shown {
     /// The story a guest is asked into.
     offered: Option<u8>,
     code: String,
+    /// The relay that knows the code still answers.
+    code_works: bool,
     address: String,
     rtt_ms: Option<u32>,
 }
@@ -674,7 +690,8 @@ fn line(s: &Shown) -> String {
         (None, None) => {}
     }
     if !s.code.is_empty() {
-        parts.push(format("online.status.code", &[&s.code]));
+        let is = if s.code_works { "online.status.code" } else { "online.status.code_dead" };
+        parts.push(format(is, &[&s.code]));
     } else if s.host && !s.address.is_empty() {
         parts.push(s.address.clone());
     }
@@ -686,9 +703,9 @@ fn line(s: &Shown) -> String {
 
 /// What friends need to join, for the clipboard: the room code (after the address of the relay
 /// on this PC, when Menyoo's could not be reached), else this PC's address. `None` for a guest
-/// of a direct session, or with no session.
+/// of a direct session, with no session, or once the relay that knows the code is gone.
 pub fn invite() -> Option<String> {
-    if !active() {
+    if !active() || coop::leonida_relay_gone() {
         return None;
     }
     let s = coop::status();
@@ -1162,6 +1179,7 @@ mod tests {
                 mode: Some(if host { Mode::Free } else { Mode::Story(4) }),
                 offered: None,
                 code: code.into(),
+                code_works: true,
                 address: address.into(),
                 rtt_ms,
             })
@@ -1188,9 +1206,14 @@ mod tests {
             mode: None,
             offered: Some(2),
             code: String::new(),
+            code_works: true,
             address: String::new(),
             rtt_ms: None,
         };
+        // Nobody can join by a code whose relay is gone.
+        let dead = Shown { host: true, others: 0, mode: Some(Mode::Free), offered: None, code: "K7M-9P2".into(), code_works: false, address: String::new(), rtt_ms: None };
+        assert!(line(&dead).ends_with(&format("online.status.code_dead", &[&"K7M-9P2"])));
+        assert!(!line(&dead).ends_with(&code));
         let story = format("online.mode.story", &[&2]);
         assert!(line(&offered).ends_with(&format("online.status.offered", &[&story])));
     }

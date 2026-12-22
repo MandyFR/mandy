@@ -342,6 +342,9 @@ pub(super) fn heading(s: &State) -> (String, String, bool) {
                 let names = with(s);
                 if !names.is_empty() {
                     format("online.with", &[&names.join(", ")])
+                } else if is.host && !is.invite {
+                    // (A host always has one, but once the relay that knows the code is gone.)
+                    t("online.relay.gone").to_owned()
                 } else if is.host {
                     t("online.alone.text").to_owned()
                 } else {
@@ -1670,7 +1673,7 @@ pub(super) mod tests {
             hud.race hud.race.go hud.race.finish hud.race.won hud.shoot.on hud.shoot.off \
             err.no_point err.no_race err.no_story hud.joined hud.left hud.you hud.more hud.key hud.write \
             warning partly typing done.copied done.left done.ended status.off status.connecting status.alone \
-            status.waiting status.players status.code status.offered err.off err.already err.broken err.no_game err.build \
+            status.waiting status.players status.code status.code_dead status.offered relay.gone relay.back err.off err.already err.broken err.no_game err.build \
             err.hook err.saves no_saves err.no_room err.full err.password err.no_answer err.other err.copy err.join_text \
             err.not_said";
         words

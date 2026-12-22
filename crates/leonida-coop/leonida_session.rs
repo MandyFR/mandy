@@ -284,6 +284,53 @@ pub fn leonida_racing() -> bool {
     hud_view().is_some_and(|v| v.race.as_ref().is_some_and(|r| r.phase != HudRacePhase::Over))
 }
 
+/// How long the relay of a room may say nothing: it is asked every two seconds and answers at once.
+const RELAY_SILENT_MS: u64 = 15_000;
+/// The most one update of the game counts for: what came while the title loads waits in the socket.
+const RELAY_STEP_MS: u64 = 500;
+
+/// How long a room's relay has said nothing, by the updates of the game that looked.
+struct RelayWatch {
+    /// The session looked at, and when.
+    session: u64,
+    at_ms: u64,
+    silent_ms: u64,
+}
+
+impl RelayWatch {
+    const NEW: RelayWatch = RelayWatch { session: 0, at_ms: 0, silent_ms: 0 };
+
+    /// A look at an update: whether the room's relay is gone. `room`: there is one.
+    fn look(&mut self, session: u64, room: bool, heard: bool, now_ms: u64) -> bool {
+        if self.session != session || !room || heard {
+            *self = RelayWatch { session, at_ms: now_ms, silent_ms: 0 };
+            return false;
+        }
+        self.silent_ms += now_ms.saturating_sub(self.at_ms).min(RELAY_STEP_MS);
+        self.at_ms = now_ms;
+        self.silent_ms >= RELAY_SILENT_MS
+    }
+}
+
+static RELAY_WATCH: Mutex<RelayWatch> = Mutex::new(RelayWatch::NEW);
+static RELAY_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Told at each update of a session, once what came was read.
+fn look_at_the_relay(rt: &CoopRuntime, heard: bool, now_ms: u64) {
+    let room = rt.relay_addr.is_some() && !rt.room_code.is_zero();
+    let mut watch = RELAY_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let gone = watch.look(current_session_gen(), room, heard, now_ms);
+    if RELAY_GONE.swap(gone, Ordering::AcqRel) != gone {
+        tracing::info!("online: the room's relay {}", if gone { "says nothing any more" } else { "answers again" });
+    }
+}
+
+/// Whether the relay of the room says nothing any more: nobody can join by its code, and those who speak through it are
+/// not heard. Those connected straight stay. Lock-free.
+pub fn leonida_relay_gone() -> bool {
+    is_active() && RELAY_GONE.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 mod leonida_session_tests {
     use super::*;
@@ -311,6 +358,61 @@ mod leonida_session_tests {
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), false), Free);
         assert_eq!(guest_mode(StoryGuest, &silent, Some(9), true), Free);
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), true), StoryGuest);
+    }
+
+    #[test]
+    fn a_relay_is_gone_after_fifteen_seconds_of_the_game_without_a_word() {
+        let (mut w, mut none) = (RelayWatch::NEW, RelayWatch::NEW);
+        let mut at = 1_000;
+        assert!(!w.look(1, true, true, at));
+        // One word a second is enough; nor does a session without a room have one to lose.
+        for i in 0..1_000 {
+            at += 33;
+            assert!(!w.look(1, true, i % 30 == 0, at) && !none.look(1, false, false, at));
+        }
+        assert!(!w.look(1, true, true, at));
+        // The title loads for a minute: what the relay said meanwhile was not read yet.
+        at += 60_000;
+        assert!(!w.look(1, true, false, at));
+        let from = at;
+        while !w.look(1, true, false, at) {
+            at += 33;
+        }
+        assert!((14_000..15_100).contains(&(at - from)), "{}", at - from);
+        assert!(w.look(1, true, false, at + 33));
+        assert!(!w.look(1, true, true, at + 66), "it is back");
+        for _ in 0..1_000 {
+            at += 33;
+            w.look(1, true, false, at);
+        }
+        assert!(!w.look(2, true, false, at), "another session begins anew");
+    }
+
+    /// Over this PC's own loopback: the relay of a room this PC hosts stops, and the host is told.
+    #[test]
+    fn a_host_is_told_that_the_relay_of_its_room_is_gone() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        let relay = own_relay(0).expect("a relay of our own");
+        let at = format!("127.0.0.1:{}", relay.local_addr().port());
+        create_room(&at, "RoomHost").expect("a room");
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        let mut updates = |n: usize| {
+            for _ in 0..n {
+                let _ = tick_network_and_peers(&local);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        updates(100);
+        assert!(is_active() && !leonida_relay_gone());
+        relay.stop();
+        // (As if the fourteen seconds before had gone by.)
+        updates(100);
+        RELAY_WATCH.lock().unwrap().silent_ms += RELAY_SILENT_MS - 300;
+        updates(120);
+        assert!(is_active() && leonida_relay_gone(), "the session goes on, and says so");
+        let _ = leave_lobby();
+        assert!(!leonida_relay_gone());
     }
 
     /// A race over this PC's own loopback, the guest being a socket: the start is said twice, the

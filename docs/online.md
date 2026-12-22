@@ -51,6 +51,11 @@ Chosen before hosting, in *Create a session*:
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
   the tab while it is on and are told when it changes.
 
+**When the relay stops answering.** A session with a code lives on its relay. After 15 s without a word from it (of the
+game's running: a loading does not count) the game says so, over the picture and in the tab, the code is shown as not
+working and can no longer be copied; it says so too when the relay is back. Those who are connected straight to each
+other go on playing, the others stop moving and go after 20 s.
+
 In a session, everybody has **Do not get hit** in *More options* (the engine's passive mode: this player neither hurts nor is hurt by the
 others, until the session ends). It does not depend on the story, and neither does the race.
 
@@ -205,6 +210,12 @@ behind.
   the same to the others: once the address of the second has answered the host, they can speak for the first.
 - **On your network.** In a session with a code, a private address speaks for a player only when that player is on
   the same network as you.
+- **The relay itself.** The PCs believe what comes through it. Whoever runs it (Menyoo's public relays, or one you set
+  yourself) can read everything that passes, chat, places and addresses, speak for any player, the host included, send
+  somebody away or name another host, and hold packets back. The code and its password keep out other players, not the
+  relay. What it says is held to the same limits as what a player or a host says (`crates/leonida-coop/src/guard.rs`), so
+  that it gives nobody money, a weapon or a call without their yes, and runs none of the engine's commands. To do without
+  one, *Host directly*.
 - Nothing is encrypted or signed: someone on the path between two players can still read and forge.
 
 ## If it fails
