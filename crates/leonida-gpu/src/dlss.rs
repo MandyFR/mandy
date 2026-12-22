@@ -1569,8 +1569,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1610,6 +1609,16 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Jitter phases for a render width and an output width: 8 times the ratio
+/// of the pixel areas, rounded up. NVIDIA's DLSS guide lists 18 for Quality,
+/// 24 for Balanced and 32 for Performance; rounded down, Quality had 17 and
+/// Balanced 23. In whole numbers, so an exact ratio stays exact.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn phase_count(render: u32, display: u32) -> i32 {
+    let phases = (8 * u128::from(display).pow(2)).div_ceil(u128::from(render).pow(2));
+    i32::try_from(phases).unwrap_or(i32::MAX)
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -2627,6 +2636,21 @@ fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jitter_phases_are_rounded_up_as_nvidia_lists_them() {
+        use super::phase_count;
+        // Render widths for an output of 2560: Performance, Balanced, Quality, native.
+        assert_eq!(phase_count(1280, 2560), 32);
+        assert_eq!(phase_count(1485, 2560), 24);
+        assert_eq!(phase_count(1707, 2560), 18);
+        assert_eq!(phase_count(1712, 2560), 18);
+        assert_eq!(phase_count(2560, 2560), 8);
+        // Exact ratios stay exact, a hair over goes up, and nothing overflows.
+        assert_eq!(phase_count(1280, 3840), 72);
+        assert_eq!(phase_count(1478, 2560), 25);
+        assert_eq!(phase_count(1, u32::MAX), i32::MAX);
+    }
+
     #[test]
     fn a_short_miss_of_ray_reconstruction_keeps_its_last_picture() {
         let last = super::RrPicture { dispatch: 100, present: 200, output: 1 };

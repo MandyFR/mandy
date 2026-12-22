@@ -1524,6 +1524,13 @@ pub struct Hooks {
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
+    /// The jump to where the title turns the last frame's camera towards this
+    /// one's (`apps/leonida` `hooks.rs` `turn_limit`), taken when the turn
+    /// between them is above a rate (about 330 degrees a second) times the
+    /// frame's time. The motion vectors are made from that last camera: past
+    /// the limit they tell only a part of the turn. Made nops of its length,
+    /// which is the way of a slower turn.
+    pub turn_limit: Option<Load>,
     /// The Screen Probes reset's latch of the GI probe spacing (`apps/leonida`
     /// `hooks.rs` `gi_probe_latch`): `cmp r15d, esi; cmovae r15d, esi`, where
     /// `esi` is the selected GI quality row's spacing and `r15d` the spacing
@@ -2357,6 +2364,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
         ],
     }),
+    turn_limit: Some(Load {
+        rva: 0x87_52D4,
+        // ja rel32
+        old: Code::new(6, 0x657f_7d68_db7a_58ec),
+        at: 0,
+        to: &[0x90; 6],
+        new: Code::of(&[0x90; 6]),
+    }),
     gi_probe_latch: Some(Load {
         rva: 0x1EE_805E,
         // cmp r15d, esi; cmovae r15d, esi
@@ -2484,6 +2499,19 @@ mod tests {
         assert_eq!(l.to, [0x41, 0x89, 0xF7, 0x90], "mov r15d, esi; nop");
     }
 
+    /// The camera's turn limit is one jump made nops of its length, with nothing else of the
+    /// function moved.
+    #[test]
+    fn the_turn_limit_is_a_jump_made_nops_of_its_length() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("the build's entry");
+        assert_eq!((l.rva, l.at), (0x87_52D4, 0));
+        assert_eq!((l.old.length(), l.to.len(), l.new.length()), (6, 6, 6));
+        assert!(l.to.iter().all(|&b| b == 0x90));
+        assert!(l.new.is(l.to) && !l.old.is(l.to));
+    }
+
     use super::*;
 
     /// The early return's `je` is retargeted from the plain epilogue to the
@@ -2548,7 +2576,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 193);
+        assert_eq!(all.len(), 194);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
