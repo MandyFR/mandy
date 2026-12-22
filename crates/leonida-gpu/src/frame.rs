@@ -99,6 +99,41 @@ pub(crate) fn steady_asked() -> bool {
     pacer::steady_asked()
 }
 
+/// The start's line of what comes with the steady pacer, where any of it is
+/// on; `woken_late`: whether `LEONIDA_PHASES_WAKE_LATE` has its hooks.
+pub fn say_steady(woken_late: bool) {
+    let parts = [
+        follows_asked(),
+        crate::reflex::from_origin(),
+        crate::reflex_cpu::enabled(),
+        woken_late,
+    ];
+    if let Some(line) = steady_line(steady_asked(), parts) {
+        tracing::info!("{line}");
+    }
+}
+
+fn steady_line(steady: bool, parts: [bool; 4]) -> Option<String> {
+    const NAMES: [&str; 4] = [
+        "the title's own interval followed (LEONIDA_FRAME_ASKED_INTERVAL)",
+        "Reflex's markers from the origin event (LEONIDA_REFLEX_MARKERS=origin)",
+        "Reflex paused while the processor limits the frame rate (LEONIDA_REFLEX_CPU_BOUND)",
+        "the recording threads woken once their batch is queued (LEONIDA_PHASES_WAKE_LATE)",
+    ];
+    let named = |on: bool| {
+        let names: Vec<_> = NAMES.iter().zip(parts).filter(|p| p.1 == on).map(|p| *p.0).collect();
+        if names.is_empty() { "none".to_owned() } else { names.join(", ") }
+    };
+    (steady || parts.contains(&true)).then(|| {
+        format!(
+            "frame pacer: LEONIDA_FRAME_PACER {} steady; on with it: {}; off: {}",
+            if steady { "is" } else { "is not" },
+            named(true),
+            named(false),
+        )
+    })
+}
+
 /// Whether the switch `variable` is on: as it says, or, where it says nothing,
 /// with `LEONIDA_FRAME_PACER=steady`.
 pub fn comes_with_steady(variable: &str) -> bool {
@@ -710,6 +745,20 @@ mod tests {
         assert!(!late_beyond_interval(40, 5, 30));
         assert!(late_beyond_interval(40, 30, 30));
         assert!(!late_beyond_interval(u64::MAX, u64::MAX, 0));
+    }
+
+    #[test]
+    fn the_start_s_line_names_what_comes_with_the_steady_pacer() {
+        assert_eq!(steady_line(false, [false; 4]), None);
+        let all = steady_line(true, [true; 4]).unwrap();
+        assert!(all.starts_with("frame pacer: LEONIDA_FRAME_PACER is steady; on with it: the title's own"));
+        assert!(all.ends_with("LEONIDA_PHASES_WAKE_LATE); off: none"), "{all}");
+        let some = steady_line(true, [true, false, true, false]).unwrap();
+        let (on, off) = some.split_once("; off: ").unwrap();
+        assert!(on.contains("ASKED_INTERVAL") && on.contains("CPU_BOUND"));
+        assert!(off.contains("MARKERS=origin") && off.contains("WAKE_LATE"));
+        // One of them by hand is said without that mode too.
+        assert!(steady_line(false, [false, false, true, false]).unwrap().contains("is not steady"));
     }
 
     #[test]
