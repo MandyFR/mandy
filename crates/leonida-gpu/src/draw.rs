@@ -4964,9 +4964,11 @@ impl State {
                 None => None,
             };
             // On 4 bytes, as a raw view's bytes are: the rest of 16 is the shift the shader adds.
+            // The bytes the program reads and not the view's, which may be of a whole buffer: they
+            // are copied whole at each submission ([`refresh_root_srv`]).
             let place = range
                 .filter(|&(address, len)| address != 0 && len != 0 && address.is_multiple_of(4))
-                .and_then(|(address, len)| self.root_srv_place(list, address, len.max(u64::from(v.bytes))));
+                .and_then(|(address, _)| self.root_srv_place(list, address, u64::from(v.bytes)));
             let gpu = place.map(|(gpu, offset)| {
                 let bias = offset & 15;
                 shifts |= ((bias as u32 >> 2) & 3) << (2 * u32::from(v.reg - crate::shader_replace::PROMOTED_BASE));

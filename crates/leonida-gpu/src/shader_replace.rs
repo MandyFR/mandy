@@ -327,9 +327,9 @@ const PROMOTED_SRVS: u8 = 16;
 /// root parameter of its table and its entry there (a descriptor of 32 bytes):
 /// - `.cbvs`: `<b> <table> <entry>`: the constant view, as the root CBV `b<b> space1` (b from
 ///   [`PROMOTED_BASE`]);
-/// - `.srvs`: `<t> <table> <entry> <bytes>`: the bytes of the buffer view (at least `bytes` of
-///   them read, 16 to 65,536), as the raw root SRV `t<t> space1` (t from [`PROMOTED_BASE`],
-///   [`PROMOTED_SRVS`] at most);
+/// - `.srvs`: `<t> <table> <entry> <bytes>`: the bytes of the buffer view (the first `bytes` of
+///   them, 16 to 65,536, past which the program reads nothing: no more are brought up to date for
+///   it), as the raw root SRV `t<t> space1` (t from [`PROMOTED_BASE`], [`PROMOTED_SRVS`] at most);
 /// - `.tsrvs`, `.tuavs`: `<t|u> <table> <entry> <shape>`: the view, as `t<t>` or `u<u>` in
 ///   [`PROMOTED_TABLE_SPACE`] (one descriptor of a table), the shape the program declares it
 ///   with ([`shape`]).
@@ -353,7 +353,7 @@ pub(crate) struct Promoted {
 }
 
 /// A root view of [`Promoted`]: its register, the title's root parameter of its table, its
-/// entry there, and (an SRV's) the bytes the program reads.
+/// entry there, and (an SRV's) the bytes the program reads at most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PromotedRoot {
     pub(crate) reg: u8,
