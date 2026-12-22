@@ -45106,13 +45106,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         return Some((cv, seat_pref));
                     }
                     let mut best: Option<(f32, u64)> = None;
+                    // Leonida: not the vehicle made here for this very player: taken for someone
+                    // else's, nothing moved it any more while it was near them.
+                    let own_proxy = if v_live { v_ptr } else { 0 };
                     for (d, cand_v) in trainer::find_nearby_entities_in_pool(
                         base,
                         rvas,
                         rvas.vehicle_pool,
                         peer.interp_veh_pos,
                         4.5,
-                        &[],
+                        &[own_proxy],
                         8,
                     ) {
                         if peer.veh_model != 0 && read_entity_model_hash64(cand_v) != peer.veh_model {
@@ -45132,6 +45135,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             None
         };
         if let Some((shared_veh, resolved_seat)) = shared_target {
+            // Leonida: they have a vehicle: the wait for one starts over when it is gone.
+            if let Ok(mut wt) = COOP_PEER_VEH_WAIT_SINCE.try_lock() {
+                wt.retain(|(id, _, _)| *id != peer.peer_id);
+            }
             if v_ptr > 0x10000 && v_ptr != shared_veh {
                 let stale_v = v_ptr;
                 note_proxy(peer.peer_id, "vehicle taken away", stale_v, "the player rides another", peer_dist);
@@ -45361,6 +45368,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if shared_veh == local_veh {
                 shared_passenger_seat = (shared_passenger_seat + 1).min(3);
             }
+            // Leonida: no seat took them and they are not on their way to one.
+            if read_ped_vehicle_ptr(base, rvas, p_ptr).is_none()
+                && !COOP_PEER_BOARDING_SINCE
+                    .try_lock()
+                    .is_ok_and(|bs| bs.iter().any(|(id, _, _, _, _)| *id == peer.peer_id))
+            {
+                keep_beside_vehicle(base, rvas, p_ptr, shared_veh, tick_dt_s);
+            }
             if let Some((_, _, _, lp)) = trainer::read_entity_basis_and_pos(shared_veh, rvas) {
                 live_anchors.push((peer.peer_id, lp));
             }
@@ -45443,9 +45458,22 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // `ride_host_peer_id != 0`) while riding in or waiting for their driver's car!
             // (`coop.rs` automatically re-adopts `parked_veh_ptr -> spawned_veh_ptr` within 18 m!)
             let is_passenger_peer = peer.seat_idx > 0 || peer.ride_host_peer_id != 0;
+            // Leonida: a passenger no other player drives gets a vehicle as a driver does, once the
+            // one they are in had the time to be found here. They ride with someone of their own
+            // world, and stood at their seat's place in the air for the whole ride.
+            let rides_alone = is_passenger_peer
+                && peer.ride_host_peer_id == 0
+                && !v_live
+                && COOP_PEER_VEH_WAIT_SINCE.try_lock().is_ok_and(|mut wt| {
+                    let since = wt.iter().find(|(id, _, _)| *id == peer.peer_id).map(|e| e.2);
+                    if since.is_none() {
+                        wt.push((peer.peer_id, peer.veh_model, tick));
+                    }
+                    passenger_gets_a_vehicle(tick.saturating_sub(since.unwrap_or(tick)))
+                });
             if !v_live
                 && !spawn_and_bridge_suspended
-                && !is_passenger_peer
+                && (!is_passenger_peer || rides_alone)
                 && crate::coop::should_spawn_peer_in_bubble(peer_dist, false)
             {
                 // Track how long this driving peer has waited without a live vehicle (`#1031` 2.5s fallback).

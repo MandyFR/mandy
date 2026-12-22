@@ -72,6 +72,42 @@ fn vehicle_keeps_own_height(veh_type: Option<u8>, above_m: f32, extrapolated_ms:
     }
 }
 
+/// Whether a passenger whose driver is no player gets a vehicle of their own here: 2.5 s after they
+/// got in, the engine's wait for a model. Until then the one they ride in may still be found.
+fn passenger_gets_a_vehicle(waited_ticks: u64) -> bool {
+    waited_ticks >= 150
+}
+
+/// Where a passenger no seat of the vehicle took is kept: over a boat, beside anything else.
+fn place_beside(boat: bool, right: [f32; 3], at: [f32; 3]) -> [f32; 3] {
+    if boat {
+        [at[0], at[1], at[2] + 1.5]
+    } else {
+        [at[0] + right[0] * 2.2, at[1] + right[1] * 2.2, at[2] + 0.3]
+    }
+}
+
+/// Takes along a passenger who sits in no seat, when the vehicle is more than 4 m gone: nothing
+/// else moved the character, which stayed where the vehicle had been, in the air over the water.
+fn keep_beside_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, dt_s: f32) {
+    let (Some((_, fwd, _, cur)), Some((right, _, _, at))) = (
+        trainer::read_entity_basis_and_pos(ped, rvas),
+        trainer::read_entity_basis_and_pos(veh, rvas),
+    ) else {
+        return;
+    };
+    let gone = (at[0] - cur[0]).hypot(at[1] - cur[1]).hypot(at[2] - cur[2]);
+    if gone <= 4.0 {
+        return;
+    }
+    let vel = read_entity_velocity_direct(base, rvas, veh).unwrap_or([0.0; 3]);
+    let to = place_beside(is_boat(read_vehicle_type(veh, rvas)), right, at);
+    let heading = (-fwd[0]).atan2(fwd[1]).to_degrees();
+    let _ = move_coop_entity_smooth_3d(
+        base, rvas, ped, rvas.ped_pool, to, heading, 0.0, 0.0, vel, dt_s,
+    );
+}
+
 #[cfg(test)]
 mod leonida_height_tests {
     use super::*;
@@ -133,6 +169,20 @@ mod leonida_height_tests {
             assert!(!vehicle_keeps_own_height(Some(up), 0.8, 180), "type {up}");
         }
         assert!(!vehicle_keeps_own_height(None, 0.8, 180));
+    }
+
+    #[test]
+    fn a_passenger_without_a_seat_or_a_vehicle_is_not_left_behind() {
+        assert!(!passenger_gets_a_vehicle(0) && !passenger_gets_a_vehicle(149));
+        assert!(passenger_gets_a_vehicle(150));
+        let (right, at) = ([0.0, 1.0, 0.0], [10.0, 20.0, 3.0]);
+        assert_eq!(place_beside(true, right, at), [10.0, 20.0, 4.5]);
+        assert_eq!(place_beside(false, right, at), [10.0, 22.2, 3.3]);
+        // Within the 4 m where it is left alone, so it is not moved twice.
+        for boat in [true, false] {
+            let to = place_beside(boat, right, at);
+            assert!((0..3).map(|i| (to[i] - at[i]).powi(2)).sum::<f32>().sqrt() < 4.0);
+        }
     }
 
     #[test]
