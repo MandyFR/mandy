@@ -487,6 +487,11 @@ struct Submitting {
     /// The frame the submit thread began whose submission has not started
     /// (no work of it sent to the card yet); 0: none.
     unstarted: u64,
+    /// The thread that began the current frame (the system's number; 0: none).
+    thread: u32,
+    /// The frame whose submission has ended already, before the wait for its
+    /// flip ([`submit_end_before_pace`]); 0: none.
+    ended: u64,
 }
 
 impl Submitting {
@@ -495,7 +500,29 @@ impl Submitting {
         let frame = self.posted.pop_front().unwrap_or_else(own);
         self.current = Some(frame);
         self.unstarted = if placement == Placement::Work { frame.0 } else { 0 };
+        self.thread = this_thread();
+        self.ended = 0;
         frame
+    }
+
+    /// The submit thread waits for the flip: the frame it is in whose
+    /// submission ends here, 0 for none (another thread, a frame without
+    /// markers, or one that has ended).
+    fn end_before_wait(&mut self) -> u64 {
+        let here = self.thread == this_thread();
+        match self.current {
+            Some((frame, _)) if here && self.ended != frame => {
+                self.ended = frame;
+                frame
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the submission of `frame`, being presented, had ended before
+    /// its wait.
+    fn had_ended(&mut self, frame: u64) -> bool {
+        std::mem::take(&mut self.ended) == frame && frame != 0
     }
 
     /// The frame whose submission starts now, 0 for none (started already).
@@ -513,6 +540,11 @@ impl Submitting {
     fn close(&mut self, frame: u64) -> bool {
         !self.start_of(frame)
     }
+}
+
+fn this_thread() -> u32 {
+    // SAFETY: takes nothing.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -834,21 +866,44 @@ fn end_submission(api: &Api, frame: u64) {
     mark(api, frame, Kind::SubmitEnd);
 }
 
+/// Ends the frame's submission before the first blocking wait for its flip:
+/// what the pacer adds there is not the title's submitting time, by which the
+/// driver doses its sleep. The picture's copy after the wait then goes without
+/// a marker. Only with `LEONIDA_FRAME_PACER=steady` (`crate::frame`).
+pub(crate) fn submit_end_before_pace() {
+    let Some(api) = api() else { return };
+    let mut frames = submitting();
+    let frame = frames.end_before_wait();
+    if frame == 0 {
+        return;
+    }
+    if frames.start_of(frame) {
+        mark(api, frame, Kind::SubmitStart);
+    }
+    mark(api, frame, Kind::SubmitEnd);
+}
+
 /// The title presents: the frame its present carries, for
 /// [`present_end`]; 0 without the mode, or for a frame without markers.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let placement = placement();
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| own_frame(placement, api.streamline));
+    let (frame, ticked, ended) = {
+        let mut frames = submitting();
+        let (frame, ticked) = frames.current.take().unwrap_or_else(|| own_frame(placement, api.streamline));
+        (frame, ticked, frames.had_ended(frame))
+    };
     if frame == 0 {
         return 0;
     }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     if placement == Placement::Legacy {
-        mark(api, frame, Kind::SubmitEnd);
+        if !ended {
+            mark(api, frame, Kind::SubmitEnd);
+        }
         mark(api, frame, Kind::PresentStart);
     } else {
-        SHOWING.with(|s| s.set((frame, Steps::new())));
+        SHOWING.with(|s| s.set((frame, Steps { ended, presented: false })));
     }
     PRESENTING.store(frame, Relaxed);
     frame
@@ -1071,6 +1126,39 @@ mod tests {
         // Legacy: marked at the origin event, nothing left pending.
         assert_eq!(frames.begin(Placement::Legacy, || (11, false)), (11, false));
         assert_eq!(frames.start(), 0);
+    }
+
+    /// Before the wait for the flip the submission ends once, on the thread
+    /// that began the frame; the present then does not end it again.
+    #[test]
+    fn reflex_a_submission_ended_before_the_flip_wait_is_not_ended_again() {
+        let mut frames = Submitting::default();
+        assert_eq!(frames.end_before_wait(), 0, "no frame begun");
+        frames.begin(Placement::Work, || (7, true));
+        assert_eq!(frames.end_before_wait(), 7);
+        assert!(frames.start_of(7), "it had sent nothing: started right before its end");
+        assert_eq!(frames.end_before_wait(), 0, "a second wait before the present");
+        assert_eq!(frames.current.take(), Some((7, true)));
+        assert!(frames.had_ended(7));
+        assert!(!frames.had_ended(7));
+        // The copy after the wait marks nothing; the present only itself.
+        let mut steps = Steps { ended: true, presented: false };
+        assert!(!steps.end());
+        assert_eq!(steps.owed(true), &[Kind::PresentStart, Kind::PresentEnd]);
+        assert_eq!(steps.present(), Some(false));
+        // A frame that did not wait, and one without markers.
+        frames.begin(Placement::Work, || (8, true));
+        assert!(!frames.had_ended(8));
+        frames.begin(Placement::Work, || (0, false));
+        assert_eq!(frames.end_before_wait(), 0);
+        assert!(!frames.had_ended(0));
+        // Another thread's wait for an event ends nothing.
+        frames.begin(Placement::Work, || (9, true));
+        let frames = std::thread::spawn(move || {
+            assert_eq!(frames.end_before_wait(), 0);
+            frames
+        });
+        assert_eq!(frames.join().unwrap().end_before_wait(), 9);
     }
 
     /// The submission ends once, before the first swap chain call's

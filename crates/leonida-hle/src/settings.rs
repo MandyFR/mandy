@@ -431,6 +431,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
+            // (On, by the other rules: `leonida_gpu::frame` reads which.)
+            "steady" if s.target == Target::FramePacer => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::Exposure => match text.trim() {
@@ -2223,6 +2225,27 @@ mod tests {
         for c in def.choices {
             assert_eq!(super::neural_level(c.text), Some(c.value), "{}", c.text);
         }
+    }
+
+    /// `steady` names other rules for the same option: on, and for no other.
+    #[test]
+    fn the_frame_pacer_s_variable_also_takes_steady() {
+        const VAR: &str = "LEONIDA_TEST_220_FRAME_PACER";
+        let from_env = |target: Target, value: &str| {
+            let def = SETTINGS.iter().find(|s| s.target == target).unwrap();
+            let s = Setting { env: Some(VAR), ..*def };
+            // SAFETY: only this test reads or writes this variable.
+            unsafe { std::env::set_var(VAR, value) };
+            let got = env(&s).map(|(_, v)| v);
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(VAR) };
+            got
+        };
+        for (text, value) in [("steady", 1.0), (" Steady ", 1.0), ("1", 1.0), ("on", 1.0), ("0", 0.0), ("off", 0.0)] {
+            assert_eq!(from_env(Target::FramePacer, text), Some(value), "{text}");
+        }
+        assert_eq!(from_env(Target::FramePacer, "2"), None);
+        assert_eq!(from_env(Target::FrameWarp, "steady"), None);
     }
 
     #[test]

@@ -35,8 +35,11 @@
 //!   limits the title, each hold is time lost;
 //! - a gap over [`GONE`] (a loading, a pause) or a new cap forgets it all.
 //!
-//! A hold ends at the last present plus the target, [`MOST`] at most, so the
+//! A hold ends at the last present plus the target, [`MOST_US`] at most, so the
 //! pacer itself never makes a longer interval than that.
+//!
+//! `LEONIDA_FRAME_PACER=steady` has [`super::steady`] do it instead, by other
+//! rules. The switch, the log's line and the menu's are here for both.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -157,13 +160,34 @@ fn pace_of(gaps: &Last<LEARN>, tick_us: u32) -> Option<u32> {
 
 /// What a while of pacing did, for the log.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct Sums {
-    frames: u32,
-    held: u32,
-    held_us: u64,
-    late: u32,
+pub(super) struct Sums {
+    pub frames: u32,
+    /// Frames held, and how long from their arrival in all.
+    pub held: u32,
+    pub held_us: u64,
+    pub late: u32,
     /// Times the title's own pace was looked at anew ([`Pacer::judge`]).
     looks: u32,
+}
+
+impl Sums {
+    /// Between two lines.
+    pub(super) const EVERY: Duration = Duration::from_secs(10);
+
+    /// The line, the same for both modes (`mode`: as the variable names it).
+    pub(super) fn say(self, over: Duration, target_us: u32, tick_us: u32, mode: &str) {
+        tracing::info!(
+            "frame pacer: over {:.1} s, {} frames, {} held for {:.1} ms on average, {} late; target {:.1} ms, tick {:.1} ms, {} looks at the title's own pace; mode {mode}",
+            over.as_secs_f64(),
+            self.frames,
+            self.held,
+            self.held_us as f64 / 1e3 / f64::from(self.held.max(1)),
+            self.late,
+            f64::from(target_us) / 1e3,
+            f64::from(tick_us) / 1e3,
+            self.looks,
+        );
+    }
 }
 
 struct Pacer {
@@ -382,28 +406,55 @@ impl Pacer {
     }
 }
 
-/// `LEONIDA_FRAME_PACER`'s value: on for `1`, `on`, `true`, `yes`.
-fn parse(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        ["1", "on", "true", "yes"]
-            .iter()
-            .any(|on| v.trim().eq_ignore_ascii_case(on))
-    })
+/// Whose rules pace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Off,
+    /// [`Pacer`]'s.
+    Even,
+    /// [`super::steady`]'s.
+    Steady,
 }
 
+/// `LEONIDA_FRAME_PACER`'s value: this one for `1`, `on`, `true`, `yes`, the
+/// other for `steady`, else none.
+fn parse(value: Option<&str>) -> Mode {
+    let is = |word: &str| value.is_some_and(|v| v.trim().eq_ignore_ascii_case(word));
+    if is("steady") {
+        Mode::Steady
+    } else if ["1", "on", "true", "yes"].into_iter().any(is) {
+        Mode::Even
+    } else {
+        Mode::Off
+    }
+}
+
+/// What the variable asks for.
+static ASKED: LazyLock<Mode> =
+    LazyLock::new(|| parse(std::env::var("LEONIDA_FRAME_PACER").ok().as_deref()));
+
 /// The variable's until the settings give theirs ([`ask`]).
-static ON: LazyLock<AtomicBool> =
-    LazyLock::new(|| AtomicBool::new(parse(std::env::var("LEONIDA_FRAME_PACER").ok().as_deref())));
+static ON: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(*ASKED != Mode::Off));
 
 /// Turns the pacer on or off, from the next frame on.
 pub(super) fn ask(on: bool) {
     if ON.swap(on, Relaxed) != on {
-        tracing::info!(on, "frame pacer (LEONIDA_FRAME_PACER, frame_pacer)");
+        tracing::info!(mode = ?mode(), "frame pacer (LEONIDA_FRAME_PACER, frame_pacer)");
     }
 }
 
-pub(super) fn on() -> bool {
-    ON.load(Relaxed)
+/// What paces now. The settings and the menu only say on or off: on is the
+/// variable's `steady` where it names that, else this one.
+pub(super) fn mode() -> Mode {
+    mode_of(ON.load(Relaxed), *ASKED)
+}
+
+fn mode_of(on: bool, asked: Mode) -> Mode {
+    match (on, asked) {
+        (false, _) => Mode::Off,
+        (true, Mode::Steady) => Mode::Steady,
+        (true, _) => Mode::Even,
+    }
 }
 
 /// Generated frames are paced by what shows them, from the title's presents.
@@ -452,23 +503,27 @@ pub(super) fn arrive(now: Instant, tick: Duration) -> Option<Instant> {
         Relaxed,
     );
     TARGET_US.store(s.pacer.target_us, Relaxed);
-    let since = *s.said.get_or_insert(now);
-    if now.saturating_duration_since(since) >= Duration::from_secs(10) {
+    let since = now.saturating_duration_since(*s.said.get_or_insert(now));
+    if since >= Sums::EVERY {
         let sums = std::mem::take(&mut s.pacer.sums);
         s.said = Some(now);
-        tracing::info!(
-            "frame pacer: over {:.1} s, {} frames, {} held for {:.1} ms on average, {} late; target {:.1} ms, tick {:.1} ms, {} looks at the title's own pace",
-            now.saturating_duration_since(since).as_secs_f64(),
-            sums.frames,
-            sums.held,
-            sums.held_us as f64 / 1e3 / f64::from(sums.held.max(1)),
-            sums.late,
-            f64::from(s.pacer.target_us) / 1e3,
-            f64::from(s.pacer.tick_us) / 1e3,
-            sums.looks,
-        );
+        sums.say(since, s.pacer.target_us, s.pacer.tick_us, "1");
     }
     due
+}
+
+/// What the steady mode does, for [`status`]: its interval in microseconds (0:
+/// nothing held), or none while frame generation paces.
+pub(super) fn steady_status(interval_us: Option<u32>) {
+    STATE.store(
+        match interval_us {
+            None => GENERATED,
+            Some(0) => LOOKING,
+            Some(_) => HOLDING,
+        },
+        Relaxed,
+    );
+    TARGET_US.store(interval_us.unwrap_or(0), Relaxed);
 }
 
 /// The flip wait of the frame ended at `now`.
@@ -479,7 +534,7 @@ pub(super) fn let_go(now: Instant) {
 /// A line for the menu.
 pub(super) fn status() -> String {
     use leonida_core::i18n::{format, text};
-    if !on() {
+    if mode() == Mode::Off {
         return String::new();
     }
     match STATE.load(Relaxed) {
