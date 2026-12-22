@@ -1,0 +1,317 @@
+//! What a session comes to, in one line of the log every ten seconds. Written for Leonida.
+//!
+//! Two players who say « we did not see the same thing » have nothing to show for it afterwards: this is what each of
+//! their logs says of it. How long a word takes, how far behind the others are shown and how far from the last place they
+//! gave, what was made and taken away of the host's streets and why, and what is left of a guest's own. No name, no
+//! address and nothing of the invite: a player is a number, in the order they came.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const EVERY: Duration = Duration::from_secs(10);
+/// The same car or passer-by made again this soon after it went is one that blinked.
+const AGAIN: Duration = Duration::from_secs(5);
+/// The most looks at a player kept for one line: ten seconds at 100 a second.
+const LOOKS: usize = 1_000;
+const GONE_KEPT: usize = 256;
+
+/// Why something of the host's streets is taken away here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The host said nothing of it any more.
+    NoWord,
+    /// A nearer one took its place.
+    NoRoom,
+    /// All of them at once: the host is out of reach, has nobody around, or shares no more.
+    All,
+    /// The title took it, or it is another player's now.
+    Taken,
+}
+const WHYS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Kind {
+    made: u32,
+    again: u32,
+    gone: [u32; WHYS],
+}
+
+#[derive(Debug, Default)]
+struct Player {
+    id: u32,
+    heard: u32,
+    last: Option<Instant>,
+    gap: Duration,
+    ahead_ms: u32,
+    delay_ms: u32,
+    off_m: Vec<f32>,
+    jumps: u32,
+}
+
+/// What one look at a player finds.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub id: u32,
+    /// How far behind they are shown on purpose, and how much of where they are is foreseen, in milliseconds.
+    pub delay_ms: u32,
+    pub ahead_ms: u32,
+    /// From where they are drawn to the last place they gave, in metres.
+    pub off_m: f32,
+}
+
+/// What the session's state says at the moment of the line.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Now {
+    pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
+    /// Places the others sent since they came, and those that never arrived.
+    pub expected: u32,
+    pub lost: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct Meter {
+    since: Option<Instant>,
+    lost_before: (u32, u32),
+    cars: Kind,
+    people: Kind,
+    alive: [usize; 2],
+    left_over: u32,
+    asked_away: u32,
+    hidden: usize,
+    gone: VecDeque<(bool, u32, Instant)>,
+    /// In the order they came: a player keeps their number for the whole session.
+    players: Vec<Player>,
+}
+
+impl Meter {
+    pub const fn new() -> Meter {
+        const KIND: Kind = Kind { made: 0, again: 0, gone: [0; WHYS] };
+        Meter {
+            since: None,
+            lost_before: (0, 0),
+            cars: KIND,
+            people: KIND,
+            alive: [0; 2],
+            left_over: 0,
+            asked_away: 0,
+            hidden: 0,
+            gone: VecDeque::new(),
+            players: Vec::new(),
+        }
+    }
+
+    fn kind(&mut self, car: bool) -> &mut Kind {
+        if car { &mut self.cars } else { &mut self.people }
+    }
+
+    fn made(&mut self, car: bool, id: u32, now: Instant) {
+        self.gone.retain(|g| now.saturating_duration_since(g.2) < AGAIN);
+        let again = self.gone.iter().any(|g| (g.0, g.1) == (car, id));
+        let kind = self.kind(car);
+        kind.made += 1;
+        kind.again += u32::from(again);
+    }
+
+    fn went(&mut self, car: bool, id: u32, why: Why, now: Instant) {
+        self.kind(car).gone[why as usize] += 1;
+        if self.gone.len() >= GONE_KEPT {
+            self.gone.pop_front();
+        }
+        self.gone.push_back((car, id, now));
+    }
+
+    fn player(&mut self, id: u32) -> &mut Player {
+        let i = self.players.iter().position(|p| p.id == id).unwrap_or_else(|| {
+            self.players.push(Player { id, ..Player::default() });
+            self.players.len() - 1
+        });
+        &mut self.players[i]
+    }
+
+    fn heard(&mut self, id: u32, now: Instant) {
+        let p = self.player(id);
+        if let Some(last) = p.last {
+            p.gap = p.gap.max(now.saturating_duration_since(last));
+        }
+        (p.last, p.heard) = (Some(now), p.heard + 1);
+    }
+
+    fn look(&mut self, look: Look) {
+        let p = self.player(look.id);
+        p.delay_ms = look.delay_ms;
+        p.ahead_ms = p.ahead_ms.max(look.ahead_ms);
+        if look.off_m.is_finite() && p.off_m.len() < LOOKS {
+            p.off_m.push(look.off_m);
+        }
+    }
+
+    /// The line, once ten seconds are over. The first call only starts them.
+    fn line(&mut self, says: Now, now: Instant) -> Option<String> {
+        let since = *self.since.get_or_insert(now);
+        let took = now.saturating_duration_since(since);
+        if took < EVERY {
+            return None;
+        }
+        self.since = Some(now);
+        let s = took.as_secs_f32();
+        let mut out = String::new();
+        let ms = |v: Option<u32>| v.map_or_else(|| "?".to_owned(), |v| v.to_string());
+        let (expected, lost) =
+            (says.expected.saturating_sub(self.lost_before.0), says.lost.saturating_sub(self.lost_before.1));
+        self.lost_before = (says.expected, says.lost);
+        let _ = write!(
+            out,
+            "there and back {} ms (varies by {}), {:.1}% of the places lost",
+            ms(says.rtt_ms),
+            ms(says.jitter_ms),
+            100.0 * lost as f32 / expected.max(1) as f32,
+        );
+        for (i, p) in self.players.iter_mut().enumerate() {
+            if p.heard == 0 && p.off_m.is_empty() {
+                continue;
+            }
+            p.off_m.sort_by(f32::total_cmp);
+            let (median, most) =
+                (p.off_m.get(p.off_m.len() / 2).copied().unwrap_or(0.0), p.off_m.last().copied().unwrap_or(0.0));
+            let _ = write!(
+                out,
+                "; player {}: {:.0} places a second, {} ms at most without one, shown {} ms late, {} ms foreseen at \
+                 most, drawn {median:.1} m from the last place ({most:.1} at most), {} jumps",
+                i + 1,
+                p.heard as f32 / s,
+                p.gap.as_millis(),
+                p.delay_ms,
+                p.ahead_ms,
+                p.jumps,
+            );
+            *p = Player { id: p.id, last: p.last, delay_ms: p.delay_ms, ..Player::default() };
+        }
+        let kinds = [("cars", self.cars, self.alive[0]), ("people", self.people, self.alive[1])];
+        for (name, k, alive) in kinds {
+            let [no_word, no_room, all, taken] = k.gone;
+            let _ = write!(
+                out,
+                "; the host's {name}: {alive} here, {} made, {} of them within 5 s of going, {} gone (no word {no_word}, \
+                 no room {no_room}, all at once {all}, the title's or a player's {taken})",
+                k.made,
+                k.again,
+                no_word + no_room + all + taken,
+            );
+        }
+        let _ = write!(
+            out,
+            "; {} cars without a driver; this game's own streets: {} asked away, {} kept out of sight",
+            self.left_over, self.asked_away, self.hidden,
+        );
+        (self.cars, self.people) = (Kind::default(), Kind::default());
+        (self.left_over, self.asked_away) = (0, 0);
+        Some(out)
+    }
+}
+
+static METER: Mutex<Meter> = Mutex::new(Meter::new());
+
+fn meter() -> MutexGuard<'static, Meter> {
+    METER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One of the host's cars (or passers-by), by the host's number of it, stands here now.
+pub fn made(car: bool, id: u32) {
+    meter().made(car, id, Instant::now());
+}
+
+/// One of them is taken away.
+pub fn went(car: bool, id: u32, why: Why) {
+    meter().went(car, id, why, Instant::now());
+}
+
+/// How many of the host's cars and passers-by stand here.
+pub fn alive(cars: usize, people: usize) {
+    meter().alive = [cars, people];
+}
+
+/// A car of the host's stays without a driver.
+pub fn no_driver() {
+    meter().left_over += 1;
+}
+
+/// The title is asked to take away `asked` of a guest's own streets; `hidden` are kept out of sight.
+pub fn own_streets(asked: usize, hidden: usize) {
+    let mut m = meter();
+    m.asked_away += asked as u32;
+    m.hidden = hidden;
+}
+
+/// A place of player `id` came.
+pub fn heard(id: u32) {
+    meter().heard(id, Instant::now());
+}
+
+pub fn look(look: Look) {
+    meter().look(look);
+}
+
+/// Player `id` was put where they are at once, not brought there.
+pub fn jump(id: u32) {
+    meter().player(id).jumps += 1;
+}
+
+/// Says the line when it is time.
+pub fn say(says: Now) {
+    let line = meter().line(says, Instant::now());
+    if let Some(line) = line {
+        tracing::info!(target: "leonida_coop::meter", "online, the last 10 s: {line}");
+    }
+}
+
+/// A session begins or is over: the next one starts anew.
+pub fn forget() {
+    *meter() = Meter::new();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_every_ten_seconds_says_what_happened_in_them() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut m = Meter::new();
+        assert_eq!(m.line(Now::default(), t0), None);
+        // A car that goes and is there again three seconds later, and one after seven.
+        m.made(true, 7, at(0));
+        m.went(true, 7, Why::NoWord, at(1_000));
+        m.made(true, 7, at(4_000));
+        m.went(true, 8, Why::NoRoom, at(1_000));
+        m.made(true, 8, at(8_000));
+        // A passer-by has the numbers of cars, and is not one.
+        m.made(false, 7, at(1_500));
+        for (i, ms) in [0, 40, 80, 400].into_iter().enumerate() {
+            m.heard(0xC0FFEE, at(ms));
+            m.look(Look { id: 0xC0FFEE, delay_ms: 120, ahead_ms: 10 * i as u32, off_m: [0.5, 9.0, 1.0, 0.0][i] });
+        }
+        m.alive = [14, 9];
+        let says = Now { rtt_ms: Some(42), jitter_ms: None, expected: 200, lost: 3 };
+        assert_eq!(m.line(says, at(9_999)), None);
+        let line = m.line(says, at(10_000)).expect("the line");
+        for part in [
+            "there and back 42 ms (varies by ?), 1.5% of the places lost",
+            "player 1: 0 places a second, 320 ms at most without one, shown 120 ms late, 30 ms foreseen",
+            "drawn 1.0 m from the last place (9.0 at most), 0 jumps",
+            "the host's cars: 14 here, 3 made, 1 of them within 5 s of going, 2 gone (no word 1, no room 1,",
+            "the host's people: 9 here, 1 made, 0 of them",
+        ] {
+            assert!(line.contains(part), "{part:?} is not in {line:?}");
+        }
+        // Whoever reads the log learns no number of a player's or of a thing.
+        assert!(!line.contains("c0ffee") && !line.contains(&0xC0FFEE_u32.to_string()), "{line}");
+        // The next line counts anew.
+        let line = m.line(says, at(20_000)).expect("the next");
+        assert!(line.contains("0.0% of the places lost") && line.contains("cars: 14 here, 0 made"), "{line}");
+        assert!(!line.contains("player 1"), "nothing was heard of them: {line}");
+    }
+}
