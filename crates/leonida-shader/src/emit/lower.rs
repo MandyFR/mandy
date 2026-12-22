@@ -74,6 +74,9 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: the same of the lists read through the root.
+    #[cfg(test)]
+    pub(super) list_rows: Vec<(i64, Option<V>)>,
     /// For tests: the float instructions of the lowered IR, before clean-up, by kind
     /// (`bitcode::Module::float_census`).
     #[cfg(test)]
@@ -5904,6 +5907,8 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         #[cfg(test)]
+        let list_rows = self.s.table_lists.iter().flat_map(|&(_, h)| self.s.m.cbuffer_rows(h)).collect();
+        #[cfg(test)]
         let float_census = self.s.m.float_census();
         #[cfg(test)]
         let umax_calls = self.s.m.dx_calls("binary.i32", 39);
@@ -5918,6 +5923,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            list_rows,
             #[cfg(test)]
             float_census,
             #[cfg(test)]
@@ -6399,22 +6406,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -6424,6 +6416,27 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// A row of a constant buffer in the root, `row`, plus a dword the host sets to 0 in the stages
+    /// of a draw on NVIDIA (`super::shader::USER_ZERO`, which says why), added in block `at`; `row`
+    /// itself elsewhere, and for the read of that dword.
+    // Adapted: see docs/credits.md.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return row;
+        }
+        let zero = match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        };
+        self.s.m.bin(at, Bin::Add, row, zero)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -12980,6 +12993,7 @@ impl<'a> Lower<'a> {
         {
             let h = self.s.table_list_handle(slot);
             let row = self.s.m.i32(at / 32 >> 2);
+            let row = self.unknown_row(self.cur, row);
             let r = self.s.op(self.cur, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
             return Ok(self.s.m.extract(self.cur, r, at / 32 & 3));
         }
@@ -21694,6 +21708,28 @@ mod cube_grad_tests {
                 assert_ne!(lowered[k].dxil, lowered[j].dxil, "{:?} and {:?}", forms[k], forms[j]);
             }
         }
+    }
+
+    /// The rows of the lists a stage of a draw reads through its root add the host's zero on
+    /// NVIDIA, as its user data's do: the same one, loaded once. Elsewhere they are constant.
+    #[test]
+    fn the_rows_of_lists_in_a_draws_root_add_the_host_zero() {
+        let of = |nvidia| {
+            super::TEST_HOST_NVIDIA.set(Some(nvidia));
+            let l = sampled_array_ps(false, true);
+            super::TEST_HOST_NVIDIA.set(None);
+            l
+        };
+        let zero = crate::native::RootType::Other(crate::emit::USER_ZERO);
+        let (nv, other) = (of(true), of(false));
+        let rows = |l: &super::Lowered| l.list_rows.iter().map(|&(row, _)| row).collect::<Vec<_>>();
+        // (the texture's entry is word 0 of the list, the sampler's word 1: one row)
+        assert!(!nv.list_rows.is_empty() && rows(&nv) == rows(&other), "{:?} {:?}", nv.list_rows, other.list_rows);
+        let added: std::collections::BTreeSet<_> = nv.list_rows.iter().map(|&(_, z)| z).collect();
+        assert!(added.len() == 1 && !added.contains(&None), "{:?}", nv.list_rows);
+        assert_eq!(nv.user_data.iter().filter(|u| u.root == zero).count(), 1);
+        assert!(other.list_rows.iter().all(|&(_, z)| z.is_none()), "{:?}", other.list_rows);
+        assert!(other.user_data.iter().all(|u| u.root != zero));
     }
 
     #[test]
