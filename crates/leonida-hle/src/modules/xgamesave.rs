@@ -26,10 +26,11 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG, E_PENDING};
 use super::xgameruntime::{
@@ -82,11 +83,69 @@ const MANIFEST_HASH: &str = "hash";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
-/// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+/// Every save operation, one at a time so none sees another's half-made
+/// version, and in the order they were asked for: a save handed to a thread of
+/// ours ([`submit_async`]) has its place before the title asks for anything
+/// else, so what is read or saved after it finds it made.
+static SAVES: Turns = Turns { state: Mutex::new(Order { next: 0, now: 0, over: BTreeSet::new() }), moved: Condvar::new() };
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+struct Turns {
+    state: Mutex<Order>,
+    moved: Condvar,
+}
+
+struct Order {
+    /// The number of the next place asked for, and of the one whose turn it is.
+    next: u64,
+    now: u64,
+    /// Places given up before their turn.
+    over: BTreeSet<u64>,
+}
+
+/// A place in the order of [`Turns`], given up when it is dropped.
+struct Place<'a> {
+    turns: &'a Turns,
+    number: u64,
+}
+
+impl Turns {
+    fn order(&self) -> std::sync::MutexGuard<'_, Order> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ask(&self) -> Place<'_> {
+        let mut order = self.order();
+        order.next += 1;
+        Place { turns: self, number: order.next - 1 }
+    }
+}
+
+impl Place<'_> {
+    /// Returns once every place asked for before this one is given up.
+    fn wait(&self) {
+        let mut order = self.turns.order();
+        while order.now != self.number {
+            order = self.turns.moved.wait(order).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut order = self.turns.order();
+        order.over.insert(self.number);
+        while order.over.first() == Some(&order.now) {
+            order.over.pop_first();
+            order.now += 1;
+        }
+        self.turns.moved.notify_all();
+    }
+}
+
+fn saves_lock() -> Place<'static> {
+    let place = SAVES.ask();
+    place.wait();
+    place
 }
 
 /// Copies every save of the title to the folder `to` (made if there is one) and gives how many
@@ -872,6 +931,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -990,16 +1050,22 @@ fn io_error(call: &'static str, name: &str, dir: &Path, e: &std::io::Error) -> H
 }
 
 impl Update {
+    #[cfg(test)]
     fn submit(&self) -> HRESULT {
+        self.submit_at(&saves_lock())
+    }
+
+    /// Applies the update in its turn, which `place` waits for.
+    fn submit_at(&self, place: &Place) -> HRESULT {
+        place.wait();
         match self.apply() {
             Ok(()) => S_OK,
             Err(refusal) => refusal.said("submit", &self.name),
         }
     }
 
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container, in its turn.
     fn apply(&self) -> Result<(), Refusal> {
-        let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -2089,28 +2155,64 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
-/// Says what a save cost the title's thread that asked for it, past half a
-/// frame at 60 a second: the writes, each flushed to the disk, are made on
-/// that thread, and whether it is one a frame waits for is not known.
-fn took(container: &str, spent: std::time::Duration) {
+/// Says what a save took, past half a frame at 60 a second: the writes are
+/// each flushed to the disk.
+fn took(container: &str, spent: std::time::Duration, where_: &'static str) {
     if spent >= std::time::Duration::from_millis(8) {
         tracing::info!(
             container,
             ms = format_args!("{:.1}", spent.as_secs_f64() * 1e3),
             // SAFETY: no arguments; cannot fail.
             thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
-            "game save: written on the title's thread that asked for it"
+            "game save: written {where_}"
         );
     }
 }
 
+/// `LEONIDA_GAME_SAVE_ASYNC` (on unless turned off): a save is written on a
+/// thread of ours and the title told when it is done, by its callback, as the
+/// API has it. The title asks for it from a worker of its own while it holds
+/// the lock every question about its saves takes: written before the answer,
+/// the save kept that lock for 24 to 55 ms (each file is flushed to the disk),
+/// and any thread that asked meanwhile stood there.
+fn beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_GAME_SAVE_ASYNC");
+        tracing::info!(on, "game save: written beside the title's thread that asks for it (LEONIDA_GAME_SAVE_ASYNC)");
+        on
+    })
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let update = get(update);
-    let began = std::time::Instant::now();
-    let hr = update.map_or_else(|| bad_argument("submit", ""), Update::submit);
-    let name = update.map_or("", |u| u.name.as_str());
-    took(name, began.elapsed());
-    started("submit", name, xasync::finished(block, (&raw const SUBMIT).cast(), hr))
+    submit_from(get(update), block, beside())
+}
+
+fn submit_from(update: Option<&Update>, block: *mut AsyncBlock, beside: bool) -> HRESULT {
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = update else {
+        return started("submit", "", xasync::finished(block, identity, bad_argument("submit", "")));
+    };
+    // Its place is asked for here: what the title asks for next comes after it.
+    let place = SAVES.ask();
+    let write = |update: &Update, place: Place, where_| {
+        place.wait();
+        let began = std::time::Instant::now();
+        let hr = update.submit_at(&place);
+        took(&update.name, began.elapsed(), where_);
+        hr
+    };
+    if !beside {
+        let hr = write(update, place, "on the title's thread that asked for it");
+        return started("submit", &update.name, xasync::finished(block, identity, hr));
+    }
+    // (The title may close its handle as soon as this returns.)
+    let own = update.clone();
+    let hr = xasync::pending_with(block, identity, move || {
+        let hr = write(&own, place, "beside the title's thread that asked for it");
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    });
+    started("submit", &update.name, hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -2450,4 +2552,73 @@ fn a_refused_call_is_said() {
         let mut block = AsyncBlock { queue: null(), context: null_mut(), callback: None, internal };
         assert_eq!(said(submit_result(this, &mut block)), (status, vec![]));
     }
+}
+
+/// Places come up in the order they were asked for, whoever waits first, and
+/// one given up before its turn holds none back.
+#[cfg(test)]
+#[test]
+fn places_come_up_in_the_order_they_were_asked_for() {
+    let turns = Turns { state: Mutex::new(Order { next: 0, now: 0, over: BTreeSet::new() }), moved: Condvar::new() };
+    let mut places: Vec<_> = (0..12).map(|_| turns.ask()).collect();
+    drop(places.remove(7));
+    drop(places.remove(3));
+    let came = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for place in places.into_iter().rev() {
+            let came = &came;
+            s.spawn(move || {
+                place.wait();
+                came.lock().unwrap().push(place.number);
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            });
+        }
+    });
+    assert_eq!(came.into_inner().unwrap(), [0, 1, 2, 4, 5, 6, 8, 9, 10, 11]);
+    turns.ask().wait();
+}
+
+/// Saves asked for one after the other, each handle closed at once and none
+/// waited for: every one is told done, by its callback too, and what is read
+/// after them is the last.
+#[cfg(test)]
+#[test]
+fn saves_written_beside_are_made_in_order_and_told_done() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    extern "system" fn told(block: *mut AsyncBlock) {
+        // SAFETY: the test's counter, which outlives its blocks.
+        unsafe { &*(*block).context.cast::<AtomicU32>() }.fetch_add(1, SeqCst);
+    }
+    let root = test_root("beside");
+    let count = AtomicU32::new(0);
+    let mut blocks: Vec<Box<AsyncBlock>> = (0..12)
+        .map(|_| {
+            let context = (&raw const count).cast_mut().cast();
+            Box::new(AsyncBlock { queue: std::ptr::null(), context, callback: Some(told), internal: [0; 4] })
+        })
+        .collect();
+    for (n, block) in blocks.iter_mut().enumerate() {
+        let update = give(Update { changes: vec![("a".into(), Some(vec![n as u8; 200_000]))], ..update_of(&root, "box", &[]) });
+        assert_eq!(submit_from(get(update), &raw mut **block, true), S_OK);
+        take(update);
+    }
+    let c = Container { dir: container_dir(&root, "box"), name: "box".into() };
+    assert_eq!(read(&c, None).unwrap()[0].1, vec![11; 200_000]);
+    for block in &mut blocks {
+        assert_eq!(xasync::XAsyncGetStatus(&raw mut **block, true), S_OK);
+        assert_eq!(submit_result(std::ptr::null(), &raw mut **block), S_OK);
+    }
+    let since = std::time::Instant::now();
+    while count.load(SeqCst) < 12 && since.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(count.load(SeqCst), 12);
+    // One refused is told so, and a block still in use gives its place up.
+    let block = &raw mut *blocks[0];
+    let update = Update { dir: root.join("box-other").join("deep"), ..update_of(&root, "box", &[("a", MAX_UPDATE + 1)]) };
+    assert_eq!(submit_from(Some(&update), block, true), S_OK);
+    assert_eq!(xasync::XAsyncGetStatus(block, true), UPDATE_TOO_BIG);
+    assert_ne!(submit_from(Some(&update), std::ptr::null_mut(), true), S_OK);
+    assert_eq!(read(&c, None).unwrap()[0].1, vec![11; 200_000]);
+    std::fs::remove_dir_all(root).unwrap();
 }

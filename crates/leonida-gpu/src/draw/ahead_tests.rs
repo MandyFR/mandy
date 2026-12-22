@@ -415,6 +415,86 @@ fn the_real_pass_asks_for_every_view_written_before_it() {
     assert!(crate::viewahead::rounds() > 0, "no look was made ahead");
 }
 
+/// The real pass over slots written since the last, on one thread, on four
+/// with the slots made on the pass's own, and on four with the slots made where
+/// they are looked at: what it asks its list is what the views read, each way,
+/// and how long it takes.
+/// `cargo test --release -p leonida-gpu --lib ahead_tests::the_real_pass_on -- --ignored --nocapture`
+#[test]
+#[ignore = "requires D3D12; run alone"]
+fn the_real_pass_on_one_thread_and_on_four_asks_the_same() {
+    use crate::object::This;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    const VIEWS: u32 = 16_384;
+    const COPIES: u64 = 1024;
+    const BYTES: u64 = 0x1_0000;
+    let desc = [0u32, VIEWS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut heap: This = std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &crate::descriptor::HEAP_IIDS[0], &mut heap), 0);
+    // SAFETY: memory of the test's own, never freed.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), (COPIES * BYTES) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    assert_ne!(base, 0);
+    for i in 0..COPIES {
+        crate::shadow::register(0x7100_0000 + i as usize, base + i * BYTES, BYTES);
+    }
+    let start = crate::descriptor::heap(heap).start;
+    let mut views: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+    let mut random = Random(0x1234_5679);
+    crate::phaseorder::run_started();
+    let mut frame = 0u32;
+    for written in [0u32, 250, 600, 1500, 6000] {
+        for ways in [(1, false), (4, false), (4, true)] {
+            crate::viewpass::tests::ask(Some(ways));
+            let mut times = Vec::new();
+            for _ in 0..if written == 0 { 1 } else { 24 } {
+                for _ in 0..if written == 0 { VIEWS } else { written } {
+                    let slot = random.below(VIEWS.into()) as u32;
+                    let (copy, first, count) = (random.below(COPIES), random.below(64), 1 + random.below(64));
+                    let at = base + copy * BYTES;
+                    let mut resource = [0u32; 14];
+                    (resource[0], resource[4], resource[6], resource[7]) = (1, BYTES as u32, 1, 1);
+                    let mut view = [0u32; 16];
+                    // A structured view of elements of 16 bytes.
+                    (view[1], view[2], view[4], view[6], view[7]) = (1, 0x1688, first as u32, count as u32, 16);
+                    (view[10], view[11]) = (at as u32, (at >> 32) as u32);
+                    crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start + u64::from(slot) * 32);
+                    views.insert(slot, (at + first * 16, at + (first + count) * 16));
+                }
+                frame += 1;
+                // Each a task before the last: the pass is taken every time.
+                let recording = crate::phaseorder::recording(1000 - frame, true);
+                let list = crate::host::host().unwrap().new_list().unwrap();
+                let mut state = Box::<super::State>::default();
+                state.set_heaps(&[heap]);
+                let before = std::time::Instant::now();
+                assert!(state.heap_buffers(&list).is_some());
+                times.push(before.elapsed().as_secs_f64() * 1e3);
+                let mut must: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+                for &(from, to) in views.values() {
+                    let span = must.entry((from - base) / BYTES).or_insert((from, to));
+                    *span = (span.0.min(from), span.1.max(to));
+                }
+                let must: BTreeSet<(usize, usize)> = must.values().map(|&(from, to)| (from as usize, (to - from) as usize)).collect();
+                let has: BTreeSet<(usize, usize)> = list.asked().0.iter().map(|&(_, at, len)| (at, len)).collect();
+                assert_eq!(has, must, "{written} slots written, {ways:?}");
+                drop(recording);
+                list.close();
+                list.release();
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{} slots written, {} threads{}: {:.2} ms (median of {})",
+                if written == 0 { VIEWS } else { written },
+                ways.0,
+                if ways.1 { " that make them" } else { "" },
+                times[times.len() / 2],
+                times.len()
+            );
+        }
+    }
+    crate::viewpass::tests::ask(None);
+}
+
 /// The parts of a pass that do not go by its slots, at the size of a frame
 /// in town: 60,000 watched ranges and 6,000 copies.
 /// `cargo test --release -p leonida-gpu --lib ahead_tests::bench -- --ignored --nocapture`

@@ -2188,10 +2188,31 @@ fn picks_wanted() -> std::sync::MutexGuard<'static, Option<std::collections::Has
 /// it: its view made if it is not, its host copy found or made.
 fn look_at(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, index: u32) -> Option<Picked> {
     let handle = heap.handle(index)?;
+    look_whole(host, index, handle)?.1
+}
+
+/// Slot `index`, whose record is at `handle`, made for a draw where it is
+/// not (`HostHeap::mirror`), with what it reads; `None` where the record names
+/// no view.
+fn look_whole(host: &crate::descriptor::host::HostHeap, index: u32, handle: u64) -> Option<(crate::descriptor::View, Option<Picked>)> {
     let view = host.mirror(index, handle, true)?;
-    let (found, watch) = crate::descriptor::host::buffer_copy_watched(&view)?;
-    let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
-    Some(Picked { copy, watch, entry: crate::descriptor::entry_at(handle) })
+    let picked = crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| {
+        let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+    });
+    Some((view, picked))
+}
+
+/// What a thread of the pass found of a slot (`crate::viewpass`).
+enum Looked {
+    /// No view there.
+    Nothing,
+    /// The look wrote nothing: the view the slot was made from, the asks of
+    /// its copy, whose rest is the pass's own thread's, and the entry its
+    /// record names.
+    Read(crate::descriptor::View, Option<crate::descriptor::host::CopyAsked>, Option<u32>),
+    /// The slot made and its copy asked for: its view and what it reads.
+    Whole(crate::descriptor::View, Option<Picked>),
 }
 
 /// A look ahead of the next pass, on the thread of `crate::viewahead`: what
@@ -5505,29 +5526,41 @@ impl State {
         // `LEONIDA_OPT_HEAP_SPANS=0`: every slot taken and put back, and the
         // spans worked out anew, as before the cache.
         let cached_spans = crate::perf_flags::opt_heap_spans();
-        // The looks' part that writes nothing on up to four threads
-        // (`crate::viewpass`, after Yotikz): one by one, 5,000 to 8,000
-        // slots took 16 to 33 ms of a frame there, and to look at all
-        // 83,000 takes 0.1 s. A look that would write (make the slot's
-        // view, a host copy or a window) is made below on this thread, in
-        // its place in the order, as are the device's check and what the
-        // copies' asks do on the asking thread: the pass leaves the state
-        // the one-thread pass leaves. (The handles are taken here: the
-        // title's heap object stays on this thread.)
+        // The looks on up to four threads (`crate::viewpass`): one by one,
+        // 1,000 to 1,900 slots took 5 to 10 ms of a frame at the wheel, and
+        // to look at all 83,000 takes 0.1 s. A look that writes nothing
+        // leaves what the copies' asks do on the asking thread to this one,
+        // below, in its place in the order, as the device's check is. One
+        // that writes (makes the slot's view, a host copy or a window) is
+        // made whole where it is with `LEONIDA_VIEW_PASS_WRITES`, as every
+        // recording thread makes its draws' slots; without, below on this
+        // thread. (The handles are taken here: the title's heap object
+        // stays on this thread.)
         let records: Vec<(u32, Option<u64>)> = slots.iter().map(|&index| (index, heap.handle(index))).collect();
+        let writes = crate::viewpass::writes();
+        let holds = crate::slotfree::holds_buffers();
+        let mut wrote = 0u64;
         let probe = |&(index, handle): &(u32, Option<u64>)| {
             let Some(handle) = handle else {
-                return Some(None);
+                return Some(Looked::Nothing);
             };
-            let view = host.made_view(index, handle)?;
-            let copy = crate::descriptor::host::buffer_copy_unwritten(&view)?;
-            Some(Some((view, copy, crate::descriptor::entry_at(handle))))
+            let read = || {
+                let view = host.made_view(index, handle)?;
+                let copy = crate::descriptor::host::buffer_copy_unwritten(&view)?;
+                Some(Looked::Read(view, copy, crate::descriptor::entry_at(handle)))
+            };
+            read().or_else(|| {
+                // (A slot kept for the lists in flight is left as it is, below.)
+                if !writes || (holds && crate::slotfree::waits(handle)) {
+                    return None;
+                }
+                Some(look_whole(host, index, handle).map_or(Looked::Nothing, |(view, picked)| Looked::Whole(view, picked)))
+            })
         };
         let (threads, share) = (crate::viewpass::threads(), crate::viewpass::share());
         // Looked at ahead, a look is short: the threads' making costs more
         // than it saves below some thousand slots each.
         let share = if ahead { share.saturating_mul(4) } else { share };
-        let holds = crate::slotfree::holds_buffers();
         crate::viewpass::look_in_order(&records, threads, share, probe, |n, &(index, handle), looked| {
             // A slot the title freed and the lists in flight may read keeps what was found of it,
             // until it goes back to the pool and is named again (`crate::slotfree`).
@@ -5541,11 +5574,16 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             // Looked at by a thread of the pass with nothing written: its
-            // view, the asks of its copy and the entry its record names.
-            let (view, looked) = match looked {
-                Some(Some((view, copy, entry))) => (Some(view), Some((copy, entry))),
-                Some(None) => (None, None),
-                None => (handle.and_then(|handle| host.mirror(index, handle, true)), None),
+            // view, the asks of its copy and the entry its record names; or
+            // whole, the slot made: what it reads.
+            let (view, looked, whole) = match looked {
+                Some(Looked::Read(view, copy, entry)) => (Some(view), Some((copy, entry)), None),
+                Some(Looked::Whole(view, picked)) => {
+                    wrote += 1;
+                    (Some(view), None, Some(picked))
+                }
+                Some(Looked::Nothing) => (None, None, None),
+                None => (handle.and_then(|handle| host.mirror(index, handle, true)), None, None),
             };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -5565,6 +5603,7 @@ impl State {
                         crate::host::log_removal_context();
                     }
                     match looked {
+                        _ if whole.is_some() => whole.flatten(),
                         // Looked at by a thread of the pass: what its asks
                         // do on this thread, here.
                         Some((copy, entry)) => copy.map(|copy| {
@@ -5636,6 +5675,7 @@ impl State {
             }
             picks.update_with(index, now, cached_spans);
         });
+        crate::viewpass::wrote(wrote);
         parts.looked();
         let expected = (ahead && crate::viewahead::checks()).then(|| {
             look_beside(heap, host, picks, &slots);

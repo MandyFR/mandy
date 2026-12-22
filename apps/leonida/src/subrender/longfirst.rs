@@ -44,6 +44,15 @@
 //!   thread allows the task it waits for), if a thread takes it. So at most
 //!   [`most_ahead`] tasks run ahead of their turn at once, and at least two
 //!   threads always take the head. The title's shares are left as they are.
+//! - *The longest of all has a place of its own* (`LEONIDA_PHASES_LONGEST_PLACE`,
+//!   on; [`Room`]): it may start with [`most_ahead`] others ahead already, as
+//!   long as two threads are left to the head. The title puts its tasks in the
+//!   ring one by one while the first are taken, and lighting is one of the
+//!   later ones: when it came, four shorter ones ran ahead of their turn, and
+//!   it stood behind them for 4 to 6 ms of every frame at the wheel ([`Watch`],
+//!   RTX 4070 Laptop, 22 December), by which the frame ended later. Where the
+//!   threads are few (the title's own five) the others leave that place free
+//!   until it has started.
 //! - *The distance.* No task is moved ahead of one [`REACH`] or more numbers
 //!   older.
 //! - *The view heap's buffer pass*, which the layer takes once a frame in the
@@ -144,6 +153,47 @@ fn by_card(text: Option<&str>) -> bool {
 /// at once: two always take the oldest.
 fn most_ahead(few: usize, threads: usize) -> usize {
     few.min(threads.saturating_sub(2))
+}
+
+/// How many tasks may run ahead of their turn at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Room {
+    /// Any of them ([`most_ahead`]).
+    most: u32,
+    /// With the longest phase of all among them: as many as leave two threads
+    /// to the oldest. 0: it has no place of its own.
+    all: u32,
+}
+
+impl From<u32> for Room {
+    /// No place of its own for the longest.
+    fn from(most: u32) -> Self {
+        Self { most, all: 0 }
+    }
+}
+
+/// Which tasks may be moved to the head now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moves {
+    None,
+    /// The longest phase of all only.
+    Longest,
+    Any,
+}
+
+impl Room {
+    /// With `ahead` tasks ahead of their turn. `awaited`: the longest phase is
+    /// known and has not started in this frame.
+    fn moves(self, ahead: u32, awaited: bool) -> Moves {
+        let kept = if awaited && self.all > 0 { self.most.min(self.all - 1) } else { self.most };
+        if ahead < kept {
+            Moves::Any
+        } else if awaited && self.most > 0 && ahead < self.all {
+            Moves::Longest
+        } else {
+            Moves::None
+        }
+    }
 }
 
 /// The fewest transient pages that must be left for all tasks for one to be
@@ -585,9 +635,10 @@ struct Order {
     /// Runs of the render phases: frames, for [`Times`].
     frame: AtomicU32,
     /// Counted since the last line: taken ahead of a ready head, past a head
-    /// that still waits, takes that left a longer one for the pass, and takes
-    /// that left one for want of transient pages.
-    counts: [AtomicU64; 4],
+    /// that still waits, takes that left a longer one for the pass, takes
+    /// that left one for want of transient pages, and starts of the longest
+    /// phase at the place of its own.
+    counts: [AtomicU64; 5],
     watch: Watch,
     /// What gives [`Now::coming`].
     coming: fn() -> Option<u32>,
@@ -603,7 +654,7 @@ impl Order {
             asking: AtomicU32::new(0),
             building: AtomicU32::new(0),
             frame: AtomicU32::new(0),
-            counts: [const { AtomicU64::new(0) }; 4],
+            counts: [const { AtomicU64::new(0) }; 5],
             watch: Watch::new(),
             coming: none_coming,
         }
@@ -655,8 +706,8 @@ impl Order {
         None
     }
 
-    /// The ring's head made the task to take now, with fewer than `most`
-    /// tasks ahead of their turn; `pass_due` is asked only if one may be
+    /// The ring's head made the task to take now, if `room` has a place for
+    /// one more ahead of its turn; `pass_due` is asked only if one may be
     /// moved, `few_pages` (too few transient pages are left to move one) only
     /// if one is to be. What the thread takes next is counted as being recorded until
     /// [`Order::until_done`]'s guard goes.
@@ -664,7 +715,7 @@ impl Order {
     /// # Safety
     /// The ring's lock is held by the thread that takes the head next, and
     /// [`Places`] names the title's ring.
-    unsafe fn choose(&self, most: u32, pass_due: impl FnOnce() -> bool, few_pages: impl FnOnce() -> bool) -> Taken {
+    unsafe fn choose(&self, room: impl Into<Room>, pass_due: impl FnOnce() -> bool, few_pages: impl FnOnce() -> bool) -> Taken {
         let p = &self.places;
         // SAFETY: the ring and its indices, under its lock; every entry is a
         // null or a task made and not taken.
@@ -684,7 +735,8 @@ impl Order {
             let watched = self.watch.key.load(Ordering::Relaxed);
             // The place in `queue` of the longest phase.
             let mut watched_at = None;
-            let look = if self.ahead.load(Ordering::Relaxed) < most { count } else { 1 };
+            let moves = room.into().moves(self.ahead.load(Ordering::Relaxed), watched != 0);
+            let look = if moves == Moves::None { 1 } else { count };
             while n < look {
                 let task = place(n).read();
                 if task == 0 {
@@ -703,7 +755,11 @@ impl Order {
                 if watched != 0 && key == watched {
                     watched_at.get_or_insert(n);
                 }
-                let (us, noted) = self.weight(key, phase.id);
+                let (mut us, noted) = self.weight(key, phase.id);
+                if n > 0 && moves == Moves::Longest && key != watched {
+                    // (It stays where it is; what it may do still holds the longest back.)
+                    us = 0;
+                }
                 (tasks[n], queue[n]) = (task, Queued { number, ready: phase.ready, us, asks: noted.asked, builds: noted.built });
                 n += 1;
             }
@@ -749,6 +805,9 @@ impl Order {
                 place(0).write(tasks[at]);
                 self.ahead.fetch_add(1, Ordering::Relaxed);
                 self.counts[usize::from(!queue[0].ready)].fetch_add(1, Ordering::Relaxed);
+                if moves == Moves::Longest {
+                    self.counts[4].fetch_add(1, Ordering::Relaxed);
+                }
             }
             if left {
                 self.counts[2].fetch_add(1, Ordering::Relaxed);
@@ -819,6 +878,8 @@ struct Live {
     exec: usize,
     /// Tasks ahead of their turn at most (0: the order is the title's).
     most: u32,
+    /// [`Room::all`]: with the longest phase's own place (0: it has none).
+    all: u32,
     /// [`Live::most`], or 0 until the card says the default stands on it
     /// ([`Live::ask_card`]) and where it does not.
     now: AtomicU32,
@@ -876,7 +937,7 @@ extern "system" fn lock_and_choose(mutex: usize) -> usize {
     let lock: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(live.lock) };
     let locked = lock(mutex);
     // SAFETY: this thread holds the ring's lock and takes its head next.
-    let taken = unsafe { live.order.choose(live.now.load(Ordering::Relaxed), leonida_gpu::phaseorder::pass_due, || live.few_pages()) };
+    let taken = unsafe { live.order.choose(live.room(), leonida_gpu::phaseorder::pass_due, || live.few_pages()) };
     // Before the lock goes: who takes the next task finds it coming.
     if live.waits && taken.asks && !taken.ahead && live.now.load(Ordering::Relaxed) > 0 && leonida_gpu::phaseorder::pass_due() {
         // SAFETY: as above.
@@ -971,6 +1032,7 @@ impl Live {
             lock: base + q.lock_to_take.target,
             exec: base + q.exec.target,
             most: most_ahead(few, threads) as u32,
+            all: 0,
             now: AtomicU32::new(most_ahead(few, threads) as u32),
             asks_card: AtomicBool::new(false),
             priority,
@@ -990,6 +1052,19 @@ impl Live {
         self.waits = true;
         self.order.coming = leonida_gpu::phaseorder::lowest_coming;
         self
+    }
+
+    /// The longest phase has a place of its own beside the others' ([`Room`]),
+    /// where any is moved.
+    fn a_place_for_the_longest(self, threads: usize) -> Self {
+        let all = if self.most > 0 { threads.saturating_sub(2) as u32 } else { 0 };
+        Self { all, ..self }
+    }
+
+    /// The places ahead of their turn there are now.
+    fn room(&self) -> Room {
+        let most = self.now.load(Ordering::Relaxed);
+        Room { most, all: if most > 0 { self.all } else { 0 } }
     }
 
     /// The title's order until the card is known, then the long phases first
@@ -1042,13 +1117,13 @@ impl Live {
         *last = Some((Instant::now(), frame));
         let frames = f64::from(frame.wrapping_sub(from).max(1));
         let per_frame = |n: u64| n as f64 / frames;
-        let [ahead, past, left, short] = self.order.counts.each_ref().map(|c| per_frame(c.swap(0, Ordering::Relaxed)));
+        let [ahead, past, left, short, own] = self.order.counts.each_ref().map(|c| per_frame(c.swap(0, Ordering::Relaxed)));
         let pages = self.fewest_pages.swap(u32::MAX, Ordering::Relaxed);
         let longest = self.longest.each_ref().map(|l| l.load(Ordering::Relaxed) >> 1 & 0x7FFF);
         let watched = self.order.watch.text(leonida_gpu::phaseorder::waited(), frames);
         tracing::info!(
             "long phases first, per frame over {frames:.0} frames: {:.2} started ahead of their turn ({ahead:.2} before a shorter \
-             one, {past:.2} past one still waiting), {left:.2} times one was left for the view heap's buffer pass, that pass \
+             one, {past:.2} past one still waiting; the longest at its own place {own:.2}), {left:.2} times one was left for the view heap's buffer pass, that pass \
              taken again {:.2} times, {short:.2} times one was left for want of transient pages (under {} for all); fewest left \
              while one ran ahead: {}; {:.2} phases run above normal (the two longest: {} and {}), {:.2} changes of a thread's cores; \
              {}",
@@ -1082,6 +1157,8 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize, splits: bool) 
     let live = Live { cores, ..Live::new(q, base, few, threads, priority) };
     let waits = leonida_gpu::phaseorder::waits_at_the_pass();
     let live = if waits { live.waiting_at_the_pass() } else { live };
+    let place = leonida_core::switch::on_by_default("LEONIDA_PHASES_LONGEST_PLACE");
+    let live = if place { live.a_place_for_the_longest(threads) } else { live };
     let live = if by_card(text.as_deref()) { live.left_to_the_card() } else { live };
     let most = live.most;
     // Both calls are looked at before one is replaced: a task moved and not
@@ -1111,8 +1188,10 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize, splits: bool) 
     }
     tracing::info!(
         threads,
-        "long phases first: {} (LEONIDA_PHASES_LONG_FIRST={few}); one ahead {} (LEONIDA_PHASES_PASS_WAIT={}); the two longest phases {} (LEONIDA_PHASE_PRIORITY={}); the others {} (LEONIDA_PHASE_CORES={})",
+        "long phases first: {} (LEONIDA_PHASES_LONG_FIRST={few}); the longest {} (LEONIDA_PHASES_LONGEST_PLACE={}); one ahead {} (LEONIDA_PHASES_PASS_WAIT={}); the two longest phases {} (LEONIDA_PHASE_PRIORITY={}); the others {} (LEONIDA_PHASE_CORES={})",
         if most > 0 { format!("on, at most {most} ahead of their turn at once") } else { "off".to_string() },
+        if place { "has a place of its own" } else { "takes one of these places" },
+        u8::from(place),
         if waits { "waits for the buffer pass where it asks for it" } else { "is held back while the buffer pass is due" },
         u8::from(waits),
         if priority { "above normal" } else { "at the title's priority" },

@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -184,10 +184,9 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(capacity as usize, waited_first()),
     );
     put(out, array)
 }
@@ -427,6 +426,52 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// Since when the title waits for each entry, for [`Lanes::waited_for`]
+    /// alone (empty where that is off): 0 for an entry never enqueued, an odd
+    /// number of its own for one enqueued and not asked for since, else twice
+    /// the microseconds ([`clock_us`]) of the first time it was asked for.
+    waits: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(capacity: usize, waits: bool) -> Self {
+        Self {
+            entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
+            waits: (0..if waits { capacity } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Entry `index` is pending from here on; false if there is none.
+    fn begin(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else { return false };
+        if let Some(wait) = self.waits.get(index) {
+            // A number no other use of the entry had: a question that began
+            // before the entry was used again cannot note its time on it.
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            wait.store(NEXT.fetch_add(2, Ordering::Relaxed), Ordering::Release);
+        }
+        entry.store(E_PENDING, Ordering::Release);
+        true
+    }
+
+    /// The title asks for entry `index`; `now` ([`clock_us`]) is asked for only
+    /// at the first question while it is pending.
+    fn asked(&self, index: usize, now: impl FnOnce() -> u64) -> HRESULT {
+        let Some(entry) = self.entries.get(index) else { return E_INVALIDARG };
+        let Some(wait) = self.waits.get(index) else { return entry.load(Ordering::Acquire) };
+        let seen = wait.load(Ordering::Acquire);
+        let result = entry.load(Ordering::Acquire);
+        if result == E_PENDING && seen & 1 != 0 {
+            let _ = wait.compare_exchange(seen, now() << 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+/// Microseconds since the first question, from 1 on.
+fn clock_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    1 + START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -435,10 +480,7 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    unsafe { &*this }.state.asked(index as usize, clock_us)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -486,11 +528,41 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
+/// The class of the reads the title needs in the frame.
+const REAL_TIME: usize = 3;
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+
+/// The end of a real-time batch the title waits for goes first
+/// ([`Lanes::waited_for`]): once the title has asked for it for this long
+/// (microseconds), with at most this many reads left to start, and at most
+/// this many times in a row before the lane whose turn it is.
+const WAITED_US: u64 = 50_000;
+const WAITED_TAIL: usize = 32;
+const WAITED_IN_A_ROW: u8 = 3;
+
+/// `LEONIDA_DSTORAGE_WAITED_FIRST`: on unless turned off, read once.
+fn waited_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_WAITED_FIRST");
+        tracing::info!(on, "dstorage: the end of a real-time batch the title waits for goes first (LEONIDA_DSTORAGE_WAITED_FIRST)");
+        on
+    })
+}
+
+/// A read went before the lane whose turn it was: counted, and said at each
+/// power of two.
+fn went_first() {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::info!(times, "dstorage: reads of a real-time batch the title waited for went first (LEONIDA_DSTORAGE_WAITED_FIRST)");
+    }
+}
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -512,6 +584,10 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// [`waited_first`], and the reads started so since the lane whose turn it
+    /// was last had it.
+    waited_first: bool,
+    waited_in_a_row: u8,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -753,6 +829,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
+                    waited_first: waited_first(),
+                    waited_in_a_row: 0,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
@@ -1092,14 +1170,34 @@ impl Lanes {
         })
     }
 
+    /// The real-time lane whose batch the title has waited for longest, if it
+    /// has for [`WAITED_US`] and few of the batch's reads are left to start
+    /// ([`WAITED_TAIL`]): a frame may stand at it. Only the first batch of a
+    /// lane is looked at, and only its next read can start.
+    fn waited_for(&self, fits: impl Fn(u64) -> bool, now: impl FnOnce() -> u64) -> Option<u64> {
+        let waited = self.lanes.iter().filter(|(_, lane)| lane.class == REAL_TIME).filter_map(|(&id, lane)| {
+            let (seq, request, ..) = lane.reads.front()?;
+            let (end, status) = lane.statuses.front()?;
+            let few = lane.reads.get(WAITED_TAIL).is_none_or(|read| read.0 >= *end);
+            (seq < end && few && fits(staging_bytes(request))).then_some((status.waited_since()?, *seq, id))
+        });
+        let (since, _, id) = waited.min()?;
+        (now().saturating_sub(since) >= WAITED_US).then_some(id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
-    /// `staged == 0` for oversized requests).
+    /// `staged == 0` for oversized requests). Where it is a real-time lane's
+    /// turn, one the title waits for may go before it ([`Lanes::waited_for`]).
     fn start(&mut self) -> Option<Job> {
+        self.start_at(clock_us)
+    }
+
+    fn start_at(&mut self, now: impl FnOnce() -> u64) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -1126,11 +1224,27 @@ impl Lanes {
             })
             .min_by_key(|&(k, _, _, _)| k)?;
 
+        // The clock of the lane whose turn it was, where another went.
+        let mut turn = None;
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            let mut id = winner_id;
+            if self.waited_first && self.lanes[&winner_id].class == REAL_TIME {
+                // (None goes before one that others went before for want of room.)
+                let may = self.blocked.is_none() && self.waited_in_a_row < WAITED_IN_A_ROW;
+                let waited = if may { self.waited_for(fits, now) } else { None };
+                if let Some(waited) = waited.filter(|&waited| waited != winner_id) {
+                    turn = Some(self.lanes[&winner_id].clock);
+                    self.waited_in_a_row += 1;
+                    went_first();
+                    id = waited;
+                } else {
+                    self.waited_in_a_row = 0;
+                }
+            }
+            id
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -1176,7 +1290,8 @@ impl Lanes {
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        // (A lane that comes starts from the time of the one whose turn it was.)
+        self.lane_now[class] = turn.unwrap_or(lane.clock);
         lane.clock += size;
         Some(Job {
             lane: id,
@@ -1509,6 +1624,13 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    /// Since when the title has waited for it ([`StatusArray::waits`]).
+    fn waited_since(&self) -> Option<u64> {
+        // SAFETY: as above.
+        let wait = unsafe { &*self.array }.state.waits.get(self.index as usize)?.load(Ordering::Relaxed);
+        (wait != 0 && wait & 1 == 0).then_some(wait >> 1)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1524,14 +1646,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if !state.begin(index as usize) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
     add_ref_instance(array);
     queue(
         this,
@@ -2777,6 +2898,8 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            waited_first: false,
+            waited_in_a_row: 0,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2800,6 +2923,141 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    /// A status entry of its own put behind what lane `id` holds; what is
+    /// returned keeps its array.
+    fn push_status(lanes: &mut Lanes, id: u64) -> Status {
+        let state = StatusArray::new(1, lanes.waited_first);
+        assert!(state.begin(0));
+        let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
+        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let kept = status();
+        add_ref_instance(array);
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(status()));
+        lanes.submit(id);
+        kept
+    }
+
+    fn asked(status: &Status, now: u64) -> HRESULT {
+        // SAFETY: the array it holds.
+        unsafe { &*status.array }.state.asked(0, || now)
+    }
+
+    /// Two real-time lanes: one read in lane 1, whose turn it is, and `reads`
+    /// in lane 2 before a status entry.
+    fn two_real_time(reads: usize, waited_first: bool) -> (Lanes, Status) {
+        let mut lanes = test_lanes(STAGING);
+        lanes.waited_first = waited_first;
+        for id in [1, 2] {
+            lanes.lanes.insert(id, Lane::new(2, 128));
+        }
+        push_read(&mut lanes, 1, 32);
+        for _ in 0..reads {
+            push_read(&mut lanes, 2, 32);
+        }
+        let status = push_status(&mut lanes, 2);
+        (lanes, status)
+    }
+
+    #[test]
+    fn the_first_question_of_a_pending_entry_is_noted_once_for_each_use_of_it() {
+        let state = StatusArray::new(1, true);
+        assert_eq!(state.asked(0, || unreachable!()), S_OK);
+        assert_eq!(state.asked(1, || unreachable!()), E_INVALIDARG);
+        assert!(!state.begin(1) && state.begin(0));
+        // The entry completes and is used again between the question and its note.
+        let during = || {
+            state.entries[0].store(S_OK, Ordering::Release);
+            assert!(state.begin(0));
+            10
+        };
+        assert_eq!(state.asked(0, during), E_PENDING);
+        assert_eq!(state.waits[0].load(Ordering::Relaxed) & 1, 1, "not noted on the new use");
+        assert_eq!(state.asked(0, || 20), E_PENDING);
+        assert_eq!(state.asked(0, || unreachable!()), E_PENDING);
+        assert_eq!(state.waits[0].load(Ordering::Relaxed), 20 << 1);
+        // Switched off: nothing is kept and no clock is read.
+        let off = StatusArray::new(1, false);
+        assert!(off.waits.is_empty() && off.begin(0));
+        assert_eq!(off.asked(0, || unreachable!()), E_PENDING);
+    }
+
+    #[test]
+    fn the_end_of_a_real_time_batch_the_title_waits_for_goes_first() {
+        // On, asked for, reads left, microseconds since: the lane that starts.
+        for (on, asks, reads, since, lane) in [
+            (true, true, 32, WAITED_US, 2),
+            (false, true, 1, WAITED_US, 1),
+            (true, false, 1, WAITED_US, 1),
+            (true, true, 1, WAITED_US - 1, 1),
+            (true, true, 33, WAITED_US, 1),
+        ] {
+            let (mut lanes, status) = two_real_time(reads, on);
+            push_read(&mut lanes, 2, 32); // (Behind the entry: does not count.)
+            assert_eq!(status.waited_since(), None);
+            if asks {
+                assert_eq!(asked(&status, 7), E_PENDING);
+            }
+            let job = lanes.start_at(|| 7 + since).unwrap();
+            assert_eq!(job.lane, lane, "{on} {asks} {reads} {since}");
+            lanes.finish(&job, Ok(()));
+        }
+        // Another class: its turn, and nothing is looked at.
+        for priority in [-1, 0, 1] {
+            let (mut lanes, status) = two_real_time(1, true);
+            assert_eq!(asked(&status, 7), E_PENDING);
+            for lane in lanes.lanes.values_mut() {
+                lane.class = Lane::new(priority, 8).class;
+            }
+            assert_eq!(lanes.start_at(|| unreachable!()).unwrap().lane, 1);
+        }
+    }
+
+    #[test]
+    fn the_lane_whose_turn_it_is_gets_every_fourth() {
+        let (mut lanes, status) = two_real_time(8, true);
+        assert_eq!(asked(&status, 1), E_PENDING);
+        let started: Vec<u64> = (0..5)
+            .map(|_| {
+                let job = lanes.start_at(|| 1 + WAITED_US).unwrap();
+                lanes.finish(&job, Ok(()));
+                job.lane
+            })
+            .collect();
+        assert_eq!(started, [2, 2, 2, 1, 2]);
+        // A lane that comes does not start behind what went first: its time is
+        // that of the lane whose turn it was.
+        let (mut lanes, status) = two_real_time(8, true);
+        assert_eq!(asked(&status, 1), E_PENDING);
+        lanes.start_at(|| 1 + WAITED_US).unwrap();
+        assert_eq!((lanes.lane_now[REAL_TIME], lanes.lanes[&2].clock), (0, 32));
+    }
+
+    #[test]
+    fn a_batch_that_goes_first_ends_at_its_entry_and_none_passes_one_short_of_room() {
+        let (mut lanes, status) = two_real_time(2, true);
+        push_read(&mut lanes, 2, 32);
+        assert_eq!(asked(&status, 1), E_PENDING);
+        for _ in 0..2 {
+            let job = lanes.start_at(|| 1 + WAITED_US).unwrap();
+            assert_eq!(job.lane, 2);
+            assert_eq!(asked(&status, 9), E_PENDING);
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(asked(&status, 9), S_OK);
+        assert_eq!(lanes.start_at(|| u64::MAX).unwrap().lane, 1, "the read past the entry waits its turn");
+        // Lane 1 waits for room: what passes it is what passed it before.
+        let mut lanes = test_lanes(64);
+        lanes.waited_first = true;
+        lanes.staged = 32;
+        for (id, size) in [(1, 64), (2, 16), (3, 16)] {
+            lanes.lanes.insert(id, Lane::new(2, 8));
+            push_read(&mut lanes, id, size);
+        }
+        let status = push_status(&mut lanes, 3);
+        assert_eq!(asked(&status, 1), E_PENDING);
+        assert_eq!(lanes.start_at(|| u64::MAX).unwrap().lane, 2);
     }
 
     #[test]
