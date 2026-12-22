@@ -2390,6 +2390,66 @@ mod tests {
         s
     }
 
+    /// Eight in a room, its host among them, also when the host or the relay's own settings say more.
+    #[test]
+    fn a_room_holds_eight_whatever_its_host_asks_for() {
+        let server = RelayServerHandle::spawn(RelayConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers_per_room: 16,
+            max_unauth_pps_per_ip: 0,
+            ..RelayConfig::default()
+        })
+        .expect("spawn relay");
+        let srv = server.local_addr();
+        let answer = |socket: &UdpSocket| loop {
+            let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
+            let (n, _) = socket.recv_from(&mut buf).expect("an answer");
+            match RelayMessage::decode(&buf[..n]) {
+                Some(RelayMessage::SetRoomMeta { .. } | RelayMessage::PeerIntro { .. }) => {}
+                Some(answer) => return answer,
+                None => panic!("not a relay's message"),
+            }
+        };
+        let host = bind_loopback();
+        let create = RelayMessage::CreateRoom {
+            peer_id: 1,
+            host_name: "Host".into(),
+            platform: PlatformTag::PcWindows,
+            local_lan_port: 7788,
+        };
+        host.send_to(&create.encode(), srv).expect("send create");
+        let RelayMessage::RoomCreated { room_code, .. } = answer(&host) else { panic!("no room") };
+        let mut meta =
+            RelayMessage::SetRoomMeta { room_code, peer_id: 1, flags: 0, max_players: 16, name: "Big".into() }.encode();
+        // As an engine that takes sixteen writes it: ours has already brought it down.
+        let said = meta.iter().rposition(|&b| b == MAX_LOBBY_PLAYERS).expect("the number");
+        meta[said] = 16;
+        host.send_to(&meta, srv).expect("send meta");
+        let guests: Vec<UdpSocket> = (2..=9).map(|_| bind_loopback()).collect();
+        for (guest, peer_id) in guests.iter().zip(2..) {
+            let join = RelayMessage::JoinRoom {
+                room_code,
+                peer_id,
+                name: format!("P{peer_id}"),
+                platform: PlatformTag::PcWindows,
+                local_lan_port: 7788,
+            };
+            guest.send_to(&join.encode(), srv).expect("send join");
+            match answer(guest) {
+                RelayMessage::RoomJoined { peers, .. } => {
+                    assert!(peer_id <= 8, "the ninth is in");
+                    assert_eq!(peers.len(), peer_id as usize, "all who are in, this one too");
+                }
+                RelayMessage::RoomError { code: RoomErrorCode::RoomFull, .. } => {
+                    assert_eq!(peer_id, 9, "refused although there is room");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(server.metrics().active_peers, 8);
+        server.stop();
+    }
+
     #[test]
     fn per_endpoint_rate_limit_isolates_shared_tunnel_ip() {
         let server = RelayServerHandle::spawn(RelayConfig {

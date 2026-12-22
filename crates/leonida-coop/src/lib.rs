@@ -14,6 +14,6 @@ pub mod names;
 pub mod seating;
 pub mod share;
 pub mod trainer;
-pub use menyoo_mp_proto::{Offer, OfferKind};
+pub use menyoo_mp_proto::{MAX_LOBBY_PLAYERS, Offer, OfferKind};
 mod shim;
 pub use shim::*;

@@ -498,7 +498,7 @@ fn myrl_v1_all_messages_roundtrip_and_mtu_safe() {
                     name: format!("Vice Free-Roam #{i}"),
                     host_name: format!("Host{i}"),
                     player_count: (i % 7) + 1,
-                    max_players: 12,
+                    max_players: 8,
                     flags: ROOM_FLAG_PUBLIC | ROOM_FLAG_FAIR_PLAY_NO_GODMODE | ROOM_FLAG_FRIENDLY_FIRE,
                 })
                 .collect(),
@@ -507,7 +507,7 @@ fn myrl_v1_all_messages_roundtrip_and_mtu_safe() {
             room_code: code,
             peer_id: 1001,
             flags: ROOM_FLAG_PUBLIC | ROOM_FLAG_FAIR_PLAY_NO_GODMODE,
-            max_players: 16,
+            max_players: 8,
             name: "Sunset Cruise".into(),
         },
         RelayMessage::KickPeer {
@@ -537,6 +537,40 @@ fn myrl_v1_all_messages_roundtrip_and_mtu_safe() {
         let decoded = RelayMessage::decode(&raw).expect("MYRL decode");
         assert_eq!(decoded, m);
     }
+}
+
+/// A room of ours is for eight; one of another engine that is for more, or holds more, still reads.
+#[test]
+fn a_bigger_room_reads_and_is_brought_down_to_eight() {
+    assert_eq!(MAX_LOBBY_PLAYERS, 8);
+    let room_code = RoomCode::from_seed(1);
+    let meta = RelayMessage::SetRoomMeta { room_code, peer_id: 1, flags: 0, max_players: 16, name: "Big".into() };
+    let mut bytes = meta.encode();
+    // Sent, it is already eight. Received from an engine that says sixteen, it is eight here.
+    let said = bytes.iter().rposition(|&b| b == 8).unwrap();
+    for from in [bytes[said], 16, 255] {
+        bytes[said] = from;
+        let Some(RelayMessage::SetRoomMeta { max_players, .. }) = RelayMessage::decode(&bytes) else {
+            panic!("the room's description does not read");
+        };
+        assert_eq!(max_players, 8, "{from}");
+    }
+    let peer = |id: u32| PeerEndpoint {
+        peer_id: id,
+        platform: PlatformTag::PcWindows,
+        slot: id as u8,
+        local_lan_port: 7788,
+        public_addr: WireAddr::v4([203, 0, 113, 5], 7788),
+        name: format!("P{id}"),
+    };
+    let joined = RelayMessage::RoomJoined {
+        room_code,
+        assigned_slot: 12,
+        host_peer_id: 1,
+        public_addr: WireAddr::v4([203, 0, 113, 5], 7788),
+        peers: (1..=13).map(peer).collect(),
+    };
+    assert_eq!(RelayMessage::decode(&joined.encode()), Some(joined));
 }
 
 #[test]
@@ -712,6 +746,8 @@ fn c99_header_constants_and_struct_sizes_match_rust_abi() {
         "#define MYCP_PKT_STORY_SYNC     7u",
         "#define MYCP_PKT_PARTY_SYNC     8u",
         "#define MYCP_PKT_CHAT           9u",
+        &format!("#define MYRL_MAX_LOBBY_PLAYERS      {MAX_LOBBY_PLAYERS}u"),
+        &format!("#define MYRL_MAX_LISTED_PEERS       {MAX_LISTED_PEERS}u"),
         "MENYOO_STATIC_ASSERT(sizeof(mycp_state_wire_t) == MYCP_STATE_PACKET_SIZE",
         "MENYOO_STATIC_ASSERT(sizeof(myrl_wire_addr_t) == MYRL_WIRE_ADDR_SIZE",
         "MENYOO_STATIC_ASSERT(sizeof(myrl_peer_endpoint_t) == MYRL_PEER_ENDPOINT_SIZE",
