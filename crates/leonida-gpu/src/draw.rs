@@ -6916,7 +6916,7 @@ impl State {
                 list_id: list.id(),
                 live_serial: live,
                 moved: now.moved,
-                seq: crate::descriptor::stage::seq(),
+                seq: stagedmemo::told(),
             });
         }
         if !t.host.half_views.is_empty() {
@@ -7281,7 +7281,7 @@ impl State {
                         list_id: list.id(),
                         live_serial: self.live.serial(),
                         moved: now.moved,
-                        seq: crate::descriptor::stage::seq(),
+                        seq: stagedmemo::told(),
                     };
                     self.transient_tables.sync(self.part, scope);
                     let hash = TransientTableCache::hash(layout, count, &built.entries, &records);

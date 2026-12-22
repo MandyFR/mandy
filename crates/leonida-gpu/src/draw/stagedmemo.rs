@@ -46,8 +46,8 @@ impl StagedMemoEntry {
 }
 
 /// What an answer stands under: the view heap, the host list, the state's
-/// live serial, and the counts of staged slots moved (`stage::moved`) and of
-/// changes told (`stage::seq`).
+/// live serial, the count of staged slots moved (`stage::moved`), and what
+/// [`told`] gives.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct StagedScope {
     pub(super) heap_key: usize,
@@ -55,6 +55,20 @@ pub(super) struct StagedScope {
     pub(super) live_serial: u64,
     pub(super) moved: u64,
     pub(super) seq: u64,
+}
+
+/// [`StagedScope::seq`]: 0, or with `LEONIDA_TABLES_KEPT_STREAMING=0` the
+/// count of changes told (`stage::seq`).
+///
+/// `stage::moved` is enough: every change told that ends a staged slot's
+/// answer is counted there too, and while that count stands a record's slot is
+/// the one it was (`stage::changed`; a table's list that stands goes by it
+/// alone, `State::stand`). The changes told are those of every host copy and
+/// every streamed texture, whether a list named its slot or not, and each
+/// emptied what every recording thread had kept.
+#[inline]
+pub(super) fn told() -> u64 {
+    if crate::perf_flags::tables_kept_streaming() { 0 } else { crate::descriptor::stage::seq() }
 }
 
 /// Live pins the descriptor, even after its frame set ends or an idle shared
@@ -211,6 +225,29 @@ mod tests {
         let collision = (1..).find(|&k| StagedMemo::index(k) == StagedMemo::index(key)).unwrap();
         memo.insert(collision, 12, false);
         assert_eq!(hit(&memo, key, (10, 3)), None);
+    }
+
+    /// What a list keeps by record is under the count of slots moved, whatever
+    /// changes are told (`LEONIDA_TABLES_KEPT_STREAMING`), or under both.
+    #[test]
+    fn a_change_of_no_slot_named_leaves_what_is_kept() {
+        use crate::descriptor::stage;
+        let scope = |moved| StagedScope { heap_key: 1, list_id: 2, live_serial: 3, moved, seq: told() };
+        let mut memo = StagedMemo::with(true);
+        let mut seen = Seen::default();
+        seen.named.set(2);
+        memo.sync(scope(4));
+        memo.insert(42, 12, false);
+        let before = stage::seq();
+        // (Memory no view of a test names.)
+        stage::changed(0x7FFF_0000_0000, 0x7FFF_0000_1000);
+        assert!(stage::seq() > before);
+        let mut kept = |moved| {
+            memo.sync(scope(moved));
+            memo.repeat(42, (10, 4), &mut seen, true, |_, _, _| Some(Lasts::Counts)).is_some()
+        };
+        assert_eq!(kept(4), crate::perf_flags::tables_kept_streaming());
+        assert!(!kept(5), "a slot moved");
     }
 
     #[test]

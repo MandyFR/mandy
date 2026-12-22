@@ -1173,6 +1173,17 @@ pub(crate) fn table_read_batch() -> bool {
     env_default_on(&ON, "LEONIDA_TABLE_READ_BATCH", "a table's records read once and together for its list")
 }
 
+/// Whether what a thread keeps of its list's tables by record (the staged
+/// slots, the lists of transient tables) lasts until a staged slot moves
+/// (`crate::descriptor::stage::moved`), not until any host copy or streamed
+/// texture changes (`crate::draw` `stagedmemo::told`; on by default, `0` turns
+/// it off).
+#[inline]
+pub(crate) fn tables_kept_streaming() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TABLES_KEPT_STREAMING", "what a list keeps of its tables by record lasts through the title's streaming")
+}
+
 /// Whether a list keeps the staged slots its tables' records named, by record
 /// (`crate::draw::stagedmemo`; on by default, `0` turns it off), not looked up
 /// at every entry. Ported from a GPL-3.0 port (see docs/credits.md).
@@ -1403,7 +1414,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 52] = [
+        let flags: [(&str, fn() -> bool); 53] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1449,6 +1460,7 @@ mod tests {
             ("LEONIDA_LIST_BYTE_VIEWS", super::list_byte_views),
             ("LEONIDA_TABLE_READ_BATCH", super::table_read_batch),
             ("LEONIDA_STAGED_MEMO", super::staged_memo),
+            ("LEONIDA_TABLES_KEPT_STREAMING", super::tables_kept_streaming),
             ("LEONIDA_TABLE_RAW_CACHE", super::table_raw_cache),
             ("LEONIDA_RAW_VIEW_HOLD", super::raw_view_hold),
             ("LEONIDA_ENTRY_BUSY_DIRECT", super::entry_busy_direct),
