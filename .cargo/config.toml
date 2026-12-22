@@ -3,3 +3,8 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# The folder this checkout is in. Cargo names a workspace's crates by where they are in it and
+# tells an old build by its files' times, so two checkouts that share one target folder take each
+# other's builds for their own. The crates the others are built on, and the build scripts, name
+# this variable: built from another folder, they are built again.
+MANDY_SOURCE_TREE = { value = "", relative = true }

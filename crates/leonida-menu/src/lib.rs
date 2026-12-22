@@ -29,6 +29,9 @@
 //! Nothing here reaches other players or anything online but [`together`], in a session the player
 //! joined.
 
+// Built from another checkout into the same target folder, it is built again (`.cargo/config.toml`).
+const _: Option<&str> = option_env!("MANDY_SOURCE_TREE");
+
 pub mod actions;
 mod app;
 pub mod embedded;
