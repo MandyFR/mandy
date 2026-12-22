@@ -20,6 +20,7 @@ pub const HELD_FOR: Duration = Duration::from_secs(20);
 const SAID_EVERY: Duration = Duration::from_secs(1);
 /// How long an answer is remembered: longer than the giver asks.
 const ANSWERED_FOR: Duration = Duration::from_secs(60);
+const CALLS_AGAIN: Duration = Duration::from_secs(10);
 /// What this player holds out at once, and what is held out to them: by one player, and in all.
 const GIVING_MOST: usize = 8;
 const HELD_BY_ONE: usize = 2;
@@ -121,8 +122,9 @@ impl Gifts {
     fn hear(&mut self, from: u32, msg: &ShareMsg, now: Instant) {
         match *msg {
             ShareMsg::Offer { id, offer, .. } => {
-                if let Some(a) = self.answered.iter_mut().find(|a| (a.from, a.id) == (from, id)) {
-                    a.due = true;
+                let was = |a: &&mut Answered| (a.from, a.id) == (from, id) && now < a.until;
+                if let Some(a) = self.answered.iter_mut().find(was) {
+                    a.due = id != 0;
                     return;
                 }
                 let by_one = self.held.iter().filter(|h| h.from == from).count();
@@ -165,10 +167,12 @@ impl Gifts {
             let offer = Offer { kind: OfferKind::Weapon, item: t.item, amount: u32::from(t.amount) };
             (owner, t.id, offer)
         });
-        if now != self.feet {
-            self.feet = now;
+        // (Told again for another weapon, not for another number of rounds.)
+        let what = |at: Option<(u32, u16, Offer)>| at.map(|(owner, id, offer)| (owner, id, offer.item));
+        if what(now) != what(self.feet) {
             self.happened.extend(now.map(|(.., offer)| Happened::AtFeet { weapon: offer.item }));
         }
+        self.feet = now;
     }
 
     /// Asks for the weapon at this player's feet.
@@ -191,10 +195,10 @@ impl Gifts {
             return None;
         }
         let Held { from, id, offer, .. } = self.held.remove(0);
-        // (0: an invitation of the original engine, which waits for no answer.)
-        if id != 0 {
-            self.answered.push(Answered { from, id, yes, until: now + ANSWERED_FOR, due: true });
-        }
+        // (0: an invitation of the original engine, which waits for no answer and says it with each packet: not asked
+        // again for a while. After a yes, sooner: the next one may be from another place.)
+        let kept = if id == 0 && yes { CALLS_AGAIN } else { ANSWERED_FOR };
+        self.answered.push(Answered { from, id, yes, until: now + kept, due: id != 0 });
         Some((from, offer))
     }
 
@@ -408,6 +412,39 @@ mod tests {
             me.hear(FRIEND, &ShareMsg::Take { owner: ME, id: 1 }, now);
         }
         assert_eq!(std::mem::take(&mut me.asked_for), [(FRIEND, 1)]);
+    }
+
+    /// An invitation of the original engine comes with each packet, and has no number of its own.
+    #[test]
+    fn a_no_to_an_invitation_without_a_number_holds() {
+        let (mut me, start) = (Gifts::NEW, Instant::now());
+        let come = Offer { kind: OfferKind::Come, item: 0, amount: 0 };
+        let mut asked = |yes: bool, seconds: std::ops::Range<u64>| {
+            let mut asked = 0;
+            for ms in (seconds.start * 1_000..seconds.end * 1_000).step_by(100) {
+                let now = start + Duration::from_millis(ms);
+                me.hear(FRIEND, &ShareMsg::Offer { to: ME, id: 0, offer: come }, now);
+                asked += u32::from(me.answer(yes, now).is_some());
+                assert!(me.say(&[FRIEND], now).is_empty(), "nothing is answered to it");
+            }
+            assert_eq!(me.happened.drain(..).count(), asked as usize);
+            asked
+        };
+        assert_eq!(asked(false, 0..59), 1, "no, once and for a minute");
+        assert_eq!(asked(true, 61..70), 1);
+        assert_eq!(asked(false, 72..80), 1, "after a yes they may be called to another place soon");
+    }
+
+    #[test]
+    fn rounds_that_change_do_not_fill_the_messages() {
+        let mut me = Gifts::NEW;
+        for amount in 0..300 {
+            me.at_feet(Some((FRIEND, Thing { id: 4, item: 77, amount, ..Thing::default() })));
+        }
+        assert_eq!(me.happened, [Happened::AtFeet { weapon: 77 }]);
+        assert_eq!(me.feet.unwrap().2.amount, 299, "what is given is what is there now");
+        me.at_feet(Some((FRIEND, Thing { id: 5, item: 77, ..Thing::default() })));
+        assert_eq!(me.happened.len(), 2, "another one");
     }
 
     #[test]

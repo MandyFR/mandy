@@ -592,6 +592,8 @@ impl Made {
                 None if !near || !self.may_make(owner, now) => continue,
                 _ => {}
             }
+            // (What lies on the ground goes with the same limit as what is given.)
+            t.amount = t.amount.min(MOST_ROUNDS as u16);
             kept.push(Known { owner, kind, id: t.id, model: t.model, pos: t.pos, at: now });
             out.push(t);
         }
