@@ -2475,8 +2475,6 @@ static COOP_SHOT_LAST_CLIP_WEP: AtomicU64 = AtomicU64::new(0);
 
 static COOP_SHOT_LAST_CLIP_VAL: AtomicI32 = AtomicI32::new(-1);
 
-static COOP_LAST_LOCAL_SHOT_TICK: AtomicU64 = AtomicU64::new(0);
-
 static COOP_AMBIENT_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 
 static COOP_DIAG_BULLETS_FIRED: AtomicU32 = AtomicU32::new(0);
@@ -31409,6 +31407,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     if let Ok(mut dg) = COOP_DEFERRED_GUNSHOTS.lock() {
         dg.clear();
     }
+    forget_shots_waiting();
     COOP_LAST_LOCAL_ATTACK_MS.store(0, Ordering::Relaxed);
     COOP_LOCAL_FIRING_FLAG_PREV.store(false, Ordering::Relaxed);
     COOP_LOCAL_LAST_GUNSHOT_EMIT_TICK.store(0, Ordering::Relaxed);
@@ -31485,7 +31484,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     COOP_SHOT_LAST_NEXT_MS.store(0, Ordering::Relaxed);
     COOP_SHOT_LAST_CLIP_WEP.store(0, Ordering::Relaxed);
     COOP_SHOT_LAST_CLIP_VAL.store(-1, Ordering::Relaxed);
-    COOP_LAST_LOCAL_SHOT_TICK.store(0, Ordering::Relaxed);
+    LAST_ROUND_MS.store(0, Ordering::Relaxed);
     show_own_streets(base, rvas); // Leonida: what was out of sight of this game's own.
     if COOP_AMBIENT_SUPPRESSED.swap(false, Ordering::AcqRel) {
         let user_pd = f32::from_bits(PED_DENSITY_BITS.load(Ordering::Relaxed));
@@ -35541,6 +35540,21 @@ fn resolve_local_weapon_muzzle_world_pos(
 ) -> [f32; 3] {
     let within_reach = |p: [f32; 3]| -> bool {
         let d2 = (p[0] - fallback_pos[0]).powi(2)
+    weapon_muzzle_world_pos(base, rvas, ped, fallback_pos, fwd).unwrap_or([
+        fallback_pos[0] + fwd[0] * 0.65,
+        fallback_pos[1] + fwd[1] * 0.65,
+        fallback_pos[2] + 1.45,
+    ])
+}
+
+/// Leonida: the first two of those, for any character; `None` when it has neither.
+fn weapon_muzzle_world_pos(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    fallback_pos: [f32; 3],
+    fwd: [f32; 3],
+) -> Option<[f32; 3]> {
             + (p[1] - fallback_pos[1]).powi(2)
             + (p[2] - fallback_pos[2]).powi(2);
         d2.is_finite() && d2 <= 4.0 * 4.0
@@ -35555,21 +35569,17 @@ fn resolve_local_weapon_muzzle_world_pos(
             && let Some(mp) = resolve_entity_bone_world_pos(base, rvas, wep_obj, 0x7a79_63d8, 3.0)
             && within_reach(mp)
         {
-            return mp;
+            return Some(mp);
         }
     }
     for hand_bone in [0x81d2_d8beu32, 0xb35a_ba83u32] {
         if let Some(hp) = resolve_entity_bone_world_pos(base, rvas, ped, hand_bone, 3.0)
             && within_reach(hp)
         {
-            return [hp[0] + fwd[0] * 0.15, hp[1] + fwd[1] * 0.15, hp[2] + fwd[2] * 0.15];
+            return Some([hp[0] + fwd[0] * 0.15, hp[1] + fwd[1] * 0.15, hp[2] + fwd[2] * 0.15]);
         }
     }
-    [
-        fallback_pos[0] + fwd[0] * 0.65,
-        fallback_pos[1] + fwd[1] * 0.65,
-        fallback_pos[2] + 1.45,
-    ]
+    None
 }
 
 /// Applies zero-TLS seated vehicle drive-by aiming/shooting (`task_vehicle_shoot_at_coord` /
@@ -42371,16 +42381,22 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let firing_flag_now = native_shooting || (local_s25_cfg & (1u64 << 13)) != 0;
     let prev_firing_flag = COOP_LOCAL_FIRING_FLAG_PREV.swap(firing_flag_now, Ordering::Relaxed);
     let fire_state_edge = firing_flag_now && !prev_firing_flag;
-    let fired_now = fired_timer || clip_shot_edge || fire_state_edge;
-    if fired_now || native_shooting {
-        COOP_LAST_LOCAL_SHOT_TICK.store(tick, Ordering::Relaxed);
-    }
+    let inf_clip_cadence = firing_flag_now
+        && tick.saturating_sub(COOP_LOCAL_LAST_GUNSHOT_EMIT_TICK.load(Ordering::Relaxed)) >= 4;
+    // Leonida: a held trigger is not a round, where the weapon counts its own.
+    let fired_now = round_fired(
+        COOP_SHOT_LAST_CLIP_WEP.load(Ordering::Relaxed),
+        fired_timer || clip_shot_edge,
+        fire_state_edge || inf_clip_cadence,
+    );
     let now_mono_ms = hook_monotonic_ms();
+    if fired_now || native_shooting {
+        LAST_ROUND_MS.store(now_mono_ms, Ordering::Relaxed);
+    }
     if fired_now || firing_flag_now || is_melee || (local_reset_lo & 0x04) != 0 {
         COOP_LAST_LOCAL_ATTACK_MS.store(now_mono_ms, Ordering::Relaxed);
     }
-    let last_shot_tick = COOP_LAST_LOCAL_SHOT_TICK.load(Ordering::Relaxed);
-    let shot_hold_active = last_shot_tick != 0 && tick.saturating_sub(last_shot_tick) <= 8;
+    let shot_hold_active = still_said_to_fire(LAST_ROUND_MS.load(Ordering::Relaxed), now_mono_ms);
     let is_shooting = native_shooting || fired_now || shot_hold_active;
     let cam_pair = if aiming_now || is_shooting {
         cached_cam.or_else(|| {
@@ -42389,24 +42405,28 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     } else {
         None
     };
-    let aim_pos = read_local_aim_pos_v4(base, rvas, ped, pos, fwd, cam_pair);
+    // Leonida: what is under the sight, looked for from the muzzle on.
+    let muzzle = (aiming_now || is_shooting)
+        .then(|| resolve_local_weapon_muzzle_world_pos(base, rvas, ped, pos, fwd));
+    let sighted = muzzle
+        .zip(cam_pair)
+        .and_then(|(from, cam)| look_under_sight(base, rvas, ped, cur_veh, from, cam));
+    let aim_pos = sighted
+        .as_ref()
+        .map_or_else(|| read_local_aim_pos_v4(base, rvas, ped, pos, fwd, cam_pair), |s| s.aim);
     if is_shooting {
         action_flags |= crate::coop::ACT_FIRE;
     }
-    let inf_clip_cadence = firing_flag_now
-        && tick.saturating_sub(COOP_LOCAL_LAST_GUNSHOT_EMIT_TICK.load(Ordering::Relaxed)) >= 4;
-    if (fired_now || inf_clip_cadence)
+    if fired_now
+        && let Some(muzzle) = muzzle
         && !is_coop_explosive_or_projectile_weapon(base, rvas, weapon_hash)
     {
         COOP_LOCAL_LAST_GUNSHOT_EMIT_TICK.store(tick, Ordering::Relaxed);
-        let hit_end = cam_pair
-            .and_then(|(cp, cf)| worldprobe_raycast_camera(base, rvas, ped, cp, cf, 180.0))
-            .map(|(p, _)| p)
-            .filter(|p| p.iter().all(|c| c.is_finite()) && p[0].hypot(p[1]) > 0.5)
-            .unwrap_or(aim_pos);
-        let shot_start = resolve_local_weapon_muzzle_world_pos(base, rvas, ped, pos, fwd);
+        let hit_end = sighted.as_ref().map_or(aim_pos, |s| s.end);
         let shot_dmg = read_weapon_info_damage(base, rvas, weapon_hash);
-        let _ = crate::coop::report_local_gunshot(shot_start, hit_end, weapon_hash, shot_dmg);
+        if crate::coop::report_local_gunshot(muzzle, hit_end, weapon_hash, shot_dmg) {
+            SHOT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
     }
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
@@ -42416,6 +42436,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     if tick % 15 == 0 {
         let outfit_items = read_equipped_wardrobe_hashes_direct(base, rvas, ped);
         let live_oh = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+    log_shots(now_mono_ms);
             .map(|peid| read_active_ped_outfit_state(base, rvas, peid).1)
             .unwrap_or(0);
         let body_preset_raw = COOP_BODY_PRESET_IDX.load(Ordering::Relaxed);
@@ -46580,8 +46601,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
             // On-foot Stance (Stand / Crouch / Prone), Clean Ragdoll, Aim/Fire IK, Melee, Reload & Jump (`GH #101`)!
             let remote_rag = (peer.action_flags & crate::coop::ACT_RAGDOLL) != 0;
-            let remote_aim = (peer.action_flags & crate::coop::ACT_AIM) != 0;
-            let remote_fire = (peer.action_flags & crate::coop::ACT_FIRE) != 0;
+            // Leonida: it fires its player's rounds as they come, and none of its own.
+            let body_flags = flags_for_character(base, rvas, peer.action_flags, peer.weapon_hash);
+            let remote_aim = (body_flags & crate::coop::ACT_AIM) != 0;
+            let remote_fire = (body_flags & crate::coop::ACT_FIRE) != 0;
             let remote_melee = (peer.action_flags & crate::coop::ACT_MELEE) != 0;
             let remote_reload = (peer.action_flags & crate::coop::ACT_RELOAD) != 0;
             let (prev_aiming, aim_just_ended, melee_edge, melee_pulse, reload_edge) =
@@ -46629,6 +46652,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 None
             } else {
                 let floating = read_ped_swimming_active(base, rvas, p_ptr);
+                        let since = tick.saturating_sub(e.4);
                 place_on_a_deck(&peer, &decks, cur_p_pos, floating, late)
             };
             if let Some(d) = &deck {
@@ -46642,14 +46666,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         let fire_changed = e.5 != remote_fire;
                         let do_aim = !remote_rag
                             && (remote_aim || remote_fire)
-                            && should_refresh_remote_aim_task(
+                            && (should_refresh_remote_aim_task(
                                 cur_p_pos,
                                 e.3,
                                 peer.aim_pos,
-                                tick.saturating_sub(e.4),
+                                since,
                                 prev_aiming,
                                 fire_changed,
-                            );
+                            ) || aim_has_turned(cur_p_pos, e.3, peer.aim_pos, since, tick_dt_s, prev_aiming));
                         e.1 = peer.stance;
                         e.2 = remote_rag;
                         e.5 = !remote_rag && remote_fire;
@@ -46823,12 +46847,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 } else if !natural_exiting {
                     let swims = (peer.ext_action_flags & crate::coop::EXT_ACT_SWIM) != 0;
                     let (want_pos, want_vel, want_flags) = if let Some(d) = &deck {
-                        (d.pos, d.walk, d.flags)
+                        (d.pos, d.walk, flags_for_character(base, rvas, d.flags, peer.weapon_hash))
                     } else if late && !swims {
                         // Leonida: nothing heard for a while: they are not still going up.
-                        late_on_foot(cur_p_pos, peer.interp_pos, peer.action_flags)
+                        late_on_foot(cur_p_pos, peer.interp_pos, body_flags)
                     } else {
-                        (peer.interp_pos, peer.vel, peer.action_flags)
+                        (peer.interp_pos, peer.vel, body_flags)
                     };
                     // Frame-rate-independent animated walk/run/sprint + aim-while-moving (`#1608` #1) locomotion!
                     if let Some(d) = deck.as_ref().filter(|d| d.under_way) {
@@ -47033,6 +47057,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             live_anchors.push((peer.peer_id, lp));
         }
     }
+        forget_shots_waiting();
     if ff_enabled && !cutscene_paused {
         update_coop_pvp_ped_table(ped, &pvp_proxy_peds);
     } else {
@@ -47052,8 +47077,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             .try_lock()
             .map(|mut dg| dg.drain(..).collect())
             .unwrap_or_default();
-        for cmd in &actions.incoming_gunshots {
-            to_process.push((cmd.clone(), tick));
+        // Leonida: when their character is where they fired from.
+        for cmd in take_shots_due(&actions.incoming_gunshots) {
+            to_process.push((cmd, tick));
         }
         let mut next_deferred: Vec<(crate::coop::IncomingGunshotCmd, u64)> = Vec::new();
         for (cmd, queued_tick) in to_process {
@@ -47086,6 +47112,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 crate::coop::set_peer_synced_state(cmd.peer_id, p_ped, p_veh, p_vm, eq_h);
             }
             if shooter_ped > 0x10000
+            set_sure_shot(base, rvas, shooter_ped, !bullet_ff);
+            let (from, to) = line_of_remote_shot(base, rvas, shooter_ped, cmd.origin, cmd.target);
                 && cmd.weapon_hash != 0
                 && !is_non_bullet
                 && (is_ped_pending_weapon_equip(shooter_ped) || cur_applied_wep != cmd.weapon_hash)
@@ -47102,8 +47130,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 rvas,
                 shooter_ped,
                 ped,
-                cmd.origin,
-                cmd.target,
+                from,
+                to,
                 eff_wh,
                 cmd.damage,
                 bullet_ff,
@@ -57523,6 +57551,7 @@ fn invalidate_lock_cash_snapshot() {
 }
 
 include!("../leonida_tick.rs");
+include!("../leonida_shots.rs");
 include!("../leonida_updates.rs");
 include!("../leonida_share.rs");
 include!("../leonida_give_back.rs");

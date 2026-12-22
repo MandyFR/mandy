@@ -7515,6 +7515,17 @@ pub fn report_local_gunshot(
     send_raw_to_all_locked(&rt, &evt.encode())
 }
 
+/// Leonida: how far behind a player their character is drawn here, in ms.
+pub fn drawn_behind_ms(peer_id: u32) -> u32 {
+    let Ok(rt) = COOP_RUNTIME.try_lock() else {
+        return menyoo_mp_proto::DEFAULT_PLAYOUT_DELAY_MS;
+    };
+    rt.peers
+        .iter()
+        .find(|p| p.peer_id == peer_id)
+        .map_or(0, |p| p.ped_jitter.playout_delay_ms())
+}
+
 /// `v4.1.0` (`#1355`): Broadcasts a real 1:1 explosion (`EVT_EXPLOSION_EX = 15`) with built-in
 /// remote anti-echo guard (`5.0 m / 1.5 s`), local spatial dedup (`3.0 m / 500 ms`), and `<= 8 Hz`
 /// rate limiting so explosions NEVER feedback-loop across peers!
