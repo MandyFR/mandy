@@ -290,6 +290,24 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
     true
 }
 
+/// Gives back the copies still waiting for the drive, where memory runs out:
+/// a result not stored is decoded again the next run. The batch the writer
+/// has and the copies not handed over yet are not touched, and writing goes
+/// on. (Source: docs/credits.md.)
+#[cold]
+pub(super) fn release_queued() {
+    if let Some(store) = STORE.get() {
+        let n = drop_queued(store);
+        DROPPED.fetch_add(n as u64, Relaxed);
+    }
+}
+
+/// Empties `store`'s queue, its bytes freed behind the lock; how many went.
+fn drop_queued(store: &Store) -> usize {
+    let gone = std::mem::take(&mut *store.queue.lock().unwrap_or_else(|e| e.into_inner()));
+    gone.len()
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -2045,6 +2063,28 @@ mod tests {
         let late = make_entry(&file, 0x9000, vec![0xCD; 8192]);
         assert!(!enqueue_entry(&store, &writing, late));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn copies_waiting_for_the_drive_can_be_given_back_and_writing_goes_on() {
+        let dir = TempDir::new("give-back");
+        let store = Store::new(&dir.0, 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\stream.rpf");
+        let put = |i: u64| assert!(enqueue_entry(&store, &writing, make_entry(&file, i * 0x1000, vec![i as u8; 4096])));
+        put(1);
+        // One the writer has already.
+        let mut batch = Vec::new();
+        take_batch(&mut store.queue.lock().unwrap(), &mut batch);
+        put(2);
+        put(3);
+        assert_eq!(drop_queued(&store), 2);
+        assert_eq!(drop_queued(&store), 0);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].bytes.0, [1; 4096]);
+        put(4);
+        let queue = store.queue.lock().unwrap();
+        assert_eq!(queue.iter().map(|e| e.bytes.0[0]).collect::<Vec<_>>(), [4]);
     }
 
     #[test]

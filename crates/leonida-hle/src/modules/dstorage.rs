@@ -2112,10 +2112,19 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     read
 }
 
+/// Gives back the memory held to save work, where Windows has none left for
+/// a request: the copies waiting for the drive and the decoded results kept.
+/// Requests under way have bytes of their own.
+#[cold]
+fn release_caches() {
+    store::release_queued();
+    inflate_cache::release_decoded();
+}
+
 /// Fills `out` from `file` at `offset`; on an error, the bytes read before it.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), inflate_cache::release_decoded)
+    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_caches)
 }
 
 #[inline]
