@@ -265,10 +265,11 @@ const AMD: u32 = 0x1002;
 
 /// Whether a change of upscaler while the title runs waits for the next
 /// start on this card (`LEONIDA_UPSCALER_RESET_LATER`): `auto` (unset, the
-/// default) on AMD's cards, `1` on every card, `0` on none. On AMD a frame
-/// reset in play was followed by a lost device, or kept the old size's
-/// memory, in reports of other ports (docs/credits.md). Known once the host
-/// device is made; before it, `auto` is no.
+/// default) on AMD's cards and on 8 GB cards above 1080p ([`overflows`]), `1`
+/// on every card, `0` on none. On AMD a frame reset in play was followed by a
+/// lost device, or kept the old size's memory, in reports of other ports
+/// (docs/credits.md). Known once the host device, the card's first figures and
+/// the swap chain are there; before them, `auto` is no.
 fn reset_later() -> bool {
     static LATER: OnceLock<bool> = OnceLock::new();
     if let Some(&later) = LATER.get() {
@@ -280,30 +281,48 @@ fn reset_later() -> bool {
         return reset_later_for(
             std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(),
             None,
+            false,
         );
     };
+    let output = crate::host::output_size();
+    if output == 0 || crate::cardmem::figures().is_none() {
+        return reset_later_for(std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(), Some(vendor), false);
+    }
     *LATER.get_or_init(|| {
         let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
-        let later = reset_later_for(value.as_deref(), Some(vendor));
+        let overflows = overflows(crate::cardmem::tight_budget(), output);
+        let later = reset_later_for(value.as_deref(), Some(vendor), overflows);
         tracing::info!(
             later,
             vendor = format_args!("{vendor:#06x}"),
+            overflows,
             "upscaler: a change while the title runs waits for the next start (LEONIDA_UPSCALER_RESET_LATER)"
         );
         later
     })
 }
 
+/// Whether a change of the render size while the title runs takes the card far
+/// over its budget: `tight` (an 8 GB card's budget) with an `output` (`w << 32 |
+/// h`) above 1080p. The surfaces of both sizes are then on the card for a
+/// moment, and Windows leaves part of the new ones in the PC's memory for as
+/// long as they live: on an RTX 4070 Laptop 8 GB at 1440p most changes were
+/// followed by a minute or more at 0.2 to 0.8 frames a second, also in 2.1.4.
+/// Not measured at 1080p, whose surfaces are half the size.
+fn overflows(tight: bool, output: u64) -> bool {
+    tight && (output >> 32) * (output & 0xffff_ffff) > 1920 * 1080
+}
+
 /// [`reset_later`] for the value `value` of the variable on a card of
-/// vendor `vendor`.
-fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>) -> bool {
+/// vendor `vendor` where the change `overflows` or not.
+fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>, overflows: bool) -> bool {
     let said = value
         .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
         .unwrap_or_default();
     match said.as_str() {
         "1" | "on" | "true" | "yes" => true,
         "0" | "off" | "false" | "no" => false,
-        _ => vendor == Some(AMD),
+        _ => vendor == Some(AMD) || overflows,
     }
 }
 
@@ -3122,26 +3141,32 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod reset_later_tests {
-    use super::{AMD, reset_later_for};
+    use super::{AMD, overflows, reset_later_for};
     use std::ffi::OsStr;
 
     const NVIDIA: u32 = 0x10DE;
 
     #[test]
-    fn unset_waits_on_amd_alone() {
-        assert!(reset_later_for(None, Some(AMD)));
-        assert!(!reset_later_for(None, Some(NVIDIA)));
-        assert!(!reset_later_for(None, None));
-        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD)));
+    fn unset_waits_on_amd_and_where_both_sizes_overflow_the_card() {
+        assert!(reset_later_for(None, Some(AMD), false));
+        assert!(!reset_later_for(None, Some(NVIDIA), false));
+        assert!(!reset_later_for(None, None, false));
+        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD), false));
+        assert!(reset_later_for(None, Some(NVIDIA), true));
+        assert!(!reset_later_for(Some(OsStr::new("0")), Some(NVIDIA), true));
+        let size = |w: u64, h: u64| w << 32 | h;
+        assert!(overflows(true, size(2560, 1440)));
+        assert!(!overflows(true, size(1920, 1080)));
+        assert!(!overflows(false, size(3840, 2160)), "a card with room for both");
     }
 
     #[test]
     fn set_values_hold_on_every_card() {
         for on in ["1", "on", "TRUE", " yes "] {
-            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA)), "{on}");
+            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA), false), "{on}");
         }
         for off in ["0", "off", "False", " no "] {
-            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD)), "{off}");
+            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD), true), "{off}");
         }
     }
 }
