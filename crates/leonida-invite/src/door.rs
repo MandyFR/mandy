@@ -487,7 +487,8 @@ impl Door {
                         self.stranger(way, from, now_ms);
                     }
                 }
-                Way::Straight(_) if !ours && self.is_host(way, from) => {
+                // (By another number: the host draws one for each session.)
+                Way::Straight(_) if !ours && !self.hosts && self.host.0 == way => {
                     self.news.push(News::Refused(Why::Over));
                 }
                 // Somebody this host no longer knows: asked in turn, their answer says it all.

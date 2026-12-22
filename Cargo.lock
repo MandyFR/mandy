@@ -487,6 +487,9 @@ dependencies = [
 [[package]]
 name = "leonida-mp"
 version = "2.2.0"
+dependencies = [
+ "leonida-invite",
+]
 
 [[package]]
 name = "leonida-mp-relay"

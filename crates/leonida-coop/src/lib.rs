@@ -14,6 +14,8 @@ pub mod names;
 pub mod seating;
 pub mod share;
 pub mod trainer;
+/// The invitation of a session, and how it is shown (`leonida_door.rs`).
+pub use leonida_invite as invite;
 pub use menyoo_mp_proto::{Offer, OfferKind};
 mod shim;
 pub use shim::*;

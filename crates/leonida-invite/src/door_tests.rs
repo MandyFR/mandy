@@ -538,15 +538,16 @@ fn an_invitation_is_for_one_session() {
     net.run(2_000);
     // The host leaves and opens another session, at the same address.
     let again = Secret::parse("7777-7777").unwrap();
-    net.pcs[0].door = Door::host(again, &[], HOST).unwrap();
+    let next = HOST + 1;
+    (net.pcs[0].id, net.pcs[0].door) = (next, Door::host(again, &[], next).unwrap());
     let now = net.now_ms;
-    net.door(HOST).stranger(Way::Straight(addr(ANA)), ANA, now);
+    net.door(next).stranger(Way::Straight(addr(ANA)), ANA, now);
     net.run(100);
     assert_eq!(
         net.door(ANA).take_news().last(),
         Some(&News::Refused(Why::Over))
     );
-    assert_eq!(net.door(HOST).at(addr(ANA)), None);
+    assert_eq!(net.door(next).at(addr(ANA)), None);
     net.pcs.truncate(1);
     net.calls(ANA, secret());
     net.run(2_000);

@@ -1937,8 +1937,12 @@ struct CoopRuntime {
     loopback: Option<LoopbackHandle>,
     /// Leonida: what each player sent this second (`leonida_rx.rs`).
     rx_budgets: Vec<RxBudget>,
-    /// Leonida: the addresses that answered a direct host (`leonida_rx.rs`).
-    proven: Vec<ProvenAddr>,
+    /// Leonida: who showed the invitation, and the players there at the last update
+    /// (`leonida_door.rs`).
+    door: Option<Door>,
+    door_peers: Vec<u32>,
+    /// Leonida: where each player went (`leonida_rx.rs`).
+    moves: Vec<Moves>,
 }
 
 impl CoopRuntime {
@@ -2154,7 +2158,9 @@ impl CoopRuntime {
             rx_obj_reasm_chunks: Vec::new(),
             loopback: None,
             rx_budgets: Vec::new(),
-            proven: Vec::new(),
+            door: None,
+            door_peers: Vec::new(),
+            moves: Vec::new(),
         }
     }
 }
@@ -5335,6 +5341,7 @@ fn send_room_meta_locked(rt: &CoopRuntime, force_relay_forward: bool) {
             format!("{}'s Lobby", rt.player_name)
         };
     }
+    let name = name_at_relay(&name, rt.door.is_some());
     let msg = RelayMessage::SetRoomMeta {
         room_code: rt.room_code,
         peer_id: rt.local_peer_id,
@@ -7111,6 +7118,11 @@ pub fn status() -> CoopStatus {
 }
 
 fn send_udp_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
+    // Leonida: only to who showed the invitation (`leonida_door.rs`).
+    door_sends(rt, bytes, dst).unwrap_or_else(|| udp_out_locked(rt, bytes, dst))
+}
+
+fn udp_out_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
     match dst {
         SocketAddr::V4(v4) => {
             if let Some(ref s4) = rt.ipv4_socket {
@@ -7181,7 +7193,7 @@ fn send_raw_to_all_locked(rt: &CoopRuntime, bytes: &[u8]) -> bool {
                 single_relayed_peer_id = peer.peer_id;
             }
         }
-        let needs_relay = rt.peers.is_empty() || relayed_count > 0;
+        let needs_relay = rt.peers.is_empty() || relayed_count > 0 || door_waits(rt);
         if needs_relay {
             let target_peer_id = if direct_count > 0 && relayed_count == 1 {
                 single_relayed_peer_id
@@ -12428,7 +12440,8 @@ fn bind_dual_stack_udp(
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.peers.clear();
     rt.rx_budgets.clear();
-    rt.proven.clear();
+    set_door(rt, None);
+    rt.moves.clear();
     rt.seq = 0;
     rt.story_seq = 0;
     rt.party_seq = 0;
@@ -13498,6 +13511,7 @@ fn create_room_with_embedded(
 
     let (static_code_opt, pass_hash64) = configured_room_secret();
     let is_public_lobby = COOP_LOBBY_PUBLIC.load(Ordering::Relaxed);
+    let name_there = name_at_relay(&clean_name, host_has_door());
     let build_create_req = |lan_port: u16| -> Vec<u8> {
         if pass_hash64 != 0 {
             // `v4.2.6`: Private passworded lobbies use the deterministic static room code so friends
@@ -13510,7 +13524,7 @@ fn create_room_with_embedded(
             };
             RelayMessage::CreateRoomWithSecret {
                 peer_id: local_id,
-                host_name: clean_name.clone(),
+                host_name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
                 preferred_code,
@@ -13520,7 +13534,7 @@ fn create_room_with_embedded(
         } else {
             RelayMessage::CreateRoom {
                 peer_id: local_id,
-                host_name: clean_name.clone(),
+                host_name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
             }
@@ -13639,6 +13653,18 @@ fn create_room_with_embedded(
     let _ = sock.set_nonblocking(true);
     configure_coop_udp_socket(&sock);
     let local_port = sock.local_addr().map_or(0, |a| a.port());
+    // Leonida: no session without a door (`leonida_door.rs`).
+    let door = match door_of_host(&room_code.0, local_id) {
+        Ok(door) => door,
+        Err(msg) => {
+            if let Some(h) = embedded {
+                h.stop();
+            }
+            set_conn_status(msg.clone());
+            set_conn_error(Some(msg.clone()));
+            return Err(msg);
+        }
+    };
     if embedded.is_none() {
         push_recent_custom_relay(&norm_relay);
     }
@@ -13647,11 +13673,10 @@ fn create_room_with_embedded(
     let relay_str = resolved.to_string();
     let embedded_port = embedded.as_ref().map(|h| h.local_addr().port());
     let share_invite = embedded_port.map(|p| format_local_relay_share_invite(p, &code_str));
-    if let Some(ref invite) = share_invite {
-        let _ = copy_text_to_clipboard(invite);
-    } else {
-        let _ = copy_text_to_clipboard(&code_str);
-    }
+    let whole = |to: &str| {
+        door.as_ref().map_or_else(|| to.to_owned(), |d| leonida_invite::whole(to, d.secret()))
+    };
+    let _ = copy_text_to_clipboard(&whole(share_invite.as_deref().unwrap_or(&code_str)));
     let display_port = embedded_port.unwrap_or(local_port);
     let lan_v4_display = best_shareable_ipv4()
         .map(|ip| format!("{ip}:{display_port}"))
@@ -13707,6 +13732,7 @@ fn create_room_with_embedded(
         rt.host_addr = None;
         rt.remote_display = relay_str.clone();
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
         rt.room_pass_hash64 = pass_hash64;
         rt.local_public_addr = local_public_addr;
         rt.last_beacon_tx = Some(Instant::now());
@@ -13930,12 +13956,13 @@ fn join_room_by_code_with_secret(
         player_name.trim().chars().take(12).collect()
     };
 
+    let name_there = name_at_relay(&clean_name, held(&CARRIED).is_some());
     let build_join_req = |lan_port: u16| -> Vec<u8> {
         if pass_hash64 != 0 {
             RelayMessage::JoinRoomWithSecret {
                 room_code,
                 peer_id: local_id,
-                name: clean_name.clone(),
+                name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
                 pass_hash64,
@@ -13945,7 +13972,7 @@ fn join_room_by_code_with_secret(
             RelayMessage::JoinRoom {
                 room_code,
                 peer_id: local_id,
-                name: clean_name.clone(),
+                name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
             }
@@ -14146,6 +14173,10 @@ fn join_room_by_code_with_secret(
         COOP_ACTIVE_REGION.store(reg.as_u8(), Ordering::Release);
     }
 
+    // Leonida: with a whole invitation, nothing is said of this player before the host has proved
+    // it is the one who gave it (`leonida_door.rs`).
+    let door = door_of_guest(&room_code.0, local_id, Way::Relay(host_peer_id), host_peer_id);
+    let open = door.is_none();
     // Send immediate HELLO via relay + PunchSync + 3-path direct UDP NAT hole-punch probes!
     let now_ms = coop_now_ms();
     let local_nat = detected_nat_type();
@@ -14166,7 +14197,9 @@ fn join_room_by_code_with_secret(
         payload: hello.to_vec(),
     }
     .encode();
-    let _ = sock.send_to(&fwd, resolved);
+    if open {
+        let _ = sock.send_to(&fwd, resolved);
+    }
     let punch_sync = RelayMessage::PunchSync {
         room_code,
         nat_type: local_nat,
@@ -14177,7 +14210,9 @@ fn join_room_by_code_with_secret(
         tx_stamp_ms: now_ms as u32,
     }
     .encode();
-    let _ = sock.send_to(&punch_sync, resolved);
+    if open {
+        let _ = sock.send_to(&punch_sync, resolved);
+    }
     let mut seed_punch_targets: Vec<PendingPunchMeta> = Vec::new();
     for ep in &initial_peers {
         if ep.peer_id != local_id
@@ -14190,7 +14225,9 @@ fn join_room_by_code_with_secret(
                 None,
                 NAT_UNKNOWN,
             ) {
-                let _ = sock.send_to(&hello, target_sa);
+                if open {
+                    let _ = sock.send_to(&hello, target_sa);
+                }
             }
             seed_punch_targets.push(PendingPunchMeta {
                 peer_id: ep.peer_id,
@@ -14237,6 +14274,13 @@ fn join_room_by_code_with_secret(
         rt.host_addr = Some(resolved);
         rt.remote_display = format!("Room {code_str} ({relay_str})");
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
+        if let Some(door) = &mut rt.door {
+            for p in &initial_peers {
+                let ip = p.public_addr.to_peer_socket_addr();
+                door.is_there(p.peer_id, ip.map(|a| canonicalize_socket_addr(a).ip()), now_ms);
+            }
+        }
         rt.room_pass_hash64 = pass_hash64;
         rt.local_public_addr = local_public_addr;
         rt.punch_epoch = 1;
@@ -14251,7 +14295,7 @@ fn join_room_by_code_with_secret(
     clear_session_room_meta();
     COOP_HOST_FRIENDLY_FIRE.store(false, Ordering::Release);
     COOP_HOST_FAIR_PLAY.store(false, Ordering::Release);
-    if let Some((flags, max_players, name)) = initial_room_meta {
+    if let Some((flags, max_players, name)) = initial_room_meta.filter(|_| open) {
         apply_remote_room_meta(flags, max_players, &name);
     }
     COOP_RTT_MS.store(u32::MAX, Ordering::Relaxed);
@@ -14360,6 +14404,7 @@ fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), 
         player_name.trim().chars().take(12).collect()
     };
     let local_id = generate_peer_id();
+    let door = door_of_host(&[], local_id)?;
     {
         let beacon = encode_lan_beacon(local_id, actual_port, 0, &clean_name, v6_opt);
         broadcast_lan_beacon_v2(
@@ -14394,6 +14439,7 @@ fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), 
         rt.host_addr = None;
         rt.remote_display.clear();
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
         rt.last_beacon_tx = Some(Instant::now());
         clear_session_room_meta();
         set_host_default_lobby_name(&rt.player_name);
@@ -14454,7 +14500,11 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         platform: PlatformTag::PcWindows,
         ..CoopPacket::default()
     };
-    let _ = sock.send_to(&hello.encode(), resolved);
+    // Leonida: with a whole invitation the door speaks first (`leonida_door.rs`).
+    let door = door_of_guest(&[], local_id, Way::Straight(resolved), 0);
+    if door.is_none() {
+        let _ = sock.send_to(&hello.encode(), resolved);
+    }
     COOP_TX_PACKETS.store(1, Ordering::Relaxed);
     COOP_RX_PACKETS.store(0, Ordering::Relaxed);
 
@@ -14480,6 +14530,7 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         rt.host_addr = Some(resolved);
         rt.remote_display = remote_str.clone();
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
         rt.seq = 1;
         rt.pending_auto_tp_to_host = COOP_AUTO_TP_HOST.load(Ordering::Relaxed);
         // Leave `last_tx = None` so the very first tick immediately transmits a live `PKT_STATE`
@@ -15249,10 +15300,6 @@ pub fn leave_lobby() -> Vec<u64> {
     let mut to_despawn = Vec::new();
     let embedded_to_stop = {
         let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        let sock_v6 = rt.socket.take();
-        let sock_v4 = rt.ipv4_socket.take();
-        rt.beacon_tx_socket = None;
-        rt.beacon_tx_v6_socket = None;
         let bye = CoopPacket {
             kind: PKT_BYE,
             peer_id: rt.local_peer_id,
@@ -15262,6 +15309,13 @@ pub fn leave_lobby() -> Vec<u64> {
             ..CoopPacket::default()
         }
         .encode();
+        // Leonida: with a door, goodbye is only for who is in.
+        door_goodbye(&rt, &bye);
+        let door = rt.door.is_some();
+        let sock_v6 = rt.socket.take();
+        let sock_v4 = rt.ipv4_socket.take();
+        rt.beacon_tx_socket = None;
+        rt.beacon_tx_v6_socket = None;
         let send_any = |bytes: &[u8], target: SocketAddr| {
             let dst = canonicalize_socket_addr(target);
             match dst {
@@ -15299,7 +15353,9 @@ pub fn leave_lobby() -> Vec<u64> {
                 payload: bye.to_vec(),
             }
             .encode();
-            send_any(&fwd_bye, r_addr);
+            if !door {
+                send_any(&fwd_bye, r_addr);
+            }
             let leave = RelayMessage::LeaveRoom {
                 room_code: rt.room_code,
                 peer_id: rt.local_peer_id,
@@ -15307,10 +15363,10 @@ pub fn leave_lobby() -> Vec<u64> {
             .encode();
             send_any(&leave, r_addr);
         }
-        if let Some(host) = rt.host_addr {
+        if let Some(host) = rt.host_addr.filter(|_| !door) {
             send_any(&bye, host);
         }
-        for peer in &rt.peers {
+        for peer in rt.peers.iter().filter(|_| !door) {
             send_any(&bye, peer.addr);
         }
         for peer in rt.peers.drain(..) {
@@ -17104,7 +17160,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let mut relay_removed_peers: Vec<(u32, bool)> = Vec::new();
     let mut host_migrated: Option<(RoomCode, u32, u32)> = None;
     let mut direct_ping_replies: Vec<(SocketAddr, u32, u64)> = Vec::new();
-    let mut address_proofs: Vec<(SocketAddr, u32, u64)> = Vec::new();
+    let mut at_door: Vec<AtDoor> = Vec::new();
     let mut rejoined_room: Option<u32> = None;
     let mut need_late_join_bag_push = false;
     let mut late_join_party_targets: Vec<(u32, Option<SocketAddr>)> = Vec::new();
@@ -17152,6 +17208,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             match sock.recv_from(&mut buf) {
                 Ok((n, raw_src)) if n >= 8 => {
                     let src = canonicalize_socket_addr(raw_src);
+                    // Leonida: only from who showed the invitation (`leonida_door.rs`).
+                    if !door_lets_in(&rt, src, &buf[..n], &mut at_door) {
+                        continue;
+                    }
                     if buf[0..4] == RELAY_MAGIC && buf[4] == RELAY_PROTO_VER {
                         if let Some(rmsg) = RelayMessage::decode(&buf[..n]) {
                             let from_expected_ctrl =
@@ -17276,7 +17336,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     let sample = (now_ms as u32).wrapping_sub(tx_stamp_ms).min(9999);
                                     rtt_samples.push(sample);
                                 }
-                                RelayMessage::Ping { nonce, client_ms } => {
+                                // (Leonida: whoever may ask, not any address.)
+                                RelayMessage::Ping { nonce, client_ms }
+                                    if from_expected_ctrl
+                                        || rt.door.is_some()
+                                        || rt.mode == COOP_MODE_HOST =>
+                                {
                                     // Direct P2P RTT responder: echo Pong cleanly so direct LAN/IPv6
                                     // sessions measure genuine RTT without relay dependency!
                                     if direct_ping_replies.len() < 16 {
@@ -17286,14 +17351,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 RelayMessage::Pong { client_ms, .. } if from_expected_ctrl => {
                                     let sample = now_ms.saturating_sub(client_ms).min(9999) as u32;
                                     rtt_samples.push(sample);
-                                }
-                                // Leonida: an address answers what a direct host asked it.
-                                RelayMessage::Pong { nonce, client_ms }
-                                    if is_direct_host(&rt) =>
-                                {
-                                    if address_proofs.len() < 64 {
-                                        address_proofs.push((src, nonce, client_ms));
-                                    }
                                 }
                                 RelayMessage::PeerRemoved {
                                     peer_id, banned, ..
@@ -17375,6 +17432,25 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         }
         return actions;
     }
+    // Leonida: who may come in (`leonida_door.rs`).
+    let door = door_step(&mut rt, at_door, now_ms);
+    if let Some(why) = door.refused {
+        let embedded =
+            teardown_runtime_for_disconnect_locked(&mut rt, &mut actions, turned_away(why));
+        drop(rt);
+        if let Some(handle) = embedded {
+            handle.stop();
+        }
+        return actions;
+    }
+    for id in door.came {
+        need_late_join_bag_push = true;
+        need_immediate_state_tx = true;
+        need_punch_sync_broadcast = true;
+        if !late_join_party_targets.iter().any(|(pid, _)| *pid == id) {
+            late_join_party_targets.push((id, None));
+        }
+    }
     if let Some((meta_rc, meta_pid, flags, max_players, name)) = incoming_room_meta
         && rt.mode == COOP_MODE_CLIENT
         && (meta_rc == rt.room_code || rt.room_code.is_zero() || meta_rc.is_zero())
@@ -17402,9 +17478,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     for (ping_src, nonce, client_ms) in direct_ping_replies {
         let pong = RelayMessage::Pong { nonce, client_ms }.encode();
         let _ = send_udp_locked(&rt, &pong, ping_src);
-    }
-    for (src, nonce, client_ms) in address_proofs {
-        take_address_proof(&mut rt.proven, src, (nonce, client_ms), now_ms);
     }
     if let Some((mig_rc, new_host_id, prev_host_id)) = host_migrated
         && (mig_rc == rt.room_code || rt.room_code.is_zero() || mig_rc.is_zero())
@@ -17601,7 +17674,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 RelayMessage::JoinRoomWithSecret {
                                     room_code: rt.room_code,
                                     peer_id: rt.local_peer_id,
-                                    name: rt.player_name.clone(),
+                                    name: name_at_relay(&rt.player_name, rt.door.is_some()),
                                     platform: PlatformTag::PcWindows,
                                     local_lan_port: rt.bind_port,
                                     pass_hash64: rt.room_pass_hash64,
@@ -17611,7 +17684,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 RelayMessage::JoinRoom {
                                     room_code: rt.room_code,
                                     peer_id: rt.local_peer_id,
-                                    name: rt.player_name.clone(),
+                                    name: name_at_relay(&rt.player_name, rt.door.is_some()),
                                     platform: PlatformTag::PcWindows,
                                     local_lan_port: rt.bind_port,
                                 }
@@ -17722,18 +17795,16 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         COOP_RTT_MS.store(handshake_ms, Ordering::Relaxed);
     }
 
+    note_moves(&mut rt, now_ms);
     for (src, via_relay, rx_ext, packet) in recv_mycp {
         if !via_relay && rt.mode == COOP_MODE_HOST && rt.direct_banned_ips.contains(&src.ip()) {
             continue;
         }
         // Leonida: from whom, and how much (`leonida_rx.rs`).
-        if !via_relay && !direct_sender_ok(&rt, src, &packet, now_ms) {
-            if let Some(ask) = address_challenge(&rt, src, &packet, now_ms) {
-                let _ = send_udp_locked(&rt, &ask, src);
-            }
+        if !via_relay && !direct_sender_ok(&rt, src, &packet) {
             continue;
         }
-        if !blast_ok(&rt, &packet) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
+        if !blast_ok(&rt, &packet, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
             continue;
         }
         match packet {
@@ -21530,7 +21601,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     sent_any = true;
                 }
             }
-            if need_relay_tx
+            if (need_relay_tx || door_waits(&rt))
                 && let Some(r_addr) = rt.relay_addr
                 && !rt.room_code.is_zero()
             {
@@ -22287,6 +22358,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 }
 
 include!("../leonida_rx.rs");
+include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");
 include!("../leonida_share_net.rs");
