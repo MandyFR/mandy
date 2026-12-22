@@ -251,7 +251,7 @@ fn tier(device: &ID3D12Device) -> i32 {
         TIER.store(tier, Ordering::Relaxed);
         return tier;
     }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && leonida_core::switch::on("LEONIDA_RT_WHOLE") {
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && !only_structures_asked() && leonida_core::switch::on(RT_WHOLE) {
         tracing::info!(
             tier,
             "LEONIDA_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
@@ -276,6 +276,58 @@ fn tier(device: &ID3D12Device) -> i32 {
         );
     }
     tier
+}
+
+/// The switch that makes these buffers whole: all of them (`1`), or the title's structure memory alone
+/// ([`STRUCTURES`], [`structures_whole`]).
+const RT_WHOLE: &str = "LEONIDA_RT_WHOLE";
+const STRUCTURES: &str = "structures";
+
+/// Whether `LEONIDA_RT_WHOLE` asks for the structure memory alone.
+fn only_structures_asked() -> bool {
+    std::env::var(RT_WHOLE).is_ok_and(|v| asks_structures(&v))
+}
+
+fn asks_structures(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(STRUCTURES)
+}
+
+/// The least memory of its own an AMD card has for its structure memory to be made whole by default: a card of 16 GB.
+const WHOLE_FROM: u64 = 14 << 30;
+
+/// Whether the title's structure memory is made whole while the other classes stay reserved:
+/// `LEONIDA_RT_WHOLE=structures` on any card; unset, on an AMD card on Windows (`radeon`) with `memory` bytes of its
+/// own from [`WHOLE_FROM`] on.
+///
+/// On an RX 7600 under Windows 10 another port lost the card (`0x887A0006`) at the world's first frames in 70 to 75 %
+/// of its starts into a house with this memory reserved, and kept it in 6 of 6 with it whole, where the positions'
+/// pool or the geometry whole changed nothing; no chunk had been unmapped by then. A later build of that port lost it
+/// again with every buffer whole: it makes the loss rarer, it does not end it. What it costs, measured here: the title
+/// asks for 516 MB of it and builds in 100 to 149 MB, so about 0.4 GB more of the card's memory. An 8 to 12 GB card
+/// would take that from its textures, so there it is only done when asked. It also saves the 5 to 15 mappings a frame
+/// this memory otherwise takes. The structures are the same.
+// Adapted: see docs/credits.md.
+fn structures_whole_for(asked: Option<&str>, radeon: bool, memory: u64) -> bool {
+    match asked.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(asked) => asks_structures(asked),
+        None => radeon && memory >= WHOLE_FROM,
+    }
+}
+
+/// [`structures_whole_for`] on this run and card, said once where it is so.
+fn structures_whole(host: &crate::host::Host) -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| {
+        let asked = std::env::var(RT_WHOLE).ok();
+        let whole = structures_whole_for(asked.as_deref(), crate::radeon::on_windows().is_some(), host.adapter_memory());
+        if whole {
+            tracing::info!(
+                "ray tracing's structure memory is made whole, not mapped where it is used (LEONIDA_RT_WHOLE=structures; \
+                 by default on an AMD card of 16 GB or more, LEONIDA_RT_WHOLE=0: reserved)"
+            );
+        }
+        whole
+    })
 }
 
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
@@ -317,6 +369,9 @@ impl Sparse {
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+            return None;
+        }
+        if class == Class::Structures && structures_whole(host) {
             return None;
         }
         let width = round_up_to_chunk(size, chunk)?;
@@ -698,6 +753,33 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+}
+
+#[cfg(test)]
+mod whole_tests {
+    use super::{WHOLE_FROM, structures_whole_for as whole};
+
+    const GB16: u64 = 16_368 << 20;
+    const GB12: u64 = 12_272 << 20;
+
+    #[test]
+    fn a_radeon_of_16_gb_or_more_has_its_structure_memory_whole_and_no_other_card() {
+        assert!(whole(None, true, GB16));
+        assert!(!whole(None, true, GB12) && !whole(None, true, 8_176 << 20) && !whole(None, true, 0));
+        assert!(!whole(None, false, GB16), "an NVIDIA or Intel card, or Wine: reserved, as before");
+        assert!(!whole(None, false, 24 << 30));
+        assert!(whole(None, true, WHOLE_FROM) && !whole(None, true, WHOLE_FROM - 1));
+    }
+
+    #[test]
+    fn the_switch_goes_before_the_card() {
+        assert!(whole(Some("structures"), false, 0) && whole(Some(" Structures "), true, 0));
+        // Off; and on, which makes every class whole by the tier (`tier`), as it did.
+        for value in ["0", "off", "1", "on"] {
+            assert!(!whole(Some(value), true, GB16), "{value}");
+        }
+        assert!(whole(Some(""), true, GB16), "empty is unset");
     }
 }
 

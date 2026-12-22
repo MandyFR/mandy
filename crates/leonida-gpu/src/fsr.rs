@@ -370,7 +370,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     };
     memory("right before the upscaler's FidelityFX context is made");
     let mut result = ffx::ERROR;
-    for pick in ffx::attempts(&offered, None) {
+    for pick in ffx::attempts(&offered, ffx::asked_version(&offered, "LEONIDA_FSR_VERSION")) {
         let mut over = ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: pick.unwrap_or(0) };
         let mut after: *mut Header = if pick.is_some() { &mut over.header } else { std::ptr::null_mut() };
         if version.is_some() {

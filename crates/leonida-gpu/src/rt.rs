@@ -110,6 +110,9 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 mod compact;
+pub(crate) mod gathers;
+mod hold;
+mod nothing;
 
 pub(crate) mod opt;
 
@@ -167,9 +170,11 @@ struct Ready {
     /// [`FLOATS`], made only with [`sanitize_float`].
     floats: Option<Pass>,
     /// The empty top level (built and run before anything could bind it),
-    /// and its cached GPU virtual address.
+    /// and its cached GPU virtual address; and the bottom level its one
+    /// instance names, where it has one ([`nothing`]), held for as long.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    _far: Option<ID3D12Resource>,
     /// The sites' counters (`leonida_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here in diagnostics builds only
     /// ([`make_counts`]), plus its cached GPU address.
@@ -260,7 +265,10 @@ fn make_ready() -> Option<Ready> {
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (counts, data) = make_counts(host)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    let empty = make_empty(host, &device)?;
+    let (empty, far) = match nothing::make(host, &device, nothing::far_wanted()) {
+        Some((top, far)) => (top, Some(far)),
+        None => (make_empty(host, &device)?, None),
+    };
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -271,6 +279,7 @@ fn make_ready() -> Option<Ready> {
         floats,
         empty,
         empty_gpu,
+        _far: far,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -1664,6 +1673,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    if hold::held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
@@ -2740,7 +2753,7 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || hold::held() {
         count(hash, P_DROPPED);
         return false;
     }

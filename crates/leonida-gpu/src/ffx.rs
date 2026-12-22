@@ -113,6 +113,32 @@ pub(crate) fn attempts(offered: &[(u64, String)], asked: Option<u64>) -> Vec<Opt
     order
 }
 
+/// The provider the variable `variable` asks for, of those `offered`, for [`attempts`]: the first whose version is its
+/// value or starts with it by whole parts (`3.1` is `3.1.6`, not `3.10.0`). None where it is unset, or names none
+/// offered (said): the runtime's own pick then.
+pub(crate) fn asked_version(offered: &[(u64, String)], variable: &str) -> Option<u64> {
+    if offered.is_empty() {
+        // DittoSR's one provider is not picked.
+        return None;
+    }
+    let asked = std::env::var(variable).ok().filter(|v| !v.trim().is_empty())?;
+    let found = version_of(offered, &asked);
+    match found {
+        Some((_, name)) => tracing::info!("FidelityFX: version {name} is asked for ({variable}={asked})"),
+        None => {
+            let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+            tracing::warn!("FidelityFX: {variable}={asked} names none of the versions offered ({})", names.join(", "));
+        }
+    }
+    found.map(|(id, _)| *id)
+}
+
+fn version_of<'a>(offered: &'a [(u64, String)], asked: &str) -> Option<&'a (u64, String)> {
+    let asked = asked.trim();
+    let is = |name: &str| name.strip_prefix(asked).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    offered.iter().find(|(_, name)| !asked.is_empty() && is(name))
+}
+
 /// `FfxApiResourceDescription`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -539,7 +565,19 @@ fn load(library: Library) -> Result<String, String> {
 
 #[cfg(test)]
 mod attempts_tests {
-    use super::{STATE_COMPUTE_READ, STATE_UNORDERED_ACCESS, attempts, legacy_state};
+    use super::{STATE_COMPUTE_READ, STATE_UNORDERED_ACCESS, attempts, legacy_state, version_of};
+
+    #[test]
+    fn a_version_is_asked_for_by_its_first_parts() {
+        let offered = vec![(9, "4.1.0".to_owned()), (7, "3.10.0".to_owned()), (6, "3.1.6".to_owned()), (4, "3.1.4".to_owned())];
+        let id = |asked| version_of(&offered, asked).map(|(id, _)| *id);
+        assert_eq!(id("3.1"), Some(6), "the first of them, the newest");
+        assert_eq!(id(" 3.1.4 "), Some(4));
+        assert_eq!(id("4"), Some(9));
+        for none in ["", " ", "5", "3.1.", "1", "4.1.0.1"] {
+            assert_eq!(id(none), None, "{none:?}");
+        }
+    }
 
     #[test]
     fn attempts_fall_back_from_the_default_or_asked_to_3x_providers() {
