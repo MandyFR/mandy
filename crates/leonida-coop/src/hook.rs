@@ -23620,8 +23620,14 @@ fn arm_teleport_fall_shield_ms(base: u64, rvas: &RvaTable, ped: u64, duration_ms
     if ped <= 0x10000 || duration_ms == 0 {
         return;
     }
+    // Leonida: on another character still, it is lifted there first (`leonida_settle.rs`).
+    let number = entity_number(rvas, ped);
     let already_shielding_this_ped = TELEPORT_FALL_SHIELD_UNTIL_US.load(Ordering::Acquire) != 0
-        && TELEPORT_FALL_SHIELD_PED.load(Ordering::Relaxed) == ped;
+        && TELEPORT_FALL_SHIELD_PED.load(Ordering::Relaxed) == ped
+        && TELEPORT_FALL_SHIELD_NUMBER.load(Ordering::Relaxed) == number;
+    if !already_shielding_this_ped {
+        lift_teleport_shield(base, rvas);
+    }
     let mut existing_mask = 0u32;
     if rvas.fn_get_or_create_damage_proof_comp != 0 && rvas.fn_set_damage_proof_comp_flag != 0 {
         let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
@@ -23652,6 +23658,7 @@ fn arm_teleport_fall_shield_ms(base: u64, rvas: &RvaTable, ped: u64, duration_ms
     let until_us = now_us.saturating_add(dur_us);
     let hard_cap_us = now_us.saturating_add(TELEPORT_FALL_SHIELD_HARD_CAP_US_SPAN.max(dur_us));
     TELEPORT_FALL_SHIELD_PED.store(ped, Ordering::Relaxed);
+    TELEPORT_FALL_SHIELD_NUMBER.store(number, Ordering::Relaxed);
     TELEPORT_FALL_SHIELD_HARD_CAP_US.store(hard_cap_us, Ordering::Relaxed);
     TELEPORT_FALL_SHIELD_UNTIL_US.store(until_us, Ordering::Release);
 }
@@ -57429,3 +57436,6 @@ include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
 include!("../leonida_deck.rs");
+include!("../leonida_settle.rs");
+#[cfg(test)]
+include!("../leonida_fake_title.rs");

@@ -30,6 +30,7 @@ pub fn leonida_needs_tick() -> bool {
         || crate::creation::busy()
         || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire)
         || share_waits()
+        || settle_waits()
 }
 
 /// The next character the session's queue has the title make, for the application's drain (one per
@@ -95,7 +96,7 @@ pub fn leonida_tick() {
         }
         HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
-    if batch.is_empty() && !has_coop && !shares {
+    if batch.is_empty() && !has_coop && !shares && !settle_waits() {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     }
@@ -107,6 +108,7 @@ pub fn leonida_tick() {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     };
+    step_settle(base, &rvas, hook_monotonic_us());
     let was_in_story = crate::guard::story();
     if crate::coop::leonida_session_step() {
         leonida_forget_story(base, &rvas);
