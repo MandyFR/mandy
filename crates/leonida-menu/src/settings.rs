@@ -11,7 +11,7 @@
 
 use crate::font::{Atlas, Face};
 use crate::i18n::{Lang, tr_in};
-use crate::style::{Canvas, Rect, Rgba, Type, baseline, fit, wrap_at_most};
+use crate::style::{Canvas, Rect, Rgba, Type, baseline, fit, mix, wrap_at_most};
 
 /// Leonida: the F1 menu's colours, the launcher's own values (`tokens.css`); its whites with an alpha are kept so, laid
 /// over the panel as the launcher lays them. The F3 panel keeps [`crate::style::colour`].
@@ -396,7 +396,6 @@ pub mod size {
     pub const R_CARD: f32 = 8.0;
     pub const R_CONTROL: f32 = 6.0;
     pub const R_KNOB: f32 = 4.0;
-    pub const R_PILLS: f32 = 7.0;
     pub const R_PILL: f32 = 5.0;
     pub const R_BUTTON: f32 = 5.0;
     /// `--topbar-h`.
@@ -746,10 +745,10 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     let (left, right) = (PAD_X * s, w - PAD_X * s);
     let pad_keys = view.device == Device::Pad;
 
-    // The bar on top: the wordmark, the pages, the way out.
+    // The bar on top: the logo, the pages, the way out.
     let header = (HEADER * s).round();
-    let mark_h = 18.0 * s;
-    let brand = crate::mark::paint_tall(&mut c, left, (header - mark_h) / 2.0, mark_h, ink::TEXT);
+    let logo_h = 34.0 * s;
+    let brand = crate::mark::paint_logo(&mut c, left, (header - logo_h) / 2.0, logo_h);
     let close_key = if pad_keys { "B" } else { "Esc" };
     let words = view.way_out.as_deref().unwrap_or_else(|| f.tr("Close"));
     let cap = keycap_width(&f, s, close_key);
@@ -915,8 +914,23 @@ pub fn strip(widths: &[f32], page: usize, room: f32) -> (usize, f32) {
     (first, -widths[..first].iter().sum::<f32>())
 }
 
-/// The pages across `(left, right)` in a band `height` high, as the launcher's pills (`Filters.svelte`): one track, the
-/// page shown a cream pill. Too many to fit: the strip scrolls to the page shown.
+/// The launcher's gradient (`--stops` of its Sunset theme), `t` from 0 to 1 across what it paints.
+fn sunset(t: f32) -> Rgba {
+    const STOPS: [(f32, Rgba); 5] = [
+        (0.0, [0x0a, 0x6e, 0xd7, 255]),
+        (0.27, [0x8b, 0x54, 0xca, 255]),
+        (0.55, [0xe2, 0x36, 0xaa, 255]),
+        (0.73, [0xf9, 0x48, 0x8c, 255]),
+        (1.0, [0xfc, 0x72, 0x4f, 255]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    let after = STOPS.iter().position(|&(at, _)| t <= at).unwrap_or(STOPS.len() - 1).max(1);
+    let ((from, a), (to, b)) = (STOPS[after - 1], STOPS[after]);
+    mix(a, b, (t - from) / (to - from))
+}
+
+/// The pages across `(left, right)` in a band `height` high, as the launcher's pages (`TopBar.svelte`): the one shown
+/// in full ink over a line in the logo's colours. Too many to fit: the strip scrolls to the page shown.
 fn paint_tabs(
     c: &mut Canvas,
     f: &Fonts,
@@ -938,30 +952,21 @@ fn paint_tabs(
     let pill_h = 28.0 * s;
     let top = (height - pill_h) / 2.0;
     let mut x = from + shift;
-    let mut end = from;
     let mut boxes = Vec::new();
     for (i, wide) in widths.iter().enumerate() {
         let b = Rect::new(x, top, *wide, pill_h);
         x += wide;
         // Off the strip: no box for the mouse.
-        let shown = i >= first && b.x1 <= to + 0.5;
-        if shown {
-            end = b.x1;
-        }
-        boxes.push(shown.then_some(b));
+        boxes.push((i >= first && b.x1 <= to + 0.5).then_some(b));
     }
-    let around = 3.0 * s;
-    let track = Rect { x0: from - around, y0: top - around, x1: end + around, y1: top + pill_h + around };
-    c.round_rect(track, size::R_PILLS * s, ink::TRACK);
     for (i, (name, b)) in view.pages.iter().zip(&boxes).enumerate() {
         let Some(b) = b else { continue };
         let on = i == view.page;
         if on {
-            c.round_rect(Rect { x0: b.x0 + s, x1: b.x1 - s, ..*b }, size::R_PILL * s, ink::CREAM);
+            let line = Rect::new(b.x0 + pad, b.y1 + s, b.w() - 2.0 * pad, (3.0 * s).round().max(2.0)).snapped();
+            c.shape(line, line.h() / 2.0, (line.y0, line.y1), |x| sunset((x as f32 + 0.5 - line.x0) / line.w().max(1.0)));
         }
-        let ink = if on {
-            ink::INK
-        } else if view.hover == Some(Spot::Tab(i)) {
+        let ink = if on || view.hover == Some(Spot::Tab(i)) {
             ink::TEXT
         } else {
             ink::MUTED
