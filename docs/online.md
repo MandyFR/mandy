@@ -43,9 +43,8 @@ Chosen before hosting, in *Create a session*:
 
 - **Mode**: *Free roam* (the default at every start of the game): together in the host's world, each with their own
   missions. *Story for 2* and *Story for 4*: **the host plays their missions**, a guest takes the partner's place and
-  the others go along. Both are dimmed, and the help of that row says "soon", until `STORY_READY` in `crates/leonida-hle/src/online.rs` is true: it needs
-  the host's cars and people, whose sharing still stops a guest's title. `LEONIDA_ONLINE_STORY=1` opens it for tests
-  (on every PC of the session) and shares them for that session.
+  the others go along. `LEONIDA_ONLINE_STORY=0` takes it away: it can be neither hosted nor joined on that PC, whose
+  player stays in free roam beside a host who plays it.
 - **Players**: 2 to 8, the host included (`players` in `online.ini`). `PLAYERS_MOST` is the limit; the engine
   and its relays take 16. A story has its own number.
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in

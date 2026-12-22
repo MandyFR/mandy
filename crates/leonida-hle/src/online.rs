@@ -17,7 +17,7 @@
 //! What other players cannot do to this one's game: `leonida_coop::guard`.
 //!
 //! A session is free roam or the host's story ([`Mode`]); a guest says yes to a story twice, by
-//! joining and once told that it is one ([`accept_story`]). The story waits for [`STORY_READY`].
+//! joining and once told that it is one ([`accept_story`]).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -212,18 +212,14 @@ fn folder(settings: &Path) -> PathBuf {
     settings.with_file_name("online")
 }
 
-/// Whether missions may be played together. Not yet: they come with the host's traffic, which
-/// stops a guest's title (`LEONIDA_ONLINE_TRAFFIC`). `LEONIDA_ONLINE_STORY=1` opens them for our
-/// own tests.
-pub const STORY_READY: bool = false;
-
+/// Whether missions may be played together: unless `LEONIDA_ONLINE_STORY=0`.
 pub fn story_open() -> bool {
     static OPEN: OnceLock<bool> = OnceLock::new();
     *OPEN.get_or_init(|| story_open_with(std::env::var("LEONIDA_ONLINE_STORY").ok().as_deref()))
 }
 
 fn story_open_with(value: Option<&str>) -> bool {
-    STORY_READY || value.map(str::trim) == Some("1")
+    enabled_with(value)
 }
 
 /// What a session is for.
@@ -994,8 +990,8 @@ mod tests {
     }
 
     #[test]
-    fn the_story_is_closed_but_for_our_own_tests() {
-        assert!(!story_open_with(None) && !story_open_with(Some("0")) && story_open_with(Some("1")));
+    fn the_story_is_open_unless_it_is_turned_off() {
+        assert!(story_open_with(None) && !story_open_with(Some("0")) && story_open_with(Some("1")));
         let rules = |mode, players| Rules { mode, players, shoot: true }.for_engine();
         let story = rules(Mode::Story(2), 8).story;
         assert_eq!(story, story_open().then_some(2), "closed, it is hosted as free roam");
