@@ -473,8 +473,10 @@ pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     // Leonida: a word wider than the line (Chinese has no spaces) is broken between its characters.
+    // (Not at a no-break space: French sets one inside its quotes and before a colon.)
     let words = text
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{202f}'))
+        .filter(|word| !word.is_empty())
         .flat_map(|word| pieces(atlas, word, width));
     for word in words {
         let candidate = if line.is_empty() {
@@ -497,6 +499,15 @@ pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_does_not_end_at_a_no_break_space() {
+        let mut fonts = Type::new(Box::new(crate::font::Dots));
+        let [atlas] = fonts.atlases([(Face::Body, 12)]);
+        let width = atlas.measure("use \u{ab} Not") as f32;
+        assert_eq!(wrap(atlas, "use \u{ab} Not", width), ["use \u{ab} Not"]);
+        assert_eq!(wrap(atlas, "use  \u{ab}\u{a0}Nothing", width), ["use", "\u{ab}\u{a0}Nothing"]);
+    }
 
     #[test]
     fn a_word_wider_than_the_line_is_broken_between_its_characters() {

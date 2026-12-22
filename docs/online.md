@@ -6,37 +6,51 @@ weapons and vehicles, and share the host's time and weather (not its traffic: `L
 
 ## Starting
 
-Be in the game's world, open F1 and go to Online.
+Be in the game's world, open F1 and go to Online. The tab is three short pages; Esc (or B) goes back from the second.
 
-- **Host with a code**: a short code (`K7M-9P2`) is made and copied; friends choose Join and type it.
-- **Host directly**: friends join your address. On the same network the one shown is enough; over the internet they
-  need your public address and UDP port 7788 open on your router (`port = ...` in `online.ini`, beside
-  `settings.ini`, for another).
-- **Join**: type or paste (Ctrl+V) a code, `CODE:password`, an address or an invite.
-- **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with
-  a code asks your router to open a UDP port for the session.
+- **Play with friends**: your name, *Join a friend* and *Create a session*.
+  - *Join a friend*: type or paste (Ctrl+V) a code, `CODE:password`, an address or an invite. One you copied is there
+    already.
+  - *Create a session* opens the second page.
+- **Create a session**: the mode, how many players, whether they may shoot each other, then *Create the session*: a
+  short code (`K7M-9P2`) is made and copied; friends choose *Join a friend* and type it.
+- **In the session**: over the page, how many you are, the mode, the code and who is there. Below, *Copy the invite*,
+  the chat (press Enter, type), the race and the shooting (the host's; a guest sees them while there is one), and
+  *Leave the session*.
 
-Until you are in a session the tab says it plainly: nothing is encrypted, the other players and Menyoo's servers see
-your IP address and your name, so play only with people you know.
+Until you are in a session the first page says it plainly: nothing is encrypted, the other players and the servers used
+see your IP address, so play only with people you know.
 
-In a session the tab has the invite to copy, the chat (press Enter, type), the rules, the race, the players and
-Leave.
+**More options**, closed until you open it (Enter, a click or the right arrow), has what is seldom needed:
+
+- On *Create a session*:
+  - **Share everything**, on: cars and things from the F4 menu, teleporting, wanted stars, radio, games and effects
+    pass from one player to another. Turn it off to play with strangers (`share = 0` in `online.ini`, beside
+    `settings.ini`).
+  - **Host directly**: friends join your address, without a code. On the same network the one shown is enough; over the
+    internet they need your public address and UDP port 7788 open on your router (`port = ...` in `online.ini` for
+    another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in.
+  - **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with a
+    code asks your router to open a UDP port for the session.
+- In a session: **Do not get hit**, **Share everything**, and what is shown in game.
+
+F puts the whole tab back to its defaults, folded rows included; your name stays, and so does *Do not get hit*.
 
 ## What a session is for
 
-Chosen before hosting, in "Host a session":
+Chosen before hosting, in *Create a session*:
 
-- **Game mode**: *Free roam* (the default at every start of the game): together in the host's world, each with their own
+- **Mode**: *Free roam* (the default at every start of the game): together in the host's world, each with their own
   missions. *Story for 2* and *Story for 4*: **the host plays their missions**, a guest takes the partner's place and
-  the others go along. Both are dimmed, with "soon" under them, until `STORY_READY` in `crates/leonida-hle/src/online.rs` is true: it needs
+  the others go along. Both are dimmed, and the help of that row says "soon", until `STORY_READY` in `crates/leonida-hle/src/online.rs` is true: it needs
   the host's cars and people, whose sharing still stops a guest's title. `LEONIDA_ONLINE_STORY=1` opens it for tests
   (on every PC of the session) and shares them for that session.
-- **Most players**: 2 to 8, the host included (`players` in `online.ini`). `PLAYERS_MOST` is the limit; the engine
+- **Players**: 2 to 8, the host included (`players` in `online.ini`). `PLAYERS_MOST` is the limit; the engine
   and its relays take 16. A story has its own number.
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
-  the tab and are told when it changes.
+  the tab while it is on and are told when it changes.
 
-In a session, everybody has **Do not get hit** (the engine's passive mode: this player neither hurts nor is hurt by the
+In a session, everybody has **Do not get hit** in *More options* (the engine's passive mode: this player neither hurts nor is hurt by the
 others, until the session ends). It does not depend on the story, and neither does the race.
 
 **The race.** The host places a point on the game's map, at least 50 m away, and starts: 3, 2, 1, then the way to the
@@ -48,7 +62,9 @@ only has no display of it.
 **Joining a story** takes two yeses. The host's PC says that it is one with the first packets of a session, and a guest
 waits at the door until the mode is known: for up to 2.5 s with a host whose game shares missions in every mode, as
 Menyoo's does. If it is a story the guest is shown nothing of the host's world and nothing of theirs changes until they
-choose *Join: Story for 2* (Enter twice, with the text beside it). A host too old to say a mode is free roam.
+answer *Yes* to the tab's one question, *Play Story for 2 with the host?*. An arrow only lights an answer, Enter or a
+click takes it, and nothing is taken in the first 0.7 s. *No* leaves the session, or, when the story comes in the middle
+of a free roam session, stays in free roam. A host too old to say a mode is free roam.
 
 ## In game
 
@@ -61,7 +77,7 @@ choose *Join: Story for 2* (Enter twice, with the text beside it). A host too ol
 - **Y** writes to everyone without opening F1 (`online_chat` in F1 > Keys): Enter sends, Esc cancels, and the game gets
   none of what you type.
 
-The three can be turned off in the tab, under "Shown in game" (`names`, `card` and `messages` in `online.ini`, `0` for
+The three can be turned off in a session, in *More options* (`names`, `card` and `messages` in `online.ini`, `0` for
 off). No name shows over the pause menu or the map.
 
 ## What it touches

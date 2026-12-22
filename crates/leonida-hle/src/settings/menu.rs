@@ -465,6 +465,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     // The numbers of the card "Right now", fresh about twice a second while the menu shows.
     if s.menu.open && s.menu.live_due.is_none_or(|due| now >= due) {
         s.menu.live_due = Some(now + LIVE_EVERY);
+        super::online::follow(s);
         show(s);
     }
     // The settings import's file dialog ran on a thread of its own: take its
@@ -617,6 +618,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, now));
             s.menu.look.hover = None;
             s.menu.mouse.clear();
+            super::online::follow(s);
             show(s);
         }
         return true;
@@ -658,8 +660,6 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
-    } else if super::online::changed(s, now) {
-        show(s);
     }
     true
 }
