@@ -3110,10 +3110,8 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             Vec::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
+            // What stays is not moved to a new list: most submissions find nothing due.
+            let done: Vec<_> = retired.extract_if(.., |(at, _)| *at <= finished).collect();
             if !done.is_empty() {
                 RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
             }
@@ -3126,10 +3124,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
+        let done: Vec<ReleaseEntry> = retired.extract_if(.., |(at, ..)| *at <= finished).collect();
         if !done.is_empty() {
             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
         }
@@ -14283,7 +14278,7 @@ impl Host {
                     let run = runs.iter().find(|r| Some(r.list.address()) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(notes) = at_once(&r.notes) else { return Vec::new() };
                         history
                             .iter()
                             .enumerate()
@@ -14298,7 +14293,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = at_once(&r.pipelines).map(|p| p.clone()).unwrap_or_default();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -16825,6 +16820,16 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
         .collect()
 }
 
+/// What `held` guards, or nothing when another thread has it: the report of a lost device waits for
+/// no thread, which may be stopped, or be the one that reports.
+fn at_once<T>(held: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match held.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Says `flights` (oldest first, the order they land in; each host queue
 /// runs its own in that order): their numbers, then each one's lists in
 /// the order they run, each with its
@@ -16846,7 +16851,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = at_once(&list.pipelines).map(|p| p.clone()).unwrap_or_default();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
@@ -21161,15 +21166,26 @@ impl Host {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
 /// Whether `hwnd` still names a window (`IsWindow`).
 fn window_alive(hwnd: HWND) -> bool {
     // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+/// Whether a window of this style and size may be the title's: not a mod's or an overlay's (a tool window, one that
+/// takes no focus or lets the mouse through), nor a tiny one.
+fn may_be_the_titles(ex_style: u32, width: i32, height: i32) -> bool {
+    ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 == 0 && width >= 320 && height >= 200
+}
+
+/// A visible top-level window of this process: the one the title made, if it made one. A mod's may be in front of it:
+/// the first that may be the title's ([`may_be_the_titles`]) is taken, and any other only where there is none.
 fn title_window() -> Option<HWND> {
+    #[derive(Default)]
+    struct Found {
+        titles: Option<HWND>,
+        any: Option<HWND>,
+    }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -21178,16 +21194,23 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let found = &mut *(found.0 as *mut Found);
+                found.any.get_or_insert(hwnd);
+                let mut at = windows::Win32::Foundation::RECT::default();
+                let sized = GetWindowRect(hwnd, &mut at).is_ok();
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if sized && may_be_the_titles(ex_style, at.right - at.left, at.bottom - at.top) {
+                    found.titles = Some(hwnd);
+                    return false.into();
+                }
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    found.titles.or(found.any)
 }
 
 /// Gives up the caller's reference to `object`; the references left, as
@@ -22410,8 +22433,8 @@ fn is_borderless(windowed: Option<&Windowed>, hwnd: usize) -> bool {
     windowed.is_some_and(|w| w.hwnd == hwnd)
 }
 
-/// What decides whether a borderless window stays a pixel short of its
-/// monitor ([`Borderless::stays_short`]).
+/// What decides whether a borderless window stays a line off its
+/// monitor's size ([`Borderless::stays_short`]).
 #[derive(Clone, Copy)]
 struct Borderless {
     /// `LEONIDA_BORDERLESS_EXACT`: always cover the whole monitor.
@@ -22424,15 +22447,22 @@ struct Borderless {
 }
 
 impl Borderless {
-    /// Whether the window stays a pixel short of its monitor (and topmost)
+    /// Whether the window stays a line off its monitor's size (and topmost)
     /// so that DWM keeps it in Composed Flip. Never under Wine: there is no
     /// DWM, and winex11 marks a window full-screen
     /// (`_NET_WM_STATE_FULLSCREEN`) only if it covers its whole monitor; a
-    /// window a pixel short of it is not, and without a frame it is also
+    /// window of another size is not, and without a frame it is also
     /// fixed in size, which window managers float.
     fn stays_short(self) -> bool {
         !self.exact && !self.wine && self.composed
     }
+}
+
+/// The borderless window's height on a monitor of `monitor` lines: all of it, or a line more
+/// where it must stay off the monitor's size (`off`, [`Borderless::stays_short`]).
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn borderless_height(monitor: i32, off: bool) -> i32 {
+    if off { monitor.saturating_add(1) } else { monitor }
 }
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
@@ -22472,11 +22502,11 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
-        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+        // Only one line off the monitor's height when the swap chain exceeds the monitor's
         // dimensions (or opted in via LEONIDA_NO_TEARING=1 / LEONIDA_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LEONIDA_BORDERLESS_EXACT=1.
-        // Never under Wine, where the trim stops the window counting as full-screen
+        // Never under Wine, where another size stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         let env_on = |name: &str| {
             std::env::var(name)
@@ -22492,14 +22522,11 @@ fn switch_borderless(hwnd: HWND) {
             wine: on_wine(),
         }
         .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
-        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
+        let borderless_h = borderless_height(m.bottom - m.top, short);
+        // A window a line off its monitor's size stays in DWM Composed Flip. A line taller, not
+        // shorter: a line short, the taskbar's last line showed below it and took clicks.
+        // HWND_TOPMOST while active keeps the taskbar under it (cleared on WM_ACTIVATE
+        // WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
@@ -22821,6 +22848,33 @@ mod borderless_tests {
             wine,
         }
         .stays_short()
+    }
+
+    #[test]
+    fn an_off_size_window_still_covers_its_monitor() {
+        assert_eq!(super::borderless_height(1080, false), 1080);
+        assert_eq!(super::borderless_height(1080, true), 1081);
+    }
+
+    #[test]
+    fn a_mod_s_window_is_not_taken_for_the_title_s() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+        assert!(super::may_be_the_titles(0, 2560, 1440));
+        assert!(super::may_be_the_titles((WS_EX_APPWINDOW | WS_EX_TOPMOST).0, 320, 200));
+        for style in [WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT] {
+            assert!(!super::may_be_the_titles((style | WS_EX_TOPMOST).0, 2560, 1440));
+        }
+        assert!(!super::may_be_the_titles(0, 160, 28));
+    }
+
+    #[test]
+    fn a_lost_device_s_report_waits_for_no_thread() {
+        let held = std::sync::Mutex::new(vec![1]);
+        assert_eq!(super::at_once(&held).map(|v| v.clone()), Some(vec![1]));
+        let _other = held.lock().unwrap();
+        assert!(super::at_once(&held).is_none());
     }
 
     #[test]
