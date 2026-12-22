@@ -884,6 +884,15 @@ fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
     (at + 19).checked_add_signed(rel as isize)
 }
 
+/// The weather type asked for here and not let go since, -1 for none.
+static WEATHER_HELD: AtomicI32 = AtomicI32::new(-1);
+
+/// The weather type held because it was asked for here: it stays until it is let go here
+/// (`weather/schedule.rs`).
+pub fn weather_held() -> Option<i32> {
+    Some(WEATHER_HELD.load(Ordering::Acquire)).filter(|&index| index >= 0)
+}
+
 /// The names the menu's weather choices are looked up by in the title's table of weather types (which holds
 /// the hashes of its types' names, loaded from the title's data), in the order of the menu's list. The names
 /// are the 33 of the title's 167 types whose names are known: their hashes, looked up in the title's table, match
@@ -1576,6 +1585,7 @@ impl Game {
                 let force: unsafe extern "win64" fn(u32, u32) =
                     // SAFETY: the address of the title's function, found by its pattern.
                     unsafe { std::mem::transmute(force) };
+                WEATHER_HELD.store(index as i32, Ordering::Release);
                 // SAFETY: the title's own function, with a type index below its count and no flag.
                 unsafe { force(index, 0) };
                 let after = self.weather().map(|w| (w.prev, w.next, w.forced as i32));
@@ -1596,6 +1606,7 @@ impl Game {
                 let clear: unsafe extern "win64" fn() =
                     // SAFETY: the address of the title's function, found by its pattern.
                     unsafe { std::mem::transmute(clear) };
+                WEATHER_HELD.store(-1, Ordering::Release);
                 // SAFETY: the title's own function, which takes nothing.
                 unsafe { clear() };
                 Ok("weather runs again".into())

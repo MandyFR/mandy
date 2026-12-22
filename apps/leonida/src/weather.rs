@@ -2,11 +2,14 @@
 //! the title's own update of it and on the same thread, so that nothing of the title's reads it
 //! meanwhile (`leonida_game::hooks::Weather`).
 //!
-//! - [`rain`]: rain falls in free roam (`LEONIDA_RAIN_FIX`).
+//! - [`rain`]: rain falls in free roam (`LEONIDA_RAIN_FIX`);
+//! - [`schedule`]: the season's weather goes on after a script has changed it
+//!   (`LEONIDA_WEATHER_FIX`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod rain;
+mod schedule;
 
 /// The title's update as it was.
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
@@ -15,7 +18,9 @@ static UPDATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn updated() {
     // SAFETY: the detour stored the function before the first call could come here.
     let update: extern "system" fn() = unsafe { std::mem::transmute(UPDATE.load(Ordering::Acquire)) };
+    schedule::before_update();
     update();
+    schedule::after_update();
     // SAFETY: the title's weather thread, right after its update.
     unsafe { rain::after_update() };
 }
@@ -23,21 +28,36 @@ extern "system" fn updated() {
 /// Hooks the weather's update of the image at `base`, if there is a table for its build and a
 /// switch that wants it. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    let rain = leonida_core::switch::on_by_default("LEONIDA_RAIN_FIX");
-    if !rain {
-        tracing::info!("rain: left as the title makes it (LEONIDA_RAIN_FIX=0)");
+    let on = |name: &str, what: &str| {
+        let on = leonida_core::switch::on_by_default(name);
+        if !on {
+            tracing::info!("weather: {what} left as the title has it ({name}=0)");
+        }
+        on
+    };
+    let (rain, schedule) = (on("LEONIDA_RAIN_FIX", "the rain"), on("LEONIDA_WEATHER_FIX", "the schedule"));
+    if !rain && !schedule {
         return;
     }
     let Some(table) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
-        tracing::warn!("weather: none known for this build, left as the title makes it");
+        tracing::warn!("weather: none known for this build, left as the title has it");
         return;
     };
-    rain::prepare(&table, base);
+    if schedule {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`; no title code runs yet.
+        match unsafe { schedule::install(&table, base) } {
+            Ok(()) => tracing::info!("hook: the weather's schedule goes on after a script's change (LEONIDA_WEATHER_FIX=0 leaves it)"),
+            Err(e) => tracing::warn!("hook: the weather's schedule: {e}; a script's weather may stay for good"),
+        }
+    }
+    if rain {
+        rain::prepare(&table, base);
+    }
     let f = &table.update;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by the call; the
-    // replacement has the function's signature and no title code runs yet.
+    // SAFETY: as above, its entry compared by the call; the replacement has the function's signature.
     match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, updated as *const () as usize, &UPDATE) } {
-        Ok(()) => tracing::info!("hook: the weather's update at title+{:#x} (rain falls in free roam; LEONIDA_RAIN_FIX=0 leaves it)", f.rva),
+        Ok(()) if rain => tracing::info!("hook: the weather's update at title+{:#x} (rain falls in free roam; LEONIDA_RAIN_FIX=0 leaves it)", f.rva),
+        Ok(()) => tracing::info!("hook: the weather's update at title+{:#x}", f.rva),
         Err(e) => tracing::warn!("hook: the weather's update at title+{:#x} not placed: {e}; it may not rain in free roam", f.rva),
     }
 }

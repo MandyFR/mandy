@@ -1530,6 +1530,87 @@ pub struct Weather {
     pub update: Function,
     pub state: WeatherState,
     pub rain: RainPlaces,
+    pub schedule: WeatherSchedule,
+}
+
+/// The title's schedule of its weather, and what scripts put in its place (`apps/leonida`
+/// `weather/schedule.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherSchedule {
+    /// One step of a change of weather over time: `(may it end: u8) -> whether it is at its end: u8`.
+    pub timed_step: Function,
+    /// What lets a held weather go: no argument.
+    pub let_go: Function,
+    /// Where a weather is in the season's days: `(type, *days away, *part of a day away) -> found: u8`.
+    pub look_up: Function,
+    /// The schedule goes on from a weather: `(type, whether another may come if it is not found: u8)`.
+    pub hand_over: Function,
+    /// What the weather is in some hours: `(hours: f32, *what)`.
+    pub ahead: Function,
+    /// The day before one: `(*[set, season, day]) -> the day's record`.
+    pub day_before: Function,
+    /// Reads the clock and the season from a save: `(*save) -> u64`.
+    pub loaded: Function,
+    /// Where a script's change over time is started: held whatever the script said (`mov r8b, 1`),
+    /// for what it said (`mov r8b, bl`).
+    pub timed: Load,
+    pub calls: WeatherCalls,
+    /// The type a change over time goes to (i32, -1 for none), how long it is and what is left of it
+    /// (f32, ms), and whether it is held at its end (u8).
+    pub over: usize,
+    pub over_length: usize,
+    pub over_left: usize,
+    pub over_held: usize,
+    /// The way back to the schedule is under way (u8), the weather is stopped as it is (u8), and the
+    /// two types a script mixes itself (i32, -1 for none).
+    pub returning: usize,
+    pub stopped: usize,
+    pub mixed: [usize; 2],
+    /// Until when the schedule waits (i32, seconds since 1970; 0 for no wait), and what it was moved
+    /// by: days (i32) and a part of one (f32).
+    pub wait_until: usize,
+    pub moved_days: usize,
+    pub moved_time: usize,
+    /// The clock's date (eight i32) and the last frame's length (f32, s).
+    pub clock: usize,
+    pub frame_time: usize,
+    /// The sets of seasons and the days: pointer and count (u16).
+    pub sets: usize,
+    pub sets_count: usize,
+    pub days: usize,
+    pub days_count: usize,
+    /// The season there is: its set and its place in it (u32 each).
+    pub set: usize,
+    pub season: usize,
+    /// The title's locks of its scripts and of its weather.
+    pub script_lock: usize,
+    pub weather_lock: usize,
+    /// The table of what the story has reached: its size (u32) and its pointer.
+    pub story_slots: usize,
+    pub story_table: usize,
+    /// What the story has reached by its name's hash, and the set and the season that go with it, the
+    /// last one first.
+    pub story: [(u32, u32, u32); 5],
+}
+
+/// Functions of the title's the schedule's hooks call, as offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    /// Takes and gives back a lock: `(*lock)`.
+    pub lock: usize,
+    pub unlock: usize,
+    /// Whether the story has reached a point: `(hash) -> u8`.
+    pub story_has: usize,
+    /// `(hash of the set's name, hash of the season's)`, under the weather's lock.
+    pub set_season: usize,
+    /// Lets the held weather go at once: no argument.
+    pub clear: usize,
+    /// `(*date, 1970) -> i32`.
+    pub seconds_since: usize,
+    pub days_since: usize,
+    /// `(*date, how many)`.
+    pub add_days: usize,
+    pub add_seconds: usize,
 }
 
 /// Offsets in the image of what the title keeps of its weather.
@@ -2167,6 +2248,70 @@ const HOOKS: &[Hooks] = &[Hooks {
             level: 0xAB4_6204,
             camera: 0xA02_D000,
             camera_dry: 2,
+        },
+        schedule: WeatherSchedule {
+            // push r14; push rsi; push rdi; push rbx.
+            timed_step: Function { rva: 0x237_1B40, entry: Code::new(5, 0x46f5_a6ae_9142_c3da), rip_relative: &[] },
+            // mov ecx, [the held type].
+            let_go: Function { rva: 0x3EB_8510, entry: Code::new(6, 0x1164_aa11_deeb_93f9), rip_relative: &[2] },
+            // push r15; push r14; push r13.
+            look_up: Function { rva: 0x237_0A60, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
+            // push rsi; push rdi; push rbx; sub rsp, 40h.
+            hand_over: Function { rva: 0x237_0C10, entry: Code::new(7, 0xe38b_d9e4_3fe7_9752), rip_relative: &[] },
+            // sub rsp, 38h; mov r8, rdx.
+            ahead: Function { rva: 0x237_0E40, entry: Code::new(7, 0xc0f6_a314_7206_096a), rip_relative: &[] },
+            // mov edx, [rcx]; mov rax, [the sets].
+            day_before: Function { rva: 0x237_0F00, entry: Code::new(9, 0x9c8d_cd4c_f3ff_166f), rip_relative: &[5] },
+            // push rsi; sub rsp, 20h.
+            loaded: Function { rva: 0x288_0D50, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
+            // mov ecx, eax; mov r8b, 1; call.
+            timed: Load {
+                rva: 0x3E9_513F,
+                old: Code::new(10, 0x2be4_9258_626e_4308),
+                at: 2,
+                to: &[0x41, 0x88, 0xD8],
+                new: Code::new(10, 0xe29e_d42f_7fda_9701),
+            },
+            calls: WeatherCalls {
+                lock: 0x000_4B40,
+                unlock: 0x4D9_DAB0,
+                story_has: 0x00F_CE80,
+                set_season: 0x237_0890,
+                clear: 0x237_0E70,
+                seconds_since: 0x535_1DC0,
+                days_since: 0x535_1DF0,
+                add_days: 0x51A_D0A0,
+                add_seconds: 0x51A_CFB0,
+            },
+            over: 0xAB4_61B0,
+            over_length: 0xAB4_61B4,
+            over_left: 0xAB4_61B8,
+            over_held: 0xAB4_61C5,
+            returning: 0xAB4_61C6,
+            stopped: 0xAB4_61D0,
+            mixed: [0xAB4_61E8, 0xAB4_61EC],
+            wait_until: 0xAB4_61C8,
+            moved_days: 0xAB4_6140,
+            moved_time: 0xAB4_6144,
+            clock: 0xAB5_CDC0,
+            frame_time: 0xABB_EF4C,
+            sets: 0xAB4_6538,
+            sets_count: 0xAB4_6540,
+            days: 0xAB4_6528,
+            days_count: 0xAB4_6530,
+            set: 0xAB4_6548,
+            season: 0xAB4_654C,
+            script_lock: 0xAAD_44E0,
+            weather_lock: 0xAB4_5E60,
+            story_slots: 0x9DF_7A28,
+            story_table: 0x9DF_7A30,
+            story: [
+                (0x9817_5B29, 3, 0),
+                (0x47B0_3A5C, 2, 0),
+                (0x35C1_167E, 1, 1),
+                (0x63F7_F2EB, 1, 0),
+                (0x0161_2DBB, 0, 1),
+            ],
         },
     }),
     // `cmp byte [flag], 0; je; mov cl, [flag]; ...; jmp +5`, 35 bytes to where its other way begins.
@@ -2812,7 +2957,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 205);
+        assert_eq!(all.len(), 213);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
