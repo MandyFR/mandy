@@ -745,6 +745,68 @@ pub fn copy(text: &str) -> bool {
     coop::copy_text_to_clipboard(text)
 }
 
+/// The session's characters (the other players', the passers-by) are made one per update by the application, with
+/// the title's own asynchronous creation, from the queue the engine fills (`leonida_coop::creation`). The
+/// application asks for the next one here at each update of the title, after the session's step, and tells how it went.
+pub mod creation {
+    pub use leonida_coop::creation::Order;
+
+    use super::{attached, hook};
+
+    /// The next character to make, the players' first; at most one in an update.
+    pub fn next() -> Option<Order> {
+        if !attached() {
+            return None;
+        }
+        hook::leonida_creation_next()
+    }
+
+    /// The title took the asking for the character of `key`, with this id.
+    pub fn asked(key: u64, id: i32) {
+        leonida_coop::creation::asked(key, id);
+    }
+
+    /// The title's queue is full for now: the order waits for the next update.
+    pub fn requeue(key: u64) {
+        leonida_coop::creation::requeue(key);
+    }
+
+    /// The title cannot make it: the order is left alone for a while.
+    pub fn refuse(key: u64) {
+        leonida_coop::creation::refuse(key);
+    }
+
+    /// The title made what was asked as `id`.
+    pub fn made(id: i32, entity: usize) {
+        leonida_coop::creation::made(id, entity as u64);
+    }
+
+    /// The title gave up what was asked as `id`.
+    pub fn ended(id: i32) {
+        leonida_coop::creation::ended(id);
+    }
+
+    /// Whether a character is waiting to be made, or being made. Lock-free.
+    pub fn waiting() -> bool {
+        attached() && leonida_coop::creation::busy()
+    }
+
+    /// Whether an order waits for its turn to be asked of the title. Lock-free.
+    pub fn queued() -> bool {
+        attached() && leonida_coop::creation::queued()
+    }
+
+    /// Whether nothing was asked of the title in this update yet, by the session or the NPC page.
+    pub fn slot_free(frame: u64) -> bool {
+        leonida_coop::creation::BUDGET.free(frame)
+    }
+
+    /// Something was asked of the title in this update.
+    pub fn claim_slot(frame: u64) {
+        leonida_coop::creation::BUDGET.claim(frame);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

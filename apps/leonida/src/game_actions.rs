@@ -2337,6 +2337,8 @@ impl Game {
             || !spawn_settling(called, frame, self.spawned_places_once().and_then(|at| read_u32(at.id)))
         {
             leonida_hle::online::step();
+            // SAFETY: forwarded from this function's contract.
+            unsafe { peds::coop_step(self, frame) };
         }
         let sync = CLOCK_SYNC.load(Ordering::Relaxed);
         let wanted = if sync { Some(local_time()) } else { clock_held() };
