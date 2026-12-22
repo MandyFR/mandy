@@ -1,22 +1,23 @@
 //! A vehicle spawned from the vehicle pages (F4, `spawn.v.*`) is stood ahead of the player, facing the player's way
 //! and settled on the ground, once the title has made it: the title's own spawn puts it beside the player, at
-//! whatever height and heading it takes (in the air, when the player is in a vehicle). Boats, trains and airliners
-//! keep the place the title gave them ([`leonida_menu::vehicles::room`]).
+//! whatever height and heading it takes. Spawned from the vehicle the menu gave before, with "Spawn inside", it takes
+//! that one's place, heading and speed. Boats, trains and airliners keep the place the title gave them
+//! ([`leonida_menu::vehicles::room`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::effects::SET_VEHICLE_FORWARD_SPEED;
-use super::{Game, SET_ENTITY_COORDS, SPAWNED, log};
+use super::{GET_ENTITY_COORDS, Game, SET_ENTITY_COORDS, SPAWNED, log};
 
 const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
 const GET_ENTITY_FORWARD_VECTOR: u64 = 0xA44F_6468_DBED_263F;
 const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
 const SET_VEHICLE_ON_GROUND_PROPERLY: u64 = 0xFE1F_80AD_8D9C_CCDA;
 const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
-/// GET_ENTITY_HEIGHT_ABOVE_GROUND (Entity, BOOL) -> float: for the log.
-const GET_ENTITY_HEIGHT_ABOVE_GROUND: u64 = 0x5F70_9C16_F2C4_A451;
+/// GET_MODEL_DIMENSIONS (Hash, Vector3* minimum, Vector3* maximum).
+const GET_MODEL_DIMENSIONS: u64 = 0x2FAB_5818_2347_222A;
 
 /// A spawn that gives no vehicle in this long is given up (the model may stream in first).
 const GIVE_UP: Duration = Duration::from_secs(30);
@@ -34,20 +35,48 @@ static WANTED_HERE: AtomicBool = AtomicBool::new(false);
 /// How far ahead of the player the vehicle asked is stood, in metres; `None`: left where the title puts it.
 static ROOM: Mutex<Option<f32>> = Mutex::new(None);
 
-/// A vehicle stood that the title did not say it settled on the ground: asked again for some updates.
-static SETTLING: Mutex<Option<Settling>> = Mutex::new(None);
+/// A vehicle just stood, its height read for some updates: the log says whether it stayed where it was put.
+static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
-#[derive(Clone, Copy)]
-struct Settling {
+struct Watch {
     car: [u64; 2],
-    /// The speed it goes on at, in metres a second.
-    speed: f32,
-    /// Updates left to ask in.
-    left: u32,
+    heights: Vec<f32>,
 }
 
-/// How many updates the title is asked again to settle a vehicle: its wheels can come some updates after it.
-const SETTLES: u32 = 10;
+/// How many updates the height of a vehicle just stood is read for.
+const WATCHED: usize = 12;
+
+/// Where the vehicle the player was in stood when the title's spawn was called, which takes away the one spawned
+/// before: the new one takes its place. The player's own place is their seat, to one side of it (each spawn moved
+/// the vehicle 40 cm, cpt13), and they fall while there is no vehicle.
+static LEFT: Mutex<Option<Left>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug)]
+struct Left {
+    at: [f32; 3],
+    heading: f32,
+    ahead: [f32; 2],
+    /// Its speed, in metres a second; 0 when slow.
+    speed: f32,
+    when: Instant,
+}
+
+/// How long the place of the vehicle left is good for, and how far from it the player may be by then, in metres.
+const LEFT_LASTS: Duration = Duration::from_secs(4);
+const LEFT_NEAR: f32 = 12.0;
+
+/// Slower than this, in metres a second, a vehicle's speed is not given to the one after it (it may be backing up).
+const SLOW: f32 = 5.0;
+
+impl Left {
+    /// Where it would be `after` it was left, going on at its speed, when the player at `here` is still about there.
+    fn place(&self, after: Duration, here: [f32; 3]) -> Option<[f32; 3]> {
+        let on = self.speed * after.as_secs_f32();
+        let at = [self.at[0] + self.ahead[0] * on, self.at[1] + self.ahead[1] * on, self.at[2]];
+        let far = ((at[0] - here[0]).powi(2) + (at[1] - here[1]).powi(2)).sqrt();
+        (after < LEFT_LASTS && far < LEFT_NEAR + on).then_some(at)
+    }
+}
 
 /// The model key of the vehicle the menu asked for: a spawn of another model that makes nothing (a script's) does
 /// not end this placing.
@@ -62,7 +91,7 @@ pub(super) fn place_next(room: Option<f32>, key: u64) {
     MADE.store(false, Ordering::Release);
     PLACE_KEY.store(key, Ordering::Relaxed);
     *ROOM.lock().unwrap_or_else(|e| e.into_inner()) = room;
-    *SETTLING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
     {
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         if !spawned.wanted {
@@ -98,7 +127,7 @@ fn done() {
 
 /// Whether the title's thread has a spawned vehicle to stand this frame.
 pub(super) fn waits() -> bool {
-    PLACE.try_lock().is_ok_and(|p| p.is_some()) || SETTLING.try_lock().is_ok_and(|s| s.is_some())
+    PLACE.try_lock().is_ok_and(|p| p.is_some()) || WATCH.try_lock().is_ok_and(|w| w.is_some())
 }
 
 /// A vector a native gave: three floats packed in two slots (x and y in the first, z in the second), or one float
@@ -115,17 +144,15 @@ fn float(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
 
-/// The player's heading as the title gives it (written back as read, in the title's own unit) and the way ahead.
+/// An entity's heading as the title gives it (written back as read, in the title's own unit) and the way ahead.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn facing(game: &Game) -> Option<(f32, [f32; 2])> {
-    // SAFETY: forwarded from this function's contract.
-    let [p0, p1] = unsafe { game.player_ref() }.ok()?;
-    // SAFETY: as above; each takes the ped's two slots.
-    let ahead = vector(unsafe { game.native(GET_ENTITY_FORWARD_VECTOR, &[p0, p1]) }.ok()?)?;
+unsafe fn facing(game: &Game, [e0, e1]: [u64; 2]) -> Option<(f32, [f32; 2])> {
+    // SAFETY: forwarded from this function's contract; each takes the entity's two slots.
+    let ahead = vector(unsafe { game.native(GET_ENTITY_FORWARD_VECTOR, &[e0, e1]) }.ok()?)?;
     // SAFETY: as above.
-    let heading = f32::from_bits(unsafe { game.native(GET_ENTITY_HEADING, &[p0, p1]) }.ok()?[0] as u32);
+    let heading = f32::from_bits(unsafe { game.native(GET_ENTITY_HEADING, &[e0, e1]) }.ok()?[0] as u32);
     let flat = (ahead[0] * ahead[0] + ahead[1] * ahead[1]).sqrt();
     if !(heading.is_finite() && flat > 0.1) {
         return None;
@@ -168,48 +195,141 @@ fn offset(room: f32, theirs: Option<f32>, inside: bool) -> f32 {
     }
 }
 
-/// How high above the player's place it is let down from: the ground may rise on the way there.
-fn lift(off: f32) -> f32 {
-    0.5 + off * 0.1
+/// Where the ground is for a vehicle stood near a place at height `z`, `found` being the ground read under it: `None`
+/// when it is not known, or so far down that the player is in the air, or on something the title does not count.
+fn floor(z: f32, found: Option<f32>) -> Option<f32> {
+    found.filter(|ground| (-FALL..=ABOVE + 1.0).contains(&(ground - z)))
 }
 
-/// Has the title settle a vehicle on the ground and gives it its speed; whether the title says it settled it.
+/// Ground further down than this is not where the vehicle goes, in metres.
+const FALL: f32 = 8.0;
+/// How high above a place its ground is looked for from, in metres.
+const ABOVE: f32 = 1.5;
+
+/// How much higher a vehicle is to be put for its wheels to be at `asked`: nothing when the title's own native did it
+/// (it puts the bottom of the model at the height asked, so its middle, `middle`, reads higher), else the height of
+/// its middle, from the lowest point of its model.
+fn raise(asked: f32, middle: f32, lowest: Option<f32>) -> f32 {
+    if (middle - asked).abs() < 0.1 { lowest.map_or(0.6, |low| -low).clamp(0.1, 6.0) } else { 0.0 }
+}
+
+/// An entity's place in the world.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn settle(game: &Game, car: [u64; 2], speed: f32) -> Result<bool, String> {
-    // SAFETY: forwarded from this function's contract; each takes the vehicle's two slots first.
-    let out = unsafe { game.native(SET_VEHICLE_ON_GROUND_PROPERLY, &[car[0], car[1], 0, 0, 0]) }?;
-    if speed > 1.0 {
-        // SAFETY: as above; a speed and a flag.
-        unsafe { game.native(SET_VEHICLE_FORWARD_SPEED, &[car[0], car[1], float(speed), 0]) }?;
-    }
-    Ok(out[0] as u32 != 0)
+unsafe fn place_of(game: &Game, [e0, e1]: [u64; 2]) -> Option<[f32; 3]> {
+    // SAFETY: forwarded from this function's contract; GET_ENTITY_COORDS takes the entity's two slots and a flag.
+    vector(unsafe { game.native(GET_ENTITY_COORDS, &[e0, e1, 1]) }.ok()?)
 }
 
-/// Asks again for a vehicle the title did not say it settled.
+/// A vehicle's speed, 0 when it does not read.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn settle_again(game: &Game, frame: u64) {
-    let Some(at) = SETTLING.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    // Gone or replaced since: its reference is no longer to be used.
-    if SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).reference != Some(at.car) {
-        return;
-    }
-    // SAFETY: forwarded from this function's contract; the vehicle is the one the title has now.
-    let settled = unsafe { settle(game, at.car, at.speed) };
-    if settled == Ok(false) && at.left > 1 {
-        *SETTLING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Settling { left: at.left - 1, ..at });
-        return;
-    }
+unsafe fn speed_of(game: &Game, car: [u64; 2]) -> f32 {
+    // SAFETY: forwarded from this function's contract; GET_ENTITY_SPEED takes the vehicle's two slots.
+    let speed = unsafe { game.native(GET_ENTITY_SPEED, &car) }.map_or(0.0, |out| f32::from_bits(out[0] as u32));
+    if speed.is_finite() { speed } else { 0.0 }
+}
+
+/// The height of the lowest point of a model under its middle (below 0), as the title gives it.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn lowest_of(game: &Game, key: u64) -> Option<f32> {
+    #[repr(C, align(16))]
+    struct Slots([u64; 4]);
+    let (mut low, mut high) = (Slots([0; 4]), Slots([0; 4]));
+    // SAFETY: forwarded from this function's contract; a model, then two places of four slots each for what it writes.
+    unsafe { game.native(GET_MODEL_DIMENSIONS, &[key, (&raw mut low.0) as u64, (&raw mut high.0) as u64]) }.ok()?;
+    vector(low.0).map(|low| low[2]).filter(|z| *z < -0.05)
+}
+
+/// Before the title's spawn is called, which takes away the vehicle spawned before: where the player's vehicle is
+/// ([`LEFT`]). On foot, the place kept by a spawn just before that was not finished stays.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn before_spawn(game: &Game) {
+    // SAFETY: forwarded from this function's contract.
+    let now = unsafe { game.vehicle_ref() }.ok().and_then(|car| {
+        // SAFETY: as above, for the three.
+        let (at, (heading, ahead), speed) =
+            unsafe { (place_of(game, car)?, facing(game, car)?, speed_of(game, car)) };
+        Some(Left { at, heading, ahead, speed: if speed < SLOW { 0.0 } else { speed }, when: Instant::now() })
+    });
+    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    *left = now.or_else(|| left.filter(|l| l.when.elapsed() < LEFT_LASTS));
+}
+
+/// Puts `car` at `to` with its wheels on the ground, turned to `heading`; what it did, for the log.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn stand(game: &Game, car: [u64; 2], to: [f32; 3], heading: f32) -> Result<String, String> {
+    let put = |z: f32| {
+        let [x, y, z] = [to[0], to[1], z].map(f32::to_bits);
+        let args = [car[0], car[1], u64::from(x) | u64::from(y) << 32, u64::from(z), 0, 0, 0, 0, 0];
+        // SAFETY: forwarded from this function's contract; SET_ENTITY_COORDS with its nine slots.
+        unsafe { game.native(SET_ENTITY_COORDS, &args) }
+    };
     // SAFETY: as above.
-    let height = unsafe { game.native(GET_ENTITY_HEIGHT_ABOVE_GROUND, &[at.car[0], at.car[1], 0]) }
-        .map(|out| f32::from_bits(out[0] as u32));
-    log(&format!(
-        "update {frame}: spawn on the ground: settled {settled:?} after {} more updates, {height:?} m above it",
-        SETTLES + 1 - at.left
-    ));
+    let middle = || unsafe { place_of(game, car) }.map(|at| at[2]);
+    // From a little above the place: the ground may rise on the way there.
+    // SAFETY: as above.
+    let found = unsafe { super::peds::ground(game, [to[0], to[1], to[2] + ABOVE]) };
+    let ground = floor(to[2], found);
+    let mut z = ground.map_or(to[2], |ground| ground + 0.03);
+    put(z)?;
+    let first = middle();
+    if let Some(first) = first {
+        // SAFETY: as above.
+        let up = raise(z, first, unsafe { lowest_of(game, PLACE_KEY.load(Ordering::Relaxed)) });
+        if up > 0.0 && ground.is_some() {
+            z += up;
+            put(z)?;
+        }
+    }
+    // SAFETY: as above; the vehicle's two slots and a heading.
+    unsafe { game.native(SET_ENTITY_HEADING, &[car[0], car[1], float(heading)]) }?;
+    let stood = middle();
+    // Laid on the slope by the title, where there is ground: a BOOL, an int and a BOOL after the vehicle.
+    let mut settled = None;
+    if ground.is_some() {
+        // SAFETY: as above.
+        settled = Some(unsafe { game.native(SET_VEHICLE_ON_GROUND_PROPERLY, &[car[0], car[1], 1, 0, 0]) }?[0] as u32 != 0);
+    }
+    let after = middle();
+    if let (Some(stood), Some(after)) = (stood, after)
+        && !(-0.6..0.3).contains(&(after - stood))
+    {
+        put(z)?;
+    }
+    Ok(format!(
+        "stood at [{:.2}, {:.2}, {z:.2}], ground {found:?}, its middle {first:?} {stood:?}, settled {settled:?} {after:?}",
+        to[0], to[1]
+    ))
+}
+
+/// Reads the height of the vehicle just stood ([`WATCH`]).
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn watch(game: &Game, frame: u64) {
+    let mut watched = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = watched.as_mut() else { return };
+    // Gone or replaced since: its reference is no longer to be used.
+    let there = {
+        let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        spawned.pending == 0 && spawned.reference == Some(at.car)
+    };
+    // SAFETY: forwarded from this function's contract; the vehicle is the one the title has now.
+    let height = if there { unsafe { place_of(game, at.car) } } else { None };
+    at.heights.extend(height.map(|place| place[2]));
+    if height.is_none() || at.heights.len() >= WATCHED {
+        log(&format!("update {frame}: spawn on the ground: its height since {:.2?}", at.heights));
+        *watched = None;
+    }
 }
 
 /// Stands the vehicle a menu spawn made ahead of the player, facing as the player does, once it reads.
@@ -218,7 +338,7 @@ unsafe fn settle_again(game: &Game, frame: u64) {
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn step(game: &Game, frame: u64) {
     // SAFETY: forwarded from this function's contract.
-    unsafe { settle_again(game, frame) };
+    unsafe { watch(game, frame) };
     let Some(asked) = *PLACE.lock().unwrap_or_else(|e| e.into_inner()) else { return };
     let (pending, car) = {
         let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,43 +360,46 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
         WANTED_HERE.store(false, Ordering::Relaxed);
     }
     done();
+    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(room) = *ROOM.lock().unwrap_or_else(|e| e.into_inner()) else {
         log(&format!("update {frame}: spawn on the ground: left where the title put it"));
         return;
     };
     // SAFETY: forwarded from this function's contract.
-    let (Some(here), Some((heading, ahead))) = (unsafe { game.world_position() }, unsafe { facing(game) }) else {
+    let me = unsafe { game.player_ref() }.ok();
+    // SAFETY: as above.
+    let (Some(here), Some((heading, ahead))) =
+        (unsafe { game.world_position() }, me.and_then(|me| unsafe { facing(game, me) }))
+    else {
         log(&format!("update {frame}: spawn on the ground: the player's place does not read"));
         return;
     };
     // The vehicle the player is in, when it is still there: the one spawned before is gone by now.
-    // SAFETY: as above.
-    let theirs = unsafe { game.vehicle_ref() }.ok().filter(|theirs| *theirs != car).map(|theirs| {
-        // SAFETY: as above; GET_ENTITY_SPEED takes the vehicle's two slots.
-        let speed = unsafe { game.native(GET_ENTITY_SPEED, &theirs) }.map_or(0.0, |out| f32::from_bits(out[0] as u32));
-        if speed.is_finite() { speed } else { 0.0 }
-    });
-    let off = offset(room, theirs, keep_wanted);
-    let speed = theirs.filter(|_| keep_wanted).unwrap_or(0.0);
-    let to = [here[0] + ahead[0] * off, here[1] + ahead[1] * off, here[2] + lift(off)];
-    let [x, y, z] = to.map(f32::to_bits);
-    // SAFETY: as above; SET_ENTITY_COORDS with its nine slots, then the heading, then the title's own settling.
-    let done = unsafe {
-        game.native(SET_ENTITY_COORDS, &[car[0], car[1], u64::from(x) | u64::from(y) << 32, u64::from(z), 0, 0, 0, 0, 0])
-            .and_then(|_| game.native(SET_ENTITY_HEADING, &[car[0], car[1], float(heading)]))
-            .and_then(|_| settle(game, car, speed))
+    // SAFETY: as above, for both.
+    let theirs = unsafe { game.vehicle_ref() }.ok().filter(|theirs| *theirs != car).map(|theirs| unsafe { speed_of(game, theirs) });
+    let before = left.filter(|_| keep_wanted && theirs.is_none()).and_then(|l| Some((l.place(l.when.elapsed(), here)?, l)));
+    let (to, heading, speed, how) = match before {
+        Some((at, left)) => (at, left.heading, left.speed, "in place of the one before".to_owned()),
+        None => {
+            let off = offset(room, theirs, keep_wanted);
+            (
+                [here[0] + ahead[0] * off, here[1] + ahead[1] * off, here[2]],
+                heading,
+                theirs.filter(|_| keep_wanted).unwrap_or(0.0),
+                format!("{off} m ahead of {here:.2?}{}", if theirs.is_some() { ", past the player's own vehicle" } else { "" }),
+            )
+        }
     };
-    if done == Ok(false) {
-        *SETTLING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Settling { car, speed, left: SETTLES });
+    // SAFETY: as above.
+    let done = unsafe { stand(game, car, to, heading) };
+    if speed > 1.0 {
+        // SAFETY: as above; the vehicle's two slots, a speed and a flag.
+        let _ = unsafe { game.native(SET_VEHICLE_FORWARD_SPEED, &[car[0], car[1], float(speed), 0]) };
     }
+    *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Watch { car, heights: Vec::with_capacity(WATCHED) });
     log(&format!(
-        "update {frame}: spawn on the ground: {} at {to:?}, {off} m ahead of {here:?}{}",
-        match done {
-            Ok(true) => "stood".into(),
-            Ok(false) => "stood, not said to be settled,".into(),
-            Err(why) => why,
-        },
-        theirs.map_or(String::new(), |speed| format!(", past the player's own vehicle ({speed:.1} m/s)"))
+        "update {frame}: spawn on the ground: {}; {how}, {speed:.1} m/s",
+        done.unwrap_or_else(|why| why)
     ));
 }
 
@@ -312,7 +435,29 @@ mod tests {
         assert_eq!(offset(4.0, Some(25.0), true), 8.0, "goes on at the speed of the one left");
         assert_eq!(offset(4.0, Some(25.0), false), 33.0, "standing on the road of the one driven");
         assert_eq!(offset(4.0, Some(500.0), false), 48.0);
-        assert!(lift(0.0) == 0.5 && lift(14.0) < 2.0);
+    }
+
+    #[test]
+    fn a_vehicle_takes_the_place_of_the_one_left() {
+        let left = Left { at: [10.0, 20.0, 5.0], heading: 90.0, ahead: [1.0, 0.0], speed: 0.0, when: Instant::now() };
+        let soon = Duration::from_millis(200);
+        assert_eq!(left.place(soon, [10.4, 20.2, 5.4]), Some([10.0, 20.0, 5.0]), "not where the seat is");
+        assert_eq!(left.place(soon, [40.0, 20.0, 5.0]), None, "the player is elsewhere now");
+        assert_eq!(left.place(LEFT_LASTS, [10.4, 20.2, 5.4]), None, "too long ago");
+        let fast = Left { speed: 30.0, ..left };
+        assert_eq!(fast.place(soon, [10.4, 20.2, 5.4]), Some([16.0, 20.0, 5.0]), "goes on");
+    }
+
+    #[test]
+    fn a_vehicle_is_put_on_the_ground_near_the_place_only() {
+        assert_eq!(floor(5.4, Some(4.9)), Some(4.9));
+        assert_eq!(floor(5.4, Some(7.0)), Some(7.0), "the ground rises");
+        assert_eq!(floor(300.0, Some(4.9)), None, "in the air: left at its height");
+        assert_eq!(floor(5.4, None), None);
+        // The title puts the bottom at the height asked: the middle reads higher, nothing to add.
+        assert_eq!(raise(4.9, 5.5, Some(-0.6)), 0.0);
+        assert_eq!(raise(4.9, 4.9, Some(-0.7)), 0.7);
+        assert_eq!(raise(4.9, 4.9, None), 0.6);
     }
 
     #[test]

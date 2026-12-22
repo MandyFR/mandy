@@ -104,14 +104,14 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
   It is then stood ahead of the player, 4 m for a car, motorcycle or bicycle and up to 14 m for a plane (where the
   player is with "Spawn inside", who is then put at the wheel), facing the player's way, on the ground
-  (`game_actions/placed.rs`). With the player in a vehicle that stays (not one spawned before), it is stood 4 m
-  further, past that one, and goes on at its speed with "Spawn inside". Boats, trains and the two airliners keep
-  the place the title gives. The title's spawn can make its vehicle some updates
-  after the call (seen: the first spawn after a vehicle a script spawned, the autopilot mod's at the start,
-  whatever the model): a spawn whose kept vehicle id did not change at once is looked at again 30 updates later,
-  in its place in the order asked: the spawns asked after it wait behind it for those updates. Made by then, it
-  is placed as any; if not, the title's spawn is asked again, once, and if that makes nothing either, nothing is
-  moved or entered. A vehicle cheat run from the menu or a script in that wait gives it up: the cheat's vehicle stays, it is
+  (`game_actions/placed.rs`). "Spawn inside" from the vehicle spawned before puts it in that one's place, at its
+  speed. With the player in a vehicle that stays (not one spawned before), it is stood 4 m further, past that one.
+  Boats, trains and the two airliners keep the place the title gives. The title's spawn makes its vehicle 5 to 7 updates
+  after the call, the one before gone at once: it is looked for every update and placed as soon as it is there. One
+  vehicle is made at a time: called again meanwhile, the title made a second one and forgot the first, left in the
+  air. The spawns asked in that time wait, and only the last of them is done. No vehicle after 90 updates: the
+  title's spawn is called again, once, and if none comes of that either, nothing is moved or entered. A vehicle
+  cheat run from the menu or a script in that wait gives it up: the cheat's vehicle stays, it is
   not replaced (a cheat typed in game is not seen). A spawn first asks the title for its model and waits for
   it; a model still not loaded (or with no answer) once both 300 updates and 30 s have passed is given up and
   nothing is spawned (called with a model not loaded, the title's spawn waits for it inside the title's update:
