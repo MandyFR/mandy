@@ -134,6 +134,17 @@ fn leave_what_goes(base: u64, rvas: &RvaTable, gone: &mut Vec<u64>, local_ped: u
     0
 }
 
+/// A vehicle of this world an effect leaves alone: the player's own, the one they were in last or made with the F4 menu,
+/// one a player has borrowed, a mission's. (The title marks those it is to keep like a mission's.)
+fn is_somebodys(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    !made_here(rvas, veh)
+        && (matches!(u32::from(read_entity_pop_type(veh, rvas)), 7 | VEH_POP_TYPE_PERMANENT)
+            || veh == OWN_VEHICLE.load(Ordering::Acquire)
+            || COOP_LAST_LOCAL_VEH.lock().unwrap_or_else(|e| e.into_inner()).0 == veh
+            || LENT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.entity == veh)
+            || is_vehicle_owned_by_local_player(base, rvas, entity_number(rvas, veh)))
+}
+
 /// The entities the engine kept from the update before, by address, with the title's number of each.
 static KEPT: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
@@ -370,6 +381,22 @@ mod leonida_made_tests {
             applied_dmg: crate::coop::VehDamageSnapshot::default(),
             repair_latched: false,
         }
+    }
+
+    #[test]
+    fn an_effect_on_the_cars_around_leaves_what_is_the_players() {
+        let t = title();
+        let [_, own, _, theirs] = a_friend_borrows(&t);
+        let [last, menus, kept, passing] = [(); 4].map(|()| t.make(Kind::Vehicle, HERE));
+        note_lent(BASE, &t.table, own);
+        COOP_LAST_LOCAL_VEH.lock().unwrap().0 = last;
+        leonida_own_vehicle(menus);
+        fake_title::set_kind(kept, 6);
+        fake_title::set_kind(passing, 5);
+        let left = [own, theirs, last, menus, kept, passing].map(|v| is_somebodys(BASE, &t.table, v));
+        assert_eq!(left, [true, false, true, true, true, false]);
+        COOP_LAST_LOCAL_VEH.lock().unwrap().0 = 0;
+        leonida_own_vehicle(0);
     }
 
     #[test]

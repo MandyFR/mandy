@@ -372,6 +372,11 @@ pub(crate) mod fake_title {
         put(entity, PROOFS + 0x10, bits);
     }
 
+    /// What the title takes it for: traffic (5), one it keeps (6), a mission's (7).
+    pub(crate) fn set_kind(entity: u64, kind: u32) {
+        put(entity, 0xE8, kind << 18);
+    }
+
     pub(crate) fn sits_in(ped: u64) -> Option<u64> {
         Some(at::<u64>(beside(ped), 0x898)).filter(|v| *v != 0)
     }

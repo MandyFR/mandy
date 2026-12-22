@@ -51006,7 +51006,8 @@ fn execute_timed_randomizer_effect(base: u64, rvas: &RvaTable, eid: u8, tick: u6
                     10,
                 );
                 for (_, v) in nearby {
-                    if !vehicle_is_road_class_safe(v, rvas) {
+                    // Leonida: nothing gives a colour back, and the title may save a car the player calls theirs.
+                    if !vehicle_is_road_class_safe(v, rvas) || is_somebodys(base, rvas, v) {
                         continue;
                     }
                     let (preset, rgb) = pick_vivid_chaos_paint();
