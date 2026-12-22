@@ -402,6 +402,23 @@ pub fn effective_frame_threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
+/// Whether the title's threads, the ones that make its sound and the layer's all share few processors of one kind: 16
+/// logical ones or fewer, with cores of one class. More processors leave the sound's threads room, and a hybrid
+/// processor has slower cores that take the background work. Read once; false where the host does not describe its
+/// cores.
+pub(crate) fn few_like_cores() -> bool {
+    static FEW: OnceLock<bool> = OnceLock::new();
+    *FEW.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
+        classed_cores().is_ok_and(|cores| few_alike(logical, &cores))
+    })
+}
+
+/// [`few_like_cores`] of a host with `logical` processors and these `cores` (class, processors).
+fn few_alike(logical: usize, cores: &[(u8, u64)]) -> bool {
+    (1..=16).contains(&logical) && !cores.is_empty() && !hybrid(cores)
+}
+
 /// The processors a recording thread may run on while it records a phase the frame does not wait for
 /// (`LEONIDA_PHASE_CORES`): those it is bound to ([`bound_to`]) and the efficiency cores ([`wide`]). `None` where
 /// nothing is bound or there are no such cores.
@@ -1015,6 +1032,19 @@ mod tests {
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    #[test]
+    fn few_like_cores_are_sixteen_processors_of_one_class_at_most() {
+        use super::few_alike;
+        let of = |cores: usize, class: u8| vec![(class, 0b11u64); cores];
+        // 6 and 8 cores with two threads each, 8 without.
+        assert!(few_alike(12, &of(6, 0)) && few_alike(16, &of(8, 0)) && few_alike(8, &of(8, 0)));
+        assert!(!few_alike(24, &of(12, 0)) && !few_alike(32, &of(16, 0)));
+        // 6 fast cores and 4 slower ones: 16 processors of two kinds.
+        let mixed: Vec<_> = of(6, 1).into_iter().chain(of(4, 0)).collect();
+        assert!(!few_alike(16, &mixed));
+        assert!(!few_alike(0, &of(8, 0)) && !few_alike(8, &[]));
+    }
 
     /// Only an ask to turn the boost off is answered, and only with the switch on; the calls
     /// reach the host otherwise (here a thread's own, put back after).

@@ -907,6 +907,45 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     decoder.resume(&carry).then_some(decoder)
 }
 
+/// `LEONIDA_XMA_LEAD_MS`: how much of a voice is decoded ahead of its output
+/// ring, in milliseconds (0 to 500; 0: nothing, as before). Unset, 60 where
+/// few processors of one kind are shared
+/// ([`super::placement::few_like_cores`]) and 0 elsewhere. Read once.
+///
+/// The ring holds little more than what the mixer takes at once, every
+/// 5.3 ms. A decoder that gets its turn later than that, on a processor the
+/// frame fills, leaves the mixer a block short: a click in that voice. With a
+/// reserve the mixer refills the ring itself as it reads
+/// ([`Xma::advance_read`]), from samples there already, and the decoder has
+/// the reserve's length to come. The same frames are decoded, once each, only
+/// sooner.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn lead_ms() -> usize {
+    static MS: OnceLock<usize> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let few = super::placement::few_like_cores();
+        let ms = lead_ms_from(std::env::var("LEONIDA_XMA_LEAD_MS").ok().as_deref(), few);
+        tracing::info!(ms, few_like_cores = few, "XMA decoder: samples kept ahead of the mixer (LEONIDA_XMA_LEAD_MS)");
+        ms
+    })
+}
+
+/// [`lead_ms`] for the variable's text, on `few` processors of one kind or not.
+fn lead_ms_from(value: Option<&str>, few: bool) -> usize {
+    const FEW: usize = 60;
+    let default = if few { FEW } else { 0 };
+    match value.map(str::trim) {
+        None | Some("") => default,
+        Some("off" | "false" | "no") => 0,
+        Some(ms) => ms.parse::<usize>().map_or(default, |ms| ms.min(500)),
+    }
+}
+
+/// The samples, of all channels, `ms` milliseconds of a voice take.
+fn lead_samples(ms: usize, rate: u32, channels: usize) -> usize {
+    rate as usize * ms / 1000 * channels
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
@@ -1173,7 +1212,9 @@ impl Xma {
         }
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
+            pcm: VecDeque::with_capacity(
+                xma::FRAME_SAMPLES * channels + lead_samples(lead_ms(), words.rate(), channels),
+            ),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -1226,23 +1267,40 @@ impl Xma {
 
     /// Moves the title's read block on, which frees output space.
     fn advance_read(&self, index: u32, blocks: u32) {
+        self.advance_read_with(index, blocks, lead_ms());
+    }
+
+    /// [`Self::advance_read`], `lead` milliseconds being kept ahead: the
+    /// freed blocks are filled at once from what is decoded, if the decoder
+    /// is not at this voice now (it fills them itself then).
+    fn advance_read_with(&self, index: u32, blocks: u32, lead: usize) {
         let Some(context) = self.context(index) else {
             return;
         };
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
-        let mut taken = lock(&self.slots[index as usize].ring);
+        let slot = &self.slots[index as usize];
+        let mut taken = lock(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
-        // (The write position is the ring's end: the two meet where it is
-        // empty after a read. A voice whose input has ended runs out so too.)
-        if blocks > 0 && read == context.field(0, 27, 5) % size && context.field(0, 20, 2) != 0 {
-            taken.emptied = Some(Instant::now());
-        }
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
+            // `voice` before `ring` is the order: tried only, never waited for.
+            if lead != 0
+                && let Ok(mut voice) = slot.voice.try_lock()
+                && let Some(voice) = &mut *voice
+            {
+                refill(index, context, voice, &mut taken);
+            }
+            // (The write position is the ring's end: the two meet where it is
+            // empty after a read, or full again, not writable then. A voice
+            // whose input has ended runs out so too.)
+            let empty = read == context.field(0, 27, 5) % size && context.field(1, 31, 1) != 0;
+            if empty && context.field(0, 20, 2) != 0 {
+                taken.emptied.get_or_insert_with(Instant::now);
+            }
         }
         taken.blocks += blocks as usize;
         taken.takes += 1;
@@ -1254,6 +1312,14 @@ impl Xma {
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_with(busy, lead_ms(), || DIRTY.load(Ordering::Acquire));
+    }
+
+    /// [`Self::pump`], `lead` milliseconds being kept ahead. Decoding ahead
+    /// makes a pass longer, so with a lead one ends after a round once
+    /// `wanted` says a voice was enabled or read meanwhile: the next pass
+    /// comes at once and looks at every voice's ring first.
+    fn pump_with(&self, busy: &mut Vec<u32>, lead: usize, wanted: impl Fn() -> bool) {
         if self.array == 0 {
             return;
         }
@@ -1286,7 +1352,7 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                let more = step(index, context, voice, &slot.ring);
+                let more = step(index, context, voice, &slot.ring, lead);
                 let next_state = if voice.ended && voice.pcm.is_empty() {
                     SLOT_DRAINED
                 } else {
@@ -1296,6 +1362,9 @@ impl Xma {
                 more
             });
             first = false;
+            if lead != 0 && wanted() {
+                break;
+            }
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
@@ -1319,10 +1388,13 @@ fn step_output_address(base: u32, write: u32) -> Option<u32> {
 /// refused with `=1`. Unlike the source, the ring is not checked against
 /// pinned XMA input: our one decoder thread writes rings only between
 /// frame copies. Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
-fn ring_block(index: u32, base: u32, size: u32, write: u32, mode: RingBounds) -> Option<HeapSlice> {
+///
+/// `may_wait`: the title's mixer does not wait for the heap's lock, which a
+/// thread that lost its processor may hold; it gets no block then.
+fn ring_block(index: u32, base: u32, size: u32, write: u32, mode: RingBounds, may_wait: bool) -> Option<HeapSlice> {
     let address = step_output_address(base, write)?;
     let (block, over) = {
-        let heap = lock(&HEAP);
+        let heap = if may_wait { lock(&HEAP) } else { HEAP.try_lock().ok()? };
         let declared = size as usize * BLOCK_BYTES;
         let over = (mode != RingBounds::Off)
             .then(|| heap.room(base))
@@ -1356,11 +1428,21 @@ fn ring_block(index: u32, base: u32, size: u32, write: u32, mode: RingBounds) ->
 
 /// Decode and publish at most one output block. The mixer can advance its
 /// read position throughout decoding; shared words are read from a snapshot.
-fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+/// A voice whose ring is full decodes one frame of its `lead` milliseconds
+/// ahead instead ([`lead_ms`]), if they are not there.
+fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead: usize) -> bool {
     let mut decoding = DecoderContext::new(context, ring);
     let size = decoding.field(0, 22, 5);
-    if size == 0 || decoding.field(1, 31, 1) == 0 {
+    if size == 0 {
         return false;
+    }
+    if decoding.field(1, 31, 1) == 0 {
+        // Not where both inputs are used up: what ends a voice comes when its
+        // last samples go to the ring, and the title may refill one before.
+        // (A frame that gave nothing ends the round, as a malformed loop
+        // would never end it.)
+        let (ahead, had) = (lead_samples(lead, decoding.rate(), decoding.channels()), voice.pcm.len());
+        return had < ahead && decoding.field(0, 20, 2) != 0 && decode(&mut decoding, voice) && voice.pcm.len() > had;
     }
     // Preserve complete-block publication and the bounded empty-step guard
     // for skipped frames, input boundaries and malformed looping streams.
@@ -1375,9 +1457,33 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    let Some(out) = ring_block(index, decoding.get(7), size, write, ring_bounds()) else {
+    let Some(out) = ring_block(index, decoding.get(7), size, write, ring_bounds(), true) else {
         return false;
     };
+    put_block(&out, voice, decoding.channels());
+    publish(context, size, (write + 1) % size, &mut lock(ring));
+    true
+}
+
+/// Fills the ring from the samples decoded ahead, whole blocks only (a
+/// stream's end is the decoder's to write), on the title's mixer: nothing is
+/// decoded and no lock waited for. The caller holds the voice and its ring.
+fn refill(index: u32, context: Context, voice: &mut Voice, taken: &mut Taken) {
+    let size = context.field(0, 22, 5);
+    while size != 0 && context.field(1, 31, 1) != 0 && voice.pcm.len() >= SAMPLES_PER_BLOCK {
+        let write = context.field(0, 27, 5) % size;
+        let Some(out) = ring_block(index, context.get(7), size, write, ring_bounds(), false) else {
+            return;
+        };
+        let channels = 1 + context.field(1, 29, 1) as usize;
+        put_block(&out, voice, channels);
+        publish(context, size, (write + 1) % size, taken);
+    }
+}
+
+/// Moves a block of samples from `voice` to `out`, with silence after them
+/// where there are fewer.
+fn put_block(out: &HeapSlice, voice: &mut Voice, channels: usize) {
     let mut pcm_bytes = [0u8; BLOCK_BYTES];
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
@@ -1396,15 +1502,12 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     out.write_at(0, &pcm_bytes);
     voice.trace.peak = peak;
     voice.pcm.drain(..take);
-    voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
-    publish(context, size, (write + 1) % size, ring);
-    true
+    voice.trace.produced += SAMPLES_PER_BLOCK / channels;
 }
 
 /// Recheck the live read position. A mixer read during decoding may have
 /// freed room, so using the snapshot here could lose that update.
-fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
-    let mut taken = lock(ring);
+fn publish(context: Context, size: u32, write: u32, taken: &mut Taken) {
     if let Some(emptied) = taken.emptied.take() {
         super::audiothreads::xma_gap(emptied);
     }
@@ -1611,6 +1714,9 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// A voice was enabled or read since the decoder's pass began.
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LEONIDA_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1624,7 +1730,6 @@ fn voice_log(xma: &Xma) {
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
-    static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
         let priority = std::env::var("LEONIDA_XMA_PRIORITY")
             .ok()
@@ -2317,14 +2422,14 @@ mod tests {
         // A write wrapping to 0 would fill the ring against the snapshot's
         // old read position. A mixer read during decoding makes room.
         state.advance_read(0, 1);
-        publish(context, 4, 0, ring);
+        publish(context, 4, 0, &mut lock(ring));
         let live = context.snapshot(&lock(ring));
         assert_eq!(live.field(0, 27, 5), 0);
         assert_eq!(live.field(9, 0, 5), 1);
         assert_eq!(live.field(1, 31, 1), 1, "do not lose the mixer's freed space");
         // Publication still marks a ring full when its LIVE positions meet.
         state.advance_read(0, 3);
-        publish(context, 4, 0, ring);
+        publish(context, 4, 0, &mut lock(ring));
         assert_eq!(context.snapshot(&lock(ring)).field(1, 31, 1), 0);
     }
 
@@ -2581,6 +2686,142 @@ mod tests {
         let block = |n: usize| &ring[n * 0x100..(n + 1) * 0x100];
         assert!([0, 2, 3].iter().all(|&n| block(n).iter().all(|&b| b == 0)));
         assert!(block(1).iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn the_lead_is_for_few_like_cores_unless_asked() {
+        assert_eq!([lead_ms_from(None, true), lead_ms_from(None, false)], [60, 0]);
+        assert_eq!([lead_ms_from(Some(" "), true), lead_ms_from(Some("much"), false)], [60, 0]);
+        for few in [true, false] {
+            for (value, ms) in [("0", 0), ("off", 0), (" 25 ", 25), ("9000", 500)] {
+                assert_eq!(lead_ms_from(Some(value), few), ms, "{value}");
+            }
+        }
+        assert_eq!(lead_samples(60, 48_000, 2), 5760);
+        assert_eq!(lead_samples(60, 24_000, 1), 1440);
+    }
+
+    /// The mixer refills the ring as it reads, from samples decoded ahead, in
+    /// their order; where the decoder holds the voice or another thread the
+    /// heap, it goes on without.
+    #[test]
+    fn the_mixer_refills_the_ring_from_the_lead_and_waits_for_nobody() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = [0u32; 16];
+        let (mut output, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+        let mut voice = queued_voice(0);
+        voice.ended = false;
+        // Ten blocks and a half, each sample its own number.
+        voice.pcm = (0..(10 * SAMPLES_PER_BLOCK + 64) as i16).collect();
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot { voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()), state: AtomicU8::new(SLOT_ACTIVE) }],
+        };
+        let context = state.context(0).unwrap();
+        // A ring of four blocks, full (read and write at 0, not writable), its input valid.
+        context.set(0, 4 << 22 | 1 << 20);
+        context.set(7, apu);
+        let left = || lock(&state.slots[0].voice).as_ref().unwrap().pcm.len();
+        let block = |at: usize| {
+            // SAFETY: a block of the ring just allocated, written by this thread.
+            let bytes = unsafe { std::slice::from_raw_parts(output.cast::<u8>().add(at * BLOCK_BYTES), BLOCK_BYTES) };
+            i16::from_le_bytes([bytes[0], bytes[1]])
+        };
+        let positions = || (context.field(9, 0, 5), context.field(0, 27, 5), context.field(1, 31, 1));
+
+        state.advance_read_with(0, 2, 60);
+        assert_eq!(positions(), (2, 2, 0), "two blocks read, two written, full again");
+        assert_eq!([block(0), block(1)], [0, 128]);
+        state.advance_read_with(0, 4, 60);
+        assert_eq!(positions(), (2, 2, 0), "the whole ring");
+        assert_eq!([block(2), block(3), block(0), block(1)], [256, 384, 512, 640]);
+        assert_eq!(left(), 4 * SAMPLES_PER_BLOCK + 64);
+        assert!(lock(&state.slots[0].ring).emptied.is_none(), "never short");
+
+        // The decoder is at this voice: nothing is taken, and the time the ring ran dry is kept.
+        let held = lock(&state.slots[0].voice);
+        state.advance_read_with(0, 4, 60);
+        drop(held);
+        assert_eq!((positions(), left()), ((2, 2, 1), 4 * SAMPLES_PER_BLOCK + 64));
+        assert!(lock(&state.slots[0].ring).emptied.is_some());
+        // The heap is held: as well.
+        let heap = lock(&HEAP);
+        state.advance_read_with(0, 4, 60);
+        drop(heap);
+        assert_eq!((positions(), left()), ((2, 2, 1), 4 * SAMPLES_PER_BLOCK + 64));
+        // With no lead the mixer writes nothing, as before.
+        state.advance_read_with(0, 4, 0);
+        assert_eq!((positions(), left()), ((2, 2, 1), 4 * SAMPLES_PER_BLOCK + 64));
+        // The four whole blocks; the half one is the decoder's to write.
+        state.advance_read_with(0, 4, 60);
+        assert_eq!((positions(), left()), ((2, 2, 0), 64));
+        state.advance_read_with(0, 1, 60);
+        assert_eq!((positions(), left()), ((3, 2, 1), 64));
+        ApuFree(output);
+    }
+
+    /// With a lead a voice gives the same number of samples, its end comes
+    /// with its last ones, not with its last input, and an input refilled
+    /// meanwhile goes on.
+    #[test]
+    fn a_lead_does_not_end_a_voice_before_its_samples_are_read() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+        // Plays the two packets, with `refills` more of the other input, four blocks a read.
+        let play = |lead: usize, refills: usize| {
+            let mut words = [0u32; 16];
+            let mut voice = queued_voice(0);
+            voice.ended = false;
+            let state = Xma {
+                array: words.as_mut_ptr() as usize,
+                slots: vec![Slot { voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()), state: AtomicU8::new(SLOT_ACTIVE) }],
+            };
+            let context = state.context(0).unwrap();
+            context.set(0, 2 | 1 << 20 | 4 << 22);
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(2, 32);
+            context.set(5, input_apu);
+            context.set(6, input_apu);
+            context.set(7, output_apu);
+            let (mut refills, mut most, mut early) = (refills, 0, 0);
+            for _ in 0..200 {
+                state.pump_with(&mut Vec::new(), lead, || false);
+                let ended = context.field(2, 31, 1) == 1;
+                let waiting = lock(&state.slots[0].voice).as_ref().unwrap().pcm.len();
+                most = most.max(waiting);
+                early += usize::from(ended && waiting > SAMPLES_PER_BLOCK * 4);
+                if context.field(0, 20, 2) == 0 && refills > 0 {
+                    // The input not read last, as the title refills them.
+                    refills -= 1;
+                    let next = 1 - context.field(4, 31, 1);
+                    context.set_field(next as usize, 0, 12, 2);
+                    context.set_field(0, 20 + next, 1, 1);
+                } else if ended && context.field(1, 31, 1) == 1 {
+                    break;
+                }
+                state.advance_read_with(0, 4, lead);
+            }
+            let produced = lock(&state.slots[0].voice).as_ref().unwrap().trace.produced;
+            (produced / SAMPLES_PER_BLOCK, most, early)
+        };
+        // Six frames and the tail: 26 blocks, as `xma_contexts_decode_into_their_output_rings` counts.
+        let (blocks, most, _) = play(0, 0);
+        assert_eq!(blocks, 26);
+        assert!(most <= 2 * xma::FRAME_SAMPLES, "{most}");
+        let (blocks, most, early) = play(60, 0);
+        assert_eq!((blocks, early), (26, 0));
+        assert!(most > 2 * xma::FRAME_SAMPLES, "decoded ahead: {most}");
+        // Refilled in time, the tail comes once, at the end.
+        assert_eq!(play(60, 3).0, play(0, 0).0 + 3 * 24);
+        ApuFree(input);
+        ApuFree(output);
     }
 
     #[test]
@@ -3050,7 +3291,7 @@ mod tests {
             },
         };
         let ring = Mutex::new(Taken::default());
-        assert!(step(0, context, &mut voice, &ring));
+        assert!(step(0, context, &mut voice, &ring, 0));
         assert!(voice.pcm.is_empty());
         assert_eq!(voice.trace.peak, 640);
         // SAFETY: output holds at least one 256-byte block.
@@ -3115,7 +3356,7 @@ mod tests {
             },
         };
         let ring = Mutex::new(Taken::default());
-        assert!(!step(0, context, &mut voice, &ring));
+        assert!(!step(0, context, &mut voice, &ring, 0));
         assert_eq!(voice.pcm.len(), SAMPLES_PER_BLOCK);
         // SAFETY: `base_ptr` still holds 0x200 zeroed bytes.
         assert!(unsafe { std::slice::from_raw_parts(base_ptr.cast::<u8>(), 0x200) }.iter().all(|&b| b == 0));
@@ -3380,19 +3621,19 @@ mod tests {
         let counted = RING_OUTSIDE.load(Ordering::Relaxed);
         // A ring said to be two blocks long. Counting (the default) writes as
         // before: block 0 in the ring, block 1 wherever it falls.
-        let block = ring_block(3, apu, 2, 0, RingBounds::Count).unwrap();
+        let block = ring_block(3, apu, 2, 0, RingBounds::Count, true).unwrap();
         assert_eq!(block.ptr, ring);
         if next_apu == apu + BLOCK_BYTES as u32 {
-            assert_eq!(ring_block(3, apu, 2, 1, RingBounds::Count).unwrap().ptr, next);
+            assert_eq!(ring_block(3, apu, 2, 1, RingBounds::Count, true).unwrap().ptr, next);
         }
         assert!(RING_OUTSIDE.load(Ordering::Relaxed) > counted);
         // `=1` refuses every block of it; `=0` does not check.
-        assert!(ring_block(3, apu, 2, 0, RingBounds::Refuse).is_none());
+        assert!(ring_block(3, apu, 2, 0, RingBounds::Refuse, true).is_none());
         let counted = RING_OUTSIDE.load(Ordering::Relaxed);
-        assert_eq!(ring_block(3, apu, 2, 0, RingBounds::Off).unwrap().ptr, ring);
+        assert_eq!(ring_block(3, apu, 2, 0, RingBounds::Off, true).unwrap().ptr, ring);
         assert_eq!(RING_OUTSIDE.load(Ordering::Relaxed), counted);
         // A ring that fits is neither counted nor refused.
-        assert_eq!(ring_block(3, apu, 1, 0, RingBounds::Refuse).unwrap().ptr, ring);
+        assert_eq!(ring_block(3, apu, 1, 0, RingBounds::Refuse, true).unwrap().ptr, ring);
         assert_eq!(RING_OUTSIDE.load(Ordering::Relaxed), counted);
         drop(block);
         heap_free(ring);
