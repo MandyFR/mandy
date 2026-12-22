@@ -49354,7 +49354,7 @@ mod place_hook_tests {
 
     /// Whether the hook of `key` could be placed at `rva` of the title in `file`: the key fits,
     /// the bytes can be moved, and no branch of the function comes back into them.
-    fn in_file<const N: usize>(
+    pub(super) fn in_file<const N: usize>(
         file: &[u8],
         rva: u64,
         key: &PrologueKey<N>,
@@ -57284,6 +57284,7 @@ fn invalidate_lock_cash_snapshot() {
 }
 
 include!("../leonida_tick.rs");
+include!("../leonida_updates.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");

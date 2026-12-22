@@ -107,6 +107,7 @@ pub fn leonida_tick() {
         CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
     }
     if has_coop {
+        ensure_update_entity_now_hook(base, &rvas);
         step_coop_main_tick(base, &rvas, tick);
         step_direct_creation(base, &rvas);
     }

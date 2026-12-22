@@ -11,6 +11,11 @@ impl RvaTable {
         Self::from_merged_map("<embedded>".to_owned(), decode_embedded_rvas_map(), None, true)
     }
 
+    /// An address of the table by its name, for those only Leonida's own parts use; 0 if it has none.
+    pub fn leonida_rva(&self, name: &str) -> u64 {
+        self.raw_rvas.get(&fnv1a_64(name)).copied().unwrap_or(0)
+    }
+
     /// Whether the running title has at the table's main-tick call the call the table says: a
     /// table for another build does not. `read` gives five bytes of the image at an offset.
     pub fn leonida_matches(&self, read: impl FnOnce(u64) -> Option<[u8; 5]>) -> bool {
