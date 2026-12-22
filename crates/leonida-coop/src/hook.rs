@@ -36956,9 +36956,6 @@ fn move_coop_vehicle_with_correction(
             dt_s,
         );
     };
-    let drift_sq = (eval.pos[0] - cur_pos[0]).powi(2)
-        + (eval.pos[1] - cur_pos[1]).powi(2)
-        + (eval.pos[2] - cur_pos[2]).powi(2);
     let yaw_err_deg = compute_horizontal_yaw_error_deg(cur_fwd, fwd_v);
     let cur_ang_vel = read_entity_ang_vel_native(base, rvas, veh_ptr).unwrap_or([0.0; 3]);
     let (ang_err_rad, mut pd_ang_vel) = compute_pd_ang_vel_world(
@@ -36971,6 +36968,26 @@ fn move_coop_vehicle_with_correction(
     let has_native_ang_vel =
         rvas.fn_get_phys_sync_comp != 0 && (rvas.fn_phys_comp_set_vel_and_ang_vel != 0 || rvas.fn_phys_comp_set_ang_vel != 0);
     let cur_vel = read_entity_velocity_direct(base, rvas, veh_ptr).unwrap_or(eval.vel);
+    // Leonida: the height is this PC's own where its player's says nothing of here.
+    let own_height = vehicle_keeps_own_height(
+        read_vehicle_type(veh_ptr, rvas),
+        eval.pos[2] - cur_pos[2],
+        eval.extrapolated_ms,
+    );
+    let own_eval;
+    let eval = if own_height {
+        own_eval = crate::coop::EvaluatedPose {
+            pos: [eval.pos[0], eval.pos[1], cur_pos[2]],
+            vel: [eval.vel[0], eval.vel[1], cur_vel[2]],
+            ..*eval
+        };
+        &own_eval
+    } else {
+        eval
+    };
+    let drift_sq = (eval.pos[0] - cur_pos[0]).powi(2)
+        + (eval.pos[1] - cur_pos[1]).powi(2)
+        + (eval.pos[2] - cur_pos[2]).powi(2);
     let speed_mps = (eval.vel[0] * eval.vel[0] + eval.vel[1] * eval.vel[1] + eval.vel[2] * eval.vel[2]).sqrt();
     let max_snap_m = if is_local_passenger {
         28.0f32
@@ -37085,8 +37102,10 @@ fn move_coop_vehicle_with_correction(
                 )
             } else {
                 // Wave 8 (`#1223` companion fix): zero any residual parked coasting speed `> 0.02 m/s`!
-                if has_residual_stationary_veh_vel(cur_vel) {
-                    set_entity_velocity_native(base, rvas, veh_ptr, [0.0; 3]);
+                // Leonida: but not the way down or up of one whose height is its own.
+                let rest = [0.0, 0.0, if own_height { cur_vel[2] } else { 0.0 }];
+                if has_residual_stationary_veh_vel([cur_vel[0], cur_vel[1], cur_vel[2] - rest[2]]) {
+                    set_entity_velocity_native(base, rvas, veh_ptr, rest);
                 }
                 true
             }
@@ -46485,16 +46504,27 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     false
                 } else if !natural_exiting {
+                    // Leonida: nothing heard for a while: they are not still going up.
+                    let late = peer
+                        .evaluated_ped_pose
+                        .as_ref()
+                        .is_some_and(|p| packets_are_late(p.extrapolated_ms))
+                        && (peer.ext_action_flags & crate::coop::EXT_ACT_SWIM) == 0;
+                    let (want_pos, want_vel, want_flags) = if late {
+                        late_on_foot(cur_p_pos, peer.interp_pos, peer.action_flags)
+                    } else {
+                        (peer.interp_pos, peer.vel, peer.action_flags)
+                    };
                     // Frame-rate-independent animated walk/run/sprint + aim-while-moving (`#1608` #1) locomotion!
                     drive_coop_peer_ped_locomotion(
                         base,
                         rvas,
                         peer.peer_id,
                         p_ptr,
-                        peer.interp_pos,
+                        want_pos,
                         peer.interp_heading_deg,
-                        peer.vel,
-                        peer.action_flags,
+                        want_vel,
+                        want_flags,
                         peer.ext_action_flags,
                         peer.aim_pos,
                         peer.stance,

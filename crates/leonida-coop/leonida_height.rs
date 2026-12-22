@@ -27,10 +27,39 @@ fn jump_arc_speed(player_vz: f32, below_m: f32) -> f32 {
     player_vz.max((2.0 * GRAVITY_MPS2 * below_m.clamp(0.0, 3.0)).sqrt()).min(12.0)
 }
 
+/// Whether another player's packets stopped: the engine carries them on along their last speed for
+/// this long, and then holds them where that led.
+fn packets_are_late(extrapolated_ms: u32) -> bool {
+    extrapolated_ms >= crate::coop::DEFAULT_HIGH_LATENCY_MAX_EXTRAP_MS
+}
+
+/// Where a player on foot whose packets stopped is to be, how fast and doing what: at a stand, and
+/// not above where their character is. One cut off in the middle of a jump was held up there, or
+/// lifted back each time it fell, until the next packet or for the 20 s before they are forgotten.
+fn late_on_foot(cur: [f32; 3], held: [f32; 3], action_flags: u16) -> ([f32; 3], [f32; 3], u16) {
+    use crate::coop::{ACT_JUMP, ACT_RUN, ACT_SPRINT, ACT_WALK};
+    let z = if held[2] > cur[2] { cur[2] } else { held[2] };
+    (
+        [held[0], held[1], z],
+        [0.0; 3],
+        action_flags & !(ACT_JUMP | ACT_WALK | ACT_RUN | ACT_SPRINT),
+    )
+}
+
+/// Whether another player's vehicle keeps the height this PC gives it, instead of theirs: on wheels
+/// when their packets stopped, or one cut off over a jump would hang there. `veh_type` is the
+/// model's (`read_vehicle_type`).
+fn vehicle_keeps_own_height(veh_type: Option<u8>, _above_m: f32, extrapolated_ms: u32) -> bool {
+    match veh_type {
+        Some(0 | 2 | 3 | 4 | 7 | 8) => packets_are_late(extrapolated_ms),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod leonida_height_tests {
     use super::*;
-    use crate::coop::{ACT_JUMP, ACT_RUN};
+    use crate::coop::{ACT_AIM, ACT_JUMP, ACT_RUN};
 
     #[test]
     fn running_uphill_is_not_a_jump() {
@@ -66,5 +95,27 @@ mod leonida_height_tests {
         assert_eq!(jump_arc_speed(-4.0, 0.3), -4.0, "its player comes down");
         assert_eq!(jump_arc_speed(f32::NAN, 0.3).max(0.0), 0.0);
         assert!(jump_arc_speed(1e9, 1e9) <= 12.0);
+    }
+
+    #[test]
+    fn a_player_cut_off_in_a_jump_comes_down() {
+        let (pos, vel, flags) =
+            late_on_foot([10.0, 5.0, 3.0], [11.0, 5.0, 3.9], ACT_JUMP | ACT_RUN | ACT_AIM);
+        assert_eq!((pos, vel, flags), ([11.0, 5.0, 3.0], [0.0; 3], ACT_AIM));
+        // Their place is below: the character goes there.
+        assert_eq!(late_on_foot([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], 0).0[2], 1.0);
+        assert!(!packets_are_late(0) && !packets_are_late(120) && packets_are_late(180));
+    }
+
+    #[test]
+    fn what_flies_stays_up_when_its_packets_stop_and_what_rolls_comes_down() {
+        for road in [0, 2, 7] {
+            assert!(vehicle_keeps_own_height(Some(road), 0.8, 180), "type {road}");
+            assert!(!vehicle_keeps_own_height(Some(road), 0.8, 60), "heard from");
+        }
+        for up in [1, 5, 6, 15] {
+            assert!(!vehicle_keeps_own_height(Some(up), 0.8, 180), "type {up}");
+        }
+        assert!(!vehicle_keeps_own_height(None, 0.8, 180));
     }
 }
