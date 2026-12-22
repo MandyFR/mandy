@@ -84,7 +84,7 @@ class SchemaContractTests(unittest.TestCase):
         self.assertEqual(schema["minItems"], 1)
         self.assertEqual(schema["items"], {"$ref": "#/$defs/measurement"})
 
-    def test_every_keyword_in_schema_has_an_evaluator(self) -> None:
+    def test_schema_uses_only_supported_keywords_and_expected_constraints(self) -> None:
         def keys(node: Any):
             if isinstance(node, dict):
                 for key, child in node.items():
@@ -99,10 +99,11 @@ class SchemaContractTests(unittest.TestCase):
                     yield from keys(child)
 
         used = set(keys(v.load_schema()))
-        self.assertLessEqual(used & v.VALIDATION_KEYWORDS, v.VALIDATION_KEYWORDS)
-        self.assertIn("oneOf", used)
-        self.assertIn("exclusiveMinimum", used)
         self.assertEqual(used - v.SCHEMA_KEYWORDS, set())
+        self.assertEqual(used & v.VALIDATION_KEYWORDS, {
+            "$ref", "type", "properties", "required", "items", "minItems", "minLength",
+            "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum", "format", "oneOf",
+        })
 
     def test_all_measurement_fields_and_nested_parts_are_required(self) -> None:
         schema = v.load_schema()
@@ -123,6 +124,7 @@ class SchemaContractTests(unittest.TestCase):
             {"type": "text"}, {"format": "email"}, {"$ref": "#/elsewhere"},
             {"required": ["x", "x"]}, {"minimum": 8, "maximum": 2}, {"oneOf": []},
             {"minItems": -1}, {"exclusiveMinimum": "zero"}, {"unevaluatedProperties": False},
+            {"type": []}, {"type": ["string", "null"]}, {"type": {"enum": ["string"]}}, {"type": None},
         ]
         for change in cases:
             with self.subTest(change=change):
@@ -148,6 +150,42 @@ class RequiredFieldTests(unittest.TestCase):
                 self.assertEqual(len(paths), 1)
                 error = v.validate([record])[0]
                 self.assertEqual((error.path, error.keyword), ((0, section, field), "required"))
+
+    def test_huge_json_integers_produce_validation_issues_instead_of_overflow(self) -> None:
+        for digits in (309, 400, 4300):
+            with self.subTest(digits=digits):
+                huge = int("1" + "0" * (digits - 1))
+                for field, expected_path, keyword in (
+                    ("ram", (0, "machine", "ram"), "maximum"),
+                    ("run_length", (0, "run_length"), "maximum"),
+                ):
+                    record = sample()
+                    if field == "ram":
+                        record["machine"]["ram"] = huge
+                    else:
+                        record["run_length"] = huge
+                    document = json.loads(json.dumps([record]))
+                    issues = v.validate(document)
+                    self.assertEqual([(issue.path, issue.keyword) for issue in issues], [(expected_path, keyword)])
+                    html_safe = document[0]["machine" if field == "ram" else "run_length"]
+                    self.assertGreater(html_safe if isinstance(html_safe, int) else html_safe[field], 4096)
+        reasonable_large = sample()
+        reasonable_large["run_length"] = 10**308
+        self.assertEqual([(i.path, i.keyword) for i in v.validate([reasonable_large])], [((0, "run_length"), "maximum")])
+
+    def test_huge_integers_are_reported_by_the_cli_without_a_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            huge = int("9" * 4300)
+            path = Path(tmp) / "synthetic-overflow.json"
+            path.write_text("[{\"port\":\"p\",\"version\":\"v\",\"machine\":{\"gpu\":\"g\",\"cpu\":\"c\",\"ram\":" + str(huge)
+                            + ",\"driver\":\"d\"},\"setting\":{\"output\":\"o\",\"upscaler\":\"u\",\"upscaler_mode\":\"m\","
+                            + "\"rt\":\"r\",\"frame_generation\":\"f\"},\"scene\":\"s\",\"run_length\":" + str(huge)
+                            + ",\"source\":\"bridge:1\",\"date\":\"2036-01-01\"}]", encoding="utf-8")
+            run = subprocess.run([sys.executable, "-I", str(CLI), str(path)], capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(run.returncode, 1)
+            self.assertNotIn("Traceback", run.stderr)
+            self.assertIn("$[0].machine.ram: must be <= 4096", run.stderr)
+            self.assertIn("$[0].run_length: must be <= 86400", run.stderr)
 
     def test_each_single_top_level_removal_is_rejected_by_the_cli(self) -> None:
         for field in TOP:
@@ -212,6 +250,31 @@ class ValueRuleTests(unittest.TestCase):
         long["scene"] = "x" * 160
         self.assertEqual(v.validate([long]), [])
 
+    def test_nonblank_text_uses_ecmascript_whitespace_semantics(self) -> None:
+        # ECMA-262 \s includes U+FEFF but not U+0085. The same rules apply to
+        # every required text field through the shared nonBlankText definition.
+        for section, field in NESTED:
+            if (section, field) == ("machine", "ram"):
+                continue
+            for whitespace in ("\ufeff", "\u00a0", "\u1680", "\u2000", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\t\n\r\v\f"):
+                with self.subTest(section=section, field=field, whitespace=repr(whitespace)):
+                    record = sample()
+                    record[section][field] = whitespace
+                    self.assertIn((0, section, field), issue_paths([record]))
+            with self.subTest(section=section, field=field, non_whitespace="U+0085"):
+                record = sample()
+                record[section][field] = "\u0085"
+                self.assertEqual(v.validate([record]), [])
+                record[section][field] = "a\u0085b"
+                self.assertEqual(v.validate([record]), [])
+        for field in ("port", "version", "scene"):
+            with self.subTest(field=field):
+                self.assertIn((0, field), issue_paths([{**sample(), field: "\ufeff"}]))
+                self.assertEqual(v.validate([{**sample(), field: "\u0085"}]), [])
+        pattern = sample()
+        pattern["machine"]["driver"] = "driver\u00a0name"
+        self.assertEqual(v.validate([pattern]), [])
+
     def test_machine_and_setting_are_objects(self) -> None:
         for section in ("machine", "setting"):
             for bad in ("text", 123, [], True):
@@ -256,10 +319,10 @@ class ValueRuleTests(unittest.TestCase):
                 self.assertIn((0, "source"), issue_paths([{**sample(), "source": bad}]))
 
     def test_date_must_be_a_real_calendar_date_in_exact_form(self) -> None:
-        for value in ("2036-01-31", "2024-02-29", "2000-02-29"):
+        for value in ("2036-01-31", "2024-02-29", "2000-02-29", "0000-01-01", "0000-02-29"):
             with self.subTest(value=value):
                 self.assertEqual(v.validate([{**sample(), "date": value}]), [])
-        for bad in ("2023-02-29", "2036-13-01", "2036-04-31", "2036-1-1", "20360131", "2036-01-31T00:00:00Z",
+        for bad in ("0000-02-30", "0000-13-01", "1900-02-29", "2023-02-29", "2036-13-01", "2036-04-31", "2036-1-1", "20360131", "2036-01-31T00:00:00Z",
                     "2036-01-31\n", "", 20360131, None, True):
             with self.subTest(bad=bad):
                 self.assertIn((0, "date"), issue_paths([{**sample(), "date": bad}]))

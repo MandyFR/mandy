@@ -8,7 +8,6 @@ and evaluator cannot silently drift apart.
 from __future__ import annotations
 
 import argparse
-import datetime
 import json
 import math
 import re
@@ -76,6 +75,14 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
 def _is_integer(value: Any) -> bool:
     return (isinstance(value, int) and not isinstance(value, bool)) or (
         isinstance(value, float) and math.isfinite(value) and value.is_integer()
@@ -108,7 +115,7 @@ def _matches_type(value: Any, expected: str) -> bool:
     if expected == "string":
         return isinstance(value, str)
     if expected == "number":
-        return _is_number(value) and math.isfinite(value)
+        return _is_finite_number(value)
     if expected == "integer":
         return _is_integer(value)
     if expected == "boolean":
@@ -116,11 +123,15 @@ def _matches_type(value: Any, expected: str) -> bool:
     return value is None
 
 
-def _compile_pattern(pattern: str) -> re.Pattern[str]:
-    """Adapt the ECMA-style ``$`` end anchor to Python's strict end anchor.
+_ECMA_SPACE_CLASS_BODY = r"\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"
 
-    Python's ``$`` also matches before a final newline; JSON Schema's does not.
-    The bundled patterns use only constructs with the same meaning in both.
+
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    """Translate the ECMA-262 pattern features that differ in Python's engine.
+
+    ECMA '$' is a strict end anchor. ECMA whitespace for \\s/\\S is the listed
+    Unicode space separators and line terminators plus the BOM; unlike Python
+    it excludes U+0085. Other constructs used by the bundled schema are shared.
     """
     out: list[str] = []
     in_class = False
@@ -128,7 +139,16 @@ def _compile_pattern(pattern: str) -> re.Pattern[str]:
     while i < len(pattern):
         char = pattern[i]
         if char == "\\" and i + 1 < len(pattern):
-            out.append(pattern[i:i + 2])
+            escaped = pattern[i + 1]
+            if escaped in ("s", "S"):
+                if in_class:
+                    if escaped == "S":
+                        raise SchemaError(r"\S inside a character class is not supported")
+                    out.append(_ECMA_SPACE_CLASS_BODY)
+                else:
+                    out.append(("[^" if escaped == "S" else "[") + _ECMA_SPACE_CLASS_BODY + "]")
+            else:
+                out.append(pattern[i:i + 2])
             i += 2
             continue
         if in_class:
@@ -145,13 +165,17 @@ def _compile_pattern(pattern: str) -> re.Pattern[str]:
 
 
 def _valid_calendar_date(value: str) -> bool:
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+    match = re.fullmatch(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", value)
+    if not match:
         return False
-    try:
-        datetime.date.fromisoformat(value)
-    except ValueError:
+    year, month, day = (int(part) for part in match.groups())
+    if not 1 <= month <= 12:
         return False
-    return True
+    # RFC 3339's four-digit year includes year 0000; use its proleptic Gregorian
+    # calendar, which Python's datetime does not represent at that boundary.
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    return 1 <= day <= days[month - 1]
 
 
 class _Evaluator:
@@ -192,7 +216,7 @@ class _Evaluator:
                     problems.append(Issue(path, f"does not match pattern {pattern!r}", "pattern"))
             if "format" in schema and schema["format"] == "date" and not _valid_calendar_date(value):
                 problems.append(Issue(path, "is not a valid calendar date in YYYY-MM-DD form", "format"))
-        if _is_number(value) and math.isfinite(value):
+        if _is_finite_number(value):
             if "minimum" in schema and value < schema["minimum"]:
                 problems.append(Issue(path, f"must be >= {schema['minimum']}", "minimum"))
             if "maximum" in schema and value > schema["maximum"]:
@@ -289,7 +313,7 @@ def schema_problems(schema: Any) -> list[str]:
             else:
                 for name, child in node["$defs"].items():
                     walk(child, f"{location}.$defs.{name}")
-        if "type" in node and node["type"] not in TYPES:
+        if "type" in node and (not isinstance(node["type"], str) or node["type"] not in TYPES):
             problem(location, f"type must be one of {sorted(TYPES)}")
         if "properties" in node:
             if not isinstance(node["properties"], dict):
@@ -314,10 +338,10 @@ def schema_problems(schema: Any) -> list[str]:
             else:
                 try:
                     _compile_pattern(node["pattern"])
-                except re.error as exc:
+                except (re.error, SchemaError) as exc:
                     problem(location, f"invalid pattern: {exc}")
         for keyword in ("minimum", "maximum", "exclusiveMinimum"):
-            if keyword in node and (not _is_number(node[keyword]) or not math.isfinite(node[keyword])):
+            if keyword in node and not _is_finite_number(node[keyword]):
                 problem(location, f"{keyword} must be a finite number")
         if "minimum" in node and "maximum" in node and _is_number(node["minimum"]) and _is_number(node["maximum"]) and node["minimum"] > node["maximum"]:
             problem(location, "minimum is greater than maximum")
