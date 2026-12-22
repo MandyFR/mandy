@@ -818,7 +818,7 @@ describe('Game files', () => {
     i18n.setLang('fr')
     await user.click(await screen.findByRole('button', { name: 'Vérifier tous les fichiers' }))
     const card = screen.getByRole('heading', { name: 'Fichiers du jeu' }).closest('section') as HTMLElement
-    await waitFor(() => expect(card).toHaveTextContent('Choisissez d\u2019abord le dossier du jeu'))
+    await waitFor(() => expect(card).toHaveTextContent('Choisis d\u2019abord le dossier du jeu'))
   })
 
   test('the size problem keeps a no-break space between the count and its unit in French', async () => {

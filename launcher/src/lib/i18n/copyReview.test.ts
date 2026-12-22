@@ -118,17 +118,20 @@ describe('labels', () => {
     expect(t('setting.upscaler_mode.choice.quality')).toBe(quality)
   })
 
-  // The form of address of the SETTINGS page: tu in French, tú in Spanish, você in Portuguese, Sie in German, вы in
-  // Russian.
+  // The form of address: tu in French, tú in Spanish, você in Portuguese, Sie in German, вы in Russian. All of the
+  // French says so; some older German texts outside these pages still say du.
+  const PAGES = /^(?:settings?|news|message|playbar|report)\./
   test.each([
-    ['fr', /\b(?:vous|votre|vos|(?!assez)\w+ez)\b/i],
-    ['de', /\b(?:du|dich|dir|dein\w*)\b/i],
-    ['ru', /(?:^|\s)(?:ты|тебя|тебе|тво\S+)(?=\s|$|[.,])/i],
-  ] as const)('%s: one form of address on the SETTINGS page', async (lang, other) => {
-    const table = (await import(`./locales/${lang}.json`)).default as Record<string, string>
-    const page = Object.entries(table).filter(([id]) => /^(?:settings?|news|message|playbar)\./.test(id))
-    expect(page.length).toBeGreaterThan(150)
-    for (const [id, text] of page) expect(text, id).not.toMatch(other)
+    ['fr', /\b(?:vous|votre|vos|vôtres?|(?!(?:ass|ch)ez)\w+ez)\b/i, /./],
+    ['de', /\b(?:du|dich|dir|dein\w*)\b/i, PAGES],
+    ['ru', /(?:^|\s)(?:ты|тебя|тебе|тво\S+)(?=\s|$|[.,])/i, PAGES],
+  ] as const)('%s: one form of address', async (lang, other, ids) => {
+    for (const name of [lang, `${lang}.backend`]) {
+      const table = (await import(`./locales/${name}.json`)).default as Record<string, string>
+      const texts = Object.entries(table).filter(([id]) => ids.test(id))
+      if (name === lang) expect(texts.length).toBeGreaterThan(150)
+      for (const [id, text] of texts) expect(text, id).not.toMatch(other)
+    }
   })
 
   test('American spelling', () => {

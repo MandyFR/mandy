@@ -569,7 +569,7 @@ describe('the buttons', () => {
     await toPlaying(t)
     await userEvent.setup().click(playButton())
     await waitFor(() => expect(stores.notices.items).toHaveLength(1))
-    expect(stores.notices.items[0]?.body).toBe('Choisissez d’abord le dossier du jeu dans Réglages → Jeu et dossiers.')
+    expect(stores.notices.items[0]?.body).toBe('Choisis d’abord le dossier du jeu dans Réglages → Jeu et dossiers.')
   })
 
   test('PLAY waits while an NVIDIA profile run is active, as the other operations do', async () => {
