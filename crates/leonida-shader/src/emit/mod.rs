@@ -109,6 +109,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod float_counts;
 pub mod lmul;
 pub mod hpairs;
 /// The 16-bit pairs kept packed, translated with each level.
@@ -138,11 +139,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 // amd-only: begin
-pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
+pub use amd::{
+    host_amd, host_rdna2, host_rx_9000, rdna2_device, rx_9000_device, set_host_amd, set_host_rdna2, set_host_rx_9000,
+};
 pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
 pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
-pub use passes::{host_native_16bit, set_host_native_16bit};
+pub use passes::{FastMath, fast_math, fast_math_card, host_native_16bit, set_host_native_16bit, with_fast_math};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -1270,7 +1273,9 @@ fn emit_program(
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
-            passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || lower::lower(&parts))
+            passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || {
+                passes::with_own_rounding(by_hash::own_rounding(c), || lower::lower(&parts))
+            })
         })
     })?;
     let wave_size = l.wave_size;

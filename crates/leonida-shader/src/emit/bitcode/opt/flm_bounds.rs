@@ -394,7 +394,7 @@ impl Module {
         })
     }
 
-    fn is_f32(&self, ty: Ty) -> bool {
+    pub(super) fn is_f32(&self, ty: Ty) -> bool {
         matches!(self.types[ty.0 as usize], TypeDef::Float)
     }
 
@@ -598,7 +598,7 @@ mod tests {
     }
 
     fn optimised(mut m: Module, sound: bool) -> Module {
-        crate::emit::passes::with_flm3(true, || {
+        crate::emit::passes::with_fast_math(crate::emit::passes::FastMath::Flm3, || {
             crate::emit::passes::with_flm_fmad(sound, || m.optimise(ALL))
         });
         m

@@ -1394,6 +1394,11 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // The rows two passes compare bit for bit: position, target slice, viewport, clip and cull
+        // distances, depth.
+        let strict = |kind: u8| matches!(kind, 3 | 4 | 5 | 6 | 7 | 17 | 18 | 19);
+        let strict = self.outputs.iter().enumerate().filter(|(_, e)| strict(e.kind)).map(|(row, _)| row as u32).collect();
+        self.m.set_strict_outputs(strict);
         let passes = self.optimise_for_finish();
         // One raw load for adjacent dwords (`CBV_RAW_GROUPS`), after the clean-up has made one
         // value of each handle and offset term; the loads and terms it leaves unread go after.
@@ -1403,6 +1408,10 @@ impl Shader {
         {
             self.m.optimise(super::bitcode::opt::DEAD);
         }
+        if super::passes::full_fast_math() {
+            self.m.mark_fast_ops();
+        }
+        super::float_counts::note(|| (self.m.float_counts(), self.flags & flags::RAYTRACING_TIER_1_1 != 0));
         if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [

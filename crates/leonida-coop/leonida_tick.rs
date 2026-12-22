@@ -177,6 +177,14 @@ pub enum RaceSaid {
 
 static RACE_ASKED: AtomicBool = AtomicBool::new(false);
 static RACE_SAID: Mutex<Option<RaceSaid>> = Mutex::new(None);
+/// [`leonida_race_point`].
+static RACE_POINT: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+
+/// Where the next race ends, in place of the point placed on the map: for a test that has no mouse
+/// to place one. Kept here alone: this build's address table has no way to place one on the map.
+pub fn leonida_race_point(to: [f32; 2]) {
+    *RACE_POINT.lock().unwrap_or_else(|e| e.into_inner()) = Some(to);
+}
 
 /// Asks for a race to the point placed on the map; the title's next update starts it, and
 /// [`leonida_race_said`] says how that went.
@@ -197,7 +205,10 @@ fn leonida_start_race(base: u64, rvas: &RvaTable) -> RaceSaid {
         .map(|ped| read_current_vehicle(base, rvas).unwrap_or(ped))
         .and_then(|at| trainer::read_entity_basis_and_pos(at, rvas));
     let Some((_, _, _, from)) = from else { return RaceSaid::Not };
-    let to = trainer::leonida_placed_point(base, rvas)
+    let given = RACE_POINT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let to = given
+        .map(|[x, y]| [x, y, 0.0])
+        .or_else(|| trainer::leonida_placed_point(base, rvas))
         .filter(|to| (to[0] - from[0]).hypot(to[1] - from[1]) >= RACE_LEAST_M);
     match to {
         Some(to) if crate::coop::start_street_race(from, to) => RaceSaid::Started,
