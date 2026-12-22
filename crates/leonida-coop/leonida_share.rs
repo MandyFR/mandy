@@ -65,11 +65,6 @@ impl Title<'_> {
         }
     }
 
-    /// The title's own number of an entity: another one at the same address has another.
-    fn number(&self, entity: u64) -> u32 {
-        trainer::safe_read::<u32>((entity + self.rvas.ped_entity_id) as usize).unwrap_or(0)
-    }
-
     fn read(&self, entity: u64, kind: ThingKind) -> Option<Thing> {
         let (pos, turn) = self.place(entity)?;
         let vel = read_entity_velocity_direct(self.base, self.rvas, entity).unwrap_or([0.0; 3]);
@@ -132,6 +127,10 @@ impl World for Title<'_> {
         trainer::is_entity_live_in_pool(self.base, self.rvas, self.pool(kind), entity)
     }
 
+    fn number(&self, entity: u64) -> u32 {
+        entity_number(self.rvas, entity)
+    }
+
     fn place(&self, entity: u64) -> Option<([f32; 3], [f32; 3])> {
         let (right, fwd, up, pos) = trainer::read_entity_basis_and_pos(entity, self.rvas)?;
         let (heading, pitch, roll) = extract_yaw_pitch_roll_from_basis(right, fwd, up);
@@ -151,6 +150,8 @@ impl World for Title<'_> {
         let left = self.players.iter().find(|p| p.id == owner).map(|p| p.left)?;
         let near = |at: [f32; 3]| (0..3).map(|i| (at[i] - thing.pos[i]).powi(2)).sum::<f32>() < 100.0;
         (left > 0x10000
+            // (Not one of this world they had borrowed.)
+            && made_here(self.rvas, left)
             && !self.copies.contains(&left)
             && self.live(ThingKind::Vehicle, left)
             && read_entity_model_hash64(left) == thing.model
@@ -188,6 +189,10 @@ impl World for Title<'_> {
         }
     }
 
+    fn not_wanted(&mut self, uid: u32) {
+        person_not_wanted(uid);
+    }
+
     fn put(&mut self, _kind: ThingKind, entity: u64, thing: &Thing) {
         let [heading, pitch, roll] = thing.turn;
         let (right, fwd, _) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
@@ -215,13 +220,18 @@ fn is_copy_key(key: u64) -> bool {
     key & (COPY_KEY | COOP_WS_TAG_BIT) == COPY_KEY
 }
 
+/// Whether the copy asked for as `key` is still to be made.
+fn copy_is_wanted(key: u64) -> bool {
+    crate::share::with(|s| s.theirs.asked(coop_spawn_key_id32(key)).is_some())
+}
+
 /// The title made the vehicle asked for as `key`: ready to be used, in its maker's colours. False when nobody wants it
 /// any more: the engine takes it away.
 fn copy_made(base: u64, rvas: &RvaTable, key: u64, entity: u64) -> bool {
     let uid = coop_spawn_key_id32(key);
     let Some(thing) = crate::share::with(|s| {
         let thing = s.theirs.asked(uid);
-        thing.filter(|_| s.theirs.made(uid, entity))
+        thing.filter(|_| s.theirs.made(uid, entity, entity_number(rvas, entity)))
     }) else {
         return false;
     };

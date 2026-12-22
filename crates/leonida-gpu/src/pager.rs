@@ -339,7 +339,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = category_budget(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -356,6 +356,25 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The largest category budget kept as it is when the pool's is lowered, and
+/// the least pool that keeps them ([`category_budget`]).
+const SMALL_CATEGORY: u64 = 16 << 20;
+const SMALL_CATEGORIES_FROM: u64 = 1 << 30;
+
+/// A category's budget for a pool lowered from `pool` to `asked`: in
+/// proportion, but a small one ([`SMALL_CATEGORY`] or less) stays whole, as
+/// long as the pool is not tiny. The small ones (16, 8, 16 and 1 MB for the
+/// Series S, 8 and 1 MB for the Series X) are what menus, the phone and the
+/// map load on demand: cut to a third they hold less than one of their
+/// textures, for a few megabytes in all.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn category_budget(own: u64, asked: u64, pool: u64) -> u64 {
+    if own <= SMALL_CATEGORY && asked >= SMALL_CATEGORIES_FROM {
+        return own & !0xFFFF;
+    }
+    ((u128::from(own) * u128::from(asked) / u128::from(pool)) as u64) & !0xFFFF
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -2011,6 +2030,23 @@ mod tests {
         assert!(over_auto_line(mb(500), mb(1000)).is_none());
         assert!(over_auto_line(0, mb(1000)).is_none(), "none asked for");
         assert!(over_auto_line(mb(2600), 0).is_none(), "a card with no automatic budget");
+    }
+
+    #[test]
+    fn a_lowered_pool_keeps_its_small_categories_whole() {
+        const MIB: u64 = 1 << 20;
+        let of = |asked: u64, pool: u64, categories: [u64; 10]| {
+            categories.map(|c| category_budget(c * MIB, asked * MIB, pool * MIB) / MIB)
+        };
+        // Series S at 2048 of 3991 MB: the large ones by the ratio, the four small ones whole.
+        let s = of(2048, 3991, [1249, 250, 144, 520, 16, 8, 16, 1, 0, 80]);
+        assert_eq!(s, [640, 128, 73, 266, 16, 8, 16, 1, 0, 41]);
+        // Series X at 4000 of 6236 MB, an 8 GB card.
+        let x = of(4000, 6236, [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0]);
+        assert_eq!(x, [1189, 157, 128, 51, 64, 41, 8, 41, 1, 0]);
+        // What they keep over the ratio is a few megabytes, and a tiny pool keeps nothing.
+        assert_eq!(of(768, 3991, [0, 0, 0, 0, 16, 8, 16, 1, 0, 0])[4..8], [3, 1, 3, 0]);
+        assert_eq!(category_budget(16 * MIB + 0x1234, 2048 * MIB, 3991 * MIB) & 0xFFFF, 0);
     }
 
     #[test]

@@ -145,7 +145,7 @@ struct Now {
     racing: bool,
     /// The mode chosen for a session of the player's own.
     chosen: Mode,
-    /// Whether the story can be chosen, and said yes to.
+    /// Whether the story can be chosen, and said yes to (`LEONIDA_ONLINE_STORY=0`: not).
     story_open: bool,
 }
 
@@ -342,6 +342,9 @@ pub(super) fn heading(s: &State) -> (String, String, bool) {
                 let names = with(s);
                 if !names.is_empty() {
                     format("online.with", &[&names.join(", ")])
+                } else if is.host && !is.invite {
+                    // (A host always has one, but once the relay that knows the code is gone.)
+                    t("online.relay.gone").to_owned()
                 } else if is.host {
                     t("online.alone.text").to_owned()
                 } else {
@@ -443,7 +446,7 @@ pub(super) fn set_value(s: &mut State, row: Row, to: usize) {
                 lock(&CHOSEN).mode = *mode;
                 follow(s);
             } else {
-                s.menu.note = Some(t("online.mode.not_yet").to_owned());
+                s.menu.note = Some(t("online.mode.closed").to_owned());
             }
         }
         Row::Players => {
@@ -510,7 +513,10 @@ pub(super) fn label(s: &State, row: Row) -> String {
 
 /// The text typed on `row`, while one is.
 fn being_typed(row: Row) -> Option<String> {
-    lock(&TYPING).as_ref().filter(|typed| typed.row == row).map(|typed| format!("{}_", typed.text))
+    let hidden = row == Row::Join && online::filmed();
+    lock(&TYPING).as_ref().filter(|typed| typed.row == row).map(|typed| {
+        format!("{}_", if hidden { "*".repeat(typed.text.chars().count()) } else { typed.text.clone() })
+    })
 }
 
 /// What stands at the right of a row: what it says, or what its button does.
@@ -557,7 +563,6 @@ pub(super) fn about(s: &State, row: Row) -> String {
     let key = match row {
         Row::HostDirect => return format("online.host_direct.about", &[&config(&s.path).port]),
         Row::Mode if is.chosen != Mode::Free => "online.mode.about_story",
-        Row::Mode if !is.story_open => "online.mode.about_soon",
         Row::Story if is.mode.is_some() => "online.story.about_beside",
         _ => return t(&format!("online.{}.about", key(row))).to_owned(),
     };
@@ -690,7 +695,7 @@ pub(super) fn run(s: &mut State, row: Row) {
             go(s, if row == Row::HostCode { Ask::HostCode } else { direct })
         }
         Row::Invite => Some(match online::invite() {
-            Some(text) if online::copy(&text) => format("online.done.copied", &[&text]),
+            Some(text) if online::copy(&text) => format("online.done.copied", &[&online::on_screen(&text)]),
             _ => t("online.err.copy").to_owned(),
         }),
         Row::Cancel => {
@@ -714,7 +719,8 @@ pub(super) fn unfold(s: &mut State, open: bool) {
 }
 
 /// The session as the tab's rows would, for a test that has no keyboard (the game actions' `online`): `host`
-/// (a room code), `host:<port>` (by this PC's address), `join:<code or address>`, `leave`, `status`; before
+/// (a room code), `host:<port>` (by this PC's address), `join:<invitation>`, `invite` (copies the session's: nothing
+/// of it is in the answer, which goes into a log), `leave`, `status`; before
 /// hosting `mode:free`, `mode:2` or `mode:4` (the story, where it is open); `shoot:0` or `1`, `untouched:0` or `1`,
 /// `race:1` or `0`, `point:<x>,<y>`, where the next race ends in place of the point on the map, and `story:yes`, a
 /// guest's yes to the host's story. With the tab's own name and its choice about
@@ -732,10 +738,14 @@ pub fn asked(what: &str) -> Result<String, String> {
             None
         }
         None if what == "host" => Some(Ask::HostCode),
+        None if what == "invite" => {
+            let copied = online::invite().is_some_and(|text| online::copy(&text));
+            return if copied { Ok("copied".to_owned()) } else { Err(t("online.err.copy").to_owned()) };
+        }
         Some(("mode", n)) => {
             let mode = n.parse().map_or(Mode::Free, Mode::Story);
             if !Mode::ALL.contains(&mode) || !mode.can_be_chosen() {
-                return Err(t("online.mode.not_yet").to_owned());
+                return Err(t("online.mode.closed").to_owned());
             }
             lock(&CHOSEN).mode = mode;
             None
@@ -769,12 +779,12 @@ pub fn asked(what: &str) -> Result<String, String> {
         Some(("host", port)) => Some(Ask::HostDirect(
             port.parse().map_err(|_| format!("{port} is not a port"))?,
         )),
-        Some(("join", to)) => Some(Ask::Join(
-            online::join_text(to).ok_or_else(|| t("online.err.join_text").to_owned())?,
-        )),
+        Some(("join", to)) => Some(Ask::Join(online::join_text(to).ok_or_else(|| not_one(to))?)),
         _ => {
+            // (Without the rest of the line: it may be an invitation.)
+            let what = what.split(':').next().unwrap_or_default();
             return Err(format!(
-                "{what}: not host, host:<port>, join:<code or address>, leave, status, mode:<free, 2 or 4>, \
+                "{what}: not host, host:<port>, join:<invitation>, invite, leave, status, mode:<free, 2 or 4>, \
                  shoot:<0 or 1>, untouched:<0 or 1>, race:<0 or 1>, point:<x>,<y> or story:yes"
             ));
         }
@@ -784,7 +794,12 @@ pub fn asked(what: &str) -> Result<String, String> {
         online::set_share_everything(c.share);
         online::go(&path, ask, &c.name, rules(&c))?;
     }
-    Ok(format!("{} | {}", online::status(), online::note()))
+    Ok(format!("{} | {}", online::for_log(), online::note()))
+}
+
+/// What is said of a text that is no invitation.
+fn not_one(text: &str) -> String {
+    t(if online::is_cut(text) { "online.err.invite_short" } else { "online.err.join_text" }).to_owned()
 }
 
 /// The text typed on `row`, taken with Enter.
@@ -811,7 +826,7 @@ fn take(s: &mut State, row: Row, text: &str) {
                 s.menu.look.online.from = Some(row);
                 go(s, Ask::Join(text))
             }
-            None => Some(t("online.err.join_text").to_owned()),
+            None => Some(not_one(text)),
         },
         Row::Say if !text.trim().is_empty() && !online::say(text) => {
             Some(t("online.err.not_said").to_owned())
@@ -1240,7 +1255,7 @@ pub(super) mod tests {
         let status = line(&[
             format("online.status.players", &[&3]),
             now.mode.map_or(String::new(), Mode::text),
-            format("online.status.code", &[&"K7M-9P2"]),
+            format("online.status.code", &[&"K7M-9P2-4HTQ-XB7P"]),
         ]);
         s.menu.look.online.pretended = Some(Pretended {
             now,
@@ -1567,7 +1582,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_modes_are_shown_and_a_closed_one_cannot_be_chosen() {
+    fn the_modes_are_shown_and_each_can_be_chosen() {
         let mut s = state();
         let (names, at, default) = values(&s, Row::Mode);
         assert_eq!((names.len(), at, default), (3, 0, Some(0)));
@@ -1578,8 +1593,7 @@ pub(super) mod tests {
             assert_eq!(names[1], format("online.mode.story", &[&2]));
             set_value(&mut s, Row::Mode, 1);
             assert_eq!(lock(&CHOSEN).mode, Mode::Free);
-            assert_eq!(s.menu.note.as_deref(), Some(t("online.mode.not_yet")));
-            assert_eq!(about(&s, Row::Mode), t("online.mode.about_soon"), "said on its row, and nowhere else");
+            assert_eq!(s.menu.note.as_deref(), Some(t("online.mode.closed")));
         }
         let (names, _, default) = values(&s, Row::Players);
         assert_eq!((names.first().map(String::as_str), default), (Some("2"), Some(names.len() - 1)));
@@ -1601,7 +1615,7 @@ pub(super) mod tests {
         };
         let en = read("en");
         assert!(en.len() >= 90, "{}", en.len());
-        // The modes stand side by side, so that those to come are seen: at the scale where the letters are rounded up
+        // The modes stand side by side, so that all of them are seen: at the scale where the letters are rounded up
         // the most.
         let mut fonts = leonida_menu::style::Type::new(crate::settings::cards::font_source());
         let side_by_side = |fonts: &mut leonida_menu::style::Type, texts: &std::collections::BTreeMap<String, String>| {
@@ -1669,14 +1683,15 @@ pub(super) mod tests {
             }
         }
         let words = "tab back home.title home.text create.text connecting.text cancel.text alone.text with mode.free mode.story \
-            mode.about_soon mode.about_story mode.not_yet story.about_beside story.asked story.until story.beside \
+            mode.about_story mode.closed story.about_beside story.asked story.until story.beside \
             shoot_told.out race.on do.join do.create do.host do.cancel do.invite do.write do.start do.stop do.leave \
             hud.race hud.race.go hud.race.finish hud.race.won hud.shoot.on hud.shoot.off \
             err.no_point err.no_race err.no_story hud.joined hud.left hud.you hud.more hud.key hud.write \
             warning partly typing done.copied done.left done.ended status.off status.connecting status.alone \
-            status.waiting status.players status.code status.offered err.off err.already err.broken err.no_game err.build \
+            status.waiting status.players status.code status.code_dead status.offered relay.gone relay.back err.busy \
+            err.sent_away hud.not_given hud.not_got err.off err.already err.broken err.no_game err.build \
             err.hook err.saves no_saves err.no_room err.full err.password err.no_answer err.other err.copy err.join_text \
-            err.not_said";
+            err.not_said err.invite_short err.invite_wrong invite_old";
         words
             .split_whitespace()
             .for_each(|word| has(&format!("online.{word}")));

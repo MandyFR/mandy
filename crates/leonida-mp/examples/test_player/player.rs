@@ -6,10 +6,12 @@ use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use leonida_invite::{Door, News, Way, Why};
 use leonida_mp::*;
 
 use crate::race::Race;
 use crate::share::Share;
+use crate::visit::{Borrowed, TURN, Visit};
 use crate::{Config, Scenario};
 
 /// The two protagonists' models (`protag_model_hash_0` and `_1` of `leonida-coop`'s address table).
@@ -130,6 +132,9 @@ pub struct Player {
     scenario: Scenario,
     seconds: f32,
     sock: UdpSocket,
+    /// The host's address, and the door it is shown the invitation at; without one, an older game.
+    to: SocketAddr,
+    door: Option<Door>,
     born: Instant,
 
     host_id: Option<u32>,
@@ -156,6 +161,10 @@ pub struct Player {
     chat_sent: bool,
     race: Race,
     pub share: Share,
+    pub visit: Visit,
+    pub borrowed: Borrowed,
+    /// The model of the car driven.
+    car: u64,
 
     sent: u64,
     received: u64,
@@ -188,6 +197,11 @@ impl Player {
             scenario: config.scenario,
             seconds: config.seconds as f32,
             sock,
+            to: config.to,
+            door: config
+                .secret
+                .clone()
+                .and_then(|s| Door::guest(s, &[], id, Way::Straight(config.to), 0)),
             born: now,
             host_id: None,
             host: None,
@@ -210,6 +224,9 @@ impl Player {
             chat_sent: false,
             race: Race::default(),
             share: Share::new(config.object),
+            visit: Visit::default(),
+            borrowed: Borrowed::default(),
+            car: CAR,
             sent: 0,
             received: 0,
             ping_ms: None,
@@ -272,9 +289,44 @@ impl Player {
                 Err(e) => self.note_error(e.kind()),
             }
         }
+        self.at_the_door(now);
+    }
+
+    /// What is said at the host's door, and how that went.
+    fn at_the_door(&mut self, now: Instant) {
+        let ms = self.clock_ms(now);
+        let Some(door) = self.door.as_mut().filter(|_| self.out.is_none()) else { return };
+        door.step(ms);
+        let (out, news) = (door.take_out(), door.take_news());
+        for (_, bytes) in out {
+            self.send(&bytes);
+        }
+        for said in news {
+            if let News::Refused(why) = said {
+                self.out = Some(match why {
+                    Why::Short | Why::Wrong => "refusé : cette invitation n'est pas celle de la partie",
+                    Why::Full => "refusé : la partie est complète",
+                    Why::Over => "la partie de cette invitation est finie",
+                });
+            }
+        }
+    }
+
+    /// Whether the host may be spoken to: it was shown the invitation, or there is none to show.
+    fn may_speak(&self) -> bool {
+        self.door.as_ref().is_none_or(Door::is_in)
     }
 
     fn take(&mut self, bytes: &[u8], now: Instant) {
+        if leonida_invite::is_ours(bytes) {
+            (self.received, self.port_closed) = (self.received + 1, false);
+            let (ms, way) = (self.clock_ms(now), Way::Straight(self.to));
+            match &mut self.door {
+                Some(door) => door.hear(way, true, bytes, ms),
+                None => self.out = Some("refusé : l'hôte demande l'invitation entière (--invite)"),
+            }
+            return;
+        }
         // As the game does, whoever asks: a direct host lets nobody in who does not answer.
         if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
             self.send(&RelayMessage::Pong { nonce, client_ms }.encode());
@@ -306,6 +358,8 @@ impl Player {
                         pos: s.pos,
                         model: s.ped_model,
                     });
+                    self.visit.host(&s, now);
+                    self.borrowed.host(&s, now);
                 }
             }
             MycpPacket::State(s) if s.kind == PKT_BYE => {
@@ -331,7 +385,7 @@ impl Player {
                     "renvoyé par l'hôte"
                 });
             }
-            MycpPacket::Share(p) => self.share.heard(&p, self.id),
+            MycpPacket::Share(p) => self.share.heard(&p, self.id, self.host_id),
             // Only the host starts and stops a race.
             MycpPacket::PartySync(p) if self.host_id == Some(p.peer_id) => {
                 self.race.told(&p.msg, now);
@@ -352,7 +406,7 @@ impl Player {
             Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Fly
             }
-            Scenario::Drive | Scenario::Fly | Scenario::Chat => Doing::Walk,
+            Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
         }
@@ -365,7 +419,7 @@ impl Player {
             .as_secs_f32()
             .clamp(0.001, 0.25);
         self.last_tick = now;
-        if self.is_out() {
+        if self.is_out() || !self.may_speak() {
             return;
         }
         let t = self.met_at.map(|m| now.duration_since(m).as_secs_f32());
@@ -412,8 +466,17 @@ impl Player {
             // The path instead of the circle, and beside the finish once there.
             (self.center, self.radius) = (at, 0.0);
             doing = Doing::Drive;
+        } else if self.scenario == Scenario::Borrow
+            && self.index == 0
+            && let Some((model, middle, angle)) = self.borrowed.drives(now)
+        {
+            // The first player takes the car, the others watch.
+            (self.car, self.angle, self.radius) = (model, angle % TAU, TURN);
+            self.center = [middle[0], middle[1], middle[2] + CAR_ORIGIN_DROP];
+            doing = Doing::Drive;
         } else {
-            self.step(host_pos, doing, dt);
+            let around = self.visit.place.filter(|_| self.scenario == Scenario::Far);
+            self.step(around.unwrap_or(host_pos), doing, dt);
         }
         if let Some(msg) = self.race.progress(self.pos, now) {
             let seq = self.seq;
@@ -429,6 +492,16 @@ impl Player {
         self.send(&state.encode());
 
         let host_id = self.host_id.unwrap_or(0);
+        if self.scenario == Scenario::Far
+            && let Some(hit) = self.visit.hit(self.id, host_id, now)
+        {
+            self.send(&hit);
+        }
+        if self.scenario == Scenario::Borrow && self.index == 0 && self.borrowed.is_over(now) {
+            self.say_goodbye();
+            self.out = Some("parti avec la voiture de l'hôte");
+            return;
+        }
         for bytes in self.share.due(self.scenario, (t, self.seconds), (self.id, host_id), host_pos, now) {
             self.send(&bytes);
         }
@@ -560,12 +633,15 @@ impl Player {
                 s.flags |= FLAG_IN_VEHICLE;
                 s.action_flags = ACT_IN_VEH;
                 s.seat_idx = 0;
-                s.veh_model = CAR;
+                s.veh_model = self.car;
                 s.veh_pos = [pos[0], pos[1], pos[2] - CAR_ORIGIN_DROP];
                 s.veh_heading_deg = self.heading;
                 s.veh_yaw_rate_deg_s = if r > 0.0 { (CAR_SPEED / r).to_degrees() } else { 0.0 };
-                s.veh_rgb = [255, 64, 160];
-                s.has_veh_rgb = true;
+                // (Another player's car keeps its colour.)
+                if self.scenario != Scenario::Borrow {
+                    s.veh_rgb = [255, 64, 160];
+                    s.has_veh_rgb = true;
+                }
                 s.veh_steer_rad = 0.24;
                 s.veh_throttle_brake = 72;
                 s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
@@ -593,7 +669,7 @@ impl Player {
     }
 
     pub fn say_goodbye(&mut self) {
-        if !self.is_out() {
+        if !self.is_out() && self.may_speak() {
             let bye = self.blank(PKT_BYE, Instant::now());
             self.send(&bye.encode());
         }
@@ -623,21 +699,42 @@ impl Player {
         if self.share.host_things > 0 {
             line.push_str(&format!(" | choses de l'hôte {}", self.share.host_things));
         }
-        for yes in &self.share.answers {
-            line.push_str(if *yes { " | cadeau pris" } else { " | cadeau refusé" });
+        match self.scenario {
+            Scenario::Far => line.push_str(&format!(" | {}", self.visit.says())),
+            Scenario::Borrow if self.index == 0 => line.push_str(&format!(" | {}", self.borrowed.says())),
+            Scenario::Borrow => line.push_str(&format!(" | {}", self.share.says_cars())),
+            _ => {}
+        }
+        for reply in &self.share.answers {
+            line.push_str(match reply {
+                Reply::Yes => " | cadeau pris",
+                Reply::No => " | cadeau refusé",
+                Reply::Failed => " | cadeau accepté, mais leur jeu n'a pas pu le donner",
+            });
         }
         line
     }
 
     pub fn verdict(&self) -> String {
         let what = match (self.met_host(), self.host_id.is_some()) {
-            (true, _) => "OK : l'hôte a répondu et envoyé sa position",
-            (false, true) => "ÉCHEC : l'hôte répond mais n'a pas de position (pas encore en jeu ?)",
-            (false, false) if self.port_closed => "ÉCHEC : aucun hôte n'écoute sur ce port",
-            (false, false) => "ÉCHEC : aucune réponse de l'hôte",
+            (true, _) => "OK : l'hôte a répondu et envoyé sa position".to_owned(),
+            (false, true) => {
+                "ÉCHEC : l'hôte répond mais n'a pas de position (pas encore en jeu ?)".to_owned()
+            }
+            (false, false) => match self.out {
+                Some(why) => format!("ÉCHEC : {why}"),
+                None if self.port_closed => "ÉCHEC : aucun hôte n'écoute sur ce port".to_owned(),
+                None => "ÉCHEC : aucune réponse de l'hôte".to_owned(),
+            },
+        };
+        let seen = match self.scenario {
+            Scenario::Far => format!(" ; {}", self.visit.says()),
+            Scenario::Borrow if self.index == 0 => format!(" ; {}", self.borrowed.says()),
+            Scenario::Borrow => format!(" ; {}", self.share.says_cars()),
+            _ => String::new(),
         };
         format!(
-            "{} : {what} ({} envoyés, {} reçus)",
+            "{} : {what}{seen} ({} envoyés, {} reçus)",
             self.name, self.sent, self.received
         )
     }

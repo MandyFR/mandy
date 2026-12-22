@@ -397,7 +397,10 @@ pub(crate) extern "system" fn wait(
     let mut late = None;
     let mut spun = Duration::ZERO;
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        // (A poll with no time to wait goes back at once: a sleep of none gives its turn away.)
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
         TIMEOUT
     } else if let Some(until) = held {
         (spun, _) = wait_until(until, Instant::now, std::thread::sleep);

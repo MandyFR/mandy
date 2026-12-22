@@ -5,8 +5,10 @@
 // for, and the engine believed it from any address. These checks tie a player's number to where
 // their packets come from (the relay's own word for it, the host of a direct session, the
 // address a player joined from), so that a stranger who learned an address, or one player of the
-// lobby, cannot speak for another player, for the host or for a server. A forged source address
-// still passes: only encryption would stop that.
+// lobby, cannot speak for another player, for the host or for a server. In a session with a door
+// (`leonida_door.rs`: every one this PC hosts, or joins with a whole invitation) that is the
+// address a player proved to be at; the rest here is for a guest of an older host. A forged source
+// address still passes: only a mark on every packet would stop that.
 
 /// Where the engine's sockets listen: everywhere, or in the tests on this PC alone, from where
 /// Windows lets nothing out to the network.
@@ -63,119 +65,33 @@ fn relay_vouches_for(sender: u32, packet: &MycpPacket) -> bool {
         && packet_speaker(packet).is_none_or(|id| id == sender)
 }
 
-/// Players a direct host takes from one address: a household or a LAN party, not a flood.
-const MAX_NEW_PEERS_PER_IP: usize = 4;
-
 /// Whether this PC is the host of a direct session: anyone may knock at its port.
 #[inline]
 fn is_direct_host(rt: &CoopRuntime) -> bool {
     rt.mode == COOP_MODE_HOST && rt.relay_addr.is_none()
 }
 
-// A direct host answers a player with everybody's positions, many times the size of what it was
-// sent: to an address somebody else wrote on a packet, that is a flood aimed at a stranger. So an
-// address first has to answer. The protocol already has the question: the relay protocol's Ping,
-// whose two numbers the engine sends back from the same port, whoever asks (Menyoo DX12 4.3.2 and
-// the engines made from it do, as this one does). The numbers cannot be guessed: a keyed hash of
-// the address and of the time. Nothing is kept of an address until it has answered, and the
-// question (20 bytes) is far shorter than the position (160 bytes) that causes it.
-//
-// What is left: a PC that runs such an engine answers for its own address, so a stranger could
-// have a host send to it. Menyoo's public relays answer too, and are refused by address.
+/// The ranges that a virtual network borrows from the public Internet, 25/8, 26/8 and 100.64/10,
+/// this PC has an address in (bits 0 to 2), as [`look_up_lan_addr`] found them.
+static VPN_RANGES: AtomicU8 = AtomicU8::new(0);
 
-/// An address that sent back what this host asked it, and when.
-struct ProvenAddr {
-    addr: SocketAddr,
-    at_ms: u64,
-}
-
-/// How long an answer is good for: a player joins at the next packet.
-const PROOF_KEPT_MS: u64 = 60_000;
-/// How often the question changes; the one before is still taken.
-const QUESTION_MS: u64 = 10_000;
-/// Addresses kept, in all and of one IP address (each port is one).
-const MAX_PROVEN: usize = 256;
-const MAX_PROVEN_PER_IP: usize = 8;
-
-/// This PC itself needs no proof, but in the tests of the proof: Windows takes no packet from the
-/// network that says it comes from 127.0.0.1.
-#[cfg(test)]
-static PROVE_LOOPBACK: AtomicBool = AtomicBool::new(false);
-
-fn needs_no_proof(ip: IpAddr) -> bool {
-    #[cfg(test)]
-    if PROVE_LOOPBACK.load(Ordering::Relaxed) {
-        return false;
+/// The bit of such a range.
+fn vpn_range(ip: IpAddr) -> Option<u8> {
+    let IpAddr::V4(ip) = ip else { return None };
+    match ip.octets() {
+        [25, ..] => Some(1),
+        [26, ..] => Some(2),
+        [100, b, ..] if b & 0xC0 == 64 => Some(4),
+        _ => None,
     }
-    ip.is_loopback()
 }
 
-fn is_proven(rt: &CoopRuntime, src: SocketAddr, now_ms: u64) -> bool {
-    needs_no_proof(src.ip())
-        || rt
-            .proven
-            .iter()
-            .any(|p| p.addr == src && now_ms.saturating_sub(p.at_ms) < PROOF_KEPT_MS)
-}
-
-/// The two numbers `addr` has to send back, in the period `period` of [`QUESTION_MS`].
-fn address_question(addr: SocketAddr, period: u64) -> (u32, u64) {
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-    static KEYS: std::sync::OnceLock<[RandomState; 2]> = std::sync::OnceLock::new();
-    let keys = KEYS.get_or_init(|| [RandomState::new(), RandomState::new()]);
-    let of = |key: &RandomState| key.hash_one((addr, period));
-    (of(&keys[0]) as u32, of(&keys[1]))
-}
-
-/// What to ask `src`, whose packet [`direct_sender_ok`] refused, before it may join: `None` when
-/// the packet does not ask to join, or the refusal had another reason.
-fn address_challenge(
-    rt: &CoopRuntime,
-    src: SocketAddr,
-    packet: &MycpPacket,
-    now_ms: u64,
-) -> Option<Vec<u8>> {
-    let asks = matches!(packet, MycpPacket::State(p) if p.kind != PKT_BYE && p.peer_id != 0);
-    if !asks || !is_direct_host(rt) || is_proven(rt, src, now_ms) || is_relay_ip(src.ip()) {
-        return None;
-    }
-    let (nonce, client_ms) = address_question(src, now_ms / QUESTION_MS);
-    Some(RelayMessage::Ping { nonce, client_ms }.encode())
-}
-
-fn is_relay_ip(ip: IpAddr) -> bool {
-    is_official_relay_host(&ip.to_string())
-}
-
-/// Takes the answer `said` of `src`; false if it is not the one asked of that address lately.
-fn take_address_proof(
-    proven: &mut Vec<ProvenAddr>,
-    src: SocketAddr,
-    said: (u32, u64),
-    now_ms: u64,
-) -> bool {
-    let period = now_ms / QUESTION_MS;
-    if is_relay_ip(src.ip())
-        || ![period, period.saturating_sub(1)]
-            .into_iter()
-            .any(|p| address_question(src, p) == said)
-    {
-        return false;
-    }
-    proven.retain(|p| p.addr != src && now_ms.saturating_sub(p.at_ms) < PROOF_KEPT_MS);
-    // The oldest goes first: they are in the order of their answers.
-    let of_ip = |p: &ProvenAddr| p.addr.ip() == src.ip();
-    if proven.iter().filter(|p| of_ip(p)).count() >= MAX_PROVEN_PER_IP
-        && let Some(oldest) = proven.iter().position(of_ip)
-    {
-        proven.remove(oldest);
-    }
-    if proven.len() >= MAX_PROVEN {
-        proven.remove(0);
-    }
-    proven.push(ProvenAddr { addr: src, at_ms: now_ms });
-    true
+/// Whether an address is of a network of one's own: a private one, or one of a virtual network
+/// this PC is on too. Elsewhere those ranges are other people's: 100.64/10 is where a provider has
+/// its customers, 25/8 and 26/8 are on the Internet.
+fn is_home_ip(ip: IpAddr) -> bool {
+    is_lan_or_vpn_ip(ip)
+        && vpn_range(ip).is_none_or(|bit| VPN_RANGES.load(Ordering::Relaxed) & bit != 0)
 }
 
 /// Whether the player whom the relay sees at `public` is on this PC's own network: the relay sees
@@ -185,19 +101,37 @@ fn on_our_network(rt: &CoopRuntime, public: Option<SocketAddr>) -> bool {
     let ip = |a: SocketAddr| canonicalize_socket_addr(a).ip();
     match (public.map(ip), rt.local_public_addr.to_peer_socket_addr().map(ip)) {
         (Some(theirs), Some(ours)) => {
-            theirs == ours || (is_lan_or_vpn_ip(theirs) && is_lan_or_vpn_ip(ours))
+            theirs == ours || (is_home_ip(theirs) && is_home_ip(ours))
         }
         _ => false,
     }
 }
 
+/// Whether the relay said that player `id` is at `ip`, or they gave it as theirs on a network we
+/// share.
+fn introduced_at(rt: &CoopRuntime, id: u32, ip: IpAddr) -> bool {
+    let same_ip = |a: Option<SocketAddr>| a.is_some_and(|a| canonicalize_socket_addr(a).ip() == ip);
+    let of = |public: Option<SocketAddr>, lan: Option<SocketAddr>| {
+        same_ip(public)
+            || same_ip(lan)
+            // On the player's own network or VPN, an address has several faces.
+            || (is_home_ip(ip) && on_our_network(rt, public))
+    };
+    if let Some(p) = rt.peers.iter().find(|p| p.peer_id == id) {
+        return rt.relay_addr.is_some() && of(p.punch_public_addr, p.punch_lan_addr);
+    }
+    let pending = rt.pending_punch_targets.iter().find(|m| m.peer_id == id);
+    pending.is_some_and(|m| of(Some(m.public_addr), m.lan_addr))
+}
+
 /// Whether a packet that came straight from `src` (not through the relay) may speak for whom it
 /// names.
-fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket, now_ms: u64) -> bool {
+fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket) -> bool {
+    if let Some(door) = &rt.door {
+        return door_speaks(rt, door, src, packet);
+    }
     let ip = src.ip();
-    let same_ip = |a: Option<SocketAddr>| {
-        a.is_some_and(|a| canonicalize_socket_addr(a).ip() == ip)
-    };
+    let same_ip = |a: Option<SocketAddr>| a.is_some_and(|a| canonicalize_socket_addr(a).ip() == ip);
     // A guest of a direct session, or of a dedicated server, hears everybody through the host.
     if rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT {
         return same_ip(rt.host_addr) && (rt.is_dedicated_server || !is_server_order(packet));
@@ -210,31 +144,14 @@ fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket, now_
         return rt.peers.iter().any(|p| same_ip(Some(p.addr)) || same_ip(p.punch_public_addr));
     };
     if let Some(p) = rt.peers.iter().find(|p| p.peer_id == id) {
-        let introduced = rt.relay_addr.is_some()
-            && (same_ip(p.punch_public_addr)
-                || same_ip(p.punch_lan_addr)
-                // On the player's own network or VPN, an address has several faces.
-                || (is_lan_or_vpn_ip(ip) && on_our_network(rt, p.punch_public_addr)));
-        // A direct host goes on sending where it did until the player's new port has answered.
-        let known = same_ip(Some(p.addr))
-            && (!is_direct_host(rt) || src == p.addr || is_proven(rt, src, now_ms));
-        return introduced || known;
+        return introduced_at(rt, id, ip) || same_ip(Some(p.addr));
     }
     if !matches!(packet, MycpPacket::State(_)) {
         return false;
     }
-    if let Some(m) = rt.pending_punch_targets.iter().find(|m| m.peer_id == id) {
-        return same_ip(Some(m.public_addr))
-            || same_ip(m.lan_addr)
-            || (is_lan_or_vpn_ip(ip) && on_our_network(rt, Some(m.public_addr)));
-    }
-    // A stranger at the port of a direct session's host: welcome, as the engine has it, once its
-    // address has answered. A room's players are introduced by its relay, which asks for the
-    // password: none comes unannounced.
-    is_direct_host(rt)
-        && is_proven(rt, src, now_ms)
-        && (ip.is_loopback()
-            || rt.peers.iter().filter(|p| same_ip(Some(p.addr))).count() < MAX_NEW_PEERS_PER_IP)
+    // A room's players are introduced by its relay: none comes unannounced. A direct host without
+    // a door is one of the engine's own tests: nobody walks in elsewhere.
+    introduced_at(rt, id, ip) || (cfg!(test) && is_direct_host(rt))
 }
 
 /// Whether a lobby's name and rules sent straight from `src` come from its host.
@@ -277,15 +194,98 @@ fn is_host_state(rt: &CoopRuntime, pkt: &CoopPacket) -> bool {
 fn plausible_lan_addr(addr: WireAddr, public: Option<SocketAddr>) -> Option<SocketAddr> {
     let sa = canonicalize_socket_addr(addr.to_peer_socket_addr()?);
     let ip = sa.ip();
-    (is_lan_or_vpn_ip(ip) || public.is_some_and(|p| canonicalize_socket_addr(p).ip() == ip))
+    (is_home_ip(ip) || public.is_some_and(|p| canonicalize_socket_addr(p).ip() == ip))
         .then_some(sa)
 }
 
 /// How far from a player's character its explosions may be: a rocket's or a grenade's way.
 const BLAST_REACH_M: f32 = 100.0;
+/// How far a vehicle may be from who says to be in it.
+const IN_VEHICLE_M: f32 = 30.0;
+/// After a jump, a player's explosions count again once they have been there this long, for all to
+/// see: else one could say to be beside somebody, blow them up and be gone, in three packets.
+const SETTLED_MS: u64 = 3_000;
 
-/// Whether a packet is no explosion, or one near the character of the player it names.
-fn blast_ok(rt: &CoopRuntime, packet: &MycpPacket) -> bool {
+/// The way of a player by the places they say, to tell it from a jump.
+struct Moves {
+    id: u32,
+    pos: [f32; 3],
+    /// When the packet with that place came.
+    heard: Instant,
+    /// How fast they went lately, measured over half a second at least; the way since.
+    speed: f32,
+    leg_m: f32,
+    leg_s: f32,
+    /// Since when they go their way without a jump.
+    since_ms: u64,
+}
+
+impl Moves {
+    /// How far a player may be after `s` seconds with no packet, who went at `speed`: from
+    /// standing, a car that sets off; the way they were on, half as much again, for the time a
+    /// line may fail. A plane is on its way for seconds before it goes fast, and is seen on it.
+    fn reach_m(speed: f32, s: f32) -> f32 {
+        25.0 + 40.0 * s.min(1.0) + 1.5 * speed * s.min(5.0)
+    }
+
+    fn is_way_to(&self, pos: [f32; 3], heard: Instant) -> bool {
+        let s = heard.saturating_duration_since(self.heard).as_secs_f32();
+        dist3(self.pos, pos) <= Self::reach_m(self.speed, s)
+    }
+
+    /// The most ground in `s` seconds, the fastest plane's twice: else a jump in small steps, a
+    /// packet each, would be a way.
+    fn most_m(s: f32) -> f32 {
+        40.0 + 225.0 * s
+    }
+
+    fn goes_to(&mut self, pos: [f32; 3], heard: Instant, now_ms: u64) {
+        let leg_m = self.leg_m + dist3(self.pos, pos);
+        let leg_s = self.leg_s + heard.saturating_duration_since(self.heard).as_secs_f32();
+        if self.is_way_to(pos, heard) && leg_m <= Self::most_m(leg_s) {
+            (self.leg_m, self.leg_s) = (leg_m, leg_s);
+            if self.leg_s >= 0.5 {
+                self.speed = (self.leg_m / self.leg_s).min(150.0);
+                (self.leg_m, self.leg_s) = (0.0, 0.0);
+            }
+        } else {
+            (self.speed, self.leg_m, self.leg_s, self.since_ms) = (0.0, 0.0, 0.0, now_ms);
+        }
+        (self.pos, self.heard) = (pos, heard);
+    }
+}
+
+/// Follows the players by what the updates before this one brought.
+fn note_moves(rt: &mut CoopRuntime, now_ms: u64) {
+    let peers = &rt.peers;
+    rt.moves.retain(|m| peers.iter().any(|p| p.peer_id == m.id && p.has_valid_pose));
+    for p in peers.iter().filter(|p| p.has_valid_pose) {
+        match rt.moves.iter_mut().find(|m| m.id == p.peer_id) {
+            Some(m) if m.heard == p.last_rx => {}
+            Some(m) => m.goes_to(p.last_pos, p.last_rx, now_ms),
+            None => rt.moves.push(Moves {
+                id: p.peer_id,
+                pos: p.last_pos,
+                heard: p.last_rx,
+                speed: 0.0,
+                leg_m: 0.0,
+                leg_s: 0.0,
+                since_ms: now_ms,
+            }),
+        }
+    }
+}
+
+/// Whether a player went where they are, and did not only just say to be there.
+fn is_settled(rt: &CoopRuntime, p: &RemotePeer, now_ms: u64) -> bool {
+    rt.moves.iter().find(|m| m.id == p.peer_id).is_some_and(|m| {
+        now_ms.saturating_sub(m.since_ms) >= SETTLED_MS && m.is_way_to(p.last_pos, p.last_rx)
+    })
+}
+
+/// Whether a packet is no explosion, or one near the character of the player it names, who did
+/// not jump there for it.
+fn blast_ok(rt: &CoopRuntime, packet: &MycpPacket, now_ms: u64) -> bool {
     let MycpPacket::Event(CoopEvent {
         peer_id,
         kind: CoopEventKind::Explosion { pos, .. } | CoopEventKind::ExplosionEx { pos, .. },
@@ -294,9 +294,12 @@ fn blast_ok(rt: &CoopRuntime, packet: &MycpPacket) -> bool {
         return true;
     };
     rt.peers.iter().find(|p| p.peer_id == *peer_id).is_some_and(|p| {
+        let near = |at: [f32; 3]| dist3(at, *pos) <= BLAST_REACH_M;
+        let in_it = p.in_vehicle && dist3(p.last_veh_pos, p.last_pos) <= IN_VEHICLE_M;
         p.has_valid_pose
-            && (dist3(p.last_pos, *pos) <= BLAST_REACH_M
-                || (p.in_vehicle && dist3(p.last_veh_pos, *pos) <= BLAST_REACH_M))
+            && (near(p.last_pos) || (in_it && near(p.last_veh_pos)))
+            // (The engine's own tests run without Leonida's limits.)
+            && (!crate::guard::on() || is_settled(rt, p, now_ms))
     })
 }
 
@@ -438,6 +441,9 @@ static LAN_ADDR_BUSY: AtomicBool = AtomicBool::new(false);
 const LAN_ADDR_FRESH: Duration = Duration::from_secs(30);
 
 fn look_up_lan_addr() -> WireAddr {
+    let ours = enumerate_windows_ipv4_adapters();
+    let bits = ours.iter().filter_map(|a| vpn_range(a.ip.into())).fold(0, |all, bit| all | bit);
+    VPN_RANGES.store(bits, Ordering::Relaxed);
     let found = if let Some(v4) = detect_local_ipv4() {
         WireAddr::v4(v4.octets(), 1)
     } else if let Some(v6) = detect_local_ipv6() {
@@ -508,8 +514,6 @@ mod leonida_rx_tests {
     const HOST: u32 = 10;
     const GUEST: u32 = 20;
     const STRANGER: u32 = 30;
-    const NOW: u64 = 500_000;
-
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
     }
@@ -532,77 +536,6 @@ mod leonida_rx_tests {
         rt.local_peer_id = if mode == COOP_MODE_HOST { HOST } else { GUEST };
         rt.host_peer_id = HOST;
         rt
-    }
-
-    /// `from` answers what the host asks it.
-    fn prove(rt: &mut CoopRuntime, from: SocketAddr, now_ms: u64) {
-        let ask = address_challenge(rt, from, &state(STRANGER, 0), now_ms).expect("asked");
-        let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(&ask) else {
-            panic!("the question is the protocol's Ping");
-        };
-        assert!(take_address_proof(&mut rt.proven, from, (nonce, client_ms), now_ms));
-    }
-
-    #[test]
-    fn a_stranger_joins_only_from_an_address_that_answers() {
-        let mut rt = session(COOP_MODE_HOST);
-        let (here, there) = (addr("198.51.100.9:4000"), addr("198.51.100.9:4001"));
-        let hello = state(STRANGER, 0);
-        let ask = address_challenge(&rt, here, &hello, NOW).expect("asked");
-        assert!(ask.len() * 3 < COOP_STATE_PACKET_SIZE, "{} bytes", ask.len());
-        let said = address_question(here, NOW / QUESTION_MS);
-        // Not guessed, not another port's, and not for ever.
-        assert!(!take_address_proof(&mut rt.proven, here, (said.0, said.1 ^ 1), NOW));
-        assert!(!take_address_proof(&mut rt.proven, here, (said.0 ^ 1, said.1), NOW));
-        assert!(!take_address_proof(&mut rt.proven, there, said, NOW));
-        assert!(!take_address_proof(&mut rt.proven, here, said, NOW + 2 * QUESTION_MS));
-        assert!(rt.proven.is_empty() && !direct_sender_ok(&rt, here, &hello, NOW));
-        // The answer to the question before is still good.
-        let now = NOW + QUESTION_MS;
-        assert!(take_address_proof(&mut rt.proven, here, said, now));
-        assert!(direct_sender_ok(&rt, here, &hello, now));
-        assert!(!direct_sender_ok(&rt, there, &hello, now));
-        assert!(address_challenge(&rt, here, &hello, now).is_none(), "asked no more");
-        assert!(!direct_sender_ok(&rt, here, &hello, now + PROOF_KEPT_MS));
-    }
-
-    #[test]
-    fn only_who_asks_to_join_a_direct_host_is_asked_anything() {
-        let mut rt = session(COOP_MODE_HOST);
-        let from = addr("198.51.100.9:4000");
-        let hello = state(STRANGER, 0);
-        let bye = CoopPacket { kind: PKT_BYE, peer_id: STRANGER, ..Default::default() };
-        assert!(address_challenge(&rt, from, &MycpPacket::State(bye), NOW).is_none());
-        assert!(address_challenge(&rt, from, &cash(0), NOW).is_none());
-        // A public relay echoes whatever it is asked: its address proves nothing.
-        let relay = addr(OFFICIAL_PUBLIC_RELAY_ADDR);
-        assert!(address_challenge(&rt, relay, &hello, NOW).is_none());
-        let said = address_question(relay, NOW / QUESTION_MS);
-        assert!(!take_address_proof(&mut rt.proven, relay, said, NOW));
-        rt.relay_addr = Some(relay);
-        assert!(address_challenge(&rt, from, &hello, NOW).is_none(), "a room");
-        rt.relay_addr = None;
-        rt.mode = COOP_MODE_CLIENT;
-        assert!(address_challenge(&rt, from, &hello, NOW).is_none(), "a guest");
-    }
-
-    #[test]
-    fn the_answers_kept_are_few_and_the_newest() {
-        let mut proven = Vec::new();
-        let answer = |proven: &mut Vec<ProvenAddr>, ip: Ipv4Addr, port| {
-            let src = SocketAddr::from((ip, port));
-            let said = address_question(src, NOW / QUESTION_MS);
-            assert!(take_address_proof(proven, src, said, NOW));
-        };
-        for port in 1..=100 {
-            answer(&mut proven, Ipv4Addr::new(198, 51, 100, 9), port);
-            assert!(proven.len() <= MAX_PROVEN_PER_IP);
-        }
-        for i in 0..2_000u32 {
-            answer(&mut proven, Ipv4Addr::from(0x0808_0000 + i), 7);
-            assert!(proven.len() <= MAX_PROVEN);
-        }
-        assert_eq!(proven.last().unwrap().addr, addr("8.8.7.207:7"));
     }
 
     /// Hosts for the test and leaves at its end; the engine has one session at a time.
@@ -629,7 +562,6 @@ mod leonida_rx_tests {
 
     impl Drop for Hosted {
         fn drop(&mut self) {
-            PROVE_LOOPBACK.store(false, Ordering::Relaxed);
             let _ = leave_lobby();
             let _ = drain_pending_despawns();
         }
@@ -719,43 +651,10 @@ mod leonida_rx_tests {
         assert!(is_veh_ptr_claimed_by_other(STAND_IN, STRANGER));
     }
 
-    /// The host as an address that does not answer sees it, then as one that does.
+    /// An older host asks an address to send two numbers back before it lets it in: as its guest,
+    /// this engine does, from the port it plays from; and for nobody else.
     #[test]
-    fn a_direct_host_sends_a_silent_address_next_to_nothing() {
-        let hosted = Hosted::start();
-        PROVE_LOOPBACK.store(true, Ordering::Relaxed);
-        let mut buf = [0u8; 2048];
-
-        // Somebody else's address: it hears questions, a small part of what was sent in its name.
-        let silent = guest_socket();
-        let (mut sent, mut heard) = (0, 0);
-        for seq in 0..30 {
-            let packet = guest_at(if seq % 10 == 0 { PKT_HELLO } else { PKT_STATE }, seq, 2.0).encode();
-            sent += packet.len();
-            assert!(hosted.hear(&silent, &packet).peers.is_empty());
-        }
-        while let Ok(n) = silent.recv(&mut buf) {
-            let ask = RelayMessage::decode(&buf[..n]);
-            assert!(matches!(ask, Some(RelayMessage::Ping { .. })), "{ask:?}");
-            heard += n;
-        }
-        assert!(heard > 0 && heard * 3 < sent, "{heard} bytes for {sent}");
-
-        // A guest as the engines are: it sends the question's numbers back, and is in.
-        let guest = guest_socket();
-        assert!(hosted.hear(&guest, &guest_at(PKT_HELLO, 0, 2.0).encode()).peers.is_empty());
-        let n = guest.recv(&mut buf).expect("asked");
-        let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(&buf[..n]) else {
-            panic!("not the question");
-        };
-        let _ = hosted.hear(&guest, &RelayMessage::Pong { nonce, client_ms }.encode());
-        assert_eq!(hosted.hear(&guest, &guest_at(PKT_STATE, 1, 2.0).encode()).peers.len(), 1);
-    }
-
-    /// The other half: as a guest, this engine sends a host's question back as it was, from the
-    /// port it plays from.
-    #[test]
-    fn a_guest_answers_the_question_of_its_host() {
+    fn a_guest_answers_the_question_of_its_host_and_of_nobody_else() {
         let _alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = leave_lobby();
         let host = UdpSocket::bind("127.0.0.1:0").expect("bind");
@@ -767,6 +666,8 @@ mod leonida_rx_tests {
         const ODD: u64 = u64::MAX - 5;
         let ask = RelayMessage::Ping { nonce: 0xDEAD_BEEF, client_ms: ODD };
         host.send_to(&ask.encode(), guest).expect("send");
+        let other = guest_socket();
+        other.send_to(&ask.encode(), guest).expect("send");
         std::thread::sleep(Duration::from_millis(5));
         let _ = tick_network_and_peers(&LocalPlayerSnapshot { pos: SPOT, ..Default::default() });
         let answered = (0..8).any(|_| {
@@ -779,27 +680,7 @@ mod leonida_rx_tests {
             })
         });
         let _ = leave_lobby();
-        assert!(answered);
-    }
-
-    /// A player whose router gives it another port is heard again once that port has answered; the
-    /// host sends there only then.
-    #[test]
-    fn a_players_new_port_answers_before_it_is_believed() {
-        let hosted = Hosted::start();
-        let guest = guest_socket();
-        assert_eq!(hosted.hear(&guest, &guest_at(PKT_STATE, 1, 2.0).encode()).peers.len(), 1);
-        let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        rt.peers[0].addr = addr("203.0.113.5:4000");
-        let (old, new) = (addr("203.0.113.5:4000"), addr("203.0.113.5:4001"));
-        assert!(direct_sender_ok(&rt, old, &state(GUEST, 0), NOW));
-        assert!(!direct_sender_ok(&rt, new, &state(GUEST, 0), NOW));
-        prove(&mut rt, new, NOW);
-        assert!(direct_sender_ok(&rt, new, &state(GUEST, 0), NOW));
-        // Another address does not take the player over, answer or not.
-        let other = addr("198.51.100.9:4000");
-        prove(&mut rt, other, NOW);
-        assert!(!direct_sender_ok(&rt, other, &state(GUEST, 0), NOW));
+        assert!(answered && other.recv(&mut buf).is_err());
     }
 
     /// An old packet sent again changes nothing: not the position, not who is there; and one
@@ -829,7 +710,9 @@ mod leonida_rx_tests {
         let packet = MycpPacket::decode(&thief).expect("a state");
         let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         rt.peers[0].addr = addr("203.0.113.5:4000");
-        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:4000"), &packet, NOW));
+        rt.relay_addr = Some(addr("147.224.15.4:27019"));
+        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:4000"), &packet));
+        rt.relay_addr = None;
     }
 
     #[test]
@@ -847,7 +730,7 @@ mod leonida_rx_tests {
         };
         {
             let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = |e| blast_ok(&rt, &MycpPacket::Event(e));
+            let ok = |e| blast_ok(&rt, &MycpPacket::Event(e), coop_now_ms());
             assert!(ok(boom(GUEST, 60.0, 0)) && !ok(boom(GUEST, 150.0, 0)));
             assert!(!ok(boom(STRANGER, 2.0, 0)), "nobody's");
             let old = CoopEventKind::Explosion { pos: [SPOT[0] + 150.0, SPOT[1], SPOT[2]], tag: 0 };
@@ -858,6 +741,52 @@ mod leonida_rx_tests {
         let (mut budget, e) = (Vec::new(), MycpPacket::Event(boom(GUEST, 9.0, 0)));
         let passed = (0..200).filter(|_| within_rx_budget(&mut budget, &e, 5_000)).count();
         assert!((2..=10).contains(&passed), "{passed} in a second");
+    }
+
+    /// A player who says to be somewhere else all at once blows nothing up there until they have
+    /// stayed for three seconds; one who went there does at once. (In a process of its own.)
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_who_jumped_somewhere_blows_nothing_up_at_once() {
+        let hosted = Hosted::start();
+        let guest = guest_socket();
+        crate::guard::set(true);
+        let boom = |ahead: f32| {
+            CoopEvent {
+                peer_id: GUEST,
+                kind: CoopEventKind::ExplosionEx {
+                    pos: [SPOT[0] + ahead, SPOT[1], SPOT[2]],
+                    explosion_tag: 0,
+                    dmg_scale: 1.0,
+                },
+            }
+            .encode()
+        };
+        let mut seq = 0;
+        let mut at = |ahead: f32| {
+            seq += 1;
+            let _ = hosted.hear(&guest, &guest_at(PKT_STATE, seq, ahead).encode());
+            let _ = hosted.hear(&guest, &guest_at(PKT_STATE, seq, ahead).encode());
+        };
+        let booms = |ahead| hosted.hear(&guest, &boom(ahead)).incoming_explosions.len();
+        // As if they had been there for so long.
+        let ago = |ms: u64| {
+            for m in &mut COOP_RUNTIME.lock().unwrap().moves {
+                m.since_ms = coop_now_ms().saturating_sub(ms);
+            }
+        };
+        at(2.0);
+        ago(SETTLED_MS);
+        let there = booms(9.0);
+        at(4_000.0);
+        let jumped = booms(4_002.0);
+        ago(SETTLED_MS - 500);
+        let soon = booms(4_002.0);
+        ago(SETTLED_MS);
+        let stayed = booms(4_002.0);
+        at(4_010.0);
+        let walked = booms(4_012.0);
+        assert_eq!((there, jumped, soon, stayed, walked), (1, 0, 0, 1, 1));
     }
 
     /// A private address is on every network: it speaks for a player of ours only.
@@ -875,7 +804,7 @@ mod leonida_rx_tests {
             burst_count: 0,
         });
         let near = addr("192.168.1.66:4000");
-        let ok = |rt: &CoopRuntime| direct_sender_ok(rt, near, &state(HOST, 0), NOW);
+        let ok = |rt: &CoopRuntime| direct_sender_ok(rt, near, &state(HOST, 0));
         assert!(!ok(&rt), "the player is elsewhere");
         rt.pending_punch_targets[0].lan_addr = Some(addr("192.168.1.66:7788"));
         assert!(ok(&rt), "the address the player gave as its own (a VPN's)");
@@ -891,18 +820,55 @@ mod leonida_rx_tests {
         assert!(!ok(&rt), "not known: no");
     }
 
+    /// Somebody who says to be the host is answered only from where the host is: else they would
+    /// pass its question on to this player, and the answer to it, and be this player there.
+    #[test]
+    fn a_question_is_answered_only_from_where_the_player_may_be() {
+        let mut rt = session(COOP_MODE_CLIENT);
+        let secret = leonida_invite::Secret::parse("4HTQ-XB7P").unwrap();
+        rt.door = leonida_invite::Door::guest(secret, &[], GUEST, Way::Relay(HOST), HOST);
+        let mut ask = [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 1, 1]].concat();
+        ask.extend([HOST.to_le_bytes(), GUEST.to_le_bytes()].concat());
+        ask.extend([0; 64]);
+        let answered = |rt: &CoopRuntime, from: &str| {
+            let mut seen = Vec::new();
+            assert!(!door_lets_in(rt, addr(from), &ask, &mut seen), "not for the engine");
+            matches!(seen[..], [AtDoor::Said { likely: true, .. }])
+        };
+        let both = |rt: &CoopRuntime| {
+            (answered(rt, "203.0.113.5:9000"), answered(rt, "198.51.100.9:4000"))
+        };
+        // In a room, by the relay's word.
+        rt.relay_addr = Some(addr(OFFICIAL_PUBLIC_RELAY_ADDR));
+        assert_eq!(both(&rt), (false, false), "not known yet");
+        rt.pending_punch_targets.push(PendingPunchMeta {
+            peer_id: HOST,
+            public_addr: addr("203.0.113.5:4000"),
+            lan_addr: None,
+            nat_type: NAT_UNKNOWN,
+            last_tx_ms: 0,
+            burst_count: 0,
+        });
+        assert_eq!(both(&rt), (true, false));
+        // In a direct session, the address they joined; as its host, who showed they are there.
+        (rt.relay_addr, rt.host_addr) = (None, Some(addr("203.0.113.5:7788")));
+        assert_eq!(both(&rt), (true, false));
+        rt.mode = COOP_MODE_HOST;
+        assert_eq!(both(&rt), (false, false));
+    }
+
     #[test]
     fn a_guest_of_a_direct_session_only_hears_its_host() {
         let mut rt = session(COOP_MODE_CLIENT);
         rt.host_addr = Some(addr("203.0.113.5:7788"));
-        assert!(direct_sender_ok(&rt, addr("203.0.113.5:7788"), &state(HOST, 0), NOW));
-        assert!(direct_sender_ok(&rt, addr("203.0.113.5:9000"), &state(STRANGER, 0), NOW), "forwarded");
-        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:7788"), &state(HOST, 0), NOW));
+        assert!(direct_sender_ok(&rt, addr("203.0.113.5:7788"), &state(HOST, 0)));
+        assert!(direct_sender_ok(&rt, addr("203.0.113.5:9000"), &state(STRANGER, 0)), "forwarded");
+        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:7788"), &state(HOST, 0)));
         // A server's orders: from a dedicated server only, and only from its address.
-        assert!(!direct_sender_ok(&rt, addr("203.0.113.5:7788"), &cash(0), NOW));
+        assert!(!direct_sender_ok(&rt, addr("203.0.113.5:7788"), &cash(0)));
         rt.is_dedicated_server = true;
-        assert!(direct_sender_ok(&rt, addr("203.0.113.5:7788"), &cash(0), NOW));
-        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:7788"), &cash(0), NOW));
+        assert!(direct_sender_ok(&rt, addr("203.0.113.5:7788"), &cash(0)));
+        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:7788"), &cash(0)));
     }
 
     #[test]
@@ -926,24 +892,88 @@ mod leonida_rx_tests {
             last_tx_ms: 0,
             burst_count: 0,
         });
-        assert!(direct_sender_ok(&rt, addr("203.0.113.5:4001"), &state(HOST, 0), NOW));
-        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:4000"), &state(HOST, 0), NOW));
-        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:4000"), &state(STRANGER, 0), NOW));
-        assert!(!direct_sender_ok(&rt, addr("203.0.113.5:4000"), &cash(0), NOW));
+        assert!(direct_sender_ok(&rt, addr("203.0.113.5:4001"), &state(HOST, 0)));
+        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:4000"), &state(HOST, 0)));
+        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:4000"), &state(STRANGER, 0)));
+        assert!(!direct_sender_ok(&rt, addr("203.0.113.5:4000"), &cash(0)));
     }
 
     #[test]
     fn a_room_keeps_out_who_knocks_at_the_hosts_own_port() {
         let mut rt = session(COOP_MODE_HOST);
         let from = addr("198.51.100.9:4000");
-        assert!(!direct_sender_ok(&rt, from, &state(STRANGER, 0), NOW), "not proven yet");
-        prove(&mut rt, from, NOW);
-        assert!(direct_sender_ok(&rt, from, &state(STRANGER, 0), NOW));
         // Nobody acts in the game before having joined it.
         let boom = event(STRANGER, CoopEventKind::Explosion { pos: [1.0; 3], tag: 0 });
-        assert!(!direct_sender_ok(&rt, from, &boom, NOW));
+        assert!(!direct_sender_ok(&rt, from, &boom));
         rt.relay_addr = Some(addr("147.224.15.4:27019"));
-        assert!(!direct_sender_ok(&rt, from, &state(STRANGER, 0), NOW));
+        assert!(!direct_sender_ok(&rt, from, &state(STRANGER, 0)));
+    }
+
+    /// Those ranges are the Internet's, or a provider's customers': this PC's own only when it is
+    /// on such a virtual network.
+    #[test]
+    fn a_virtual_networks_address_is_of_ours_only_when_we_are_on_it() {
+        let ranges = VPN_RANGES.swap(0, Ordering::Relaxed);
+        let home = |ip: &str| is_home_ip(ip.parse().unwrap());
+        for ip in ["25.1.2.3", "26.1.2.3", "100.64.0.1", "100.127.9.9"] {
+            assert!(!home(ip) && is_lan_or_vpn_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["192.168.1.20", "10.0.0.4", "172.16.0.9", "127.0.0.1", "fd00::1", "fe80::1"] {
+            assert!(home(ip), "{ip}");
+        }
+        assert!(!home("100.63.0.1") && !home("8.8.8.8") && !home("2001:db8::1"));
+        let public = Some(addr("203.0.113.5:4000"));
+        let radmin = WireAddr::v4([26, 1, 2, 3], 7788);
+        assert!(plausible_lan_addr(radmin, public).is_none());
+        VPN_RANGES.store(2, Ordering::Relaxed);
+        assert!(home("26.1.2.3") && !home("25.1.2.3") && !home("100.64.0.1"));
+        assert!(plausible_lan_addr(radmin, public).is_some());
+        VPN_RANGES.store(ranges, Ordering::Relaxed);
+    }
+
+    /// The way of a player who says a place `m` metres further on every `ms`, from standing.
+    fn went(m: f32, ms: u64, times: u32) -> Moves {
+        let (from, mut pos) = (Instant::now(), SPOT);
+        let mut moves = Moves {
+            id: GUEST,
+            pos,
+            heard: from,
+            speed: 0.0,
+            leg_m: 0.0,
+            leg_s: 0.0,
+            since_ms: 1_000,
+        };
+        for n in 1..=times {
+            pos[0] += m;
+            let after = ms * u64::from(n);
+            moves.goes_to(pos, from + Duration::from_millis(after), 1_000 + after);
+        }
+        moves
+    }
+
+    #[test]
+    fn a_way_on_foot_by_car_or_by_plane_is_no_jump_and_a_teleport_is() {
+        // At 30 packets a second: a run, a car at 60 m/s, a plane at 120 m/s, that set off.
+        for speed in [5.0, 60.0, 120.0] {
+            assert_eq!(went(speed * 0.033, 33, 300).since_ms, 1_000, "{speed} m/s");
+        }
+        // Few packets on a slow line, four a second from far away, and all at once after a second.
+        assert_eq!(went(120.0 * 0.25, 250, 40).since_ms, 1_000);
+        let later = |m: &Moves, ahead: f32, ms: u64| {
+            let pos = [m.pos[0] + ahead, m.pos[1], m.pos[2]];
+            m.is_way_to(pos, m.heard + Duration::from_millis(ms))
+        };
+        let plane = went(120.0 * 0.033, 33, 300);
+        assert!(later(&plane, 120.0, 1_000) && later(&plane, 480.0, 4_000), "a line that failed");
+        // From standing: a jump from anywhere further than an explosion reaches.
+        let still = went(0.0, 33, 100);
+        assert!(!later(&still, 120.0, 33) && !later(&still, 120.0, 60_000));
+        assert!(!later(&still, 5_000.0, 60_000) && !later(&plane, 5_000.0, 60_000));
+        assert!(later(&still, 40.0, 1_000), "a car that sets off");
+        // The same jump in steps, one a packet: as far as that, and no way either.
+        for (step, ms) in [(24.0, 1), (24.0, 16), (24.0, 33), (90.0, 250)] {
+            assert!(went(step, ms, 100).since_ms > 1_000, "{step} m every {ms} ms");
+        }
     }
 
     #[test]
@@ -1061,25 +1091,14 @@ mod leonida_rx_tests {
             all_a_player_may_ask(id, seq).iter().map(|p| done(&hear(from, p))).sum::<usize>()
         };
 
-        // Somebody who only knocked: their address has not answered, whatever name they say.
-        PROVE_LOOPBACK.store(true, Ordering::Relaxed);
-        let stranger = guest_socket();
-        let a = hear(&stranger, &guest_at(PKT_STATE, 1, 2.0).encode());
-        assert!(a.peers.is_empty() && ask(&stranger, GUEST) == 0 && ask(&stranger, STRANGER) == 0);
-        PROVE_LOOPBACK.store(false, Ordering::Relaxed);
-
         // A player who came in: what a guest may do is done, and nothing of what is a host's.
         let guest = guest_socket();
         assert_eq!(hear(&guest, &guest_at(PKT_STATE, 2, 2.0).encode()).peers.len(), 1);
         assert_eq!(ask(&guest, GUEST), 4, "a car, a gift, and two hits on what is the host's");
 
-        // In the name of somebody else: from another address, and the player who is in as another
-        // one, as the host, as nobody.
+        // In the name of somebody else, as the host, as nobody (from another address:
+        // `leonida_door.rs`).
         let host = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).local_peer_id;
-        // (All the addresses here are this PC's: that one has not answered.)
-        PROVE_LOOPBACK.store(true, Ordering::Relaxed);
-        assert_eq!(ask(&stranger, GUEST), 0);
-        PROVE_LOOPBACK.store(false, Ordering::Relaxed);
         for id in [STRANGER, host, 0] {
             assert_eq!(ask(&guest, id), 0, "{id:#x}");
         }
@@ -1157,6 +1176,11 @@ mod leonida_rx_tests {
     #[test]
     fn with_everything_shared_only_the_players_there_are_heard() {
         alone("alone_only_the_players_there_are_heard");
+    }
+
+    #[test]
+    fn an_explosion_right_after_a_jump_does_not_count() {
+        alone("alone_who_jumped_somewhere_blows_nothing_up_at_once");
     }
 
     #[test]

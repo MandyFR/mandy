@@ -16,8 +16,11 @@
 //!
 //! What other players cannot do to this one's game: `leonida_coop::guard`.
 //!
+//! Who comes in shows the invitation's secret (`leonida_coop::invite`): what is copied, shown and
+//! taken here is the whole invitation, and none of it goes into a log ([`for_log`]).
+//!
 //! A session is free roam or the host's story ([`Mode`]); a guest says yes to a story twice, by
-//! joining and once told that it is one ([`accept_story`]). The story waits for [`STORY_READY`].
+//! joining and once told that it is one ([`accept_story`]).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -25,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use leonida_coop::invite::{self, Found, Why};
 use leonida_coop::menu::BRIDGE;
 use leonida_coop::{config, coop, hook, trainer::RvaTable};
 use leonida_core::i18n::{format, text as t};
@@ -57,8 +61,10 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 /// The title's update step calls [`step`].
 static HOOKED: AtomicBool = AtomicBool::new(false);
-/// A panic in the engine's work: nothing more of it runs in the title.
+/// A panic in the engine's work: nothing more of it runs in the title but its cleaning.
 static BROKEN: AtomicBool = AtomicBool::new(false);
+/// After one: what the session made of the title is still being taken back ([`hook::leonida_clean_up`]).
+static CLEANS: AtomicBool = AtomicBool::new(false);
 /// A connection is being made; and the player left meanwhile.
 static BUSY: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
@@ -85,7 +91,8 @@ fn attached() -> bool {
 /// Whether the title's update step has something of ours to do ([`step`]). Lock-free, and one
 /// load while no session was ever asked for.
 pub fn wants_step() -> bool {
-    attached() && !BROKEN.load(Ordering::Relaxed) && hook::leonida_needs_tick()
+    let broken = BROKEN.load(Ordering::Relaxed);
+    attached() && if broken { CLEANS.load(Ordering::Acquire) } else { hook::leonida_needs_tick() }
 }
 
 /// The engine's work of one update, on the title's own thread at its point of rest.
@@ -95,13 +102,18 @@ pub fn step() {
     if !wants_step() || IN_STEP.swap(true, Ordering::AcqRel) {
         return;
     }
+    if BROKEN.load(Ordering::Relaxed) {
+        // (Its parts are guarded one by one; what fails around them ends it.)
+        let more = catch_unwind(hook::leonida_clean_up).unwrap_or(false);
+        if !more {
+            tracing::info!("online: what the session had made of the game is gone");
+        }
+        CLEANS.store(more, Ordering::Release);
+        IN_STEP.store(false, Ordering::Release);
+        return;
+    }
     if catch_unwind(AssertUnwindSafe(hook::leonida_tick)).is_err() {
-        BROKEN.store(true, Ordering::Relaxed);
-        tracing::error!(
-            "online: the engine failed; the session is closed and nothing more of it runs"
-        );
-        let _ = catch_unwind(coop::leave_lobby_and_queue_despawns);
-        tell(t("online.err.broken").to_owned());
+        broke();
     }
     if let Some(said) = hook::leonida_race_said() {
         let why = match said {
@@ -114,8 +126,33 @@ pub fn step() {
         }
         tell(why);
     }
+    look_at_the_relay();
     together::step();
     IN_STEP.store(false, Ordering::Release);
+}
+
+/// The room's relay says nothing any more, or answers again: said once, in the game and in F1.
+fn look_at_the_relay() {
+    static GONE: AtomicBool = AtomicBool::new(false);
+    let gone = coop::leonida_relay_gone();
+    if GONE.swap(gone, Ordering::Relaxed) == gone || !active() {
+        return;
+    }
+    let said = t(if gone { "online.relay.gone" } else { "online.relay.back" });
+    crate::online_hud::tell(said.to_owned());
+    tell(said.to_owned());
+}
+
+/// The engine's work ended in a panic: the session is closed at once, the next updates of the title take back what it had
+/// made of the game, and no other session starts until the game is started again.
+fn broke() {
+    BROKEN.store(true, Ordering::Relaxed);
+    CLEANS.store(true, Ordering::Release);
+    tracing::error!("online: the engine failed; the session is closed and nothing more of it runs");
+    let _ = catch_unwind(coop::leave_lobby_and_queue_despawns);
+    // (This is why it ended, and what is said.)
+    WAS_ON.store(false, Ordering::Release);
+    tell(t("online.err.broken").to_owned());
 }
 
 /// The pad as the title last read it (GameInput's buttons, triggers 0 to 1): what the engine
@@ -157,9 +194,7 @@ fn attach(settings: &Path) -> Result<(), String> {
         // `leonida_coop::guard`'s to say. No room of theirs is listed publicly.
         coop::set_accept_summons(true);
         coop::set_lobby_public(false);
-        // Off: a guest's title stopped right after a dozen of the host's passers-by were made in it
-        // at once, twice out of two sessions.
-        coop::leonida_share_traffic(std::env::var("LEONIDA_ONLINE_TRAFFIC").is_ok_and(|v| v == "1"));
+        coop::leonida_share_traffic(shares_traffic(shares_everything()));
         hook::leonida_attach(title.base as u64, table);
         ATTACHED.store(true, Ordering::Release);
         tracing::info!("online: the engine has the title's addresses");
@@ -179,18 +214,14 @@ fn folder(settings: &Path) -> PathBuf {
     settings.with_file_name("online")
 }
 
-/// Whether missions may be played together. Not yet: they come with the host's traffic, which
-/// stops a guest's title (`LEONIDA_ONLINE_TRAFFIC`). `LEONIDA_ONLINE_STORY=1` opens them for our
-/// own tests.
-pub const STORY_READY: bool = false;
-
+/// Whether missions may be played together: unless `LEONIDA_ONLINE_STORY=0`.
 pub fn story_open() -> bool {
     static OPEN: OnceLock<bool> = OnceLock::new();
     *OPEN.get_or_init(|| story_open_with(std::env::var("LEONIDA_ONLINE_STORY").ok().as_deref()))
 }
 
 fn story_open_with(value: Option<&str>) -> bool {
-    STORY_READY || value.map(str::trim) == Some("1")
+    enabled_with(value)
 }
 
 /// What a session is for.
@@ -319,6 +350,14 @@ pub fn allow_port_mapping(allowed: bool) {
 /// F1 > Online, set before each [`go`] and at once when it changes.
 pub fn set_share_everything(on: bool) {
     share::set_everything(on);
+    coop::leonida_share_traffic(shares_traffic(on));
+}
+
+/// Whether the host's passers-by and traffic are everybody's, « share everything » being on or not:
+/// with it, unless `LEONIDA_ONLINE_TRAFFIC=0`.
+fn shares_traffic(everything: bool) -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    everything && *ALLOWED.get_or_init(|| enabled_with(std::env::var("LEONIDA_ONLINE_TRAFFIC").ok().as_deref()))
 }
 
 pub fn shares_everything() -> bool {
@@ -345,11 +384,16 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
     let host = !matches!(ask, Ask::Join(_));
     together::forget();
     coop::leonida_begin(host.then(|| rules.for_engine()), story_open());
+    coop::leonida_older_players_are_told(&words_for_older());
+    coop::leonida_carry(None);
     let started = match ask {
         Ask::HostDirect(port) => {
-            return coop::host_lobby(port, name)
-                .map(|_| ())
-                .map_err(|e| plain(&e));
+            coop::host_lobby(port, name).map_err(|e| plain(&e))?;
+            // As a room's is by the engine.
+            if let Some(invitation) = invite() {
+                copy(&invitation);
+            }
+            return Ok(());
         }
         Ask::HostCode => coop::start_host_session_smart_async(name.to_owned()),
         Ask::Join(text) => {
@@ -358,7 +402,13 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
             // plays by the host's rule; else they neither hurt nor are hurt until they say
             // otherwise themselves.
             coop::set_passive_mode(!share::everything());
-            coop::start_join_smart_async(text, name.to_owned())
+            // Without a whole secret it goes as before there were any: the host may know of none.
+            let (to, found) = invite::split(&text);
+            coop::leonida_carry(match found {
+                Found::Whole(secret) => Some(secret),
+                Found::None | Found::Cut => None,
+            });
+            coop::start_join_smart_async(to, name.to_owned())
         }
     };
     if !started {
@@ -371,7 +421,35 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
     if active() {
         return Ok(());
     }
-    Err(plain(&last_error()))
+    // (In, and turned away before this looked.)
+    Err(turned_away().unwrap_or_else(|| plain(&last_error())))
+}
+
+/// Why the host did not let this player in, when it was that.
+fn turned_away() -> Option<String> {
+    let key = match coop::leonida_refused()? {
+        Why::Short => "online.err.invite_short",
+        Why::Wrong => "online.err.invite_wrong",
+        Why::Full => "online.err.full",
+        Why::Over => "online.done.ended",
+    };
+    Some(t(key).to_owned())
+}
+
+/// What is said of a session that ended without the player leaving it.
+pub(crate) fn ended() -> String {
+    turned_away().unwrap_or_else(|| t("online.done.ended").to_owned())
+}
+
+/// For a player whose game knows nothing of invitations, in its chat: in this player's language,
+/// which is likely theirs, and in English. The chat takes 120 bytes.
+fn words_for_older() -> String {
+    const ENGLISH: &str = "Copy the whole invite (Mandy 2.2.0+)";
+    in_both(t("online.invite_old"), ENGLISH)
+}
+
+fn in_both(ours: &str, english: &str) -> String {
+    if ours == english { ours.to_owned() } else { format!("{ours} / {english}") }
 }
 
 /// The engine's last word on why there is no session (English, its own).
@@ -380,21 +458,27 @@ fn last_error() -> String {
     coop::last_connection_error().or(said).unwrap_or_default()
 }
 
-/// The engine's reason in the player's words: the usual ones said plainly, another as it is.
+/// The engine's reason in the player's words: the usual ones said plainly, another only in the log.
 fn plain(reason: &str) -> String {
     let low = reason.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-    if has(&["not found", "expired"]) {
+    if has(&["kicked", "banned"]) {
+        t("online.err.sent_away").to_owned()
+    } else if has(&["rate limit", "limit reached"]) {
+        t("online.err.busy").to_owned()
+    } else if has(&["not found", "expired"]) {
         t("online.err.no_room").to_owned()
     } else if has(&["is full"]) {
         t("online.err.full").to_owned()
     } else if has(&["password"]) {
         t("online.err.password").to_owned()
-    } else if has(&["timed out", "timeout", "no reply", "unreachable", "resolve"]) || low.is_empty()
+    } else if has(&["timed out", "timeout", "no reply", "no local relay", "did not respond", "unreachable", "resolve"]) || low.is_empty()
     {
         t("online.err.no_answer").to_owned()
     } else {
-        format("online.err.other", &[&reason])
+        // (English, and for who reads a report.)
+        tracing::warn!("online: no session: {reason}");
+        t("online.err.other").to_owned()
     }
 }
 
@@ -532,7 +616,7 @@ fn look_for_an_end() {
     }
     let on = active();
     if WAS_ON.swap(on, Ordering::AcqRel) && !on {
-        tell(t("online.done.ended").to_owned());
+        tell(ended());
     }
 }
 
@@ -610,24 +694,65 @@ pub(crate) fn race_point(to: [f32; 2]) -> bool {
     there
 }
 
-/// The session in one line: "2 players · Free roam · code K7M-9P2 · 24 ms".
+/// Whether the frames shown may be written to files (`LEONIDA_CAPTURE`, or a mod's screenshot in
+/// a build that can take one): the invitation is not on them.
+pub(crate) fn filmed() -> bool {
+    static FILMED: OnceLock<bool> = OnceLock::new();
+    *FILMED.get_or_init(|| std::env::var_os("LEONIDA_CAPTURE").is_some())
+        || leonida_menu::knobs::screenshots_there()
+}
+
+/// What stands for an invitation where it may be kept: in a log, on a frame that is written.
+const HIDDEN: &str = "***";
+
+/// `invitation` as F1 shows it.
+pub(crate) fn on_screen(invitation: &str) -> &str {
+    if filmed() { HIDDEN } else { invitation }
+}
+
+/// The session in one line, as F1 shows it: "2 players · Free roam · code K7M-9P2-4HTQ-XB7P ·
+/// 24 ms". Never for a log: [`for_log`].
 pub fn status() -> String {
+    status_with(|to| on_screen(&coop::leonida_invite_text(&to)).to_owned())
+}
+
+/// [`status`] without the invitation, nor the code or the address it begins with.
+pub fn for_log() -> String {
+    status_with(hide)
+}
+
+fn hide(_: String) -> String {
+    HIDDEN.to_owned()
+}
+
+/// `invitation`: what stands for the one that begins with that code or that address.
+fn status_with(invitation: impl Fn(String) -> String) -> String {
     if connecting() {
         return t("online.status.connecting").to_owned();
     }
     if !active() {
         return t("online.status.off").to_owned();
     }
-    let s = coop::status();
-    line(&Shown {
+    line(&shown(coop::status(), mode(), story_offered(), invitation))
+}
+
+fn shown(
+    s: coop::CoopStatus,
+    mode: Option<Mode>,
+    offered: Option<u8>,
+    invitation: impl Fn(String) -> String,
+) -> Shown {
+    let said = |to: String| if to.is_empty() { to } else { invitation(to) };
+    Shown {
         host: s.mode == coop::COOP_MODE_HOST,
         others: s.peer_count,
-        mode: mode(),
-        offered: story_offered(),
-        code: s.room_code,
-        address: s.bind_display,
+        mode,
+        offered,
+        code: said(s.room_code),
+        code_works: !coop::leonida_relay_gone(),
+        address: said(s.bind_display),
         rtt_ms: s.rtt_ms,
-    })
+    }
 }
 
 /// What the status line says of a session.
@@ -639,6 +764,8 @@ struct Shown {
     /// The story a guest is asked into.
     offered: Option<u8>,
     code: String,
+    /// The relay that knows the code still answers.
+    code_works: bool,
     address: String,
     rtt_ms: Option<u32>,
 }
@@ -655,7 +782,8 @@ fn line(s: &Shown) -> String {
         (None, None) => {}
     }
     if !s.code.is_empty() {
-        parts.push(format("online.status.code", &[&s.code]));
+        let is = if s.code_works { "online.status.code" } else { "online.status.code_dead" };
+        parts.push(format(is, &[&s.code]));
     } else if s.host && !s.address.is_empty() {
         parts.push(s.address.clone());
     }
@@ -665,24 +793,25 @@ fn line(s: &Shown) -> String {
     parts.join(" · ")
 }
 
-/// What friends need to join, for the clipboard: the room code (after the address of the relay
-/// on this PC, when Menyoo's could not be reached), else this PC's address. `None` for a guest
-/// of a direct session, or with no session.
+/// What friends need to join, for the clipboard, the session's secret behind it: the room code
+/// (after the address of the relay on this PC, when Menyoo's could not be reached), else this PC's
+/// address. `None` for a guest of a direct session, with no session, or once the relay that knows
+/// the code is gone.
 pub fn invite() -> Option<String> {
-    if !active() {
+    if !active() || coop::leonida_relay_gone() {
         return None;
     }
     let s = coop::status();
     let relay = s
         .embedded_relay_port
         .and_then(|port| Some(format!("{}:{port}", coop::best_shareable_ipv4()?)));
-    match (s.room_code.is_empty(), relay) {
-        (false, Some(relay)) => Some(format!("{relay} {}", s.room_code)),
-        (false, None) => Some(s.room_code),
-        (true, _) => {
-            (s.mode == coop::COOP_MODE_HOST && !s.bind_display.is_empty()).then_some(s.bind_display)
-        }
-    }
+    let to = match (s.room_code.is_empty(), relay) {
+        (false, Some(relay)) => format!("{relay} {}", s.room_code),
+        (false, None) => s.room_code,
+        (true, _) if s.mode == coop::COOP_MODE_HOST && !s.bind_display.is_empty() => s.bind_display,
+        (true, _) => return None,
+    };
+    Some(coop::leonida_invite_text(&to))
 }
 
 /// Another player: the name, and whether they are in a vehicle.
@@ -749,9 +878,27 @@ pub fn port(text: &str) -> Option<u16> {
     text.trim().parse().ok().filter(|p| *p >= 1024)
 }
 
+/// The invitation in `text`, tidied: the room code or the address with its secret behind it, or
+/// without one, for a host that knows of none (Menyoo DX12, an older Mandy). `None` when there is
+/// none, or only a part of one ([`is_cut`]).
+pub fn join_text(text: &str) -> Option<String> {
+    let (to, found) = invite::split(text);
+    let to = join_place(&to)?;
+    match found {
+        Found::Whole(secret) => Some(invite::whole(&to, &secret)),
+        Found::None => Some(to),
+        Found::Cut => None,
+    }
+}
+
+/// Whether `text` has a part of an invitation, not all of it.
+pub fn is_cut(text: &str) -> bool {
+    invite::split(text).1 == Found::Cut
+}
+
 /// The room code, address or invite in `text` as the engine takes it; `None` when there is none.
 /// An address without a port is a direct session's ([`PORT`]).
-pub fn join_text(text: &str) -> Option<String> {
+fn join_place(text: &str) -> Option<String> {
     let text = text.trim();
     if let Ok(ip) = text
         .trim_start_matches('[')
@@ -952,8 +1099,8 @@ mod tests {
     }
 
     #[test]
-    fn the_story_is_closed_but_for_our_own_tests() {
-        assert!(!story_open_with(None) && !story_open_with(Some("0")) && story_open_with(Some("1")));
+    fn the_story_is_open_unless_it_is_turned_off() {
+        assert!(story_open_with(None) && !story_open_with(Some("0")) && story_open_with(Some("1")));
         let rules = |mode, players| Rules { mode, players, shoot: true }.for_engine();
         let story = rules(Mode::Story(2), 8).story;
         assert_eq!(story, story_open().then_some(2), "closed, it is hosted as free roam");
@@ -979,9 +1126,11 @@ mod tests {
         assert!(shares_everything(), "on by itself");
         set_share_everything(false);
         assert!(!share::everything() && !share::sees() && !shares_everything());
+        assert!(!coop::proximity_traffic_sync_enabled(), "the host's streets are not everybody's either");
         assert!(!coop::passive_mode_enabled(), "no session, nobody to stay out of the way of");
         set_share_everything(true);
         assert!(share::everything() && share::sees());
+        assert_eq!(coop::proximity_traffic_sync_enabled(), shares_traffic(true));
         assert!(hook::leonida_race_said().is_none() && !wants_step());
     }
 
@@ -1098,6 +1247,19 @@ mod tests {
             "Join me! 192.168.1.40:27019 K7M-9P2",
             "192.168.1.40:27019 K7M-9P2",
         );
+        // Whole ones.
+        is("K7M-9P2-4HTQ-XB7P", "K7M-9P2-4HTQ-XB7P");
+        is(" k7m9p24htqxb7p ", "K7M-9P2-4HTQ-XB7P");
+        is("k7m 9p2 4htq xb7p", "K7M-9P2-4HTQ-XB7P");
+        is("Viens ! K7M-9P2-4HTQ-XB7P", "K7M-9P2-4HTQ-XB7P");
+        is("192.168.1.20#4htq-xb7p", "192.168.1.20:7788#4HTQ-XB7P");
+        is("192.168.1.20:9000#4HTQXB7P", "192.168.1.20:9000#4HTQ-XB7P");
+        is("[2001:db8::1]:7788#4HTQ-XB7P", "[2001:db8::1]:7788#4HTQ-XB7P");
+        is("192.168.1.40:27019 K7M-9P2-4HTQ-XB7P", "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P");
+        for cut in ["K7M-9P2-4HTQ", "192.168.1.20:7788#4HTQ", "k7m9p24htqxb7"] {
+            assert!(join_text(cut).is_none() && is_cut(cut), "{cut}");
+        }
+        assert!(!is_cut("K7M-9P2") && !is_cut("192.168.1.20:7788") && !is_cut("hello there"));
         for text in [
             "",
             "   ",
@@ -1143,6 +1305,7 @@ mod tests {
                 mode: Some(if host { Mode::Free } else { Mode::Story(4) }),
                 offered: None,
                 code: code.into(),
+                code_works: true,
                 address: address.into(),
                 rtt_ms,
             })
@@ -1169,11 +1332,60 @@ mod tests {
             mode: None,
             offered: Some(2),
             code: String::new(),
+            code_works: true,
             address: String::new(),
             rtt_ms: None,
         };
+        // Nobody can join by a code whose relay is gone.
+        let dead = Shown { host: true, others: 0, mode: Some(Mode::Free), offered: None, code: "K7M-9P2".into(), code_works: false, address: String::new(), rtt_ms: None };
+        assert!(line(&dead).ends_with(&format("online.status.code_dead", &[&"K7M-9P2"])));
+        assert!(!line(&dead).ends_with(&code));
         let story = format("online.mode.story", &[&2]);
         assert!(line(&offered).ends_with(&format("online.status.offered", &[&story])));
+    }
+
+    /// The chat of an older player takes 120 bytes, and cuts the rest.
+    #[test]
+    fn an_older_player_is_told_whole_sentences_in_every_language() {
+        let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut all = 0;
+        for file in std::fs::read_dir(locales).expect("the languages").flatten() {
+            let text = std::fs::read_to_string(file.path()).expect("a catalog");
+            let after = text.split("\"online.invite_old\": \"").nth(1).expect("told in each");
+            let said = in_both(after.split('"').next().unwrap(), "Copy the whole invite (Mandy 2.2.0+)");
+            assert!(said.len() <= 120, "{} bytes: {said}", said.len());
+            all += 1;
+        }
+        assert!(all >= 11);
+        assert!(words_for_older().ends_with("Copy the whole invite (Mandy 2.2.0+)"));
+    }
+
+    /// The code, the address and the secret are for the screen and the clipboard.
+    #[test]
+    fn nothing_of_an_invitation_is_in_what_a_log_is_given() {
+        let session = |code: &str, address: &str| coop::CoopStatus {
+            mode: coop::COOP_MODE_HOST,
+            room_code: code.into(),
+            bind_display: address.into(),
+            relay_addr: "192.168.1.40:27019".into(),
+            remote_addr: "K7M-9P2".into(),
+            ..Default::default()
+        };
+        let whole = |to: String| invite::whole(&to, &invite::Secret::parse("4HTQ-XB7P").unwrap());
+        for (code, address, all) in [
+            ("K7M-9P2", "192.168.1.20:7788", "K7M-9P2-4HTQ-XB7P"),
+            ("", "192.168.1.20:7788", "192.168.1.20:7788#4HTQ-XB7P"),
+        ] {
+            let said = line(&shown(session(code, address), None, None, whole));
+            assert!(said.contains(all), "{said}");
+            let said = line(&shown(session(code, address), None, None, hide));
+            assert!(said.contains(HIDDEN), "{said}");
+            for part in ["K7M", "4HTQ", "XB7P", "192.168"] {
+                assert!(!said.contains(part), "{said}");
+            }
+        }
+        assert_eq!(for_log(), t("online.status.off"));
+        assert_eq!(on_screen("K7M-9P2-4HTQ-XB7P"), if filmed() { HIDDEN } else { "K7M-9P2-4HTQ-XB7P" });
     }
 
     #[test]
@@ -1187,7 +1399,9 @@ mod tests {
             t("online.err.no_answer")
         );
         assert_eq!(plain(""), t("online.err.no_answer"));
-        assert!(plain("Something new").contains("Something new"));
+        assert_eq!(plain("You were kicked by the lobby host"), t("online.err.sent_away"));
+        assert_eq!(plain("Relay room limit reached"), t("online.err.busy"));
+        assert_eq!(plain("Something new"), t("online.err.other"), "its English is for the log");
     }
 
     #[test]

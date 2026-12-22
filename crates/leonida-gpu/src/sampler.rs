@@ -29,7 +29,11 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // Anisotropic point both ways at a ratio of 1 is point sampling on the console; the
+        // host's anisotropic filter at 1 blends the neighbouring texels.
+        // Adapted from a GPL-3.0-or-later port (docs/credits.md).
+        let point = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
+        let aniso = !point && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -148,6 +152,26 @@ mod tests {
                 words[11] = bias.to_bits();
                 assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
             }
+        }
+    }
+
+    /// "Anisotropic point" at a ratio of 1 samples one texel; every other anisotropic
+    /// description keeps the anisotropic filter and its ratio.
+    #[test]
+    fn anisotropic_point_at_a_ratio_of_one_is_point_sampling() {
+        let host = |mag: u32, min: u32, mip: u32, ratio: u32| {
+            let mut words = [0; 27];
+            words[1..=3].copy_from_slice(&[mag, min, mip]);
+            words[10] = 8.0f32.to_bits();
+            words[13] = ratio;
+            let d = console(&words);
+            (d.Filter, d.MaxAnisotropy)
+        };
+        assert_eq!(host(2, 2, 1, 1), (D3D12_FILTER_MIN_MAG_MIP_POINT, 1));
+        assert_eq!(host(2, 2, 2, 1), (D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR, 1));
+        assert_eq!(host(2, 2, 2, 4), (D3D12_FILTER_ANISOTROPIC, 4));
+        for (mag, min) in [(3, 3), (3, 2), (2, 3)] {
+            assert_eq!(host(mag, min, 2, 1), (D3D12_FILTER_ANISOTROPIC, 1));
         }
     }
 

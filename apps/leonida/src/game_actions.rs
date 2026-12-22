@@ -22,8 +22,8 @@
 //!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //!   `menu <menu id> [value]` gives any item of the menu a value as its keys would, `check` logs the items that
-//!   cannot be done. `online <host|host:<port>|join:<code or address>|leave|status>` hosts, joins or leaves a
-//!   session as F1's Online tab would (with its name), and logs the session in one line; `online share` logs what the
+//!   cannot be done. `online <host|host:<port>|join:<invitation>|invite|leave|status>` hosts, joins or leaves a
+//!   session as F1's Online tab would (with its name), and logs the session in one line, `***` for its invitation; `online share` logs what the
 //!   players made appear, `online share:see:<0|1>` hides or shows the others', `online share:all:<0|1>` is « share
 //!   everything », and `online together:<...>` does what the F4 menu's page of that name does. `fgsep <metres|0>`,
 //!   `fgdilated <0|1>` and `fgformats <0|1>` change what DLSS frame generation is told while the game runs, in place
@@ -1085,8 +1085,11 @@ fn parse_command(text: &str) -> Result<Command, String> {
         "fgdilated" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Dilated(int(0)? != 0))),
         "fgformats" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Formats(int(0)? != 0))),
         "online" => {
-            let what = rest.first().ok_or("online: host, host:<port>, join:<code or address>, leave or status")?;
-            return Ok(Command::Online((*what).to_owned()));
+            // (An invitation may have a space in it.)
+            let what = Some(rest.join(" ")).filter(|w| !w.is_empty());
+            return what.map(Command::Online).ok_or_else(|| {
+                "online: host, host:<port>, join:<invitation>, invite, leave or status".to_owned()
+            });
         }
         _ => return Err(format!("{name}: not a command")),
     }))
@@ -1194,13 +1197,18 @@ fn follow_file(path: PathBuf) {
         for line in new.lines().map(str::trim).filter(|l| !l.is_empty()) {
             match parse_command(line) {
                 Ok(command) => run_command(command),
-                Err(why) => log(&format!("{line}: {why}")),
+                Err(why) => log(&format!("{}: {why}", sayable(line))),
             }
         }
     });
     if spawned.is_err() {
         log("the commands' file could not be followed");
     }
+}
+
+/// A command as it may be written in a log: without the invitation of a session to join.
+fn sayable(line: &str) -> &str {
+    line.find("join:").map_or(line, |at| &line[..at])
 }
 
 /// `LEONIDA_GAME_ACTIONS_RUN`: `<seconds>:<command>` parts between `;`, in the order given.
@@ -1211,14 +1219,14 @@ fn parse_script(text: &str) -> Result<Vec<(f32, Command)>, String> {
         .map(|part| {
             let (at, command) = part
                 .split_once(':')
-                .ok_or_else(|| format!("{part}: expected <seconds>:<command>"))?;
+                .ok_or_else(|| format!("{}: expected <seconds>:<command>", sayable(part)))?;
             let at = at
                 .trim()
                 .parse::<f32>()
                 .ok()
                 .filter(|s| s.is_finite() && *s >= 0.0);
             Ok((
-                at.ok_or_else(|| format!("{part}: the seconds do not read"))?,
+                at.ok_or_else(|| format!("{}: the seconds do not read", sayable(part)))?,
                 parse_command(command)?,
             ))
         })
@@ -1715,7 +1723,7 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
             // SAFETY: forwarded from this function's contract.
-            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash, weapons::AMMO) },
+            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash, weapons::AMMO) }.map(|done| done.1),
             Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }
@@ -4082,6 +4090,15 @@ mod tests {
         assert!(parse_command("lookpush 0 0").is_err());
         assert_eq!(parse_command("online host:7788"), Ok(Command::Online("host:7788".to_owned())));
         assert!(parse_command("online").is_err());
+        let whole = "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P";
+        assert_eq!(parse_command(&format!("online join:{whole}")), Ok(Command::Online(format!("join:{whole}"))));
+        // A command that does not read is written in the log, not its invitation.
+        assert_eq!(sayable(&format!("onlin join:{whole}")), "onlin ");
+        assert_eq!(sayable("weather rain"), "weather rain");
+        for script in [format!("x:online join:{whole}"), format!("online join:{whole}")] {
+            let why = parse_script(&script).expect_err("not a script");
+            assert!(!why.contains("K7M") && !why.contains("4HTQ"), "{why}");
+        }
         // What frame generation is told, and what of a test's a script can ask for.
         use leonida_hle::dlssfg::Compared;
         let c = |what| Ok(Command::Compare(what));

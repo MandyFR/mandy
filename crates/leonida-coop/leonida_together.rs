@@ -60,6 +60,33 @@ fn weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64) -> u32 {
     if hash == rvas.weapon_unarmed_human { 0 } else { hash }
 }
 
+/// Where a player is put who goes to somebody at `at`: beside them, on the ground under them if they are high over it, at
+/// the surface if they are deep in the sea; `None` where nobody can be put. `ground`: the title's map of how high the land
+/// and what stands on it is there, which it has of the whole world.
+fn beside(at: [f32; 3], ground: Option<f32>) -> Option<[f32; 3]> {
+    const HIGH_M: f32 = 18.0;
+    const OVER_GROUND_M: f32 = 1.3;
+    let [x, y, z] = at;
+    if !at.iter().all(|v| v.is_finite()) || x.hypot(y) <= 10.0 || x.abs().max(y.abs()) > 16_000.0 || !(-300.0..=2_500.0).contains(&z) {
+        return None;
+    }
+    let z = match ground.filter(|g| g.is_finite()) {
+        // (A room under the ground is far below it, and dry.)
+        Some(ground) if ground <= 0.5 && z < 0.0 => 0.3,
+        Some(ground) if z - ground > HIGH_M => ground.max(0.0) + OVER_GROUND_M,
+        _ => z,
+    };
+    Some([x, y, z])
+}
+
+/// [`beside`], by the title's map.
+fn down_beside(base: u64, rvas: &RvaTable, at: [f32; 3]) -> Option<[f32; 3]> {
+    let [x, y, _] = at;
+    let ground = trainer::query_world_height_at_xy(base, rvas, x, y)
+        .or_else(|| trainer::query_world_min_height_at_xy(base, rvas, x, y));
+    beside(at, ground)
+}
+
 /// Does what was asked, in a session and in the world.
 fn step_together(base: u64, rvas: &RvaTable, tick: u64) {
     let Ok(mut asked) = TOGETHER_ASKED.try_lock() else { return };
@@ -77,7 +104,7 @@ fn step_together(base: u64, rvas: &RvaTable, tick: u64) {
         match what {
             TogetherAsk::GoTo(id) => {
                 let there = crate::coop::leonida_share_players().unwrap_or_default().into_iter().find(|p| p.id == id);
-                match there.and_then(|p| p.at) {
+                match there.and_then(|p| p.at).and_then(|at| down_beside(base, rvas, at)) {
                     Some([x, y, z]) => apply_teleport_safe_ex(base, rvas, [x + 1.5, y + 1.5, z + 0.3], false, true),
                     None => say(TogetherSaid::NotThere),
                 }
@@ -119,5 +146,24 @@ fn step_together(base: u64, rvas: &RvaTable, tick: u64) {
                 revert_all_guest_chaos_temp_effects(base, rvas);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod leonida_together_tests {
+    use super::*;
+
+    #[test]
+    fn nobody_is_put_in_the_sky_or_under_the_sea() {
+        let at = |z, ground| beside([500.0, 600.0, z], ground).map(|p| p[2]);
+        assert_eq!(at(31.0, Some(30.0)), Some(31.0), "beside them");
+        assert_eq!(at(40.0, Some(30.0)), Some(40.0), "on a balcony");
+        assert_eq!(at(330.0, Some(30.0)), Some(31.3), "they fly");
+        assert_eq!(at(200.0, Some(-20.0)), Some(1.3), "over the sea");
+        assert_eq!(at(-40.0, Some(-60.0)), Some(0.3), "they dive");
+        assert_eq!(at(-40.0, Some(12.0)), Some(-40.0), "a room under the ground");
+        assert_eq!(at(31.0, None), Some(31.0));
+        assert!(at(f32::NAN, Some(1.0)).is_none() && at(9_000.0, Some(1.0)).is_none());
+        assert!(beside([1.0, 2.0, 30.0], Some(30.0)).is_none(), "nowhere yet");
     }
 }

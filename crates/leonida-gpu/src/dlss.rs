@@ -254,7 +254,57 @@ pub fn not_used(why: &str) {
 
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
-    NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+    NOT_USED.get().is_none()
+        && RESET_REQUEST.load(Relaxed) != 0
+        && RENDER_THREAD.load(Relaxed)
+        && !reset_later()
+}
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// Whether a change of upscaler while the title runs waits for the next
+/// start on this card (`LEONIDA_UPSCALER_RESET_LATER`): `auto` (unset, the
+/// default) on AMD's cards, `1` on every card, `0` on none. On AMD a frame
+/// reset in play was followed by a lost device, or kept the old size's
+/// memory, in reports of other ports (docs/credits.md). Known once the host
+/// device is made; before it, `auto` is no.
+fn reset_later() -> bool {
+    static LATER: OnceLock<bool> = OnceLock::new();
+    if let Some(&later) = LATER.get() {
+        return later;
+    }
+    // Not `crate::xefg::host_vendor`, which would make the host device here.
+    let Some(vendor) = crate::host::host_if_initialized().and_then(|h| h.adapter_vendor_id())
+    else {
+        return reset_later_for(
+            std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(),
+            None,
+        );
+    };
+    *LATER.get_or_init(|| {
+        let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
+        let later = reset_later_for(value.as_deref(), Some(vendor));
+        tracing::info!(
+            later,
+            vendor = format_args!("{vendor:#06x}"),
+            "upscaler: a change while the title runs waits for the next start (LEONIDA_UPSCALER_RESET_LATER)"
+        );
+        later
+    })
+}
+
+/// [`reset_later`] for the value `value` of the variable on a card of
+/// vendor `vendor`.
+fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>) -> bool {
+    let said = value
+        .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match said.as_str() {
+        "1" | "on" | "true" | "yes" => true,
+        "0" | "off" | "false" | "no" => false,
+        _ => vendor == Some(AMD),
+    }
 }
 
 /// For the settings menu: how the upscaler stands against what was asked
@@ -310,6 +360,9 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    if reset_later() {
+        return;
+    }
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -340,7 +393,15 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
-    let asked = asked_for();
+    let mut asked = asked_for();
+    // A reset of the title's own while it runs keeps what was taken where a
+    // change waits for the next start ([`reset_later`]).
+    if reset_later()
+        && let was = TAKEN.load(Relaxed)
+        && was != NOT_TAKEN
+    {
+        asked = was;
+    }
     tell_mip_bias(asked);
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1508,8 +1569,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1549,6 +1609,16 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Jitter phases for a render width and an output width: 8 times the ratio
+/// of the pixel areas, rounded up. NVIDIA's DLSS guide lists 18 for Quality,
+/// 24 for Balanced and 32 for Performance; rounded down, Quality had 17 and
+/// Balanced 23. In whole numbers, so an exact ratio stays exact.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn phase_count(render: u32, display: u32) -> i32 {
+    let phases = (8 * u128::from(display).pow(2)).div_ceil(u128::from(render).pow(2));
+    i32::try_from(phases).unwrap_or(i32::MAX)
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -2567,6 +2637,21 @@ fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [
 #[cfg(test)]
 mod tests {
     #[test]
+    fn jitter_phases_are_rounded_up_as_nvidia_lists_them() {
+        use super::phase_count;
+        // Render widths for an output of 2560: Performance, Balanced, Quality, native.
+        assert_eq!(phase_count(1280, 2560), 32);
+        assert_eq!(phase_count(1485, 2560), 24);
+        assert_eq!(phase_count(1707, 2560), 18);
+        assert_eq!(phase_count(1712, 2560), 18);
+        assert_eq!(phase_count(2560, 2560), 8);
+        // Exact ratios stay exact, a hair over goes up, and nothing overflows.
+        assert_eq!(phase_count(1280, 3840), 72);
+        assert_eq!(phase_count(1478, 2560), 25);
+        assert_eq!(phase_count(1, u32::MAX), i32::MAX);
+    }
+
+    #[test]
     fn a_short_miss_of_ray_reconstruction_keeps_its_last_picture() {
         let last = super::RrPicture { dispatch: 100, present: 200, output: 1 };
         assert!(last.stays(8, 101, 201, 1, false) && last.stays(8, 102, 202, 1, false));
@@ -2874,4 +2959,30 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod reset_later_tests {
+    use super::{AMD, reset_later_for};
+    use std::ffi::OsStr;
+
+    const NVIDIA: u32 = 0x10DE;
+
+    #[test]
+    fn unset_waits_on_amd_alone() {
+        assert!(reset_later_for(None, Some(AMD)));
+        assert!(!reset_later_for(None, Some(NVIDIA)));
+        assert!(!reset_later_for(None, None));
+        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD)));
+    }
+
+    #[test]
+    fn set_values_hold_on_every_card() {
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA)), "{on}");
+        }
+        for off in ["0", "off", "False", " no "] {
+            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD)), "{off}");
+        }
+    }
 }

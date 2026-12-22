@@ -38,17 +38,27 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
     let off = std::env::var("LEONIDA_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    let carried = choose_version(off);
+    if let Some(line) = leonida_gpu::hwinfo::ask_for_upload_heaps(!carried) {
+        eprintln!("{line}");
+    }
+}
+
+/// [`choose`]'s version, `off` with `LEONIDA_AGILITY=0`; whether it is that of the runtime in
+/// `D3D12\`.
+fn choose_version(off: bool) -> bool {
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
     let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "LEONIDA_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside leonida.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
+        (false, Some(Some(620))) => return true,
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+    !off && matches!(bytes.as_deref().map(agility_version), Some(Some(_)))
 }
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is

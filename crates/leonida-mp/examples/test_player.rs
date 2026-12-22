@@ -2,12 +2,14 @@
 //! one PC can check that the other player's character, car, shots and messages arrive.
 //!
 //! ```text
-//! cargo run -p leonida-mp --example test_player -- --to 127.0.0.1:7788 --name Testeur
+//! cargo run -p leonida-mp --example test_player -- --invite 127.0.0.1:7788#4HTQ-XB7P --name Testeur
 //! cargo run -p leonida-mp --example test_player -- --self-test
 //! ```
 //!
-//! It follows `leonida-coop`'s direct join (`join_lobby`): a HELLO from its own UDP port, then
-//! 160-byte states; no account, password or version exchange but the protocol byte of each packet.
+//! It follows `leonida-coop`'s direct join (`join_lobby`): it shows the invitation at the host's door
+//! (`leonida-invite`), then a HELLO from its own UDP port and 160-byte states; no account or version
+//! exchange but the protocol byte of each packet. Without an invitation it joins as an older game
+//! does, which a host of today turns away. The invitation is not in what it prints.
 //! Only 127.0.0.1 and private IPv4 addresses are accepted. Its texts are French, like its options.
 
 #[path = "test_player/player.rs"]
@@ -20,11 +22,14 @@ mod self_test;
 mod share;
 #[path = "test_player/sim_host.rs"]
 mod sim_host;
+#[path = "test_player/visit.rs"]
+mod visit;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use leonida_invite::{Found, Secret};
 use leonida_mp::{DEFAULT_COOP_PORT, truncate_utf8_bytes};
 use player::Player;
 
@@ -38,7 +43,11 @@ const MAX_NAME_BYTES: usize = 12;
 const USAGE: &str = "\
 Faux joueur de test pour le multijoueur.
 
-  test_player --to ADRESSE[:PORT] [options]    rejoint un hôte (port 7788 par défaut)
+  test_player --invite INVITATION [options]    rejoint un hôte avec l'invitation qu'il copie dans F1,
+                                               entière (127.0.0.1:7788#4HTQ-XB7P)
+  test_player --to ADRESSE[:PORT] [options]    la même chose avec --invite 4HTQ-XB7P à part ; sans
+                                               --invite, comme un jeu plus ancien : l'hôte refuse
+                                               (port 7788 par défaut)
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)
@@ -59,6 +68,12 @@ Faux joueur de test pour le multijoueur.
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       cadeau     propose une arme à l'hôte jusqu'à sa réponse, puis de l'argent
+                      loin       reste à 300 m de l'hôte ; quand il vient (F4 > Ensemble > Aller à),
+                                 le touche 10 s plus tard et dit si sa vie a baissé (il faut que les
+                                 joueurs puissent se tirer dessus)
+                      emprunt    prend la voiture d'où l'hôte vient de descendre, la conduit 10 s et
+                                 quitte la partie dedans ; les autres joueurs (--players 2) disent
+                                 combien de voitures du menu F4 l'hôte a encore
                       hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
                                  trop, trop loin, trop souvent, faux modèles, paquets abîmés
                       chat       envoie un message
@@ -79,6 +94,8 @@ pub enum Scenario {
     Heights,
     Things,
     Gift,
+    Far,
+    Borrow,
     HostileShare,
     Chat,
     Mute,
@@ -96,6 +113,8 @@ impl Scenario {
             "hauteur" => Self::Heights,
             "objets" => Self::Things,
             "cadeau" => Self::Gift,
+            "loin" => Self::Far,
+            "emprunt" => Self::Borrow,
             "hostile-partage" => Self::HostileShare,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
@@ -113,6 +132,8 @@ impl Scenario {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub to: SocketAddr,
+    /// What the host's invitation has behind its address.
+    pub secret: Option<Secret>,
     pub name: String,
     pub seconds: u64,
     pub players: usize,
@@ -153,6 +174,7 @@ fn local_target(text: &str) -> Result<SocketAddr, String> {
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut args = args;
     let mut to = None;
+    let mut secret = None;
     let mut name = "Testeur".to_owned();
     let mut seconds = 60;
     let mut players = 1;
@@ -167,6 +189,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--help" | "-h" => return Ok(Command::Help),
             "--self-test" => return Ok(Command::SelfTest),
             "--to" => to = Some(local_target(&value()?)?),
+            "--invite" => {
+                let v = value()?;
+                let place;
+                (place, secret) = invited(&v)?;
+                to = place.or(to);
+            }
             "--name" => {
                 name = value()?.trim().to_owned();
                 if name.is_empty() {
@@ -199,15 +227,33 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             _ => return Err(format!("option inconnue : {arg}")),
         }
     }
-    let to = to.ok_or("il manque --to ADRESSE[:PORT]")?;
+    let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {
         to,
+        secret,
         name,
         seconds,
         players,
         scenario,
         object,
     }))
+}
+
+/// Where an invitation leads, and its secret; or a secret alone, for `--to`. What is wrong with it
+/// is said without it.
+fn invited(text: &str) -> Result<(Option<SocketAddr>, Option<Secret>), String> {
+    if let Some(secret) = Secret::parse(text) {
+        return Ok((None, Some(secret)));
+    }
+    match leonida_invite::split(text) {
+        (to, Found::Whole(secret)) if to.contains('.') && !to.contains(' ') => {
+            Ok((Some(local_target(&to)?), Some(secret)))
+        }
+        (_, Found::Whole(_)) => {
+            Err("--invite : le faux joueur rejoint par une adresse, pas par un code de salon".into())
+        }
+        _ => Err("--invite : l'invitation n'est pas entière (127.0.0.1:7788#4HTQ-XB7P)".into()),
+    }
 }
 
 /// The name of player `index` of `count`: numbered when there are several, the number kept within
@@ -375,13 +421,31 @@ mod tests {
         assert_eq!(Scenario::parse("course"), Some(Scenario::Race));
         assert_eq!(Scenario::parse("hauteur"), Some(Scenario::Heights));
         assert_eq!(Scenario::parse("hostile-partage"), Some(Scenario::HostileShare));
+        assert_eq!(Scenario::parse("loin"), Some(Scenario::Far));
+        assert_eq!(Scenario::parse("emprunt"), Some(Scenario::Borrow));
         let Ok(Command::Join(c)) = parse("--to 127.0.0.1 --scenario objets --objet 0xAB") else {
             panic!("an object by its key must be read");
         };
         assert_eq!((c.scenario, c.object), (Scenario::Things, Some(0xAB)));
+        // The invitation, whole or in two parts; never in what is printed of it.
+        let secret = Secret::parse("4HTQ-XB7P");
+        for line in [
+            "--invite 127.0.0.1:7788#4HTQ-XB7P",
+            "--invite 127.0.0.1#4htqxb7p",
+            "--to 127.0.0.1:7788 --invite 4HTQ-XB7P",
+        ] {
+            let Ok(Command::Join(c)) = parse(line) else { panic!("{line}") };
+            assert_eq!((c.to.port(), &c.secret), (7788, &secret), "{line}");
+            assert!(!format!("{c:?}").contains("4HTQ"));
+        }
+        for no in ["8.8.8.8:7788#ZZ99-ZZ99", "K7M-9P2-ZZ99-ZZ99", "127.0.0.1:7788#ZZ99", "ZZ99"] {
+            let why = parse(&format!("--invite {no}")).expect_err(no);
+            assert!(!why.contains("ZZ99"), "{why}");
+        }
         for no in [
             "",
             "--name Bob",
+            "--invite 4HTQ-XB7P",
             "--to 8.8.8.8",
             "--to 127.0.0.1 --players 8",
             "--to 127.0.0.1 --players 0",

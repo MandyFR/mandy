@@ -30,6 +30,9 @@ pub fn leonida_needs_tick() -> bool {
         || crate::creation::busy()
         || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire)
         || share_waits()
+        || settle_waits()
+        || ANY_LENT.load(Ordering::Acquire)
+        || CHARACTER_WAITS.load(Ordering::Acquire)
 }
 
 /// The next character the session's queue has the title make, for the application's drain (one per
@@ -95,7 +98,8 @@ pub fn leonida_tick() {
         }
         HAS_QUEUED_CMDS.store(!q.is_empty(), Ordering::Release);
     }
-    if batch.is_empty() && !has_coop && !shares {
+    let given_back = !settle_waits() && !ANY_LENT.load(Ordering::Acquire) && !CHARACTER_WAITS.load(Ordering::Acquire);
+    if batch.is_empty() && !has_coop && !shares && given_back {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     }
@@ -107,6 +111,7 @@ pub fn leonida_tick() {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     };
+    step_settle(base, &rvas, hook_monotonic_us());
     let was_in_story = crate::guard::story();
     if crate::coop::leonida_session_step() {
         leonida_forget_story(base, &rvas);
@@ -120,6 +125,7 @@ pub fn leonida_tick() {
         CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
     }
     if has_coop {
+        note_a_world_loaded(base, &rvas);
         ensure_update_entity_now_hook(base, &rvas);
         step_updates_left_out(tick);
         step_coop_main_tick(base, &rvas, tick);
@@ -131,14 +137,16 @@ pub fn leonida_tick() {
     if has_coop {
         step_together(base, &rvas, tick);
     }
+    step_lent(base, &rvas);
+    give_back_to_character(base, &rvas);
     // « Share everything » was turned off: what came of it goes at once.
     let all = crate::guard::everything();
     if WAS_ALL.swap(all, Ordering::AcqRel) && !all {
-        leonida_give_back(base, &rvas);
+        leonida_give_back(base, &rvas, false);
     }
     // The engine's own step took the session away: nothing of its mode is left either.
     if crate::coop::leonida_just_ended() {
-        leonida_give_back(base, &rvas);
+        leonida_give_back(base, &rvas, true);
         if was_in_story && crate::guard::left_black() {
             request_cam_fade_safe(base, &rvas, 350, true, false);
         }

@@ -1180,8 +1180,7 @@ fn never_zero_bits(m: &super::bitcode::Module, x: V) -> bool {
 /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over `|v_cubema|`, plus 1.5) and the
 /// face id (`v_cubeid`), which the host's cube sampling turns back into the same texel. The
 /// face coordinates become `u = 2s - 3` and `v = 2t - 3` in -1..1 and the major coordinate ±1.
-// shortcut: the view is taken as a cube, not a cube array (whose face
-// operand adds 8 × the slice).
+/// A cube array's face operand is parted first ([`cube_face_and_slice_in`]).
 pub(super) fn cube_direction_in(s: &mut Shader, c: usize, fs: V, ft: V, face: V) -> [V; 3] {
     let k = |s: &mut Shader, v: f32| s.m.f32(v.to_bits());
     let (two, three) = (k(s, 2.0), k(s, 3.0));
@@ -1200,6 +1199,25 @@ pub(super) fn cube_direction_in(s: &mut Shader, c: usize, fs: V, ft: V, face: V)
         [nu, u, v, nv, one, mone],
     ];
     by_cube_face(s, c, f, table)
+}
+
+/// The console's face operand of a cube array, emitted in block `c` of `s`: the face plus 8 times
+/// the slice, a whole number. The face alone and the slice, as the host's sampler takes it (the
+/// fourth coordinate), both as floats.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub(super) fn cube_face_and_slice_in(s: &mut Shader, c: usize, face: V) -> (V, V) {
+    let whole = s.m.cast(c, Cast::FpToUi, face, s.t.i32);
+    let (three, seven) = (s.m.i32(3), s.m.i32(7));
+    let slice = s.m.bin(c, Bin::LShr, whole, three);
+    let face = s.m.bin(c, Bin::And, whole, seven);
+    (s.m.cast(c, Cast::UiToFp, face, s.t.f32), s.m.cast(c, Cast::UiToFp, slice, s.t.f32))
+}
+
+/// The DXIL shape of an image access `name` of the console's 2D array dimension: a 2D array
+/// (7), or a cube array (9) where the program being emitted samples one
+/// (`by_hash::CUBE_ARRAYS`). The console has one dimension for both.
+fn array_kind(name: &str) -> u8 {
+    if name.starts_with("image_sample") && super::by_hash::current_lowering().cube_arrays { 9 } else { 7 }
 }
 
 /// The change of the direction [`cube_direction_in`] gives for changes `ds` and `dt` of the
@@ -3048,7 +3066,7 @@ fn select_root_constants(
 ) -> std::collections::BTreeMap<(u8, u16), super::RootConstants> {
     use std::collections::BTreeMap;
     let mut out = BTreeMap::new();
-    if x.native.stage != HwStage::Cs || !super::root_tables() {
+    if x.native.stage != HwStage::Cs || !super::shader::program_root_tables() {
         return out;
     }
     #[derive(Default)]
@@ -11296,7 +11314,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -12216,7 +12234,7 @@ impl<'a> Lower<'a> {
         if props != (11, 0) {
             self.note_slot(src);
             // (a texture's slot has no shift; typed, raw and structured buffers: shapes 10 to 12)
-            if matches!(props.0 & 0xFF, 10..=12) && super::shader::packed_shifts() && self.through_tables(src, false) {
+            if matches!(props.0 & 0xFF, 10..=12) && super::shader::program_packed_shifts() && self.through_tables(src, false) {
                 return self.without_shift(index);
             }
             return index;
@@ -12298,7 +12316,7 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let named = if buffer && super::shader::packed_shifts() { self.without_shift(entry) } else { entry };
+        let named = if buffer && super::shader::program_packed_shifts() { self.without_shift(entry) } else { entry };
         let slot = self.s.m.select(c, in_heap, heap_view, named);
         // (The shift drops the flag: offsets are below 2^32 bytes.) With `CBV_RAW_GROUPS`, the
         // host's bound on the units stated in the code ([`super::shader::IN_HEAP_UNITS`]: every
@@ -12743,7 +12761,7 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let shift = if !super::shader::packed_shifts() {
+        let shift = if !super::shader::program_packed_shifts() {
             self.shift_at(index)
         } else if self.through_tables(src, true) {
             let c = self.cur;
@@ -12943,13 +12961,12 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
-        // A table's entry at a place fixed in a compute program's code: its word, through a root
-        // constant buffer.
+        // A table's entry at a place fixed in the code of a program that reads its lists so
+        // ([`super::shader::root_lists`]): its word, through a root constant buffer.
         if root == RootType::Table
             && !sampler
-            && self.x.native.stage == HwStage::Cs
             && a.dynamic.is_none()
-            && super::root_tables()
+            && super::shader::root_lists(self.x.native.stage)
             && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
             && at / 32 < super::shader::TABLE_LIST_WORDS
             && let slot = self.x.native.layout[a.param].slot
@@ -16263,7 +16280,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -16302,6 +16319,8 @@ impl<'a> Lower<'a> {
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        // Sampled by a direction: a cube, or a cube array ([`array_kind`]).
+        let cube = kind == 5 || kind == 9;
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -16605,7 +16624,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -16625,7 +16644,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -16643,9 +16662,18 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (face, slice) = if kind == 9 {
+                        let (face, slice) = l.cube_face_and_slice(cs[2]);
+                        (face, Some(slice))
+                    } else {
+                        (cs[2], None)
+                    };
+                    let dir = l.cube_direction(cs[0], cs[1], face);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -16695,7 +16723,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -16879,7 +16907,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -16918,7 +16946,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 && cube_grad_sample() => {
+                63 if cube && cube_grad_sample() => {
                     // A cube with explicit gradients, by gradients (`LEONIDA_CUBE_GRAD_SAMPLE`):
                     // the console's are the changes of the face coordinates (a face one unit
                     // wide, `cube_direction`); made changes of the direction in the plane of
@@ -16927,6 +16955,7 @@ impl<'a> Lower<'a> {
                     // bias and the `_cl` clamp.
                     let face = addr_packed(self, coord_base, 2)?;
                     let face = to_float(self, face);
+                    let face = if kind == 9 { self.cube_face_and_slice(face).0 } else { face };
                     let mut g = vec![fu; 6];
                     for axis in 0..2 {
                         let mut d = [fu; 2];
@@ -16942,7 +16971,7 @@ impl<'a> Lower<'a> {
                     args.push(clamp);
                     Some(("sampleGrad.f32", 63))
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -17345,10 +17374,16 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    /// A cube array's operand is the face plus 8 times the slice:
+    /// [`Self::cube_face_and_slice`] parts them first.
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         cube_direction_in(&mut self.s, self.cur, s, t, face)
+    }
+
+    /// The face alone and the slice, as floats, of a cube array's face operand
+    /// ([`cube_face_and_slice_in`]).
+    fn cube_face_and_slice(&mut self, face: V) -> (V, V) {
+        cube_face_and_slice_in(&mut self.s, self.cur, face)
     }
 
     /// The change of the direction [`Self::cube_direction`] gives for changes `ds` and `dt` of
@@ -21377,7 +21412,7 @@ mod cube_grad_tests {
     use super::super::bitcode::Host;
     use super::int_image_load_tests::{lower_image_load_cs_using, vop1};
     use super::legacy_mul_tests::with_input;
-    use super::{cube_direction_in, cube_face_gradient_in, cube_grad_sample_asked};
+    use super::{cube_direction_in, cube_face_and_slice_in, cube_face_gradient_in, cube_grad_sample_asked};
     use crate::native::{ResourceType, RootType, UsedResource};
 
     #[test]
@@ -21486,6 +21521,173 @@ mod cube_grad_tests {
         let lowered = lower_image_load_cs_using(load, &body, &[sampler]);
         super::TEST_CUBE_GRAD.set(None);
         super::int_image_load_tests::dxil_names(&lowered.dxil)
+    }
+
+    /// A cube array's operand, the face plus 8 times the slice, gives both back.
+    #[test]
+    fn a_cube_arrays_operand_is_its_face_and_its_slice() {
+        for slice in [0u32, 1, 7, 25, 341] {
+            for face in 0..6u32 {
+                let (mut s, c, x, xf) = with_input();
+                let (f, n) = cube_face_and_slice_in(&mut s, c, xf);
+                let mut run = |v| {
+                    let mut slots = Vec::new();
+                    let operand = ((face + 8 * slice) as f32).to_bits();
+                    f32::from_bits(s.m.straight_line(x, v).run(operand, Host::IEEE, &mut slots))
+                };
+                assert_eq!((run(f), run(n)), (face as f32, slice as f32), "face {face}, slice {slice}");
+            }
+        }
+    }
+
+    /// A sample of the console's 2D array dimension reads a cube array in the programs
+    /// `by_hash::CUBE_ARRAYS` names, and a 2D array in every other.
+    #[test]
+    fn a_sampled_array_is_a_cube_array_only_by_hash() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        // As in `lowered_names`; image_sample_lz v5, [v1, v2, v3], s[16:23], s[24:27] dmask:0x1
+        // dim:SQ_RSRC_IMG_2D_ARRAY, then v_mov_b32 v0, v5 for the store.
+        let sampler = UsedResource {
+            kind: ResourceType::Sampler,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 6,
+            slot: 2,
+        };
+        let load = [0x3D << 26 | 0x02 << 18 | 24 << 6 | 6 >> 1, 125 << 25 | 32];
+        let body = [
+            0x3C << 26 | 0x27 << 18 | 1 << 8 | 5 << 3,
+            6 << 21 | 4 << 16 | 5 << 8 | 1,
+            vop1(0x001, 0, 256 + 5),
+        ];
+        let lowered = |cube_arrays: bool| {
+            let _lowering = enter_lowering(Lowering { cube_arrays, ..Lowering::default() });
+            lower_image_load_cs_using(load, &body, &[sampler]).dxil
+        };
+        let (array, cubes) = (lowered(false), lowered(true));
+        assert_ne!(array, cubes);
+        for dxil in [&array, &cubes] {
+            let names = super::int_image_load_tests::dxil_names(dxil);
+            assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+        }
+    }
+
+    /// A pixel program that samples an array image, its view and its sampler in the table `s[0:1]`,
+    /// at the coordinates in `s[4:6]`; validated where `dxil.dll` is.
+    fn sampled_array_ps(cube_arrays: bool, root_lists: bool) -> super::Lowered {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        use super::super::shader::ROOT_TABLES_TEST;
+        use super::super::validator::Validator;
+        use crate::native::{HwStage, NativeProgram, RootParam, StageIo};
+        use crate::{io, ir, resource, structure};
+        // s_mov_b32 s1, 0; s_load_dwordx8 s[16:23], s[0:1], 0; s_load_dwordx4 s[24:27], s[0:1], 32;
+        // v_mov_b32 v1..v3, s4..s6; image_sample_lz v5, [v1, v2, v3], s[16:23], s[24:27] dmask:0x1
+        // dim:SQ_RSRC_IMG_2D_ARRAY; exp mrt0 v5, v5, v5, v5 done vm; s_endpgm
+        let words = [
+            0xBE81_0380,
+            0x3D << 26 | 0x03 << 18 | 16 << 6,
+            125 << 25,
+            0x3D << 26 | 0x02 << 18 | 24 << 6,
+            125 << 25 | 32,
+            vop1(0x001, 1, 4),
+            vop1(0x001, 2, 5),
+            vop1(0x001, 3, 6),
+            0x3C << 26 | 0x27 << 18 | 1 << 8 | 5 << 3,
+            6 << 21 | 4 << 16 | 5 << 8 | 1,
+            0xF800_180F,
+            0x0505_0505,
+            0xBF81_0000,
+        ];
+        let param = |root, sgprs, user_data, slot| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind, table_offset_dwords, dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![param(RootType::Table, 1, 0, 1), param(RootType::Constants, 4, 4, 0)],
+            used: vec![used(ResourceType::Srv, 0, 8), used(ResourceType::Sampler, 8, 4)],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xf,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let _lowering = enter_lowering(Lowering { cube_arrays, root_lists, ..Lowering::default() });
+        ROOT_TABLES_TEST.set(Some(true));
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        ROOT_TABLES_TEST.set(None);
+        let lowered = lowered.expect("lower");
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone()).expect("a valid program");
+        }
+        lowered
+    }
+
+    /// A pixel program both `by_hash::CUBE_ARRAYS` and `by_hash::ROOT_LISTS` name has what each of
+    /// them gives: the cube array sampled, and its lists read through the root.
+    #[test]
+    fn a_program_in_both_lists_samples_a_cube_array_through_root_lists() {
+        let forms = [(false, false), (true, false), (false, true), (true, true)];
+        let lowered = forms.map(|(cube_arrays, root_lists)| sampled_array_ps(cube_arrays, root_lists));
+        for ((cube_arrays, root_lists), l) in forms.iter().zip(&lowered) {
+            let form = format!("cube array {cube_arrays}, root lists {root_lists}");
+            assert_eq!(!l.table_lists.is_empty(), *root_lists, "{form}");
+            let names = super::int_image_load_tests::dxil_names(&l.dxil);
+            assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{form}: {names:?}");
+        }
+        for k in 1..forms.len() {
+            for j in 0..k {
+                assert_ne!(lowered[k].dxil, lowered[j].dxil, "{:?} and {:?}", forms[k], forms[j]);
+            }
+        }
     }
 
     #[test]

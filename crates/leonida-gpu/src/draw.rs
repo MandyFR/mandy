@@ -1086,10 +1086,15 @@ struct Built {
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
     bytes: Vec<TableSlot>,
-    /// Where its words lie: the scratch chunk (its buffer, as a number) and
-    /// the byte offset there.
+    /// Where its words lie: the scratch chunk (its buffer, as a number; 0:
+    /// not written) and the byte offset there.
     chunk: usize,
     offset: u64,
+    /// The same for the words without the shifts of raw views, as the stages
+    /// of a program with a replacement take them
+    /// (`crate::pipeline::host::Plan::plain_words`): written at the first
+    /// bind of one, so a list that no such stage reads is written once.
+    plain: (usize, u64),
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1106,6 +1111,30 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+}
+
+impl Built {
+    /// Where its words lie in the form a stage takes ([`write_words`]'s
+    /// `plain`): chunk 0 where they are not written so.
+    fn lies(&self, plain: bool) -> (usize, u64) {
+        if plain { self.plain } else { (self.chunk, self.offset) }
+    }
+
+    /// Its words, as they are, lie at `at` in the form `plain`.
+    fn copied(&mut self, plain: bool, at: (usize, u64)) {
+        if plain {
+            self.plain = at;
+        } else {
+            (self.chunk, self.offset) = at;
+        }
+    }
+
+    /// Its words are other ones, written at `at` in the form `plain` and
+    /// nowhere in the other.
+    fn written(&mut self, plain: bool, at: (usize, u64)) {
+        (self.chunk, self.offset, self.plain) = (0, 0, (0, 0));
+        self.copied(plain, at);
+    }
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1127,8 +1156,11 @@ struct Reads<'a> {
     named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
-    /// The stage reads the list through a root constant buffer: a new one lies on 256 bytes.
+    /// The stage, or another of its pipeline, reads the list through a root constant buffer: a new
+    /// one lies on 256 bytes.
     rooted: bool,
+    /// It takes a new one's words without the shifts of raw views ([`write_words`]).
+    plain: bool,
 }
 
 impl Reads<'_> {
@@ -1253,14 +1285,16 @@ impl Own {
 /// Writes a table list's words to `to` as shaders read them: a word that names a slot with the
 /// shift of the slot's raw view (`leonida_shader::emit::PACKED_SHIFT_BITS`). The words the lists are
 /// kept and compared by have none. A slot a list names shows the view it was made of until the list
-/// ends, and a raw view's shift is its title address's (`raw_window`), so it holds as long.
+/// ends, and a raw view's shift is its title address's (`raw_window`), so it holds as long. `plain`:
+/// without the shifts, for a stage of a program with a replacement, whose code takes the word as the
+/// slot alone (`crate::pipeline::host::Plan::plain_words`).
 ///
 /// # Safety
 ///
 /// `to` has room for the words, and nothing else writes there.
 #[inline]
-unsafe fn write_words(host: &crate::descriptor::host::HostHeap, words: &[u32], to: *mut u32) {
-    if !leonida_shader::emit::packed_shifts() {
+unsafe fn write_words(host: &crate::descriptor::host::HostHeap, words: &[u32], to: *mut u32, plain: bool) {
+    if plain || !leonida_shader::emit::packed_shifts() {
         // SAFETY: the caller's.
         return unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
     }
@@ -6872,8 +6906,11 @@ impl State {
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let _work = crate::phasework::enter(crate::phasework::Kind::Tables);
         let plan = &stage.plan;
-        // Lists read through root constant buffers lie on 256 bytes each.
-        let rooted = plan.table_lists;
+        // Lists read through root constant buffers lie on 256 bytes each; those made here do where
+        // this stage or another of the pipeline reads them so.
+        let (rooted, aligned) = (plan.table_lists, plan.aligned_lists);
+        // And hold no shifts where a replacement stands in for the program.
+        let plain = plan.plain_words;
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -6977,7 +7014,7 @@ impl State {
                 }
                 &selected[..]
             };
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, rooted };
+            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, rooted: aligned, plain };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -7000,7 +7037,8 @@ impl State {
             // The constants the stage reads past their end ([`constend`]).
             let past: Vec<(u32, u32)> = constend::past(&built.sizes, &table_plan.constant_reads).collect();
             if twins.is_empty() && viewed.is_empty() && past.is_empty() && reach as usize <= len {
-                starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+                let (chunk, offset) = built.lies(plain);
+                starts.push(Placed { slot, source: Source::Table(at), len, chunk, offset });
             } else {
                 if reach > built.count {
                     once!(
@@ -7011,7 +7049,7 @@ impl State {
                          slot"
                     );
                 }
-                let start = if rooted { words.len().next_multiple_of(ROOT_LIST_WORDS) } else { words.len() };
+                let start = if aligned { words.len().next_multiple_of(ROOT_LIST_WORDS) } else { words.len() };
                 words.resize(start, host.title_null());
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
@@ -7079,7 +7117,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words, rooted)?;
+            let (chunk, offset) = self.put(list, heap_key, host, words, aligned, plain)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -7087,21 +7125,24 @@ impl State {
             }
         }
         // One chunk: that of the stage's own lists, written just now, else
-        // that of the first table's list. Lists elsewhere are copied into
+        // that of the first table's list written in the stage's form. Lists
+        // elsewhere, or not written so yet (chunk 0), are copied into
         // room taken for them together; if that room is in another chunk
         // (the list's scratch memory has gone on to its next), that chunk
         // is the bind's and the rest follow: three rounds at most, the
         // lists in the first chunk, then those in the second.
-        let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        let own = starts.iter().find(|p| matches!(p.source, Source::Own(_)));
+        let mut target = own.or_else(|| starts.iter().find(|p| p.chunk != 0)).map_or(0, |p| p.chunk);
         for _ in 0..3 {
             // (with root constant buffers, also those not on their 256 bytes, each with room to the next)
-            let apart = |p: &Placed| p.chunk != target || rooted && !p.offset.is_multiple_of(4 * ROOT_LIST_WORDS as u64);
-            let room = |len: usize| if rooted { len.next_multiple_of(ROOT_LIST_WORDS) } else { len };
+            let apart =
+                |p: &Placed| p.chunk == 0 || p.chunk != target || rooted && !p.offset.is_multiple_of(4 * ROOT_LIST_WORDS as u64);
+            let room = |len: usize| if aligned { len.next_multiple_of(ROOT_LIST_WORDS) } else { len };
             let away: usize = starts.iter().filter(|p| apart(p)).map(|p| room(p.len)).sum();
             if away == 0 {
                 break;
             }
-            let (chunk, offset, to) = self.place(list, heap_key, host, away, rooted)?;
+            let (chunk, offset, to) = self.place(list, heap_key, host, away, aligned)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| apart(p)) {
                 {
@@ -7112,12 +7153,11 @@ impl State {
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { write_words(host, &from[..p.len], to.add(at)) };
+                    unsafe { write_words(host, &from[..p.len], to.add(at), plain) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
-                    let built = self.built_mut(compute, table);
-                    (built.chunk, built.offset) = (p.chunk, p.offset);
+                    self.built_mut(compute, table).copied(plain, (p.chunk, p.offset));
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
                 at += room(p.len);
@@ -7402,7 +7442,8 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words, reads.rooted)?;
+                let place = self.put(list, heap_key, host, &built.words, reads.rooted, reads.plain)?;
+                built.written(reads.plain, place);
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -7472,11 +7513,11 @@ impl State {
             }
             built.owe();
             if changed {
-                let Some(place) = self.put(list, heap_key, host, &built.words, reads.rooted) else {
+                let Some(place) = self.put(list, heap_key, host, &built.words, reads.rooted, reads.plain) else {
                     built.made = false;
                     return None;
                 };
-                (built.chunk, built.offset) = place;
+                built.written(reads.plain, place);
             }
             built.counts = now;
             self.scratch.records = records;
@@ -7794,8 +7835,8 @@ impl State {
         Some(())
     }
 
-    /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset.
+    /// `words` written into `list`'s scratch memory ([`State::place`]), in the form `plain`
+    /// says ([`write_words`]): their chunk and byte offset.
     fn put(
         &mut self,
         list: &HostList,
@@ -7803,11 +7844,12 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
         rooted: bool,
+        plain: bool,
     ) -> Option<(usize, u64)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len(), rooted)?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        unsafe { write_words(host, words, to) };
+        unsafe { write_words(host, words, to, plain) };
         Some((chunk, offset))
     }
 
@@ -10219,6 +10261,24 @@ mod tests {
         forget_heap_at(kept);
     }
 
+    /// A list's words lie in two places at most, one a form, and none holds words it had before.
+    #[test]
+    fn a_list_lies_apart_for_a_program_with_a_replacement() {
+        let mut built = super::Built::default();
+        assert_eq!((built.lies(false).0, built.lies(true).0), (0, 0), "not written");
+        built.written(false, (7, 256));
+        assert_eq!((built.lies(false), built.lies(true).0), ((7, 256), 0));
+        // Copied for a replaced stage: the other stages' place stays.
+        built.copied(true, (7, 512));
+        assert_eq!((built.lies(false), built.lies(true)), ((7, 256), (7, 512)));
+        let mut again = super::Built::default();
+        again.copy_standing(&built);
+        assert_eq!((again.lies(false), again.lies(true)), ((7, 256), (7, 512)));
+        // Other words, written for a replaced stage: nowhere yet for the others.
+        built.written(true, (9, 128));
+        assert_eq!((built.lies(false).0, built.lies(true)), (0, (9, 128)));
+    }
+
     /// Asking first whether a program takes any entry as a slot gives what
     /// looking at every entry gives, whichever entries those are.
     #[test]
@@ -10251,7 +10311,7 @@ mod tests {
             let named = vec![None; n as usize];
             let read: Vec<u64> = (0..words).map(|_| next()).collect();
             let picks: Vec<u32> = (0..n).filter(|_| next() % 20 == 0).collect();
-            let reads = Reads { named: &named, bits: &read, picks: &picks, rooted: false };
+            let reads = Reads { named: &named, bits: &read, picks: &picks, rooted: false, plain: false };
             // None (in two forms), some in the last word alone, or many; or every entry.
             let bits: Vec<u64> = match round % 4 {
                 0 => Vec::new(),

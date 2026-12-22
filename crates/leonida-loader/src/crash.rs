@@ -515,6 +515,69 @@ unsafe fn resume_frame_pool(info: *mut EXCEPTION_POINTERS) -> bool {
     }
 }
 
+/// The break of the title's frame-stall check (title+0x2279daa in 1.0.2.1),
+/// `int3` with the short jump after it.
+const FRAME_STALL_BREAK: usize = 0x227_9daa;
+const FRAME_STALL_BREAK_CODE: Code = Code::new(3, 0x77f1_301c_2b08_9f7c);
+/// Breaks stepped over that are logged, at most; then one at each power of two.
+const FRAME_STALLS_LOGGED: u64 = 4;
+
+/// Whether a breakpoint at `at` is the title's frame-stall break.
+///
+/// After a few slow frames in a row that none of the jobs it lists explains,
+/// that check stops for a debugger, then jumps to its function's normal
+/// return: nothing is wrong in the title's state, and nobody listens here.
+/// Cards short of memory (6 and 8 GB) stall that way while streaming is
+/// refused, and the game ended there with 0x80000003.
+///
+/// `module` names `at` as `module+rva`, `read` reads memory; `code` is the
+/// break's.
+fn frame_stall_break(
+    at: usize,
+    module: impl FnOnce() -> Option<String>,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    code: &Code,
+) -> bool {
+    // The offset's low bits first: the name costs a call to the system.
+    if at & 0xfff != FRAME_STALL_BREAK & 0xfff {
+        return false;
+    }
+    let ours = module().is_some_and(|m| {
+        m.starts_with(&format!("leonida-image-{}", crate::hooks::BUILD_1_0_2_1))
+            && m.ends_with(&format!("+{FRAME_STALL_BREAK:#x}"))
+    });
+    let mut found = vec![0u8; code.length()];
+    ours && read(at, &mut found) && code.is(&found)
+}
+
+/// Steps over [`frame_stall_break`] for the exception being dispatched, as a
+/// debugger would: true when the thread was set to go on after the `int3`.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler, with a
+/// record and a context.
+unsafe fn step_over_frame_stall(info: *mut EXCEPTION_POINTERS) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: the caller checked both pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    let at = record.ExceptionAddress as usize;
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT
+        || !frame_stall_break(at, || module_of(at), diagnostic_read, &FRAME_STALL_BREAK_CODE)
+    {
+        return false;
+    }
+    let seen = SEEN.fetch_add(1, Relaxed) + 1;
+    if seen <= FRAME_STALLS_LOGGED || seen.is_power_of_two() {
+        tracing::warn!(
+            seen,
+            "the title's frame-stall check stopped for a debugger after slow frames in a row; stepped over, the game goes on"
+        );
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // A fault inside the heap-corruption report (its unwind reading a
     // damaged frame) must not enter emulation or another report.
@@ -542,6 +605,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: as above; record and context checked non-null.
     if unsafe { resume_frame_pool(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
+    if unsafe { step_over_frame_stall(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
@@ -2244,6 +2311,63 @@ mod frame_pool_tests {
     fn the_resume_point_follows_the_load_in_the_same_function() {
         assert_eq!(FRAME_POOL_LOAD + FRAME_POOL_LOAD_CODE.length() + 9, FRAME_POOL_RESUME);
         const { assert!(FRAME_POOL_RESUME < FRAME_POOL_STOP && FRAME_POOL_STOP - FRAME_POOL_RESUME < 0x80) };
+    }
+}
+
+#[cfg(test)]
+mod frame_stall_tests {
+    use super::{FRAME_STALL_BREAK, FRAME_STALL_BREAK_CODE, frame_stall_break};
+    use leonida_core::title_code::Code;
+
+    const BASE: usize = 0x7ff6_0000_0000;
+    const AT: usize = BASE + FRAME_STALL_BREAK;
+    /// Code of ours in the place of the break's.
+    const BYTES: [u8; 3] = [0xcc, 1, 2];
+
+    fn read(at: usize, out: &mut [u8]) -> bool {
+        out.copy_from_slice(&BYTES[..out.len()]);
+        at == AT
+    }
+
+    fn named(build: &str, rva: usize) -> impl FnOnce() -> Option<String> + use<> {
+        let name = format!("leonida-image-{build}.dll+{rva:#x}");
+        move || Some(name)
+    }
+
+    #[test]
+    fn the_frame_stall_break_is_known_by_its_place_and_its_code() {
+        let build = crate::hooks::BUILD_1_0_2_1;
+        let code = Code::of(&BYTES);
+        assert!(frame_stall_break(AT, named(build, FRAME_STALL_BREAK), read, &code));
+        assert_eq!(FRAME_STALL_BREAK_CODE.length(), BYTES.len());
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is only read.
+    #[test]
+    fn the_break_is_where_the_build_has_it() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let there = |at: usize, out: &mut [u8]| {
+            let found = leonida_core::title_code::in_file(&file, at - BASE, out.len());
+            found.map(|found| out.copy_from_slice(found)).is_some()
+        };
+        let name = named(crate::hooks::BUILD_1_0_2_1, FRAME_STALL_BREAK);
+        assert!(frame_stall_break(AT, name, there, &FRAME_STALL_BREAK_CODE));
+    }
+
+    #[test]
+    fn every_other_breakpoint_stays_a_stop() {
+        let build = crate::hooks::BUILD_1_0_2_1;
+        let code = Code::of(&BYTES);
+        // Another place of the page: the module is not even asked for.
+        assert!(!frame_stall_break(AT + 1, || panic!("asked"), read, &code));
+        // The same place in a page of the title that is not its own, another build, no module.
+        assert!(!frame_stall_break(AT, named(build, FRAME_STALL_BREAK + 0x1000), read, &code));
+        assert!(!frame_stall_break(AT, named(build, 0x1227_9daa), read, &code));
+        assert!(!frame_stall_break(AT, named("0123456789abcdef", FRAME_STALL_BREAK), read, &code));
+        assert!(!frame_stall_break(AT, || None, read, &code));
+        // Other code there, and memory that cannot be read.
+        assert!(!frame_stall_break(AT, named(build, FRAME_STALL_BREAK), read, &Code::of(&[0xcc, 1, 3])));
+        assert!(!frame_stall_break(AT, named(build, FRAME_STALL_BREAK), |_, _| false, &code));
     }
 }
 

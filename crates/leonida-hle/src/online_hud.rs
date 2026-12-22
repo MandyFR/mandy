@@ -741,6 +741,15 @@ pub(crate) fn tell(text: String) {
     }
 }
 
+/// The messages `f` shows, as if a session were on.
+#[cfg(test)]
+pub(crate) fn said_by(f: impl FnOnce()) -> Vec<String> {
+    *lock(&RUNS) = true;
+    f();
+    *lock(&RUNS) = false;
+    std::mem::take(&mut *lock(&NOTES))
+}
+
 /// A session is on: shows what this module shows until it ends.
 pub(crate) fn begin() {
     let mut runs = lock(&RUNS);
@@ -814,7 +823,7 @@ fn run() {
         }
         let by_itself = !on && online::ended_by_itself();
         if was_on && by_itself {
-            story.say(Said::Note(t("online.done.ended").to_owned()), now);
+            story.say(Said::Note(online::ended()), now);
         }
         was_on = on;
         for note in lock(&NOTES).drain(..) {

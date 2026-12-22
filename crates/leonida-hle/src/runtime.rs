@@ -115,6 +115,45 @@ impl Title {
         }
     }
 
+    /// The title in the folder `dir`, from its manifest. Where that is
+    /// missing or gives no title id or no storage quota, the title's own
+    /// stand in, with a warning: with id 0 and no storage the title can
+    /// neither read nor make its cache's configuration, and stops at its
+    /// start (its `int3` at +0x2237178).
+    /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+    pub fn beside(dir: &std::path::Path) -> Title {
+        let path = dir.join("MicrosoftGame.config");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let (title, stood_in) = Title::from_manifest(&text).with_its_own();
+        if stood_in {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    path = %path.display(),
+                    found = !text.is_empty(),
+                    "MicrosoftGame.config is missing beside the game, or has no title id or storage size: the title's \
+                     own stand in (the file belongs in the game's folder)"
+                );
+            });
+        }
+        title
+    }
+
+    /// The title's own id and storage quota for those it has none of, and
+    /// whether any was missing.
+    fn with_its_own(mut self) -> (Title, bool) {
+        const ID: u32 = 0x7952_987A;
+        const STORAGE_BYTES: u64 = 2048 << 20;
+        let missing = self.id == 0 || self.storage_bytes == 0;
+        if self.id == 0 {
+            self.id = ID;
+        }
+        if self.storage_bytes == 0 {
+            self.storage_bytes = STORAGE_BYTES;
+        }
+        (self, missing)
+    }
+
     /// Where game saves live: next to persistent local storage, under the
     /// data directory, never the cache.
     pub fn saves(&self) -> PathBuf {
@@ -218,5 +257,38 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::Title;
+
+    const WHOLE: &str = "<Game><TitleId>1234ABCD</TitleId><PersistentLocalStorage><SizeMB>64</SizeMB>\
+                         </PersistentLocalStorage></Game>";
+
+    #[test]
+    fn a_whole_manifest_is_taken_as_it_is() {
+        let (title, stood_in) = Title::from_manifest(WHOLE).with_its_own();
+        assert_eq!((title.id, title.storage_bytes, stood_in), (0x1234_ABCD, 64 << 20, false));
+    }
+
+    #[test]
+    fn what_a_manifest_lacks_is_the_titles_own() {
+        let (none, stood_in) = Title::from_manifest("").with_its_own();
+        assert_eq!((none.id, none.storage_bytes, stood_in), (0x7952_987A, 2048 << 20, true));
+        // An id without a quota keeps its id: the saves stay in its folder.
+        let (id, stood_in) = Title::from_manifest("<Game><TitleId>1234ABCD</TitleId></Game>").with_its_own();
+        assert_eq!((id.id, id.storage_bytes, stood_in), (0x1234_ABCD, 2048 << 20, true));
+    }
+
+    #[test]
+    fn a_folder_without_a_manifest_has_the_titles_own_id() {
+        let dir = std::env::temp_dir().join(format!("leonida-no-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Title::beside(&dir).id, 0x7952_987A);
+        std::fs::write(dir.join("MicrosoftGame.config"), WHOLE).unwrap();
+        assert_eq!(Title::beside(&dir).id, 0x1234_ABCD);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

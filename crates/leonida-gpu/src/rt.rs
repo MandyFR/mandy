@@ -1703,8 +1703,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
-    // A top level in the title's structure memory that no build has made yet: on an AMD
-    // card the dispatch is dropped until one has ([`drop_unbuilt`]), not given the empty one.
+    // A top level in the title's structure memory that no build has made yet: on an AMD or
+    // Intel card the dispatch is dropped until one has ([`drop_unbuilt`]), not given the empty one.
     if drop_unbuilt()
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
@@ -1730,17 +1730,36 @@ fn in_structure_memory(at: u64) -> bool {
 /// On an AMD card by default: there such a dispatch (the empty top level traced while the
 /// title's first builds were not recorded yet, with a cold driver cache, or a walk of node
 /// memory no build writes) could run without end and remove the device (`0x887A0006`), other
-/// ports found. Elsewhere it runs as before: the empty top level, or the walks. Ray tracing
-/// stays on either way: only those dispatches wait, and what they would trace is not there.
+/// ports found; and on an Intel card, where one found the same as the world is entered
+/// (docs/credits.md). Elsewhere it runs as before: the empty top level, or the walks. Ray
+/// tracing stays on either way: only those dispatches wait, and what they would trace is not
+/// there.
 /// `LEONIDA_DROP_UNBUILT_RT` `0` or `1` says otherwise on any card.
 fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         leonida_shader::emit::amd::form_on(
             leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_DROP_UNBUILT_RT").ok().as_deref()),
-            leonida_shader::emit::host_amd(),
+            drops_unbuilt_by_default(leonida_shader::emit::host_amd(), crate::xefg::host_vendor()),
         )
     })
+}
+
+/// [`drop_unbuilt`]'s default: an AMD card (`amd`) or an Intel one, by its PCI vendor.
+fn drops_unbuilt_by_default(amd: bool, vendor: Option<u32>) -> bool {
+    amd || vendor == Some(0x8086)
+}
+
+#[cfg(test)]
+mod drop_unbuilt_tests {
+    #[test]
+    fn dispatches_over_nothing_built_are_dropped_on_amd_and_intel_cards_by_default() {
+        use super::drops_unbuilt_by_default as by_default;
+        assert!(by_default(true, Some(0x1002)));
+        assert!(by_default(false, Some(0x8086)));
+        assert!(!by_default(false, Some(0x10de)), "an NVIDIA card runs them, as before");
+        assert!(!by_default(false, None));
+    }
 }
 
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`] (over the top level `title`,
@@ -2860,7 +2879,7 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 ///
-/// False: the dispatch is dropped ([`drop_unbuilt`]), on an AMD card by default.
+/// False: the dispatch is dropped ([`drop_unbuilt`]), on an AMD or Intel card by default.
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
     if !run {

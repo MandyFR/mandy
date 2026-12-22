@@ -127,7 +127,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait
 - **Seen on:** 6 GB and 8 GB cards with the streaming budget set well below the title's own.
 - **Exact Cause:** The title's own streaming deadlock check. During a scripted prestream (prologue, story transitions, heists) the game waits on its stream pool; when the pool is held full by a budget far below what the title is sized for (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`), the queued loads stop moving and the title breaks. On cards under 10 GiB the budget is already lowered automatically to a third of the card's memory; a manual `stream_budget` can push it lower still. When a budget asked for at launch is refusing thousands of loads a minute, `play.log` says so once at WARN: `streamed memory: the title's budget of N MB was asked for at launch, and ... streamed loads were refused`.
-- **What helps (likely, not certain):**
+- **Fix:** Fixed in Leonida 2.2.0: after its `int3` the title's code returns as if nothing had happened (it stops for a debugger only), so the break is stepped over and the game goes on. `play.log` says `the title's frame-stall check stopped for a debugger`. A pool that is too small still loads late:
+- **What helps against late loads (and on an older version, likely, not certain):**
   1. Set the streaming budget in the launcher (or `stream_budget` in the `F1` menu) to default; never below the automatic value.
   2. On 6–8 GB cards use `series-s.cmd` and lower **Texture Detail** in `F1` rather than `stream_budget`.
   3. If the card has room (the `card memory` line of `play.log` below its budget), raise `stream_budget` a few hundred MB above the automatic value.

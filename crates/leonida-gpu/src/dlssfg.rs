@@ -4125,6 +4125,18 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    // The generator was told to start over and may have left the generated
+    // pictures as they were: an older frame's. The title's own, once.
+    if left_generated(reset, reset_shows_kept()) {
+        if p.show.is_some() {
+            p.to_show(VecDeque::from([Shown::Kept]));
+            drop(presenting);
+            crate::fgclock::wake(&WAITING);
+            return true;
+        }
+        p.show(host, Shown::Kept);
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     if p.show.is_some() {
@@ -4174,6 +4186,22 @@ pub(crate) fn swap_chain_goes() {
     GENERATED_EACH.store(0, Relaxed);
     PAUSED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
+}
+
+/// `LEONIDA_FG_RESET_KEPT` (on unless `0` or an off word): a frame whose
+/// history starts anew shows the title's own picture, not the generated ones.
+fn reset_shows_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_FG_RESET_KEPT"))
+}
+
+/// Whether a frame's generated pictures are left out: its history starts
+/// anew (`reset`: a camera cut, a frame that skipped generation, a hitch, the
+/// title's own reset) and [`reset_shows_kept`]. Nothing lies between two
+/// pictures a cut parts, and the generator may write nothing at all.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn left_generated(reset: bool, on: bool) -> bool {
+    reset && on
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -4992,7 +5020,7 @@ mod fsr_hold_tests {
 
 #[cfg(test)]
 mod pause_and_remake_tests {
-    use super::{Picked, idle_step, pick_copies, remakes_after};
+    use super::{Picked, idle_step, left_generated, pick_copies, remakes_after};
     use std::sync::Arc;
 
     /// Pauses at the third frame in a row without inputs, stays paused
@@ -5009,6 +5037,15 @@ mod pause_and_remake_tests {
         // Frames with inputs between gaps start the count again.
         assert_eq!(idle_step(false, 2, true, 3), (0, false));
         assert_eq!(idle_step(true, u32::MAX, false, 3), (u32::MAX, true));
+    }
+
+    /// A frame whose history starts anew shows none of the generated pictures, which may be an
+    /// older frame's; every other one shows them all.
+    #[test]
+    fn a_reset_frame_leaves_out_the_generated_pictures() {
+        assert!(left_generated(true, true));
+        assert!(!left_generated(false, true), "no reset: all of them are shown");
+        assert!(!left_generated(true, false), "switched off: as before");
     }
 
     /// Only a PlatformError is answered by a feature made anew, once until an

@@ -1937,8 +1937,12 @@ struct CoopRuntime {
     loopback: Option<LoopbackHandle>,
     /// Leonida: what each player sent this second (`leonida_rx.rs`).
     rx_budgets: Vec<RxBudget>,
-    /// Leonida: the addresses that answered a direct host (`leonida_rx.rs`).
-    proven: Vec<ProvenAddr>,
+    /// Leonida: who showed the invitation, and the players there at the last update
+    /// (`leonida_door.rs`).
+    door: Option<Door>,
+    door_peers: Vec<u32>,
+    /// Leonida: where each player went (`leonida_rx.rs`).
+    moves: Vec<Moves>,
 }
 
 impl CoopRuntime {
@@ -2154,7 +2158,9 @@ impl CoopRuntime {
             rx_obj_reasm_chunks: Vec::new(),
             loopback: None,
             rx_budgets: Vec::new(),
-            proven: Vec::new(),
+            door: None,
+            door_peers: Vec::new(),
+            moves: Vec::new(),
         }
     }
 }
@@ -2276,9 +2282,23 @@ static COOP_PROXIMITY_TRAFFIC_SYNC: AtomicBool = AtomicBool::new(true);
 static LEONIDA_SHARE_TRAFFIC: AtomicBool = AtomicBool::new(true);
 
 /// Leonida: off, each player keeps the passers-by and traffic of their own world, and none is sent
-/// or taken; the players, their vehicles, the time and the weather are shared as before.
+/// or taken but what a mission needs of its own; the players, their vehicles, the time and the
+/// weather are shared as before.
 pub fn leonida_share_traffic(on: bool) {
     LEONIDA_SHARE_TRAFFIC.store(on, Ordering::Relaxed);
+}
+
+/// Leonida: when a guest last heard of a passer-by or a car of the host's that is no mission's, by [`coop_now_ms`];
+/// 0: never.
+static LEONIDA_HOST_TRAFFIC_MS: AtomicU64 = AtomicU64::new(0);
+/// How long the host's streets may be empty before they are taken for not shared.
+const HOST_TRAFFIC_FOR_MS: u64 = 10_000;
+
+/// Leonida: whether the host's traffic is what a guest sees, so that their own goes. In a mission of a host who keeps
+/// their traffic only the mission's cars and people come, and the guest's streets are to stay theirs.
+pub(crate) fn leonida_host_traffic_comes() -> bool {
+    let heard = LEONIDA_HOST_TRAFFIC_MS.load(Ordering::Relaxed);
+    heard != 0 && coop_now_ms().saturating_sub(heard) < HOST_TRAFFIC_FOR_MS
 }
 /// Wave 4 Personal Autonomy Invariant: Wanted Level / Police Stars stay strictly independent per player
 /// unless the user explicitly enables Story Mission Wanted Sync (`false` by default).
@@ -2766,6 +2786,13 @@ fn set_banner_locked(rt: &mut CoopRuntime, text: String, ttl_ms: u64, now_ms: u6
     COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
 }
 
+/// Leonida: a line of the engine's own, in English, that it puts among what the players say. Ours tells the same thing in
+/// the player's language (`online_hud`, `online::together`), so that it is only logged. The players' own lines are
+/// [`push_chat_locked`]'s.
+fn engine_says_locked(_rt: &mut CoopRuntime, about: String, text: String) {
+    tracing::info!("[COOP] {about}: {text}");
+}
+
 fn push_chat_locked(rt: &mut CoopRuntime, sender: String, text: String) {
     let clean_text: String = text.trim().chars().take(120).collect();
     if clean_text.is_empty() {
@@ -2959,8 +2986,8 @@ pub fn set_proximity_traffic_sync(on: bool) {
 
 #[inline]
 pub fn proximity_traffic_sync_enabled() -> bool {
-    // (The story's cars and people come with the traffic.)
-    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) && !crate::guard::story() {
+    // Leonida: in a story too, whose missions still bring their own (`story_mission_active` where this is asked).
+    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) {
         return false;
     }
     let (locked, host_sync, host_empty) = coop_world_policy_status();
@@ -5335,6 +5362,7 @@ fn send_room_meta_locked(rt: &CoopRuntime, force_relay_forward: bool) {
             format!("{}'s Lobby", rt.player_name)
         };
     }
+    let name = name_at_relay(&name, rt.door.is_some());
     let msg = RelayMessage::SetRoomMeta {
         room_code: rt.room_code,
         peer_id: rt.local_peer_id,
@@ -5771,7 +5799,7 @@ pub fn kick_or_ban_peer(target_peer_id: u32, ban: bool) -> bool {
         COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
         let verb = if ban { "Banned" } else { "Kicked" };
         let body = format!("{verb} {} from lobby.", dead.name);
-        push_chat_locked(&mut rt, "Moderation".to_owned(), body.clone());
+        engine_says_locked(&mut rt, "Moderation".to_owned(), body.clone());
         rt.pending_toasts.push(("Lobby Moderation".to_owned(), body));
         refresh_status_cache_from_rt(&rt);
     }
@@ -7111,6 +7139,11 @@ pub fn status() -> CoopStatus {
 }
 
 fn send_udp_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
+    // Leonida: only to who showed the invitation (`leonida_door.rs`).
+    door_sends(rt, bytes, dst).unwrap_or_else(|| udp_out_locked(rt, bytes, dst))
+}
+
+fn udp_out_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
     match dst {
         SocketAddr::V4(v4) => {
             if let Some(ref s4) = rt.ipv4_socket {
@@ -7181,7 +7214,7 @@ fn send_raw_to_all_locked(rt: &CoopRuntime, bytes: &[u8]) -> bool {
                 single_relayed_peer_id = peer.peer_id;
             }
         }
-        let needs_relay = rt.peers.is_empty() || relayed_count > 0;
+        let needs_relay = rt.peers.is_empty() || relayed_count > 0 || door_waits(rt);
         if needs_relay {
             let target_peer_id = if direct_count > 0 && relayed_count == 1 {
                 single_relayed_peer_id
@@ -7585,7 +7618,7 @@ pub fn send_teleport_invite(pos: [f32; 3]) -> bool {
         kind: CoopEventKind::TeleportInvite { pos },
     };
     let ok = send_raw_to_all_locked(&rt, &evt.encode());
-    push_chat_locked(&mut rt, sender, "Sent Teleport Invite!".to_owned());
+    engine_says_locked(&mut rt, sender, "Sent Teleport Invite!".to_owned());
     ok
 }
 
@@ -7643,7 +7676,7 @@ pub fn send_summon_all(pos: [f32; 3]) -> bool {
     };
     let ok = send_raw_to_all_locked(&rt, &evt.encode());
     tracing::info!("[COOP] SummonAll broadcast at ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]);
-    push_chat_locked(&mut rt, sender, "Summoned all friends here!".to_owned());
+    engine_says_locked(&mut rt, sender, "Summoned all friends here!".to_owned());
     ok
 }
 
@@ -9152,7 +9185,7 @@ pub fn send_cutscene_skip_vote() -> bool {
         },
     };
     let ok = send_raw_to_all_locked(&rt, &pkt.encode());
-    push_chat_locked(
+    engine_says_locked(
         &mut rt,
         "Story".to_owned(),
         format!("Cutscene Skip Vote ({votes_yes}/{votes_needed})"),
@@ -9342,7 +9375,7 @@ pub fn start_street_race(start_pos: [f32; 3], finish_pos: [f32; 3]) -> bool {
     );
     if !crate::guard::on() {
         // Leonida's own display says it (`leonida_hud.rs`).
-        push_chat_locked(
+        engine_says_locked(
             &mut rt,
             "Race".to_owned(),
             "Street Race started! 3... 2... 1... GO!".to_owned(),
@@ -9419,7 +9452,7 @@ pub fn start_infected_tag(duration_secs: u32, mode_flags: u32) -> bool {
     update_party_hud_flag_locked(&rt);
     let _ = send_raw_to_all_locked(&rt, &pkt.encode());
     tracing::info!("[COOP] Party Tag started it={it_id:#x} dur={}s", duration_secs);
-    push_chat_locked(
+    engine_says_locked(
         &mut rt,
         "Tag".to_owned(),
         format!("Car Sumo / Infected Tag started ({duration_secs}s)!"),
@@ -9482,7 +9515,7 @@ pub fn broadcast_spooner_props(clear_existing: bool, props: &[SpoonerPropEntry])
             },
         };
         let ok = send_raw_to_all_locked(&rt, &pkt.encode());
-        push_chat_locked(
+        engine_says_locked(
             &mut rt,
             "Spooner".to_owned(),
             "Cleared shared stunt map props for friends!".to_owned(),
@@ -9510,7 +9543,7 @@ pub fn broadcast_spooner_props(clear_existing: bool, props: &[SpoonerPropEntry])
         }
     }
     tracing::info!("[COOP] Party SpoonerPropBatch streamed {} props", props.len());
-    push_chat_locked(
+    engine_says_locked(
         &mut rt,
         "Spooner".to_owned(),
         format!("Synced {} stunt map props to friends!", props.len()),
@@ -12428,7 +12461,8 @@ fn bind_dual_stack_udp(
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.peers.clear();
     rt.rx_budgets.clear();
-    rt.proven.clear();
+    set_door(rt, None);
+    rt.moves.clear();
     rt.seq = 0;
     rt.story_seq = 0;
     rt.party_seq = 0;
@@ -13498,6 +13532,7 @@ fn create_room_with_embedded(
 
     let (static_code_opt, pass_hash64) = configured_room_secret();
     let is_public_lobby = COOP_LOBBY_PUBLIC.load(Ordering::Relaxed);
+    let name_there = name_at_relay(&clean_name, host_has_door());
     let build_create_req = |lan_port: u16| -> Vec<u8> {
         if pass_hash64 != 0 {
             // `v4.2.6`: Private passworded lobbies use the deterministic static room code so friends
@@ -13510,7 +13545,7 @@ fn create_room_with_embedded(
             };
             RelayMessage::CreateRoomWithSecret {
                 peer_id: local_id,
-                host_name: clean_name.clone(),
+                host_name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
                 preferred_code,
@@ -13520,7 +13555,7 @@ fn create_room_with_embedded(
         } else {
             RelayMessage::CreateRoom {
                 peer_id: local_id,
-                host_name: clean_name.clone(),
+                host_name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
             }
@@ -13639,6 +13674,18 @@ fn create_room_with_embedded(
     let _ = sock.set_nonblocking(true);
     configure_coop_udp_socket(&sock);
     let local_port = sock.local_addr().map_or(0, |a| a.port());
+    // Leonida: no session without a door (`leonida_door.rs`).
+    let door = match door_of_host(&room_code.0, local_id) {
+        Ok(door) => door,
+        Err(msg) => {
+            if let Some(h) = embedded {
+                h.stop();
+            }
+            set_conn_status(msg.clone());
+            set_conn_error(Some(msg.clone()));
+            return Err(msg);
+        }
+    };
     if embedded.is_none() {
         push_recent_custom_relay(&norm_relay);
     }
@@ -13647,11 +13694,10 @@ fn create_room_with_embedded(
     let relay_str = resolved.to_string();
     let embedded_port = embedded.as_ref().map(|h| h.local_addr().port());
     let share_invite = embedded_port.map(|p| format_local_relay_share_invite(p, &code_str));
-    if let Some(ref invite) = share_invite {
-        let _ = copy_text_to_clipboard(invite);
-    } else {
-        let _ = copy_text_to_clipboard(&code_str);
-    }
+    let whole = |to: &str| {
+        door.as_ref().map_or_else(|| to.to_owned(), |d| leonida_invite::whole(to, d.secret()))
+    };
+    let _ = copy_text_to_clipboard(&whole(share_invite.as_deref().unwrap_or(&code_str)));
     let display_port = embedded_port.unwrap_or(local_port);
     let lan_v4_display = best_shareable_ipv4()
         .map(|ip| format!("{ip}:{display_port}"))
@@ -13707,6 +13753,7 @@ fn create_room_with_embedded(
         rt.host_addr = None;
         rt.remote_display = relay_str.clone();
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
         rt.room_pass_hash64 = pass_hash64;
         rt.local_public_addr = local_public_addr;
         rt.last_beacon_tx = Some(Instant::now());
@@ -13930,12 +13977,13 @@ fn join_room_by_code_with_secret(
         player_name.trim().chars().take(12).collect()
     };
 
+    let name_there = name_at_relay(&clean_name, held(&CARRIED).is_some());
     let build_join_req = |lan_port: u16| -> Vec<u8> {
         if pass_hash64 != 0 {
             RelayMessage::JoinRoomWithSecret {
                 room_code,
                 peer_id: local_id,
-                name: clean_name.clone(),
+                name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
                 pass_hash64,
@@ -13945,7 +13993,7 @@ fn join_room_by_code_with_secret(
             RelayMessage::JoinRoom {
                 room_code,
                 peer_id: local_id,
-                name: clean_name.clone(),
+                name: name_there.clone(),
                 platform: PlatformTag::PcWindows,
                 local_lan_port: lan_port,
             }
@@ -14146,6 +14194,10 @@ fn join_room_by_code_with_secret(
         COOP_ACTIVE_REGION.store(reg.as_u8(), Ordering::Release);
     }
 
+    // Leonida: with a whole invitation, nothing is said of this player before the host has proved
+    // it is the one who gave it (`leonida_door.rs`).
+    let door = door_of_guest(&room_code.0, local_id, Way::Relay(host_peer_id), host_peer_id);
+    let open = door.is_none();
     // Send immediate HELLO via relay + PunchSync + 3-path direct UDP NAT hole-punch probes!
     let now_ms = coop_now_ms();
     let local_nat = detected_nat_type();
@@ -14166,7 +14218,9 @@ fn join_room_by_code_with_secret(
         payload: hello.to_vec(),
     }
     .encode();
-    let _ = sock.send_to(&fwd, resolved);
+    if open {
+        let _ = sock.send_to(&fwd, resolved);
+    }
     let punch_sync = RelayMessage::PunchSync {
         room_code,
         nat_type: local_nat,
@@ -14177,7 +14231,9 @@ fn join_room_by_code_with_secret(
         tx_stamp_ms: now_ms as u32,
     }
     .encode();
-    let _ = sock.send_to(&punch_sync, resolved);
+    if open {
+        let _ = sock.send_to(&punch_sync, resolved);
+    }
     let mut seed_punch_targets: Vec<PendingPunchMeta> = Vec::new();
     for ep in &initial_peers {
         if ep.peer_id != local_id
@@ -14190,7 +14246,9 @@ fn join_room_by_code_with_secret(
                 None,
                 NAT_UNKNOWN,
             ) {
-                let _ = sock.send_to(&hello, target_sa);
+                if open {
+                    let _ = sock.send_to(&hello, target_sa);
+                }
             }
             seed_punch_targets.push(PendingPunchMeta {
                 peer_id: ep.peer_id,
@@ -14237,6 +14295,13 @@ fn join_room_by_code_with_secret(
         rt.host_addr = Some(resolved);
         rt.remote_display = format!("Room {code_str} ({relay_str})");
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
+        if let Some(door) = &mut rt.door {
+            for p in &initial_peers {
+                let ip = p.public_addr.to_peer_socket_addr();
+                door.is_there(p.peer_id, ip.map(|a| canonicalize_socket_addr(a).ip()), now_ms);
+            }
+        }
         rt.room_pass_hash64 = pass_hash64;
         rt.local_public_addr = local_public_addr;
         rt.punch_epoch = 1;
@@ -14251,7 +14316,7 @@ fn join_room_by_code_with_secret(
     clear_session_room_meta();
     COOP_HOST_FRIENDLY_FIRE.store(false, Ordering::Release);
     COOP_HOST_FAIR_PLAY.store(false, Ordering::Release);
-    if let Some((flags, max_players, name)) = initial_room_meta {
+    if let Some((flags, max_players, name)) = initial_room_meta.filter(|_| open) {
         apply_remote_room_meta(flags, max_players, &name);
     }
     COOP_RTT_MS.store(u32::MAX, Ordering::Relaxed);
@@ -14360,6 +14425,7 @@ fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), 
         player_name.trim().chars().take(12).collect()
     };
     let local_id = generate_peer_id();
+    let door = door_of_host(&[], local_id)?;
     {
         let beacon = encode_lan_beacon(local_id, actual_port, 0, &clean_name, v6_opt);
         broadcast_lan_beacon_v2(
@@ -14394,6 +14460,7 @@ fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), 
         rt.host_addr = None;
         rt.remote_display.clear();
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
         rt.last_beacon_tx = Some(Instant::now());
         clear_session_room_meta();
         set_host_default_lobby_name(&rt.player_name);
@@ -14454,7 +14521,11 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         platform: PlatformTag::PcWindows,
         ..CoopPacket::default()
     };
-    let _ = sock.send_to(&hello.encode(), resolved);
+    // Leonida: with a whole invitation the door speaks first (`leonida_door.rs`).
+    let door = door_of_guest(&[], local_id, Way::Straight(resolved), 0);
+    if door.is_none() {
+        let _ = sock.send_to(&hello.encode(), resolved);
+    }
     COOP_TX_PACKETS.store(1, Ordering::Relaxed);
     COOP_RX_PACKETS.store(0, Ordering::Relaxed);
 
@@ -14480,6 +14551,7 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         rt.host_addr = Some(resolved);
         rt.remote_display = remote_str.clone();
         reset_runtime_session_fields(&mut rt);
+        set_door(&mut rt, door);
         rt.seq = 1;
         rt.pending_auto_tp_to_host = COOP_AUTO_TP_HOST.load(Ordering::Relaxed);
         // Leave `last_tx = None` so the very first tick immediately transmits a live `PKT_STATE`
@@ -15250,10 +15322,6 @@ pub fn leave_lobby() -> Vec<u64> {
     let mut to_despawn = Vec::new();
     let embedded_to_stop = {
         let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        let sock_v6 = rt.socket.take();
-        let sock_v4 = rt.ipv4_socket.take();
-        rt.beacon_tx_socket = None;
-        rt.beacon_tx_v6_socket = None;
         let bye = CoopPacket {
             kind: PKT_BYE,
             peer_id: rt.local_peer_id,
@@ -15263,6 +15331,13 @@ pub fn leave_lobby() -> Vec<u64> {
             ..CoopPacket::default()
         }
         .encode();
+        // Leonida: with a door, goodbye is only for who is in.
+        door_goodbye(&rt, &bye);
+        let door = rt.door.is_some();
+        let sock_v6 = rt.socket.take();
+        let sock_v4 = rt.ipv4_socket.take();
+        rt.beacon_tx_socket = None;
+        rt.beacon_tx_v6_socket = None;
         let send_any = |bytes: &[u8], target: SocketAddr| {
             let dst = canonicalize_socket_addr(target);
             match dst {
@@ -15300,7 +15375,9 @@ pub fn leave_lobby() -> Vec<u64> {
                 payload: bye.to_vec(),
             }
             .encode();
-            send_any(&fwd_bye, r_addr);
+            if !door {
+                send_any(&fwd_bye, r_addr);
+            }
             let leave = RelayMessage::LeaveRoom {
                 room_code: rt.room_code,
                 peer_id: rt.local_peer_id,
@@ -15308,10 +15385,10 @@ pub fn leave_lobby() -> Vec<u64> {
             .encode();
             send_any(&leave, r_addr);
         }
-        if let Some(host) = rt.host_addr {
+        if let Some(host) = rt.host_addr.filter(|_| !door) {
             send_any(&bye, host);
         }
-        for peer in &rt.peers {
+        for peer in rt.peers.iter().filter(|_| !door) {
             send_any(&bye, peer.addr);
         }
         for peer in rt.peers.drain(..) {
@@ -16771,7 +16848,7 @@ fn teardown_runtime_for_disconnect_locked(
     rt.ipv6_display.clear();
     rt.remote_display.clear();
     reset_runtime_session_fields(rt);
-    push_chat_locked(rt, "Online Co-Op".to_owned(), toast_body.to_owned());
+    engine_says_locked(rt, "Online Co-Op".to_owned(), toast_body.to_owned());
     actions
         .toasts
         .push(("Online Co-Op".to_owned(), toast_body.to_owned()));
@@ -17105,7 +17182,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let mut relay_removed_peers: Vec<(u32, bool)> = Vec::new();
     let mut host_migrated: Option<(RoomCode, u32, u32)> = None;
     let mut direct_ping_replies: Vec<(SocketAddr, u32, u64)> = Vec::new();
-    let mut address_proofs: Vec<(SocketAddr, u32, u64)> = Vec::new();
+    let mut at_door: Vec<AtDoor> = Vec::new();
     let mut rejoined_room: Option<u32> = None;
     let mut need_late_join_bag_push = false;
     let mut late_join_party_targets: Vec<(u32, Option<SocketAddr>)> = Vec::new();
@@ -17116,6 +17193,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let mut incoming_spooner_chunks: Vec<(u32, u16, bool, u32, Vec<SpoonerPropEntry>)> = Vec::new();
     let local_pid = rt.local_peer_id;
     let expected_ctrl_addr = rt.relay_addr.or(rt.host_addr).map(canonicalize_socket_addr);
+    let mut relay_heard = false; // Leonida: `leonida_session.rs`.
     if !rt.prefetched_udp_frames.is_empty() {
         let mut prefetched = std::mem::take(&mut rt.prefetched_udp_frames);
         // Process control frames (`MYSA`, `PKT_HELLO`, `PKT_EVENT`, `PKT_STATE_BAG`, etc.)
@@ -17153,10 +17231,15 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             match sock.recv_from(&mut buf) {
                 Ok((n, raw_src)) if n >= 8 => {
                     let src = canonicalize_socket_addr(raw_src);
+                    // Leonida: only from who showed the invitation (`leonida_door.rs`).
+                    if !door_lets_in(&rt, src, &buf[..n], &mut at_door) {
+                        continue;
+                    }
                     if buf[0..4] == RELAY_MAGIC && buf[4] == RELAY_PROTO_VER {
                         if let Some(rmsg) = RelayMessage::decode(&buf[..n]) {
                             let from_expected_ctrl =
                                 expected_ctrl_addr.is_some_and(|exp| exp == src);
+                            relay_heard |= from_expected_ctrl;
                             match rmsg {
                                 RelayMessage::RelayForward {
                                     payload, sender_peer_id, ..
@@ -17277,7 +17360,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     let sample = (now_ms as u32).wrapping_sub(tx_stamp_ms).min(9999);
                                     rtt_samples.push(sample);
                                 }
-                                RelayMessage::Ping { nonce, client_ms } => {
+                                // (Leonida: whoever may ask, not any address.)
+                                RelayMessage::Ping { nonce, client_ms }
+                                    if from_expected_ctrl
+                                        || rt.door.is_some()
+                                        || rt.mode == COOP_MODE_HOST =>
+                                {
                                     // Direct P2P RTT responder: echo Pong cleanly so direct LAN/IPv6
                                     // sessions measure genuine RTT without relay dependency!
                                     if direct_ping_replies.len() < 16 {
@@ -17287,14 +17375,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 RelayMessage::Pong { client_ms, .. } if from_expected_ctrl => {
                                     let sample = now_ms.saturating_sub(client_ms).min(9999) as u32;
                                     rtt_samples.push(sample);
-                                }
-                                // Leonida: an address answers what a direct host asked it.
-                                RelayMessage::Pong { nonce, client_ms }
-                                    if is_direct_host(&rt) =>
-                                {
-                                    if address_proofs.len() < 64 {
-                                        address_proofs.push((src, nonce, client_ms));
-                                    }
                                 }
                                 RelayMessage::PeerRemoved {
                                     peer_id, banned, ..
@@ -17367,6 +17447,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
         }
     }
+    look_at_the_relay(&rt, relay_heard, now_ms);
     if let Some(reason) = dedicated_disconnect_reason {
         tracing::warn!("[COOP] Dedicated server rejected/disconnected client: {reason}");
         let embedded = teardown_runtime_for_disconnect_locked(&mut rt, &mut actions, &reason);
@@ -17375,6 +17456,25 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             handle.stop();
         }
         return actions;
+    }
+    // Leonida: who may come in (`leonida_door.rs`).
+    let door = door_step(&mut rt, at_door, now_ms);
+    if let Some(why) = door.refused {
+        let embedded =
+            teardown_runtime_for_disconnect_locked(&mut rt, &mut actions, turned_away(why));
+        drop(rt);
+        if let Some(handle) = embedded {
+            handle.stop();
+        }
+        return actions;
+    }
+    for id in door.came {
+        need_late_join_bag_push = true;
+        need_immediate_state_tx = true;
+        need_punch_sync_broadcast = true;
+        if !late_join_party_targets.iter().any(|(pid, _)| *pid == id) {
+            late_join_party_targets.push((id, None));
+        }
     }
     if let Some((meta_rc, meta_pid, flags, max_players, name)) = incoming_room_meta
         && rt.mode == COOP_MODE_CLIENT
@@ -17403,9 +17503,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     for (ping_src, nonce, client_ms) in direct_ping_replies {
         let pong = RelayMessage::Pong { nonce, client_ms }.encode();
         let _ = send_udp_locked(&rt, &pong, ping_src);
-    }
-    for (src, nonce, client_ms) in address_proofs {
-        take_address_proof(&mut rt.proven, src, (nonce, client_ms), now_ms);
     }
     if let Some((mig_rc, new_host_id, prev_host_id)) = host_migrated
         && (mig_rc == rt.room_code || rt.room_code.is_zero() || mig_rc.is_zero())
@@ -17534,7 +17631,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 CoopFeedKind::PeerKicked,
                 msg.clone(),
             );
-            push_chat_locked(&mut rt, "Online Co-Op".to_owned(), msg.clone());
+            engine_says_locked(&mut rt, "Online Co-Op".to_owned(), msg.clone());
             actions.toasts.push(("Online Co-Op".to_owned(), msg));
         }
     }
@@ -17602,7 +17699,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 RelayMessage::JoinRoomWithSecret {
                                     room_code: rt.room_code,
                                     peer_id: rt.local_peer_id,
-                                    name: rt.player_name.clone(),
+                                    name: name_at_relay(&rt.player_name, rt.door.is_some()),
                                     platform: PlatformTag::PcWindows,
                                     local_lan_port: rt.bind_port,
                                     pass_hash64: rt.room_pass_hash64,
@@ -17612,7 +17709,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 RelayMessage::JoinRoom {
                                     room_code: rt.room_code,
                                     peer_id: rt.local_peer_id,
-                                    name: rt.player_name.clone(),
+                                    name: name_at_relay(&rt.player_name, rt.door.is_some()),
                                     platform: PlatformTag::PcWindows,
                                     local_lan_port: rt.bind_port,
                                 }
@@ -17644,7 +17741,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     rt.last_relay_err_code = Some(other_code);
                     rt.last_relay_err_ms = now_ms;
                     tracing::warn!("[COOP] Relay error ({other_code:?}): {msg}");
-                    push_chat_locked(&mut rt, "Relay".to_owned(), msg);
+                    engine_says_locked(&mut rt, "Relay".to_owned(), msg);
                 }
             }
         }
@@ -17723,18 +17820,16 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         COOP_RTT_MS.store(handshake_ms, Ordering::Relaxed);
     }
 
+    note_moves(&mut rt, now_ms);
     for (src, via_relay, rx_ext, packet) in recv_mycp {
         if !via_relay && rt.mode == COOP_MODE_HOST && rt.direct_banned_ips.contains(&src.ip()) {
             continue;
         }
         // Leonida: from whom, and how much (`leonida_rx.rs`).
-        if !via_relay && !direct_sender_ok(&rt, src, &packet, now_ms) {
-            if let Some(ask) = address_challenge(&rt, src, &packet, now_ms) {
-                let _ = send_udp_locked(&rt, &ask, src);
-            }
+        if !via_relay && !direct_sender_ok(&rt, src, &packet) {
             continue;
         }
-        if !blast_ok(&rt, &packet) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
+        if !blast_ok(&rt, &packet, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
             continue;
         }
         match packet {
@@ -18724,7 +18819,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             .find(|p| p.peer_id == evt.peer_id)
                             .map_or_else(|| "Friend".to_owned(), |p| p.name.clone());
                         rt.last_teleport_invite = Some((sname.clone(), *pos));
-                        push_chat_locked(&mut rt, sname, "Invited you to Teleport!".to_owned());
+                        engine_says_locked(&mut rt, sname, "Invited you to Teleport!".to_owned());
                         // Leonida: held out to this player as an invitation of ours.
                         actions.shared.push(leonida_invitation(evt.peer_id, rt.local_peer_id));
                     }
@@ -18763,7 +18858,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         ) {
                             rt.last_summon_rx_ms = now_ms;
                             rt.last_teleport_invite = Some((sname.clone(), *pos));
-                            push_chat_locked(
+                            engine_says_locked(
                                 &mut rt,
                                 "System".to_owned(),
                                 format!("Blocked summon from {sname} (Accept Host Summons is OFF)"),
@@ -20939,6 +21034,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     effective_npc_sync_cap()
                 };
                 let mut ped_kept = 0usize;
+                if !ws_mission_only_rx && ents.iter().any(|e| !e.is_mission()) {
+                    LEONIDA_HOST_TRAFFIC_MS.store(now_ms.max(1), Ordering::Relaxed);
+                }
                 let raw_was_empty = ents.is_empty();
                 // Always prioritize `WORLD_ENT_FLAG_MISSION` entities first before applying `npc_cap`!
                 ents.sort_by_key(|e| !e.is_mission());
@@ -21529,7 +21627,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     sent_any = true;
                 }
             }
-            if need_relay_tx
+            if (need_relay_tx || door_waits(&rt))
                 && let Some(r_addr) = rt.relay_addr
                 && !rt.room_code.is_zero()
             {
@@ -22286,6 +22384,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 }
 
 include!("../leonida_rx.rs");
+include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");
 include!("../leonida_share_net.rs");
@@ -23805,7 +23904,8 @@ mod tests {
         assert!(submit_host_world_sync(local.pos, &ws_vehs, &ws_peds));
         // Drain initial 14-entity keyframe.
         let mut saw_14 = false;
-        for _ in 0..8 {
+        // (Leonida: whatever is before it, a busy PC sends more meanwhile.)
+        for _ in 0..200 {
             if let Ok((n, _)) = cli.recv_from(&mut rbuf)
                 && let Some((_, ents)) = decode_world_sync_packet(&rbuf[..n])
                 && ents.len() == 14
@@ -30349,12 +30449,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         let act_off = tick_network_and_peers(&frame);
         assert!(act_off.summon_pos.is_none(), "blocked SummonAll must not set summon_pos");
-        assert!(
-            recent_chat_history()
-                .iter()
-                .any(|c| c.text.contains("Blocked summon from") && c.text.contains("OFF")),
-            "blocked SummonAll must inform player in chat"
-        );
+        // Leonida: not told in the chat (`engine_says_locked`).
+        assert!(!recent_chat_history().iter().any(|c| c.text.contains("Blocked summon from")));
         {
             let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
             assert!(rt.last_teleport_invite.is_some(), "blocked summon must remain available as passive invite");

@@ -130,7 +130,7 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !leonida_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("neither DLSS nor FSR is there, no hook of the title's frame reset, or a change waits for the next start on this card (LEONIDA_UPSCALER_RESET_LATER)")
             }
             w => w,
         }
@@ -336,7 +336,6 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
-/// The environment's value for `s`, if a variable fixes it.
 /// A level of neural rendering as `LEONIDA_DLSS_NR_LEVEL` gives it: `x2`,
 /// `2x` or `2`; out of range, the nearest level; no number, none.
 fn neural_level(text: &str) -> Option<f64> {
@@ -345,6 +344,7 @@ fn neural_level(text: &str) -> Option<f64> {
     number.parse::<u32>().ok().map(|v| f64::from(v.clamp(1, 3)))
 }
 
+/// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = if matches!(s.target, Target::OutputSize { .. }) {

@@ -3,10 +3,44 @@
 
 use menyoo_mp_proto::{Offer, OfferKind, ShareMsg, SharePacket};
 
+/// The last list of each kind a player said, by its number, and when it came.
+#[derive(Clone, Copy, Debug)]
+struct LastSaid {
+    peer: u32,
+    kind: menyoo_mp_proto::ThingKind,
+    seq: u16,
+    at: Instant,
+}
+
+static LAST_SAID: Mutex<Vec<LastSaid>> = Mutex::new(Vec::new());
+/// A list older than the last one is that player's old word only for this long: after a silence they may count anew.
+const COUNTS_FOR: Duration = Duration::from_secs(3);
+
+/// Whether a list of a player's is newer than the last one of that kind. With four players and more a list may come
+/// twice, straight and through the relay, and an old one after the one that took something away would bring it back.
+fn is_news(last: &mut Vec<LastSaid>, (peer, kind, seq): (u32, menyoo_mp_proto::ThingKind, u16), now: Instant) -> bool {
+    last.retain(|l| now.saturating_duration_since(l.at) < COUNTS_FOR);
+    let Some(l) = last.iter_mut().find(|l| (l.peer, l.kind) == (peer, kind)) else {
+        last.push(LastSaid { peer, kind, seq, at: now });
+        return true;
+    };
+    // (The number starts over at its end.)
+    let newer = matches!(seq.wrapping_sub(l.seq), 1..0x8000);
+    if newer {
+        (l.seq, l.at) = (seq, now);
+    }
+    newer
+}
+
 /// Hands a player's packet to the title's update; a direct host passes it on to the others first,
 /// as it does the players' other packets (a room's relay does so by itself).
 fn leonida_shared(rt: &CoopRuntime, passes_on: bool, packet: SharePacket, actions: &mut CoopTickActions) {
     if packet.peer_id == 0 || packet.peer_id == rt.local_peer_id {
+        return;
+    }
+    if let ShareMsg::Things { kind, .. } = packet.msg
+        && !is_news(&mut LAST_SAID.lock().unwrap_or_else(|e| e.into_inner()), (packet.peer_id, kind, packet.seq), Instant::now())
+    {
         return;
     }
     if passes_on {
@@ -95,6 +129,18 @@ pub(crate) fn leonida_forget_vehicle(entity: u64) {
 mod leonida_share_net_tests {
     use super::*;
     use menyoo_mp_proto::{Thing, ThingKind};
+
+    #[test]
+    fn an_old_list_that_comes_late_is_not_heard() {
+        let (mut last, start) = (Vec::new(), Instant::now());
+        let mut news = |peer, kind, seq, ms| is_news(&mut last, (peer, kind, seq), start + Duration::from_millis(ms));
+        let (car, prop) = (ThingKind::Vehicle, ThingKind::Object);
+        assert!(news(7, car, 65_534, 0) && news(7, car, 65_535, 100) && news(7, car, 3, 200), "it starts over at its end");
+        assert!(!news(7, car, 3, 210), "the same one, through the relay");
+        assert!(!news(7, car, 65_535, 220), "an old one");
+        assert!(news(7, prop, 2, 230) && news(8, car, 1, 240), "another kind, another player");
+        assert!(!news(7, car, 2, 3_100) && news(7, car, 1, 3_200), "after a silence they may count anew");
+    }
 
     /// Over this PC's own loopback, two guests being sockets: what one makes appear reaches the
     /// host's game and the other guest, and nobody makes anything in another's name.

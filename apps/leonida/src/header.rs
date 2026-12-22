@@ -138,12 +138,16 @@ fn is_path(value: &str) -> bool {
 }
 
 /// `launch ...`: the run's options, and the `LEONIDA_*` variables set, by name
-/// and value except where the value is a path.
+/// and value except where the value is a path, or joins an online session (its invitation).
 fn launch_line(options: &str, env: &[(String, String)]) -> String {
     let mut vars: Vec<String> = env
         .iter()
         .filter(|(name, _)| name.starts_with("LEONIDA_"))
-        .map(|(name, value)| if is_path(value) { format!("{name}=<path>") } else { format!("{name}={value}") })
+        .map(|(name, value)| match value {
+            _ if value.contains("join:") => format!("{name}=<an invitation>"),
+            _ if is_path(value) => format!("{name}=<path>"),
+            _ => format!("{name}={value}"),
+        })
         .collect();
     vars.sort();
     let vars = if vars.is_empty() { "no LEONIDA_* variable set".to_owned() } else { vars.join(" ") };
@@ -375,6 +379,16 @@ mod tests {
         assert_eq!(flavor("v1.2.6-rc.2"), "release line not named by the build");
         // A word inside another is not the word.
         assert_eq!(flavor("v2-envy"), "release line not named by the build");
+    }
+
+    /// The secret of an online session's invitation is in no log.
+    #[test]
+    fn a_session_to_join_is_not_named() {
+        for run in ["5:online join:K7M-9P2-4HTQ-XB7P", "5:online join:192.168.1.20:7788#4HTQ-XB7P;9:info"] {
+            let line = launch_line("run", &[("LEONIDA_GAME_ACTIONS_RUN".to_owned(), run.to_owned())]);
+            assert!(line.contains("LEONIDA_GAME_ACTIONS_RUN=<an invitation>"), "{line}");
+            assert!(!line.contains("4HTQ") && !line.contains("K7M"), "{line}");
+        }
     }
 
     #[test]

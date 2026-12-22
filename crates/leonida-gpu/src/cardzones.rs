@@ -1112,6 +1112,7 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let by_kind = by_kind(all.iter().enumerate().map(|(at, (ms, n, _, name))| (name.as_str(), *ms, *n, at < 40)));
     tracing::info!(
         "the card's time by what ran (LEONIDA_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -1126,6 +1127,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    tracing::info!("the card's time by kind of work (LEONIDA_CARD_TIMES), per frame over {frames:.0} frames: {by_kind}");
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1136,6 +1138,37 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// The sums of `all` (a name, ms a frame, stretches a frame, whether it is among the heaviest a
+/// line names) by kind of work, with what each kind has outside the heaviest: most of a frame is
+/// in over a thousand programs of some hundredths of a millisecond each, which no list of the
+/// heaviest shows, and a change of the translator is looked for there.
+fn by_kind<'a>(all: impl Iterator<Item = (&'a str, f64, f64, bool)>) -> String {
+    const KINDS: [&str; 5] = ["compute programs", "draws", "the layer's own work", "between lists", "the rest"];
+    let mut sums = [(0u32, 0.0, 0.0, 0.0); KINDS.len()];
+    for (name, ms, stretches, listed) in all {
+        let kind = match name {
+            // (its own parts follow it under longer names)
+            n if n.starts_with(BETWEEN) => match n.strip_prefix(BETWEEN) {
+                Some(part) if !part.starts_with(':') => 3,
+                _ => continue,
+            },
+            n if n.starts_with(DRAWS) || n == "draws" => 1,
+            n if n.starts_with("layer: ") => 2,
+            n if n.contains("compute ") || n == "dispatches" => 0,
+            _ => 4,
+        };
+        let sum = &mut sums[kind];
+        *sum = (sum.0 + 1, sum.1 + ms, sum.2 + stretches, sum.3 + if listed { 0.0 } else { ms });
+    }
+    (KINDS.iter().zip(sums))
+        .filter(|(_, sum)| sum.0 != 0)
+        .map(|(kind, (kinds, ms, stretches, unlisted))| {
+            format!("{kind} {ms:.3} ms in {kinds} kinds and {stretches:.1} stretches, {unlisted:.3} ms of it outside the heaviest forty")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1183,8 +1216,32 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod name_tests {
-    use super::{AFTER_UPSCALER, Gaps, START, WAIT_COPY, WAIT_FETCH, WAIT_OTHER, WAIT_WRITER, behind_name};
+    use super::{AFTER_UPSCALER, Gaps, START, WAIT_COPY, WAIT_FETCH, WAIT_OTHER, WAIT_WRITER, behind_name, by_kind};
     use crate::ffx::Library;
+
+    /// Every stretch is in one kind; the gaps between lists are counted once, not again by their
+    /// parts.
+    #[test]
+    fn the_sums_by_kind_hold_every_name_once() {
+        let all = [
+            ("compute 0123456789abcdef", 1.0, 2.0, true),
+            ("a name [compute 0123456789abcde0]", 0.25, 1.0, false),
+            ("draws: vertex 0123456789abcdef + pixel 0123456789abcdef", 0.5, 3.0, false),
+            ("layer: DLSS upscaling", 2.0, 1.0, true),
+            ("between lists", 0.5, 9.0, true),
+            ("between lists: lists of one submission", 0.25, 5.0, true),
+            ("between lists (compute queue)", 0.125, 1.0, false),
+            (START, 0.75, 1.0, false),
+        ];
+        assert_eq!(
+            by_kind(all.into_iter()),
+            "compute programs 1.250 ms in 2 kinds and 3.0 stretches, 0.250 ms of it outside the heaviest forty; \
+             draws 0.500 ms in 1 kinds and 3.0 stretches, 0.500 ms of it outside the heaviest forty; \
+             the layer's own work 2.000 ms in 1 kinds and 1.0 stretches, 0.000 ms of it outside the heaviest forty; \
+             between lists 0.625 ms in 2 kinds and 10.0 stretches, 0.125 ms of it outside the heaviest forty; \
+             the rest 0.750 ms in 1 kinds and 1.0 stretches, 0.750 ms of it outside the heaviest forty"
+        );
+    }
 
     /// A wait for the bus writer has a bit of its own, apart from the
     /// others, and a name; the sums by waits hold every combination.

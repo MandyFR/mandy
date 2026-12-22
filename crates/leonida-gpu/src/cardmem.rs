@@ -436,8 +436,15 @@ fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps, l.at.map(|at| (l.frame, at)))
+    let looked = (l.figures, l.heaps, l.at.map(|at| (l.frame, at)));
+    drop(l);
+    if let Some(f) = looked.0 {
+        reserve::look(host, f.budget);
+    }
+    looked
 }
+
+mod reserve;
 
 /// Whether a look made in frame `looked` at `at` still holds in `frame` at
 /// `now`: the same frame, and less than [`HELD`] since.

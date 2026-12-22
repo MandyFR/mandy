@@ -1,0 +1,16 @@
+[package]
+name = "leonida-invite"
+description = "F1 > Online's invitation: the secret it carries, and how who joins shows they know it without sending it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# X25519, HKDF, HMAC and PBKDF2 over SHA-256, ChaCha20-Poly1305 and the system's random numbers
+# (ISC and Apache-2.0): the launcher has it too, under its TLS.
+ring = "0.17.14"
+
+[lints]
+workspace = true

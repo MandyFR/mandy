@@ -532,12 +532,14 @@ pub fn refuse(key: u64) {
 }
 
 pub fn made(id: i32, entity: u64) {
+    crate::hook::leonida_note_made(entity);
     let mut q = queue();
     q.made(id, entity);
     flush(&mut q);
 }
 
 pub fn made_direct(key: u64, entity: u64) {
+    crate::hook::leonida_note_made(entity);
     let mut q = queue();
     q.made_direct(key, entity);
     flush(&mut q);

@@ -592,6 +592,8 @@ impl Made {
                 None if !near || !self.may_make(owner, now) => continue,
                 _ => {}
             }
+            // (What lies on the ground goes with the same limit as what is given.)
+            t.amount = t.amount.min(MOST_ROUNDS as u16);
             kept.push(Known { owner, kind, id: t.id, model: t.model, pos: t.pos, at: now });
             out.push(t);
         }
@@ -1034,6 +1036,7 @@ mod tests {
         let new = || Made::NEW;
         let fresh = |cmd| one(&mut new(), cmd, start);
         use OfferKind::*;
+        use menyoo_mp_proto::Reply;
         assert_eq!(fresh(offer(ME, 1, Money, u32::MAX, u32::MAX)), Some((0, MOST_DOLLARS)));
         assert_eq!(fresh(offer(ME, 1, Weapon, 77, u32::MAX)), Some((77, MOST_ROUNDS)));
         assert_eq!(fresh(offer(ME, 1, Come, 5, 5)), Some((0, 0)));
@@ -1057,10 +1060,10 @@ mod tests {
         let rest = vec![
             of(ShareMsg::Take { owner: 2, id: 1 }),
             of(ShareMsg::Taken { by: 2, id: 1 }),
-            of(ShareMsg::Answer { to: 2, id: 1, yes: true }),
+            of(ShareMsg::Answer { to: 2, id: 1, reply: Reply::Yes }),
             of(ShareMsg::Take { owner: ME, id: 1 }),
             of(ShareMsg::Taken { by: ME, id: 1 }),
-            of(ShareMsg::Answer { to: ME, id: 1, yes: true }),
+            of(ShareMsg::Answer { to: ME, id: 1, reply: Reply::Yes }),
         ];
         assert_eq!(new().hold(rest.clone(), &there, ME, start), rest[3..]);
     }
