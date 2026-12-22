@@ -2187,7 +2187,7 @@ fn the_executables_own_mods_run_with_no_folder_and_their_texts_are_translated() 
     }
     // The words the dash draws.
     let dash = include_str!("../../../mods/speedometer/main.lua");
-    for word in ["gear", "rpm", "0.0"] {
+    for word in ["gear", "rpm", "(0.0)"] {
         assert!(dash.contains(&format!("tr(\"{word}\")")), "{word}");
         texts.push(word.to_owned());
     }

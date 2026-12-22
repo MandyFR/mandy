@@ -582,8 +582,8 @@ pub(super) const TABLE: &[Entry] = &[
     ("Ivory", ["Ivoire", "Marfil", "Marfim", "Elfenbein", "Avorio", "Kość słoniowa", "Fildişi", "Слоновая кость", "象牙", "象牙"]),
     ("gear", ["rapport", "marcha", "marcha", "Gang", "marcia", "bieg", "vites", "передача", "档位", "檔位"]),
     ("rpm", ["tr/min", "rpm", "rpm", "U/min", "giri/min", "obr./min", "dev/dk", "об/мин", "转/分", "轉/分"]),
-    // Its decimal mark, between two noughts.
-    ("0.0", ["0,0", "0,0", "0,0", "0,0", "0,0", "0,0", "0,0", "0,0", "0.0", "0.0"]),
+    // Its decimal mark, in brackets: a number a page shows ("0.0") is left as the others beside it.
+    ("(0.0)", ["(0,0)", "(0,0)", "(0,0)", "(0,0)", "(0,0)", "(0,0)", "(0,0)", "(0,0)", "(0.0)", "(0.0)"]),
     ("Reload Lua mods", ["Recharger les mods Lua", "Recargar los mods Lua", "Recarregar os mods Lua", "Lua-Mods neu laden", "Ricarica le mod Lua", "Wczytaj ponownie mody Lua", "Lua modlarını yeniden yükle", "Перезагрузить моды Lua", "重新加载 Lua 模组", "重新載入 Lua 模組"]),
     ("Stops the Lua mods and loads them again from the mods folder.", ["Arrête les mods Lua et les recharge depuis le dossier mods.", "Detiene los mods Lua y los vuelve a cargar desde la carpeta mods.", "Para os mods Lua e os carrega de novo da pasta mods.", "Stoppt die Lua-Mods und lädt sie erneut aus dem Ordner mods.", "Ferma le mod Lua e le ricarica dalla cartella mods.", "Zatrzymuje mody Lua i wczytuje je ponownie z folderu mods.", "Lua modlarını durdurur ve mods klasöründen yeniden yükler.", "Останавливает моды Lua и снова загружает их из папки mods.", "停止 Lua 模组并从 mods 文件夹重新加载。", "停止 Lua 模組並從 mods 資料夾重新載入。"]),
     ("Reloading the Lua mods.", ["Rechargement des mods Lua.", "Recargando los mods Lua.", "Recarregando os mods Lua.", "Die Lua-Mods werden neu geladen.", "Ricarico le mod Lua.", "Ponowne wczytywanie modów Lua.", "Lua modları yeniden yükleniyor.", "Моды Lua перезагружаются.", "正在重新加载 Lua 模组。", "正在重新載入 Lua 模組。"]),

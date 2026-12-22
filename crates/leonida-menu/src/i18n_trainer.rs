@@ -118,6 +118,8 @@ mod tests {
         assert_eq!(tr_in("fr", "Dog, boxer (female)"), "Chien, boxer (femelle)");
         assert_eq!(tr_in("fr", "Mandy"), "Mandy");
         assert_eq!(tr_in("en", "Player"), "Player");
+        // A number a page shows stays as it is written, a nought as the next one.
+        assert_eq!((tr_in("fr", "0.0"), tr_in("fr", "0.1")), ("0.0".to_owned(), "0.1".to_owned()));
         assert_eq!(tr_in("de", "Dog, boxer (female)"), "Hund, boxer (weiblich)");
         for lang in LANGUAGES {
             assert_ne!(tr_in(lang, "Player"), "Player");

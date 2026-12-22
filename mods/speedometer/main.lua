@@ -741,7 +741,7 @@ local function dash()
   now.every = now.top > 10 and 2 or 1
   now.rev, now.red, now.hot = clamp(rpm / TOP_RPM, 0, 1), clamp(REDLINE / TOP_RPM, 0.15, 0.98), rpm >= REDLINE
   -- The language's decimal mark, and its words.
-  now.revs = (string.format("%.1f", rpm / 1000):gsub("%.", (tr("0.0"):gsub("0", ""))))
+  now.revs = (string.format("%.1f", rpm / 1000):gsub("%.", (tr("(0.0)"):gsub("[(0)]", ""))))
   now.word, now.rpm = tr("gear"), tr("rpm")
   now.thousands = "× 1000 " .. now.rpm
   now.stopped = engine == false
