@@ -145,9 +145,15 @@ pub enum FastMath {
     Full,
 }
 
-/// The mode of a card that takes one ([`fast_math_card`]) with neither switch set. The one line
-/// to change for [`FastMath::Full`] by default.
-const CARD_DEFAULT: FastMath = FastMath::Flm3;
+/// The mode with neither switch set: [`FastMath::Full`] on NVIDIA's cards, the ones it was played
+/// on; [`FastMath::Flm3`] on the others that take fast maths ([`fast_math_card`]).
+fn card_default(takes_it: bool, nvidia: bool) -> FastMath {
+    match (takes_it, nvidia) {
+        (false, _) => FastMath::Exact,
+        (true, true) => FastMath::Full,
+        (true, false) => FastMath::Flm3,
+    }
+}
 
 /// Whether the host card takes fast maths by default: NVIDIA's, Intel's and the Radeon RX 9000;
 /// not the other Radeons, where an infinity or a NaN spreads through the indirect lighting.
@@ -192,7 +198,7 @@ pub fn fast_math() -> FastMath {
         let var = |name| std::env::var(name).ok();
         fast_math_asked(var("LEONIDA_FAST_MATH").as_deref(), var("LEONIDA_FLM3").as_deref())
     });
-    asked.unwrap_or(if !cfg!(test) && fast_math_card() { CARD_DEFAULT } else { FastMath::Exact })
+    asked.unwrap_or_else(|| card_default(!cfg!(test) && fast_math_card(), super::host_nvidia()))
 }
 
 /// Runs `f` with the translations of this thread in `mode`.
@@ -306,6 +312,16 @@ pub(crate) fn demand_sink_exit_loads_on() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Full fast maths on NVIDIA's cards alone, none on a card that takes none.
+    #[test]
+    fn full_fast_maths_are_the_default_of_nvidias_cards_alone() {
+        use super::{FastMath, card_default};
+        assert_eq!(card_default(true, true), FastMath::Full);
+        assert_eq!(card_default(true, false), FastMath::Flm3);
+        assert_eq!(card_default(false, false), FastMath::Exact);
+        assert_eq!(card_default(false, true), FastMath::Exact);
+    }
+
     #[test]
     fn every_switch_is_part_of_the_translations_key() {
         for name in super::NAMES {
