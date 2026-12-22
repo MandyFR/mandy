@@ -151,6 +151,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod radeon;
 pub mod reflex;
 mod reflex_cpu;
 pub mod regions;
