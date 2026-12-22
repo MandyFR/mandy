@@ -569,6 +569,9 @@ pub(crate) struct State {
     /// The list's copies of constants with zeros behind them, for stages
     /// that read past their end ([`constend`]).
     constants_ended: constonce::Places<constend::Ended>,
+    /// The host addresses of the list's copies of constants a replacement
+    /// reads through root views ([`State::promoted_constants`]).
+    constants_promoted: constonce::Places<()>,
     /// The bytes [`State::list_entry`] notes for constants it named in the
     /// heap view ([`constend::noted`]), taken by its caller.
     in_place_bytes: u32,
@@ -970,6 +973,7 @@ impl State {
         self.single_stamps.clear();
         self.constants_once.clear();
         self.constants_ended.clear();
+        self.constants_promoted.clear();
         self.target_cache.clear();
         self.tables_gone = true;
     }
@@ -2587,6 +2591,40 @@ mod root_constants_tests {
 }
 
 #[cfg(test)]
+mod promoted_constants_tests {
+    use super::{MOST_CONSTANTS, State, promoted_bytes};
+
+    #[test]
+    fn a_replacement_is_given_the_views_bytes_or_up_to_its_last_fixed_read() {
+        assert_eq!(promoted_bytes(80, None), 80);
+        assert_eq!(promoted_bytes(80, Some(64)), 80);
+        assert_eq!(promoted_bytes(80, Some(84)), 84);
+        assert_eq!(promoted_bytes(1 << 20, None), MOST_CONSTANTS);
+        assert_eq!(promoted_bytes(16, Some(u32::MAX)), MOST_CONSTANTS);
+    }
+
+    /// The scratch memory taken says what is copied at the list's submission.
+    #[test]
+    #[ignore = "requires D3D12; constants in memory of the test's own, no title"]
+    fn a_replacements_constants_are_copied_once_a_list_and_no_further_than_the_view() {
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = Box::<State>::default();
+        // On 16 bytes and not on 256, as the title's transient constants are.
+        let memory = vec![0x5au8; 1 << 17];
+        let at = (memory.as_ptr() as u64).next_multiple_of(256) + 16;
+        let used = || list.scratch(1).unwrap().0;
+        let before = used();
+        let first = state.promoted_constants(&list, at, 80, Some(64)).unwrap();
+        assert!(first.is_multiple_of(256));
+        assert_eq!(used() - before, 512, "one block of 256 bytes, not 64 KiB");
+        assert_eq!(state.promoted_constants(&list, at, 80, Some(64)), Some(first), "the same bytes: the same copy");
+        assert_ne!(state.promoted_constants(&list, at + 96, 80, None), Some(first));
+        list.close();
+        list.release();
+    }
+}
+
+#[cfg(test)]
 mod joined_in_place_tests {
     use super::joined;
 
@@ -2650,22 +2688,47 @@ pub(crate) fn dispatched() -> u64 {
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
 fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+    match root_constants(list, memo, address, size, MOST_CONSTANTS)? {
+        RootConstants::At(gpu) => Some(gpu),
+        RootConstants::ToCopy(len) => {
+            let (gpu, to) = list.scratch(len)?;
+            list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+            Some(gpu)
+        }
+    }
+}
+
+/// What a constant buffer view reads at most.
+const MOST_CONSTANTS: u64 = 1 << 16;
+
+/// Where the card finds the bytes of a root constant view ([`root_constants`]).
+enum RootConstants {
+    /// At this host address, on 256 bytes.
+    At(u64),
+    /// Nowhere on 256 bytes: this many of them are to be copied for the list.
+    ToCopy(u64),
+}
+
+/// The bytes a root constant view at `address` reads, `most` of them at most
+/// (and no more than their buffer has left), brought up to date for `list`
+/// where the card holds them. None without a host copy.
+fn root_constants(list: &HostList, memo: &mut Memo, address: u64, size: u64, most: u64) -> Option<RootConstants> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
-        return crate::shadow::zeros();
+        return crate::shadow::zeros().map(RootConstants::At);
     }
     let shadow = memo.find(address, 1, Asker::RootCbv)?;
     let left = shadow.left(address);
     #[cfg(feature = "diagnostics")]
     crate::copystat::ROOT_WINDOW_REACH.note(shadow.window(), size, left);
-    let len = left.min(1 << 16);
+    let len = left.min(most);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
         shadow.refresh(list, address, len, ask);
-        return Some(gpu);
+        return Some(RootConstants::At(gpu));
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
@@ -2673,13 +2736,19 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-            return Some(gpu);
+            return Some(RootConstants::At(gpu));
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Some(gpu)
+    Some(RootConstants::ToCopy(len))
+}
+
+/// The bytes a replacement reads at most of a constant view of `size` bytes
+/// bound as a root view ([`State::promoted_constants`]): the view's, which is
+/// all the translation reads through the table ([`table_constants`]), or up
+/// to the `end` of the stage's fixed reads where they pass it.
+fn promoted_bytes(size: u32, end: Option<u32>) -> u64 {
+    u64::from(size.max(end.unwrap_or(0))).min(MOST_CONSTANTS)
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -3232,6 +3301,7 @@ impl State {
             single_stamps,
             constants_once,
             constants_ended,
+            constants_promoted,
             in_place_bytes,
             raw_chains,
             tables_gone,
@@ -3317,6 +3387,7 @@ impl State {
         single_stamps.reuse();
         constants_once.clear();
         constants_ended.clear();
+        constants_promoted.clear();
         *in_place_bytes = 0;
         *raw_chains = Default::default();
         *tables_gone = false;
@@ -4878,7 +4949,7 @@ impl State {
                         Some((_, _, gpu, _)) => Some(gpu),
                         None => self.upload_view(list, address).map(|(_, _, gpu, _)| gpu).filter(|gpu| gpu % 256 == 0),
                     };
-                    gpu.or_else(|| root_view(list, &mut self.memo, address, u64::from(size)))
+                    gpu.or_else(|| self.promoted_constants(list, address, size, end(v.table, v.entry)))
                 }
                 _ => None,
             };
@@ -4957,6 +5028,35 @@ impl State {
         // SAFETY: an open list; the slots are in the bound view heap and held by the list.
         unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(first).ptr) };
         Some(shifts)
+    }
+
+    /// The host address, on 256 bytes, of the `size` bytes of constants at title `address` for
+    /// [`State::promoted`], `end` where the stage's fixed reads of them end: where the card holds
+    /// them, or a copy in the list's scratch memory. The title keeps its constants on 16 bytes, not
+    /// 256, so most are copied, and only what the program reads is ([`promoted_bytes`]): a title's
+    /// root view has no size and takes 64 KiB, and as many for each of these copied some 10 MB a
+    /// frame on the thread that submits. The copy is the one the translation makes of a table's
+    /// constants: filled at the list's close where it can be (`crate::fillclose`), zeros behind it,
+    /// and once a list for the same bytes ([`constonce::Places`]).
+    fn promoted_constants(&mut self, list: &HostList, address: u64, size: u32, end: Option<u32>) -> Option<u64> {
+        let len = match root_constants(list, &mut self.memo, address, u64::from(size), promoted_bytes(size, end))? {
+            RootConstants::At(gpu) => return Some(gpu),
+            // (64 KiB at most: it fits.)
+            RootConstants::ToCopy(len) => len as u32,
+        };
+        let key = constonce::key_of(list);
+        if let Some(((), gpu)) = self.constants_promoted.find_at(key, address, len) {
+            return Some(gpu);
+        }
+        let (gpu, to) = list.scratch(u64::from(len))?;
+        if constend::on() {
+            // SAFETY: the room is the scratch memory's, in blocks of 256 bytes; the fill writes the
+            // first `len` alone.
+            unsafe { constend::zero_tail(to, len, None) };
+        }
+        list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillTable);
+        self.constants_promoted.note_at(key, address, len, &(), gpu);
+        Some(gpu)
     }
 
     /// The view at entry `entry` of the title's table at root parameter `table` (of the compute
