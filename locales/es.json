@@ -290,7 +290,7 @@
         "online.host_direct.about": "Abre una partida a la que tus amigos se unen con tu dirección, sin servidor de por medio. En la misma red basta la dirección mostrada. Por Internet, da tu dirección pública y abre el puerto UDP {0} en tu router.",
         "online.join.label": "Unirse",
         "online.join.about": "Pulsa Intro y escribe el código, la dirección o la invitación, o pega con Ctrl+V. Si copiaste uno, ya está ahí. Llegas al lado del anfitrión.",
-        "online.shows.code": "Con un código, la partida pasa por los servidores públicos de Menyoo (otro proyecto, no los de Mandy). Ellos y los jugadores de la partida pueden ver tu dirección IP.",
+        "online.shows.code": "Con un código, la partida pasa por los servidores públicos de Menyoo (otro proyecto, no los de Mandy). Ellos y los jugadores de la partida pueden ver tu dirección IP. Al crear también se pregunta esa dirección a servidores públicos (STUN, de Cloudflare y Google).",
         "online.shows.direct": "Crear en directo muestra tu dirección IP a los jugadores que se unen.",
         "online.shows.join": "Con un código, la partida pasa por los servidores públicos de Menyoo (otro proyecto, no los de Mandy). En todos los casos, el anfitrión y los demás jugadores pueden ver tu dirección IP.",
         "online.save": "Tus partidas guardadas se copian antes en la carpeta «online», junto a los ajustes. Durante la partida el juego sigue guardando: dónde estás y lo que gastas, pierdes o haces queda en tu partida guardada.",

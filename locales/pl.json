@@ -288,7 +288,7 @@
         "online.host_direct.about": "Otwiera sesję, do której znajomi dołączają przez twój adres, bez serwera pośrodku. W tej samej sieci wystarczy pokazany adres. Przez internet podaj swój adres publiczny i otwórz port UDP {0} w routerze.",
         "online.join.label": "Dołącz",
         "online.join.about": "Naciśnij Enter, potem wpisz kod, adres lub zaproszenie albo wklej je przez Ctrl+V. Jeśli masz je w schowku, już tam jest. Pojawisz się obok hosta.",
-        "online.shows.code": "Z kodem sesja przechodzi przez publiczne serwery Menyoo (inny projekt, nie Mandy). One i gracze sesji mogą zobaczyć twój adres IP.",
+        "online.shows.code": "Z kodem sesja przechodzi przez publiczne serwery Menyoo (inny projekt, nie Mandy). One i gracze sesji mogą zobaczyć twój adres IP. Przy zakładaniu sesji o ten adres pytane są też publiczne serwery (STUN, Cloudflare i Google).",
         "online.shows.direct": "Sesja bezpośrednia pokazuje twój adres IP graczom, którzy dołączą.",
         "online.shows.join": "Z kodem sesja przechodzi przez publiczne serwery Menyoo (inny projekt, nie Mandy). W każdym przypadku host i inni gracze mogą zobaczyć twój adres IP.",
         "online.save": "Najpierw twoje zapisy są kopiowane do folderu „online” obok ustawień. W czasie sesji gra nadal zapisuje jak zwykle: miejsce, w którym jesteś, oraz to, co wydasz, stracisz lub zrobisz, zostaje w twoim zapisie.",

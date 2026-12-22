@@ -289,7 +289,7 @@
         "online.host_direct.about": "Apre una sessione a cui gli amici si uniscono con il tuo indirizzo, senza server in mezzo. Sulla stessa rete basta l'indirizzo mostrato. Via Internet, dai il tuo indirizzo pubblico e apri la porta UDP {0} sul router.",
         "online.join.label": "Unisciti",
         "online.join.about": "Premi Invio, poi scrivi il codice, l'indirizzo o l'invito, o incolla con Ctrl+V. Se ne hai copiato uno, è già lì. Arrivi accanto all'host.",
-        "online.shows.code": "Con un codice la sessione passa per i server pubblici di Menyoo (un altro progetto, non quelli di Mandy). Loro e i giocatori della sessione possono vedere il tuo indirizzo IP.",
+        "online.shows.code": "Con un codice la sessione passa per i server pubblici di Menyoo (un altro progetto, non quelli di Mandy). Loro e i giocatori della sessione possono vedere il tuo indirizzo IP. Ospitare chiede quell'indirizzo anche a server pubblici (STUN, di Cloudflare e Google).",
         "online.shows.direct": "Ospitare in diretta mostra il tuo indirizzo IP ai giocatori che si uniscono.",
         "online.shows.join": "Con un codice la sessione passa per i server pubblici di Menyoo (un altro progetto, non quelli di Mandy). In ogni caso l'host e gli altri giocatori possono vedere il tuo indirizzo IP.",
         "online.save": "Prima i tuoi salvataggi vengono copiati nella cartella «online», accanto alle impostazioni. Durante la sessione il gioco continua a salvare: dove sei, e ciò che spendi, perdi o fai, resta nel tuo salvataggio.",

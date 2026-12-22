@@ -289,7 +289,7 @@
         "online.host_direct.about": "Arkadaşlarınızın adresinizle katıldığı bir oturum açar, arada sunucu yoktur. Aynı ağda gösterilen adres yeter. İnternet üzerinden genel adresinizi verin ve yönlendiricinizde UDP {0} portunu açın.",
         "online.join.label": "Katıl",
         "online.join.about": "Enter'a basın, sonra kodu, adresi veya daveti yazın ya da Ctrl+V ile yapıştırın. Kopyaladıysanız zaten oradadır. Oturum sahibinin yanına gelirsiniz.",
-        "online.shows.code": "Kodla, oturum Menyoo'nun açık sunucularından geçer (başka bir proje, Mandy'nin değil). Onlar ve oturumdaki oyuncular IP adresinizi görebilir.",
+        "online.shows.code": "Kodla, oturum Menyoo'nun açık sunucularından geçer (başka bir proje, Mandy'nin değil). Onlar ve oturumdaki oyuncular IP adresinizi görebilir. Oturum açarken bu adres genel sunuculara da (STUN, Cloudflare ve Google) sorulur.",
         "online.shows.direct": "Doğrudan oturum, IP adresinizi katılan oyunculara gösterir.",
         "online.shows.join": "Kodla, oturum Menyoo'nun açık sunucularından geçer (başka bir proje, Mandy'nin değil). Her durumda oturum sahibi ve diğer oyuncular IP adresinizi görebilir.",
         "online.save": "Kayıtlarınız önce ayarların yanındaki \"online\" klasörüne kopyalanır. Oturum sırasında oyun her zamanki gibi kaydeder: bulunduğunuz yer ve harcadığınız, kaybettiğiniz ya da yaptığınız her şey kaydınızda kalır.",

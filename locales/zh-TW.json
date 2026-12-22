@@ -291,7 +291,7 @@
         "online.host_direct.about": "建立一個朋友用你的位址加入的連線場次，中間沒有伺服器。在同一個網路中，顯示的位址就夠了。透過網際網路時，請提供你的公開位址，並在路由器上開放 UDP 連接埠 {0}。",
         "online.join.label": "加入",
         "online.join.about": "按 Enter 鍵，然後輸入代碼、位址或邀請，或用 Ctrl+V 貼上。如果你已經複製，它會自動出現。你會出現在主持人旁邊。",
-        "online.shows.code": "使用代碼時，連線會經過 Menyoo 的公用伺服器（另一個專案，不是 Mandy 的）。它們和場次中的玩家可以看到你的 IP 位址。",
+        "online.shows.code": "使用代碼時，連線會經過 Menyoo 的公用伺服器（另一個專案，不是 Mandy 的）。它們和場次中的玩家可以看到你的 IP 位址。建立時還會向公用伺服器（Cloudflare 和 Google 的 STUN）查詢這個位址。",
         "online.shows.direct": "直接建立會讓加入的玩家看到你的 IP 位址。",
         "online.shows.join": "使用代碼時，連線會經過 Menyoo 的公用伺服器（另一個專案，不是 Mandy 的）。在任何情況下，主持人和其他玩家都可以看到你的 IP 位址。",
         "online.save": "你的存檔會先複製到設定旁邊的「online」資料夾。連線期間遊戲照常儲存：你的位置，以及你花掉、失去或做過的一切，都會留在你的存檔裡。",

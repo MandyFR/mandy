@@ -289,7 +289,7 @@
         "online.host_direct.about": "Opens a session your friends join by your address, with no server in between. On the same network, the address shown is enough. Over the internet, give your public address and open UDP port {0} on your router.",
         "online.join.label": "Join",
         "online.join.about": "Press Enter, then type the code, the address or the invite, or paste it with Ctrl+V. If you copied one, it is already there. You arrive next to the host.",
-        "online.shows.code": "With a code, the session goes through Menyoo's public servers (another project, not Mandy's). They and the players of the session can see your IP address.",
+        "online.shows.code": "With a code, the session goes through Menyoo's public servers (another project, not Mandy's). They and the players of the session can see your IP address. Hosting also asks public servers (STUN, Cloudflare's and Google's) what that address is.",
         "online.shows.direct": "Hosting directly shows your IP address to the players who join.",
         "online.shows.join": "With a code, the session goes through Menyoo's public servers (another project, not Mandy's). In every case the host, and the other players, can see your IP address.",
         "online.save": "Your saves are copied first, to the \"online\" folder beside the settings. During the session the game keeps saving as usual: where you are, and what you spend, lose or do, stays in your save.",
