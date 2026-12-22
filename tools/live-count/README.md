@@ -1,16 +1,16 @@
 # Live count
 
-A small relay (a Cloudflare Worker) that counts how many people play Mandy, by version, and keeps one message of a
-Discord channel up to date:
+A small relay (a Cloudflare Worker) that counts how many people play Mandy, by version, and writes it in the names of
+four locked voice channels of a Discord server:
 
 ```text
-Mandy en direct
-En jeu maintenant : 84
-Joueurs aujourd'hui : 612
-
-2.2.0 : 434 (71 %)
-2.2.1 : 178 (29 %)
+Playing now: 84
+Players today: 612
+2.2.0: 71%
+Other versions: 29%
 ```
+
+The names change every ten minutes at most: Discord takes two new names in ten minutes for a channel.
 
 ## What the launcher sends
 
@@ -34,11 +34,15 @@ Somebody who wants to can send made-up counts: these are figures to look at, not
 
 ## Setting it up
 
-1. In the Discord channel: Edit channel, Integrations, Webhooks, New webhook. Copy its address. It is a secret: whoever
-   has it can write in the channel. It goes in step 3 and nowhere else, never in the repository or the launcher.
-2. In this folder: `npx wrangler login`, then `npx wrangler deploy`. The address it prints, plus `/v1/play`, is what the
+1. In the Discord server, a category with four voice channels that nobody may join.
+2. A bot of our own (discord.com/developers, New application, Bot), invited without any permission on the server. In the
+   permissions of that category alone, give it View channel, Manage channel and Connect: a token that leaks can then
+   touch these four names and nothing else.
+3. The channels' ids in `wrangler.toml`.
+4. In this folder: `npx wrangler login`, then `npx wrangler deploy`. The address it prints, plus `/v1/play`, is what the
    launcher is built with.
-3. `npx wrangler secret put DISCORD_WEBHOOK`, and paste the webhook's address.
+5. `npx wrangler secret put DISCORD_BOT_TOKEN`, and paste the bot's token. It is a secret: it goes there and nowhere
+   else, never in the repository or the launcher.
 
 A relay without the secret counts and shows nothing. The Free plan allows 100 000 requests a day: with games of two
 hours, about 7 000 players a day. Past it the launcher's messages are refused and the game does not notice.

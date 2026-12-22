@@ -10,6 +10,11 @@ enabled = false
 [vars]
 # Where a day begins and ends.
 TIME_ZONE = "Europe/Paris"
+# The Discord channels whose names say the counts (Copy channel ID); an empty one is left out.
+CHANNEL_PLAYING = ""
+CHANNEL_TODAY = ""
+CHANNEL_VERSION = ""
+CHANNEL_OTHERS = ""
 
 [[durable_objects.bindings]]
 name = "COUNTS"

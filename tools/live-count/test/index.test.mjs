@@ -3,12 +3,18 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
-import worker, { Counts, dayOf, message, readPlay } from '../src/index.js'
+import worker, { Counts, dayOf, names, readPlay } from '../src/index.js'
 
-const HOOK = 'https://discord.com/api/webhooks/1/secret-token'
+const ENV = {
+  DISCORD_BOT_TOKEN: 'secret-token',
+  CHANNEL_PLAYING: '100000000000000001',
+  CHANNEL_TODAY: '100000000000000002',
+  CHANNEL_VERSION: '100000000000000003',
+  CHANNEL_OTHERS: '100000000000000004',
+}
 const START = Date.UTC(2026, 11, 22, 11, 0, 0)
 
-function relay(env = { DISCORD_WEBHOOK: HOOK }) {
+function relay(env = ENV) {
   const db = new DatabaseSync(':memory:')
   let alarm = null
   const storage = {
@@ -26,22 +32,33 @@ function relay(env = { DISCORD_WEBHOOK: HOOK }) {
     const counts = new Counts({ storage }, env)
     counts.now = () => box.at
     counts.send = async (url, init) => {
-      box.sent.push({ url, method: init.method, body: JSON.parse(init.body) })
-      return box.discord(url, init)
+      const response = await box.discord(url, init)
+      box.sent.push({ url, ...init })
+      if (response.ok) box.shown[url.slice(-1)] = JSON.parse(init.body).name
+      return response
     }
     return counts
   }
   const box = {
     at: START,
     sent: [],
-    discord: async (_url, init) => (init.method === 'POST' ? Response.json({ id: '77' }) : Response.json({})),
+    shown: {},
+    discord: async () => Response.json({}),
     counts: null,
     sleep: () => void (box.counts = wake()),
     alarmAt: () => alarm,
     async ring() {
       box.at = Math.max(box.at, alarm)
       alarm = null
-      await box.counts.alarm()
+      const said = []
+      const log = console.error
+      console.error = text => said.push(text)
+      try {
+        await box.counts.alarm()
+      } finally {
+        console.error = log
+      }
+      return said
     },
     async play(v, last = null, from = '192.0.2.1') {
       const response = await box.counts.fetch(
@@ -49,7 +66,6 @@ function relay(env = { DISCORD_WEBHOOK: HOOK }) {
       )
       return { status: response.status, body: response.status === 200 ? await response.json() : null }
     },
-    text: () => box.sent.at(-1).body.embeds[0].description,
   }
   box.sleep()
   return box
@@ -74,78 +90,79 @@ test('a player counts once a day and plays while messages come', async () => {
   assert.deepEqual(first, { status: 200, body: { day: '2026-12-22' } })
   await box.play('2.2.0', null, '192.0.2.2')
   await box.play('2.2.1', '2026-12-21', '192.0.2.3')
-  await box.ring()
-  assert.equal(box.text(), "En jeu maintenant : **3**\nJoueurs aujourd'hui : **3**\n\n2.2.0 : 2 (67 %)\n2.2.1 : 1 (33 %)")
-  // Ten minutes later one of them still plays: nobody is counted twice.
+  assert.deepEqual(await box.ring(), [])
+  assert.deepEqual(box.shown, { 1: 'Playing now: 3', 2: 'Players today: 3', 3: '2.2.0: 67%', 4: 'Other versions: 33%' })
+  // Ten minutes later one of them still plays: nobody is counted twice, and only the name that changed is sent.
   box.at = START + 10 * 60_000
   await box.play('2.2.0', first.body.day)
+  box.sent.length = 0
   await box.ring()
-  assert.match(box.text(), /^En jeu maintenant : \*\*1\*\*\nJoueurs aujourd'hui : \*\*3\*\*/)
+  assert.deepEqual(box.shown, { 1: 'Playing now: 1', 2: 'Players today: 3', 3: '2.2.0: 67%', 4: 'Other versions: 33%' })
+  assert.equal(box.sent.length, 1)
+  assert.equal(box.sent[0].url, 'https://discord.com/api/v10/channels/100000000000000001')
+  assert.equal(box.sent[0].method, 'PATCH')
+  assert.equal(box.sent[0].headers.authorization, 'Bot secret-token')
+  assert.deepEqual(JSON.parse(box.sent[0].body), { name: 'Playing now: 1' })
 })
 
-test('the counts outlive the object, and its message is edited, never posted twice', async () => {
+test('the counts and the names outlive the object, which rests on 0', async () => {
   const box = relay()
   await box.play('2.2.0')
   await box.ring()
   box.sleep()
-  await box.ring()
-  assert.deepEqual(
-    box.sent.map(s => [s.method, s.url]),
-    [
-      ['POST', `${HOOK}?wait=true`],
-      ['PATCH', `${HOOK}/messages/77`],
-    ],
-  )
-  assert.match(box.text(), /En jeu maintenant : \*\*1\*\*/)
-  // The last word is 0, then the relay rests.
+  await box.play('2.2.0', '2026-12-22')
   while (box.alarmAt() !== null) await box.ring()
-  assert.match(box.text(), /En jeu maintenant : \*\*0\*\*/)
-  assert.ok(box.at - START <= 20 * 60_000)
+  assert.equal(box.shown[1], 'Playing now: 0')
+  assert.equal(box.shown[2], 'Players today: 1')
+  assert.ok(box.at - START <= 21 * 60_000)
   await box.play('2.2.0', '2026-12-22')
   assert.notEqual(box.alarmAt(), null)
 })
 
-test('a deleted message is posted again', async () => {
+test('a channel is renamed at most once in ten minutes', async () => {
   const box = relay()
-  await box.play('2.2.0')
-  await box.ring()
-  box.discord = async (_url, init) =>
-    init.method === 'PATCH' ? new Response(null, { status: 404 }) : Response.json({ id: '78' })
-  await box.ring()
-  box.discord = async () => Response.json({})
-  await box.ring()
-  assert.equal(box.sent.at(-1).url, `${HOOK}/messages/78`)
+  const at = []
+  box.discord = async url => (url.endsWith('1') && at.push(box.at), Response.json({}))
+  for (let minute = 0; minute < 120; minute++) {
+    box.at = START + minute * 60_000
+    for (let i = 0; i <= minute % 7; i++) await box.play('2.2.0', '2026-12-22', `192.0.2.${i}`)
+    if (box.alarmAt() <= box.at) await box.ring()
+  }
+  assert.ok(at.length > 5)
+  for (let i = 1; i < at.length; i++) assert.ok(at[i] - at[i - 1] >= 10 * 60_000)
 })
 
-test('Discord away or asking to wait does not stop the count', async () => {
+test('Discord away, refusing or asking to wait does not stop the count', async () => {
   const box = relay()
   await box.play('2.2.0')
   box.discord = async () => {
-    throw new TypeError(`no route to ${HOOK}`)
+    throw new TypeError('no route, Bot secret-token')
   }
-  const said = []
-  const log = console.error
-  console.error = text => said.push(text)
-  try {
-    await box.ring()
-  } finally {
-    console.error = log
-  }
-  assert.deepEqual(said, ['discord: TypeError'])
-  assert.equal(box.alarmAt(), box.at + 5 * 60_000)
+  assert.deepEqual(await box.ring(), ['discord: TypeError'])
+  assert.equal(box.alarmAt(), box.at + 10 * 60_000)
+  await box.play('2.2.0', '2026-12-22')
   box.discord = async () => Response.json({ retry_after: 900 }, { status: 429 })
-  await box.ring()
+  assert.deepEqual(await box.ring(), [])
   assert.equal(box.alarmAt(), box.at + 900_000)
+  await box.play('2.2.0', '2026-12-22')
+  box.discord = async url => (url.endsWith('1') ? new Response(null, { status: 403 }) : Response.json({}))
+  assert.deepEqual(await box.ring(), ['discord: 403 for PLAYING'])
+  assert.equal(box.shown[2], 'Players today: 1')
+  // The last 0 is said again until Discord takes it, then the relay rests.
+  box.discord = async () => new Response(null, { status: 500 })
+  for (let i = 0; i < 4; i++) await box.ring()
+  assert.equal(box.shown[1], undefined)
+  box.discord = async () => Response.json({})
+  await box.ring()
+  assert.equal(box.shown[1], 'Playing now: 0')
+  assert.equal(box.alarmAt(), null)
 })
 
-test('an address that is not a Discord webhook gets nothing', async () => {
-  for (const hook of [undefined, 'https://example.com/api/webhooks/1/a', 'https://discord.com.example/api/webhooks/1/a']) {
-    const box = relay({ DISCORD_WEBHOOK: hook })
+test('without a token, or with something else than a channel, nothing is sent', async () => {
+  for (const env of [{ ...ENV, DISCORD_BOT_TOKEN: undefined }, { DISCORD_BOT_TOKEN: 'x', CHANNEL_PLAYING: '../users/@me' }]) {
+    const box = relay(env)
     await box.play('2.2.0')
-    const log = console.error
-    console.error = () => {}
     await box.ring()
-    console.error = log
     assert.equal(box.sent.length, 0)
   }
 })
@@ -156,17 +173,20 @@ test('one address cannot flood, nor made-up versions fill the table', async () =
   assert.equal((await box.play('2.2.0')).status, 429)
   for (let i = 30; i < 60; i++) await box.play(`1.0.${i}`, null, '192.0.2.9')
   await box.ring()
-  assert.match(box.text(), /Joueurs aujourd'hui : \*\*40\*\*/)
-  assert.equal(box.text().split('\n').length, 9)
+  assert.equal(box.shown[2], 'Players today: 40')
   // The next window starts from nothing.
   box.at = START + 11 * 60_000
   assert.equal((await box.play('2.2.0')).status, 200)
 })
 
-test('the message holds plain counts and mentions nobody', () => {
-  const none = message({ playing: 0, versions: [] }, START)
-  assert.equal(none.embeds[0].description, "En jeu maintenant : **0**\nJoueurs aujourd'hui : **0**")
-  assert.deepEqual(none.allowed_mentions, { parse: [] })
+test('the names are plain counts', () => {
+  assert.deepEqual(names({ playing: 0, versions: [] }), { PLAYING: 'Playing now: 0', TODAY: 'Players today: 0' })
+  assert.deepEqual(names({ playing: 1234, versions: [{ version: '2.2.0', players: 5678 }] }), {
+    PLAYING: 'Playing now: 1,234',
+    TODAY: 'Players today: 5,678',
+    VERSION: '2.2.0: 100%',
+    OTHERS: 'Other versions: 0%',
+  })
 })
 
 test('the door takes one path, one method and small bodies', async () => {

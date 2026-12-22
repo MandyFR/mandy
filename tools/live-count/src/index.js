@@ -1,4 +1,4 @@
-// Counts how many people play Mandy, by version, and keeps one Discord message up to date with it.
+// Counts how many people play Mandy, by version, and writes it in the names of a few Discord channels.
 //
 // The launcher sends `{"v": "2.2.0", "last": "2026-12-21"}` when a game starts and every ten minutes while it runs:
 // its version, and the last day this relay counted it under (left out the first time). The answer is the day it is
@@ -14,15 +14,16 @@ export const EVERY = 10
 /** Messages one address may send in that time (a household, a school), and all of them together. */
 const PER_ADDRESS = 30
 const PER_WINDOW = 20_000
-/** How often Discord's message is written again while somebody plays. */
-const REFRESH_MS = 5 * 60_000
+/** How often the names are written again while somebody plays: Discord takes two new names in ten minutes a channel. */
+const REFRESH_MS = 10 * 60_000
 const FIRST_REFRESH_MS = 20_000
 const MAX_VERSIONS = 40
 const KEPT_DAYS = 400
 
 const VERSION = /^\d{1,2}\.\d{1,2}\.\d{1,3}$/
 const DAY = /^\d{4}-\d{2}-\d{2}$/
-const WEBHOOK = /^https:\/\/(?:\w+\.)?discord\.com\/api\/webhooks\/\d+\/[\w-]+$/
+const CHANNEL = /^\d{17,20}$/
+const DISCORD = 'https://discord.com/api/v10/channels/'
 
 const answer = (status, body) =>
   new Response(body === undefined ? null : JSON.stringify(body), {
@@ -142,60 +143,62 @@ export class Counts {
     this.sql.exec('DELETE FROM minutes WHERE minute <= ?', Math.floor(at / 60_000) - EVERY)
     this.sql.exec('DELETE FROM days WHERE day < ?', dayOf(at - KEPT_DAYS * 86_400_000, this.zone))
     let wait = REFRESH_MS
+    let shown = false
     try {
-      wait = Math.max(wait, await this.show(message(numbers, at)))
+      const left = await this.show(names(numbers))
+      wait = Math.max(wait, left.wait)
+      shown = left.shown
     } catch (error) {
-      // Discord away: the next round says it again. The address of the webhook is a secret: only the kind is logged.
+      // Discord away: the next round says it again. Only the kind is logged, never what was sent with the token.
       console.error(`discord: ${error?.name ?? 'error'}`)
     }
-    // With nobody left the message says 0 and rests until the next game.
-    if (numbers.playing > 0) await this.storage.setAlarm(at + wait)
+    // With nobody left the name says 0 and rests until the next game.
+    if (numbers.playing > 0 || !shown) await this.storage.setAlarm(at + wait)
   }
 
-  /** Writes our message again, or posts it when there is none. How long Discord asks to wait, in milliseconds. */
-  async show(body) {
-    const webhook = this.env.DISCORD_WEBHOOK ?? ''
-    if (!WEBHOOK.test(webhook)) throw new TypeError('DISCORD_WEBHOOK is not a Discord webhook')
-    const init = method => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    const id = this.kept('message')
-    if (id) {
-      const edited = await this.send(`${webhook}/messages/${id}`, init('PATCH'))
-      if (edited.status !== 404) return waitOf(edited)
-      // Somebody deleted it.
+  /** Gives the channels their names, the ones that changed. Whether all took theirs, and how long Discord asks to wait. */
+  async show(wanted) {
+    const token = this.env.DISCORD_BOT_TOKEN
+    if (!token) throw new TypeError('no DISCORD_BOT_TOKEN')
+    let shown = true
+    for (const [what, name] of Object.entries(wanted)) {
+      const channel = this.env[`CHANNEL_${what}`] ?? ''
+      if (!CHANNEL.test(channel) || this.kept(`name ${channel}`) === name) continue
+      const response = await this.send(DISCORD + channel, {
+        method: 'PATCH',
+        headers: { authorization: `Bot ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+      })
+      if (response.status === 429) return { shown: false, wait: await waitOf(response) }
+      if (response.ok) {
+        this.keep(`name ${channel}`, name)
+      } else {
+        shown = false
+        console.error(`discord: ${response.status} for ${what}`)
+      }
     }
-    const posted = await this.send(`${webhook}?wait=true`, init('POST'))
-    if (posted.ok) this.keep('message', (await posted.json()).id)
-    return waitOf(posted)
+    return { shown, wait: 0 }
   }
 }
 
+/** What a 429 asks for, in milliseconds. */
 async function waitOf(response) {
-  if (response.status !== 429) return 0
   const { retry_after: seconds } = await response.json().catch(() => ({}))
   return Math.min(Number(seconds) || 60, 3600) * 1000
 }
 
-const number = n => new Intl.NumberFormat('fr-FR').format(n)
+const number = n => new Intl.NumberFormat('en-US').format(n)
 
-/** What Discord shows. */
-export function message({ playing, versions }, at) {
+/** The name of each channel: `CHANNEL_PLAYING` and so on hold which one it is. */
+export function names({ playing, versions }) {
   const today = versions.reduce((sum, v) => sum + v.players, 0)
-  const lines = [`En jeu maintenant : **${number(playing)}**`, `Joueurs aujourd'hui : **${number(today)}**`]
-  const share = (name, n) => `${name} : ${number(n)} (${Math.round((100 * n) / today)} %)`
-  const named = versions.slice(0, 5).map(v => share(v.version, v.players))
-  const others = versions.slice(5).reduce((sum, v) => sum + v.players, 0)
-  if (others > 0) named.push(share('Autres versions', others))
-  if (named.length > 0) lines.push('', ...named)
-  return {
-    embeds: [
-      {
-        title: 'Mandy en direct',
-        description: lines.join('\n'),
-        color: 0xf9488c,
-        footer: { text: 'À partir de la 2.2.0' },
-        timestamp: new Date(at).toISOString(),
-      },
-    ],
-    allowed_mentions: { parse: [] },
+  const said = { PLAYING: `Playing now: ${number(playing)}`, TODAY: `Players today: ${number(today)}` }
+  // (Nobody yet today: yesterday's versions stay.)
+  if (today > 0) {
+    const [first] = versions
+    const share = Math.round((100 * first.players) / today)
+    said.VERSION = `${first.version}: ${share}%`
+    said.OTHERS = `Other versions: ${100 - share}%`
   }
+  return said
 }
