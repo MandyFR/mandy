@@ -12157,6 +12157,12 @@ impl<'a> Lower<'a> {
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && whole.is_some();
+        // amd-only: begin
+        // (on an AMD host each lane's own from the start, `super::amd::SPLIT_JOINS`)
+        if super::amd::SPLIT_JOINS.on() {
+            return Ok(true);
+        }
+        // amd-only: end
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
         }

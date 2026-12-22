@@ -101,17 +101,25 @@ pub struct AmdForm {
     name: &'static str,
     /// Off by default on an RX 6000 card ([`host_rdna2`]) too, where it was not run.
     not_rdna2: bool,
+    /// Off by default under Wine or Proton ([`super::hpairs::wine`]) too: a form around a fault
+    /// of AMD's own compiler, which does not run there.
+    not_wine: bool,
     asked: OnceLock<Option<bool>>,
 }
 
 impl AmdForm {
     pub const fn new(name: &'static str) -> Self {
-        AmdForm { name, not_rdna2: false, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: false, not_wine: false, asked: OnceLock::new() }
     }
 
     /// A form on by default on AMD cards but RX 6000 ones.
     pub const fn beside_rdna2(name: &'static str) -> Self {
-        AmdForm { name, not_rdna2: true, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: true, not_wine: false, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on AMD cards under Windows.
+    pub const fn on_windows(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: true, asked: OnceLock::new() }
     }
 
     /// The switch's name.
@@ -126,7 +134,13 @@ impl AmdForm {
 
     /// Whether the form is on for this host.
     pub fn on(&self) -> bool {
-        form_on(self.asked(), default_on(host_amd(), host_rdna2(), self.not_rdna2))
+        form_on(self.asked(), self.default_on(host_amd(), host_rdna2(), super::hpairs::wine()))
+    }
+
+    /// The form's default on a host that is AMD's (`amd`), an RX 6000 card or not (`rdna2`), under
+    /// Wine or not.
+    fn default_on(&self, amd: bool, rdna2: bool, wine: bool) -> bool {
+        default_on(amd, rdna2, self.not_rdna2) && !(self.not_wine && wine)
     }
 }
 
@@ -197,6 +211,19 @@ pub static NO_LIVE_QUADS: AmdForm = AmdForm::new("LEONIDA_NO_LIVE_QUADS");
 /// theirs: thin stepped outlines above tree tops). A program that does not translate so
 /// leaves at the kill. On by default on AMD cards but RX 6000 ones, where it was not run.
 pub static KILLS_GO_ON: AmdForm = AmdForm::beside_rdna2("LEONIDA_KILLS_GO_ON");
+
+/// `LEONIDA_SPLIT_JOINS`: in a compute program, a descriptor joined where lanes that took a
+/// branch of their own meet again is each lane's own, a non-uniform handle
+/// (`lower.rs` `Lower::split_join`), from the start: the branch is not taken by the whole wave
+/// instead. AMD's compiler crashed on that wider form, and RX 7000 and RX 9000 cards lost the
+/// device on the way into the world, two other ports found. Each lane's own is what a console
+/// program of 64 lanes gets on a host of 32-lane waves, every NVIDIA card's.
+///
+/// A lane that passed the branch by keeps the descriptor it had, where the console's SGPRs hold
+/// the wave's one. In every program of the title this changes the two are the same descriptor:
+/// each way loads it from one place, or all the lanes that meet went the same way.
+// Adapted: see docs/credits.md.
+pub static SPLIT_JOINS: AmdForm = AmdForm::on_windows("LEONIDA_SPLIT_JOINS");
 
 /// `LEONIDA_HEAP_INDICES_APART`: the clean-up passes keep the index of a heap handle marked
 /// non-uniform and an equal index of one that is not as two values
@@ -297,13 +324,14 @@ pub static HEAP_KINDS: AmdForm = AmdForm::new("LEONIDA_HEAP_KINDS");
 pub static OWN_FLOATS: AmdForm = AmdForm::new("LEONIDA_OWN_FLOATS");
 
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 15] = [
+static FORMS: [&AmdForm; 16] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
     &WAVE32_RETRY,
     &NO_LIVE_QUADS,
     &KILLS_GO_ON,
+    &SPLIT_JOINS,
     &HEAP_INDICES_APART,
     &HELPER_HANDLES,
     &DWORD_COMPARES,
@@ -477,6 +505,16 @@ mod tests {
         assert!(!first_lane_index(true, true, false, false, true));
         assert!(!first_lane_index(true, false, true, false, true));
         assert!(!first_lane_index(true, false, false, true, true));
+    }
+
+    #[test]
+    fn the_split_joins_are_the_default_on_amd_cards_under_windows_alone() {
+        for rdna2 in [false, true] {
+            assert!(SPLIT_JOINS.default_on(true, rdna2, false));
+            assert!(!SPLIT_JOINS.default_on(true, rdna2, true), "Wine or Proton");
+            assert!(!SPLIT_JOINS.default_on(false, rdna2, false), "an NVIDIA or Intel card");
+            assert!(HEAP_KINDS.default_on(true, rdna2, true), "the other forms as before");
+        }
     }
 
     #[test]
