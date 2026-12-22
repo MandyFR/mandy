@@ -2089,10 +2089,27 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// Says what a save cost the title's thread that asked for it, past half a
+/// frame at 60 a second: the writes, each flushed to the disk, are made on
+/// that thread, and whether it is one a frame waits for is not known.
+fn took(container: &str, spent: std::time::Duration) {
+    if spent >= std::time::Duration::from_millis(8) {
+        tracing::info!(
+            container,
+            ms = format_args!("{:.1}", spent.as_secs_f64() * 1e3),
+            // SAFETY: no arguments; cannot fail.
+            thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            "game save: written on the title's thread that asked for it"
+        );
+    }
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let update = get(update);
+    let began = std::time::Instant::now();
     let hr = update.map_or_else(|| bad_argument("submit", ""), Update::submit);
     let name = update.map_or("", |u| u.name.as_str());
+    took(name, began.elapsed());
     started("submit", name, xasync::finished(block, (&raw const SUBMIT).cast(), hr))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
