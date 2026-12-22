@@ -2069,13 +2069,17 @@ fn every_style_of_the_speedometer_shows_all_there_is_inside_the_picture() {
     }
 }
 
-/// Paints each style to a PNG in the folder `LEONIDA_DASH_PNG` names, with the system's fonts:
+/// Paints each style to a PNG in the folder `LEONIDA_DASH_PNG` names, with the system's fonts, in the language of
+/// `LEONIDA_LANGUAGE` (French without):
 /// `cargo test -p leonida-lua previews_of_the_speedometer -- --ignored`.
 #[test]
 #[ignore = "writes pictures"]
 fn previews_of_the_speedometer() {
     let Some(folder) = std::env::var_os("LEONIDA_DASH_PNG").map(std::path::PathBuf::from) else { return };
-    leonida_menu::i18n::set_host_language(|| "fr");
+    leonida_menu::i18n::set_host_language(|| {
+        static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TAG.get_or_init(|| std::env::var("LEONIDA_LANGUAGE").unwrap_or_else(|_| "fr".into()))
+    });
     let lamps = "headlights = true, auto = true, left = true";
     let states = [
         ("arret", "kmh = 0, gear = -1, rpm = 800, engine = true, headlights = true".to_owned()),
@@ -2105,6 +2109,50 @@ fn previews_of_the_speedometer() {
             std::fs::write(folder.join(format!("{style:02}-{name}.png")), png).unwrap();
         }
     }
+}
+
+/// The speedometer's page of the F4 menu in each language, at the cursor's place given, to PNGs in the folder
+/// `LEONIDA_DASH_PNG` names: `cargo test -p leonida-lua previews_of_its_page -- --ignored`.
+#[test]
+#[ignore = "writes pictures"]
+fn previews_of_its_page() {
+    use leonida_menu::model::Input;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const TAGS: [&str; 11] = ["fr", "en", "es", "pt-BR", "de", "it", "pl", "tr", "ru", "zh-CN", "zh-TW"];
+    static TAG: AtomicUsize = AtomicUsize::new(0);
+    let Some(folder) = std::env::var_os("LEONIDA_DASH_PNG").map(std::path::PathBuf::from) else { return };
+    let _one = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    leonida_menu::i18n::set_host_language(|| TAGS[TAG.load(Ordering::Relaxed)]);
+    leonida_menu::knobs::provide_game(leonida_menu::knobs::GameHook {
+        available: |_| Some(Ok(())),
+        value: |_| None,
+        apply: |_, _| Some(Ok(None)),
+    });
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_built_in(None);
+    leonida_menu::mods::enable();
+    leonida_menu::mods::set_pages(fake.pages.borrow().last().unwrap().clone());
+    leonida_menu::mods::set_value(1, 0, MenuValue::Bool(true));
+    let all = leonida_menu::tree::pages_with_mods();
+    let vehicles = all[0].items.iter().position(|i| i.id == "go.vehicle").unwrap();
+    let page = all.iter().find(|p| p.title == "Vehicles").unwrap();
+    let dash = page.items.iter().position(|i| i.label == "Speedometer").unwrap();
+    for (n, tag) in TAGS.iter().enumerate() {
+        TAG.store(n, Ordering::Relaxed);
+        for (row, style) in [(1, 0), (1, 9), (4, 9)] {
+            leonida_menu::mods::set_value(1, 1, MenuValue::Index(style));
+            let mut inputs = vec![Input::Down; vehicles];
+            inputs.push(Input::Select);
+            inputs.extend(vec![Input::Down; dash]);
+            inputs.push(Input::Select);
+            inputs.extend(vec![Input::Down; row]);
+            let l = leonida_menu::preview(&inputs, 2.0);
+            let png = leonida_menu::png::encode(l.width, l.height, 4, l.width as usize * 4, &l.over([24, 26, 32, 255]));
+            std::fs::write(folder.join(format!("page-{tag}-{row}-{style}.png")), png).unwrap();
+        }
+    }
+    leonida_menu::mods::set_pages(Vec::new());
 }
 
 /// Plays the player's changes (item, value) on the mod's page.

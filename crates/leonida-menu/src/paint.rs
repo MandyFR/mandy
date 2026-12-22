@@ -678,6 +678,32 @@ mod tests {
         }
     }
 
+    /// The page of the speedometer, a mod of the executable's own, in the words of its script.
+    #[cfg(windows)]
+    fn speedometer() -> crate::model::Page {
+        use crate::model::{Item, Kind, Page};
+        let script = include_str!("../../../mods/speedometer/main.lua");
+        let styles = script.split_once("local STYLES = {").and_then(|(_, rest)| rest.split_once("\n}")).expect("the styles").0;
+        let names: Vec<&str> = styles.split("{ \"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+        assert_eq!(names.len(), 10, "{names:?}");
+        let size = Kind::Number { min: 60.0, max: 160.0, step: 10.0, decimals: 0, suffix: " %" };
+        let items = [
+            ("Speedometer", "A dash with the speed, the gear and the revs, shown only while you are in a vehicle.", Kind::Toggle),
+            ("Style", "What the dash looks like.", Kind::Choice(names.leak())),
+            ("Unit", "Kilometres or miles an hour.", Kind::Choice(&["km/h", "mph"])),
+            ("Position", "Where the dash sits on the screen.", Kind::Choice(&["Bottom right", "Bottom centre", "Right, middle"])),
+            ("Size", "How big the dash is.", size),
+        ];
+        let said = |text: &str| assert!(script.contains(&format!("\"{text}\"")), "{text}");
+        for (label, help, kind) in &items {
+            [*label, *help].into_iter().for_each(said);
+            if let Kind::Choice(options) = kind {
+                options.iter().for_each(|o| said(o));
+            }
+        }
+        Page { title: "Speedometer", items: items.into_iter().map(|(label, help, kind)| Item::new("mod.0.0", label, help, kind)).collect() }
+    }
+
     /// Every text of the menu in every language, with the letters it is shown with: none is cut, no help is longer than
     /// its card, no letter is missing.
     #[cfg(windows)]
@@ -698,7 +724,8 @@ mod tests {
         let source = Letters(crate::embedded::Embedded::new(crate::gdi::GdiSmooth));
         let check = &|tag: &'static str| {
             let (mut cut, mut long) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-            let pages = crate::tree::pages();
+            let mut pages = crate::tree::pages();
+            pages.push(speedometer());
             let mut texts: Vec<String> = HINTS.iter().map(|t| tr_in(tag, t)).collect();
             for page in &pages {
                 texts.push(tr_in(tag, page.title));

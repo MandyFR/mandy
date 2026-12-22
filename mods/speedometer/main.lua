@@ -41,6 +41,7 @@ local function set(name, value)
   settings[name] = value
   keep(name, value)
 end
+for name in pairs(settings) do if DEMO and DEMO[name] ~= nil then settings[name] = DEMO[name] end end
 
 local me, vehicle, heading, speed_ms, engine
 local asked = {}
@@ -759,14 +760,13 @@ local function dash()
 end
 
 leonida.on("frame", function()
+  local now = leonida.time()
+  answers()
+  if not settings.on and alpha <= 0 then return end  -- off: the title is asked nothing, nothing is drawn
   if DEMO then
-    for name in pairs(settings) do if DEMO[name] ~= nil then settings[name] = DEMO[name] end end
     kmh, gear, rpm, engine, real, alpha = DEMO.kmh, DEMO.gear, DEMO.rpm, DEMO.engine, DEMO, 1
     return dash()
   end
-  local now = leonida.time()
-  answers()
-  if not settings.on and alpha <= 0 then return end  -- off: the title is asked nothing
   if now - polled >= POLL then
     polled = now
     ask()
