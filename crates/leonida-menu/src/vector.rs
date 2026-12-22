@@ -17,8 +17,9 @@ pub const MAX_POINTS: usize = 8192;
 /// The most pixels (of a 1080-line picture) a shape is blurred over.
 pub const MAX_BLUR: f32 = 64.0;
 /// The pixels looked at for one picture's shapes at most, some tenths of a second's work: the shapes past it are not
-/// painted. A whole dash looks at a small part of it. (Less in this crate's tests, for their time.)
-pub(crate) const MOST_WORK: u64 = if cfg!(test) { 24 << 20 } else { 256 << 20 };
+/// painted. Room for a shape blurred over all of a 4K picture; a whole dash looks at a small part of it. (Less in this
+/// crate's tests, for their time.)
+pub(crate) const MOST_WORK: u64 = if cfg!(test) { 24 << 20 } else { 96 << 20 };
 /// Coordinates are kept within this.
 const FAR: f32 = 1e5;
 
@@ -120,7 +121,10 @@ impl Shade {
         };
         let t = match *along {
             Along::Linear { from, by } => (x - from.0) * by.0 + (y - from.1) * by.1,
-            Along::Radial { centre, inner, over } => ((x - centre.0).hypot(y - centre.1) - inner) * over,
+            Along::Radial { centre, inner, over } => {
+                let (dx, dy) = (x - centre.0, y - centre.1);
+                ((dx * dx + dy * dy).sqrt() - inner) * over
+            }
             Along::Conic { centre, from } => {
                 (((y - centre.1).atan2(x - centre.0) - from) / std::f32::consts::TAU).rem_euclid(1.0)
             }
@@ -246,6 +250,10 @@ impl Shape {
                 let apart = !pen.round && self.lines.len() > 1;
                 for line in &self.lines {
                     let points = &line.points;
+                    // A line that goes nowhere is a dot under a round pen, and nothing under a square one.
+                    if !pen.round && points.iter().all(|p| *p == points[0]) {
+                        continue;
+                    }
                     for pair in points.windows(2) {
                         mask.stroke(place(pair[0]), place(pair[1]), half);
                     }
@@ -727,7 +735,7 @@ impl Reader<'_> {
         format!("the path wants {wanted} at character {}", self.at + 1)
     }
 
-    /// A number: as in SVG, `1.5.5` is two and `1-2` too.
+    /// A number: as in SVG, `1.5.5` is two and `1-2` too, and `1e-05` is one (how Lua writes a small one).
     fn number(&mut self) -> Result<f32, String> {
         self.skip();
         let start = self.at;
@@ -740,6 +748,14 @@ impl Reader<'_> {
                 _ => break,
             }
             self.at += 1;
+        }
+        // An exponent only with its figures: no letter of a path is an E.
+        if matches!(self.text.get(self.at), Some(b'e' | b'E')) && self.at > start {
+            let sign = usize::from(matches!(self.text.get(self.at + 1), Some(b'-' | b'+')));
+            let figures = self.text[self.at + 1..].iter().skip(sign).take_while(|b| b.is_ascii_digit()).count();
+            if figures > 0 {
+                self.at += 1 + sign + figures;
+            }
         }
         let number = std::str::from_utf8(&self.text[start..self.at]).ok().and_then(|t| t.parse().ok());
         number.ok_or_else(|| {
@@ -844,15 +860,19 @@ mod tests {
             let real = length * 20.0 * 4.0;
             assert!((area(&painted(&s, 50, 50, 1.0)) - real).abs() < real * 0.02, "{length}");
         }
-        // A dot: a line that goes nowhere.
-        let dot = painted(&shape("M10 10h0", Some(Pen { width: 8.0, round: true })), 20, 20, 1.0);
-        assert!((area(&dot) - PI * 16.0).abs() < 1.0);
+        // A line that goes nowhere: a dot, unless its ends are square; a place the pen is only taken to too.
+        for d in ["M10 10h0", "M10 10", "M10 10h0z"] {
+            let dot = painted(&shape(d, Some(Pen { width: 8.0, round: true })), 20, 20, 1.0);
+            assert!((area(&dot) - PI * 16.0).abs() < 1.0, "{d}");
+            assert_eq!(area(&painted(&shape(d, Some(Pen { width: 8.0, round: false })), 20, 20, 1.0)), 0.0, "{d}");
+        }
     }
 
     #[test]
     fn paths_are_read_as_svg_does() {
         // Relative and absolute, numbers run together, a letter for several.
         assert_eq!(path("M10.5.5l1-2 3 4")[0].points, [(10.5, 0.5), (11.5, -1.5), (14.5, 2.5)]);
+        assert_eq!(path("M1e1-2.5E-1l1e-05 1e+1")[0].points, [(10.0, -0.25), (10.00001, 9.75)]);
         assert_eq!(path("m1 1 2 0v3H0z"), [Line { points: vec![(1.0, 1.0), (3.0, 1.0), (3.0, 4.0), (0.0, 4.0)], closed: true }]);
         // After Z, from the closed line's start.
         let two = path("M5 5h2v2zl1 1");
@@ -862,7 +882,7 @@ mod tests {
         assert_eq!(*curve[0].points.last().unwrap(), (60.0, 0.0));
         assert!(curve[0].points.iter().any(|p| (p.1 - 7.5).abs() < 0.05), "the first curve's top");
         assert!(curve[0].points.iter().any(|p| (p.1 + 7.5).abs() < 0.2), "S goes on the other way");
-        for bad in ["10 10", "M1", "M1 1A2 2 0 0 0 3 3", "M1 1z4 4", "M1 1L2 x"] {
+        for bad in ["10 10", "M1", "M1 1A2 2 0 0 0 3 3", "M1 1z4 4", "M1 1L2 x", "M1 1e", "M1 e5"] {
             assert!(PathBuilder::default().read(bad).is_err(), "{bad}");
         }
         let long = format!("M0 0{}", "h1".repeat(MAX_POINTS));
