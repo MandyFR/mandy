@@ -418,25 +418,30 @@ pub(crate) fn frame() {
 }
 
 /// Whether a present ends the frame: not when a `frame_run_render_phases`
-/// started since the last present, whose end folds the frame (so a frame
-/// both paths see is folded once).
+/// started since the present before the last, whose end folds the frame (so a
+/// frame both paths see is folded once). Two presents, as the title presents
+/// on another thread than the one that runs the phases: the present of a frame
+/// often comes when the next one's phases have begun, two then fall between
+/// two starts, and one frame in eight was counted twice (every figure of the
+/// line an eighth too low).
 pub(crate) struct FrameEnd {
-    run_since_present: std::sync::atomic::AtomicBool,
+    /// The presents to come that fold nothing.
+    after_run: std::sync::atomic::AtomicU32,
 }
 
 impl FrameEnd {
     pub(crate) const fn new() -> Self {
-        Self { run_since_present: std::sync::atomic::AtomicBool::new(false) }
+        Self { after_run: std::sync::atomic::AtomicU32::new(0) }
     }
 
     /// At the start of `frame_run_render_phases`.
     pub(crate) fn run_started(&self) {
-        self.run_since_present.store(true, Ordering::Relaxed);
+        self.after_run.store(2, Ordering::Relaxed);
     }
 
     /// At a present: whether it folds the frame.
     pub(crate) fn present_folds(&self) -> bool {
-        !self.run_since_present.swap(false, Ordering::Relaxed)
+        self.after_run.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
     }
 }
 
@@ -647,13 +652,17 @@ mod tests {
         assert_eq!(folds_of("rprprp"), 3);
         // A present while the run is under way does not fold it a second time.
         assert_eq!(folds_of("spe"), 1);
+        // Presents that come late, two between two starts.
+        assert_eq!(folds_of("rspperrpp"), 4);
+        assert_eq!(folds_of("sepsesppeseppsepp"), 5);
     }
 
     #[test]
     fn presents_alone_count_frames() {
         assert_eq!(folds_of("ppp"), 3);
-        // Loading ran the phases, then the title stopped calling them.
-        assert_eq!(folds_of("rprpppp"), 5);
+        // Loading ran the phases, then the title stopped calling them: from
+        // the second present without.
+        assert_eq!(folds_of("rprpppp"), 4);
     }
 
     #[test]

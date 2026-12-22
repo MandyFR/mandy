@@ -138,8 +138,12 @@ pub(crate) fn count(what: Count, n: u32) {
 
 /// Phases counted apart (as `phasestats`).
 const PHASES: usize = 256;
-/// Phases the line gives, the longest first.
+/// Phases the line gives, the longest first, and those behind them that take
+/// [`SAID_MS`] a frame, up to [`SAID_MOST`]: the short ones that the title
+/// records alone, before and behind the others, are as long for the frame.
 const SAID: usize = 8;
+const SAID_MS: f64 = 1.5;
+const SAID_MOST: usize = 20;
 
 /// Set at the first job with the counters on.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -401,6 +405,12 @@ pub(crate) fn text(sums: &[Sum], frames: u64, per_ms: f64) -> String {
     s
 }
 
+/// How many of `sums`, the longest first, the line gives.
+fn said(sums: &[Sum], frames: u64, per_ms: f64) -> usize {
+    let long = SAID_MS * per_ms * frames as f64;
+    sums.iter().take_while(|s| s.wall as f64 >= long).count().max(SAID)
+}
+
 /// Time stamp ticks to the millisecond, measured since the first call.
 fn per_ms() -> f64 {
     static START: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
@@ -444,7 +454,7 @@ pub(crate) fn report(frames: u64) {
         })
         .collect();
     sums.sort_by_key(|s| std::cmp::Reverse(s.wall));
-    sums.truncate(SAID);
+    sums.truncate(SAID_MOST);
     for (l, at) in LONGEST.iter().zip(0..) {
         l.store(
             sums.get(at).map_or(u32::MAX, |s| s.id as u32),
@@ -452,7 +462,9 @@ pub(crate) fn report(frames: u64) {
         );
     }
     if frames != 0 && !sums.is_empty() {
-        tracing::info!("{}", text(&sums, frames, per_ms()));
+        let per_ms = per_ms();
+        sums.truncate(said(&sums, frames, per_ms));
+        tracing::info!("{}", text(&sums, frames, per_ms));
     }
 }
 
@@ -549,6 +561,17 @@ mod tests {
             "phase work per frame (ms x times): [1] 20.00 ms, off the processor 5.00; draw 15.00 x4, title 5.00 \
              (tables made: entries 15, same table bound again 2)"
         );
+    }
+
+    #[test]
+    fn the_line_has_the_long_ones_and_eight_at_least() {
+        let sums = |walls: &[u64]| walls.iter().map(|&wall| Sum { wall, ..Sum::default() }).collect::<Vec<_>>();
+        // 100 ticks a millisecond, 10 frames: 1,500 ticks are 1.5 ms a frame.
+        assert_eq!(said(&sums(&[9_000; 3]), 10, 100.0), 8, "the line cuts nothing it has not");
+        assert_eq!(said(&sums(&[1_499; 12]), 10, 100.0), 8);
+        let mut long = vec![1_500; 11];
+        long.push(1_499);
+        assert_eq!(said(&sums(&long), 10, 100.0), 11);
     }
 
     #[test]
