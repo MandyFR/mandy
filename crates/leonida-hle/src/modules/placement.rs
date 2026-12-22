@@ -944,6 +944,50 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Whether the title's calls that turn the host's wake boost off are answered
+/// and not passed on (`LEONIDA_PRIORITY_BOOST=1`, read once; off by default).
+/// The title turns the boost off for its whole process at its start, the
+/// layer's threads with it: a thread woken from a wait (a fence, an event)
+/// then waits for its turn at its base priority, where any other Windows
+/// program's runs at once. A call that asks the boost on is always passed on.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn boost_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_PRIORITY_BOOST"))
+}
+
+/// Whether a title call that asks `disable` is answered and not passed on
+/// with the switch at `kept`; the first few calls are said.
+fn boost_call(what: &str, disable: i32, kept: bool) -> bool {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let answered = disable != 0 && kept;
+    if CALLS.fetch_add(1, Relaxed) < 4 {
+        tracing::info!(
+            what,
+            disable,
+            answered,
+            "thread placement: the title's ask about the wake boost (LEONIDA_PRIORITY_BOOST=1 keeps the boost)"
+        );
+    }
+    answered
+}
+
+/// The title's `SetProcessPriorityBoost` ([`boost_kept`]).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    if boost_call("process", disable, boost_kept()) {
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
+/// The title's `SetThreadPriorityBoost` ([`boost_kept`]).
+pub extern "system" fn SetThreadPriorityBoost(thread: *mut c_void, disable: i32) -> i32 {
+    if boost_call("thread", disable, boost_kept()) {
+        return 1;
+    }
+    host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(thread, disable)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -953,7 +997,13 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+            hle_export!(SetThreadPriorityBoost),
+        ],
     }
 }
 
@@ -965,6 +1015,24 @@ mod tests {
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    /// Only an ask to turn the boost off is answered, and only with the switch on; the calls
+    /// reach the host otherwise (here a thread's own, put back after).
+    #[test]
+    fn the_wake_boost_is_kept_only_when_asked() {
+        use super::{SetThreadPriorityBoost, boost_call, boost_kept, current_thread, host};
+        assert!(boost_call("test", 1, true));
+        assert!(!boost_call("test", 0, true), "an ask to turn it on goes through");
+        assert!(!boost_call("test", 1, false) && !boost_call("test", 0, false));
+        let get = host!("kernel32.dll", "GetThreadPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+        let mut off = -1;
+        assert_eq!(SetThreadPriorityBoost(current_thread(), 1), 1);
+        assert_ne!(get(current_thread(), &mut off), 0);
+        assert_eq!(off != 0, !boost_kept(), "off by default: the title's ask is the thread's state");
+        assert_eq!(SetThreadPriorityBoost(current_thread(), 0), 1);
+        assert_ne!(get(current_thread(), &mut off), 0);
+        assert_eq!(off, 0);
+    }
 
     /// Only `GenuineIntel` with CPUID's hybrid bit and cores of two classes
     /// or more: an AMD processor, or an Intel one of one kind, changes nothing.
