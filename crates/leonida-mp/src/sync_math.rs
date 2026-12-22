@@ -268,6 +268,7 @@ impl AdaptiveJitterEstimator {
 pub struct SenderClockMapper {
     initialized: bool,
     offset_ms: i32,
+    last_transit_ms: i32,
     last_sender_ms: u32,
 }
 
@@ -277,6 +278,7 @@ impl SenderClockMapper {
         Self {
             initialized: false,
             offset_ms: 0,
+            last_transit_ms: 0,
             last_sender_ms: 0,
         }
     }
@@ -286,6 +288,7 @@ impl SenderClockMapper {
     pub fn reset(&mut self) {
         self.initialized = false;
         self.offset_ms = 0;
+        self.last_transit_ms = 0;
         self.last_sender_ms = 0;
     }
 
@@ -306,6 +309,7 @@ impl SenderClockMapper {
         let raw_offset = stamp_diff_ms(local_rx_ms, sender_tx_ms);
         if !self.initialized {
             self.offset_ms = raw_offset;
+            self.last_transit_ms = raw_offset;
             self.last_sender_ms = sender_tx_ms;
             self.initialized = true;
             return (local_rx_ms, 0.0);
@@ -314,6 +318,7 @@ impl SenderClockMapper {
         if delta.unsigned_abs() > 1500 {
             // Major clock jump, pause, or reconnect -> re-anchor cleanly.
             self.offset_ms = raw_offset;
+            self.last_transit_ms = raw_offset;
             self.last_sender_ms = sender_tx_ms;
             return (local_rx_ms, 0.0);
         }
@@ -322,7 +327,10 @@ impl SenderClockMapper {
             // Out-of-order or duplicate sender timestamp -> map without perturbing offset.
             return (sender_tx_ms.wrapping_add(self.offset_ms as u32), 0.0);
         }
-        let transit_delta_ms = (delta as f32).abs().min(500.0);
+        // Measure the change in transit time, not the distance from the clock
+        // baseline. A constant increase in latency is not persistent jitter.
+        let transit_delta_ms = (raw_offset.wrapping_sub(self.last_transit_ms) as f32).abs().min(500.0);
+        self.last_transit_ms = raw_offset;
         if delta < 0 {
             // Lower one-way latency observed -> pull offset down smoothly while staying strictly monotonic.
             let max_pull = (sender_dt - 1).max(0);
@@ -565,16 +573,14 @@ impl<const N: usize> SnapshotJitterBuffer<N> {
                 self.was_extrapolating = false;
                 self.extrap_recovery_offset = [0.0; 3];
                 raw_target
-            } else if target_delta < 0 && target_delta > -400 {
-                // Adaptive playout buffer expanded faster than wall-clock time:
-                // hold steady instead of jumping backward in time!
+            } else if wall_dt == 0 {
                 prev_target
-            } else if target_delta > wall_dt + 24 && target_delta < wall_dt + 400 {
-                // Adaptive playout buffer contracted: always advance at full wall-clock `wall_dt`
-                // plus bounded catch-up slew so low-FPS frames never slow down and contractions never lurch.
-                prev_target.wrapping_add((wall_dt + 24) as u32)
             } else {
-                raw_target
+                // Slew by at most 1/8 of a frame, in either direction. A fixed 24 ms
+                // catch-up step could more than double the speed of a car at 60 Hz.
+                let budget = (wall_dt / 8).max(1);
+                let advance = target_delta.clamp(wall_dt - budget, wall_dt + budget);
+                prev_target.wrapping_add(advance as u32)
             }
         } else {
             raw_target
@@ -591,7 +597,10 @@ impl<const N: usize> SnapshotJitterBuffer<N> {
         if self.was_extrapolating && !is_extrapolating {
             // `v4.2.8`: Smoothly decay any extrapolation overshoot over ~160 ms (tau = 55 ms)
             // instead of snapping backward in a single frame when the delayed snapshot arrives!
-            let delta = vec3_sub(self.last_output_pos, pose.pos);
+            // Compare poses at the same instant. Using the last frame's position
+            // as the target also cancels normal forward motion at every recovery.
+            let expected = vec3_add(self.last_output_pos, vec3_scale(pose.vel, wall_dt_ms.min(50.0) * 0.001));
+            let delta = vec3_sub(expected, pose.pos);
             let dlen = vec3_len(delta);
             if dlen.is_finite() && dlen <= 12.0 {
                 self.extrap_recovery_offset = delta;
@@ -1891,6 +1900,41 @@ mod tests {
 
         // Next tick with identical duplicate inputs within keepalive must emit None (0 wire traffic!).
         assert!(filter.filter_delta(&vehs, &peds, 12, 1100).is_none());
+    }
+
+    #[test]
+    fn constant_route_delay_is_not_continuous_jitter() {
+        let mut clock = SenderClockMapper::new();
+        clock.map_timestamp(1000, 1060);
+        assert_eq!(clock.map_timestamp_with_delta(1040, 1120).1, 20.0);
+        assert_eq!(clock.map_timestamp_with_delta(1080, 1160).1, 0.0);
+        clock.map_timestamp(1060, 1170);
+        assert_eq!(clock.map_timestamp_with_delta(1120, 1200).1, 0.0);
+    }
+
+    #[test]
+    fn moving_car_keeps_advancing_when_buffer_changes_between_60_and_120ms() {
+        let mut buffer = SnapshotJitterBuffer::<24>::with_tuning(80, 180);
+        let mut previous: Option<f32> = None;
+        for frame in 0..80u32 {
+            let time = 1000 + frame * 16;
+            // The sender clock has already been mapped to the receiver timeline.
+            if frame % 2 == 0 {
+                buffer.push(PoseSnapshot {
+                    stamp_ms: time,
+                    pos: [frame as f32 * 0.48, 0.0, 0.0],
+                    vel: [30.0, 0.0, 0.0],
+                    ..PoseSnapshot::default()
+                });
+            }
+            if frame < 12 { continue; }
+            let delay = if (20..48).contains(&frame) { 120 } else { 60 };
+            let x = buffer.sample_monotonic(time, delay).unwrap().pos[0];
+            if let Some(last) = previous {
+                assert!((0.40..0.56).contains(&(x - last)), "frame {frame}: {}", x - last);
+            }
+            previous = Some(x);
+        }
     }
 
     #[test]
