@@ -1698,7 +1698,31 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
+    title_transitions(list, &[(resource, subresource, before, after)]);
+}
+
+/// [`title_transition`] for each of `each` (title texture, subresource,
+/// state before, state after), the transitions of one barrier call of the
+/// title's, in one texture group: one host barrier call where one per
+/// transition made the card drain at each (`LEONIDA_BARRIER_GROUPS`,
+/// `crate::perf_flags::barrier_groups`). From another port (docs/credits.md).
+pub(crate) fn title_transitions(list: &HostList, each: &[(usize, u32, u32, u32)]) {
+    if each.is_empty() {
+        return;
+    }
+    let records: Vec<TextureRecord> = each
+        .iter()
+        .map(|&(resource, subresource, before, after)| transition_record(resource, subresource, before, after))
+        .collect();
+    let count = u32::try_from(records.len()).unwrap_or(u32::MAX);
+    let group = Group { kind: GROUP_TEXTURE, count, records: records.as_ptr().cast() };
+    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+}
+
+/// The texture barrier a legacy transition of the title's stands for
+/// ([`title_transition`]).
+fn transition_record(resource: usize, subresource: u32, before: u32, after: u32) -> TextureRecord {
+    TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
         layout: [state_layout(before), state_layout(after)],
@@ -1706,9 +1730,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         sub: [subresource, 0, 0, 0, 0, 0],
         flags: 0,
         _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
 }
 
 /// The global barrier that goes beside the legacy UAV barrier standing for a
