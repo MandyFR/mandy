@@ -37879,9 +37879,18 @@ fn request_coop_peer_vehicle_spawn(
                 .any(|&(pid, vm, _, _)| pid == peer_id && vm == veh_model_hash64);
             let bucket_count = pins
                 .iter()
-                .filter(|&&(pid, _, _, _)| coop_is_world_sync_spawn_key(pid) == is_world_sync)
+                // Leonida: what the players make appear does not take the place of their own vehicles.
+                .filter(|&&(pid, _, _, _)| {
+                    coop_is_world_sync_spawn_key(pid) == is_world_sync && is_copy_key(pid) == is_copy_key(peer_id)
+                })
                 .count();
-            let bucket_limit = if is_world_sync { 16 } else { 8 };
+            let bucket_limit = if is_world_sync {
+                16
+            } else if is_copy_key(peer_id) {
+                4
+            } else {
+                8
+            };
             if !already_pinned && bucket_count < bucket_limit {
                 let mut tok = 0u32;
                 let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
@@ -43941,7 +43950,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         let mut stale_veh_pids: Vec<u64> = Vec::new();
         if let Ok(pins) = COOP_VEH_PINS.try_lock() {
             for &(pid, _, _, req_t) in pins.iter() {
-                if !coop_is_world_sync_spawn_key(pid) {
+                if is_copy_key(pid) {
+                    // Leonida: of what another player made appear: kept as long as it is wanted, or its model never comes.
+                    if tick.saturating_sub(req_t) >= 480 || !copy_is_wanted(pid) {
+                        stale_veh_pids.push(pid);
+                    }
+                } else if !coop_is_world_sync_spawn_key(pid) {
                     if !actions
                         .peers
                         .iter()

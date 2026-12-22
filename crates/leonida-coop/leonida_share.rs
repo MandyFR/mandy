@@ -189,6 +189,10 @@ impl World for Title<'_> {
         }
     }
 
+    fn not_wanted(&mut self, uid: u32) {
+        person_not_wanted(uid);
+    }
+
     fn put(&mut self, _kind: ThingKind, entity: u64, thing: &Thing) {
         let [heading, pitch, roll] = thing.turn;
         let (right, fwd, _) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
@@ -214,6 +218,11 @@ impl World for Title<'_> {
 /// Whether an asked creation that has ended is a copy's.
 fn is_copy_key(key: u64) -> bool {
     key & (COPY_KEY | COOP_WS_TAG_BIT) == COPY_KEY
+}
+
+/// Whether the copy asked for as `key` is still to be made.
+fn copy_is_wanted(key: u64) -> bool {
+    crate::share::with(|s| s.theirs.asked(coop_spawn_key_id32(key)).is_some())
 }
 
 /// The title made the vehicle asked for as `key`: ready to be used, in its maker's colours. False when nobody wants it

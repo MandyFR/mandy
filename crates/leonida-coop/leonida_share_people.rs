@@ -45,12 +45,17 @@ fn make_person(title: &Title<'_>, uid: u32, thing: &Thing) -> Make {
         rank: crate::creation::Rank::Passerby,
     };
     match crate::creation::poll(order) {
-        crate::creation::Poll::Pending => Make::NotYet,
+        crate::creation::Poll::Pending => Make::InLine,
         crate::creation::Poll::Ready { entity, .. } => {
             lockdown_coop_proxy_ped_ai(title.base, title.rvas, entity);
             Make::Made(entity)
         }
     }
+}
+
+/// Nobody wants the person asked for as `uid` any more: not made, or taken away if they were.
+fn person_not_wanted(uid: u32) {
+    crate::creation::cancel(COPY_KEY | u64::from(uid));
 }
 
 /// One walks on as its maker's does; `ago`: how long since they said so, in seconds.
