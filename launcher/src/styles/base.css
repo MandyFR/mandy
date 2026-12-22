@@ -92,6 +92,17 @@ input:focus-visible {
   }
 }
 
+/* A window over the interface, and what scrolls in it. */
+[role='dialog']::-webkit-scrollbar,
+[role='dialog'] ::-webkit-scrollbar {
+  width: 8px;
+}
+[role='dialog']::-webkit-scrollbar-thumb,
+[role='dialog'] ::-webkit-scrollbar-thumb {
+  background: var(--ui-scroll-thumb);
+  border-radius: var(--r-bar);
+}
+
 @keyframes loop-blink {
   50% {
     opacity: 0.35;

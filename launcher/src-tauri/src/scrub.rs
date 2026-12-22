@@ -406,8 +406,9 @@ fn addresses(line: &str) -> String {
 fn game_content(line: &str) -> bool {
     static CONTENT: LazyLock<[Regex; 4]> = LazyLock::new(|| {
         [
-            // The memory a crash prints (crates/leonida-loader/src/crash.rs).
-            compiled(r"^\s*(?:code (?:[0-9a-f]{2}\b)|stack rsp|r\w{1,2} -> )|thread-local block at"),
+            // The memory a crash prints (crates/leonida-loader/src/crash.rs). The launcher's log says before each line
+            // where it comes from (`[stderr] `).
+            compiled(r"^(?:\[\w+\])?\s*(?:code (?:[0-9a-f]{2}\b)|stack rsp|r\w{1,2} -> )|thread-local block at"),
             // Bytes, words of memory, and long runs of either.
             compiled(concat!(
                 r"(?i)\b[0-9a-f]{2}(?:[\s,]+[0-9a-f]{2}){7}\b|\b0x[0-9a-f]{6,16}(?:[\s,]+0x[0-9a-f]{6,16}){3}",
@@ -421,7 +422,7 @@ fn game_content(line: &str) -> bool {
             // SPIR-V, DXIL and HLSL.
             compiled(concat!(
                 r"%\w+ = (?:Op[A-Z]|call |load |add |mul |f(?:add|mul|cmp) |icmp |extractvalue )|\bOp[A-Z][A-Za-z]+ %",
-                r"|@dx\.op\.|\bregister\([a-z]\d|\[numthreads\(|^\s*cbuffer "
+                r"|@dx\.op\.|\bregister\([a-z]\d|\[numthreads\(|\bcbuffer \w+"
             )),
         ]
     });
@@ -638,8 +639,11 @@ mod tests {
             "%12 = OpFMul %float %10 %11",
             "  %5 = call %dx.types.Handle @dx.op.createHandle(i32 57)",
             "Texture2D t : register(t0);",
+            "cbuffer Frame {",
         ] {
             assert_eq!(scrubbed(line), "[game data left out]", "{line}");
+            // As the launcher's log has it.
+            assert_eq!(scrubbed(&format!("[stderr] {line}")), "[game data left out]", "{line}");
         }
         assert_eq!(scrubbed("a\n  code 48 8b 01\n  code 48\nb\n"), "a\n[game data left out]\nb\n");
         for line in [
@@ -650,6 +654,8 @@ mod tests {
             "frame times over 5.1 s, 122 frames: median 38.6 ms, 95th percentile 60.7, 99th 90.0",
         ] {
             assert_eq!(scrubbed(line), line);
+            let logged = format!("[stderr] {line}");
+            assert_eq!(scrubbed(&logged), logged);
         }
     }
 

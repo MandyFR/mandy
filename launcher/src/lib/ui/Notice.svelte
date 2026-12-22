@@ -81,6 +81,11 @@
     background: var(--notice-icon-bg-info);
     color: var(--info);
   }
+  /* An address or a path in an error has no space to break at. */
+  .txt {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   b {
     display: block;
     font-size: var(--fs-notice-title);
