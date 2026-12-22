@@ -2062,6 +2062,36 @@ mod promoted_tests {
         assert_eq!(p.tables[3].shape, 2 | 0x80);
     }
 
+    /// The files of views beside the sources of `shaders/replace` are ones the loader takes, and
+    /// every register they bind is one their source declares: a file and a source that no longer
+    /// go together would run with a view left out, or not at all.
+    #[test]
+    fn the_shipped_files_of_views_name_what_their_sources_declare() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut sources = 0;
+        for source in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()) {
+            if source.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let files: Vec<(&str, String)> = (super::PROMOTED_FILES.iter())
+                .filter_map(|ext| Some((*ext, std::fs::read_to_string(source.with_extension(ext)).ok()?)))
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            sources += 1;
+            let files: Vec<(&str, &str)> = files.iter().map(|(ext, text)| (*ext, text.as_str())).collect();
+            let views = read(&files).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+            let text: String = std::fs::read_to_string(&source).unwrap().split_whitespace().collect();
+            let roots = [('b', &views.cbvs), ('t', &views.srvs)].map(|(kind, of)| of.iter().map(move |v| (kind, v.reg, 1)));
+            let tables = views.tables.iter().map(|t| (if t.uav { 'u' } else { 't' }, t.reg, 2));
+            for (kind, reg, space) in roots.into_iter().flatten().chain(tables) {
+                assert!(text.contains(&format!("register({kind}{reg},space{space})")), "{}: {kind}{reg}", source.display());
+            }
+        }
+        assert!(sources > 0);
+    }
+
     /// What cannot be bound is refused: no dword of shifts for a raw view, two views on one field,
     /// a root view below t128, bytes out of range, a register twice, an unknown shape.
     #[test]

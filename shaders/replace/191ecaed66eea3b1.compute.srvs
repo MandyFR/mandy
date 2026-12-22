@@ -1,0 +1,7 @@
+# <t> <table> <entry> <bytes>: its buffer views read at fixed offsets, the bytes read at most
+shift 6
+128 1 0 288
+129 1 1 256
+130 1 4 96
+131 0 10 1552
+132 0 9 592
