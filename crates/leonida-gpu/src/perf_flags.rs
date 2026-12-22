@@ -874,6 +874,16 @@ pub(crate) fn alias_let_go() -> bool {
     env_default_on(&ON, "LEONIDA_ALIAS_LET_GO", "descriptor slots let go of the alias pool's past placements")
 }
 
+/// Whether, at a change of the render size (the title places its alias pool
+/// anew), the memory of the size before goes as soon as no list may name it
+/// (`LEONIDA_RESIZE_LET_GO`; on by default): the staged views are swept whole
+/// at every frame for a while (`crate::descriptor::stage`) and the past pool's
+/// heaps rank last on the card meanwhile (`crate::poolheap`).
+pub(crate) fn resize_let_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_LET_GO", "the render size before goes from the card at once after a change")
+}
+
 /// Whether two members of the shared alias pool overlap in its heap by no more
 /// than the title bytes they have in common (`LEONIDA_ALIAS_OVERLAP_LIMIT`,
 /// `crate::poolheap`; off unless asked for).
@@ -1480,6 +1490,7 @@ mod tests {
             ("LEONIDA_RT_TRIM_TABLES", super::rt_trim_tables),
             ("LEONIDA_SPARSE_FAST_IDLE", super::sparse_fast_idle),
             ("LEONIDA_ALIAS_LET_GO", super::alias_let_go),
+            ("LEONIDA_RESIZE_LET_GO", super::resize_let_go),
             ("LEONIDA_LIST_TAKE_GUARD", super::list_take_guard),
             ("LEONIDA_STAGE_EXITED_THREADS", super::stage_exited_threads),
             ("LEONIDA_PIECES_ROOM_SPLIT", super::pieces_room_split),
