@@ -3,7 +3,7 @@
 //! only through [`Platform`], so the tests drive it without a title.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use leonida_menu::overlay::Cmd;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue};
 
 use crate::api;
+use crate::files::{BUILT_IN, Files};
 use crate::keys;
 use crate::manifest::{self, Manifest};
 use crate::platform::Platform;
@@ -49,7 +50,6 @@ pub struct Handler {
 /// A mod, as loaded.
 pub struct ModState {
     pub name: String,
-    pub folder: PathBuf,
     /// Why it is off, once it is.
     pub error: Option<String>,
 }
@@ -224,10 +224,36 @@ impl Runtime {
         report
     }
 
+    /// Loads the mods of the executable's own ([`BUILT_IN`]). One of the player's in `dir` with the same name (its
+    /// folder's or the one it gives), on or off, stands in its place.
+    pub fn load_built_in(&mut self, dir: Option<&Path>) -> Vec<(String, Status)> {
+        let mut theirs = Vec::new();
+        for folder in dir.map(manifest::folders).unwrap_or_default() {
+            let files = Files::Folder(folder);
+            theirs.push(files.name().to_lowercase());
+            theirs.extend(files.manifest().map(|m| m.name.to_lowercase()));
+        }
+        let mut report = Vec::new();
+        for built_in in &BUILT_IN {
+            let files = Files::BuiltIn(built_in);
+            let named = files.manifest().map(|m| m.name.to_lowercase());
+            if theirs.iter().any(|t| t == built_in.folder || Ok(t) == named.as_ref()) {
+                continue;
+            }
+            report.extend(self.load(&files));
+        }
+        self.after_pass(true);
+        report
+    }
+
     /// Loads one mod folder; `None` for a folder that is not a Lua mod.
     pub fn load_mod(&mut self, folder: &Path) -> Option<(String, Status)> {
-        let folder_name = folder.file_name()?.to_string_lossy().into_owned();
-        let manifest = match manifest::read(folder) {
+        self.load(&Files::Folder(folder.to_path_buf()))
+    }
+
+    fn load(&mut self, files: &Files) -> Option<(String, Status)> {
+        let folder_name = files.name();
+        let manifest = match files.manifest() {
             Ok(m) => m,
             Err(e) => {
                 self.platform.log(&folder_name, &format!("not loaded: {e}"));
@@ -248,13 +274,12 @@ impl Runtime {
             let mut s = self.shared.borrow_mut();
             s.mods.push(ModState {
                 name: name.clone(),
-                folder: folder.to_path_buf(),
                 error: None,
             });
             s.held.push(Vec::new());
             s.mods.len() - 1
         };
-        let status = match self.run_script(idx, folder, &script) {
+        let status = match self.run_script(idx, files, &script) {
             Ok(()) => Status::Running,
             Err(e) => {
                 self.shared.borrow_mut().disable(idx, &e);
@@ -264,33 +289,15 @@ impl Runtime {
         Some((name, status))
     }
 
-    fn run_script(&mut self, idx: usize, folder: &Path, script: &str) -> Result<(), String> {
-        // The script is a file of the mod's own folder: a link that leads out
-        // of it is refused, like the files the mod reads.
-        let path = manifest::inside(folder, script)?;
-        let len = std::fs::metadata(&path)
-            .map_err(|e| format!("cannot read {script}: {e}"))?
-            .len();
-        if len > manifest::MAX_SCRIPT {
-            return Err(format!(
-                "{script} is larger than {} bytes",
-                manifest::MAX_SCRIPT
-            ));
-        }
-        let code = std::fs::read(&path).map_err(|e| format!("cannot read {script}: {e}"))?;
+    fn run_script(&mut self, idx: usize, files: &Files, script: &str) -> Result<(), String> {
+        let code = files.script(script)?;
         let lua =
             sandbox::new_lua(&self.guard).map_err(|e| format!("cannot set the mod up: {e}"))?;
-        let env = api::build_env(&lua, &self.guard, &self.shared, idx, folder)
+        let env = api::build_env(&lua, &self.guard, &self.shared, idx, files)
             .map_err(|e| format!("cannot set the mod up: {e}"))?;
         let function = lua
             .load(code)
-            .set_name(format!(
-                "={}/{}",
-                folder
-                    .file_name()
-                    .map_or_else(|| "mod".into(), |n| n.to_string_lossy()),
-                script
-            ))
+            .set_name(format!("={}/{script}", files.name()))
             .set_mode(mlua::prelude::LuaChunkMode::Text)
             .set_environment(env)
             .into_function()

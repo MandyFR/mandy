@@ -664,8 +664,8 @@ fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
             at += 1;
             mods[0].items.retain(|item| item.kind != Kind::Submenu(to));
         }
-        // Mods stays on the main page while another mod has a page.
-        if mods[0].items.len() > 1 || at == 1 {
+        // Mods is on the main page while another mod has a page, or the player's folder has mods to load again.
+        if !mods[0].items.is_empty() {
             all[MAIN].items.push(page(
                 "go.mods",
                 "Mods",
@@ -783,6 +783,7 @@ mod tests {
             }],
         }]);
         assert_eq!(with_mods(pages(), false).len(), MODS);
+        crate::mods::set_folder(true);
         let all = with_mods(pages(), true);
         assert_eq!(all.len(), MODS + 2);
         assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS));
@@ -831,11 +832,18 @@ mod tests {
         assert_eq!((all[MODS + 3].title, all[MODS + 1].title), ("Autopilot", "Speedometer"));
         assert_eq!(submenus(&all[MODS]), [("Mine", MODS + 2)]);
         assert!(all[MAIN].items.iter().any(|i| i.kind == Kind::Submenu(MODS)));
-        // With no other mod's page, the main page has no Mods item.
+        // With no other mod's page and no mod in the folder, the main page has no Mods item.
+        crate::mods::set_folder(false);
         crate::mods::set_pages(vec![mod_page("Autopilot"), mod_page("Speedometer")]);
         let all = with_mods(pages(), true);
         assert_eq!(all[VEHICLE].items.len(), alone + 2);
         assert!(all[MAIN].items.iter().all(|i| i.kind != Kind::Submenu(MODS)));
+        // A mod in the player's folder, even with no page: Mods is there, with the reload.
+        crate::mods::set_folder(true);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[MODS].items.iter().map(|i| i.id).collect::<Vec<_>>(), [crate::mods::RELOAD_ID]);
+        assert!(all[MAIN].items.iter().any(|i| i.kind == Kind::Submenu(MODS)));
+        crate::mods::set_folder(false);
         crate::mods::set_pages(vec![]);
     }
 

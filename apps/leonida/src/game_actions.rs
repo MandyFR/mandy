@@ -992,7 +992,7 @@ fn parse_command(text: &str) -> Result<Command, String> {
 /// What the menu gives item `id` for `value`: by the item's kind, as the menu itself would.
 fn menu_value(id: &str, value: Option<f64>) -> Result<Value, String> {
     use leonida_menu::model::Kind;
-    let kind = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
+    let kind = leonida_menu::tree::pages_with_mods().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
     let given = || value.ok_or_else(|| format!("menu: {id} takes a value"));
     Ok(match kind.ok_or_else(|| format!("menu: {id} is not an item"))? {
         Kind::Toggle => Value::Bool(given()? != 0.0),
@@ -1017,6 +1017,11 @@ fn run_command(command: Command) {
             let can = available(&id);
             let done = match can {
                 Some(Err(why)) => format!("cannot be done: {why}"),
+                // An item of a Lua mod's page.
+                None if id.starts_with("mod.") => match menu_value(&id, value) {
+                    Ok(value) => format!("{:?}", leonida_menu::mods::apply(&id, value)),
+                    Err(why) => why,
+                },
                 // As the menu does: the player's own teleports.
                 None => {
                     use leonida_menu::actions::GameActions;
@@ -1902,6 +1907,9 @@ impl Game {
             return Err("the dump takes a vehicle's two slots and an offset".into());
         };
         let from = from as usize & 0xff8;
+        if !effects::known_build(self) {
+            return Err("the lights' places are known on 1.0.2.1 only".into());
+        }
         let (lookup, id_at, lights) = self.entity_lookup()?;
         #[repr(C, align(16))]
         struct Reference([u64; 2]);
@@ -1992,10 +2000,11 @@ impl Game {
             out[3] = (out[3] & !0xffff_ffff) | u64::from(idle);
         }
         // The lights component's state word (+20h): 40h the headlights, 8000h and 4000h the indicators (1 and 0 of
-        // SET_VEHICLE_INDICATOR_LIGHTS); found with LIGHTS_DUMP, switching each by its native.
+        // SET_VEHICLE_INDICATOR_LIGHTS); found with LIGHTS_DUMP, switching each by its native. Known on 1.0.2.1 only:
+        // on another build they are not given, and the speedometer has no lamps.
         // SAFETY: the title's own component lookup (IS_VEHICLE_SIREN_ON calls it), null when there is none.
         let lights: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(lights) };
-        let comp = unsafe { lights(id) };
+        let comp = if effects::known_build(self) { unsafe { lights(id) } } else { 0 };
         if comp >= 0x10000
             && let Some(word) = f32_at(comp + 0x20)
         {
