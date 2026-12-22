@@ -59,8 +59,8 @@ fn two_threads_always_take_the_oldest() {
 
 /// The build's calls and places, for what is worked out from them.
 const QUEUE: PhaseQueue = PhaseQueue {
-    lock_to_take: leonida_game::mips::CallSite { rva: 0x1000, bytes: [0xE8, 0xFB, 0x0F, 0, 0] },
-    exec: leonida_game::mips::CallSite { rva: 0x1100, bytes: [0xE8, 0xFB, 0xFE, 0xFF, 0xFF] },
+    lock_to_take: leonida_game::mips::CallSite { rva: 0x1000, target: 0x2000 },
+    exec: leonida_game::mips::CallSite { rva: 0x1100, target: 0x1000 },
     ring: 0x2000,
     read: 0x2400,
     count: 0x2404,

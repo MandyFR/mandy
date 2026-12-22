@@ -216,7 +216,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     if let Err(e) = unsafe {
         leonida_loader::call_after(
             base + table.laid_out.rva,
-            &table.laid_out.bytes,
+            &table.laid_out.bytes(),
             laid_out,
             0,
         )
@@ -228,7 +228,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     // only at the first; the stub does what they did and keeps what the
     // allocator's last lines read (rsi, rdi, the stack); no title code runs yet.
     if let Err(e) =
-        unsafe { leonida_loader::call_stub(base + table.taken.rva, table.taken.entry, &stub) }
+        unsafe { leonida_loader::call_stub(base + table.taken.rva, &table.taken.entry, &stub) }
     {
         tracing::warn!("draw records: a full pool not caught ({e})");
     }
@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn the_stub_ends_with_the_two_moves_it_replaces() {
         let stub = taken_stub(0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00);
-        assert_eq!(&stub[stub.len() - 6..stub.len() - 1], table().taken.entry);
+        assert!(table().taken.entry.is(&stub[stub.len() - 6..stub.len() - 1]));
         assert_eq!(stub.last(), Some(&0xC3));
         // It fits a slot of `leonida_loader::call_stub` (48 bytes).
         assert!(stub.len() <= 48, "{}", stub.len());
