@@ -30,6 +30,8 @@ pub const TABLE_LIST_WORDS: u32 = 1 << 14;
 /// The tables, and the constant views, a program has in its root at most.
 pub const TABLE_LISTS_MOST: usize = 4;
 pub const ROOT_CONSTANTS_MOST: usize = 8;
+/// The tables in a program of a draw, which shares the root's 64 dwords with another stage.
+pub const DRAW_LISTS_MOST: usize = 3;
 /// The end of the bytes read through such a view: with up to 15 rows before them, in 64 KiB.
 pub const ROOT_CONSTANTS_END: u32 = 65_280;
 
@@ -43,6 +45,36 @@ pub struct RootConstants {
     pub reg: u8,
     /// The end of the bytes the program reads, at places fixed in its code.
     pub end: u32,
+    /// The constants begin at the root view's address, a copy of them where they do not lie on 256
+    /// bytes, and the code names their rows ([`named_constants`]); else they begin at the row
+    /// [`USER_CONSTANT_ROWS`] says.
+    pub named: bool,
+}
+
+/// The rows a compute program reads of its [`RootConstants`] from which on it is worth a copy of
+/// them to name the rows: a program so large runs a few times a frame, small ones thousands.
+pub(super) const NAMED_ROWS_LEAST: u32 = 64;
+
+/// `LEONIDA_NAMED_CONSTANTS`: whether a compute program that reads [`NAMED_ROWS_LEAST`] rows of its
+/// root constants or more names them ([`RootConstants::named`]). Unset: on NVIDIA's cards, whose
+/// instructions take a constant at a place the code names as an operand and load one at any other
+/// place. Measured on an RTX 4070 Laptop, four passes over 2560x1440 with 48 rows a pixel: 0.47 ms
+/// named, as with none, against 1.04 ms.
+pub(super) fn named_constants() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NAMED_CONSTANTS_TEST.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| super::passes::switch_word(std::env::var("LEONIDA_NAMED_CONSTANTS").ok().as_deref()))
+        .unwrap_or_else(super::host_nvidia)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`named_constants`] answers on this thread.
+    pub(crate) static NAMED_CONSTANTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `RootType::Other` code of a user-data dword the host computes: four bits per [`RootConstants`]
@@ -82,16 +114,78 @@ pub(super) fn program_root_tables() -> bool {
 
 /// Whether the program of stage `stage` being translated on this thread reads the words of its
 /// tables' lists at places fixed in its code through root constant buffers ([`TABLE_LIST_SPACE`]):
-/// every compute program ([`program_root_tables`]), and the pixel programs `by_hash::ROOT_LISTS`
-/// names. (The constants the lists name go through the root in compute programs alone,
-/// [`RootConstants`]: a pixel program shares the root's 64 dwords with the stage before it.)
+/// every compute program ([`program_root_tables`]); of a draw's, those [`draw_roots`] says, where the
+/// root has room for them ([`without_root_lists`]). (The constants the lists name go through the root
+/// in compute programs alone, [`RootConstants`].)
 pub(super) fn root_lists(stage: crate::native::HwStage) -> bool {
     use crate::native::HwStage;
     match stage {
         HwStage::Cs => program_root_tables(),
-        HwStage::Ps => super::by_hash::current_lowering().root_lists && program_root_tables(),
+        HwStage::Ps | HwStage::Vs | HwStage::Ms => {
+            let pixel = stage == HwStage::Ps;
+            let asked = pixel && super::by_hash::current_lowering().root_lists
+                || draw_roots() >= if pixel { DrawRoots::Pixel } else { DrawRoots::Every };
+            asked && !NO_ROOT_LISTS.get() && program_root_tables()
+        }
         _ => false,
     }
+}
+
+/// The tables whose lists a program of stage `stage` reads through its root at most.
+pub(super) fn table_lists_most(stage: crate::native::HwStage) -> usize {
+    if stage == crate::native::HwStage::Cs || draw_roots() == DrawRoots::Listed { TABLE_LISTS_MOST } else { DRAW_LISTS_MOST }
+}
+
+/// The dwords of a root signature a stage of a draw takes at most where it reads its lists through
+/// it: the two stages of a pipeline share 64.
+pub(super) fn root_share(stage: crate::native::HwStage) -> u32 {
+    if stage == crate::native::HwStage::Ps { 36 } else { 28 }
+}
+
+thread_local! {
+    static NO_ROOT_LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the lists of a draw's program read through [`SLOT_TABLES`], whatever
+/// [`draw_roots`] says.
+pub(super) fn without_root_lists<R>(f: impl FnOnce() -> R) -> R {
+    crate::ir::scoped(&NO_ROOT_LISTS, true, f)
+}
+
+/// Which programs of a draw read their lists through the root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DrawRoots {
+    /// The pixel programs `by_hash::ROOT_LISTS` names, whatever their share of it.
+    Listed,
+    /// Every pixel program.
+    Pixel,
+    /// The vertex and the mesh programs too.
+    Every,
+}
+
+/// `LEONIDA_ROOT_TABLES_DRAWS`, a level of [`DrawRoots`] from `0`, the one where it is unset.
+pub fn draw_roots() -> DrawRoots {
+    #[cfg(test)]
+    if let Some(of) = DRAW_ROOTS_TEST.get() {
+        return of;
+    }
+    static ASKED: std::sync::OnceLock<DrawRoots> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| parse_draw_roots(std::env::var("LEONIDA_ROOT_TABLES_DRAWS").ok().as_deref()))
+}
+
+/// [`draw_roots`] of the switch's value.
+pub(super) fn parse_draw_roots(value: Option<&str>) -> DrawRoots {
+    match value.map(str::trim) {
+        Some("1") => DrawRoots::Pixel,
+        Some("2") => DrawRoots::Every,
+        _ => DrawRoots::Listed,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`draw_roots`] answers on this thread.
+    pub(crate) static DRAW_ROOTS_TEST: std::cell::Cell<Option<DrawRoots>> = const { std::cell::Cell::new(Some(DrawRoots::Listed)) };
 }
 
 /// `LEONIDA_ROOT_TABLES_PIXEL`, on unless `0`: whether the pixel programs `by_hash::ROOT_LISTS`
@@ -1491,6 +1585,9 @@ impl Shader {
             && passes & super::bitcode::opt::DEAD != 0
         {
             self.m.optimise(super::bitcode::opt::DEAD);
+        }
+        if self.threads.is_some() && self.mesh.is_none() && super::passes::work_gates() && self.m.gate_work() > 0 {
+            self.m.verify_after("gate_work");
         }
         if super::passes::full_fast_math() {
             self.m.mark_fast_ops();

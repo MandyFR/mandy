@@ -74,6 +74,9 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: the same of the lists read through the root.
+    #[cfg(test)]
+    pub(super) list_rows: Vec<(i64, Option<V>)>,
     /// For tests: the float instructions of the lowered IR, before clean-up, by kind
     /// (`bitcode::Module::float_census`).
     #[cfg(test)]
@@ -911,7 +914,7 @@ struct Lower<'a> {
     /// The constants read through root constant buffers ([`select_root_constants`]), and of each
     /// register read so far, its handle and its constants' first row there.
     root_constants: std::collections::BTreeMap<(u8, u16), super::RootConstants>,
-    root_rows: HashMap<u8, (V, V)>,
+    root_rows: HashMap<u8, (V, Option<V>)>,
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
     /// The ordinal of a site of the program, where its walks are substituted
     /// ([`super::sites::first_synthetic`]).
@@ -3074,6 +3077,7 @@ fn select_root_constants(
         load_sites: u32,
         dword_count: u32,
         max_bytes: u32,
+        rows: u32,
     }
 
     let mut disqualified: std::collections::BTreeSet<(u8, u16)> = std::collections::BTreeSet::new();
@@ -3137,6 +3141,7 @@ fn select_root_constants(
                     c.load_sites += 1;
                     c.dword_count += count;
                     c.max_bytes = c.max_bytes.max(end);
+                    c.rows += (end - 1) / 16 - base / 16 + 1;
                 }
                 _ => {}
             }
@@ -3176,8 +3181,11 @@ fn select_root_constants(
     let lists = tables.len().min(super::shader::TABLE_LISTS_MOST) as u32;
     let taken = (user + 4).next_multiple_of(4) + 2 * (views + lists) + 14;
     let room = (64u32.saturating_sub(taken) / 2) as usize;
-    for (reg, ((table, entry), cand)) in ranked.into_iter().take(room.min(super::shader::ROOT_CONSTANTS_MOST)).enumerate() {
-        out.insert((table, entry), super::RootConstants { table, entry, reg: reg as u8, end: cand.max_bytes });
+    ranked.truncate(room.min(super::shader::ROOT_CONSTANTS_MOST));
+    let rows: u32 = ranked.iter().map(|(_, cand)| cand.rows).sum();
+    let named = rows >= super::shader::NAMED_ROWS_LEAST && super::shader::named_constants();
+    for (reg, ((table, entry), cand)) in ranked.into_iter().enumerate() {
+        out.insert((table, entry), super::RootConstants { table, entry, reg: reg as u8, end: cand.max_bytes, named });
     }
     out
 }
@@ -4774,10 +4782,11 @@ impl<'a> Lower<'a> {
                 && !LOCAL_WAVES.get()
                 && let Some(every) = every
                 && let Some(blocks) = scan_blocks(p, x.st, &every, exchange.is_none())
-                && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= host_lds_dwords()
+                && let dwords = if super::passes::wave_scans() { 0 } else { group.next_multiple_of(width) }
+                && s.lds_dwords.saturating_add(dwords) <= host_lds_dwords()
             {
                 scan = Some((s.lds_dwords, width, blocks));
-                s.lds_dwords += group.next_multiple_of(width);
+                s.lds_dwords += dwords;
             }
             if sized {
                 s.wave_size = Some(wave);
@@ -5307,6 +5316,13 @@ impl<'a> Lower<'a> {
         {
             return Err("a wave reduction in a mesh shader");
         }
+        let scans = self.scans(self.cur_ir) && op != Op::AddH && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF));
+        if scans && super::passes::wave_scans() {
+            // Behind a loop each lane left on its own: the lanes of a wave go on together once every
+            // thread of the group has come here.
+            self.close_span();
+            self.group_sync(self.cur);
+        }
         let c = self.cur;
         let &m = self
             .x
@@ -5325,7 +5341,7 @@ impl<'a> Lower<'a> {
                 None => self.half_sum(x),
             };
         }
-        if self.scans(self.cur_ir) && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF)) {
+        if scans && !super::passes::wave_scans() {
             return Ok(self.lds_reduction(op, x, prefix, ident));
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
@@ -5904,6 +5920,8 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         #[cfg(test)]
+        let list_rows = self.s.table_lists.iter().flat_map(|&(_, h)| self.s.m.cbuffer_rows(h)).collect();
+        #[cfg(test)]
         let float_census = self.s.m.float_census();
         #[cfg(test)]
         let umax_calls = self.s.m.dx_calls("binary.i32", 39);
@@ -5918,6 +5936,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            list_rows,
             #[cfg(test)]
             float_census,
             #[cfg(test)]
@@ -6399,22 +6419,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -6424,6 +6429,27 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// A row of a constant buffer in the root, `row`, plus a dword the host sets to 0 in the stages
+    /// of a draw on NVIDIA (`super::shader::USER_ZERO`, which says why), added in block `at`; `row`
+    /// itself elsewhere, and for the read of that dword.
+    // Adapted: see docs/credits.md.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return row;
+        }
+        let zero = match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        };
+        self.s.m.bin(at, Bin::Add, row, zero)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -11038,7 +11064,11 @@ impl<'a> Lower<'a> {
                     Some(&r) => r,
                     None => {
                         let row = self.s.m.i32(byte >> 4);
-                        let row = if byte >> 4 == 0 { first } else { self.s.m.bin(c, Bin::Add, row, first) };
+                        let row = match first {
+                            None => row,
+                            Some(first) if byte >> 4 == 0 => first,
+                            Some(first) => self.s.m.bin(c, Bin::Add, row, first),
+                        };
                         let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
                         rows.insert(byte >> 4, r);
                         r
@@ -12787,9 +12817,15 @@ impl<'a> Lower<'a> {
     }
 
     /// The handle of the constants `of`, and the row they begin at there
-    /// ([`super::shader::USER_CONSTANT_ROWS`]), made in the entry block.
-    fn root_rows(&mut self, of: super::RootConstants) -> (V, V) {
+    /// ([`super::shader::USER_CONSTANT_ROWS`]), made in the entry block; no row where it is the
+    /// first ([`super::RootConstants::named`]).
+    fn root_rows(&mut self, of: super::RootConstants) -> (V, Option<V>) {
         if let Some(&found) = self.root_rows.get(&of.reg) {
+            return found;
+        }
+        if of.named {
+            let found = (self.s.root_constants_handle(of), None);
+            self.root_rows.insert(of.reg, found);
             return found;
         }
         let rows = self.host_word(RootType::Other(super::shader::USER_CONSTANT_ROWS), 0, 0);
@@ -12798,8 +12834,8 @@ impl<'a> Lower<'a> {
         let (at, keep) = (self.s.m.i32(4 * u32::from(of.reg)), self.s.m.i32(15));
         let first = self.s.m.bin(entry, Bin::LShr, rows, at);
         let first = self.s.m.bin(entry, Bin::And, first, keep);
-        self.root_rows.insert(of.reg, (h, first));
-        (h, first)
+        self.root_rows.insert(of.reg, (h, Some(first)));
+        (h, Some(first))
     }
 
     /// A table list's word without the shift it may hold ([`super::shader::PACKED_SHIFT_BITS`]).
@@ -12976,10 +13012,12 @@ impl<'a> Lower<'a> {
             && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
             && at / 32 < super::shader::TABLE_LIST_WORDS
             && let slot = self.x.native.layout[a.param].slot
-            && (self.s.table_lists.len() < super::shader::TABLE_LISTS_MOST || self.s.table_lists.iter().any(|t| t.0 == slot))
+            && (self.s.table_lists.len() < super::shader::table_lists_most(self.x.native.stage)
+                || self.s.table_lists.iter().any(|t| t.0 == slot))
         {
             let h = self.s.table_list_handle(slot);
             let row = self.s.m.i32(at / 32 >> 2);
+            let row = self.unknown_row(self.cur, row);
             let r = self.s.op(self.cur, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
             return Ok(self.s.m.extract(self.cur, r, at / 32 & 3));
         }
@@ -21694,6 +21732,28 @@ mod cube_grad_tests {
                 assert_ne!(lowered[k].dxil, lowered[j].dxil, "{:?} and {:?}", forms[k], forms[j]);
             }
         }
+    }
+
+    /// The rows of the lists a stage of a draw reads through its root add the host's zero on
+    /// NVIDIA, as its user data's do: the same one, loaded once. Elsewhere they are constant.
+    #[test]
+    fn the_rows_of_lists_in_a_draws_root_add_the_host_zero() {
+        let of = |nvidia| {
+            super::TEST_HOST_NVIDIA.set(Some(nvidia));
+            let l = sampled_array_ps(false, true);
+            super::TEST_HOST_NVIDIA.set(None);
+            l
+        };
+        let zero = crate::native::RootType::Other(crate::emit::USER_ZERO);
+        let (nv, other) = (of(true), of(false));
+        let rows = |l: &super::Lowered| l.list_rows.iter().map(|&(row, _)| row).collect::<Vec<_>>();
+        // (the texture's entry is word 0 of the list, the sampler's word 1: one row)
+        assert!(!nv.list_rows.is_empty() && rows(&nv) == rows(&other), "{:?} {:?}", nv.list_rows, other.list_rows);
+        let added: std::collections::BTreeSet<_> = nv.list_rows.iter().map(|&(_, z)| z).collect();
+        assert!(added.len() == 1 && !added.contains(&None), "{:?}", nv.list_rows);
+        assert_eq!(nv.user_data.iter().filter(|u| u.root == zero).count(), 1);
+        assert!(other.list_rows.iter().all(|&(_, z)| z.is_none()), "{:?}", other.list_rows);
+        assert!(other.user_data.iter().all(|u| u.root != zero));
     }
 
     #[test]

@@ -2805,10 +2805,32 @@ mod gpu {
                     _ => return Err("a root UAV".to_owned()),
                 }
             }
+            // The list, and the constants its entry names (at the view's bytes, or a copy of them
+            // on 256 bytes where the code names their rows), through the root.
+            let first = if entry & super::super::CONSTANTS_IN_HEAP != 0 { (entry & !super::super::CONSTANTS_IN_HEAP) << 4 } else { 512 };
+            let copy = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            copy.Map(0, None, Some(&mut p)).map_err(err)?;
+            (0..1u32 << 14).for_each(|i| p.cast::<u32>().add(i as usize).write(constant_at(first / 4 + i)));
+            copy.Unmap(0, None);
+            let mut param = 1 + views.len() as u32;
+            for _ in &shader.table_lists {
+                list.SetComputeRootConstantBufferView(param, lists.GetGPUVirtualAddress());
+                param += 1;
+            }
+            let mut rows = 0;
+            for c in &shader.root_constants {
+                let there = constants.GetGPUVirtualAddress() + u64::from(first);
+                list.SetComputeRootConstantBufferView(param, if c.named { copy.GetGPUVirtualAddress() } else { there & !255 });
+                rows |= if c.named { 0 } else { (there as u32 & 255) >> 4 << (4 * u32::from(c.reg)) };
+                param += 1;
+            }
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
                 if let (RootType::Constants, 0, k @ 0..2) = (u.root, u.slot, u.dword as usize) {
                     ud[u.index as usize] = offsets[k];
+                } else if u.root == RootType::Other(super::super::USER_CONSTANT_ROWS) {
+                    ud[u.index as usize] = rows;
                 }
             }
             list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
@@ -2909,6 +2931,32 @@ mod gpu {
             words.push(vop1(0x001, 0, s as u16));
             words.extend(buffer_store_dword(0, 16, 4 * k as u16));
         }
+        constants_program(bits, words)
+    }
+
+    /// As [`fixed_reads_cs`], one dword of each of the constants' first `rows` rows, stored in order.
+    fn rows_cs(rows: u16) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        for k in 0..rows {
+            words.extend(s_buffer_load(8, 20, 8, ROW_READ * u32::from(k), 125));
+            words.push(vop1(0x001, 0, 20));
+            words.extend(buffer_store_dword(0, 16, 4 * k));
+        }
+        constants_program(super::super::CONSTANTS_CBV_DEFAULT, words)
+    }
+    /// The bytes from one read of [`rows_cs`] to the next: another dword of the next row.
+    const ROW_READ: u32 = 20;
+
+    /// The program of `words` over the table [`fixed_reads_cs`] says, translated with
+    /// `LEONIDA_CONSTANTS_CBV=bits`.
+    fn constants_program(bits: u32, words: Vec<u32>) -> HostShader {
+        constants_program_lds(bits, words, 0)
+    }
+
+    /// [`constants_program`] with `lds` times 512 bytes of group memory.
+    fn constants_program_lds(bits: u32, mut words: Vec<u32>, lds: u32) -> HostShader {
         words.push(S_ENDPGM);
         let used = |kind, at: u32| UsedResource {
             kind,
@@ -2929,7 +2977,7 @@ mod gpu {
                 RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
             ],
             used: vec![used(ResourceType::Cbv, 0), used(ResourceType::Uav, 8)],
-            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | lds << 15, threads: [32, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -2946,6 +2994,179 @@ mod gpu {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         shader
+    }
+
+    /// [`rows_cs`] with its list and constants read as without a root, through the root at rows the
+    /// host gives, and at rows the code names.
+    fn rows_forms(rows: u16) -> [HostShader; 3] {
+        use crate::emit::shader::{NAMED_CONSTANTS_TEST, ROOT_TABLES_TEST};
+        [(false, false), (true, false), (true, true)].map(|(root, named)| {
+            ROOT_TABLES_TEST.set(Some(root));
+            NAMED_CONSTANTS_TEST.set(Some(named));
+            let shader = rows_cs(rows);
+            (ROOT_TABLES_TEST.set(None), NAMED_CONSTANTS_TEST.set(None));
+            shader
+        })
+    }
+
+    /// A compute program of many constant rows names them, with the switch on, and asks the host for
+    /// no row they begin at; one of fewer, or with the switch off, asks.
+    #[test]
+    fn a_program_of_many_constant_rows_names_them() {
+        use crate::emit::shader::NAMED_ROWS_LEAST;
+        let asks = |s: &HostShader| s.user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_CONSTANT_ROWS));
+        let of = |s: &HostShader| (s.root_constants.iter().map(|c| c.named).collect::<Vec<_>>(), asks(s));
+        let most = NAMED_ROWS_LEAST as u16;
+        let [plain, given, named] = rows_forms(most);
+        assert_eq!((of(&plain), of(&given), of(&named)), ((vec![], false), (vec![false], true), (vec![true], false)));
+        assert_eq!(named.root_constants[0].end, ROW_READ * u32::from(most - 1) + 4);
+        let [_, _, few] = rows_forms(most - 1);
+        assert_eq!(of(&few), (vec![false], true), "fewer rows");
+    }
+
+    /// The three forms of [`rows_forms`] store the same dwords, the memory's own, on the hardware and
+    /// on WARP, for constants that begin on 256 bytes and between.
+    #[test]
+    fn constants_are_the_same_at_rows_the_code_names() {
+        let heap = super::super::CONSTANTS_IN_HEAP;
+        let forms = rows_forms(64);
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            for (entry, byte) in [(heap, 0u32), (heap | 1, 16), (heap | 0x7FF, 0x7FF0), (heap | 0x1234, 0x1_2340), (PAIR, 512)] {
+                let want: Vec<u32> = (0..64).map(|k| constant_at((byte + ROW_READ * k) / 4)).collect();
+                for (form, what) in forms.iter().zip(["no root", "rows given", "rows named"]) {
+                    let got = run_constants_n(&host, form, entry, [0, 0], 64).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                    assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    /// A program of 32 lanes that stores at each lane's dword 12 rounds of `x * 1.5 + 1` from the
+    /// lane's number where that is under `s0`, else the number.
+    fn one_sided_cs(gated: bool) -> HostShader {
+        const fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+            op << 25 | dst << 17 | src1 << 9 | src0
+        }
+        const VGPR: u32 = 256;
+        // s_mov_b32 s5, 0; the raw view at table byte 32; v1 = v2 = float(v0); v4 = 1.5
+        let mut words = vec![s_mov_b32(5, 0x80), s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20];
+        words.extend([vop1(0x006, 1, 256), vop1(0x001, 2, 256 + 1), vop1(0x001, 4, 255), 1.5f32.to_bits()]);
+        for _ in 0..12 {
+            // v_mul_f32 v2, v2, v4; v_add_f32 v2, 1.0, v2
+            words.extend([vop2(0x08, 2, VGPR + 2, 4), vop2(0x03, 2, 242, 2)]);
+        }
+        // v_cmp_gt_u32 vcc, s0, v0; v_cndmask_b32 v3, v1, v2, vcc; v5 = 4 * v0
+        words.extend([0x7C00_0000 | 0xC4 << 17, vop2(0x01, 3, VGPR + 1, 2), vop2(0x1A, 5, 130, 0)]);
+        // buffer_store_dword v3, v5, s[16:19], 0 offen
+        let [a, b] = buffer_store_dword(3, 16, 0);
+        words.extend([a | 1 << 12, b | 5]);
+        super::super::passes::with_work_gates(gated, || constants_program(super::super::CONSTANTS_CBV_DEFAULT, words))
+    }
+
+    /// Lanes that leave a loop one by one, then meet at a barrier and take the sum of `v1` over the
+    /// wave (the compiler's whole-wave code); each stores the sum and its own `v1`, added.
+    fn sum_after_a_loop_cs(joined: bool, wave: bool) -> HostShader {
+        const fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+            op << 25 | dst << 17 | src1 << 9 | src0
+        }
+        const VGPR: u32 = 256;
+        const EXEC: u32 = 126;
+        const VCC: u32 = 106;
+        const DPP: u32 = 250;
+        let mut words = vec![s_mov_b32(5, 0x80), s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20];
+        // v1 = v0; v2 = 0; s11 = exec
+        words.extend([vop1(0x001, 1, 256), vop1(0x001, 2, 128), s_mov_b32(11, EXEC as u8)]);
+        // the loop: v2 += 1; v1 += v0; vcc = v2 < v0; exec &= vcc; again while a lane is left
+        words.extend([vop2(0x25, 2, 129, 2), vop2(0x25, 1, VGPR, 1), 0x7C00_0000 | 0xC1 << 17 | VGPR + 2]);
+        words.extend([0x8000_0000 | 0x0E << 23 | EXEC << 16 | VCC << 8 | EXEC, 0xBF89_0000 | 0xFFFB]);
+        words.extend([s_mov_b32(EXEC as u8, 11), 0xBF8A_0000]);
+        // s_or_saveexec_b32 s10, -1; v3 = s10 ? v1 : 0; four sums of rows by dpp row_xmask, one of the halves
+        words.extend([0xBE80_0000 | 10 << 16 | 0x3D << 8 | 193, 0xD501_0003, 128 | (VGPR + 1) << 9 | 10 << 18]);
+        for x in [1, 2, 4, 8] {
+            words.extend([vop2(0x25, 3, DPP, 3), 0xFF00_0000 | (0x160 + x) << 8 | 3]);
+        }
+        words.extend([0xD778_0004, VGPR + 3 | 128 << 9 | 128 << 18, vop2(0x25, 3, VGPR + 3, 4), s_mov_b32(EXEC as u8, 10)]);
+        // v3 += v1; v5 = 4 * v0; buffer_store_dword v3, v5, s[16:19], 0 offen
+        words.extend([vop2(0x25, 3, VGPR + 3, 1), vop2(0x1A, 5, 130, 0)]);
+        let [a, b] = buffer_store_dword(3, 16, 0);
+        words.extend([a | 1 << 12, b | 5]);
+        super::super::passes::with_joined_scans(joined, || {
+            super::super::passes::with_wave_scans(wave, || constants_program_lds(super::super::CONSTANTS_CBV_DEFAULT, words, 1))
+        })
+    }
+
+    /// The sum of a wave behind a loop each lane leaves on its own is the same through group memory
+    /// and by the wave's own operation behind a wait of the group (`LEONIDA_WAVE_SCANS`), which reads
+    /// no thread's value; on the hardware and on WARP.
+    #[test]
+    fn a_wave_sum_behind_a_loop_is_the_same_by_the_waves_own_operation() {
+        let count = |joined, wave| {
+            let (_, ops) = super::super::shader::recording(|| sum_after_a_loop_cs(joined, wave));
+            ["waveActiveOp.i32", "barrier"].map(|name| ops.iter().filter(|o| *o == name).count())
+        };
+        let [plain, memory, wave] = [(false, false), (true, false), (true, true)].map(|(j, w)| count(j, w));
+        assert_eq!((plain[0], memory[0], wave[0]), (1, 0, 1), "a wave operation");
+        assert_eq!((memory[1], wave[1]), (plain[1] + 2, plain[1] + 1), "waits of the group");
+        let forms = [(true, false), (true, true)].map(|(j, w)| sum_after_a_loop_cs(j, w));
+        let own = |n: u32| n + n.max(1) * n;
+        let sum: u32 = (0..32).map(own).sum();
+        let want: Vec<u32> = (0..32).map(|n| sum + own(n)).collect();
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            for (form, what) in forms.iter().zip(["group memory", "the wave's own"]) {
+                for _ in 0..8 {
+                    match run_constants_n(&host, form, PAIR, [0, 0], 32) {
+                        Ok(got) => assert_eq!(got, want, "{backend}, {what}"),
+                        // (WARP runs waves of 4: it refuses a program that asks for 32 lanes)
+                        Err(e) if warp => eprintln!("{backend}, {what}: {e}"),
+                        Err(e) => panic!("{backend}, {what}: {e}"),
+                    }
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    /// Work for one side of a choice behind a branch (`LEONIDA_WORK_GATES`) gives every lane what it
+    /// had, where the wave is mixed, none of it takes that side and all of it does; on the hardware
+    /// and on WARP.
+    #[test]
+    fn work_behind_a_branch_gives_each_lane_what_it_had() {
+        let [plain, gated] = [false, true].map(one_sided_cs);
+        assert_ne!(plain.dxil, gated.dxil, "the work goes behind a branch");
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            for below in [12u32, 0, 64] {
+                let want: Vec<u32> = (0..32u32)
+                    .map(|n| if n < below { (0..12).fold(n as f32, |x, _| x * 1.5 + 1.0) } else { n as f32 }.to_bits())
+                    .collect();
+                for (form, what) in [(&plain, "plain"), (&gated, "behind a branch")] {
+                    let got = run_constants_n(&host, form, PAIR, [below, 0], 32).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                    assert_eq!(got, want, "{backend}, {what}, under {below}");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
     }
 
     /// Fixed reads of a table's constants at every place in a row (bytes 4, 8 and 12 modulo 16),
@@ -4066,11 +4287,14 @@ mod image_rule_tests {
         assert!(theirs.root_srvs.contains(&SLOT_TABLES) && theirs.root_srvs.contains(&SLOT_SHIFTS), "{:?}", theirs.root_srvs);
     }
 
-    /// The lists through the root: every compute program, the pixel programs listed, no other stage,
-    /// and no program with a replacement.
+    /// The lists through the root: every compute program; of a draw's, the pixel programs listed,
+    /// every pixel program or every one, as [`draw_roots`] says, but for one past its share of the
+    /// root; and no program with a replacement.
     #[test]
     fn the_stages_that_read_their_lists_through_the_root() {
-        use crate::emit::shader::{REPLACED_TEST, ROOT_TABLES_TEST, root_lists};
+        use crate::emit::shader::{
+            DRAW_ROOTS_TEST, DrawRoots, REPLACED_TEST, ROOT_TABLES_TEST, root_lists, without_root_lists,
+        };
         const STAGES: [HwStage; 4] = [HwStage::Cs, HwStage::Ps, HwStage::Ms, HwStage::Vs];
         let of = |root_lists_on: bool, replaced: Option<u64>| {
             let _listed = enter_lowering(Lowering { root_lists: root_lists_on, ..Lowering::default() });
@@ -4084,6 +4308,34 @@ mod image_rule_tests {
         assert_eq!(of(true, None), [true, true, false, false]);
         assert_eq!(of(true, Some(0)), [false; 4], "a replacement's program");
         assert_eq!(STAGES.map(root_lists), [false; 4], "the switch off (as in tests)");
+        let drawn = |roots: DrawRoots, on: bool| {
+            DRAW_ROOTS_TEST.set(Some(roots));
+            ROOT_TABLES_TEST.set(Some(on));
+            let of = (STAGES.map(root_lists), without_root_lists(|| STAGES.map(root_lists)));
+            (ROOT_TABLES_TEST.set(None), DRAW_ROOTS_TEST.set(Some(DrawRoots::Listed)));
+            of
+        };
+        let compute = [true, false, false, false];
+        assert_eq!(drawn(DrawRoots::Listed, true), (compute, compute));
+        assert_eq!(drawn(DrawRoots::Pixel, true), ([true, true, false, false], compute));
+        assert_eq!(drawn(DrawRoots::Every, true), ([true; 4], compute));
+        assert_eq!(drawn(DrawRoots::Every, false), ([false; 4], [false; 4]), "LEONIDA_ROOT_TABLES=0");
+    }
+
+    /// The switch's levels, and the first for anything else.
+    #[test]
+    fn the_levels_of_the_draws_switch() {
+        use crate::emit::shader::{DrawRoots, parse_draw_roots};
+        for (value, roots) in [
+            (None, DrawRoots::Listed),
+            (Some("0"), DrawRoots::Listed),
+            (Some("1"), DrawRoots::Pixel),
+            (Some(" 2 "), DrawRoots::Every),
+            (Some("3"), DrawRoots::Listed),
+            (Some(""), DrawRoots::Listed),
+        ] {
+            assert_eq!(parse_draw_roots(value), roots, "{value:?}");
+        }
     }
 
     /// The cache keeps the two forms of a program apart, and every program without a replacement

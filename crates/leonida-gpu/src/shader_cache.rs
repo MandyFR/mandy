@@ -431,7 +431,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, s.root_constants.len() as u32);
     for c in &s.root_constants {
-        for value in [u32::from(c.table), u32::from(c.entry), u32::from(c.reg), c.end] {
+        for value in [u32::from(c.table), u32::from(c.entry), u32::from(c.reg) | u32::from(c.named) << 8, c.end] {
             word(&mut out, value);
         }
     }
@@ -529,11 +529,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let n = r.word()? as usize;
     let mut root_constants = Vec::with_capacity(n.min(16));
     for _ in 0..n {
+        let (table, entry) = (u8::try_from(r.word()?).ok()?, u16::try_from(r.word()?).ok()?);
+        let of = r.word()?;
         root_constants.push(leonida_shader::emit::RootConstants {
-            table: u8::try_from(r.word()?).ok()?,
-            entry: u16::try_from(r.word()?).ok()?,
-            reg: u8::try_from(r.word()?).ok()?,
+            table,
+            entry,
+            reg: u8::try_from(of & !0x100).ok()?,
             end: r.word()?,
+            named: of & 0x100 != 0,
         });
     }
     let n = r.word()? as usize;
@@ -734,6 +737,20 @@ pub(crate) fn stub_translation(tag: u8) -> HostShader {
         slot_views: Vec::new(),
         packed_outputs: false,
     }
+}
+
+/// A kept translation says of each of its root constants whether its code names their rows.
+#[cfg(test)]
+#[test]
+fn a_kept_translation_says_whether_its_constants_rows_are_named() {
+    use leonida_shader::emit::RootConstants;
+    let mut kept = stub_translation(1);
+    kept.root_constants = vec![
+        RootConstants { table: 2, entry: 300, reg: 7, end: 65_280, named: true },
+        RootConstants { table: 1, entry: 0, reg: 0, end: 16, named: false },
+    ];
+    let read = decode(&encode(&kept)).expect("decoded");
+    assert_eq!(read.root_constants, kept.root_constants);
 }
 
 /// A vertex or mesh program's translation with the 16-bit pairs unpacked (for a pipeline whose
