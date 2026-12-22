@@ -23,7 +23,8 @@
 //!   menu painted on the CPU; the GPU side lays it over the frame at
 //!   present (`leonida-gpu`, `host/trainer.rs`).
 //! - [`overlay`], [`mods`]: what the Lua mods (`leonida-lua`) draw over the
-//!   picture, and the "Mods" page they add to the menu.
+//!   picture, and the "Mods" page they add to the menu; [`vector`]: their
+//!   smooth shapes.
 //! - [`png`]: an encoder for the previews.
 //!
 //! Nothing here reaches other players or anything online but [`together`], in a session the player
@@ -63,6 +64,7 @@ pub mod style;
 pub mod together;
 pub mod tree;
 mod vehicle_signs;
+pub mod vector;
 pub mod vehicles;
 pub mod weapons;
 mod woff2;

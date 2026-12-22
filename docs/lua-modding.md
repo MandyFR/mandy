@@ -70,6 +70,12 @@ The stand-in pad the keyboard drives when no pad is connected sees them too. A m
 ```lua
 leonida.text(x, y, "hello", {size = 20, color = "#FFE08A"})   -- (x, y) is the top left of the text
 leonida.rect(x, y, w, h, {0, 0, 0, 150})
+leonida.text(x, y, "118", {font = "light", align = "center", base = "line", even = true})
+leonida.line(x0, y0, x1, y1, width, color, {cap = "round"})
+leonida.arc(cx, cy, r, from, to, width, color, {cap = "round"})  -- radians, clockwise from the right
+leonida.disc(cx, cy, r, color, {blur = 8})
+leonida.path("M0 0H40V20Q20 30 0 20Z", {x = 100, y = 50, scale = 2, rotate = 0.1, fill = color,
+                                        stroke = color, width = 1.5, cap = "round", blur = 0})
 ```
 
 Coordinates and sizes are pixels of a 1080-line picture and scale with the real picture's height. The list is cleared
@@ -77,6 +83,20 @@ at the start of each pass: draw again each frame (in a `frame` handler) for what
 `{r, g, b[, a]}` or `{r=, g=, b=, a=}` (0 to 255), a string `"#RRGGBB"` or `"#RRGGBBAA"`, or an integer (`0xRRGGBB`, or
 `0xRRGGBBAA` when it is above 24 bits); the default is white for text and translucent black for a rectangle. At most
 1024 commands, 300 characters a text, text 6 to 200 px. The system's own fonts draw it (Segoe UI on Windows).
+
+- A text's options: `font` is `body` (the default), `bold`, `mono`, `light` (thin, for large figures) or `digital` (thin,
+  the shapes of a road sign's); `align` is `left`, `center` or `right`, the part of it that is at `x`; `base` is `top`,
+  `line` (what the letters stand on) or `middle` (of a figure), the part that is at `y`; `even` gives every figure the
+  width of a 0, so that a number that changes does not move.
+- Lines, arcs, discs and paths have smooth edges. A `cap` is `butt` (the default) or `round`; joins are round. `blur`
+  spreads the shape as a canvas's `shadowBlur` does (64 at most): a shadow, a glow.
+- `path` reads SVG's letters M L H V C S Q T Z and their small ones, not A; 8192 characters and points at most. It is
+  turned, scaled, then moved; the width, the blur and a gradient's places are in the path's own units. With neither
+  `fill` nor `stroke` it is filled with white.
+- Where these four take a colour, a gradient does too: `{linear = {x0, y0, x1, y1}, stops = {{0, color}, {1, color}}}`,
+  `{radial = {cx, cy, r0, r1}, stops = ...}` or `{conic = {cx, cy, angle}, stops = ...}` (clockwise from that angle).
+- What a frame draws first and the frame before drew too is not painted again: draw a panel and its shadow first, the
+  figures that change last.
 
 The list is painted on the CPU into one picture and laid over the frame in one blended quad, where the F3 panel and
 the F4 menu are; an unchanged list is not painted again. A present pays one atomic load while nothing is drawn. The
@@ -195,7 +215,7 @@ Two hashes of `leonida.natives` are Mandy's own, not the title's; both take a ve
   `scratch`.
 
 `mods\autopilot` (the title's own driving tasks drive the player's vehicle), `mods\speedometer` (a dash with the speed,
-the gear, the revs, the headlights and the indicators) and `mods\leonida_benchmark` (the same flight for everyone along
+the gear, the revs, the headlights and the indicators, in ten styles) and `mods\leonida_benchmark` (the same flight for everyone along
 `route.txt`, its frame rate in `report.txt`) are made of these. The first two are compiled into `leonida.exe`
 (`crates/leonida-lua/src/files.rs`): with the trainer menu on they need no file, and have their pages in F4, Vehicles.
 A mod of yours with the same name (its folder's, or the `"name"` of its `mod.json`), on or off, stands in the place of
