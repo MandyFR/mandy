@@ -501,14 +501,17 @@ pub fn redact_user_paths(text: &str) -> String {
             } else {
                 None
             };
-            // An absolute path: a drive (`C:`), the start of the text, or a space, quote, `=` or bracket before it.
-            let absolute = i == 0
-                || bytes[i - 1] == b':'
-                || matches!(bytes[i - 1], b' ' | b'"' | b'\'' | b'=' | b'(' | b'[' | b'\t' | b'\n');
+            // An absolute path: a drive (`C:`), the start of the text, or a space, quote, `=` or bracket before it. A
+            // path written as code has each bar twice (`C:\\Users\\Name`).
+            let bar = |at: usize| matches!(bytes.get(at), Some(b'\\' | b'/'));
+            let before = if i > 0 && bar(i - 1) { i - 1 } else { i };
+            let absolute = before == 0
+                || bytes[before - 1] == b':'
+                || matches!(bytes[before - 1], b' ' | b'"' | b'\'' | b'=' | b'(' | b'[' | b'\t' | b'\n');
             if let Some(len) = root.filter(|_| absolute) {
                 let after = i + 1 + len;
-                if after < bytes.len() && (bytes[after] == b'\\' || bytes[after] == b'/') {
-                    let start = after + 1;
+                if bar(after) {
+                    let start = if bar(after + 1) { after + 2 } else { after + 1 };
                     let end = text[start..]
                         .find(['\\', '/', '"', '\'', '\r', '\n', '\t', ';'])
                         .map_or(text.len(), |n| start + n);
@@ -800,6 +803,8 @@ mod tests {
         assert_eq!(redact_user_paths(r"[launcher] Play • c:/users/jd/leonida.exe"), r"[launcher] Play • c:/users/<user>/leonida.exe");
         assert_eq!(redact_user_paths("LEONIDA_X=C:\\Users\\a;LEONIDA_Y=/home/b/c"), "LEONIDA_X=C:\\Users\\<user>;LEONIDA_Y=/home/<user>/c");
         assert_eq!(redact_user_paths(r"data\users\x and C:\Users\Public\y"), r"data\users\x and C:\Users\Public\y");
+        assert_eq!(redact_user_paths(r#"path="C:\\Users\\Jane\\x""#), r#"path="C:\\Users\\<user>\\x""#);
+        assert_eq!(redact_user_paths(r"C:\Users\"), r"C:\Users\");
         assert_eq!(redact_user_paths("no path here"), "no path here");
     }
 
