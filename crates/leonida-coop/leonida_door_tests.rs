@@ -104,6 +104,8 @@ struct Pal {
     door: Option<Door>,
     /// Says where they are, thirty times a second, whoever hears it.
     talks: bool,
+    /// Answers a question as who has the session's key does, but with a proof of nothing.
+    bluffs: bool,
     seq: u16,
     last: Option<Instant>,
     /// What came that is not the door's, and all that was sent and came, as it was.
@@ -125,6 +127,7 @@ impl Pal {
             room,
             door: None,
             talks: true,
+            bluffs: false,
             seq: 0,
             last: None,
             heard: Vec::new(),
@@ -255,6 +258,13 @@ impl Pal {
                 self.came.push(bytes.to_vec());
             }
             if leonida_invite::is_ours(payload) {
+                if self.bluffs && payload[8] == 1 {
+                    let (asks, cookie) = (&payload[9..13], &payload[17..49]);
+                    let mut here = [&payload[..8], &[7]].concat();
+                    here.extend(self.id.to_le_bytes());
+                    here.extend([asks, cookie, &[7; 32]].concat());
+                    self.send(way, &here);
+                }
                 if let Some(door) = &mut self.door {
                     door.hear(way, true, payload, now);
                 }
@@ -387,6 +397,7 @@ fn direct_a_friend_is_in_and_a_stranger_who_answers_is_not() {
     // takes part with a secret of their own.
     let mut old = Pal::comes(OTHER, host, None);
     let mut eve = Pal::comes(EVE, host, Some(wrong()));
+    eve.bluffs = true;
     let mut friend = Pal::comes(FRIEND, host, Some(secret));
     assert!(until(&mut [&mut old, &mut eve, &mut friend], |p| p[2].hears_us()));
     go(&mut [&mut old, &mut eve, &mut friend], 2_500);
@@ -408,6 +419,7 @@ fn direct_over_ipv6_too() {
     let (_shut, host, secret) = Shut::direct();
     let host = SocketAddr::from((Ipv6Addr::LOCALHOST, host.port()));
     let mut eve = Pal::comes(EVE, host, Some(wrong()));
+    eve.bluffs = true;
     let mut friend = Pal::comes(FRIEND, host, Some(secret));
     if !until(&mut [&mut eve, &mut friend], |p| p[1].hears_us()) {
         // (Windows may have no IPv6 at all; then there is no way in by it.)
@@ -432,6 +444,7 @@ fn direct_what_was_overheard_opens_nothing() {
             .any(|(_, b)| b.len() > 8 && b[5] == leonida_invite::KIND && b[8] == 4)
     );
     let mut thief = Pal::comes(FRIEND, host, None);
+    thief.bluffs = true;
     let quit = CoopPacket {
         kind: PKT_BYE,
         peer_id: FRIEND,
@@ -472,6 +485,7 @@ fn direct_a_new_port_shows_it_before_it_is_believed() {
     sock.set_nonblocking(true).unwrap();
     let gone = std::mem::replace(&mut friend.sock, sock);
     let mut thief = Pal::comes(FRIEND, host, None);
+    thief.bluffs = true;
     let addr = || COOP_RUNTIME.lock().unwrap().peers[0].addr;
     go(&mut [&mut thief], 300);
     assert_eq!(addr(), old, "somebody in her name, from the port beside");
@@ -480,6 +494,56 @@ fn direct_a_new_port_shows_it_before_it_is_believed() {
     assert_eq!((addr(), there()), (friend.here(), vec![FRIEND]));
     thief.knows_nothing();
     drop(gone);
+}
+
+/// Who is in speaks for themselves: not for another player, for the host, nor for a new one.
+#[test]
+fn direct_a_friend_speaks_for_nobody_else() {
+    let (_shut, host, secret) = Shut::direct();
+    let mut friend = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut other = Pal::comes(OTHER, host, Some(secret));
+    let mut all = [&mut friend, &mut other];
+    assert!(until(&mut all, |p| p[0].hears_us()
+        && p[1].hears_us()
+        && there().len() == 2));
+    let us = COOP_RUNTIME.lock().unwrap().local_peer_id;
+    let state = |id: u32, kind: u8, x: f32| CoopPacket {
+        kind,
+        peer_id: id,
+        name: "Liar".into(),
+        pos: [SPOT[0] + x, SPOT[1], SPOT[2]],
+        seq: 30_000,
+        ..CoopPacket::default()
+    };
+    for id in [OTHER, EVE, us] {
+        friend.says(&state(id, PKT_STATE, 900.0).encode());
+        friend.says(&state(id, PKT_HELLO, 900.0).encode());
+        let boom = CoopEventKind::ExplosionEx {
+            pos: SPOT,
+            explosion_tag: 0,
+            dmg_scale: 1.0,
+        };
+        friend.says(
+            &CoopEvent {
+                peer_id: id,
+                kind: boom,
+            }
+            .encode(),
+        );
+    }
+    let did = go(&mut [&mut friend, &mut other], 500);
+    assert!(did.iter().all(|a| a.incoming_explosions.is_empty()));
+    let mut now = there();
+    now.sort_unstable();
+    assert_eq!(now, [FRIEND, OTHER]);
+    let rt = COOP_RUNTIME.lock().unwrap();
+    let theirs = rt
+        .peers
+        .iter()
+        .find(|p| p.peer_id == OTHER)
+        .map(|p| (p.addr, p.last_pos[0]));
+    drop(rt);
+    assert_eq!(theirs, Some((other.here(), SPOT[0] + 3.0)));
 }
 
 #[test]
@@ -498,6 +562,7 @@ fn direct_after_a_cut_a_friend_is_back_by_themselves() {
     go(&mut [], 100);
     assert!(there().is_empty());
     let mut eve = Pal::comes(FRIEND, host, None);
+    eve.bluffs = true;
     go(&mut [&mut eve], 500);
     assert!(there().is_empty(), "her number alone does not do");
     let before = friend.said.len();
@@ -641,7 +706,9 @@ fn a_guest_says_nothing_before_the_host_has_shown_itself() {
     assert_eq!(COOP_RUNTIME.lock().unwrap().host_peer_id, FRIEND);
     // Somebody else on this PC speaks for the host, or for another player: not heard.
     let mut thief = Pal::comes(OTHER, host.to, None);
+    thief.bluffs = true;
     let mut liar = Pal::comes(FRIEND, host.to, None);
+    liar.bluffs = true;
     go(&mut [&mut host, &mut thief, &mut liar], 500);
     assert_eq!(there(), [FRIEND]);
     assert_eq!(COOP_RUNTIME.lock().unwrap().peers[0].addr, host.here());
@@ -655,6 +722,7 @@ fn room_a_stranger_with_the_code_hears_nothing_and_is_sent_away() {
     let (_shut, _relay, at, code, secret) = Shut::room();
     let mut old = Pal::enters(OTHER, at, code, None);
     let mut eve = Pal::enters(EVE, at, code, Some(wrong()));
+    eve.bluffs = true;
     let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
     let mut all = [&mut old, &mut eve, &mut friend];
     assert!(until(&mut all, |p| p[2].hears_us()));
@@ -732,6 +800,7 @@ fn room_the_way_straight_is_shown_too() {
     }));
     let port = COOP_RUNTIME.lock().unwrap().bind_port;
     let mut liar = Pal::comes(FRIEND, SocketAddr::from((Ipv4Addr::LOCALHOST, port)), None);
+    liar.bluffs = true;
     go(&mut [&mut friend, &mut liar], 600);
     assert_eq!(straight(FRIEND), Some(friend.here()));
     liar.knows_nothing();
@@ -769,6 +838,7 @@ fn room_the_next_host_lets_in_with_the_same_invitation() {
     let whole = format!("{}-7777-7777", code.format_string());
     assert_eq!(leonida_invite_text(&code.format_string()), whole);
     let mut eve = Pal::enters(EVE, at, code, Some(Secret::parse("2222-2222").unwrap()));
+    eve.bluffs = true;
     let mut friend = Pal::enters(OTHER, at, code, Some(wrong()));
     let mut all = [&mut host, &mut eve, &mut friend];
     let both = |p: &[&mut Pal]| p[0].hears_us() && p[2].hears_us() && there().len() == 2;
@@ -801,6 +871,7 @@ fn room_the_next_host_lets_in_with_the_same_invitation() {
     friend.heard.clear();
     let mut late = Pal::enters(FRIEND + 7, at, code, Some(wrong()));
     let mut again = Pal::enters(EVE + 7, at, code, Some(Secret::parse("2222-2222").unwrap()));
+    again.bluffs = true;
     let mut all = [&mut eve, &mut friend, &mut late, &mut again];
     assert!(until(&mut all, |p| p[1].hears_us() && p[2].hears_us()));
     go(&mut all, 1_500);
@@ -859,7 +930,9 @@ fn lan_who_finds_the_address_is_not_in_and_the_invitation_is_whole() {
     );
     let code = RoomCode::parse(&code).unwrap();
     let mut eve = Pal::enters(EVE, at, code, None);
+    eve.bluffs = true;
     let mut liar = Pal::enters(OTHER, at, code, Some(wrong()));
+    liar.bluffs = true;
     let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
     let mut all = [&mut eve, &mut liar, &mut friend];
     let met = |p: &[&mut Pal]| p[2].hears_us() && there() == [FRIEND] && !p[1].news.is_empty();
@@ -877,6 +950,7 @@ fn lan_who_finds_the_address_is_not_in_and_the_invitation_is_whole() {
     let at: SocketAddr = found.addr.parse().unwrap();
     let mut eve = Pal::comes(EVE, at, None);
     let mut liar = Pal::comes(OTHER, at, Some(wrong()));
+    liar.bluffs = true;
     go(&mut [&mut eve, &mut liar], 2_000);
     assert!(there().is_empty());
     eve.knows_nothing();
@@ -889,6 +963,7 @@ fn lan_who_finds_the_address_is_not_in_and_the_invitation_is_whole() {
 fn nothing_is_sent_past_the_door() {
     let (_shut, _relay, at, code, secret) = Shut::room();
     let mut eve = Pal::enters(EVE, at, code, None);
+    eve.bluffs = true;
     eve.talks = false;
     let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
     assert!(until(&mut [&mut eve, &mut friend], |p| p[1].hears_us()));

@@ -378,10 +378,16 @@ fn the_new_host_lets_in_with_the_same_invitation() {
         net.door(id).gone(HOST);
         net.door(id).host_is(ANA);
     }
-    net.run(500);
+    net.said.clear();
+    net.run(1_500);
     assert!(
         net.door(ANA).knows(BOB) && net.door(BOB).knows(ANA),
         "who was in still is"
+    );
+    assert!(net.door(ANA).is_in() && net.door(BOB).is_in());
+    assert!(
+        net.said.iter().all(|s| matches!(whats(&s.3), 1 | 7)),
+        "the key they have still does, no new exchange"
     );
     assert_eq!(net.door(ANA).secret(), &secret());
     let carol = 40;
@@ -444,11 +450,18 @@ fn after_a_cut_a_player_shows_it_again_without_a_new_exchange() {
         net.said.iter().all(|s| matches!(whats(&s.3), 1 | 7)),
         "a question and its answer"
     );
-    // Her number taken by somebody else once she left: the relay says who came in.
+    // Her number taken by somebody else once she left: the relay says who came in. What she had
+    // answered is of no use to them.
+    let here = net
+        .said
+        .iter()
+        .rfind(|s| s.0 == ANA && s.1 == HOST && whats(&s.3) == 7);
+    let here = here.expect("her answer").3.clone();
     net.door(HOST).gone(ANA);
     net.pcs.retain(|p| p.id != ANA);
     net.enters(ANA, wrong());
-    net.run(3_000);
+    net.run(30_000);
+    net.host_hears(Way::Relay(ANA), &here);
     assert!(!net.door(HOST).knows(ANA) && !net.door(BOB).knows(ANA));
 }
 
@@ -505,6 +518,28 @@ fn a_new_port_is_shown_from_before_it_is_believed() {
             new: false
         })
     );
+    // What she answered with, sent again from the port beside, or from hers once she is gone and
+    // the port may be somebody else's.
+    let here = net.said.iter().rfind(|s| s.0 == ANA && whats(&s.3) == 7);
+    let here = here.expect("her answer").3.clone();
+    net.host_hears(Way::Straight(beside), &here);
+    assert_eq!(net.door(HOST).at(beside), None, "from beside");
+    let now = net.now_ms;
+    net.door(HOST).silent(ANA, now);
+    net.host_hears(Way::Straight(new), &here);
+    assert_eq!(
+        net.door(HOST).at(new),
+        Some(ANA),
+        "she herself, the question just asked"
+    );
+    net.door(HOST).silent(ANA, now);
+    net.now_ms += 30_000;
+    net.host_hears(Way::Straight(new), &here);
+    assert_eq!(net.door(HOST).at(new), None, "later");
+    let now = net.now_ms;
+    net.door(HOST).stranger(Way::Straight(new), ANA, now);
+    net.run(50);
+    assert_eq!(net.door(HOST).at(new), Some(ANA));
     // The host's own port may change too.
     let moved = SocketAddr::new(addr(HOST).ip(), 9_000);
     net.pcs[0].at = moved;

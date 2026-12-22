@@ -820,6 +820,43 @@ mod leonida_rx_tests {
         assert!(!ok(&rt), "not known: no");
     }
 
+    /// Somebody who says to be the host is answered only from where the host is: else they would
+    /// pass its question on to this player, and the answer to it, and be this player there.
+    #[test]
+    fn a_question_is_answered_only_from_where_the_player_may_be() {
+        let mut rt = session(COOP_MODE_CLIENT);
+        let secret = leonida_invite::Secret::parse("4HTQ-XB7P").unwrap();
+        rt.door = leonida_invite::Door::guest(secret, &[], GUEST, Way::Relay(HOST), HOST);
+        let mut ask = [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 1, 1]].concat();
+        ask.extend([HOST.to_le_bytes(), GUEST.to_le_bytes()].concat());
+        ask.extend([0; 64]);
+        let answered = |rt: &CoopRuntime, from: &str| {
+            let mut seen = Vec::new();
+            assert!(!door_lets_in(rt, addr(from), &ask, &mut seen), "not for the engine");
+            matches!(seen[..], [AtDoor::Said { likely: true, .. }])
+        };
+        let both = |rt: &CoopRuntime| {
+            (answered(rt, "203.0.113.5:9000"), answered(rt, "198.51.100.9:4000"))
+        };
+        // In a room, by the relay's word.
+        rt.relay_addr = Some(addr(OFFICIAL_PUBLIC_RELAY_ADDR));
+        assert_eq!(both(&rt), (false, false), "not known yet");
+        rt.pending_punch_targets.push(PendingPunchMeta {
+            peer_id: HOST,
+            public_addr: addr("203.0.113.5:4000"),
+            lan_addr: None,
+            nat_type: NAT_UNKNOWN,
+            last_tx_ms: 0,
+            burst_count: 0,
+        });
+        assert_eq!(both(&rt), (true, false));
+        // In a direct session, the address they joined; as its host, who showed they are there.
+        (rt.relay_addr, rt.host_addr) = (None, Some(addr("203.0.113.5:7788")));
+        assert_eq!(both(&rt), (true, false));
+        rt.mode = COOP_MODE_HOST;
+        assert_eq!(both(&rt), (false, false));
+    }
+
     #[test]
     fn a_guest_of_a_direct_session_only_hears_its_host() {
         let mut rt = session(COOP_MODE_CLIENT);
