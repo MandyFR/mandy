@@ -216,7 +216,7 @@ impl Built {
         self.found.clear();
         (self.part, self.list, self.live, self.heap, self.writes) = (src.part, src.list, src.live, src.heap, 0);
         (self.counts, self.count, self.layout) = (src.counts, src.count, src.layout);
-        (self.owed, self.chunk, self.offset) = (src.owed, src.chunk, src.offset);
+        (self.owed, self.chunk, self.offset, self.plain) = (src.owed, src.chunk, src.offset, src.plain);
         self.entries.clone_from(&src.entries);
         self.records.clone_from(&src.records);
         self.owing.clone_from(&src.owing);

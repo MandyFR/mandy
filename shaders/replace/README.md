@@ -50,7 +50,10 @@ the descriptor heap layout.
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
 binds its views from **the translation's** binding interface. A replacement may bind any part of that
-interface and nothing else. So:
+interface and nothing else. A program with a file here is translated in the form this folder is written for, and its
+stages are given lists in it (`emit::replaced`): the lists of its tables through `t252`, each word the slot alone, the
+shifts from `t253`. The other programs may read them otherwise (`LEONIDA_PACKED_SHIFTS`, `LEONIDA_ROOT_TABLES`), so a
+file made "From a translation" starts from one printed with the file's name in the folder, or with both at `0`. So:
 
 - A program the translator refuses has no translation to take the interface from. Its replacement brings an
   `.interface` file, and the interface is made from the console layout and that file (below, "A program that
