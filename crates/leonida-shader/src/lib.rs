@@ -95,6 +95,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/fast_math.rs"),
         include_str!("emit/bitcode/opt/flm3.rs"),
         include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/gates.rs"),
         include_str!("emit/bitcode/opt/gfx_flow.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
@@ -205,6 +206,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_PRESSURE_V2",
     "LEONIDA_F16_INTRINSIC",
     "LEONIDA_JOINED_SCANS",
+    "LEONIDA_WORK_GATES",
     "LEONIDA_LICM_CBUF",
     // `emit::sites::host_ray_queries`: listed walks stay software walks.
     "LEONIDA_SOFTWARE_RT",

@@ -45,6 +45,7 @@ mod bounded_loops;
 mod fast_math;
 mod flm3;
 mod flm_bounds;
+mod gates;
 mod gfx_flow;
 mod mesh_fold_v2;
 mod pressure;

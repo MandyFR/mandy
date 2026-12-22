@@ -1586,6 +1586,9 @@ impl Shader {
         {
             self.m.optimise(super::bitcode::opt::DEAD);
         }
+        if self.threads.is_some() && self.mesh.is_none() && super::passes::work_gates() && self.m.gate_work() > 0 {
+            self.m.verify_after("gate_work");
+        }
         if super::passes::full_fast_math() {
             self.m.mark_fast_ops();
         }

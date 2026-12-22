@@ -3044,6 +3044,56 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    /// A program of 32 lanes that stores at each lane's dword 12 rounds of `x * 1.5 + 1` from the
+    /// lane's number where that is under `s0`, else the number.
+    fn one_sided_cs(gated: bool) -> HostShader {
+        const fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+            op << 25 | dst << 17 | src1 << 9 | src0
+        }
+        const VGPR: u32 = 256;
+        // s_mov_b32 s5, 0; the raw view at table byte 32; v1 = v2 = float(v0); v4 = 1.5
+        let mut words = vec![s_mov_b32(5, 0x80), s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20];
+        words.extend([vop1(0x006, 1, 256), vop1(0x001, 2, 256 + 1), vop1(0x001, 4, 255), 1.5f32.to_bits()]);
+        for _ in 0..12 {
+            // v_mul_f32 v2, v2, v4; v_add_f32 v2, 1.0, v2
+            words.extend([vop2(0x08, 2, VGPR + 2, 4), vop2(0x03, 2, 242, 2)]);
+        }
+        // v_cmp_gt_u32 vcc, s0, v0; v_cndmask_b32 v3, v1, v2, vcc; v5 = 4 * v0
+        words.extend([0x7C00_0000 | 0xC4 << 17, vop2(0x01, 3, VGPR + 1, 2), vop2(0x1A, 5, 130, 0)]);
+        // buffer_store_dword v3, v5, s[16:19], 0 offen
+        let [a, b] = buffer_store_dword(3, 16, 0);
+        words.extend([a | 1 << 12, b | 5]);
+        super::super::passes::with_work_gates(gated, || constants_program(super::super::CONSTANTS_CBV_DEFAULT, words))
+    }
+
+    /// Work for one side of a choice behind a branch (`LEONIDA_WORK_GATES`) gives every lane what it
+    /// had, where the wave is mixed, none of it takes that side and all of it does; on the hardware
+    /// and on WARP.
+    #[test]
+    fn work_behind_a_branch_gives_each_lane_what_it_had() {
+        let [plain, gated] = [false, true].map(one_sided_cs);
+        assert_ne!(plain.dxil, gated.dxil, "the work goes behind a branch");
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            for below in [12u32, 0, 64] {
+                let want: Vec<u32> = (0..32u32)
+                    .map(|n| if n < below { (0..12).fold(n as f32, |x, _| x * 1.5 + 1.0) } else { n as f32 }.to_bits())
+                    .collect();
+                for (form, what) in [(&plain, "plain"), (&gated, "behind a branch")] {
+                    let got = run_constants_n(&host, form, PAIR, [below, 0], 32).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                    assert_eq!(got, want, "{backend}, {what}, under {below}");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
     /// Fixed reads of a table's constants at every place in a row (bytes 4, 8 and 12 modulo 16),
     /// x2 and x4 reads across two rows, reads across the end of the first `CONSTANT_WINDOW`
     /// bytes (a row through the view, the next raw), and, from constants that begin 0x7ff0 bytes
