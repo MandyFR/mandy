@@ -547,7 +547,11 @@ impl Made {
                         ShareMsg::Offer { to, id, offer }
                     }
                     ShareMsg::Answer { to, .. } if to == me => cmd.msg,
-                    // For another player, or not known to this version.
+                    // For one of this player's weapons on the ground, and the owner's word on one
+                    // this player asked for: `crate::gifts` and the hook look whether it is so.
+                    ShareMsg::Take { owner, .. } if owner == me => cmd.msg,
+                    ShareMsg::Taken { by, .. } if by == me => cmd.msg,
+                    // For another player.
                     ShareMsg::Offer { .. }
                     | ShareMsg::Answer { .. }
                     | ShareMsg::Take { .. }
@@ -1048,12 +1052,14 @@ mod tests {
         let passed = (1..=100).filter(|i| one(&mut m, offer(ME, *i, Money, 0, 5), at(*i)).is_some()).count();
         assert_eq!(passed, 4, "in five seconds");
         assert!((101..=200).all(|i| one(&mut m, offer(ME, 1, Money, 0, 5), at(i)).is_some()));
-        // Nothing of the ground's yet, and no answer to another.
+        // Only what is said to this player.
         let of = |msg| SharedCmd { peer_id: 7, msg };
         let rest = vec![
+            of(ShareMsg::Take { owner: 2, id: 1 }),
+            of(ShareMsg::Taken { by: 2, id: 1 }),
+            of(ShareMsg::Answer { to: 2, id: 1, yes: true }),
             of(ShareMsg::Take { owner: ME, id: 1 }),
             of(ShareMsg::Taken { by: ME, id: 1 }),
-            of(ShareMsg::Answer { to: 2, id: 1, yes: true }),
             of(ShareMsg::Answer { to: ME, id: 1, yes: true }),
         ];
         assert_eq!(new().hold(rest.clone(), &there, ME, start), rest[3..]);

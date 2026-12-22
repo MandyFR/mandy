@@ -317,6 +317,13 @@ impl Theirs {
         self.all.iter().filter(|h| h.entity != 0).map(|h| (h.kind, h.entity))
     }
 
+    /// The copy of this kind nearest to `me`, within so many metres: whose it is, and what they say of it.
+    pub(crate) fn nearest(&self, kind: ThingKind, me: [f32; 3], metres: f32) -> Option<(u32, Thing)> {
+        let near = |h: &&Held| h.kind == kind && h.entity != 0 && apart(h.thing.pos, me) <= metres;
+        let nearest = self.all.iter().filter(near);
+        nearest.min_by(|a, b| apart(a.thing.pos, me).total_cmp(&apart(b.thing.pos, me))).map(|h| (h.owner, h.thing))
+    }
+
     pub(crate) fn has(&self, entity: u64) -> bool {
         self.there().any(|t| t.1 == entity) || self.going.iter().any(|g| g.1 == entity)
     }

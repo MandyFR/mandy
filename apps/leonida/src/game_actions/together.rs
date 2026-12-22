@@ -57,6 +57,12 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
             TogetherSaid::TooSoon => tell("Wait a moment.", true),
         }
     }
+    if let Some(weapon) = share::weapon_put_away() {
+        // SAFETY: forwarded from this function's contract.
+        if let Ok(carried) = unsafe { weapons::carries(game, weapon) } {
+            share::weapon_gone(weapon, !carried);
+        }
+    }
     if let Some(offer) = together::taken() {
         // SAFETY: forwarded from this function's contract.
         let done = unsafe { take(game, offer) };

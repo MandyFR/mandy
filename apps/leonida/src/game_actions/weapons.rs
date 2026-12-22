@@ -78,17 +78,26 @@ fn in_its_place(wanted: u32, carried: &[u32]) -> Vec<u32> {
 
 /// The weapons of the menu's list the player carries.
 unsafe fn carried(game: &Game) -> Result<Vec<u32>, String> {
-    // SAFETY: forwarded from this function's contract.
-    let [p0, p1] = unsafe { game.player_ref() }?;
     let mut out = Vec::new();
     for weapon in leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all) {
-        // SAFETY: the ped, a hash, an int and a BOOL.
-        let has = unsafe { game.native(HAS_PED_GOT_WEAPON, &[p0, p1, u64::from(weapon.hash), 0, 0]) }?;
-        if has[0] & 0xFF != 0 {
+        // SAFETY: forwarded from this function's contract.
+        if unsafe { carries(game, weapon.hash) }? {
             out.push(weapon.hash);
         }
     }
     Ok(out)
+}
+
+/// Whether the player carries this weapon, in the hand or not.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn carries(game: &Game, weapon: u32) -> Result<bool, String> {
+    // SAFETY: forwarded from this function's contract.
+    let [p0, p1] = unsafe { game.player_ref() }?;
+    // SAFETY: the ped, a hash, an int and a BOOL.
+    let has = unsafe { game.native(HAS_PED_GOT_WEAPON, &[p0, p1, u64::from(weapon), 0, 0]) }?;
+    Ok(has[0] & 0xFF != 0)
 }
 
 /// Whether a swap has a step to take at this update.

@@ -133,9 +133,14 @@ fn weapon(hash: u32) -> Option<&'static str> {
     all.into_iter().find(|w| w.hash == hash).map(|w| w.label)
 }
 
-/// What is held out to this player first, as it is said.
+/// What is held out to this player first, as it is said; else another's weapon at their feet.
 pub fn held() -> Option<String> {
-    gifts::held().map(|(from, offer)| held_text(&name_of(from), offer))
+    let offer = gifts::held().map(|(from, offer)| held_text(&name_of(from), offer));
+    offer.or_else(|| gifts::feet().map(weapon_words))
+}
+
+fn weapon_words(hash: u32) -> String {
+    words(Offer { kind: OfferKind::Weapon, item: hash, amount: 0 })
 }
 
 fn held_text(from: &str, offer: Offer) -> String {
@@ -150,7 +155,7 @@ static TAKEN: Mutex<VecDeque<Offer>> = Mutex::new(VecDeque::new());
 
 /// This player's yes or no to [`held`].
 pub fn answer(yes: bool) -> bool {
-    let Some((from, offer)) = gifts::answer(yes) else { return false };
+    let Some((from, offer)) = gifts::answer(yes) else { return yes && gifts::pick_up() };
     match offer.kind {
         _ if !yes => {}
         OfferKind::Come => go_to(from),
@@ -201,6 +206,11 @@ pub(super) fn step() {
     let now = Instant::now();
     for happened in gifts::happened() {
         tell(match happened {
+            Happened::AtFeet { weapon } => ask(weapon_words(weapon)),
+            Happened::Got { offer } => {
+                lock(&TAKEN).push_back(offer);
+                continue;
+            }
             Happened::Held { from, offer } => {
                 *lock(&REMIND) = Some(now + REMIND_AFTER);
                 ask(held_text(&name_of(from), offer))

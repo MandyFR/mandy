@@ -120,8 +120,10 @@ impl World for Title<'_> {
         match kind {
             ThingKind::Vehicle => is_vehicle_model(self.base, self.rvas, id),
             ThingKind::Object => is_object_model(self.base, self.rvas, id),
+            // A weapon on the ground is shown as the object it is.
+            ThingKind::Weapon => thing.item != 0 && is_object_model(self.base, self.rvas, id),
             // Not made yet by this version.
-            ThingKind::Person | ThingKind::Weapon => false,
+            ThingKind::Person => false,
         }
     }
 
@@ -264,7 +266,19 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
         step_objects(&title, session, free);
     }
     let own = (session && tick % LOOK_EVERY == 0)
-        .then(|| [(ThingKind::Vehicle, own_vehicle(&title)), (ThingKind::Object, own_objects(&title))]);
+        .then(|| {
+            [
+                (ThingKind::Vehicle, own_vehicle(&title)),
+                (ThingKind::Object, own_objects(&title)),
+                (ThingKind::Weapon, own_weapons(&title, me)),
+            ]
+        });
+    if session {
+        give_dropped(&title, crate::gifts::asked_for());
+        crate::gifts::at_feet(weapon_at_feet(&title, me));
+    } else {
+        forget_ground();
+    }
     let there: Vec<u32> = title.players.iter().map(|p| p.id).collect();
     let mut say = crate::share::with(|s| {
         if !session {

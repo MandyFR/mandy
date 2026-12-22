@@ -5,12 +5,15 @@
 //! and is gone if they say nothing. Nothing is taken from the giver either. The giver says it each
 //! second until it is answered, and one who was asked answers each time it is said again, so that a
 //! lost packet changes nothing. What passes at all is `crate::guard`'s.
+//!
+//! A weapon another player put down is the other way round: this player asks for the one at their
+//! feet, and its owner's word gives it, only while it is asked for.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use menyoo_mp_proto::{Offer, OfferKind, ShareMsg};
+use menyoo_mp_proto::{Offer, OfferKind, ShareMsg, Thing};
 
 /// How long something is held out, and how often that is said.
 pub const HELD_FOR: Duration = Duration::from_secs(20);
@@ -30,6 +33,10 @@ pub enum Happened {
     Taken { by: u32, offer: Offer },
     Refused { by: u32, offer: Offer },
     NoAnswer { by: u32, offer: Offer },
+    /// This weapon of another player's lies at this player's feet.
+    AtFeet { weapon: u32 },
+    /// The weapon asked for is this player's.
+    Got { offer: Offer },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,17 +66,46 @@ struct Answered {
     due: bool,
 }
 
+/// A weapon asked of its owner, who has not answered yet.
+#[derive(Clone, Copy, Debug)]
+struct Asking {
+    owner: u32,
+    id: u16,
+    offer: Offer,
+    until: Instant,
+    said: Option<Instant>,
+}
+
+/// How long one is asked for, and how often.
+const ASKING_FOR: Duration = Duration::from_secs(4);
+const ASKED_EVERY: Duration = Duration::from_millis(400);
+
 struct Gifts {
     last_id: u16,
     giving: Vec<Giving>,
     held: Vec<Held>,
     answered: Vec<Answered>,
     happened: Vec<Happened>,
+    /// The weapon at this player's feet: whose, their number of it, and what it is.
+    feet: Option<(u32, u16, Offer)>,
+    asking: Option<Asking>,
+    /// Weapons of this player's that others ask for, and what they are to be told.
+    asked_for: Vec<(u32, u16)>,
+    handed_over: Vec<(u32, u16)>,
 }
 
 impl Gifts {
-    const NEW: Gifts =
-        Gifts { last_id: 0, giving: Vec::new(), held: Vec::new(), answered: Vec::new(), happened: Vec::new() };
+    const NEW: Gifts = Gifts {
+        last_id: 0,
+        giving: Vec::new(),
+        held: Vec::new(),
+        answered: Vec::new(),
+        happened: Vec::new(),
+        feet: None,
+        asking: None,
+        asked_for: Vec::new(),
+        handed_over: Vec::new(),
+    };
 
     fn give(&mut self, to: u32, offer: Offer, now: Instant) -> bool {
         let same = |g: &Giving| (g.to, g.offer) == (to, offer);
@@ -109,8 +145,39 @@ impl Gifts {
                     });
                 }
             }
-            ShareMsg::Things { .. } | ShareMsg::Take { .. } | ShareMsg::Taken { .. } => {}
+            ShareMsg::Take { id, .. } => {
+                if self.asked_for.len() < HELD_MOST && !self.asked_for.contains(&(from, id)) {
+                    self.asked_for.push((from, id));
+                }
+            }
+            ShareMsg::Taken { id, .. } => {
+                if let Some(a) = self.asking.take_if(|a| (a.owner, a.id) == (from, id) && now < a.until) {
+                    self.happened.push(Happened::Got { offer: a.offer });
+                }
+            }
+            ShareMsg::Things { .. } => {}
         }
+    }
+
+    /// What lies at this player's feet now.
+    fn at_feet(&mut self, weapon: Option<(u32, Thing)>) {
+        let now = weapon.map(|(owner, t)| {
+            let offer = Offer { kind: OfferKind::Weapon, item: t.item, amount: u32::from(t.amount) };
+            (owner, t.id, offer)
+        });
+        if now != self.feet {
+            self.feet = now;
+            self.happened.extend(now.map(|(.., offer)| Happened::AtFeet { weapon: offer.item }));
+        }
+    }
+
+    /// Asks for the weapon at this player's feet.
+    fn pick_up(&mut self, now: Instant) -> bool {
+        let Some((owner, id, offer)) = self.feet else { return false };
+        if self.asking.is_none_or(|a| now >= a.until) {
+            self.asking = Some(Asking { owner, id, offer, until: now + ASKING_FOR, said: None });
+        }
+        true
     }
 
     /// What is held out to this player first.
@@ -150,6 +217,14 @@ impl Gifts {
                 out.push(ShareMsg::Offer { to: g.to, id: g.id, offer: g.offer });
             }
         }
+        self.asking.take_if(|a| now >= a.until || !there.contains(&a.owner));
+        if let Some(a) = &mut self.asking
+            && a.said.is_none_or(|at| now.saturating_duration_since(at) >= ASKED_EVERY)
+        {
+            a.said = Some(now);
+            out.push(ShareMsg::Take { owner: a.owner, id: a.id });
+        }
+        out.extend(self.handed_over.drain(..).map(|(by, id)| ShareMsg::Taken { by, id }));
         for a in self.answered.iter_mut().filter(|a| a.due) {
             a.due = false;
             out.push(ShareMsg::Answer { to: a.from, id: a.id, yes: a.yes });
@@ -158,7 +233,13 @@ impl Gifts {
     }
 
     fn is_empty(&self) -> bool {
-        self.giving.is_empty() && self.held.is_empty() && self.answered.is_empty()
+        self.giving.is_empty()
+            && self.held.is_empty()
+            && self.answered.is_empty()
+            && self.asking.is_none()
+            && self.feet.is_none()
+            && self.asked_for.is_empty()
+            && self.handed_over.is_empty()
     }
 }
 
@@ -191,6 +272,32 @@ pub fn answer(yes: bool) -> Option<(u32, Offer)> {
 /// What happened since the last call.
 pub fn happened() -> Vec<Happened> {
     if ANY.load(Ordering::Acquire) { with(|g| std::mem::take(&mut g.happened)) } else { Vec::new() }
+}
+
+/// The weapon at this player's feet, another's.
+pub fn feet() -> Option<u32> {
+    if ANY.load(Ordering::Acquire) { with(|g| g.feet.map(|f| f.2.item)) } else { None }
+}
+
+/// Asks its owner for it. False when there is none.
+pub fn pick_up() -> bool {
+    ANY.load(Ordering::Acquire) && with(|g| g.pick_up(Instant::now()))
+}
+
+pub(crate) fn at_feet(weapon: Option<(u32, Thing)>) {
+    if weapon.is_some() || ANY.load(Ordering::Acquire) {
+        with(|g| g.at_feet(weapon));
+    }
+}
+
+/// The weapons of this player's that others ask for: who, and its number.
+pub(crate) fn asked_for() -> Vec<(u32, u16)> {
+    if ANY.load(Ordering::Acquire) { with(|g| std::mem::take(&mut g.asked_for)) } else { Vec::new() }
+}
+
+/// It is theirs, and they are told.
+pub(crate) fn hand_over(by: u32, id: u16) {
+    with(|g| g.handed_over.push((by, id)));
 }
 
 pub(crate) fn hear(from: u32, msg: &ShareMsg) {
@@ -265,6 +372,42 @@ mod tests {
         // One who left has nothing to give, and is waited for no more.
         assert!(me.give(FRIEND, GUN, late));
         assert!(me.say(&[9], late).is_empty() && me.giving.is_empty());
+    }
+
+    #[test]
+    fn a_weapon_on_the_ground_is_given_by_its_owner_to_one_who_asks_for_it() {
+        let (mut me, now) = (Gifts::NEW, Instant::now());
+        let gun = Thing { id: 4, item: 77, amount: 30, ..Thing::default() };
+        let taken = ShareMsg::Taken { by: ME, id: 4 };
+        // Not asked for: whatever they say, it is not this player's.
+        me.at_feet(Some((FRIEND, gun)));
+        me.hear(FRIEND, &taken, now);
+        assert_eq!(me.happened, [Happened::AtFeet { weapon: 77 }]);
+        me.at_feet(Some((FRIEND, gun)));
+        assert_eq!(me.happened.len(), 1, "told once");
+        // Asked for: the owner's word, for that one, once.
+        assert!(me.pick_up(now) && me.pick_up(now));
+        assert_eq!(me.say(&[FRIEND], now), [ShareMsg::Take { owner: FRIEND, id: 4 }]);
+        me.hear(3, &taken, now);
+        me.hear(FRIEND, &ShareMsg::Taken { by: ME, id: 5 }, now);
+        assert_eq!(me.happened.len(), 1);
+        me.hear(FRIEND, &taken, now);
+        me.hear(FRIEND, &taken, now);
+        let offer = Offer { kind: OfferKind::Weapon, item: 77, amount: 30 };
+        assert_eq!(me.happened[1..], [Happened::Got { offer }]);
+        // No answer: asked for a while, and an answer after that is too late.
+        assert!(me.pick_up(now));
+        assert_eq!(me.say(&[FRIEND], now + ASKED_EVERY).len(), 1);
+        let late = now + ASKING_FOR;
+        me.hear(FRIEND, &taken, late);
+        assert!(me.say(&[FRIEND], late).is_empty() && me.happened.len() == 2);
+        me.at_feet(None);
+        assert!(!me.pick_up(late) && me.is_empty());
+        // The owner's side: each who asks is asked about once.
+        for _ in 0..50 {
+            me.hear(FRIEND, &ShareMsg::Take { owner: ME, id: 1 }, now);
+        }
+        assert_eq!(std::mem::take(&mut me.asked_for), [(FRIEND, 1)]);
     }
 
     #[test]

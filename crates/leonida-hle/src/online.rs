@@ -802,6 +802,16 @@ pub mod share {
         hook::leonida_ask_object(if all { hook::ObjectAsk::Clear } else { hook::ObjectAsk::TakeBack });
     }
 
+    /// A weapon that left this player's hand, for which [`weapon_gone`] is to be told whether they still carry it.
+    pub fn weapon_put_away() -> Option<u32> {
+        hook::leonida_weapon_put_away()
+    }
+
+    /// `gone`: it lies on the ground, for the others to see and take.
+    pub fn weapon_gone(weapon: u32, gone: bool) {
+        hook::leonida_weapon_gone(weapon, gone);
+    }
+
     pub fn object_said() -> Option<ObjectSaid> {
         hook::leonida_object_said()
     }
