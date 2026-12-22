@@ -219,6 +219,18 @@ fn check_mycp(p: &MycpPacket) {
             assert_line("victim", &k.victim, MAX_KILL_NAME_BYTES);
             assert_line("weapon", &k.weapon, MAX_KILL_WEAPON_BYTES);
         }
+        MycpPacket::Share(s) => {
+            assert!(s.peer_id != 0);
+            if let ShareMsg::Things { things, .. } = &s.msg {
+                assert!(things.len() <= MAX_THINGS);
+                for t in things {
+                    assert!(t.id != 0);
+                    assert_pos(t.pos);
+                    t.turn.iter().for_each(|&a| assert_angle(a));
+                    assert!(t.vel.iter().all(|v| v.abs() <= 330.0));
+                }
+            }
+        }
     }
 }
 
@@ -313,6 +325,15 @@ fn headers() -> Vec<Vec<u8>> {
             v.push(h);
         }
     }
+    // Leonida's packet: from player 9, one header for each message and each kind of thing.
+    for (msg, kind) in (1..=6).map(|k| (1, k)).chain((2..=6).map(|m| (m, 0))) {
+        let mut h = COOP_MAGIC.to_vec();
+        h.extend([COOP_PROTO_VER, PKT_SHARE, b'M', 1, 9, 0, 0, 0, 1, 0, msg]);
+        if msg == 1 {
+            h.extend([kind, 0]);
+        }
+        v.push(h);
+    }
     for kind in 1..=RLY_MASTER_SERVERS {
         let mut h = RELAY_MAGIC.to_vec();
         h.extend([RELAY_PROTO_VER, kind]);
@@ -346,6 +367,21 @@ fn hostile(rng: &mut Rng, header: &[u8]) -> Vec<u8> {
         }
     }
     buf.truncate((header.len() + len).min(MAX_UDP_PAYLOAD + 8));
+    if header.get(5) == Some(&PKT_SHARE) && header[..4] == COOP_MAGIC && rng.below(4) != 0 {
+        // Its length has to be right to the byte.
+        let whole = match header[14] {
+            1 => {
+                let count = (buf.len() - 17) / 47;
+                buf[16] = count as u8;
+                17 + count * 47
+            }
+            2 => 30,
+            3 => 22,
+            _ => 21,
+        };
+        buf.resize(whole, 1);
+        return buf;
+    }
     if rng.below(4) != 0 {
         let total = buf.len();
         if header[..4] == RELAY_MAGIC && total >= 8 {

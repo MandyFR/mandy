@@ -4013,6 +4013,8 @@ pub enum MycpPacket {
     PartySync(PartySyncPacket),
     Chat(ChatPacket),
     KillNotice(KillNoticePacket),
+    /// Leonida's own (`share.rs`): an engine without it drops the packet as an unknown kind.
+    Share(crate::share::SharePacket),
 }
 
 impl MycpPacket {
@@ -4027,6 +4029,7 @@ impl MycpPacket {
             Self::PartySync(p) => p.encode(),
             Self::Chat(p) => p.encode(),
             Self::KillNotice(p) => p.encode(),
+            Self::Share(p) => p.encode(),
         }
     }
 
@@ -4048,6 +4051,7 @@ impl MycpPacket {
             PKT_PARTY_SYNC => PartySyncPacket::decode(buf).map(Self::PartySync),
             PKT_CHAT => ChatPacket::decode(buf).map(Self::Chat),
             PKT_KILL_NOTICE => KillNoticePacket::decode(buf).map(Self::KillNotice),
+            crate::share::PKT_SHARE => crate::share::SharePacket::decode(buf).map(Self::Share),
             _ => None,
         }
     }

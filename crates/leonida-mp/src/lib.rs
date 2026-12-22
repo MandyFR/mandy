@@ -13,6 +13,7 @@ extern crate std;
 pub mod math_core;
 pub mod mycp;
 pub mod myrl;
+pub mod share;
 pub mod sync_math;
 pub mod wire;
 
@@ -23,5 +24,6 @@ pub use math_core::{
 };
 pub use mycp::*;
 pub use myrl::*;
+pub use share::*;
 pub use sync_math::*;
 pub use wire::*;
