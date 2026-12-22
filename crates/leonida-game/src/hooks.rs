@@ -1592,6 +1592,13 @@ pub struct Hooks {
     /// the limit they tell only a part of the turn. Made nops of its length,
     /// which is the way of a slower turn.
     pub turn_limit: Option<Load>,
+    /// Where the draw of a character's hair works its flags out (`apps/leonida`
+    /// `hooks.rs` `hair_sun_shadows`): bit 28, which has an area made for the
+    /// sun's hair shadow programs, is set only when `rt_local_shadows` was
+    /// above Low at the start. The block's first instructions (a test, its
+    /// `je` and a load) become ones that set the bit and jump to where the
+    /// block's two ways meet; the rest of it is not reached any more.
+    pub hair_sun_shadows: Option<Load>,
     /// The Screen Probes reset's latch of the GI probe spacing (`apps/leonida`
     /// `hooks.rs` `gi_probe_latch`): `cmp r15d, esi; cmovae r15d, esi`, where
     /// `esi` is the selected GI quality row's spacing and `r15d` the spacing
@@ -2028,6 +2035,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
         // push rsi, rdi; sub rsp, 28h.
         turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
+    }),
+    // `cmp byte [flag], 0; je; mov cl, [flag]; ...; jmp +5`, 35 bytes to where its other way begins.
+    hair_sun_shadows: Some(Load {
+        rva: 0x3B_10A5,
+        old: Code::new(35, 0x83b3_063f_e950_cfa6),
+        at: 0,
+        // mov eax, [rbp-10h]; mov ecx, 10000000h; jmp to title+0x3B10CD; nop.
+        to: &[0x8B, 0x45, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x10, 0xEB, 0x1E, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        new: Code::new(35, 0x56b8_28ad_8650_2670),
     }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
@@ -2657,7 +2673,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 203);
+        assert_eq!(all.len(), 204);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
@@ -2667,6 +2683,26 @@ mod tests {
             let found = there(rva, 7).unwrap();
             assert_eq!(found[2], 0x05 | (register & 7) << 3, "title+{rva:#x}: the register");
         }
+    }
+
+    /// The change sets bit 28 alone and jumps to where the block's two ways meet, over whole
+    /// instructions; with the player's own copy (skipped without), what it makes is what the
+    /// table says, and the block's own jump lands at the same place.
+    #[test]
+    fn the_hair_flag_is_set_on_the_way_the_block_ends() {
+        let build = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        let p = hooks(build).and_then(|h| h.hair_sun_shadows).expect("the build's entry");
+        let meet = 0x3B_10CD;
+        assert_eq!((p.at, p.to.len()), (0, 15));
+        assert_eq!((p.to[3], u32::from_le_bytes(p.to[4..8].try_into().unwrap())), (0xB9, 1 << 28), "mov ecx, bit 28");
+        assert_eq!((p.to[8], p.rva + 10 + usize::from(p.to[9])), (0xEB, meet), "jmp");
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let mut block = leonida_core::title_code::in_file(&file, p.rva, p.old.length()).expect("in the file").to_vec();
+        assert_eq!((block[33], p.rva + 35 + usize::from(block[34])), (0xEB, meet), "the block's own way there");
+        // A compare with memory (7 bytes), a `je` (2) and a load of a byte (6) give way.
+        assert_eq!((block[7], 7 + 2 + 6), (0x74, p.to.len()));
+        block[..p.to.len()].copy_from_slice(p.to);
+        assert!(p.new.is(&block));
     }
 
     /// Jenkins' one-at-a-time hash, as the title names its profiles.
