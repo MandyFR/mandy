@@ -3,6 +3,8 @@
 //! Only per-build offsets live here (nothing of the title
 //! itself). Every lookup checks the build's hash first.
 
+use leonida_core::title_code::Code;
+
 /// First 16 hex digits of the BLAKE3 of the Series X 1.0.2.1 executable.
 pub(crate) const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
@@ -30,7 +32,7 @@ const WATCHDOG_QUIT: usize = 0x71b6340;
 /// Where the watchdog kills the process (title+0x23cf683):
 /// `mov dword ptr [0], 0x4d8bd421`.
 const WATCHDOG_TRAP: usize = 0x23cf683;
-const WATCHDOG_TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+const WATCHDOG_TRAP_CODE: Code = Code::new(11, 0xb2bf_551c_1d21_0ff0);
 
 /// The address of the title's watchdog quit flag ([`WATCHDOG_QUIT`]) in the
 /// image at `base` whose original BLAKE3 is `hash`, when the watchdog's trap
@@ -41,8 +43,6 @@ pub fn watchdog_quit_flag(base: usize, hash: &blake3::Hash) -> Option<usize> {
     }
     // SAFETY: inside the mapped image of the build the offsets were read
     // from; code is readable.
-    let found = unsafe {
-        std::slice::from_raw_parts((base + WATCHDOG_TRAP) as *const u8, WATCHDOG_TRAP_BYTES.len())
-    };
-    (found == WATCHDOG_TRAP_BYTES).then_some(base + WATCHDOG_QUIT)
+    let found = unsafe { WATCHDOG_TRAP_CODE.read(base + WATCHDOG_TRAP) };
+    found.map(|_| base + WATCHDOG_QUIT)
 }
