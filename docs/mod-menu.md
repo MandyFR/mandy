@@ -102,10 +102,11 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 - Vehicles > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
   (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
-  A car, motorcycle or bicycle is then stood 4 m ahead of the player (where the player is with "Spawn inside",
-  who is then put at the wheel), facing the player's way, on the ground (`game_actions/placed.rs`); larger ones
-  (motorhomes and the longest vans, buses, trucks, planes, boats, trains, trailers), and any spawned while the
-  player is in a vehicle, keep the place the title gives. The title's spawn can make its vehicle some updates
+  It is then stood ahead of the player, 4 m for a car, motorcycle or bicycle and up to 14 m for a plane (where the
+  player is with "Spawn inside", who is then put at the wheel), facing the player's way, on the ground
+  (`game_actions/placed.rs`). With the player in a vehicle that stays (not one spawned before), it is stood 4 m
+  further, past that one, and goes on at its speed with "Spawn inside". Boats, trains and the two airliners keep
+  the place the title gives. The title's spawn can make its vehicle some updates
   after the call (seen: the first spawn after a vehicle a script spawned, the autopilot mod's at the start,
   whatever the model): a spawn whose kept vehicle id did not change at once is looked at again 30 updates later,
   in its place in the order asked: the spawns asked after it wait behind it for those updates. Made by then, it

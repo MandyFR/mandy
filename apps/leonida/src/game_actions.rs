@@ -419,8 +419,6 @@ struct SpawnWait {
 struct Retry {
     /// The id the title kept when the first call made nothing at once (`None` when it could not be read).
     kept: Option<u32>,
-    /// Whether the player was in a vehicle at the first call (what the placing goes by).
-    was_in: bool,
 }
 
 impl SpawnWait {
@@ -510,12 +508,6 @@ fn take_spawn(retry: Option<Retry>, before: Option<u32>, call: impl FnOnce() -> 
     } else {
         Taken::Nothing { kept: before }
     }
-}
-
-/// Whether the placing goes by the player being in a vehicle: in one now (`in_now`), or at the first call of a
-/// spawn looked at again (got in since, the vehicle is not put over theirs; got out since, it is placed as asked).
-fn was_in_vehicle(retry: Option<Retry>, in_now: impl FnOnce() -> bool) -> bool {
-    retry.is_some_and(|r| r.was_in) || in_now()
 }
 
 /// Whether the model a spawn asked for is let go once it was taken: not while it is still to be looked at again.
@@ -1894,8 +1886,8 @@ impl Game {
     }
 
     /// The title's vehicle spawn with `key`, as its vehicle cheats call it, and whether it made a vehicle; `retry`:
-    /// what a first call that made nothing keeps, the id the title kept then and whether the player was in a vehicle
-    /// (a vehicle made since was made by that call, late, and the title's spawn is not called again).
+    /// what a first call that made nothing keeps, the id the title kept then (a vehicle made since was made by that
+    /// call, late, and the title's spawn is not called again).
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -1910,17 +1902,13 @@ impl Game {
         // The id of the title's spawned vehicle before and after its spawn: the same one when it made nothing.
         let id_now = || self.spawned_places_once().and_then(|at| read_u32(at.id));
         let before = id_now();
-        let was_in = was_in_vehicle(retry, || {
-            // SAFETY: on the title's thread, from the deferred call.
-            unsafe { self.vehicle_ref() }.is_ok()
-        });
         let taken = take_spawn(retry, before, || {
             // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
             unsafe { call(key) };
             id_now()
         });
         let late = match taken {
-            Taken::Nothing { kept } => return Ok(Spawn::Nothing(Retry { kept, was_in })),
+            Taken::Nothing { kept } => return Ok(Spawn::Nothing(Retry { kept })),
             Taken::Late => true,
             Taken::Made => false,
         };
@@ -1928,7 +1916,7 @@ impl Game {
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         (spawned.id, spawned.reference) = (0, None);
         drop(spawned);
-        placed::made(was_in);
+        placed::made();
         // SAFETY: on the title's thread, from the deferred call.
         unsafe { effects::spawned(self, frame) };
         Ok(Spawn::Made(format!(
@@ -3003,7 +2991,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Some(vehicle) => {
                 // The vehicle is read once made, to stand it where the player is: counted as pending until the
                 // title's thread takes the spawn, so the vehicle before is not taken for it.
-                placed::place_next(leonida_menu::vehicles::stands(id), model_key(vehicle.model));
+                placed::place_next(leonida_menu::vehicles::room(id), model_key(vehicle.model));
                 {
                     let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
                     (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
@@ -3494,14 +3482,14 @@ mod tests {
 
     #[test]
     fn a_spawn_that_made_nothing_is_asked_again_once_after_a_wait() {
-        let r = |kept| Retry { kept, was_in: false };
+        let r = |kept| Retry { kept };
         let first = SpawnWait { key: 1, asked_at: 90, requested: true, asked_when: t0(), retry: None };
         let later = SpawnWait { key: 2, ..first };
         let (mut waits, mut pending) = (VecDeque::from([later]), 1);
-        let kept = Retry { kept: Some(0x41), was_in: true };
+        let kept = Retry { kept: Some(0x41) };
         assert!(ask_again(&mut waits, &mut pending, first, 100, t0(), kept));
         assert_eq!(pending, 2, "counted pending again");
-        assert_eq!(waits.front(), Some(&SpawnWait { asked_at: 100, retry: Some(kept), ..first }), "was_in kept");
+        assert_eq!(waits.front(), Some(&SpawnWait { asked_at: 100, retry: Some(kept), ..first }));
         assert_eq!(waits.get(1), Some(&later), "the spawn asked after it stays behind it");
         let again_wait = waits.pop_front().unwrap();
         assert!(!ask_again(&mut waits, &mut pending, again_wait, 130, t0(), kept), "asked again once, never more");
@@ -3514,12 +3502,6 @@ mod tests {
         assert!(!made_late(None, Some(0x0104_01cb)), "a first ask");
         // The model is let go once taken, not while it is still to be looked at again.
         assert!(lets_model_go(&first, false) && !lets_model_go(&first, true));
-        // In a vehicle at the first call, or now (got in during the wait).
-        let at_first = |was_in| Some(Retry { kept: None, was_in });
-        assert!(was_in_vehicle(at_first(true), || false));
-        assert!(was_in_vehicle(at_first(false), || true), "got in during the wait");
-        assert!(!was_in_vehicle(at_first(false), || false));
-        assert!(was_in_vehicle(None, || true) && !was_in_vehicle(None, || false));
         assert!(!lets_model_go(&SpawnWait { requested: false, ..first }, false));
         let again = SpawnWait { key: 1, asked_at: 100, requested: true, asked_when: t0(), retry: Some(kept) };
         assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER - 1, long_after()), SpawnStep::Wait, "not before the wait");
@@ -3531,7 +3513,7 @@ mod tests {
 
     #[test]
     fn a_take_calls_the_title_unless_the_first_call_made_it_late() {
-        let r = |kept| Some(Retry { kept, was_in: false });
+        let r = |kept| Some(Retry { kept });
         let calls = std::cell::Cell::new(0);
         let call = |after: Option<u32>| {
             calls.set(calls.get() + 1);
@@ -3552,7 +3534,7 @@ mod tests {
     fn a_vehicle_cheat_gives_up_the_spawns_waiting_to_be_looked_at_again() {
         let plain = SpawnWait { key: 1, asked_at: 90, requested: true, asked_when: t0(), retry: None };
         let other = SpawnWait { key: 3, ..plain };
-        let waiting = SpawnWait { key: 2, retry: Some(Retry { kept: Some(0x41), was_in: false }), ..plain };
+        let waiting = SpawnWait { key: 2, retry: Some(Retry { kept: Some(0x41) }), ..plain };
         let (mut waits, mut pending) = (VecDeque::from([waiting, plain, other]), 3);
         assert_eq!(drop_retries(&mut waits, &mut pending), vec![waiting]);
         let left: Vec<_> = waits.into_iter().collect();
@@ -3648,7 +3630,6 @@ mod tests {
         let again = SpawnWait {
             retry: Some(Retry {
                 kept: Some(0x41),
-                was_in: false,
             }),
             ..wait
         };
@@ -3849,7 +3830,6 @@ mod tests {
         );
         let retry = Retry {
             kept: Some(0x41),
-            was_in: false,
         };
         assert!(ask_again(&mut waits, &mut pending, wait, 20, t0(), retry));
         assert_eq!(pending, 1);
@@ -3929,7 +3909,6 @@ mod tests {
         // Asked again: both waits count from then.
         let retry = Retry {
             kept: Some(0x41),
-            was_in: false,
         };
         let (mut waits, mut pending) = (VecDeque::new(), 0);
         assert!(ask_again(
