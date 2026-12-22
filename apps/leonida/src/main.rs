@@ -6,6 +6,7 @@
 mod advisor;
 mod agility;
 mod census;
+mod child_guard;
 mod copyback;
 mod draw_records;
 mod fgtools;

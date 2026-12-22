@@ -225,6 +225,7 @@ pub fn run(
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
     crate::draw_records::install(&hash, image.base());
+    crate::child_guard::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());

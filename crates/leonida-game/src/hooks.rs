@@ -1423,6 +1423,27 @@ pub struct PoolTake {
     pub empty: u32,
 }
 
+/// Two loops of the title over the children of an entity made of others
+/// (title+0xDAB060 and after; `apps/leonida` `child_guard.rs`). Both read a
+/// child's table of virtual functions and call through it at once, and a
+/// child destroyed while the array still names it has a null one.
+#[derive(Debug, Clone, Copy)]
+pub struct ChildGuard {
+    /// The first loop hands the parent's state on: `mov rax, [r15]` (the
+    /// child) and `call [rax + slot]`. (Not a function: the two instructions
+    /// a stub replaces. No branch enters at the second.)
+    pub hand_on: Function,
+    pub slot: u8,
+    /// Where that loop tests whether a child is left, past the copy of the
+    /// state into the child.
+    pub hand_on_next: usize,
+    /// The second loop asks each child (rdi) what it is, three times: the
+    /// one instruction its first question starts with (`mov edx`, a hash).
+    pub ask: Function,
+    /// Where that loop goes on to the next child.
+    pub ask_next: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1466,6 +1487,7 @@ pub struct Hooks {
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub job_pool: Option<JobPool>,
     pub pool_take: Option<PoolTake>,
+    pub child_guard: Option<ChildGuard>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1947,6 +1969,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         in_use_at: 0x10,
         head_at: 0x20,
         empty: 0x1_FFFE,
+    }),
+    child_guard: Some(ChildGuard {
+        hand_on: Function { rva: 0xDA_B0EE, entry: Code::new(6, 0xb2a4_7997_c4eb_a353), rip_relative: &[] },
+        slot: 0x28,
+        hand_on_next: 0xDA_B11F,
+        ask: Function { rva: 0xDA_B157, entry: Code::new(5, 0x2f95_67cb_c4a6_d4a9), rip_relative: &[] },
+        ask_next: 0xDA_B196,
     }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
@@ -2576,7 +2605,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 194);
+        assert_eq!(all.len(), 196);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
