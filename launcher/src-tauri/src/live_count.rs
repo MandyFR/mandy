@@ -23,9 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{message, settings, stats, updater};
 
-/// The relay's address, `https://<worker>/v1/play`. Empty while there is none: nothing is sent and the switch is not
-/// shown ([`available`]).
-const RELAY: &str = "";
+/// The team's relay. Empty, nothing is sent and the switch is not shown ([`available`]).
+const RELAY: &str = "https://mandy-live-count.mandy-live.workers.dev/v1/play";
 
 /// What is kept between two sends, beside the launcher's config.
 const FILE: &str = "live-count.json";
@@ -60,11 +59,12 @@ struct Answer {
 /// One writer of [`FILE`] at a time: the game's lines and the thread that waits for the answer.
 static KEPT: Mutex<()> = Mutex::new(());
 
-/// There is a relay for this launcher to tell, and it is a released one: the switch is shown.
+/// There is a relay for this launcher to tell, and it is a released one: the switch is shown. Never in a test, nor in a
+/// launcher that runs from where cargo built it, optimized or not.
 pub fn available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        usable(RELAY) && !cfg!(debug_assertions) && !std::env::current_exe().is_ok_and(|exe| built_here(&exe))
+        usable(RELAY) && !cfg!(any(test, debug_assertions)) && !std::env::current_exe().is_ok_and(|exe| built_here(&exe))
     })
 }
 
@@ -133,6 +133,9 @@ fn save(base: &Path, kept: &Kept) -> Result<()> {
 
 /// One message to `relay`, and the day it answers. No redirect is followed.
 fn send(relay: &str, version: &str, last: Option<&str>) -> Result<String> {
+    // The tests have a relay of their own: a mistake in one of them must not count a player.
+    #[cfg(test)]
+    ensure!(relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
     let answer = Client::builder()
         .connect_timeout(TIMEOUT)
         .timeout(TIMEOUT)
@@ -299,6 +302,7 @@ mod tests {
         assert!(!usable("") && !usable("https://") && !usable("http://relay.example/v1/play"));
         assert!(usable("https://relay.example/v1/play"));
         assert!(RELAY.is_empty() || usable(RELAY), "the relay's address is https");
+        assert!(RELAY.is_empty() || RELAY.ends_with("/v1/play"), "the relay's one path (tools/live-count)");
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("release").join("Mandy.exe");
         assert!(!built_here(&exe));
@@ -307,5 +311,15 @@ mod tests {
         // Called as the game's lines call it: nothing is written.
         playing(dir.path());
         assert!(!path(dir.path()).exists());
+    }
+
+    #[test]
+    fn no_test_can_reach_the_teams_relay() {
+        let error = send(RELAY, "2.2.0", None).unwrap_err();
+        assert!(error.to_string().starts_with("a test reached for"), "{error}");
+        // Nor through the thread a game starts.
+        let base = tempfile::tempdir().unwrap();
+        assert!(told(base.path(), RELAY, NOW));
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW }, "nothing answered");
     }
 }
