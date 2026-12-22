@@ -1157,6 +1157,11 @@ struct State {
     /// DLSS-G was on since its resources were last freed: it may hold them
     /// while it is off ([`let_go`]).
     holds: bool,
+    /// The typed formats of the last tagged frame, with `LEONIDA_FG_FORMATS`
+    /// ([`typed_formats`], `crate::dlssfg::gives_formats`), and those of the
+    /// options DLSS-G was last given.
+    formats: Option<Formats>,
+    formats_given: Option<Formats>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1532,11 +1537,20 @@ fn tag_frame(
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
         }
+        let hudless_format = hudless.as_ref().map_or(0, |h| h.native_format);
+        if !crate::dlssfg::gives_formats() {
+            state.formats = None;
+        } else if hudless_format != 0 {
+            state.formats = Some(typed_formats(hudless_format, vectors.native_format, depth.native_format));
+        }
         once!(
             info,
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            depth_format = depth.native_format,
+            motion_vectors_format = vectors.native_format,
+            hudless_format,
             camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
@@ -1772,6 +1786,55 @@ fn let_go(functions: &Functions, state: &mut State) {
     tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation is no longer asked for, its resources freed");
 }
 
+/// The formats of DLSS-G's options: the swap chain's, the motion vectors' and
+/// the depth's, as DXGI numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Formats {
+    colour: u32,
+    vectors: u32,
+    depth: u32,
+}
+
+/// The textures' formats as DLSS-G's options take them: a typeless one as the
+/// typed one it is read as, any other as it is. Adapted from a GPL-3.0-or-later
+/// port (docs/credits.md).
+fn typed_formats(colour: u32, vectors: u32, depth: u32) -> Formats {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let typed = |format: u32, pairs: &[(DXGI_FORMAT, DXGI_FORMAT)]| {
+        pairs.iter().find(|(typeless, _)| typeless.0 as u32 == format).map_or(format, |(_, typed)| typed.0 as u32)
+    };
+    Formats {
+        colour: typed(
+            colour,
+            &[
+                (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM),
+                (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+                (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM),
+            ],
+        ),
+        vectors: typed(
+            vectors,
+            &[
+                (DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT),
+                (DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT),
+                (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                (DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT),
+            ],
+        ),
+        depth: typed(
+            depth,
+            &[
+                (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+                (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
+                (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
+                (DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
+                (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+                (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            ],
+        ),
+    }
+}
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     let Some(set_options) = functions.dlssg_set_options else { return };
@@ -1797,7 +1860,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    let formats = state.formats;
+    if on == state.on && generated == state.generated && (!on || formats == state.formats_given) {
         return;
     }
     if on {
@@ -1806,13 +1870,19 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     // No longer asked for: off for good, nothing kept.
     let keep = wanted != 0;
     let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let options = options(enable, gen_count, keep);
+        let mut options = options(enable, gen_count, keep);
+        if let Some(f) = formats {
+            options.color_buffer_format = f.colour;
+            options.hud_less_buffer_format = f.colour;
+            options.mvec_buffer_format = f.vectors;
+            options.depth_buffer_format = f.depth;
+        }
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, kept = on || keep, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(on, times = if on { generated + 1 } else { 1 }, kept = on || keep, ?formats, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on != was_on {
             if on { &SWITCHED_ON } else { &SWITCHED_OFF }.fetch_add(1, Relaxed);
@@ -1823,6 +1893,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         }
         state.on = on;
         state.generated = generated;
+        state.formats_given = formats;
         state.holds = on || (state.holds && keep);
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
@@ -1864,6 +1935,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
                 }
                 state.on = true;
                 state.holds = true;
+                state.formats_given = formats;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
                 MOST.store(state.most, Relaxed);
@@ -2632,6 +2704,46 @@ mod tests {
         present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(taken(), [on]);
         assert!(state.holds);
+    }
+
+    #[test]
+    fn the_options_formats_are_typed_and_a_change_is_given() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let n = |f: DXGI_FORMAT| f.0 as u32;
+        let f = typed_formats(n(DXGI_FORMAT_R8G8B8A8_TYPELESS), n(DXGI_FORMAT_R16G16_TYPELESS), n(DXGI_FORMAT_R32_TYPELESS));
+        assert_eq!(f, Formats { colour: n(DXGI_FORMAT_R8G8B8A8_UNORM), vectors: n(DXGI_FORMAT_R16G16_FLOAT), depth: n(DXGI_FORMAT_R32_FLOAT) });
+        // A typed one stays: SDR in sRGB, HDR10, scRGB.
+        for colour in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+            let f = typed_formats(n(colour), n(DXGI_FORMAT_R16G16B16A16_FLOAT), n(DXGI_FORMAT_D32_FLOAT));
+            assert_eq!([f.colour, f.vectors, f.depth], [n(colour), n(DXGI_FORMAT_R16G16B16A16_FLOAT), n(DXGI_FORMAT_D32_FLOAT)]);
+        }
+        for (raw, typed) in [
+            (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
+            (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
+        ] {
+            assert_eq!(typed_formats(28, 34, n(raw)).depth, n(typed));
+        }
+        // Given with the options, once, and again when they change (HDR
+        // turned on); without them nothing is given twice.
+        static GIVEN: Mutex<Vec<[u32; 4]>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn record(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: the options of the call.
+            let o = unsafe { &*options };
+            GIVEN.lock().unwrap().push([o.color_buffer_format, o.mvec_buffer_format, o.depth_buffer_format, o.hud_less_buffer_format]);
+            abi::RESULT_OK
+        }
+        let functions = Functions { dlssg_set_options: Some(record), ..Default::default() };
+        let mut state = State { native_most: 1, most: 1, stepped_down: true, ..Default::default() };
+        for _ in 0..3 {
+            present_step(&functions, &mut state, true, None, 1, true);
+        }
+        assert_eq!(std::mem::take(&mut *GIVEN.lock().unwrap()), [[0; 4]]);
+        for colour in [28, 28, 10, 10] {
+            state.formats = Some(typed_formats(colour, 34, 41));
+            present_step(&functions, &mut state, true, None, 1, true);
+        }
+        assert_eq!(*GIVEN.lock().unwrap(), [[28, 34, 41, 28], [10, 34, 41, 10]]);
     }
 
     #[test]

@@ -2900,11 +2900,73 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
 }
 
-/// `LEONIDA_FG_SEPARATION`: how far apart in depth, in metres, two pixels
-/// side by side are for DLSS-G to take them for two objects, not one surface.
-/// None: DLSS-G's own ([`SEPARATION`]).
+/// What a comparison of the generated frames changes while the game runs
+/// (`apps/leonida` `game_actions`, the commands `fgsep`, `fgdilated` and
+/// `fgformats` of a test): two settings filmed in one run, turn by turn, are
+/// compared at the same place and light; two runs are not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compared {
+    /// In place of `LEONIDA_FG_SEPARATION`, in metres; none: DLSS-G's own.
+    Separation(Option<f32>),
+    /// In place of `LEONIDA_FG_DILATED`.
+    Dilated(bool),
+    /// In place of `LEONIDA_FG_FORMATS`.
+    Formats(bool),
+}
+
+impl Compared {
+    /// The separation `metres` asks for: 0 for DLSS-G's own, else as
+    /// `LEONIDA_FG_SEPARATION`.
+    pub fn separation(metres: f32) -> Option<Compared> {
+        if metres == 0.0 {
+            return Some(Compared::Separation(None));
+        }
+        (0.05..=100.0).contains(&metres).then_some(Compared::Separation(Some(metres)))
+    }
+}
+
+/// [`Compared::Separation`] as last asked: its bits, 0 for DLSS-G's own.
+static SEPARATION_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+/// [`Compared::Dilated`] and [`Compared::Formats`] as last asked, 0 or 1.
+static DILATED_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+static FORMATS_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+/// The environment decides (as a distance's bits: not a number).
+const NOT_ASKED: u32 = u32::MAX;
+
+/// Takes `what` from the next frame given to DLSS-G on.
+pub fn compare(what: Compared) {
+    match what {
+        Compared::Separation(metres) => SEPARATION_ASKED.store(metres.map_or(0, f32::to_bits), Relaxed),
+        Compared::Dilated(on) => DILATED_ASKED.store(u32::from(on), Relaxed),
+        Compared::Formats(on) => FORMATS_ASKED.store(u32::from(on), Relaxed),
+    }
+    tracing::info!(?what, "frame generation: a test asks for another setting");
+}
+
+fn asked_or(asked: &AtomicU32, otherwise: impl FnOnce() -> bool) -> bool {
+    match asked.load(Relaxed) {
+        NOT_ASKED => otherwise(),
+        on => on != 0,
+    }
+}
+
+/// `LEONIDA_FG_FORMATS=1` (off unless asked), or a test's answer: DLSS-G's
+/// options name the formats of the frame's textures (`crate::slfg`).
+pub(crate) fn gives_formats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_or(&FORMATS_ASKED, || *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_FG_FORMATS")))
+}
+
+/// `LEONIDA_FG_SEPARATION`, or a test's answer ([`Compared`]): how far apart in
+/// depth, in metres, two pixels side by side are for DLSS-G to take them for
+/// two objects, not one surface. None: DLSS-G's own ([`SEPARATION`]).
 fn separation_metres() -> Option<f32> {
     static METRES: OnceLock<Option<f32>> = OnceLock::new();
+    match SEPARATION_ASKED.load(Relaxed) {
+        NOT_ASKED => {}
+        0 => return None,
+        bits => return Some(f32::from_bits(bits)),
+    }
     *METRES.get_or_init(|| {
         let value = std::env::var("LEONIDA_FG_SEPARATION").ok()?;
         let metres = separation_from(&value);
@@ -2942,13 +3004,40 @@ fn object_separation(metres: Option<f32>, near: f32) -> f32 {
 /// moving character.
 fn vectors_dilated() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_FG_DILATED");
-        if on {
-            tracing::info!("frame generation: DLSS-G is told the motion vectors are dilated already (LEONIDA_FG_DILATED)");
-        }
-        on
+    asked_or(&DILATED_ASKED, || {
+        *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_FG_DILATED");
+            if on {
+                tracing::info!("frame generation: DLSS-G is told the motion vectors are dilated already (LEONIDA_FG_DILATED)");
+            }
+            on
+        })
     })
+}
+
+/// The settings of a test go before the environment's, each until the next,
+/// and a distance NVIDIA's field has no use for is refused.
+#[cfg(test)]
+#[test]
+fn a_tests_setting_goes_before_the_environments() {
+    let asked = AtomicU32::new(NOT_ASKED);
+    assert!(asked_or(&asked, || true) && !asked_or(&asked, || false));
+    asked.store(0, Relaxed);
+    assert!(!asked_or(&asked, || true));
+    asked.store(1, Relaxed);
+    assert!(asked_or(&asked, || false));
+    // (None of the distances taken has the bits of "not asked" or of 0.)
+    for (metres, setting) in [
+        (0.0, Some(Compared::Separation(None))),
+        (0.05, Some(Compared::Separation(Some(0.05)))),
+        (100.0, Some(Compared::Separation(Some(100.0)))),
+        (0.01, None),
+        (101.0, None),
+        (-1.0, None),
+        (f32::NAN, None),
+    ] {
+        assert_eq!(Compared::separation(metres), setting, "{metres}");
+    }
 }
 
 #[cfg(test)]
