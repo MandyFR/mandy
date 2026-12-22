@@ -1316,16 +1316,6 @@ pub(crate) fn bufobj_written_pages() -> bool {
         && env_default_on(&ON, "LEONIDA_BUFOBJ_WRITTEN_PAGES", "a buffer object's written pages go up at a lock's close, not all of it")
 }
 
-/// Whether a console sampler's secondary level bias is added to its first, as
-/// the console does (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler`; off by
-/// default, as before 2.1.0 and as its first commit announced; `1` adds it).
-/// 2.1.0 had it on by default and showed speckled lit surfaces: off until an
-/// in-game A/B clears it.
-pub(crate) fn secondary_mip_bias() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")
-}
-
 /// Whether the compaction's textures are chosen and their new places made on a
 /// thread of the layer's own (`crate::mips` `compaction`; on by default, `0`
 /// turns it off), not on the submitting thread under the submission lock.
@@ -1744,7 +1734,7 @@ mod tests {
     fn the_switches_left_out_of_the_measured_settings_are_off() {
         let flags: [(&str, fn() -> bool); 6] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
-            ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
+            ("LEONIDA_SECONDARY_MIP_BIAS", || crate::sampler::upscaler_bias() != crate::sampler::UpscalerBias::Off),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),

@@ -3,7 +3,8 @@
 //! bias, the descriptor untouched. A sharper bias (with the console's secondary
 //! bias, `LEONIDA_SECONDARY_MIP_BIAS`) made lit asphalt at night sparkle with
 //! white grain under DLSS Performance (RTX 4070 Laptop, 18/12); a player who
-//! wants sharper textures picks `auto-soft`.
+//! wants sharper textures picks `auto-soft`. The title has the same curve of
+//! its own for its material samplers alone, which that other switch gives back.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -13,9 +14,11 @@
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
-//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
-//! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! The offset is added to the title's incoming `desc.MipLODBias` and the sum is
+//! clamped to the D3D12 range. A number moves whatever the title set. `auto` and
+//! `auto-soft` are the title's own curve for its upscaler: a sampler that has it
+//! already (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler::has_upscaler_bias`)
+//! gets nothing more from them.
 //! Kept as the title made them: comparison samplers (by the filter's
 //! reduction bits; with `LEONIDA_MIP_BIAS_BY_FILTER=0` also any sampler whose
 //! comparison function is not `NEVER`, as before), minimum and maximum
@@ -103,8 +106,8 @@ fn render_ratio() -> Option<f32> {
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
-        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
-        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
+        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0; nothing over the title's own".into(),
+        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0; nothing over the title's own".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
 }
@@ -123,6 +126,15 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
         v.clamp(-MAX_OFFSET, MAX_OFFSET)
     } else {
         0.0
+    }
+}
+
+/// [`offset`] for one sampler: nothing of the upscaler's curve where the title's `own` is in its
+/// bias already.
+fn offset_beside(mode: Mode, ratio: Option<f32>, own: bool) -> f32 {
+    match mode {
+        Mode::Auto | Mode::AutoSoft if own => 0.0,
+        _ => offset(mode, ratio),
     }
 }
 
@@ -235,18 +247,23 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+    adjust_beside(crate::sampler::console(words), || crate::sampler::has_upscaler_bias(words))
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    adjust_beside(desc, || false)
+}
+
+/// [`adjust`], and whether `desc` has the title's own bias for its upscaler.
+fn adjust_beside(desc: D3D12_SAMPLER_DESC, own: impl FnOnce() -> bool) -> D3D12_SAMPLER_DESC {
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply(desc, offset_beside(mode, ratio, own()));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -317,6 +334,19 @@ mod tests {
         assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
         assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
         assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
+    }
+
+    #[test]
+    fn the_curve_is_not_put_over_the_titles_own_and_a_number_is() {
+        let ratio = Some(0.5);
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            assert_eq!(offset_beside(mode, ratio, true), 0.0, "{mode:?}");
+            assert_eq!(offset_beside(mode, ratio, false), offset(mode, ratio), "{mode:?}");
+        }
+        for own in [false, true] {
+            assert_eq!(offset_beside(Mode::Offset(0.5), ratio, own), 0.5);
+            assert_eq!(offset_beside(Mode::Off, ratio, own), 0.0);
+        }
     }
 
     #[test]
