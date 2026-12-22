@@ -383,6 +383,79 @@ mod tests {
         assert!(!eligible(&b, &seen));
     }
 
+    /// What the cache costs a table it does not have and saves one it has,
+    /// with tables as a driving scene's lighting binds them (19 entries of 64
+    /// slots, in 300 different tables).
+    /// `cargo test --release -p leonida-gpu --lib transient::tests::bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_a_table_not_kept_and_one_kept() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ENTRIES: usize = 19;
+        const COUNT: u32 = 64;
+        const TABLES: usize = 300;
+        let scope = StagedScope { heap_key: 1, list_id: 2, live_serial: 3, moved: 4, seq: 0 };
+        let mut seen = Seen::default();
+        (0..4096).for_each(|n| seen.named.set(n));
+        let tables: Vec<Built> = (0..TABLES)
+            .map(|t| {
+                let mut b = Built {
+                    made: true,
+                    layout: 100,
+                    count: COUNT,
+                    chunk: 7,
+                    offset: 256 * t as u64,
+                    heap: 1,
+                    list: 2,
+                    live: 3,
+                    counts: Counts { moved: 4, ..Default::default() },
+                    entries: (0..ENTRIES as u32).map(|k| k * 3 | (crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT)).collect(),
+                    records: (0..ENTRIES).map(|k| Some([1, (t * ENTRIES + k) as u64, 3, 4])).collect(),
+                    words: vec![0; COUNT as usize],
+                    sizes: vec![0; COUNT as usize],
+                    at: vec![0; COUNT as usize],
+                    ..Default::default()
+                };
+                for k in 0..ENTRIES {
+                    b.words[k * 3] = 10 + ((t * ENTRIES + k) % 4096) as u32;
+                    b.at[k * 3] = k as u16 + 1;
+                }
+                b.owe();
+                b
+            })
+            .collect();
+        let read: Vec<Vec<[u64; 4]>> = tables.iter().map(records).collect();
+        let mut out = Built::default();
+        // (`distinct` tables in turn: more than the cache holds, or few.)
+        let mut run = |distinct: usize| {
+            let mut cache = TransientTableCache::default();
+            let (mut best, mut hits) = (f64::MAX, 0);
+            for _ in 0..200 {
+                hits = 0;
+                let began = Instant::now();
+                for n in 0..TABLES {
+                    let (b, r) = (&tables[n % distinct], &read[n % distinct]);
+                    cache.sync(0, scope);
+                    let hash = TransientTableCache::hash(b.layout, b.count, &b.entries, r);
+                    match cache.lookup(hash, b.layout, b.count, &b.entries, r) {
+                        Some(kept) => {
+                            hits += 1;
+                            out.copy_standing(kept);
+                        }
+                        None => cache.remember(hash, b, (10, 4096), 99, &seen),
+                    }
+                    black_box(&out);
+                }
+                best = best.min(began.elapsed().as_nanos() as f64 / TABLES as f64);
+            }
+            (best, hits)
+        };
+        let (kept, most) = run(16);
+        let (not_kept, none) = run(TABLES);
+        println!("transient tables: {not_kept:.0} ns a table not kept ({none} hits), {kept:.0} ns a table kept ({most} hits)");
+    }
+
     #[test]
     fn transient_hit_keeps_owed_reads_and_drops_the_scratch() {
         let (mut a, ..) = transient_fixture();

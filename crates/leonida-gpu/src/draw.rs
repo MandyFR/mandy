@@ -29,6 +29,7 @@ pub(crate) mod constend;
 pub(crate) mod constonce;
 pub(crate) mod omdedup;
 pub(crate) mod rawviews;
+mod pickedby;
 pub(crate) mod stagedmemo;
 pub(crate) mod targetviews;
 pub(crate) mod transient;
@@ -2014,10 +2015,10 @@ struct Picks<T = crate::shadow::Shadow> {
     #[cfg(feature = "diagnostics")]
     cursor: u32,
     slots: crate::host::FastMap<u32, Picked<T>>,
-    /// (entry, slot) of the slots whose record names a table entry.
-    by_entry: std::collections::BTreeSet<(u32, u32)>,
+    /// The slots whose record names each table entry.
+    by_entry: pickedby::By<u32>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: pickedby::By<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2300,7 +2301,7 @@ impl<T> Picks<T> {
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
-            self.by_entry.remove(&(entry, slot));
+            pickedby::remove(&mut self.by_entry, entry, slot);
         }
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -2341,21 +2342,17 @@ impl<T> Picks<T> {
                 self.span_moved(key);
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-                if let Some(watched) = &mut self.early.watched {
-                    watched.remove(was.watch);
-                }
-            }
+        if pickedby::remove(&mut self.by_watch, was.watch, slot)
+            && let Some(watched) = &mut self.early.watched
+        {
+            watched.remove(was.watch);
         }
         Some(was)
     }
 
     fn put(&mut self, slot: u32, picked: Picked<T>) {
         if let Some(entry) = picked.entry {
-            self.by_entry.insert((entry, slot));
+            pickedby::add(&mut self.by_entry, entry, slot);
         }
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -2387,13 +2384,11 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        let at = self.by_watch.entry(picked.watch).or_default();
-        if at.is_empty()
+        if pickedby::add(&mut self.by_watch, picked.watch, slot)
             && let Some(watched) = &mut self.early.watched
         {
             watched.insert(picked.watch);
         }
-        at.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2411,19 +2406,19 @@ impl<T> Picks<T> {
     fn name(&self, slots: &mut Vec<u32>, entries: Vec<u32>, changes: Vec<(u64, u64)>) -> [usize; 2] {
         let written = slots.len();
         for entry in entries {
-            slots.extend(self.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+            slots.extend(self.by_entry.get(&entry).into_iter().flat_map(pickedby::Slots::iter));
         }
         let released = slots.len();
         if !changes.is_empty() {
             let changes = joined(changes);
             match &self.early.watched {
                 Some(watched) if watched.pays(changes.len()) => watched.meeting(&changes, |watch| {
-                    slots.extend(self.by_watch.get(&watch).into_iter().flatten().copied());
+                    slots.extend(self.by_watch.get(&watch).into_iter().flat_map(pickedby::Slots::iter));
                 }),
                 _ => {
                     for (watch, at) in &self.by_watch {
                         if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                            slots.extend(at.iter());
                         }
                     }
                 }
@@ -6916,7 +6911,7 @@ impl State {
                 list_id: list.id(),
                 live_serial: live,
                 moved: now.moved,
-                seq: crate::descriptor::stage::seq(),
+                seq: stagedmemo::told(),
             });
         }
         if !t.host.half_views.is_empty() {
@@ -7281,7 +7276,7 @@ impl State {
                         list_id: list.id(),
                         live_serial: self.live.serial(),
                         moved: now.moved,
-                        seq: crate::descriptor::stage::seq(),
+                        seq: stagedmemo::told(),
                     };
                     self.transient_tables.sync(self.part, scope);
                     let hash = TransientTableCache::hash(layout, count, &built.entries, &records);
@@ -7329,7 +7324,11 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            let prefetches = read && staged_here && crate::perf_flags::stand_prefetch();
             for i in 0..built.entries.len() {
+                if prefetches {
+                    self.staged_memo.ahead(&records, i);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
@@ -10653,11 +10652,58 @@ mod picks_tests {
         picks.update(3, Some(identical));
         assert!(Arc::ptr_eq(&snap, &picks.published_spans()));
         picks.update(3, Some(diff_entry));
-        assert!(!picks.by_entry.contains(&(7, 3)));
-        assert!(picks.by_entry.contains(&(8, 3)));
+        assert!(!picks.by_entry.contains_key(&7));
+        assert!(picks.by_entry[&8].iter().eq([3]));
         let snap = picks.published_spans();
         picks.update(3, Some(diff_range));
         assert!(!Arc::ptr_eq(&snap, &picks.published_spans()));
+    }
+
+    /// The pass's own books while the title streams: 1,300 slots a pass, all
+    /// over 80,000, each under another view of a range of its own, as driving.
+    /// `cargo test --release -p leonida-gpu --lib bench_the_books_of_a_driving_pass -- --ignored --nocapture`
+    #[ignore = "microbenchmark"]
+    #[test]
+    fn bench_the_books_of_a_driving_pass() {
+        const SLOTS: u32 = 80_000;
+        const COPIES: usize = 6_400;
+        const PASSES: usize = 400;
+        const WRITTEN: usize = 1_300;
+        let copies: Vec<Arc<u32>> = (0..COPIES as u32).map(Arc::new).collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state >> 8
+        };
+        let mut entry = 0u32;
+        let mut picked = |n: u64| {
+            let copy = (n % COPIES as u64) as usize;
+            let from = (copy as u64) << 20 | (n >> 32) % 512 * 256;
+            entry += 1;
+            Picked { copy: Some((copies[copy].clone(), from, from + 1024)), watch: (from, from + 1024), entry: Some(entry) }
+        };
+        let mut picks = Picks::<u32>::default();
+        picks.early.watched = Some(Default::default());
+        for slot in 0..SLOTS {
+            picks.update(slot, Some(picked(next())));
+        }
+        let mut times: Vec<f64> = (0..PASSES)
+            .map(|_| {
+                let written: Vec<(u32, Picked<u32>)> =
+                    (0..WRITTEN).map(|_| ((next() % u64::from(SLOTS)) as u32, picked(next()))).collect();
+                let began = std::time::Instant::now();
+                for (slot, now) in written {
+                    picks.update(slot, Some(now));
+                }
+                began.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        let median = times[PASSES / 2];
+        println!("books of a driving pass: {median:.3} ms for {WRITTEN} slots, {:.0} ns a slot", median * 1e6 / WRITTEN as f64);
+        assert_eq!(picks.slots.len(), SLOTS as usize);
     }
 
     #[ignore = "microbenchmark"]

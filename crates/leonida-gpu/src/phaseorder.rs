@@ -30,10 +30,24 @@
 //!
 //! Where no thread says what it records (the switch is off, or the thread is
 //! not a recording thread) nothing is taken again: the pass is as it was.
+//!
+//! **A task that waits for the pass, not for its start**
+//! (`LEONIDA_PHASES_PASS_WAIT=1`, off by default). A long phase that asks for
+//! the pass was not started ahead while a task at its turn was about to take
+//! it: it would have taken the pass itself, and the other again. The free
+//! threads took shorter phases meanwhile, and the longest one, which the
+//! frame waits for, began milliseconds late. With the switch it starts, and
+//! waits where it asks for the pass until the task of a lower number that is
+//! coming to it ([`Coming`]) has taken it. Who asks then is served as before:
+//! the pass is in a list submitted no later than its own. If the lower task
+//! ends without asking, or takes longer than [`patience`], the one that waits
+//! takes the pass itself, as it did before when it asked first, and the lower
+//! one takes it again if it does ask.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Runs of the title's render phases begun.
 static RUN: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +62,8 @@ struct Task {
     number: u16,
     /// It was started ahead of its turn: lower ones wait to be.
     ahead: bool,
+    /// It is in [`Gate::coming`], until it asks or ends.
+    coming: bool,
     noted: Noted,
 }
 
@@ -84,7 +100,37 @@ const fn kept(carrier: u64, run: u64, number: u16) -> u64 {
 /// tasks are numbered from 0 again.
 pub fn run_started() {
     RUN.fetch_add(1, Ordering::AcqRel);
+    PASS.coming.clear();
     crate::viewahead::kick();
+}
+
+/// `LEONIDA_PHASES_PASS_WAIT`: a task started ahead of its turn waits for the
+/// pass where it asks for it, and is not held back from starting.
+pub fn waits_at_the_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_PHASES_PASS_WAIT"))
+}
+
+/// How long a task that was started ahead waits for a lower one to take the
+/// pass before it takes the pass itself: the lower one takes it at one of its
+/// first draws. Shorter where the pass is looked at ahead: it is a small part
+/// of what it was, and less than a long wait.
+fn patience() -> Duration {
+    if crate::viewahead::on() { Duration::from_millis(1) } else { Duration::from_millis(10) }
+}
+
+/// Under the lock of the title's ring: task `number` is taken at its turn and
+/// asked for the pass the last time it was recorded, so a task started ahead
+/// may wait for it to take the pass. Until it asks, or its
+/// [`Recording`] goes.
+pub fn comes(number: u32) {
+    PASS.coming.add(number);
+}
+
+/// The lowest task being recorded at its turn that is about to ask for the
+/// pass, where one started ahead may wait for it ([`waits_at_the_pass`]).
+pub fn lowest_coming() -> Option<u32> {
+    PASS.coming.lowest()
 }
 
 /// A task being recorded by this thread, until it is dropped.
@@ -96,7 +142,11 @@ pub struct Recording {
 /// of its turn or not.
 pub fn recording(number: u32, ahead: bool) -> Recording {
     let run = RUN.load(Ordering::Acquire);
-    let task = u16::try_from(number).ok().filter(|_| run != 0).map(|number| Task { run, number, ahead, noted: Noted::default() });
+    let coming = !ahead && PASS.coming.has(number);
+    let task = u16::try_from(number)
+        .ok()
+        .filter(|_| run != 0)
+        .map(|number| Task { run, number, ahead, coming, noted: Noted::default() });
     Recording { before: TASK.replace(task) }
 }
 
@@ -109,6 +159,7 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        PASS.came();
         TASK.set(self.before);
     }
 }
@@ -141,6 +192,50 @@ pub(crate) struct Gate {
     frame: AtomicU64,
     /// The lowest task that took it in a run ([`packed`]; 0: none yet).
     carrier: AtomicU64,
+    /// The tasks at their turn that are about to ask for it.
+    coming: Coming,
+    /// Who waits for one of those sleeps here.
+    asleep: Mutex<()>,
+    woken: Condvar,
+    /// Since the last line: waits, their microseconds, and those given up
+    /// ([`waited`]).
+    waits: [AtomicU64; 3],
+}
+
+/// Tasks of the run under way by number, a bit each. A number past them is
+/// never in it: nothing waits for such a task.
+struct Coming([AtomicU64; 2]);
+
+impl Coming {
+    fn place(number: u32) -> Option<(usize, u64)> {
+        (number < 128).then(|| ((number / 64) as usize, 1u64 << (number % 64)))
+    }
+
+    fn add(&self, number: u32) {
+        if let Some((word, bit)) = Self::place(number) {
+            self.0[word].fetch_or(bit, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether `number` was in it.
+    fn remove(&self, number: u32) -> bool {
+        Self::place(number).is_some_and(|(word, bit)| self.0[word].fetch_and(!bit, Ordering::AcqRel) & bit != 0)
+    }
+
+    fn has(&self, number: u32) -> bool {
+        Self::place(number).is_some_and(|(word, bit)| self.0[word].load(Ordering::Acquire) & bit != 0)
+    }
+
+    fn lowest(&self) -> Option<u32> {
+        (0u32..).zip(&self.0).find_map(|(word, bits)| {
+            let bits = bits.load(Ordering::Acquire);
+            (bits != 0).then(|| word * 64 + bits.trailing_zeros())
+        })
+    }
+
+    fn clear(&self) {
+        self.0.iter().for_each(|word| word.store(0, Ordering::Release));
+    }
 }
 
 /// The pass, taken by this thread's list until this is dropped.
@@ -152,7 +247,15 @@ pub(crate) struct Pass<'a> {
 
 impl Gate {
     const fn new() -> Self {
-        Self { whole: Mutex::new(()), frame: AtomicU64::new(0), carrier: AtomicU64::new(0) }
+        Self {
+            whole: Mutex::new(()),
+            frame: AtomicU64::new(0),
+            carrier: AtomicU64::new(0),
+            coming: Coming([const { AtomicU64::new(0) }; 2]),
+            asleep: Mutex::new(()),
+            woken: Condvar::new(),
+            waits: [const { AtomicU64::new(0) }; 3],
+        }
     }
 
     /// Whether a list took the pass for `frame`.
@@ -170,12 +273,68 @@ impl Gate {
     /// A list of this thread needs the pass for `frame`: `None` if it is
     /// served, else the list is to take it.
     pub(crate) fn take(&self, frame: u64) -> Option<Pass<'_>> {
+        self.take_within(frame, patience)
+    }
+
+    /// The task this thread records asks now, or ends: nobody is to wait for
+    /// it any more.
+    fn came(&self) {
+        let Some(task) = TASK.get().filter(|t| t.coming) else { return };
+        TASK.set(Some(Task { coming: false, ..task }));
+        if self.coming.remove(u32::from(task.number)) {
+            // (Who looked before the bit went is asleep by the time this
+            // thread has the lock.)
+            drop(self.asleep.lock().unwrap_or_else(|e| e.into_inner()));
+            self.woken.notify_all();
+        }
+    }
+
+    /// Whether a task of a lower number than `number` is about to ask.
+    fn lower_comes(&self, number: u16) -> bool {
+        self.coming.lowest().is_some_and(|lowest| lowest < u32::from(number))
+    }
+
+    /// The list of task `number`, started ahead of its turn, asks for the
+    /// pass, which none took for `frame`: until a lower one that is about to
+    /// ask has taken it, or none comes any more, or `patience` is over.
+    fn wait_for_a_lower(&self, frame: u64, number: u16, patience: Duration) {
+        if !self.lower_comes(number) {
+            return;
+        }
+        let began = Instant::now();
+        let mut asleep = self.asleep.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.served(frame) && self.lower_comes(number) {
+            let left = patience.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                self.waits[2].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            asleep = self.woken.wait_timeout(asleep, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(asleep);
+        self.waits[0].fetch_add(1, Ordering::Relaxed);
+        self.waits[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    fn take_within(&self, frame: u64, patience: impl FnOnce() -> Duration) -> Option<Pass<'_>> {
         note(|n| n.asked = true);
         if self.served(frame) {
+            self.came();
             return None;
+        }
+        if let Some(t) = TASK.get().filter(|t| t.ahead)
+            && self.lower_comes(t.number)
+        {
+            self.wait_for_a_lower(frame, t.number, patience());
+            // (Before the lock: who took the pass holds it for as long as
+            // the pass is made.)
+            if self.served(frame) {
+                return None;
+            }
         }
         let whole = crate::phasestats::lock(&self.whole);
         if self.served(frame) {
+            self.came();
             return None;
         }
         let again = self.taken(frame);
@@ -186,6 +345,8 @@ impl Gate {
             self.carrier.store(kept(self.carrier.load(Ordering::Relaxed), t.run, number), Ordering::Release);
         }
         crate::draw::admit_heap_pass_frame(&self.frame, frame);
+        // (Only now: who waits for this task finds the frame's pass taken.)
+        self.came();
         if again {
             AGAIN.fetch_add(1, Ordering::Relaxed);
         }
@@ -203,6 +364,12 @@ impl Pass<'_> {
     }
 }
 
+/// Since the last call: how often a task started ahead waited for a lower one
+/// to take the pass, the microseconds, and how often it gave up.
+pub fn waited() -> [u64; 3] {
+    PASS.waits.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
+}
+
 /// How often the pass was taken again for a lower task since the last call.
 pub fn taken_again() -> u64 {
     AGAIN.swap(0, Ordering::Relaxed)
@@ -215,7 +382,7 @@ mod tests {
     /// What this thread records: a task of a run of the test's own, started
     /// ahead of its turn.
     fn records(run: u64, number: u16) {
-        TASK.set(Some(Task { run, number, ahead: true, noted: Noted::default() }));
+        TASK.set(Some(Task { run, number, ahead: true, coming: false, noted: Noted::default() }));
     }
 
     #[test]
@@ -226,7 +393,7 @@ mod tests {
             let took: Vec<u16> = asked
                 .iter()
                 .filter(|&&(number, ahead)| {
-                    TASK.set(Some(Task { run: 3, number, ahead, noted: Noted::default() }));
+                    TASK.set(Some(Task { run: 3, number, ahead, coming: false, noted: Noted::default() }));
                     gate.take(10).is_some()
                 })
                 .map(|t| t.0)
@@ -307,6 +474,94 @@ mod tests {
         assert!(gate.take(10).is_none());
         assert!(TASK.get().is_none());
         assert!(gate.take(11).is_some_and(|pass| !pass.again), "but the next frame's");
+    }
+
+    /// This thread records task `number` of run 3, at its turn and about to
+    /// ask for `gate`'s pass.
+    fn comes_to(gate: &Gate, number: u16) {
+        gate.coming.add(u32::from(number));
+        TASK.set(Some(Task { run: 3, number, ahead: false, coming: true, noted: Noted::default() }));
+    }
+
+    #[test]
+    fn a_task_ahead_leaves_the_pass_to_the_lower_one_that_comes() {
+        let gate = Gate::new();
+        let long = Duration::from_secs(20);
+        gate.coming.add(4);
+        std::thread::scope(|s| {
+            let ahead = s.spawn(|| {
+                records(3, 40);
+                gate.take_within(10, || long).is_none()
+            });
+            let lower = s.spawn(|| {
+                comes_to(&gate, 4);
+                std::thread::sleep(Duration::from_millis(50));
+                let pass = gate.take_within(10, || unreachable!("one at its turn waits for nobody")).expect("it is the first");
+                assert!(!pass.again && gate.coming.lowest().is_none());
+                // The one that waited goes on while the pass is still made.
+                let began = Instant::now();
+                while gate.waits[0].load(Ordering::Relaxed) == 0 && began.elapsed() < long {
+                    std::thread::yield_now();
+                }
+                assert_eq!(gate.waits[0].load(Ordering::Relaxed), 1);
+            });
+            assert!(ahead.join().unwrap(), "served by the lower one");
+            lower.join().unwrap();
+        });
+        assert_eq!(gate.waits[2].load(Ordering::Relaxed), 0, "it did not give up");
+    }
+
+    #[test]
+    fn a_lower_task_that_ends_without_asking_leaves_the_pass_to_who_waits() {
+        let gate = Gate::new();
+        gate.coming.add(4);
+        std::thread::scope(|s| {
+            let ahead = s.spawn(|| {
+                records(3, 40);
+                gate.take_within(10, || Duration::from_secs(20)).is_some()
+            });
+            comes_to(&gate, 4);
+            std::thread::sleep(Duration::from_millis(30));
+            // (What [`Recording`]'s end does on the gate of the pass.)
+            gate.came();
+            assert_eq!(gate.coming.lowest(), None);
+            assert!(ahead.join().unwrap());
+        });
+        assert_eq!(gate.waits[2].load(Ordering::Relaxed), 0, "it did not give up");
+        TASK.set(None);
+    }
+
+    #[test]
+    fn who_waits_too_long_takes_the_pass_and_the_lower_one_takes_it_again() {
+        let gate = Gate::new();
+        comes_to(&gate, 4);
+        records(3, 40);
+        let pass = gate.take_within(10, || Duration::from_millis(5)).expect("nobody came");
+        assert!(!pass.again);
+        drop(pass);
+        assert_eq!([0, 2].map(|i| gate.waits[i].load(Ordering::Relaxed)), [1, 1]);
+        comes_to(&gate, 4);
+        assert!(gate.take_within(10, || unreachable!()).is_some_and(|pass| pass.again));
+        TASK.set(None);
+    }
+
+    #[test]
+    fn only_a_lower_one_that_comes_is_waited_for() {
+        let gate = Gate::new();
+        gate.coming.add(50);
+        gate.coming.add(300);
+        records(3, 40);
+        assert!(gate.take_within(10, || unreachable!("50 comes behind 40")).is_some());
+        let coming = Coming([const { AtomicU64::new(0) }; 2]);
+        for n in [127, 64, 63, 0, 128] {
+            coming.add(n);
+        }
+        assert_eq!([127, 64, 63, 0, 128, 1].map(|n| coming.has(n)), [true, true, true, true, false, false]);
+        assert!(coming.lowest() == Some(0) && coming.remove(0) && !coming.remove(0));
+        assert!(coming.lowest() == Some(63) && coming.remove(63) && coming.lowest() == Some(64));
+        coming.clear();
+        assert_eq!(coming.lowest(), None);
+        TASK.set(None);
     }
 
     #[test]

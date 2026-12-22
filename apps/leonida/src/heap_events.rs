@@ -172,10 +172,29 @@ impl Marks {
     }
 }
 
+/// `LEONIDA_SKIP_TITLE_CLWB` (on; `0` turns it off): the title's loop over the
+/// cache lines of a range it hands to the card is not run while the heap is
+/// fed ([`written_back`]).
+fn skips_the_loop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_SKIP_TITLE_CLWB"))
+}
+
+/// What `xmem_cache_writeback_range(address, len)` returns: the address of the
+/// range's last byte, made by its first instruction, with no carry noticed.
+const fn last_byte(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless [`skips_the_loop`]: it does nothing but
+/// write each cache line of the range back to memory, which hands the
+/// processor's lines to the console's card. Here the range is ordinary memory
+/// whose bytes the feed was just told of: no later read finds anything else,
+/// nothing waits for the loop, and it passes over three frame heaps and the
+/// pool's region at every frame.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -193,6 +212,10 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             if base != 0 && base == address {
                 MARKS.job_wrote(i, base, address + len);
             }
+        }
+        // (Asked again: a range the feed cannot take turns it off for good.)
+        if skips_the_loop() && heapfeed::on() {
+            return last_byte(address, len);
         }
     }
     original(address, len)
@@ -1662,6 +1685,15 @@ mod tests {
     thread_local! {
         static WRITTEN: RefCell<Vec<(usize, usize, Event)>> = const { RefCell::new(Vec::new()) };
         static TOOK: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn the_loop_left_out_returns_what_it_returned() {
+        assert_eq!(last_byte(0x2_4000_0000, 0x1000), 0x2_4000_0FFF);
+        assert_eq!(last_byte(0x2_4000_003F, 2), 0x2_4000_0040);
+        // No bytes: the one before the address.
+        assert_eq!(last_byte(0x2_4000_0040, 0), 0x2_4000_003F);
+        assert_eq!([last_byte(0, 0), last_byte(usize::MAX, 2)], [u64::MAX, 0]);
     }
 
     fn write(address: usize, len: usize, event: Event) {

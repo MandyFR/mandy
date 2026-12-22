@@ -1925,6 +1925,16 @@ pub(crate) fn line(frames: f64) {
             tracing::warn!("{}", starved_line(r, since, budget));
         }
     }
+    // On the title's streaming thread; and each decommit has every processor
+    // the title runs on drop the range's addresses.
+    if crate::phasestats::on() {
+        tracing::info!(
+            "streamed memory's pages, per frame: {:.1} ranges committed and {:.1} given back to the system, {:.3} ms in it",
+            c[COMMITS],
+            c[DECOMMITS],
+            c[SYSTEM_NS] / 1e6,
+        );
+    }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }

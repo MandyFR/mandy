@@ -64,8 +64,10 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 /// A session was on at the last look ([`look_for_an_end`]).
 static WAS_ON: AtomicBool = AtomicBool::new(false);
-/// The last thing to tell the player (an error, a session that ended).
-static NOTE: Mutex<String> = Mutex::new(String::new());
+/// The last thing to tell the player (an error, a session that ended), and when it was told.
+static NOTE: Mutex<(String, Option<Instant>)> = Mutex::new((String::new(), None));
+/// [`set_share_everything`].
+static SHARE: AtomicBool = AtomicBool::new(true);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -311,6 +313,17 @@ pub fn allow_port_mapping(allowed: bool) {
     coop::set_port_mapping_allowed(allowed);
 }
 
+/// Whether what one player does for everybody reaches this one: what they spawn, being brought to
+/// another, the wanted level, the radio, games and effects. The player's choice in F1 > Online, set before each
+/// [`go`] and at once when it changes. Kept here ([`shares_everything`]): the engine does not ask yet.
+pub fn set_share_everything(on: bool) {
+    SHARE.store(on, Ordering::Relaxed);
+}
+
+pub fn shares_everything() -> bool {
+    SHARE.load(Ordering::Relaxed)
+}
+
 /// How long a connection is waited for: the engine's own waits (two relays asked in turn, then
 /// a relay on this PC) all end sooner.
 const CONNECT_MAX: Duration = Duration::from_secs(60);
@@ -481,10 +494,22 @@ pub fn connecting() -> bool {
     BUSY.load(Ordering::Acquire)
 }
 
+/// Whether that connection was given up: the engine's wait on the network may last a few seconds
+/// more.
+pub(crate) fn giving_up() -> bool {
+    connecting() && GIVEN_UP.load(Ordering::Acquire)
+}
+
 /// What the player is told last; empty when there is nothing.
 pub fn note() -> String {
+    note_within(Duration::MAX)
+}
+
+/// [`note`], if it was told no longer than `within` ago.
+pub(crate) fn note_within(within: Duration) -> String {
     look_for_an_end();
-    lock(&NOTE).clone()
+    let (said, at) = &*lock(&NOTE);
+    if at.is_some_and(|at| at.elapsed() <= within) { said.clone() } else { String::new() }
 }
 
 /// What the player is told when some of the engine's hooks could not be placed in this title: the
@@ -494,7 +519,7 @@ pub fn left_out() -> Option<String> {
 }
 
 fn tell(what: String) {
-    *lock(&NOTE) = what;
+    *lock(&NOTE) = (what, Some(Instant::now()));
 }
 
 /// A session that ended without the player leaving it (the host left, the room closed) is said.
@@ -570,6 +595,16 @@ pub fn race(on: bool) {
     } else {
         coop::leonida_stop_race();
     }
+}
+
+/// Where the next race ends, for a test with no mouse to place a point on the map: metres east and
+/// north. False: not a place of the game's world.
+pub(crate) fn race_point(to: [f32; 2]) -> bool {
+    let there = to.iter().all(|v| v.is_finite() && v.abs() < 20_000.0);
+    if there {
+        hook::leonida_race_point(to);
+    }
+    there
 }
 
 /// The session in one line: "2 players · Free roam · code K7M-9P2 · 24 ms".
@@ -743,6 +778,68 @@ pub fn clipboard() -> Option<String> {
 
 pub fn copy(text: &str) -> bool {
     coop::copy_text_to_clipboard(text)
+}
+
+/// The session's characters (the other players', the passers-by) are made one per update by the application, with
+/// the title's own asynchronous creation, from the queue the engine fills (`leonida_coop::creation`). The
+/// application asks for the next one here at each update of the title, after the session's step, and tells how it went.
+pub mod creation {
+    pub use leonida_coop::creation::Order;
+
+    use super::{attached, hook};
+
+    /// The next character to make, the players' first; at most one in an update.
+    pub fn next() -> Option<Order> {
+        if !attached() {
+            return None;
+        }
+        hook::leonida_creation_next()
+    }
+
+    /// The title took the asking for the character of `key`, with this id.
+    pub fn asked(key: u64, id: i32) {
+        leonida_coop::creation::asked(key, id);
+    }
+
+    /// The title's queue is full for now: the order waits for the next update.
+    pub fn requeue(key: u64) {
+        leonida_coop::creation::requeue(key);
+    }
+
+    /// The title cannot make it: the order is left alone for a while.
+    pub fn refuse(key: u64) {
+        leonida_coop::creation::refuse(key);
+    }
+
+    /// The title made what was asked as `id`.
+    pub fn made(id: i32, entity: usize) {
+        leonida_coop::creation::made(id, entity as u64);
+    }
+
+    /// The title gave up what was asked as `id`.
+    pub fn ended(id: i32) {
+        leonida_coop::creation::ended(id);
+    }
+
+    /// Whether a character is waiting to be made, or being made. Lock-free.
+    pub fn waiting() -> bool {
+        attached() && leonida_coop::creation::busy()
+    }
+
+    /// Whether an order waits for its turn to be asked of the title. Lock-free.
+    pub fn queued() -> bool {
+        attached() && leonida_coop::creation::queued()
+    }
+
+    /// Whether nothing was asked of the title in this update yet, by the session or the NPC page.
+    pub fn slot_free(frame: u64) -> bool {
+        leonida_coop::creation::BUDGET.free(frame)
+    }
+
+    /// Something was asked of the title in this update.
+    pub fn claim_slot(frame: u64) {
+        leonida_coop::creation::BUDGET.claim(frame);
+    }
 }
 
 #[cfg(test)]

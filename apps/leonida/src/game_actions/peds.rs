@@ -129,6 +129,16 @@ static WAITS: Mutex<Vec<Wait>> = Mutex::new(Vec::new());
 static MAKING: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
 /// Peds made, as the title's callback gives them (on any of its threads): the id of their asking and the entity.
 static MADE: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
+/// Peds the multiplayer asked for (ids of their askings), not told of yet, and the askings the title ended for them:
+/// they are the session's, not the menu's, and go back to its queue (`leonida_hle::online::creation`).
+/// (id, update asked), forgotten with the queue's own orphans, [`COOP_KEEP`] updates on.
+static COOP_MAKING: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
+/// Every asking the title ended, whoever asked: the session's queue is told at the next update, after it was given
+/// the id (`on_ended` may run on another thread before `create_ped` returned).
+static COOP_ENDED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Something is in [`COOP_MAKING`] or [`COOP_ENDED`]: a game without a session takes no lock for them.
+static COOP_ANY: AtomicBool = AtomicBool::new(false);
+const COOP_KEEP: u64 = 7200;
 /// Our peds' references.
 static MINE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 static TODO: Mutex<VecDeque<Todo>> = Mutex::new(VecDeque::new());
@@ -364,6 +374,13 @@ unsafe extern "win64" fn on_made(_state: *const u64, id: i32, entity: usize) {
 /// The title gave up the ped asked for as `id`.
 unsafe extern "win64" fn on_ended(_state: *const u64, id: i32) {
     locked(&MAKING).retain(|(of, _)| *of != id);
+    let mut ended = locked(&COOP_ENDED);
+    // Whoever asked: a stray id is of no use to the queue; a full list is dropped, not grown.
+    if ended.len() >= 256 {
+        ended.clear();
+    }
+    ended.push(id);
+    COOP_ANY.store(true, Ordering::Release);
 }
 
 unsafe extern "win64" fn still_wanted(_state: *const u64) -> bool {
@@ -854,10 +871,17 @@ unsafe fn feed(game: &Game, frame: u64) {
     let free = unsafe { game.native(FREE_PED_SLOTS, &[]) }.map_or(u32::MAX, |out| out[0] as u32);
     let room = (free.saturating_sub(SPARE_SLOTS) as usize).saturating_sub(locked(&MAKING).len());
     for _ in 0..AT_ONCE.min(room) {
+        // One ask of the title per update, the session's and ours together: the session's first, ours wait.
+        if !leonida_hle::online::creation::slot_free(frame) || leonida_hle::online::creation::queued() {
+            break;
+        }
         let Some(t) = locked(&TODO).pop_front() else { break };
         // SAFETY: forwarded from this function's contract.
         match unsafe { game.create_ped(t.key, t.place, t.heading) } {
-            Ok(id) => locked(&MAKING).push((id, frame)),
+            Ok(id) => {
+                leonida_hle::online::creation::claim_slot(frame);
+                locked(&MAKING).push((id, frame))
+            }
             Err(QUEUE_FULL) => {
                 locked(&TODO).push_front(t);
                 break;
@@ -1001,6 +1025,20 @@ unsafe fn greet(game: &Game, frame: u64) {
     if made.is_empty() {
         return;
     }
+    // The multiplayer's are its own: given to its queue, nothing is told them here.
+    let (theirs, made): (Vec<_>, Vec<_>) = {
+        let mut coop = locked(&COOP_MAKING);
+        made.into_iter().partition(|(id, _)| match coop.iter().position(|of| of.0 == *id) {
+            Some(at) => {
+                coop.remove(at);
+                true
+            }
+            None => false,
+        })
+    };
+    for (id, entity) in theirs {
+        leonida_hle::online::creation::made(id, entity);
+    }
     locked(&MAKING).retain(|(id, since)| made.iter().all(|(of, _)| of != id) && frame < since + MAKE_WAIT);
     for (id, entity) in made {
         // SAFETY: forwarded from this function's contract.
@@ -1014,6 +1052,54 @@ unsafe fn greet(game: &Game, frame: u64) {
         match unsafe { behave(game, ped, behaviour) } {
             Ok(()) => log(&format!("update {frame}: NPCs: {id} is there, behaviour {behaviour}")),
             Err(why) => log(&format!("update {frame}: NPCs: {id} is there; its behaviour: {why}")),
+        }
+    }
+}
+
+/// The multiplayer's characters (the other players', the passers-by): the title makes one per update at most, by its
+/// own asynchronous creation as for the NPC page, from the queue the session fills (`leonida_hle::online::creation`).
+/// The engine dresses what is made in a later update. Where the title's creation was not found, nothing is asked
+/// here and the engine makes them itself, still one per update.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn coop_step(game: &Game, frame: u64) {
+    // Solo, or a session with nothing to make: no lock.
+    if !COOP_ANY.load(Ordering::Acquire) && !leonida_hle::online::creation::waiting() {
+        return;
+    }
+    for id in std::mem::take(&mut *locked(&COOP_ENDED)) {
+        leonida_hle::online::creation::ended(id);
+    }
+    {
+        let mut making = locked(&COOP_MAKING);
+        making.retain(|(_, at)| frame < at + COOP_KEEP);
+        if making.is_empty() {
+            COOP_ANY.store(false, Ordering::Release);
+        }
+    }
+    if game.creation().is_none() || !leonida_hle::online::creation::slot_free(frame) {
+        return;
+    }
+    let Some(order) = leonida_hle::online::creation::next() else { return };
+    // SAFETY: the native takes nothing.
+    let free = unsafe { game.native(FREE_PED_SLOTS, &[]) }.map_or(u32::MAX, |out| out[0] as u32);
+    if free <= SPARE_SLOTS {
+        leonida_hle::online::creation::requeue(order.key);
+        return;
+    }
+    // SAFETY: forwarded from this function's contract.
+    match unsafe { game.create_ped(order.model, order.place, order.heading.to_radians()) } {
+        Ok(id) => {
+            leonida_hle::online::creation::claim_slot(frame);
+            locked(&COOP_MAKING).push((id, frame));
+            COOP_ANY.store(true, Ordering::Release);
+            leonida_hle::online::creation::asked(order.key, id);
+        }
+        Err(QUEUE_FULL) => leonida_hle::online::creation::requeue(order.key),
+        Err(why) => {
+            log(&format!("update {frame}: online: {:#018x} not made: {why}", order.model));
+            leonida_hle::online::creation::refuse(order.key);
         }
     }
 }
