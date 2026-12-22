@@ -1921,8 +1921,8 @@ fn wave10_reverse_vs_brake_deadband_jitter_non_double_count_and_distance_tiers()
     assert_eq!(distance_tiered_tx_interval_ms(34.9), 25);
     assert_eq!(distance_tiered_tx_interval_ms(35.0), 33);
     assert_eq!(distance_tiered_tx_interval_ms(149.0), 33);
-    assert_eq!(distance_tiered_tx_interval_ms(200.0), 66);
-    assert_eq!(distance_tiered_tx_interval_ms(400.0), 250);
+    assert_eq!(distance_tiered_tx_interval_ms(200.0), 50);
+    assert_eq!(distance_tiered_tx_interval_ms(400.0), 125);
     assert_eq!(distance_tiered_tx_interval_ms(f32::NAN), 33);
 
     // 5. C99 header Wave 10 parity symbols present.
@@ -2681,4 +2681,13 @@ fn v420_master_list_and_server_rpc_events_wire_roundtrip() {
         }
     }
     assert_eq!(reconstructed, entries);
+}
+
+#[test]
+fn a_slow_sender_is_shown_later_than_a_quick_one() {
+    use leonida_mp::playout_ceiling_ms;
+    assert_eq!(playout_ceiling_ms(17.0), 140);
+    assert_eq!(playout_ceiling_ms(33.3), 140);
+    assert_eq!(playout_ceiling_ms(59.0), 180, "17 frames a second: three sends");
+    assert_eq!(playout_ceiling_ms(f32::NAN), 140);
 }

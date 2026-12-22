@@ -5,6 +5,9 @@
 //! game: 240 peds before, 10 to 30 after): the roads' population off, the densities at 0 and the place cleared
 //! around the player, at every update. A clear of 500 m, or DISABLE_AMBIENT_ROAD_POPULATION(1, 1), ended the title.
 //!
+//! A guest of an online session, whose streets are the host's, has their own kept from filling again the same way, without
+//! the clearing: it would take the host's cars too, and the session takes away the guest's own by itself.
+//!
 //! The hashes are those of modpapi/scripthook-vi's native database (CC BY 4.0).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -99,11 +102,16 @@ fn speed() -> f32 {
     if PAUSED.load(Ordering::Relaxed) { 0.0 } else { SPEEDS[SPEED.load(Ordering::Relaxed) % SPEEDS.len()] }
 }
 
+/// Whether the title is not to fill its streets: the player's choice, or the host's streets are there.
+fn unfilled() -> bool {
+    EMPTY.load(Ordering::Relaxed) || leonida_hle::online::own_streets_away()
+}
+
 /// Whether there is something to give the title at this update.
 pub(super) fn waits() -> bool {
     speed() != 1.0
         || SLOWED.load(Ordering::Relaxed)
-        || EMPTY.load(Ordering::Relaxed)
+        || unfilled()
         || EMPTIED.load(Ordering::Relaxed)
 }
 
@@ -119,12 +127,14 @@ pub(super) unsafe fn step(game: &Game) {
         SLOWED.store(speed != 1.0, Ordering::Relaxed);
         calls.push((SET_TIME_SCALE, vec![float(speed)]));
     }
-    let empty = EMPTY.load(Ordering::Relaxed);
-    if EMPTIED.swap(empty, Ordering::Relaxed) != empty {
-        calls.push(if empty { (DISABLE_ROAD_POPULATION, vec![1, 0]) } else { (ENABLE_ROAD_POPULATION, vec![]) });
+    let unfilled = unfilled();
+    if EMPTIED.swap(unfilled, Ordering::Relaxed) != unfilled {
+        calls.push(if unfilled { (DISABLE_ROAD_POPULATION, vec![1, 0]) } else { (ENABLE_ROAD_POPULATION, vec![]) });
     }
-    if empty {
+    if unfilled {
         calls.extend(DENSITIES.map(|hash| (hash, vec![float(0.0)])));
+    }
+    if EMPTY.load(Ordering::Relaxed) {
         // SAFETY: forwarded from this function's contract.
         if let Some([x, y, z]) = unsafe { game.world_position() } {
             let place = [u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32, float(z)];

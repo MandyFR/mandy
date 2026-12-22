@@ -20,6 +20,7 @@ struct Fake {
     keys: RefCell<HashSet<u8>>,
     pad: Cell<Pad>,
     menu_open: Cell<bool>,
+    title_menu: Cell<bool>,
     overlay: RefCell<Vec<Vec<Cmd>>>,
     injected: RefCell<Vec<Vec<u8>>>,
     pages: RefCell<Vec<Vec<ModPage>>>,
@@ -74,6 +75,7 @@ impl Fake {
             keys: RefCell::default(),
             pad: Cell::new(Pad::default()),
             menu_open: Cell::new(false),
+            title_menu: Cell::new(false),
             overlay: RefCell::default(),
             injected: RefCell::default(),
             pages: RefCell::default(),
@@ -113,6 +115,10 @@ impl Platform for Fake {
     }
     fn menu_open(&self) -> bool {
         self.menu_open.get()
+    }
+
+    fn title_menu(&self) -> bool {
+        self.title_menu.get()
     }
     fn publish_overlay(&self, cmds: &[Cmd]) {
         self.overlay.borrow_mut().push(cmds.to_vec());
@@ -1976,6 +1982,33 @@ fn the_speedometer_mod_loads_with_its_page_and_draws_nothing_on_foot() {
     // Off until the player asks for it.
     assert_eq!(pages[0].items[0].kind, ModKind::Toggle(false));
     assert_eq!(drawn(&fake), (false, 0));
+}
+
+#[test]
+fn the_speedometer_is_gone_while_the_title_shows_a_menu_of_its_own() {
+    // In a vehicle, on, and with no time taken to fade.
+    let mut code = include_str!("../../../mods/speedometer/main.lua").to_owned();
+    for (from, to) in [
+        (r#"settings.on = kept("on") == "true""#, "settings.on = true"),
+        ("local FADE = 6", "local FADE = 1e12"),
+        ("local function say(", "vehicle = { 1, 0 }\nlocal function say("),
+    ] {
+        assert_eq!(code.matches(from).count(), 1, "{from}");
+        code = code.replacen(from, to, 1);
+    }
+    let (_d, fake, mut rt) = rig(&[("dash_in_menus", &code)]);
+    let mut frame = 0;
+    let mut shown = |menu: bool| {
+        fake.title_menu.set(menu);
+        for _ in 0..3 {
+            frame += 1;
+            pass(&mut rt, frame);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(status(&rt, "dash_in_menus"), Status::Running, "{:?}", fake.logs());
+        fake.overlay.borrow().last().is_some_and(|cmds| !cmds.is_empty())
+    };
+    assert_eq!([false, true, false].map(&mut shown), [true, false, true]);
 }
 
 #[test]

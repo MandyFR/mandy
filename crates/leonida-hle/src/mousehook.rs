@@ -56,6 +56,9 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image of the build the HUD table and the pause flags are known for, with or
+/// without the look hook (0: another build).
+static KNOWN: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -363,14 +366,14 @@ pub fn is_radial_wheel_active() -> bool {
 }
 
 /// Whether the title is paused or shows its own menu over the world (the map
-/// among them): no name of a player belongs over that. Always false without
-/// the direct camera, whose known build these are read for.
+/// among them): no name of a player belongs over that. Always false on a
+/// build these are not known for.
 pub fn is_world_covered() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = KNOWN.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: as in [`is_radial_wheel_active`].
+    // SAFETY: `KNOWN` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE]
             .into_iter()
@@ -378,6 +381,23 @@ pub fn is_world_covered() -> bool {
             || hud_table(base)
                 .is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU))
     }
+}
+
+/// Whether anything of the title's own that is read or chosen from is over the
+/// world: what [`is_world_covered`] says, a shop's menu, the weapon and radio
+/// wheel. A picture a mod keeps on the screen (a speedometer) is out of place then.
+pub fn is_menu_shown() -> bool {
+    let base = KNOWN.load(Ordering::Acquire);
+    // SAFETY: as in [`is_world_covered`]; the table is checked by `hud_table`.
+    is_world_covered()
+        || base != 0
+            && unsafe {
+                hud_table(base).is_some_and(|(entries, count)| {
+                    [HUD_SHOP_MENU, HUD_QUICK_SELECT]
+                        .into_iter()
+                        .any(|menu| hud_comp_visible(base, entries, count, menu))
+                })
+            }
 }
 
 /// Whether the title shows a shop's menu (`shop_menu`). Always false without
@@ -404,10 +424,15 @@ pub fn is_shop_menu_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let known = LOOK_PULL_PROLOGUE.is(&bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.length()));
+    if known {
+        KNOWN.store(base, Ordering::Release);
+        leonida_menu::knobs::provide_title_menu(is_menu_shown);
+    }
     if !*WANTED {
         return;
     }
-    if !LOOK_PULL_PROLOGUE.is(&bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.length())) {
+    if !known {
         tracing::warn!(
             "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
         );

@@ -5,6 +5,7 @@
 -- are ViceHook's, 0x000NULL/vicehook, MIT); on an exe without it, estimated from the speed with a six-speed gearbox.
 -- The engine light: on while the engine turns (its own speed above 200 rpm). Telltales: the indicators (blinking
 -- arrows) and the headlights, read from the vehicle's lights component (VEHICLE_DASH and LIGHTS_DUMP).
+-- Gone while the title shows a menu of its own (leonida.title_menu).
 --   F4, Vehicles, Speedometer: on / off (off at the start), its style, km/h or mph, where it sits, its size.
 --
 -- Natives by their hashes: GTA VI NativeDB from ScriptHook VI by modpapi (CC BY 4.0), build 1.0.2.1.
@@ -720,6 +721,9 @@ settings.style = clamp(math.floor(settings.style), 1, #STYLES)
 -- How many pixels of a 1080-line picture a style's unit is at 100 %.
 local UNIT = 0.8
 
+-- The title's own menus (pause, map, shop, wheel) are never behind the dash (a Mandy without it: cannot tell).
+local title_menu = leonida.title_menu or function() return false end
+
 -- The menu's language (a Mandy without `leonida.tr`: English).
 local tr = leonida.tr or function(text) return text end
 
@@ -780,8 +784,8 @@ leonida.on("frame", function()
   end
   local dt = math.min(0.1, math.max(0, now - (last_frame or now)))
   last_frame = now
-  local in_vehicle = settings.on and vehicle ~= nil
-  alpha = math.max(0, math.min(1, alpha + (in_vehicle and FADE or -FADE) * dt))
+  local shown = settings.on and vehicle ~= nil and not title_menu()
+  alpha = math.max(0, math.min(1, alpha + (shown and FADE or -FADE) * dt))
   if alpha > 0.01 then dash() end
 end)
 

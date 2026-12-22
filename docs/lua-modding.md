@@ -177,6 +177,8 @@ print(...)                -- the same, joined by tabs
 leonida.screenshot()      -- the path the next frame is saved to, or nil and why (diagnostics builds)
 leonida.frame()           -- presents counted so far (as the Lua thread last saw them)
 leonida.time()            -- seconds since the mods started, a float
+leonida.title_menu()      -- true while the title shows a menu of its own over the world (pause, map, shop, weapon and
+                          -- radio wheel): time to hide what a mod keeps on the screen. false when Mandy cannot tell
 leonida.read_file("data.txt")           -- the contents, or nil and why
 leonida.write_file("sub/data.txt", s)   -- true, or false and why
 leonida.keep("unit", "mph")             -- kept for the next runs, with the F4 menu's favourites: true, or false and why.

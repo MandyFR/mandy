@@ -246,6 +246,19 @@ pub fn script() -> Option<&'static ScriptHook> {
     SCRIPT.get()
 }
 
+static TITLE_MENU: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// The runtime can tell whether the title shows a menu of its own (once; later calls change nothing).
+pub fn provide_title_menu(shown: fn() -> bool) {
+    let _ = TITLE_MENU.set(shown);
+}
+
+/// Whether the title shows a menu of its own over the world (pause, map, shop, weapon and radio wheel);
+/// false when the runtime cannot tell.
+pub fn title_menu_shown() -> bool {
+    TITLE_MENU.get().is_some_and(|shown| shown())
+}
+
 /// Why a script cannot act in the title.
 pub const NO_SCRIPT: &str = "Not available: the game actions are off (the trainer on at the start, or LEONIDA_GAME_ACTIONS=1, turns them on).";
 

@@ -17,6 +17,8 @@ pub trait Platform {
     fn key_down(&self, vk: u8) -> bool;
     fn pad(&self) -> Pad;
     fn menu_open(&self) -> bool;
+    /// The title shows a menu of its own over the world.
+    fn title_menu(&self) -> bool;
     /// What the overlay shows from the next present on (empty: nothing).
     fn publish_overlay(&self, cmds: &[Cmd]);
     /// Holds exactly these keys down for the title.
@@ -75,6 +77,10 @@ impl Platform for Real {
 
     fn menu_open(&self) -> bool {
         leonida_menu::is_open()
+    }
+
+    fn title_menu(&self) -> bool {
+        knobs::title_menu_shown()
     }
 
     fn publish_overlay(&self, cmds: &[Cmd]) {

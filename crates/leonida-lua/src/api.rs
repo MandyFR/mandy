@@ -619,6 +619,11 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result
         "frame",
         lua.create_function(move |_, ()| Ok(s.borrow().frame as i64))?,
     )?;
+    let p = platform.clone();
+    t.set(
+        "title_menu",
+        lua.create_function(move |_, ()| Ok(p.title_menu()))?,
+    )?;
     let start: Instant = shared.borrow().started;
     t.set(
         "time",

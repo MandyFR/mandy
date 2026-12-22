@@ -97,6 +97,8 @@ pub fn leonida_over() {
     COOP_STORY_COOP_ACTIVE_MODE.store(false, Ordering::Release);
     COOP_STORY_MISSION_ACTIVE.store(false, Ordering::Release);
     LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::Release);
+    LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Release);
+    crate::meter::forget();
     COOP_PASSIVE_MODE.store(false, Ordering::Release);
     COOP_FRIENDLY_FIRE.store(false, Ordering::Release);
     COOP_SHARED_WANTED.store(false, Ordering::Release);

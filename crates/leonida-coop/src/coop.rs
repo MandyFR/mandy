@@ -1758,6 +1758,8 @@ struct CoopRuntime {
     local_peer_id: u32,
     host_peer_id: u32,
     player_name: String,
+    /// Reads the sockets below on a thread of its own (`receive.rs`); none: they are read in the update.
+    receiver: Option<crate::receive::Receiver>,
     socket: Option<UdpSocket>,
     /// Paired IPv4 LAN socket on the same port when `socket` is IPv6 (Windows `IPV6_V6ONLY` safe!).
     ipv4_socket: Option<UdpSocket>,
@@ -1953,6 +1955,7 @@ impl CoopRuntime {
             local_peer_id: 0,
             host_peer_id: 0,
             player_name: String::new(),
+            receiver: None,
             socket: None,
             ipv4_socket: None,
             beacon_tx_socket: None,
@@ -2301,6 +2304,48 @@ const HOST_TRAFFIC_FOR_MS: u64 = 10_000;
 pub(crate) fn leonida_host_traffic_comes() -> bool {
     let heard = LEONIDA_HOST_TRAFFIC_MS.load(Ordering::Relaxed);
     heard != 0 && coop_now_ms().saturating_sub(heard) < HOST_TRAFFIC_FOR_MS
+}
+
+/// Leonida: the host's last word was that there is nobody around, and nothing came since.
+static LEONIDA_HOST_SAYS_NOBODY: AtomicBool = AtomicBool::new(false);
+
+/// Leonida: whether a guest's streets are the host's, and their own are not to be seen. For as long as the host is within
+/// reach: also while there is nobody around them, which they say once.
+pub fn leonida_streets_are_the_hosts() -> bool {
+    current_mode() == COOP_MODE_CLIENT && proximity_traffic_sync_enabled() && leonida_host_traffic_comes()
+}
+
+/// Leonida: how far a player who has the host's streets may go and still have them. From [`WORLD_SYNC_PROXIMITY_M`] on
+/// they come, and at that very distance they came and went with every step.
+const WORLD_SYNC_LEAVE_M: f32 = 150.0;
+
+fn streets_reach_m(rt: &CoopRuntime, peer_id: u32) -> f32 {
+    if rt.ws_close_peers.contains(&peer_id) { WORLD_SYNC_LEAVE_M } else { WORLD_SYNC_PROXIMITY_M }
+}
+
+/// Leonida: a guest's part of it, at each update: out of the host's reach the streets are the guest's own at once, and
+/// within it an empty street stays the host's. `reach_m`: how far the guest takes the host's word.
+fn follow_the_hosts_streets(rt: &CoopRuntime, at: [f32; 3], reach_m: f32, now_ms: u64) {
+    let host = rt.peers.iter().find(|p| p.peer_id == rt.host_peer_id && p.has_valid_pose);
+    let Some(host) = host.filter(|_| rt.mode == COOP_MODE_CLIENT && leonida_host_traffic_comes()) else { return };
+    let host_at = if host.in_vehicle { host.interp_veh_pos } else { host.interp_pos };
+    if dist3(host_at, at) > reach_m + 5.0 {
+        LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::Relaxed);
+        LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Relaxed);
+    } else if LEONIDA_HOST_SAYS_NOBODY.load(Ordering::Relaxed) {
+        LEONIDA_HOST_TRAFFIC_MS.store(now_ms.max(1), Ordering::Relaxed);
+    }
+}
+
+/// Leonida: the passers-by of the host's last word, and by how much nearer they count, in metres: as it already was for
+/// the cars. The twelve nearest were others at every step, and each time one was made and one taken away at the guest's.
+static LEONIDA_LAST_PEOPLE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+const LAST_PEOPLE_NEARER_M: f32 = 16.0;
+
+fn the_last_people_first(people: &mut [WorldSyncPedCandidate], last: &[u32]) {
+    for one in people.iter_mut().filter(|p| last.contains(&p.entity.net_id)) {
+        one.dist_m = (one.dist_m - LAST_PEOPLE_NEARER_M).max(0.0);
+    }
 }
 
 /// Leonida: whether the streets are the same for this player and the others: for a host, that theirs are sent; for a
@@ -7470,6 +7515,30 @@ pub fn report_local_gunshot(
     send_raw_to_all_locked(&rt, &evt.encode())
 }
 
+/// Leonida: whether a player is at the wheel of `veh`, as this PC has it; `None` when that cannot be asked now.
+pub fn drives(peer_id: u32, veh: u64) -> Option<bool> {
+    let rt = COOP_RUNTIME.try_lock().ok()?;
+    Some(rt.peers.iter().any(|p| {
+        p.peer_id == peer_id
+            && p.spawned_veh_ptr == veh
+            && p.in_vehicle
+            && p.seat_idx <= 0
+            && p.ride_host_peer_id == 0
+            && (p.action_flags & ACT_DEAD) == 0
+    }))
+}
+
+/// Leonida: how far behind a player their character is drawn here, in ms.
+pub fn drawn_behind_ms(peer_id: u32) -> u32 {
+    let Ok(rt) = COOP_RUNTIME.try_lock() else {
+        return menyoo_mp_proto::DEFAULT_PLAYOUT_DELAY_MS;
+    };
+    rt.peers
+        .iter()
+        .find(|p| p.peer_id == peer_id)
+        .map_or(0, |p| p.ped_jitter.playout_delay_ms())
+}
+
 /// `v4.1.0` (`#1355`): Broadcasts a real 1:1 explosion (`EVT_EXPLOSION_EX = 15`) with built-in
 /// remote anti-echo guard (`5.0 m / 1.5 s`), local spatial dedup (`3.0 m / 500 ms`), and `<= 8 Hz`
 /// rate limiting so explosions NEVER feedback-loop across peers!
@@ -9622,17 +9691,13 @@ pub fn proximity_world_sync_midpoint(local_pos: [f32; 3]) -> Option<[f32; 3]> {
     {
         return None;
     }
-    let max_d = if story_mission_active {
-        350.0
-    } else {
-        WORLD_SYNC_PROXIMITY_M
-    };
-    let max_d2 = max_d * max_d;
     let mut best: Option<(f32, [f32; 3])> = None;
     for p in &rt.peers {
         if !p.has_valid_pose {
             continue;
         }
+        let max_d = if story_mission_active { 350.0 } else { streets_reach_m(&rt, p.peer_id) };
+        let max_d2 = max_d * max_d;
         let pp = if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
         let d2 = (pp[0] - local_pos[0]).powi(2)
             + (pp[1] - local_pos[1]).powi(2)
@@ -9650,6 +9715,7 @@ pub fn proximity_world_sync_midpoint(local_pos: [f32; 3]) -> Option<[f32; 3]> {
             (local_pos[2] + pp[2]) * 0.5,
         ])
     } else {
+        rt.ws_close_peers.clear();
         rt.world_sync_active = false;
         COOP_WORLD_SYNC_ACTIVE.store(false, Ordering::Release);
         None
@@ -9768,7 +9834,7 @@ pub fn submit_host_world_sync_prioritized(
         return false;
     }
     let now = Instant::now();
-    let (enriched, story_mission_active) = {
+    let (mut enriched, story_mission_active) = {
         let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
             return false;
         };
@@ -9783,7 +9849,12 @@ pub fn submit_host_world_sync_prioritized(
     } else {
         effective_npc_sync_cap()
     };
+    let mut last = LEONIDA_LAST_PEOPLE.lock().unwrap_or_else(|e| e.into_inner());
+    the_last_people_first(&mut enriched, &last);
     let prioritized = select_prioritized_world_sync_peds(&enriched, npc_cap);
+    last.clear();
+    last.extend(prioritized.iter().map(|c| c.entity.net_id));
+    drop(last);
     let peds: Vec<WorldSyncEntity> = prioritized.iter().map(|c| c.entity).collect();
     submit_host_world_sync_inner(local_pos, vehs, &peds, &prioritized, &enriched)
 }
@@ -9973,23 +10044,17 @@ fn submit_host_world_sync_inner(
     // Adaptive proximity sync cadence under high RTT so WAN tunnels never queue-bloat.
     let rtt_ms = rt.last_rtt_ms.unwrap_or(0);
     let min_interval_ms = if rtt_ms >= 150 {
-        150
+        120
     } else if rtt_ms >= 80 {
-        125
-    } else {
         95
+    } else {
+        70
     };
     if let Some(prev) = rt.last_world_sync_tx
         && now.duration_since(prev) < Duration::from_millis(min_interval_ms)
     {
         return false;
     }
-    let max_d = if story_mission_active {
-        350.0
-    } else {
-        WORLD_SYNC_PROXIMITY_M
-    };
-    let max_d2 = max_d * max_d;
     let mut close_peer_ids: Vec<u32> = Vec::new();
     let mut close_direct_addrs: Vec<SocketAddr> = Vec::new();
     let mut close_relayed_ids: Vec<u32> = Vec::new();
@@ -10005,7 +10070,8 @@ fn submit_host_world_sync_inner(
         let d2 = (pp[0] - local_pos[0]).powi(2)
             + (pp[1] - local_pos[1]).powi(2)
             + (pp[2] - local_pos[2]).powi(2);
-        if d2 <= max_d2 {
+        let max_d = if story_mission_active { 350.0 } else { streets_reach_m(&rt, peer.peer_id) };
+        if d2 <= max_d * max_d {
             close_peer_ids.push(peer.peer_id);
             if rt.relay_addr.is_some() && !peer.direct_verified {
                 close_relayed_ids.push(peer.peer_id);
@@ -12472,6 +12538,15 @@ fn bind_dual_stack_udp(
 }
 
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
+    rt.receiver = None;
+    // (The tests read their sockets in the update: they send and look at once.)
+    if !cfg!(test)
+        && let Some(sock) = &rt.socket
+    {
+        rt.receiver = crate::receive::Receiver::start(sock, rt.ipv4_socket.as_ref(), coop_now_ms)
+            .inspect_err(|e| tracing::warn!("online: no thread reads the packets, the update does: {e}"))
+            .ok();
+    }
     rt.peers.clear();
     rt.rx_budgets.clear();
     set_door(rt, None);
@@ -15351,6 +15426,7 @@ pub fn leave_lobby() -> Vec<u64> {
         // Leonida: with a door, goodbye is only for who is in.
         door_goodbye(&rt, &bye);
         let door = rt.door.is_some();
+        rt.receiver = None;
         let sock_v6 = rt.socket.take();
         let sock_v4 = rt.ipv4_socket.take();
         rt.beacon_tx_socket = None;
@@ -17138,6 +17214,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         };
         if is_valid_world_pos(lv) {
             rt.local_last_veh_pos = Some(lv);
+            // Leonida: where the car before this one was left is a place like another now. The engine went on leaving out
+            // of the shared traffic whatever stood there, for the rest of the minute: a guest saw that car go as soon as
+            // the host was in another, and come back up to a minute later.
+            if rt.local_last_exited_veh_pos.is_some_and(|(left, _)| dist3(left, lv) > 6.0) {
+                rt.local_last_exited_veh_pos = None;
+            }
         }
     } else if prev_local_in_veh {
         rt.local_veh_radio_hash = None;
@@ -17190,7 +17272,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             veh_type_icon: StateBagPacket::peek_veh_type_icon(raw),
         }
     };
-    let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket)> = Vec::new();
+    let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket, u64)> = Vec::new();
     let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
     let mut punch_targets: Vec<(u32, Option<SocketAddr>, Option<SocketAddr>, u8)> = Vec::new();
     let mut need_punch_sync_broadcast = false;
@@ -17236,7 +17318,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             {
                 let rx_ext = extract_rx_ext(&frame);
                 COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                recv_mycp.push((src, false, rx_ext, pkt));
+                recv_mycp.push((src, false, rx_ext, pkt, now_ms));
             }
         }
     }
@@ -17245,8 +17327,13 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             continue;
         };
         for _ in 0..MAX_UDP_DRAIN_PER_SOCKET {
-            match sock.recv_from(&mut buf) {
-                Ok((mut n, raw_src)) if n >= 8 => {
+            // (With a receiver, which reads both sockets, the second turn finds what the first left.)
+            let next = match &rt.receiver {
+                Some(receiver) => receiver.recv(&mut buf),
+                None => sock.recv_from(&mut buf).map(|(n, src)| (n, src, coop_now_ms())),
+            };
+            match next {
+                Ok((mut n, raw_src, arrival_ms)) if n >= 8 => {
                     let src = canonicalize_socket_addr(raw_src);
                     // Leonida: only from who showed the invitation (`leonida_door.rs`).
                     if !door_lets_in(&rt, src, &mut buf, &mut n, &mut at_door) || n < 8 {
@@ -17282,7 +17369,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     {
                                         let rx_ext = extract_rx_ext(&payload);
                                         COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                                        recv_mycp.push((src, true, rx_ext, pkt));
+                                        recv_mycp.push((src, true, rx_ext, pkt, arrival_ms));
                                     }
                                 }
                                 RelayMessage::SetRoomMeta {
@@ -17367,7 +17454,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     observed_addr,
                                     ..
                                 } if from_expected_ctrl => {
-                                    let sample = now_ms.saturating_sub(client_ms).min(9999) as u32;
+                                    let sample = arrival_ms.saturating_sub(client_ms).min(9999) as u32;
                                     rtt_samples.push(sample);
                                     observed_public_update = Some(observed_addr);
                                 }
@@ -17390,7 +17477,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     }
                                 }
                                 RelayMessage::Pong { client_ms, .. } if from_expected_ctrl => {
-                                    let sample = now_ms.saturating_sub(client_ms).min(9999) as u32;
+                                    let sample = arrival_ms.saturating_sub(client_ms).min(9999) as u32;
                                     rtt_samples.push(sample);
                                 }
                                 RelayMessage::PeerRemoved {
@@ -17446,7 +17533,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         if let Some(pkt) = MycpPacket::decode(&buf[..n]) {
                             let rx_ext = extract_rx_ext(&buf[..n]);
                             COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                            recv_mycp.push((src, false, rx_ext, pkt));
+                            recv_mycp.push((src, false, rx_ext, pkt, arrival_ms));
                         }
                     }
                 }
@@ -17828,6 +17915,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let is_direct_host_relay = rt.mode == COOP_MODE_HOST && rt.relay_addr.is_none();
     let mut max_arrival_jitter_ms = 0.0f32;
     let mut candidate_veh_despawns: Vec<(u32, u64)> = Vec::new();
+    let mut left_cars: Vec<(u32, u64)> = Vec::new(); // Leonida: those a player had parked (`leonida_streets.rs`).
     // `v4.1.5` (P0-1): Never feed synthetic `last_tx_probe` phase-offset into `rt.net_jitter`
     // steady-state RTT/jitter! Only seed initial display RTT once on the very first direct handshake
     // reply when `rt.last_rtt_ms.is_none()`; all steady-state RTT comes strictly from `RelayMessage::Pong`.
@@ -17841,7 +17929,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     }
 
     note_moves(&mut rt, now_ms);
-    for (src, via_relay, rx_ext, packet) in recv_mycp {
+    for (src, via_relay, rx_ext, packet, arrival_ms) in recv_mycp {
         if !via_relay && rt.mode == COOP_MODE_HOST && rt.direct_banned_ips.contains(&src.ip()) {
             continue;
         }
@@ -18195,7 +18283,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         if !peer.has_valid_pose && pose_valid {
                             let snap_stamp = peer
                                 .clock_mapper
-                                .map_timestamp(pkt.tx_stamp_ms, now_ms as u32);
+                                .map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
                             peer.has_valid_pose = true;
                             peer.last_pos = eff_ped_pos;
                             peer.last_vel = pkt.vel;
@@ -18248,7 +18336,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 {
                                     let snap_stamp = peer
                                         .clock_mapper
-                                        .map_timestamp(pkt.tx_stamp_ms, now_ms as u32);
+                                        .map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
                                     peer.ped_jitter.push(PoseSnapshot {
                                         stamp_ms: snap_stamp,
                                         pos: eff_ped_pos,
@@ -18285,6 +18373,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             peer.rx_expected = 1;
                         }
                     }
+                    crate::meter::heard(peer.peer_id); // Leonida.
                     let was_in_veh = peer.in_vehicle;
                     let was_passenger =
                         was_in_veh && (peer.seat_idx > 0 || peer.ride_host_peer_id != 0);
@@ -18413,7 +18502,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             if peer.parked_veh_ptr > 0x10000
                                 && peer.parked_veh_ptr != peer.spawned_veh_ptr
                             {
-                                candidate_veh_despawns.push((peer.peer_id, peer.parked_veh_ptr));
+                                left_cars.push((peer.peer_id, peer.parked_veh_ptr));
                             }
                             peer.parked_veh_ptr = peer.spawned_veh_ptr;
                             peer.parked_veh_model = if peer.spawned_veh_model != 0 {
@@ -18448,7 +18537,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             peer.parked_veh_pos = [0.0; 3];
                             peer.parked_veh_door_mask = 0;
                         } else {
-                            candidate_veh_despawns.push((peer.peer_id, peer.parked_veh_ptr));
+                            left_cars.push((peer.peer_id, peer.parked_veh_ptr));
                             peer.parked_veh_ptr = 0;
                             peer.parked_veh_model = 0;
                             peer.parked_veh_pos = [0.0; 3];
@@ -18461,7 +18550,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         peer.spawned_veh_model = 0;
                     }
                     if veh_model_changed && peer.parked_veh_ptr > 0x10000 {
-                        candidate_veh_despawns.push((peer.peer_id, peer.parked_veh_ptr));
+                        left_cars.push((peer.peer_id, peer.parked_veh_ptr));
                         peer.parked_veh_ptr = 0;
                         peer.parked_veh_model = 0;
                         peer.parked_veh_pos = [0.0; 3];
@@ -18475,7 +18564,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     if pose_valid {
                         let (snap_stamp, transit_delta_ms) = peer
                             .clock_mapper
-                            .map_timestamp_with_delta(pkt.tx_stamp_ms, now_ms as u32);
+                            .map_timestamp_with_delta(pkt.tx_stamp_ms, arrival_ms as u32);
                         if peer.last_state_stamp_ms != 0 {
                             let step_ms = snap_stamp.wrapping_sub(peer.last_state_stamp_ms) as i32;
                             if (10..=120).contains(&step_ms) {
@@ -18619,7 +18708,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         DEFAULT_HIGH_LATENCY_MAX_EXTRAP_MS,
                     );
                     if pose_valid {
-                        let snap_stamp = clock_mapper.map_timestamp(pkt.tx_stamp_ms, now_ms as u32);
+                        let snap_stamp = clock_mapper.map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
                         ped_jb.push(PoseSnapshot {
                             stamp_ms: snap_stamp,
                             pos: eff_ped_pos,
@@ -20506,6 +20595,15 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
     // Flush claim-checked vehicle despawns from state transitions (never despawns a car stolen or
     // actively claimed by the local player or another connected peer!).
+    for (owner_pid, vptr) in left_cars {
+        if vptr <= 0x10000 || is_veh_ptr_claimed_locked(&rt, vptr, owner_pid) {
+            continue;
+        }
+        let hosts = rt.mode == COOP_MODE_CLIENT && owner_pid == rt.host_peer_id;
+        if !hosts || !crate::hook::leonida_host_left_car(vptr) {
+            actions.despawn_entities.push(vptr);
+        }
+    }
     for (owner_pid, vptr) in candidate_veh_despawns {
         if vptr > 0x10000 && !is_veh_ptr_claimed_locked(&rt, vptr, owner_pid) {
             actions.despawn_entities.push(vptr);
@@ -21056,8 +21154,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 let mut ped_kept = 0usize;
                 if !ws_mission_only_rx && ents.iter().any(|e| !e.is_mission()) {
                     LEONIDA_HOST_TRAFFIC_MS.store(now_ms.max(1), Ordering::Relaxed);
+                    LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Relaxed);
                 }
                 let raw_was_empty = ents.is_empty();
+                if raw_was_empty {
+                    LEONIDA_HOST_SAYS_NOBODY.store(true, Ordering::Relaxed);
+                }
                 // Always prioritize `WORLD_ENT_FLAG_MISSION` entities first before applying `npc_cap`!
                 ents.sort_by_key(|e| !e.is_mission());
                 let filtered: Vec<WorldSyncEntity> = ents
@@ -21131,6 +21233,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         rt.world_sync_had_entities = false;
         actions.world_sync_clear = true;
     }
+
+    let reach_m = if story_mission_active { 350.0 } else { WORLD_SYNC_DESPAWN_M };
+    follow_the_hosts_streets(&rt, local.pos, reach_m, now_ms); // Leonida.
 
     // 1d. Advance active Street Race (`3-2-1-GO!` -> `LIVE` -> finish detection -> `RaceStandingsCalculator`)
     //     and Car Sumo / Infected Tag (`5.5 m` bump transfer + countdown end)!
@@ -21983,16 +22088,17 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         // 10 ms LAN friend and a 150 ms WAN friend NEVER cross-pollute each other's playout delay!
         let peer_jit_ms = peer.net_jitter.jitter_ms();
         let peer_base_delay_ms = peer.net_jitter.interp_delay_u32();
+        let ceiling_ms = menyoo_mp_proto::playout_ceiling_ms(peer.observed_tx_ms);
         let peer_delay_ms = if peer.direct_verified
             && peer.observed_tx_ms <= 22.0
             && peer_jit_ms < 6.0
         {
             ((peer.observed_tx_ms * 1.9 + peer_jit_ms * 2.5).round() as u32)
-                .clamp(60, peer_base_delay_ms.min(adaptive_delay_ms).clamp(60, 180))
+                .clamp(60, peer_base_delay_ms.min(adaptive_delay_ms).clamp(60, ceiling_ms))
         } else if peer.direct_verified {
-            peer_base_delay_ms.clamp(60, 180)
+            peer_base_delay_ms.clamp(60, ceiling_ms)
         } else {
-            peer_base_delay_ms.max(adaptive_delay_ms).clamp(60, 180)
+            peer_base_delay_ms.max(adaptive_delay_ms).clamp(60, ceiling_ms)
         };
         peer.ped_jitter.set_playout_delay_ms(peer_delay_ms);
         peer.veh_jitter.set_playout_delay_ms(peer_delay_ms);
@@ -22039,6 +22145,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         peer.interp_veh_pos = ep.pos;
                         peer.interp_veh_quat = ep.rot_quat.normalize();
                     } else if drift > max_snap_m {
+                        crate::meter::jump(peer.peer_id); // Leonida.
                         peer.interp_veh_pos = ep.pos;
                         peer.interp_veh_quat = ep.rot_quat.normalize();
                     } else {
@@ -22116,9 +22223,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     // `v4.1.5` (P0-1) velocity-predicted lockstep Hermite on-foot: scale smoothly with
                     // `spd * dt` so sprinting / jumping / falling stays in exact Hermite lockstep!
                     let ped_lockstep_thresh = (spd * dt * 1.6 + 0.45).clamp(0.45, 2.5);
-                    peer.interp_pos = if !ped_extrap_recovering && drift <= ped_lockstep_thresh {
+                    peer.interp_pos = if !ped_extrap_recovering && drift <= ped_lockstep_thresh.max(1.8) {
                         ep.pos
                     } else {
+                        // One light follow toward the already-interpolated pose; hook.rs locomotion
+                        // owns the remaining on-foot convergence so we do not spring twice.
                         spring_converge_pos(
                             peer.interp_pos,
                             ep.pos,
@@ -22154,6 +22263,18 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             };
             (None, smoothed_ped, tv)
         };
+        // Leonida: how it goes, for the log (`meter.rs`).
+        if peer.has_valid_pose {
+            crate::meter::look(crate::meter::Look {
+                id: peer.peer_id,
+                delay_ms: peer_delay_ms,
+                ahead_ms: evaluated_veh_pose.as_ref().or(evaluated_ped_pose.as_ref()).map_or(0, |p| p.extrapolated_ms),
+                off_m: dist3(
+                    peer.effective_visual_pos(now_ms),
+                    if peer.in_vehicle { peer.last_veh_pos } else { peer.last_pos },
+                ),
+            });
+        }
         let target_horiz_spd = target_vel[0].hypot(target_vel[1]);
         let cur_horiz_spd = peer.interp_vel[0].hypot(peer.interp_vel[1]);
         let eff_vel_alpha = if !peer.in_vehicle && target_horiz_spd < 0.12 && cur_horiz_spd > 0.15 {
@@ -22367,6 +22488,14 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     if let Some(status_msg) = conn_status_override {
         set_conn_status(status_msg);
     }
+    if !rt.peers.is_empty() {
+        crate::meter::say(crate::meter::Now {
+            rtt_ms: rt.last_rtt_ms,
+            jitter_ms: rt.last_jitter_ms,
+            expected: rt.peers.iter().map(|p| p.rx_expected).sum(),
+            lost: rt.peers.iter().map(|p| p.rx_lost).sum(),
+        });
+    }
     publish_hud_snapshot_locked(&mut rt, now_ms);
     actions.cutscene_paused = rt.story.cutscene_active
         || rt.story.local_cutscene_active
@@ -22408,6 +22537,8 @@ include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");
 include!("../leonida_share_net.rs");
+#[cfg(test)]
+include!("../leonida_reach_tests.rs");
 
 #[cfg(test)]
 mod tests {
@@ -27937,8 +28068,8 @@ mod tests {
         // 2. Distance-tiered TX intervals match Wave 10 budget (40 / 30 / 15 / 4 Hz).
         assert_eq!(distance_tiered_tx_interval_ms(12.0), 25);
         assert_eq!(distance_tiered_tx_interval_ms(95.0), 33);
-        assert_eq!(distance_tiered_tx_interval_ms(210.0), 66);
-        assert_eq!(distance_tiered_tx_interval_ms(400.0), 250);
+        assert_eq!(distance_tiered_tx_interval_ms(210.0), 50);
+        assert_eq!(distance_tiered_tx_interval_ms(400.0), 125);
 
         // 3. `start_host_session_smart_async` against a live loopback relay creates a room cleanly
         //    with always-on LAN v2 beacon socket + `"Online Co-Op"` toast + `status().session_mode`!

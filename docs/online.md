@@ -135,7 +135,7 @@ them do more to your game, each within its limits (`crates/leonida-coop/src/guar
 | Shared stars, if the host turns them on | 5 at most; your own come back at the end; those you lost are not given back at once |
 | The radio of the car you ride in | your own station comes back at the end |
 | A clock that stands still, snow | given back at the end |
-| The host's passers-by and traffic, in place of yours around the host | each player's own come back with it off, and at the end; `LEONIDA_ONLINE_TRAFFIC=0` leaves them out alone |
+| The host's passers-by and traffic, in place of yours within 140 m of the host (150 m once they are there) | each player's own come back with it off, further away, and at the end; `LEONIDA_ONLINE_TRAFFIC=0` leaves them out alone |
 | Your shots on the host's passers-by and cars, and theirs on yours | only while the host shares its traffic; the kills count for the host's statistics |
 | Objects a host of the original engine places | 80, as one of ours' |
 | In a story: the host's cutscenes and camera, being put at the partner's place | 300 m around the host; let go 8 s after its last word, or after 15 minutes |
@@ -185,6 +185,13 @@ off). No name shows over the pause menu or the map.
   character or vehicle that blinks or goes, `LEONIDA_LOG=info,leonida_coop::proxy=debug` in the same build says each
   time one is made, taken away, put back in place or shown again, and why, with no name and no address. It also says
   when a character stays more than 1.5 m over or under where its player is for half a second, and why as far as known.
+  The default log counts the rounds fired, this player's and the others', once a minute, and says how the players got into
+  each vehicle: by the door, or put in the seat.
+- **What a session comes to.** Every 10 s of a session with somebody in it the log has one line, « online, the last 10 s »:
+  how long a word takes there and back, the places lost, and for each other player (a number, no name) how many places a
+  second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
+  cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
+  own streets was asked away or is kept out of sight. After « we did not see the same thing », send the logs of both.
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save
