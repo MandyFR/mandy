@@ -45,6 +45,7 @@ mod virage;
 #[cfg(windows)]
 mod warm;
 mod water_order;
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;

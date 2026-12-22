@@ -1522,6 +1522,67 @@ pub struct WaterOrder {
     pub turn: Function,
 }
 
+/// The title's weather (`apps/leonida` `weather.rs`): its update and what it keeps.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// Once a frame, on the title's own thread: the weather type there was, the one that comes and
+    /// how far it has, from the season's schedule. No argument and no result.
+    pub update: Function,
+    pub state: WeatherState,
+    pub rain: RainPlaces,
+}
+
+/// Offsets in the image of what the title keeps of its weather.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherState {
+    /// How many weather types there are (u32) and the pointer to their records.
+    pub types_count: usize,
+    pub types: usize,
+    /// The type there was and the one that comes (i32: -1 for none), and how far it has (f32, 0 to 1).
+    pub before: usize,
+    pub coming: usize,
+    pub blend: usize,
+    /// The type held until it is let go (i32, -1 for none).
+    pub held: usize,
+    /// The type put in the place of both once the schedule has been looked at (i32, -1 for none).
+    pub instead: usize,
+    /// 1 during a mission (u8).
+    pub on_mission: usize,
+    /// Pointer to what keeps the atmospheres missions and cutscenes ask for. How many are in force
+    /// is a u32 at +4.
+    pub atmospheres: usize,
+}
+
+/// Offsets in the image of what the title's rain effect works from, once a frame
+/// (title+0xE5F880).
+#[derive(Debug, Clone, Copy)]
+pub struct RainPlaces {
+    /// Three floats for the title's scripts: the drops, the mist, the snow. One that is 0 or more
+    /// goes before what the title works out; negative for none. And the first two as they were, kept
+    /// while the title shows a still scene (title+0x336E6D0) and put back after it.
+    pub asked: usize,
+    pub asked_kept: usize,
+    /// In the time cycle's values of the moment (f32): the rain; what is not 0 where the rain is
+    /// the clouds' ([`Self::clouds`]) instead; two that stop the rain when above 0.
+    pub cycle: usize,
+    pub from_clouds: usize,
+    pub stops: [usize; 2],
+    /// Two grids of [`Self::CELLS`] cells of 8 bytes around the camera, one read while the other is
+    /// written: the card works them out with the clouds and the title reads them back each frame.
+    /// A cell's rain is its byte [`Self::CELL_RAIN`].
+    pub clouds: usize,
+    /// How hard the effect makes it rain at the camera (f32): what wets the ground.
+    pub level: usize,
+    /// Pointer to the camera's state (u32), and the state the title makes no rain of its own in.
+    pub camera: usize,
+    pub camera_dry: u32,
+}
+
+impl RainPlaces {
+    pub const CELLS: usize = 1024;
+    pub const CELL_RAIN: usize = 2;
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1568,6 +1629,7 @@ pub struct Hooks {
     pub child_guard: Option<ChildGuard>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
+    pub weather: Option<Weather>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -2080,6 +2142,32 @@ const HOOKS: &[Hooks] = &[Hooks {
         pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
         // push rsi, rdi; sub rsp, 28h.
         turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
+    }),
+    weather: Some(Weather {
+        // push rsi; sub rsp, 50h.
+        update: Function { rva: 0x237_0F50, entry: Code::new(5, 0xfd28_6b75_7895_92cc), rip_relative: &[] },
+        state: WeatherState {
+            types_count: 0xAB4_5E80,
+            types: 0xAB4_5EB8,
+            before: 0xAB4_6190,
+            coming: 0xAB4_6194,
+            blend: 0xAB4_6198,
+            held: 0xAB4_61CC,
+            instead: 0xAB4_6418,
+            on_mission: 0x9E4_0E38,
+            atmospheres: 0x856_E340,
+        },
+        rain: RainPlaces {
+            asked: 0x9E6_FFD0,
+            asked_kept: 0x9E6_FFE0,
+            cycle: 0xAB4_A03C,
+            from_clouds: 0xAB4_A050,
+            stops: [0xAB4_A01C, 0xAB4_A020],
+            clouds: 0x848_E070,
+            level: 0xAB4_6204,
+            camera: 0xA02_D000,
+            camera_dry: 2,
+        },
     }),
     // `cmp byte [flag], 0; je; mov cl, [flag]; ...; jmp +5`, 35 bytes to where its other way begins.
     hair_sun_shadows: Some(Load {
@@ -2724,7 +2812,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 204);
+        assert_eq!(all.len(), 205);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
