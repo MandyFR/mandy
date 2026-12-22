@@ -480,6 +480,7 @@ version = "2.2.0"
 dependencies = [
  "ab_glyph",
  "brotli-decompressor",
+ "leonida-core",
  "windows-sys 0.61.2",
  "zlib-rs",
 ]

@@ -128,10 +128,10 @@ static WATCH: Mutex<Watch> = Mutex::new(Watch {
     changed_at: None,
 });
 
-/// Where the notice's box starts, in pixels of a 1080-line picture: at the
-/// left, under what is drawn at the top (the F3 pill ends at 42, the
-/// autopilot's banner at 80).
-const AT: (f32, f32) = (28.0, 96.0);
+/// Where the notice's box starts, in pixels of a 1080-line picture: under
+/// what is drawn at the top (the autopilot's banner ends at 80) and the F3
+/// pill, and beside the F3 panel (`leonida_menu::hud::corner`).
+const AT: (f32, f32) = (344.0, 152.0);
 
 /// The notice's draw list, in pixels of a 1080-line picture: a dark box with
 /// the lines in it, at [`AT`].
@@ -372,7 +372,15 @@ mod tests {
             assert!(text.is_ascii() && text.len() <= 72, "{text}");
         }
         assert!(x + w < 1440.0, "fits a 4:3 picture 1080 lines high");
-        assert!(y >= 80.0, "under the F3 pill and a mod's banner at the top");
+        assert!(y >= 80.0, "under a mod's banner at the top");
+        // Under the F3 pill, and beside the panel: at every size, as those are kept readable in a small window.
+        for lines in [720u32, 1080, 1440, 2160] {
+            use leonida_menu::hud;
+            let (at, s) = (hud::corner((lines * 16 / 9, lines)), hud::scale(lines));
+            let own = lines as f32 / 1080.0;
+            assert!(at.1 + hud::PILL_HEIGHT * s <= y * own, "{lines} lines");
+            assert!(at.0 + hud::panel::WIDTH * s <= x * own, "{lines} lines");
+        }
     }
 
     #[test]

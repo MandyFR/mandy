@@ -1,15 +1,24 @@
-//! Leonida: the F3 stats overlay in the launcher's look ([`crate::style`]):
-//! what F3 cycles through, the badge that names the upscaler and frame
-//! generation with the version really loaded, and the two pictures, the
-//! one-line fps pill (level 1) and the full panel (level 2). The renderer
-//! (`leonida-gpu`, `host/hud.rs` and `host/panel.rs`) gathers the numbers
-//! and lays the pictures over the frame; everything here is plain data in,
-//! pixels out.
+//! Leonida: what F3 shows, in the F1 menu's look ([`crate::settings`]): its letters, its near-black ground, its thin
+//! lines, a grey name and a white value. Two pictures: the one-line pill (level 1: the frame rate, what enlarges the
+//! picture and what generates frames) and the panel (level 2: what holds the frame rate, how even the frames come, the
+//! memory, how the picture is made). A colour says that something is wrong; the one accent is the end of the curve.
+//!
+//! The renderer (`leonida-gpu`, `overlay/pill.rs` and `overlay/panel.rs`) gathers the numbers and lays the pictures over
+//! the frame; everything here is plain data in, pixels out, the words by their key in the host's catalogue ([`Say`]).
 
-use crate::font::Face;
+use crate::font::{Atlas, Face};
 use crate::i18n::{Lang, letters, tr_in};
 use crate::paint::Layers;
-use crate::style::{Canvas, Rect, Rgba, Type, baseline, colour, fit};
+use crate::settings::ink;
+use crate::style::{Canvas, Rect, Rgba, Type, baseline, fit};
+
+/// The text of a key of the host's catalogue (`locales/*.json`) in the language shown.
+pub type Say = fn(&str) -> &str;
+
+/// The text of `key` with `value` in its `{0}`.
+fn say_with(say: Say, key: &str, value: &str) -> String {
+    say(key).replace("{0}", value)
+}
 
 /// What F3 shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,28 +62,14 @@ impl Level {
     }
 }
 
-/// The colour of a frame rate: green, yellow under 30, red under 20.
-pub fn fps_colour(fps: f64) -> Rgba {
-    if fps < 20.0 {
-        colour::BAD
-    } else if fps < 30.0 {
-        colour::WARN
+/// The ink of a frame rate, by the frames really rendered: plain, amber under 30, red under 20.
+pub fn fps_ink(rendered: f64) -> Rgba {
+    if rendered < 20.0 {
+        ink::BAD
+    } else if rendered < 30.0 {
+        ink::WARN
     } else {
-        colour::OK
-    }
-}
-
-/// The colour of memory in use against its budget: plain up to 80 %,
-/// yellow above, red over the budget.
-pub fn budget_colour(used: f64, budget: f64) -> Rgba {
-    if budget <= 0.0 {
-        colour::TEXT
-    } else if used > budget {
-        colour::BAD
-    } else if used > 0.8 * budget {
-        colour::WARN
-    } else {
-        colour::TEXT
+        ink::TEXT
     }
 }
 
@@ -134,36 +129,29 @@ pub enum Up {
     Dlss(Tech, bool),
     /// AMD's PC upscaler (FSR 4): the version of the provider it runs (`4.1.2`; none: not read).
     Fsr(Option<[u16; 4]>),
-    /// The title's own FidelityFX upscaler, FSR 3.1.
-    GameFsr,
-    /// The title's own upscaler, not FidelityFX's (Series X without it).
+    /// The title's own upscaler.
     Own,
-    /// A plain stretch of the picture.
-    Simple,
     /// Another upscaler in the title's place, by its name (`DittoSR`).
     Other(&'static str),
 }
 
 impl Up {
-    /// `DLSS 4`, `DLSS 4.5`, `FSR 4`, `FSR 3.1 (game's own)`, `Simple resize` (`short`: `FSR 3.1`, `Simple`).
-    pub fn name(&self, short: bool, lang: Lang) -> String {
+    /// `DLSS 4`, `DLSS 4.5`, `FSR 4`, `DittoSR`; none for the title's own.
+    pub fn name(&self) -> Option<String> {
         match self {
             Up::Dlss(tech, newer) => {
                 let four = tech
                     .version
                     .is_none_or(|v| generation(tech.family, v) == Some(4));
-                if *newer && four {
+                Some(if *newer && four {
                     "DLSS 4.5".to_owned()
                 } else {
                     tech.badge()
-                }
+                })
             }
-            Up::Fsr(v) => format!("FSR {}", v.map_or_else(|| "4".to_owned(), fsr_number)),
-            Up::GameFsr if short => "FSR 3.1".to_owned(),
-            Up::GameFsr => tr_in(lang, "FSR 3.1 (game's own)").to_owned(),
-            Up::Own => tr_in(lang, "Game's own").to_owned(),
-            Up::Simple => tr_in(lang, if short { "Simple" } else { "Simple resize" }).to_owned(),
-            Up::Other(name) => (*name).to_owned(),
+            Up::Fsr(v) => Some(format!("FSR {}", v.map_or_else(|| "4".to_owned(), fsr_number))),
+            Up::Own => None,
+            Up::Other(name) => Some((*name).to_owned()),
         }
     }
 }
@@ -196,65 +184,112 @@ impl FgRun {
             FgRun::Other(name, per) => Some(format!("{name} FG {per}x")),
         }
     }
+
+    /// The same beside the words "frame generation": `DLSS 2x`, `FSR 2x`, `Smooth Motion`, `MVFG 2x`.
+    fn short(&self) -> Option<String> {
+        match self {
+            FgRun::Off => None,
+            FgRun::Dlss(per, tech) => Some(format!("{} {per}x", tech.family)),
+            FgRun::Fsr(tech) => Some(format!("{} 2x", tech.family)),
+            FgRun::Smooth => self.name(),
+            FgRun::Other(name, per) => Some(format!("{name} {per}x")),
+        }
+    }
+}
+
+/// Why frame generation that was asked for makes no frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FgOff {
+    /// No upscaler of ours answers, whose picture every generator starts from.
+    NeedsUpscaler,
+    /// The game's window has no focus.
+    NoFocus,
+    /// It runs and shows no made frames (between loads, or paused).
+    Paused,
+    NotStarted,
+}
+
+impl FgOff {
+    fn key(self) -> &'static str {
+        match self {
+            FgOff::NeedsUpscaler => "f3.fg.needs_upscaler",
+            FgOff::NoFocus => "f3.fg.no_focus",
+            FgOff::Paused => "f3.fg.paused",
+            FgOff::NotStarted => "f3.fg.not_started",
+        }
+    }
 }
 
 /// Frame generation: what runs, and why not when it was asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fg {
     pub running: FgRun,
-    /// Asked for but not running: the short reason (`RT`, `not started`).
-    pub off_reason: Option<String>,
+    /// Asked for but not running.
+    pub off: Option<FgOff>,
 }
 
-/// The kind of a badge, for its colours.
+/// What makes the picture shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Making {
+    pub up: Up,
+    /// The upscaler's mode by its key (`menu.choice.quality`), where it is known.
+    pub mode: Option<&'static str>,
+    /// Neural rendering where it was asked for: whether it runs.
+    pub neural: Option<bool>,
+    pub fg: Fg,
+}
+
+/// The name players know neural rendering by.
+const NEURAL: &str = "DLSS 5";
+/// Frame generation in short, as it is written on the boxes of graphics cards.
+const FG: &str = "FG";
+
+impl Making {
+    /// The upscaler's name; over DLSS, neural rendering's while it runs.
+    fn upscaler(&self) -> Option<String> {
+        match self.up {
+            Up::Dlss(..) if self.neural == Some(true) => Some(NEURAL.to_owned()),
+            _ => self.up.name(),
+        }
+    }
+
+    /// The pill's words after the frame rate, and whether each says that something asked for does not run: the upscaler
+    /// (none for the title's own: the pill names only what we put in its place), then frame generation (by its rate
+    /// alone where the upscaler already names its family: `DLSS 4`, `FG 2x`).
+    pub fn tags(&self, say: Say) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = self.upscaler().map(|n| (n, false)).into_iter().collect();
+        match (&self.fg.running, &self.up) {
+            (FgRun::Dlss(per, _), Up::Dlss(..)) => out.push((format!("{FG} {per}x"), false)),
+            (running, _) => out.extend(running.name().map(|n| (n, false))),
+        }
+        if self.fg.off.is_some() {
+            out.push((say_with(say, "f3.off", FG), true));
+        }
+        if self.neural == Some(false) {
+            out.push((say_with(say, "f3.off", NEURAL), true));
+        }
+        out
+    }
+}
+
+/// What holds the frame rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Chip {
-    /// The upscaler alone.
-    Plain,
-    /// Frame generation running.
-    Fg,
-    /// Something asked for that is not running.
-    Warn,
+pub enum Limit {
+    /// The card is busy nearly all the time.
+    Card,
+    /// The card waits for work, and no cap of the title's is reached.
+    Processor,
+    /// The title's own frame-rate cap.
+    Cap,
 }
 
-/// The badges after the frame rate: the upscaler (`DLSS 4`, `FSR 4`, `Simple`; none for the title's own), then frame generation
-/// (`FSR FG 4`, `DLSS FG 2x`, `Smooth Motion`; DLSS's with the DLSS upscaler in one badge: `DLSS 4 · FG 2x`), or
-/// why it is off. The words in `lang` ("FG off", the reason, "Simple"); the technical ones as they are.
-pub fn badges(upscaler: Option<&Up>, fg: &Fg, lang: Lang) -> Vec<(String, Chip)> {
-    let mut out = Vec::new();
-    let up = upscaler.map(|u| u.name(true, lang));
-    if let (FgRun::Dlss(per, _), Some(Up::Dlss(..)), Some(up)) = (&fg.running, upscaler, &up) {
-        out.push((format!("{up} \u{b7} FG {per}x"), Chip::Fg));
-        return out;
-    }
-    // The title's own upscale has no badge: the pill names only what we put in its place.
-    if let Some(up) = up.filter(|_| !matches!(upscaler, Some(Up::GameFsr | Up::Own))) {
-        out.push((up, Chip::Plain));
-    }
-    if let Some(name) = fg.running.name() {
-        out.push((name, Chip::Fg));
-    } else if let Some(reason) = &fg.off_reason {
-        out.push((
-            tr_in(lang, "FG off: {reason}").replace("{reason}", tr_in(lang, reason)),
-            Chip::Warn,
-        ));
-    }
-    out
-}
-
-/// The frame-rate text: frames shown and, with frame generation, those
-/// rendered (`64 fps`, `· 32 real`).
-pub fn fps_text(rendered: f64, per: u32, lang: Lang) -> (String, Option<String>) {
-    if per > 1 {
-        (
-            format!("{:.0}", rendered * f64::from(per)),
-            Some(format!(
-                "\u{b7} {}",
-                tr_in(lang, "{n} real").replace("{n}", &format!("{rendered:.0}"))
-            )),
-        )
-    } else {
-        (format!("{rendered:.0}"), None)
+impl Limit {
+    fn key(self) -> &'static str {
+        match self {
+            Limit::Card => "f3.limit.card",
+            Limit::Processor => "f3.limit.processor",
+            Limit::Cap => "f3.limit.cap",
+        }
     }
 }
 
@@ -265,29 +300,44 @@ pub struct PillData {
     pub fps: f64,
     /// Frames shown per frame rendered (1 without frame generation).
     pub per: u32,
-    pub badges: Vec<(String, Chip)>,
+    pub making: Making,
     /// Host pipelines still being made (0: none).
     pub shaders_left: u64,
-    pub lang: Lang,
 }
 
-/// Sizes at a 1080-line picture.
-const PILL_MARGIN: f32 = 12.0;
-const PILL_HEIGHT: f32 = 30.0;
-const PILL_PAD: f32 = 11.0;
-const PILL_GAP: f32 = 6.0;
-const PILL_RADIUS: f32 = 11.0;
-const PILL_NUMBER_PX: f32 = 19.0;
-const PILL_TEXT_PX: f32 = 17.0;
-const CHIP_PX: f32 = 15.0;
-const CHIP_HEIGHT: f32 = 21.0;
-const CHIP_PAD: f32 = 6.0;
+/// How high the pill is at a 1080-line picture.
+pub const PILL_HEIGHT: f32 = 22.0;
 
-/// Where the pill stands on a picture `height` lines high (its top left corner).
-pub fn pill_origin(height: u32) -> (i32, i32) {
-    let m = (PILL_MARGIN * scale(height)).round() as i32;
-    (m, m)
+/// Its other sizes at a 1080-line picture.
+mod pill {
+    pub const PAD: f32 = 8.0;
+    pub const RADIUS: f32 = 6.0;
+    pub const NUMBER_PX: f32 = 14.0;
+    pub const TEXT_PX: f32 = 12.0;
+    /// Between the number and its unit, and around the line before the words.
+    pub const UNIT_GAP: f32 = 3.0;
+    pub const GAP: f32 = 8.0;
+    pub const LINE_HEIGHT: f32 = 10.0;
+    /// How solid the ground is (of 255).
+    pub const GROUND: u8 = 204;
 }
+
+/// Where the pill and the panel stand in the title's interface, in shares of its height: from its left edge, where its
+/// own bars and its minimap begin, and under its bars. It shows up to three of them at once, one under the other
+/// (health, stamina, focus), and the third ends at 0.1003. Measured on pictures of the game 1440 and 1381 lines high.
+const LEFT: f32 = 44.0 / 1440.0;
+const TOP: f32 = 0.108;
+
+/// The top left corner of what F3 shows on the title's picture, `size` big, in its pixels. The title's interface is
+/// the whole of a 16:9 picture (and of a narrower one, pressed in), and the middle of a wider one.
+pub fn corner(size: (u32, u32)) -> (f32, f32) {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let interface = (h * 16.0 / 9.0).min(w);
+    ((w - interface) / 2.0 + interface * LEFT * 9.0 / 16.0, h * TOP)
+}
+
+/// The smallest scale: below it the letters cannot be read (a 1280x720 window).
+const SMALLEST: f32 = 0.8;
 
 /// The scale of the overlays for a picture `height` lines high (1 at 1080 shown on screen): for the height it is shown
 /// at, as the renderer gave it ([`crate::shown`]), in the picture's pixels; the picture's own height when unknown.
@@ -297,16 +347,7 @@ pub fn scale(height: u32) -> f32 {
 
 /// [`scale`] for a picture `height` lines high shown `shown` lines high on screen (`None`: unknown).
 pub fn scale_shown(height: u32, shown: Option<u32>) -> f32 {
-    crate::shown::scale_on(height, shown, |h| (h.max(1) as f32 / 1080.0).max(0.5))
-}
-
-/// The badge colours: ground and text.
-fn chip_colours(kind: Chip) -> (Rgba, Rgba) {
-    match kind {
-        Chip::Plain => ([0xa5, 0x9f, 0xcf, 46], [0xd8, 0xd3, 0xef, 255]),
-        Chip::Fg => ([0x8b, 0x5c, 0xf6, 61], [0xd6, 0xcc, 0xff, 255]),
-        Chip::Warn => ([0xfb, 0xbf, 0x24, 51], colour::WARN),
-    }
+    crate::shown::scale_on(height, shown, |h| (h.max(1) as f32 / 1080.0).max(SMALLEST))
 }
 
 /// A picture of one layer as the trainer overlay takes it (the second,
@@ -327,72 +368,52 @@ pub fn layers(canvas: Canvas, scale: f32) -> Layers {
     }
 }
 
+/// The ground of what F3 shows: the F1 menu's, `solid` of 255, with its thin line around.
+fn ground(w: f32, h: f32, radius: f32, solid: u8) -> Canvas {
+    let mut c = Canvas::new(w as u32, h as u32);
+    let all = Rect::new(0.0, 0.0, w, h);
+    c.round_rect(all, radius, ink::with_alpha(ink::GROUND, solid));
+    c.outline(all, radius, 1.0, ink::LINE);
+    c
+}
+
 /// Paints the pill for a picture `height` lines high.
-pub fn paint_pill(data: &PillData, height: u32, fonts: &mut Type) -> Canvas {
+pub fn paint_pill(data: &PillData, height: u32, say: Say, fonts: &mut Type) -> Canvas {
+    use pill::*;
     let s = scale(height);
-    let px = |v: f32| (v * s).round() as u32;
-    fonts.want(letters(data.lang));
-    let [number, text, chip] = fonts.atlases([
-        (Face::Bold, px(PILL_NUMBER_PX)),
-        (Face::Body, px(PILL_TEXT_PX)),
-        (Face::Bold, px(CHIP_PX)),
-    ]);
-    let (shown, real) = fps_text(data.fps, data.per, data.lang);
-    let mut badges = data.badges.clone();
+    let mut tags = data.making.tags(say);
     if data.shaders_left > 0 {
-        badges.push((
-            tr_in(data.lang, "{n} compiling").replace("{n}", &data.shaders_left.to_string()),
-            Chip::Warn,
-        ));
+        tags.push((say_with(say, "f3.shaders", &data.shaders_left.to_string()), false));
     }
-    // Widths first.
-    let gap = PILL_GAP * s;
-    let space = text.measure(" ") as f32;
-    let mut width =
-        PILL_PAD * s + number.measure(&shown) as f32 + space + text.measure("fps") as f32;
-    if let Some(r) = &real {
-        width += space + text.measure(r) as f32;
+    for (text, _) in &tags {
+        fonts.want(text);
     }
-    for (b, _) in &badges {
-        width += gap + chip.measure(b) as f32 + 2.0 * CHIP_PAD * s;
+    let px = |v: f32| (v * s).round() as u32;
+    let [number, text] = fonts.atlases([(Face::Bold, px(NUMBER_PX)), (Face::Body, px(TEXT_PX))]);
+    let shown = format!("{:.0}", data.fps * f64::from(data.per.max(1)));
+    let dot = " \u{b7} ";
+    // Its width first.
+    let mut w = PAD * s + number.measure(&shown) as f32 + UNIT_GAP * s + text.measure("fps") as f32;
+    if !tags.is_empty() {
+        let words: i32 = tags.iter().map(|(t, _)| text.measure(t)).sum();
+        w += 2.0 * GAP * s + (words + (tags.len() as i32 - 1) * text.measure(dot)) as f32;
     }
-    width += PILL_PAD * s;
-    let (w, h) = (width.ceil() as u32, (PILL_HEIGHT * s).round() as u32);
-    let mut c = Canvas::new(w, h);
-    let all = Rect::new(0.0, 0.0, w as f32, h as f32);
-    c.round_rect(
-        all,
-        PILL_RADIUS * s,
-        colour::with_alpha(colour::GROUND, 214),
-    );
-    c.outline(
-        all,
-        PILL_RADIUS * s,
-        1.0,
-        colour::with_alpha(colour::HAIRLINE, 230),
-    );
-    let base = baseline(text, 0.0, h as f32);
-    let mut x = PILL_PAD * s;
-    x = c.text(number, x, base, &shown, fps_colour(data.fps));
-    x = c.text(text, x + space, base, "fps", colour::MUTED);
-    if let Some(r) = &real {
-        x = c.text(text, x + space, base, r, colour::MUTED);
+    let (w, h) = ((w + PAD * s).ceil(), (PILL_HEIGHT * s).round());
+    let mut c = ground(w, h, RADIUS * s, GROUND);
+    let base = baseline(number, 0.0, h);
+    let x = c.text(number, PAD * s, base, &shown, fps_ink(data.fps));
+    let mut x = c.text(text, x + UNIT_GAP * s, base, "fps", ink::MUTED);
+    if !tags.is_empty() {
+        x += GAP * s;
+        let line = (LINE_HEIGHT * s).round();
+        c.rect(Rect::new(x, (h - line) / 2.0, 1.0, line), ink::GHOST);
+        x += GAP * s;
     }
-    let chip_h = CHIP_HEIGHT * s;
-    let chip_top = ((h as f32 - chip_h) / 2.0).round();
-    for (b, kind) in &badges {
-        x += gap;
-        let bw = chip.measure(b) as f32 + 2.0 * CHIP_PAD * s;
-        let (ground, ink) = chip_colours(*kind);
-        c.round_rect(Rect::new(x, chip_top, bw, chip_h), 5.0 * s, ground);
-        c.text(
-            chip,
-            x + CHIP_PAD * s,
-            baseline(chip, chip_top, chip_h),
-            b,
-            ink,
-        );
-        x += bw;
+    for (i, (t, wrong)) in tags.iter().enumerate() {
+        if i > 0 {
+            x = c.text(text, x, base, dot, ink::SUB);
+        }
+        x = c.text(text, x, base, t, if *wrong { ink::WARN } else { ink::MUTED });
     }
     c
 }
@@ -401,9 +422,9 @@ pub fn paint_pill(data: &PillData, height: u32, fonts: &mut Type) -> Canvas {
 /// in the player's language).
 pub const DIAG_TEXT: &str = "Diagnostic mode: the game runs slower";
 
-/// The banner's sizes at a 1080-line picture (as high as the fps pill), and
-/// its colours: a softened red taken toward the overlays' violet ground, a
-/// little see-through, with a lighter hairline and a white dot.
+/// The banner's sizes at a 1080-line picture, and its colours: a softened red,
+/// a little see-through, with a lighter hairline and a white dot.
+const BANNER_MARGIN: f32 = 12.0;
 const BANNER_HEIGHT: f32 = 30.0;
 const BANNER_PAD: f32 = 14.0;
 const BANNER_DOT: f32 = 3.5;
@@ -442,333 +463,375 @@ pub fn paint_diag_banner(lang: Lang, height: u32, fonts: &mut Type) -> Canvas {
 /// Where the banner `banner_width` wide stands on a picture `size` big: its
 /// top left corner, centred across the top.
 pub fn diag_banner_origin(size: (u32, u32), banner_width: u32) -> (i32, i32) {
-    let m = (PILL_MARGIN * scale(size.1)).round() as i32;
+    let m = (BANNER_MARGIN * scale(size.1)).round() as i32;
     ((size.0.saturating_sub(banner_width) / 2) as i32, m)
 }
 
-/// A tile of the panel's top row: a big number, its unit and what it is.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Tile {
-    pub value: String,
-    pub unit: String,
-    pub label: String,
-    pub colour: Rgba,
+/// The PC's memory, in MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ram {
+    /// What the game holds of it.
+    pub game: u64,
+    /// What is free, and all there is.
+    pub free: u64,
+    pub total: u64,
 }
 
-/// A line of a section.
+/// The panel's numbers.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Line {
-    /// A muted label on the left; runs of text of their own colours on the right.
-    Row(String, Vec<(String, Rgba)>),
-    /// A bar filled `fraction` of its length.
-    Bar(f32, Rgba),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Section {
-    pub title: String,
-    pub lines: Vec<Line>,
-}
-
-/// A history graph: the last values, oldest first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Graph {
-    pub label: String,
-    pub values: Vec<f32>,
-    pub colour: Rgba,
-    /// The values' range drawn (`None`: from the values).
-    pub range: Option<(f32, f32)>,
-}
-
-/// The full panel's content.
-#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PanelData {
-    pub title: String,
-    /// The small fixed-width text right of the title (key and build).
-    pub build: String,
-    pub tiles: Vec<Tile>,
-    pub sections: Vec<Section>,
-    pub graphs: Vec<Graph>,
-    pub hardware: Vec<String>,
-    /// Every number of the classic panel, as label and value.
-    pub details: Vec<(String, String)>,
-    /// The language of the panel's own words (the data comes translated).
-    pub lang: Lang,
+    /// Frames rendered a second, and frames shown for each (1 without frame generation).
+    pub fps: f64,
+    pub per: u32,
+    pub limit: Option<Limit>,
+    /// How busy the PC's processor and the card are, 0 to 1; none where it is not measured.
+    pub processor: Option<f64>,
+    pub card: Option<f64>,
+    /// Host pipelines still being made (0: none).
+    pub shaders_left: u64,
+    /// How long each of the last frames took, in ms, oldest first ([`SPAN_MS`] of them count).
+    pub times: Vec<f32>,
+    /// The card's memory in use and the budget the system gives the game, in MB, as the F1 menu has it.
+    pub vram: Option<(u64, u64)>,
+    pub ram: Option<Ram>,
+    /// The console the game believes it runs on, as the F1 menu names it.
+    pub preset: &'static str,
+    /// The size the scene is drawn at, where the upscaler said it, and the picture's.
+    pub render: Option<[u32; 2]>,
+    pub output: [u32; 2],
+    pub making: Making,
+    /// Whether the card traces the game's rays.
+    pub ray_tracing: bool,
 }
 
 /// Panel sizes at a 1080-line picture.
 pub mod panel {
-    pub const MARGIN: f32 = 28.0;
-    pub const WIDTH: f32 = 470.0;
-    pub const RADIUS: f32 = 14.0;
+    pub const WIDTH: f32 = 256.0;
+    pub const PAD: f32 = 12.0;
+    /// The room over the first line and under the last.
+    pub const PAD_Y: f32 = 9.0;
+    /// As a card of the F1 menu's ([`crate::settings::size::R_CARD`]).
+    pub const RADIUS: f32 = 8.0;
+    pub const FIGURE_PX: f32 = 22.0;
+    pub const TEXT_PX: f32 = 12.0;
+    pub const HEAD: f32 = 26.0;
+    pub const LOGO: f32 = 18.0;
+    pub const ROW: f32 = 18.0;
+    pub const CURVE: f32 = 28.0;
+    /// The room above and below a line between two parts.
+    pub const RULE: f32 = 6.0;
     pub const BAR: f32 = 3.0;
-    pub const PAD: f32 = 18.0;
-    pub const TITLE_PX: f32 = 19.0;
-    pub const MONO_PX: f32 = 13.0;
-    pub const TILE_HEIGHT: f32 = 64.0;
-    pub const TILE_GAP: f32 = 8.0;
-    pub const TILE_RADIUS: f32 = 10.0;
-    pub const TILE_VALUE_PX: f32 = 29.0;
-    pub const TILE_UNIT_PX: f32 = 14.0;
-    pub const SMALL_PX: f32 = 13.0;
-    pub const ROW_PX: f32 = 15.0;
-    pub const ROW: f32 = 22.0;
-    pub const HEAD_ROW: f32 = 22.0;
-    pub const SECTION_PAD: f32 = 9.0;
-    pub const BAR_HEIGHT: f32 = 6.0;
-    pub const GRAPH_ROW: f32 = 26.0;
-    pub const GRAPH_LABEL: f32 = 48.0;
-    pub const DETAIL_PX: f32 = 12.0;
-    pub const DETAIL_ROW: f32 = 17.0;
+    pub const BAR_ROOM: f32 = 10.0;
+    /// How solid the ground is (of 255).
+    pub const GROUND: u8 = 230;
 }
 
-/// The panel's height for `data` at scale `s`, in pixels (layout only).
-pub fn panel_height(data: &PanelData, s: f32) -> f32 {
-    use panel::*;
-    let mut h = BAR + PAD * 0.7 + HEAD_ROW + 8.0 + TILE_HEIGHT + 12.0;
-    for section in &data.sections {
-        h += 1.0 + SECTION_PAD * 2.0 + HEAD_ROW;
-        for line in &section.lines {
-            h += match line {
-                Line::Row(..) => ROW,
-                Line::Bar(..) => BAR_HEIGHT + 8.0,
-            };
-        }
-    }
-    if !data.graphs.is_empty() {
-        h += 1.0 + SECTION_PAD * 2.0 + GRAPH_ROW * data.graphs.len() as f32;
-    }
-    if !data.hardware.is_empty() {
-        h += 1.0 + SECTION_PAD * 2.0 + DETAIL_ROW * data.hardware.len() as f32;
-    }
-    if !data.details.is_empty() {
-        h +=
-            1.0 + SECTION_PAD * 2.0 + HEAD_ROW + DETAIL_ROW * data.details.len().div_ceil(2) as f32;
-    }
-    (h * s).ceil()
-}
+/// How much time the curve shows and the words beside it count, and the curve's points.
+pub const SPAN_MS: f32 = 10_000.0;
+const POINTS: usize = 120;
 
-/// The points of a graph of `values` in a box: `x0` to `x1` across, `top`
-/// to `bottom` (the range's low end at the bottom).
-pub fn graph_points(
-    values: &[f32],
-    range: Option<(f32, f32)>,
-    (x0, x1): (f32, f32),
-    (top, bottom): (f32, f32),
-) -> Vec<(f32, f32)> {
-    if values.is_empty() {
-        return Vec::new();
-    }
-    let (lo, hi) = range.unwrap_or_else(|| {
-        let lo = values.iter().copied().fold(f32::MAX, f32::min);
-        let hi = values.iter().copied().fold(f32::MIN, f32::max);
-        // A flat line in the middle, not at an edge; some room above and below.
-        let pad = ((hi - lo) * 0.15).max(hi.abs() * 0.05).max(1e-3);
-        (lo - pad, hi + pad)
+/// Of the frame times `times` (ms, oldest first), those of the last [`SPAN_MS`].
+fn recent(times: &[f32]) -> &[f32] {
+    let mut span = 0.0;
+    let kept = times.iter().rev().take_while(|ms| {
+        let inside = span < SPAN_MS;
+        span += ms.max(0.0);
+        inside
     });
-    let span = (hi - lo).max(1e-6);
-    let n = values.len().max(2) - 1;
-    values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let x = x0 + (x1 - x0) * i as f32 / n as f32;
-            let t = ((v - lo) / span).clamp(0.0, 1.0);
-            (x, bottom - (bottom - top) * t)
-        })
-        .collect()
+    &times[times.len() - kept.count()..]
 }
 
-/// The full panel's size against the other overlays: a fifth smaller (OreoFR, 2026-12-06). Not the pill's.
-pub const PANEL_SIZE: f32 = 0.8;
+/// The curve's points for the frame times `times` (ms, oldest first), oldest first: the last [`SPAN_MS`] in [`POINTS`]
+/// equal slices of time, each the longest frame that was shown in it, so that no hitch falls between two points. Fewer
+/// points when the times do not go back so far.
+fn curve(times: &[f32]) -> Vec<f32> {
+    let slice = SPAN_MS / POINTS as f32;
+    let mut out: Vec<f32> = Vec::with_capacity(POINTS);
+    let mut from = 0.0;
+    for &ms in recent(times).iter().rev() {
+        let first = ((from / slice) as usize).min(POINTS - 1);
+        from += ms.max(0.0);
+        let last = ((from / slice) as usize).min(POINTS - 1);
+        out.resize(out.len().max(last + 1), 0.0);
+        for point in &mut out[first..=last] {
+            *point = point.max(ms);
+        }
+    }
+    out.reverse();
+    out
+}
 
-/// The panel's scale on a picture `height` lines high: [`PANEL_SIZE`] of the
-/// picture's, smaller when it would not fit between its margins (those at the
-/// picture's own scale).
-pub fn panel_scale(data: &PanelData, height: u32) -> f32 {
-    let s = scale(height);
-    let room = height as f32 - 2.0 * panel::MARGIN * s;
-    let tall = panel_height(data, 1.0);
-    let s = s * PANEL_SIZE;
-    if tall * s > room {
-        (room / tall).max(0.3)
-    } else {
-        s
+/// The "1 % low" of the last [`SPAN_MS`]: the frame rate of the slowest hundredth of the frames, by their mean time; none
+/// before there are a hundred.
+fn low(times: &[f32]) -> Option<f32> {
+    let mut slowest = recent(times).to_vec();
+    let n = slowest.len() / 100;
+    if n == 0 {
+        return None;
+    }
+    slowest.sort_unstable_by(|a, b| b.total_cmp(a));
+    Some(1e3 * n as f32 / slowest[..n].iter().sum::<f32>().max(0.1))
+}
+
+/// A frame this many times as long as the mean is a hitch the player feels.
+const HITCH: f32 = 2.0;
+
+/// A part of the panel, from the top down.
+#[derive(Clone, Debug, PartialEq)]
+enum Part {
+    /// The frames shown a second, and those rendered with frame generation.
+    Head { shown: String, rendered: Option<String> },
+    /// A sentence.
+    Text(String),
+    /// A grey name (a shorter one for a value that needs its room), a value and a quieter word after it.
+    Row { name: String, short: Option<&'static str>, value: String, ink: Rgba, after: String },
+    /// Two names with a value each, one at either side.
+    Pair([(String, String); 2]),
+    Curve(Vec<f32>),
+    /// A memory's bar, filled to this share.
+    Bar(f32),
+    Rule,
+}
+
+impl Part {
+    /// Its height at a 1080-line picture.
+    fn high(&self) -> f32 {
+        use panel::*;
+        match self {
+            Part::Head { .. } => HEAD,
+            Part::Text(_) | Part::Row { .. } | Part::Pair(_) => ROW,
+            Part::Curve(_) => CURVE,
+            Part::Bar(_) => BAR_ROOM,
+            Part::Rule => 2.0 * RULE + 1.0,
+        }
     }
 }
 
-/// Paints the full panel for a picture `height` lines high.
-pub fn paint_panel(data: &PanelData, height: u32, fonts: &mut Type) -> Canvas {
+/// What the panel says of `data`.
+fn parts(data: &PanelData, say: Say) -> Vec<Part> {
+    let line = |name: &str, short, value: String, ink, after: String| Part::Row {
+        name: name.to_owned(),
+        short,
+        value,
+        ink,
+        after,
+    };
+    let row = |name: &str, value: String, after: String| line(name, None, value, ink::TEXT, after);
+    let wrong = |name: &str, value: String| line(name, None, value, ink::WARN, String::new());
+    let per = data.per.max(1);
+    let mut out = vec![Part::Head {
+        shown: format!("{:.0}", data.fps * f64::from(per)),
+        rendered: (per > 1).then(|| say_with(say, "f3.rendered", &format!("{:.0}", data.fps))),
+    }];
+    // While shaders are made, they are what holds it back.
+    if data.shaders_left > 0 {
+        out.push(Part::Text(say_with(say, "f3.shaders", &data.shaders_left.to_string())));
+    } else if let Some(limit) = data.limit {
+        out.push(Part::Text(say(limit.key()).to_owned()));
+    }
+    let none = || "\u{2013}".to_owned();
+    let busy = |share: Option<f64>| share.map_or_else(none, |b| format!("{:.0} %", b * 100.0));
+    out.push(Part::Pair([
+        (say("f3.processor").to_owned(), busy(data.processor)),
+        (say("f3.card").to_owned(), busy(data.card)),
+    ]));
+
+    let longest = recent(&data.times).iter().copied().fold(0.0, f32::max);
+    out.push(Part::Rule);
+    out.push(row(
+        say("f3.frame_time"),
+        say_with(say, "f3.ms", &format!("{:.1}", 1e3 / data.fps.max(0.1))),
+        say_with(say, "f3.longest", &format!("{longest:.0}")),
+    ));
+    // (Of the frames rendered, and said so where others are shown between them.)
+    let low = low(&data.times).map_or_else(none, |low| match per {
+        1 => format!("{low:.0} fps"),
+        _ => say_with(say, "f3.rendered", &format!("{low:.0}")),
+    });
+    out.push(row(say("f3.low"), low, String::new()));
+    out.push(Part::Curve(curve(&data.times)));
+
+    out.push(Part::Rule);
+    let gb = |mb: u64| mb as f64 / 1024.0;
+    if let Some((used, budget)) = data.vram.filter(|v| v.1 > 0) {
+        let of = format!("/ {:.1} {}", gb(budget), say("cards.gb"));
+        out.push(row(say("cards.video_memory"), format!("{:.1}", gb(used)), of));
+        out.push(Part::Bar(used as f32 / budget as f32));
+    }
+    if let Some(ram) = data.ram.filter(|r| r.total > 0) {
+        let full = 1.0 - ram.free as f32 / ram.total as f32;
+        if ink::memory(full) == ink::CREAM {
+            let of = format!("/ {:.0} {}", gb(ram.total), say("cards.gb"));
+            out.push(row(say("f3.ram"), format!("{:.1}", gb(ram.game)), of));
+        } else {
+            let left = format!("{:.1} {}", gb(ram.free), say("cards.gb"));
+            out.push(wrong(say("f3.ram"), say_with(say, "f3.left", &left)));
+            out.push(Part::Bar(full));
+        }
+    }
+
+    out.push(Part::Rule);
+    let making = &data.making;
+    let size = |[w, h]: [u32; 2]| format!("{w}\u{d7}{h}");
+    let sizes = data.render.map_or_else(String::new, |r| format!("{} \u{2192} ", size(r))) + &size(data.output);
+    out.push(row(say("look.console.label"), data.preset.to_owned(), String::new()));
+    out.push(row(say("setting.resolution.label"), sizes, String::new()));
+    out.push(match (making.upscaler(), making.mode) {
+        (Some(name), Some(mode)) => row(&name, say(mode).to_owned(), String::new()),
+        (name, _) => {
+            let name = name.unwrap_or_else(|| say("f3.own_upscaler").to_owned());
+            row(say("setting.upscaler.label"), name, String::new())
+        }
+    });
+    if making.neural == Some(false) {
+        out.push(wrong(NEURAL, say("menu.choice.off").to_owned()));
+    }
+    let (generating, ink) = match (making.fg.running.short(), making.fg.off) {
+        (Some(name), _) => (name, ink::TEXT),
+        (None, Some(why)) => (say(why.key()).to_owned(), ink::WARN),
+        (None, None) => (say("menu.choice.off").to_owned(), ink::TEXT),
+    };
+    out.push(line(say("setting.frame_generation.label"), Some(FG), generating, ink, String::new()));
+    let traced = if data.ray_tracing { "f3.hardware" } else { "menu.choice.off" };
+    out.push(row(say("f3.ray_tracing"), say(traced).to_owned(), String::new()));
+    out
+}
+
+/// The panel's height for `parts` at scale `s`, in pixels.
+fn panel_height(parts: &[Part], s: f32) -> f32 {
+    ((parts.iter().map(Part::high).sum::<f32>() + 2.0 * panel::PAD_Y) * s).round()
+}
+
+/// The two faces of the panel's lines.
+struct Faces<'a> {
+    text: &'a Atlas,
+    strong: &'a Atlas,
+}
+
+/// The room between a row's name and its value, and before the word after it.
+const APART: f32 = 8.0;
+const AFTER: f32 = 4.0;
+
+/// How wide a row's value is with the word after it.
+fn value_width(f: &Faces, s: f32, value: &str, after: &str) -> f32 {
+    let after = if after.is_empty() { 0.0 } else { AFTER * s + f.text.measure(after) as f32 };
+    f.strong.measure(value) as f32 + after
+}
+
+/// Which of a row's names there is room for.
+fn row_name<'n>(f: &Faces, name: &'n str, short: Option<&'n str>, room: f32) -> &'n str {
+    short.filter(|_| f.text.measure(name) as f32 > room).unwrap_or(name)
+}
+
+/// Has the letters of `parts` made.
+fn want_words(parts: &[Part], fonts: &mut Type) {
+    for part in parts {
+        match part {
+            Part::Head { rendered: Some(t), .. } | Part::Text(t) => fonts.want(t),
+            Part::Row { name, value, after, .. } => [name, value, after].into_iter().for_each(|t| fonts.want(t)),
+            Part::Pair(both) => both.iter().for_each(|(name, value)| fonts.want(&format!("{name}{value}"))),
+            _ => {}
+        }
+    }
+}
+
+/// Paints the panel for a picture `height` lines high.
+pub fn paint_panel(data: &PanelData, height: u32, say: Say, fonts: &mut Type) -> Canvas {
     use panel::*;
-    let s = panel_scale(data, height);
+    let s = scale(height);
+    let parts = parts(data, say);
+    want_words(&parts, fonts);
     let px = |v: f32| (v * s).round() as u32;
-    fonts.want(letters(data.lang));
-    let [title, mono, value, unit, small, row, detail, head] = fonts.atlases([
-        (Face::Bold, px(TITLE_PX)),
-        (Face::Mono, px(MONO_PX)),
-        (Face::Bold, px(TILE_VALUE_PX)),
-        (Face::Body, px(TILE_UNIT_PX)),
-        (Face::Body, px(SMALL_PX)),
-        (Face::Body, px(ROW_PX)),
-        (Face::Body, px(DETAIL_PX)),
-        (Face::Bold, px(SMALL_PX)),
-    ]);
-    let (w, h) = ((WIDTH * s).round() as u32, panel_height(data, s) as u32);
-    let mut c = Canvas::new(w, h);
-    let all = Rect::new(0.0, 0.0, w as f32, h as f32);
-    c.round_rect(all, RADIUS * s, colour::GROUND);
-    c.outline(all, RADIUS * s, 1.0, colour::HAIRLINE);
-    // (No violet-to-pink bar on top: OreoFR, 2026-12-05.)
-    let (left, right) = (PAD * s, w as f32 - PAD * s);
-    let mut y = (BAR + PAD * 0.7) * s;
-    // The header.
-    let base = baseline(title, y, HEAD_ROW * s);
-    c.text(title, left, base, &data.title, colour::TEXT);
-    c.text_right(
-        mono,
-        right,
-        base,
-        &fit(mono, &data.build, (right - left) * 0.7),
-        colour::MUTED,
-    );
-    y += (HEAD_ROW + 8.0) * s;
-    // The tiles, the first wider.
-    if !data.tiles.is_empty() {
-        let n = data.tiles.len() as f32;
-        let gap = TILE_GAP * s;
-        let unit_w = (right - left - gap * (n - 1.0)) / (n + 0.2);
-        let mut x = left;
-        for (i, tile) in data.tiles.iter().enumerate() {
-            let tw = if i == 0 { unit_w * 1.2 } else { unit_w };
-            let b = Rect::new(x, y, tw, TILE_HEIGHT * s);
-            c.round_rect(b, TILE_RADIUS * s, colour::SURFACE);
-            c.outline(b, TILE_RADIUS * s, 1.0, colour::HAIRLINE);
-            let vx = x + 11.0 * s;
-            let vbase = y + (8.0 * s) + value.ascent as f32 * 0.78;
-            let end = c.text(value, vx, vbase.round(), &tile.value, tile.colour);
-            c.text(
-                unit,
-                end + 3.0 * s,
-                vbase.round(),
-                &tile.unit,
-                colour::MUTED,
-            );
-            let lbase = y + TILE_HEIGHT * s - 9.0 * s;
-            c.text(
-                small,
-                vx,
-                lbase.round(),
-                &fit(small, &tile.label, tw - 18.0 * s),
-                colour::MUTED,
-            );
-            x += tw + gap;
-        }
-        y += (TILE_HEIGHT + 12.0) * s;
-    }
-    let rule =
-        |c: &mut Canvas, y: f32| c.rect(Rect::new(0.0, y.round(), w as f32, 1.0), colour::HAIRLINE);
-    for section in &data.sections {
-        rule(&mut c, y);
-        y += (1.0 + SECTION_PAD) * s;
-        c.text(
-            head,
-            left,
-            baseline(head, y, HEAD_ROW * s),
-            &section.title,
-            colour::MUTED,
-        );
-        y += HEAD_ROW * s;
-        for line in &section.lines {
-            match line {
-                Line::Row(label, runs) => {
-                    let base = baseline(row, y, ROW * s);
-                    let runs: Vec<(&str, Rgba)> =
-                        runs.iter().map(|(t, c)| (t.as_str(), *c)).collect();
-                    let start = c.runs_right(row, right, base, &runs);
-                    c.text(
-                        row,
-                        left,
-                        base,
-                        &fit(row, label, start - left - 8.0 * s),
-                        colour::MUTED,
-                    );
-                    y += ROW * s;
+    let [figure, text, strong] =
+        fonts.atlases([(Face::Bold, px(FIGURE_PX)), (Face::Body, px(TEXT_PX)), (Face::Bold, px(TEXT_PX))]);
+    let f = Faces { text, strong };
+    let (w, h) = ((WIDTH * s).round(), panel_height(&parts, s));
+    let mut c = ground(w, h, RADIUS * s, GROUND);
+    let (left, right) = (PAD * s, w - PAD * s);
+    let mut top = PAD_Y * s;
+    for part in &parts {
+        let high = part.high() * s;
+        match part {
+            Part::Head { shown, rendered } => {
+                let base = baseline(figure, top, high);
+                let x = c.text(figure, left, base, shown, fps_ink(data.fps));
+                let x = c.text(text, x + AFTER * s, base, "fps", ink::MUTED);
+                if let Some(rendered) = rendered {
+                    c.text(text, x, base, &format!(" \u{b7} {rendered}"), ink::SUB);
                 }
-                Line::Bar(fraction, ink) => {
-                    let b = Rect::new(left, y + 2.0 * s, right - left, BAR_HEIGHT * s);
-                    c.round_rect(b, 3.0 * s, colour::SURFACE_2);
-                    let filled = (right - left) * fraction.clamp(0.0, 1.0);
-                    if filled >= 1.0 {
-                        c.round_rect(Rect::new(left, b.y0, filled, b.h()), 3.0 * s, *ink);
-                    }
-                    y += (BAR_HEIGHT + 8.0) * s;
-                }
+                let logo = LOGO * s;
+                crate::mark::paint_logo(&mut c, right - crate::mark::logo_width(logo), top + (high - logo) / 2.0, logo);
             }
-        }
-        y += SECTION_PAD * s;
-    }
-    if !data.graphs.is_empty() {
-        rule(&mut c, y);
-        y += (1.0 + SECTION_PAD) * s;
-        for g in &data.graphs {
-            let band = (y + 4.0 * s, y + GRAPH_ROW * s - 4.0 * s);
-            c.text(
-                small,
-                left,
-                baseline(small, y, GRAPH_ROW * s),
-                &g.label,
-                colour::MUTED,
-            );
-            let points = graph_points(&g.values, g.range, (left + GRAPH_LABEL * s, right), band);
-            c.polyline(&points, 1.6 * s, g.colour);
-            y += GRAPH_ROW * s;
-        }
-        y += SECTION_PAD * s;
-    }
-    if !data.hardware.is_empty() {
-        rule(&mut c, y);
-        y += (1.0 + SECTION_PAD) * s;
-        for line in &data.hardware {
-            c.text(
-                detail,
-                left,
-                baseline(detail, y, DETAIL_ROW * s),
-                &fit(detail, line, right - left),
-                colour::MUTED,
-            );
-            y += DETAIL_ROW * s;
-        }
-        y += SECTION_PAD * s;
-    }
-    if !data.details.is_empty() {
-        rule(&mut c, y);
-        y += (1.0 + SECTION_PAD) * s;
-        c.text(
-            head,
-            left,
-            baseline(head, y, HEAD_ROW * s),
-            tr_in(data.lang, "Details"),
-            colour::MUTED,
-        );
-        y += HEAD_ROW * s;
-        let half = (right - left - 16.0 * s) / 2.0;
-        for pair in data.details.chunks(2) {
-            let base = baseline(detail, y, DETAIL_ROW * s);
-            for (i, (label, v)) in pair.iter().enumerate() {
-                let x = left + i as f32 * (half + 16.0 * s);
-                let start = c.text_right(detail, x + half, base, v, colour::TEXT);
-                c.text(
-                    detail,
-                    x,
-                    base,
-                    &fit(detail, label, start - x - 6.0 * s),
-                    colour::MUTED,
-                );
+            Part::Text(t) => {
+                c.text(text, left, baseline(text, top, high), &fit(text, t, right - left), ink::MUTED);
             }
-            y += DETAIL_ROW * s;
+            Part::Row { name, short, value, ink, after } => {
+                let base = baseline(text, top, high);
+                let at = right - value_width(&f, s, value, after);
+                let x = c.text(strong, at, base, value, *ink);
+                c.text(text, x + AFTER * s, base, after, ink::SUB);
+                let room = at - APART * s - left;
+                c.text(text, left, base, &fit(text, row_name(&f, name, *short, room), room), ink::MUTED);
+            }
+            Part::Pair([(name, value), (other, its)]) => {
+                let base = baseline(text, top, high);
+                let x = c.text(text, left, base, name, ink::MUTED);
+                c.text(strong, x + APART * s, base, value, ink::TEXT);
+                let x = c.text_right(strong, right, base, its, ink::TEXT);
+                c.text_right(text, x - APART * s, base, other, ink::MUTED);
+            }
+            Part::Curve(points) => {
+                paint_curve(&mut c, s, points, Rect::new(left, top + 4.0 * s, right - left, high - 4.0 * s));
+            }
+            Part::Bar(share) => {
+                let tall = (BAR * s).round();
+                let track = Rect::new(left, (top + 2.0 * s).round(), right - left, tall);
+                c.round_rect(track, tall / 2.0, ink::OFF);
+                let filled = (track.w() * share.clamp(0.0, 1.0)).max(tall);
+                c.round_rect(Rect::new(left, track.y0, filled, tall), tall / 2.0, ink::memory(*share));
+            }
+            Part::Rule => c.rect(Rect::new(left, (top + RULE * s).round(), right - left, 1.0), ink::LINE),
         }
+        top += high;
     }
     c
+}
+
+/// The frame times' curve in `b`, the newest at the right: from nothing at the bottom, a soft light under it, amber where
+/// a frame took far longer than the others, and the accent on the newest.
+fn paint_curve(c: &mut Canvas, s: f32, points: &[f32], b: Rect) {
+    let (Some(newest), true) = (points.last(), points.len() > 1) else {
+        return;
+    };
+    let mean = points.iter().sum::<f32>() / points.len() as f32;
+    let longest = points.iter().copied().fold(0.0, f32::max);
+    // One long hitch must not press the rest flat: what is past four times the mean ends at the top.
+    let most = (longest * 1.1).clamp(1.6 * mean, 4.0 * mean).max(1.0);
+    let radius = 2.0 * s;
+    let (x1, y0) = (b.x1 - radius, b.y0 + radius);
+    let step = (x1 - b.x0) / (POINTS - 1) as f32;
+    let up = |ms: &f32| b.y1 - (b.y1 - y0) * (ms / most).min(1.0);
+    let at: Vec<(f32, f32)> =
+        points.iter().rev().enumerate().map(|(i, ms)| (x1 - i as f32 * step, up(ms))).rev().collect();
+    for pair in at.windows(2) {
+        let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+        for x in ax.round() as i32..bx.round() as i32 {
+            let t = ((x as f32 + 0.5 - ax) / (bx - ax)).clamp(0.0, 1.0);
+            let line = ay + (by - ay) * t;
+            for y in line.round() as i32..b.y1.round() as i32 {
+                let fade = 1.0 - (y as f32 + 0.5 - line) / (b.y1 - line).max(1.0);
+                c.blend(x, y, ink::WHITE, (44.0 * fade.clamp(0.0, 1.0)) as u8);
+            }
+        }
+    }
+    let wide = (1.3 * s).max(1.1);
+    c.polyline(&at, wide, ink::CREAM);
+    for (pair, ms) in at.windows(2).zip(points.windows(2)) {
+        if ms[0].max(ms[1]) > HITCH * mean {
+            c.polyline(pair, wide, ink::WARN);
+        }
+    }
+    c.dot(x1, up(newest), radius, ink::PINK);
 }
 
 #[cfg(test)]
@@ -787,6 +850,47 @@ mod tests {
             family: "FSR",
             version: Some(v),
         }
+    }
+    /// The keys themselves for words.
+    fn keys(key: &str) -> &str {
+        key
+    }
+    fn making(up: Up, running: FgRun, off: Option<FgOff>) -> Making {
+        Making { up, mode: None, neural: None, fg: Fg { running, off } }
+    }
+    fn four() -> Up {
+        Up::Dlss(dlss([310, 9, 16, 0]), false)
+    }
+    /// A panel with every figure, nothing wrong.
+    fn full() -> PanelData {
+        PanelData {
+            fps: 34.0,
+            per: 2,
+            limit: Some(Limit::Card),
+            processor: Some(0.46),
+            card: Some(0.97),
+            shaders_left: 0,
+            times: vec![29.4; 400],
+            vram: Some((6_560, 7_170)),
+            ram: Some(Ram { game: 13_700, free: 9_500, total: 32_400 }),
+            preset: "Series X",
+            render: Some([1706, 960]),
+            output: [2560, 1440],
+            making: Making {
+                mode: Some("menu.choice.quality"),
+                ..making(four(), FgRun::Dlss(2, dlss([310, 9, 16, 0])), None)
+            },
+            ray_tracing: true,
+        }
+    }
+    /// The value of the row named `name`, with the word after it, and its ink.
+    fn row(data: &PanelData, name: &str) -> Option<(String, Rgba)> {
+        parts(data, keys).into_iter().find_map(|part| match part {
+            Part::Row { name: n, value, ink, after, .. } if n == name => {
+                Some((format!("{value} {after}").trim_end().to_owned(), ink))
+            }
+            _ => None,
+        })
     }
 
     #[test]
@@ -815,21 +919,20 @@ mod tests {
     }
 
     #[test]
-    fn frame_rates_are_green_yellow_under_30_red_under_20() {
-        assert_eq!(fps_colour(64.0), colour::OK);
-        assert_eq!(fps_colour(30.0), colour::OK);
-        assert_eq!(fps_colour(29.9), colour::WARN);
-        assert_eq!(fps_colour(20.0), colour::WARN);
-        assert_eq!(fps_colour(19.9), colour::BAD);
-        assert_eq!(fps_colour(0.0), colour::BAD);
+    fn frame_rates_are_plain_amber_under_30_red_under_20() {
+        assert_eq!(fps_ink(64.0), ink::TEXT);
+        assert_eq!(fps_ink(30.0), ink::TEXT);
+        assert_eq!(fps_ink(29.9), ink::WARN);
+        assert_eq!(fps_ink(20.0), ink::WARN);
+        assert_eq!(fps_ink(19.9), ink::BAD);
+        assert_eq!(fps_ink(0.0), ink::BAD);
     }
 
     #[test]
-    fn memory_is_yellow_over_80_percent_and_red_over_budget() {
-        assert_eq!(budget_colour(8.0, 13.0), colour::TEXT);
-        assert_eq!(budget_colour(11.1, 13.1), colour::WARN);
-        assert_eq!(budget_colour(13.2, 13.1), colour::BAD);
-        assert_eq!(budget_colour(1.0, 0.0), colour::TEXT);
+    fn a_memorys_bar_is_amber_past_90_percent_and_red_past_it_all() {
+        assert_eq!(ink::memory(0.9), ink::CREAM);
+        assert_eq!(ink::memory(0.92), ink::WARN);
+        assert_eq!(ink::memory(1.01), ink::BAD);
     }
 
     #[test]
@@ -854,143 +957,55 @@ mod tests {
     }
 
     #[test]
-    fn the_badges_say_what_runs() {
-        let up = Up::Dlss(dlss([310, 9, 16, 0]), false);
-        let off = Fg {
-            running: FgRun::Off,
-            off_reason: None,
+    fn the_pills_words_say_what_runs() {
+        let said = |m: &Making| {
+            let tags = m.tags(keys);
+            assert!(tags.iter().all(|(_, wrong)| !wrong), "{tags:?}");
+            tags.into_iter().map(|(t, _)| t).collect::<Vec<_>>().join(" | ")
         };
-        let text = |u: Option<&Up>, fg: &Fg| {
-            badges(u, fg, Lang::En)
-                .into_iter()
-                .map(|(t, _)| t)
-                .collect::<Vec<_>>()
-                .join(" | ")
-        };
-        assert_eq!(
-            badges(Some(&up), &off, Lang::En),
-            [("DLSS 4".to_owned(), Chip::Plain)]
-        );
-        assert!(badges(None, &off, Lang::En).is_empty());
-        // DLSS frame generation with the DLSS upscaler: one badge; a 4.5 model says so.
-        let two = Fg {
-            running: FgRun::Dlss(2, dlss([310, 9, 16, 0])),
-            off_reason: None,
-        };
-        assert_eq!(
-            badges(Some(&up), &two, Lang::En),
-            [("DLSS 4 \u{b7} FG 2x".to_owned(), Chip::Fg)]
-        );
-        let m = Up::Dlss(dlss([310, 5, 0, 0]), true);
-        let three = Fg {
-            running: FgRun::Dlss(3, dlss([310, 5, 0, 0])),
-            off_reason: None,
-        };
-        assert_eq!(text(Some(&m), &three), "DLSS 4.5 \u{b7} FG 3x");
-        assert_eq!(text(Some(&m), &off), "DLSS 4.5");
-        // An unknown DLSS version stays itself, model or not.
-        assert_eq!(
-            text(Some(&Up::Dlss(dlss([320, 1, 0, 0]), true)), &off),
-            "DLSS 320.1"
-        );
-        // DLSS frame generation over another upscaler: both, named apart.
-        assert_eq!(text(Some(&Up::Simple), &two), "Simple | DLSS FG 2x");
-        // FSR frame generation by the generator's version.
-        let f3 = Fg {
-            running: FgRun::Fsr(fsr([3, 1, 5, 0])),
-            off_reason: None,
-        };
-        let f4 = Fg {
-            running: FgRun::Fsr(fsr([4, 0, 2, 0])),
-            off_reason: None,
-        };
-        assert_eq!(
-            badges(Some(&up), &f3, Lang::En),
-            [
-                ("DLSS 4".to_owned(), Chip::Plain),
-                ("FSR FG 3.1".to_owned(), Chip::Fg)
-            ]
-        );
-        assert_eq!(text(None, &f3), "FSR FG 3.1");
-        assert_eq!(
-            text(Some(&Up::Fsr(Some([4, 1, 2, 0]))), &f4),
-            "FSR 4 | FSR FG 4"
-        );
-        assert_eq!(text(Some(&Up::Fsr(None)), &off), "FSR 4");
-        // AMD's DLL fell back to an FSR 3.1 provider: what ran.
-        assert_eq!(text(Some(&Up::Fsr(Some([3, 1, 6, 0]))), &off), "FSR 3.1");
-        // The title's own upscale: no upscaler badge, only frame generation's.
-        assert_eq!(text(Some(&Up::GameFsr), &f3), "FSR FG 3.1");
-        assert!(badges(Some(&Up::GameFsr), &off, Lang::En).is_empty());
-        assert!(badges(Some(&Up::Own), &off, Lang::En).is_empty());
-        assert_eq!(text(Some(&Up::GameFsr), &two), "DLSS FG 2x");
-        assert_eq!(text(Some(&Up::Simple), &off), "Simple");
-        // Another upscaler and another generator, by their names.
-        let mvfg = Fg {
-            running: FgRun::Other("MVFG", 2),
-            off_reason: None,
-        };
-        assert_eq!(
-            badges(Some(&Up::Other("DittoSR")), &mvfg, Lang::En),
-            [
-                ("DittoSR".to_owned(), Chip::Plain),
-                ("MVFG FG 2x".to_owned(), Chip::Fg)
-            ]
-        );
-        assert_eq!(text(Some(&Up::Own), &mvfg), "MVFG FG 2x");
-        assert_eq!(
-            badges(Some(&Up::Simple), &off, Lang::Fr)[0].0,
-            tr_in(Lang::Fr, "Simple")
-        );
-        assert_eq!(
-            text(
-                Some(&Up::Simple),
-                &Fg {
-                    running: FgRun::Fsr(Tech {
-                        family: "FSR",
-                        version: None
-                    }),
-                    off_reason: None
-                }
-            ),
-            "Simple | FSR FG"
-        );
-        // Smooth Motion, the driver's.
-        let smooth = Fg {
-            running: FgRun::Smooth,
-            off_reason: None,
-        };
-        assert_eq!(
-            badges(Some(&up), &smooth, Lang::En),
-            [
-                ("DLSS 4".to_owned(), Chip::Plain),
-                ("Smooth Motion".to_owned(), Chip::Fg)
-            ]
-        );
-        // The panel's long names.
-        assert_eq!(Up::Simple.name(false, Lang::En), "Simple resize");
-        assert_eq!(Up::GameFsr.name(false, Lang::En), "FSR 3.1 (game's own)");
-        assert_eq!(Up::Own.name(false, Lang::En), "Game's own");
-        // Asked for and not running.
-        let rt = Fg {
-            running: FgRun::Off,
-            off_reason: Some("RT".into()),
-        };
-        assert_eq!(
-            badges(Some(&up), &rt, Lang::En),
-            [
-                ("DLSS 4".to_owned(), Chip::Plain),
-                ("FG off: RT".to_owned(), Chip::Warn)
-            ]
-        );
-        for t in [
-            "Simple",
-            "Simple resize",
-            "Game's own",
-            "FSR 3.1 (game's own)",
+        let newer = |v| Up::Dlss(dlss(v), true);
+        let two = || FgRun::Dlss(2, dlss([310, 9, 16, 0]));
+        for (up, running, words) in [
+            (four(), FgRun::Off, "DLSS 4"),
+            (four(), two(), "DLSS 4 | FG 2x"),
+            (newer([310, 5, 0, 0]), FgRun::Dlss(3, dlss([310, 5, 0, 0])), "DLSS 4.5 | FG 3x"),
+            // An unknown DLSS version stays itself, model or not.
+            (newer([320, 1, 0, 0]), FgRun::Off, "DLSS 320.1"),
+            // Frame generation of another family than the upscaler's is named by it.
+            (four(), FgRun::Fsr(fsr([3, 1, 5, 0])), "DLSS 4 | FSR FG 3.1"),
+            (Up::Fsr(Some([4, 1, 2, 0])), FgRun::Fsr(fsr([4, 0, 2, 0])), "FSR 4 | FSR FG 4"),
+            (Up::Fsr(Some([4, 1, 2, 0])), two(), "FSR 4 | DLSS FG 2x"),
+            (Up::Fsr(None), FgRun::Off, "FSR 4"),
+            // AMD's DLL fell back to an FSR 3.1 provider: what ran.
+            (Up::Fsr(Some([3, 1, 6, 0])), FgRun::Off, "FSR 3.1"),
+            (four(), FgRun::Smooth, "DLSS 4 | Smooth Motion"),
+            (Up::Other("DittoSR"), FgRun::Other("MVFG", 2), "DittoSR | MVFG FG 2x"),
+            // The title's own upscaler: no word of it, only frame generation's.
+            (Up::Own, FgRun::Off, ""),
+            (Up::Own, two(), "DLSS FG 2x"),
         ] {
-            assert!(crate::i18n::known(t), "{t}");
+            assert_eq!(said(&making(up, running, None)), words);
         }
+        // Neural rendering takes the upscaler's name while it runs, a 4.5 model's too.
+        for up in [four(), newer([310, 9, 16, 0])] {
+            let m = Making { neural: Some(true), ..making(up, two(), None) };
+            assert_eq!(said(&m), "DLSS 5 | FG 2x");
+        }
+        assert_eq!(said(&Making { neural: Some(true), ..making(Up::Own, FgRun::Off, None) }), "");
+    }
+
+    #[test]
+    fn what_was_asked_for_and_does_not_run_is_said_as_wrong() {
+        let m = Making { neural: Some(false), ..making(four(), FgRun::Off, Some(FgOff::Paused)) };
+        let wrong: Vec<bool> = m.tags(keys).iter().map(|t| t.1).collect();
+        assert_eq!(wrong, [false, true, true]);
+        let data = PanelData { making: m, ..full() };
+        assert_eq!(row(&data, "setting.frame_generation.label"), Some(("f3.fg.paused".into(), ink::WARN)));
+        assert_eq!(row(&data, "DLSS 5"), Some(("menu.choice.off".into(), ink::WARN)));
+        // Not asked for: only that it is off, and nothing of neural rendering.
+        let data = PanelData { making: making(four(), FgRun::Off, None), ..full() };
+        assert_eq!(row(&data, "setting.frame_generation.label"), Some(("menu.choice.off".into(), ink::TEXT)));
+        assert_eq!(row(&data, "DLSS 5"), None);
     }
 
     #[test]
@@ -1007,7 +1022,7 @@ mod tests {
     fn the_diagnostic_banner_is_a_slim_pill() {
         let mut fonts = Type::new(Box::new(Dots));
         let c = paint_diag_banner(Lang::Fr, 1080, &mut fonts);
-        // As high as the fps pill; its corners see-through, its middle red.
+        // Its corners see-through, its middle red.
         assert_eq!(c.h, 30);
         assert_eq!(c.at(0, 0)[3], 0);
         assert!(c.at(c.w / 2, 2)[3] > 200);
@@ -1015,22 +1030,15 @@ mod tests {
     }
 
     #[test]
-    fn russian_letters_are_made_before_the_overlays_are_painted() {
-        let pill = PillData {
-            fps: 32.0,
-            per: 2,
-            badges: Vec::new(),
-            shaders_left: 3,
-            lang: Lang::Ru,
-        };
-        let panel = PanelData {
-            lang: Lang::Ru,
-            ..Default::default()
-        };
+    fn letters_of_other_scripts_are_made_before_the_overlays_are_painted() {
+        fn russian(_: &str) -> &str {
+            "Яё"
+        }
+        let pill = PillData { fps: 32.0, per: 2, making: full().making, shaders_left: 3 };
         type Paint<'a> = &'a dyn Fn(&mut Type);
         let painters: [Paint; 3] = [
-            &|f| drop(paint_pill(&pill, 1080, f)),
-            &|f| drop(paint_panel(&panel, 1080, f)),
+            &|f| drop(paint_pill(&pill, 1080, russian, f)),
+            &|f| drop(paint_panel(&full(), 1080, russian, f)),
             &|f| drop(paint_diag_banner(Lang::Ru, 1080, f)),
         ];
         for paint in painters {
@@ -1050,109 +1058,220 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_shows_frames_shown_then_rendered() {
-        assert_eq!(
-            fps_text(32.0, 2, Lang::En),
-            ("64".to_owned(), Some("\u{b7} 32 real".to_owned()))
-        );
-        assert_eq!(fps_text(32.4, 1, Lang::En), ("32".to_owned(), None));
-        assert_eq!(
-            fps_text(32.0, 2, Lang::Fr).1.as_deref(),
-            Some("\u{b7} 32 r\u{e9}elles")
-        );
-        let rt = Fg {
-            running: FgRun::Off,
-            off_reason: Some("not started".into()),
-        };
-        assert_eq!(badges(None, &rt, Lang::De)[0].0, "FG aus: nicht gestartet");
-    }
-
-    #[test]
-    fn the_pill_is_small_and_grows_with_its_badges() {
+    fn the_pill_is_small_and_grows_with_its_words() {
         let mut fonts = Type::new(Box::new(Dots));
         let plain = PillData {
             fps: 32.0,
             per: 1,
-            badges: Vec::new(),
+            making: making(Up::Own, FgRun::Off, None),
             shaders_left: 0,
-            lang: Lang::En,
         };
-        let a = paint_pill(&plain, 1080, &mut fonts);
-        let with = PillData {
-            badges: vec![("DLSS 4 \u{b7} FG 2x".into(), Chip::Fg)],
-            per: 2,
-            ..plain.clone()
-        };
-        let b = paint_pill(&with, 1080, &mut fonts);
-        assert!(a.w < 200 && a.h == 30, "{}x{}", a.w, a.h);
-        assert!(b.w > a.w);
-        // At 720 lines it is two thirds as high.
-        assert_eq!(paint_pill(&plain, 720, &mut fonts).h, 20);
+        let a = paint_pill(&plain, 1080, keys, &mut fonts);
+        let b = paint_pill(&PillData { making: full().making, ..plain.clone() }, 1080, keys, &mut fonts);
+        assert!(a.w < 80 && a.h == 22, "{}x{}", a.w, a.h);
+        assert!(b.w > a.w && b.h == a.h);
+        // In a 720-line window it is no smaller than can be read.
+        assert_eq!(paint_pill(&plain, 720, keys, &mut fonts).h, 18);
+        assert_eq!(paint_pill(&plain, 2160, keys, &mut fonts).h, 44);
     }
 
     #[test]
-    fn graph_points_span_the_box_and_keep_the_range() {
-        let p = graph_points(
-            &[0.0, 5.0, 10.0],
-            Some((0.0, 10.0)),
-            (10.0, 110.0),
-            (0.0, 20.0),
-        );
-        assert_eq!(p, [(10.0, 20.0), (60.0, 10.0), (110.0, 0.0)]);
-        // A flat line stands in the middle.
-        let flat = graph_points(&[3.0, 3.0], None, (0.0, 10.0), (0.0, 20.0));
-        assert!((flat[0].1 - 10.0).abs() < 0.01);
-        assert!(graph_points(&[], None, (0.0, 1.0), (0.0, 1.0)).is_empty());
+    fn a_point_of_the_curve_is_the_longest_frame_of_its_time() {
+        assert!(curve(&[]).is_empty());
+        let slice = SPAN_MS / POINTS as f32;
+        // Even frames, four to a point, with one hitch: it shows in the point it was in, and in no more than it lasted.
+        let mut times = vec![slice / 4.0; 8 * 4];
+        times[13] = slice;
+        let points = curve(&times);
+        assert_eq!(points.len(), 9);
+        let high = points.iter().filter(|p| **p == slice).count();
+        assert!((1..=2).contains(&high), "{points:?}");
+        // No more than the span, however many frames there are, and a frame longer than all of it.
+        assert_eq!(curve(&vec![5.0; 10_000]).len(), POINTS);
+        assert_eq!(curve(&[16.0, 60_000.0]), vec![60_000.0; POINTS]);
+        assert_eq!(recent(&[7.0, 16.0, 60_000.0]), [60_000.0]);
+        assert_eq!(recent(&vec![10.0; 5_000]).len(), 1_000);
     }
 
     #[test]
-    fn the_panel_is_as_high_as_its_layout_says() {
+    fn the_1_percent_low_is_the_rate_of_the_slowest_frames() {
+        let mut times = vec![10.0; 300];
+        assert_eq!(low(&times), Some(100.0));
+        (times[20], times[120], times[220]) = (30.0, 40.0, 50.0);
+        assert_eq!(low(&times), Some(25.0));
+        assert_eq!(low(&times[..99]), None, "a hundredth of too few");
+    }
+
+    #[test]
+    fn the_panel_gives_the_figures_it_has() {
+        let data = full();
+        assert_eq!(row(&data, "cards.video_memory"), Some(("6.4 / 7.0 cards.gb".into(), ink::TEXT)));
+        assert_eq!(row(&data, "f3.ram"), Some(("13.4 / 32 cards.gb".into(), ink::TEXT)));
+        let sizes = "1706\u{d7}960 \u{2192} 2560\u{d7}1440";
+        assert_eq!(row(&data, "setting.resolution.label"), Some((sizes.into(), ink::TEXT)));
+        assert_eq!(row(&data, "DLSS 4"), Some(("menu.choice.quality".into(), ink::TEXT)));
+        let bars = |d: &PanelData| parts(d, keys).iter().filter(|p| matches!(p, Part::Bar(_))).count();
+        assert_eq!(bars(&data), 1);
+        // The PC's memory nearly full: what is left of it, and its bar.
+        let short = PanelData { ram: Some(Ram { game: 11_300, free: 1_430, total: 16_200 }), ..full() };
+        assert_eq!(row(&short, "f3.ram").map(|r| r.1), Some(ink::WARN));
+        assert_eq!(bars(&short), 2);
+        // What was not measured is a dash or no line, never a number.
+        let none = PanelData {
+            processor: None,
+            card: None,
+            times: Vec::new(),
+            vram: None,
+            ram: None,
+            render: None,
+            making: making(Up::Own, FgRun::Off, None),
+            ..full()
+        };
+        let said = parts(&none, keys);
+        assert!(said.iter().any(|p| matches!(p, Part::Pair([a, b]) if a.1 == "\u{2013}" && b.1 == "\u{2013}")));
+        assert_eq!(row(&none, "f3.low").unwrap().0, "\u{2013}");
+        assert_eq!(row(&none, "setting.resolution.label").unwrap().0, "2560\u{d7}1440");
+        assert_eq!(row(&none, "setting.upscaler.label").unwrap().0, "f3.own_upscaler");
+        assert_eq!((row(&none, "cards.video_memory"), row(&none, "f3.ram")), (None, None));
+        // Shaders being made stand in the sentence's place: the panel stays as high.
+        let made = PanelData { shaders_left: 12, ..full() };
+        assert_eq!(panel_height(&parts(&made, keys), 1.0), panel_height(&parts(&data, keys), 1.0));
+        assert!(parts(&made, keys).contains(&Part::Text("f3.shaders".into())));
+    }
+
+    #[test]
+    fn the_panel_is_as_high_as_its_parts_and_a_third_of_what_it_was() {
         let mut fonts = Type::new(Box::new(Dots));
-        let data = PanelData {
-            title: "Mandy".into(),
-            build: "F3 \u{b7} main 30c6830".into(),
-            tiles: vec![Tile {
-                value: "32.4".into(),
-                unit: "fps".into(),
-                label: "30.8 ms".into(),
-                colour: colour::OK,
-            }],
-            sections: vec![Section {
-                title: "Memory".into(),
-                lines: vec![
-                    Line::Row("VRAM".into(), vec![("1 / 2 GB".into(), colour::TEXT)]),
-                    Line::Bar(0.5, colour::OK),
-                ],
-            }],
-            graphs: vec![Graph {
-                label: "FPS".into(),
-                values: vec![1.0, 2.0],
-                colour: colour::OK,
-                range: None,
-            }],
-            hardware: vec!["A card".into()],
-            details: vec![("SUBMIT BUSY".into(), "1.0".into()); 3],
-            lang: Lang::En,
-        };
-        let c = paint_panel(&data, 1080, &mut fonts);
-        assert_eq!(c.h, panel_height(&data, PANEL_SIZE) as i32);
-        assert_eq!(
-            c.w,
-            (panel::WIDTH * PANEL_SIZE).round() as i32,
-            "a fifth smaller than the overlays' scale"
-        );
-        // Too tall for a short picture: smaller, between the margins.
-        let small = panel_scale(&data, 200);
-        assert!(
-            small < scale(200)
-                && panel_height(&data, 1.0) * small
-                    <= 200.0 - 2.0 * panel::MARGIN * scale(200) + 1.0
-        );
-        // Rounded: the corner is clear, the ground under the bar is painted.
+        let c = paint_panel(&full(), 1080, keys, &mut fonts);
+        assert_eq!((c.w, c.h), (256, panel_height(&parts(&full(), keys), 1.0) as i32));
+        // (376 x 715 pixels before, on a 1080-line picture.)
+        assert!(c.w * c.h * 100 <= 376 * 715 * 35, "{}x{}", c.w, c.h);
+        // Rounded: the corner is clear, the ground is painted.
         assert_eq!(c.at(0, 0)[3], 0);
-        assert!(c.at(c.w / 2, c.h / 2)[3] >= colour::GROUND[3]);
+        assert!(c.at(c.w / 2, 3)[3] >= panel::GROUND);
         let l = layers(c, 1.0);
         assert_eq!(l.pixels.len(), (l.width * l.height * 8) as usize);
+    }
+
+    #[test]
+    fn f3_stands_under_the_titles_bars_and_over_its_minimap() {
+        let at = |w, h| {
+            let (x, y) = corner((w, h));
+            (x.round() as i32, y.round() as i32)
+        };
+        assert_eq!(at(1920, 1080), (33, 117));
+        assert_eq!(at(2560, 1440), (44, 156));
+        assert_eq!(at(3840, 2160), (66, 233));
+        // The interface is in the middle of a wider picture.
+        assert_eq!(at(3440, 1440), (440 + 44, 156));
+        assert_eq!(at(5120, 1440), (1280 + 44, 156));
+        // The panel at its highest ends in the upper half: an online session's messages end at 0.70 of the height, the
+        // title's minimap begins at 0.82.
+        let most = PanelData {
+            ram: Some(Ram { game: 11_300, free: 1_430, total: 16_200 }),
+            making: Making { neural: Some(false), ..making(four(), FgRun::Off, Some(FgOff::Paused)) },
+            ..full()
+        };
+        for height in [720, 1080, 1440, 2160] {
+            let end = corner((height * 16 / 9, height)).1 + panel_height(&parts(&most, keys), scale(height));
+            assert!(end < height as f32 * 0.5, "{height} lines: ends at {end}");
+        }
+    }
+
+    /// Every word of every language, with the widest figures: nothing is cut nor meets its neighbour, and every letter
+    /// is there. (With the letters the player sees: Windows' for the scripts the built-in face lacks.)
+    #[cfg(windows)]
+    #[test]
+    fn every_language_fits() {
+        let off = [FgOff::NeedsUpscaler, FgOff::NoFocus, FgOff::Paused, FgOff::NotStarted];
+        let modes = ["native", "quality", "balanced", "performance", "ultra_performance"]
+            .map(|m| ["menu.choice.", m].concat())
+            .map(|m| &*Box::leak(m.into_boxed_str()));
+        let newer = || Up::Dlss(dlss([310, 9, 16, 0]), true);
+        let mut wide = vec![
+            PanelData { fps: 119.0, limit: Some(Limit::Processor), making: making(Up::Own, FgRun::Smooth, None), ..full() },
+            PanelData { per: 1, limit: Some(Limit::Cap), ray_tracing: false, preset: "PS5 Pro", ..full() },
+            PanelData { fps: 119.0, limit: None, shaders_left: 1234, ..full() },
+            PanelData {
+                fps: 8.0,
+                processor: Some(1.0),
+                card: Some(1.0),
+                times: vec![125.0, 1250.0],
+                vram: Some((23_900, 24_000)),
+                ram: Some(Ram { game: 99_900, free: 60_000, total: 130_000 }),
+                render: Some([2560, 1440]),
+                output: [3840, 2160],
+                making: making(Up::Fsr(Some([3, 1, 5, 0])), FgRun::Fsr(fsr([3, 1, 5, 0])), None),
+                ..full()
+            },
+            PanelData { ram: Some(Ram { game: 60_000, free: 12_700, total: 130_900 }), ..full() },
+        ];
+        wide.extend(off.map(|why| PanelData { making: making(newer(), FgRun::Off, Some(why)), ..full() }));
+        wide.extend(modes.map(|mode| PanelData {
+            making: Making { mode: Some(mode), neural: Some(false), ..making(newer(), FgRun::Off, None) },
+            ..full()
+        }));
+        let say = leonida_core::i18n::text;
+        for (tag, _) in leonida_core::i18n::languages() {
+            leonida_core::i18n::set_language(Some(tag));
+            let mut fonts = Type::new(Box::new(crate::embedded::Embedded::new(crate::gdi::GdiSmooth)));
+            for height in [1080, 1440, 2160] {
+                let s = scale(height);
+                let px = |v: f32| (v * s).round() as u32;
+                for data in &wide {
+                    let parts = parts(data, say);
+                    want_words(&parts, &mut fonts);
+                    let [figure, text, strong] = fonts.atlases([
+                        (Face::Bold, px(panel::FIGURE_PX)),
+                        (Face::Body, px(panel::TEXT_PX)),
+                        (Face::Bold, px(panel::TEXT_PX)),
+                    ]);
+                    let f = Faces { text, strong };
+                    let has = |t: &str| {
+                        let there = |c: &char| c.is_ascii() || text.extra.iter().any(|(e, _)| e == c);
+                        assert!(t.chars().all(|c| there(&c)), "{tag}: letters of {t}");
+                        assert!(!t.contains("f3."), "{tag}: no text for {t}");
+                    };
+                    let room = (panel::WIDTH - 2.0 * panel::PAD) * s;
+                    for part in parts {
+                        let wide = match &part {
+                            Part::Head { shown, rendered } => {
+                                let rendered = rendered.as_deref().unwrap_or_default();
+                                has(rendered);
+                                (figure.measure(shown) + text.measure(&format!("fps \u{b7} {rendered}"))) as f32
+                                    + (AFTER + APART) * s
+                                    + crate::mark::logo_width(panel::LOGO * s)
+                            }
+                            Part::Text(t) => {
+                                has(t);
+                                text.measure(t) as f32
+                            }
+                            Part::Row { name, short, value, after, .. } => {
+                                [name, value, after].iter().for_each(|t| has(t));
+                                let value = value_width(&f, s, value, after) + APART * s;
+                                value + text.measure(row_name(&f, name, *short, room - value)) as f32
+                            }
+                            Part::Pair(both) => both.iter().fold(APART * s, |w, (name, value)| {
+                                has(name);
+                                w + text.measure(name) as f32 + APART * s + strong.measure(value) as f32
+                            }),
+                            _ => 0.0,
+                        };
+                        assert!(wide <= room, "{tag}, {height} lines: {part:?} takes {wide} of {room}");
+                    }
+                }
+            }
+            // The pill at its longest stays in the corner of a 1920-pixel picture.
+            let pill = PillData {
+                fps: 119.0,
+                per: 4,
+                making: Making { neural: Some(false), ..making(newer(), FgRun::Off, Some(FgOff::NoFocus)) },
+                shaders_left: 1234,
+            };
+            let c = paint_pill(&pill, 1080, say, &mut fonts);
+            assert!(c.w < 480, "{tag}: the pill is {} wide", c.w);
+        }
+        leonida_core::i18n::set_language(None);
     }
 
     #[test]
@@ -1173,11 +1292,11 @@ mod tests {
             scale_shown(2160, Some(1440)),
             1.5 * scale_shown(1440, Some(1440))
         ));
-        // The floor holds for the shown height: a 270-line buffer on a 1080-line screen is not held at 0.5.
+        // The floor holds for the shown height: a 270-line buffer on a 1080-line screen is not held at it.
         assert!(close(scale_shown(270, Some(1080)), 0.25));
         // Unknown: as before.
         for h in [200, 720, 1080, 1440, 2160] {
-            assert_eq!(scale_shown(h, None), (h as f32 / 1080.0).max(0.5));
+            assert_eq!(scale_shown(h, None), (h as f32 / 1080.0).max(SMALLEST));
         }
     }
 }

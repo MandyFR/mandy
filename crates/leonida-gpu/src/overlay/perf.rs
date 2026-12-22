@@ -1,6 +1,6 @@
-//! F3's sizes, in the upper left corner of the output: small (the fps pill,
+//! F3's sizes, at the upper left, under the title's own bars: small (the fps pill,
 //! [`super::pill`]: the rate, the upscaler and frame generation, pipelines
-//! compiling), medium (the full panel, [`super::panel`]) and off. The pill
+//! compiling), medium (the panel, [`super::panel`]) and off. The pill
 //! shows from the start; F3 goes to the panel, then off, then the pill again.
 //! The settings menu, in the middle, shows beside it.
 //!
@@ -119,16 +119,15 @@ pub(super) fn generation() -> u32 {
     crate::dlssfg::running().map_or(0, |_| crate::dlssfg::generated_each() + 1)
 }
 
-/// One of the title's frames reached the host's present (on either path);
-/// `line`: the frame line is due right behind this call, and takes some of
-/// the counters the panel reads back to 0; `report`: the logged report comes
-/// with it, and takes the diagnostics' counters back too.
-pub(crate) fn frame(line: bool, report: bool) {
+/// One of the title's frames reached the host's present (on either path).
+/// (The frame line and the logged report that may come right behind it take
+/// counters back to 0, which neither size reads.)
+pub(crate) fn frame(_line: bool, _report: bool) {
     poll_key();
     match size() {
         Size::Off => {}
         Size::Small => super::pill::frame(),
-        Size::Medium => super::panel::frame(line, report),
+        Size::Medium => super::panel::frame(),
     }
 }
 

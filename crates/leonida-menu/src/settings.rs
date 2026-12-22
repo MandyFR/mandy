@@ -14,7 +14,7 @@ use crate::i18n::{Lang, tr_in};
 use crate::style::{Canvas, Rect, Rgba, Type, baseline, fit, mix, wrap_at_most};
 
 /// Leonida: the F1 menu's colours, the launcher's own values (`tokens.css`); its whites with an alpha are kept so, laid
-/// over the panel as the launcher lays them. The F3 panel keeps [`crate::style::colour`].
+/// over the panel as the launcher lays them. What F3 shows takes them too ([`crate::hud`]).
 pub mod ink {
     use crate::style::Rgba;
     /// The window's ground (`--surface-menu`), at the menu's default opacity.
@@ -61,6 +61,17 @@ pub mod ink {
     /// `c` with alpha `a`.
     pub const fn with_alpha(c: Rgba, a: u8) -> Rgba {
         [c[0], c[1], c[2], a]
+    }
+
+    /// The fill of a memory's bar, `share` of it in use: amber past 90 %, red past it all.
+    pub fn memory(share: f32) -> Rgba {
+        if share > 1.0 {
+            BAD
+        } else if share > 0.9 {
+            WARN
+        } else {
+            CREAM
+        }
     }
 
     /// `c` faded as the launcher fades what cannot be used (`--dim-opacity`).
@@ -1020,14 +1031,8 @@ fn paint_memory(c: &mut Canvas, f: &Fonts, s: f32, live: &Live, b: Rect) -> f32 
     let tall = (RANGE_H * s).round().max(3.0);
     let track = Rect::new(left, (b.y1 - 18.0 * s).round(), right - left, tall);
     c.round_rect(track, tall / 2.0, ink::OFF);
-    let fill = if share > 1.0 {
-        ink::BAD
-    } else if share > 0.9 {
-        ink::WARN
-    } else {
-        ink::CREAM
-    };
-    c.round_rect(Rect::new(left, track.y0, (track.w() * share.clamp(0.0, 1.0)).max(tall), tall), tall / 2.0, fill);
+    let filled = (track.w() * share.clamp(0.0, 1.0)).max(tall);
+    c.round_rect(Rect::new(left, track.y0, filled, tall), tall / 2.0, ink::memory(share));
     b.y1
 }
 

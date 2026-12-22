@@ -1,6 +1,6 @@
 //! Panels the layer draws over the frame it presents: the settings menu
 //! (`leonida_hle::settings`) in the middle, what F3 shows ([`perf`]: the fps
-//! pill or the full panel) in the top left corner, and the pipelines' progress
+//! pill or the panel) at the upper left, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
@@ -137,6 +137,12 @@ pub fn limit() -> Option<Limit> {
     pill::limit()
 }
 
+/// Leonida: this run's picture preset is the PS5 Pro's, over the Series X's values: F3's panel names it as the F1 menu
+/// does.
+pub fn ps5_pro_preset() {
+    panel::PS5_PRO.store(true, Ordering::Relaxed);
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
@@ -175,19 +181,19 @@ pub(crate) fn hide_mods() {
     take_away(Place::Mods);
 }
 
-/// The distance from the output's edges of what F3 shows in the corner, on an
-/// output `height` lines high: the pill's or the panel's own.
-fn corner_margin(height: u32) -> u32 {
-    match perf::size() {
-        perf::Size::Medium => panel::margin(height),
-        _ => pill::margin(height),
-    }
-}
-
-/// Where a box `(w, h)` goes in an output `(width, height)`: in the upper
-/// left corner, `margin` from its edges (at the edge where it does not fit).
-fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
-    (margin.min(width.saturating_sub(w)), margin.min(height.saturating_sub(h)))
+/// Where F3's picture `(w, h)` goes in an output `(width, height)`: under the
+/// title's own bars at the upper left of the title's picture
+/// (`leonida_menu::hud::corner`), which stands in the middle of the output,
+/// `squeezed` across and down ([`squeeze_of`]); moved in where it would pass
+/// an edge.
+fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), squeezed: (u32, u32)) -> (u32, u32) {
+    let (x, y) = leonida_menu::hud::corner((width, height));
+    let inside = |at: f32, long: u32, by: u32, taken: u32| {
+        let by = by as f32 / 4096.0;
+        let at = long as f32 * (1.0 - by) / 2.0 + at * by;
+        (at.round() as u32).min(long.saturating_sub(taken))
+    };
+    (inside(x, width, squeezed.0, w), inside(y, height, squeezed.1, h))
 }
 
 /// Whether a panel is to be drawn.
@@ -670,7 +676,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{PLACES, Place, SLOTS, Texel, corner_at, corner_margin, encode, picture, squeeze_of};
+    use super::{PLACES, Place, SLOTS, Texel, corner_at, encode, picture, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -808,7 +814,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => corner_at((f.Width, f.Height), (width, height), 0),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), sq),
             Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
             Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height)),
         };
@@ -848,7 +854,7 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => corner_at((f.Width, f.Height), (width, height), corner_margin(height)),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), d.output.3),
             Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
             Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
@@ -871,11 +877,15 @@ mod tests {
     }
 
     #[test]
-    fn f3s_picture_stands_in_the_upper_left_corner_at_its_margin() {
-        assert_eq!(super::corner_at((300, 100), (1920, 1080), 28), (28, 28));
-        // At the edge where it does not fit with the margin.
-        assert_eq!(super::corner_at((1900, 1070), (1920, 1080), 28), (20, 10));
-        assert_eq!(super::corner_at((2000, 1200), (1920, 1080), 28), (0, 0));
+    fn f3s_picture_stands_under_the_titles_bars_wherever_its_picture_is() {
+        let whole = (4096, 4096);
+        assert_eq!(super::corner_at((300, 100), (1920, 1080), whole), (33, 117));
+        // The title's picture between bars at the sides (an ultrawide window), then over and under it (a 16:10 one).
+        assert_eq!(super::corner_at((300, 100), (2560, 1440), (3048, 4096)), (327 + 33, 156));
+        assert_eq!(super::corner_at((300, 100), (1920, 1080), (4096, 3686)), (33, 54 + 105));
+        // At the edge where it does not fit.
+        assert_eq!(super::corner_at((1900, 1070), (1920, 1080), whole), (20, 10));
+        assert_eq!(super::corner_at((2000, 1200), (1920, 1080), whole), (0, 0));
     }
 
 }
