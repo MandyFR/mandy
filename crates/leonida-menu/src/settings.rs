@@ -233,8 +233,18 @@ pub struct MenuView {
     pub reset_keys: Option<ResetKeys>,
     /// Leonida: the numbers of the line over the page and of the memory card (none: neither).
     pub live: Option<Live>,
+    /// Leonida: a card of its own over the one on the right, which stays as the rows are gone through (none: no such
+    /// card).
+    pub aside: Option<Aside>,
     /// Leonida: how solid the window's ground is, in percent (none: [`OPACITY_DEFAULT`]).
     pub opacity: Option<u8>,
+}
+
+/// Leonida: a card that only tells: a title, and a name and a value each, whether it is something that is on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Aside {
+    pub title: String,
+    pub facts: Vec<(String, String, bool)>,
 }
 
 /// Leonida: the window's ground so far, 242 of 255.
@@ -788,6 +798,9 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     if let Some(live) = &view.live {
         card_top = paint_memory(&mut c, &f, s, live, detail) + GAP * s;
     }
+    if let Some(aside) = &view.aside {
+        card_top = paint_aside(&mut c, &f, s, aside, Rect { y0: card_top, ..detail }) + GAP * s;
+    }
     paint_detail(&mut c, &f, s, view, Rect { y0: card_top, ..detail }, &mut layout);
 
     // The bar along the bottom.
@@ -1015,6 +1028,31 @@ fn paint_memory(c: &mut Canvas, f: &Fonts, s: f32, live: &Live, b: Rect) -> f32 
         ink::CREAM
     };
     c.round_rect(Rect::new(left, track.y0, (track.w() * share.clamp(0.0, 1.0)).max(tall), tall), tall / 2.0, fill);
+    b.y1
+}
+
+/// The card that only tells ([`Aside`]), at the top of `b` and as high as its lines; where it ends. What is off is
+/// said in the quieter ink.
+fn paint_aside(c: &mut Canvas, f: &Fonts, s: f32, aside: &Aside, b: Rect) -> f32 {
+    use size::*;
+    let fact_h = (26.0 * s).round();
+    let title_line = f.title.height() as f32;
+    let tall = 2.0 * CARD_PAD * s + title_line + 8.0 * s + aside.facts.len() as f32 * fact_h;
+    let b = Rect { y1: (b.y0 + tall).min(b.y1), ..b };
+    c.round_rect(b, R_CARD * s, ink::CARD);
+    c.outline(b, R_CARD * s, 1.0, ink::LINE);
+    let (left, right) = (b.x0 + CARD_PAD * s, b.x1 - CARD_PAD * s);
+    let mut y = b.y0 + CARD_PAD * s;
+    c.text(f.title, left, y + f.title.ascent as f32, &fit(f.title, &aside.title, right - left), ink::TEXT);
+    y += title_line + 8.0 * s;
+    for (name, value, on) in &aside.facts {
+        c.rect(Rect::new(left, y, right - left, 1.0), ink::LINE);
+        let base = baseline(f.hint, y, fact_h);
+        let (font, ink) = if *on { (f.hint_on, ink::TEXT) } else { (f.hint, ink::SUB) };
+        let x = c.text_right(font, right, base, value, ink);
+        c.text(f.hint, left, base, &fit(f.hint, name, (x - left - 12.0 * s).max(0.0)), ink::MUTED);
+        y += fact_h;
+    }
     b.y1
 }
 

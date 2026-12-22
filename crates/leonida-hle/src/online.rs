@@ -665,6 +665,16 @@ pub fn set_untouched(on: bool) {
     }
 }
 
+/// Whether the streets are the same for everybody: what does come to a guest, not what is chosen.
+pub fn traffic_shared() -> bool {
+    active() && coop::leonida_traffic_shared(hosting())
+}
+
+/// Whether the time and the weather are the host's for everybody.
+pub fn world_shared() -> bool {
+    active() && coop::effective_sync_world()
+}
+
 /// Whether a race is on.
 pub fn racing() -> bool {
     active() && coop::leonida_racing()

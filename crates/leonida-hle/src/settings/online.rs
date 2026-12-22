@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use leonida_core::i18n::{format, text as t};
 
-use leonida_menu::settings::{Control, Tone};
+use leonida_menu::settings::{Aside, Control, Tone};
 
 use super::State;
 use super::menu::{BACK, CONFIRM, Swallow, TOGGLE};
@@ -143,6 +143,11 @@ struct Now {
     shooting: bool,
     untouched: bool,
     racing: bool,
+    /// What is everybody's: the streets, the time and the weather, the wanted stars; and whether tag is played.
+    traffic: bool,
+    world: bool,
+    stars: bool,
+    tagging: bool,
     /// The mode chosen for a session of the player's own.
     chosen: Mode,
     /// Whether the story can be chosen, and said yes to (`LEONIDA_ONLINE_STORY=0`: not).
@@ -166,6 +171,10 @@ fn now(s: &State) -> Now {
         shooting: online::shooting(),
         untouched: online::untouched(),
         racing: online::racing(),
+        traffic: online::traffic_shared(),
+        world: online::world_shared(),
+        stars: on && online::together::stars_shared(),
+        tagging: on && online::together::tagging(),
         chosen: lock(&CHOSEN).mode,
         story_open: online::story_open(),
     }
@@ -354,6 +363,33 @@ pub(super) fn heading(s: &State) -> (String, String, bool) {
         },
     };
     (title, text, false)
+}
+
+/// What is on in the session, for a host and a guest alike, whatever row is picked: the mode, the host's choices and
+/// what comes of them, then this player's own. None out of a session.
+pub(super) fn active(s: &State) -> Option<Aside> {
+    let is = now(s);
+    if page(&is, &s.menu.look.online) != Page::Session {
+        return None;
+    }
+    let fact = |key: &str, on: bool| {
+        let value = if on { "menu.choice.on" } else { "menu.choice.off" };
+        (t(key).to_owned(), t(value).to_owned(), on)
+    };
+    let mode = is.mode.map_or(String::new(), Mode::text);
+    let mut facts = vec![
+        // Free roam or the story, which the line over the page says among other things.
+        (t("online.mode.label").to_owned(), mode, true),
+        fact("online.shoot.label", is.shooting && !is.untouched),
+        fact("online.active.traffic", is.traffic),
+        fact("online.active.world", is.world),
+        fact("online.active.stars", is.stars),
+        fact("online.share.label", switch(s, Row::Share)),
+    ];
+    // Told only while it is played.
+    facts.extend(is.racing.then(|| fact("online.race.label", true)));
+    facts.extend(is.tagging.then(|| fact("online.active.tag", true)));
+    Some(Aside { title: t("online.active.title").to_owned(), facts })
 }
 
 fn status(s: &State) -> String {
@@ -1242,11 +1278,11 @@ pub(super) mod tests {
     }
 
     fn host() -> Now {
-        Now { host: true, invite: true, ..free() }
+        Now { host: true, invite: true, traffic: true, world: true, ..free() }
     }
 
     fn guest() -> Now {
-        Now { invite: true, untouched: true, ..free() }
+        Now { invite: true, untouched: true, traffic: true, world: true, ..free() }
     }
 
     /// The tab as a session (or none) leaves it, the cursor on `row`.
@@ -1307,13 +1343,15 @@ pub(super) mod tests {
         shot(s, "creer-direct");
         put(s, host(), Row::Invite);
         shot(s, "hote");
+        put(s, Now { mode: Some(Mode::Story(2)), ..host() }, Row::Invite);
+        shot(s, "hote-histoire");
         s.menu.look.online.more = true;
         put(s, host(), Row::Race);
         shot(s, "hote-plus");
         s.menu.look.online.more = false;
         put(s, guest(), Row::Say);
         shot(s, "invite");
-        put(s, Now { shooting: true, racing: true, ..guest() }, Row::ShootTold);
+        put(s, Now { shooting: true, untouched: false, racing: true, ..guest() }, Row::ShootTold);
         shot(s, "invite-course");
         let door = Now { mode: None, offered: Some(2), story_open: true, ..guest() };
         put(s, door, Row::Story);
@@ -1322,6 +1360,28 @@ pub(super) mod tests {
         shot(s, "connexion");
         s.menu.look.online.pretended = None;
         follow(s);
+    }
+
+    #[test]
+    fn what_is_on_is_said_in_a_session_alone_to_host_and_guest() {
+        let mut s = super::super::cards::tests::state(None);
+        // After the mode, which is always told.
+        let on = |s: &State| -> Vec<bool> { active(s).expect("a session").facts[1..].iter().map(|f| f.2).collect() };
+        let mode = |s: &State| active(s).expect("a session").facts[0].1.clone();
+        put(&mut s, Now::default(), Row::New);
+        assert_eq!(active(&s), None, "no session");
+        put(&mut s, host(), Row::Invite);
+        assert_eq!(mode(&s), Mode::Free.text());
+        put(&mut s, Now { mode: Some(Mode::Story(2)), ..host() }, Row::Invite);
+        assert_eq!(mode(&s), Mode::Story(2).text());
+        put(&mut s, host(), Row::Invite);
+        assert_eq!(on(&s), [false, true, true, false, true]);
+        // Shooting that this player stays out of is not on for them.
+        put(&mut s, Now { shooting: true, ..guest() }, Row::Say);
+        assert_eq!(on(&s), [false, true, true, false, true]);
+        put(&mut s, Now { shooting: true, untouched: false, traffic: false, racing: true, tagging: true, ..guest() }, Row::Say);
+        assert_eq!(on(&s), [true, false, true, false, true, true, true]);
+        s.menu.look.online.pretended = None;
     }
 
     #[test]

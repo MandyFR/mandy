@@ -132,6 +132,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         view.heading = Some((title, text));
         view.heading_warn = said;
         view.live = None;
+        view.aside = super::online::active(s);
         view.way_out = super::online::can_go_back(s).then(|| t("online.back"));
     }
     if v.ask_reset {
@@ -173,6 +174,10 @@ fn texts(v: &MenuView, lookup: impl Fn(&str) -> Option<&'static str>) -> Vec<&st
         texts.extend(d.choices.iter().map(String::as_str));
         texts.extend(d.facts.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]));
         texts.extend(d.status.iter().map(|x| x.0.as_str()));
+    }
+    if let Some(a) = &v.aside {
+        texts.push(&a.title);
+        texts.extend(a.facts.iter().flat_map(|(name, value, _)| [name.as_str(), value.as_str()]));
     }
     if let Some(k) = &v.reset_keys {
         texts.extend([k.default.as_str(), k.page.as_str()]);
