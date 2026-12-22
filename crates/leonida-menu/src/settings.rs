@@ -86,6 +86,10 @@ pub enum Control {
     Level { from: usize },
     /// Something to do.
     Button,
+    /// The one thing a page is for: the launcher's filled button.
+    Main,
+    /// More rows under this one, shown or not: quieter than a setting, with the chevron of the launcher's lists.
+    Fold { open: bool },
     /// A key bound to a control.
     Key,
     /// A text that is typed or only shown (a code, an address), in a field.
@@ -98,7 +102,7 @@ pub struct Setting {
     pub label: String,
     /// The choices' names.
     pub values: Vec<String>,
-    /// The choice made, or `None` for a value that is none of them (`shown` says it).
+    /// The choice made, or `None` for a value that is none of them (`shown` says it; empty: a question not answered).
     pub chosen: Option<usize>,
     pub shown: String,
     pub control: Control,
@@ -203,6 +207,10 @@ pub struct MenuView {
     pub page: usize,
     /// The line over the page, a short title and a sentence (none: the page's name and `lead`).
     pub heading: Option<(String, String)>,
+    /// Leonida: the heading's sentence is something that went wrong, or that the player should not miss.
+    pub heading_warn: bool,
+    /// Leonida: what the way out at the top says when it does not close the menu ("Back").
+    pub way_out: Option<String>,
     pub lead: String,
     /// A line in the bar along the bottom, and whether it is good news.
     pub note: Option<(String, bool)>,
@@ -743,7 +751,7 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     let mark_h = 18.0 * s;
     let brand = crate::mark::paint_tall(&mut c, left, (header - mark_h) / 2.0, mark_h, ink::TEXT);
     let close_key = if pad_keys { "B" } else { "Esc" };
-    let words = f.tr("Close");
+    let words = view.way_out.as_deref().unwrap_or_else(|| f.tr("Close"));
     let cap = keycap_width(&f, s, close_key);
     let wide = cap + 8.0 * s + f.hint.measure(words) as f32;
     let close = Rect::new(right - wide, (header - KEY * s) / 2.0, wide, KEY * s);
@@ -768,7 +776,8 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     let mut y = strip.y0 + (strip.h() - f.title.height() as f32 - under) / 2.0;
     c.text(f.title, left, y + f.title.ascent as f32, &fit(f.title, &head, words_right - left), ink::TEXT);
     y += f.title.height() as f32 + 3.0 * s;
-    c.text(f.hint, left, y + f.hint.ascent as f32, &fit(f.hint, &sub, words_right - left), ink::MUTED);
+    let ink = if view.heading_warn && view.heading.is_some() { ink::WARN } else { ink::MUTED };
+    c.text(f.hint, left, y + f.hint.ascent as f32, &fit(f.hint, &sub, words_right - left), ink);
 
     // The rows on the left, what the picked one is on the right.
     let footer_top = (h - FOOTER * s).round();
@@ -1187,12 +1196,24 @@ fn paint_setting(
             let gauge = (2..=MOST_LEVELS).contains(&levels).then_some(from);
             paint_field(c, f, s, at, setting, gauge, layout)
         }
-        Control::Button => {
+        Control::Button | Control::Main => {
             let state = Lit { focused: false, hovered: lit };
             let text = fit(f.hint_on, &setting.shown, FIELD_W * s);
-            let b = button(c, f, s, right, mid - BUTTON_H * s / 2.0, (None, &text), ButtonKind::Ghost, state);
+            let kind = if setting.control == Control::Main { ButtonKind::Primary } else { ButtonKind::Ghost };
+            let b = button(c, f, s, right, mid - BUTTON_H * s / 2.0, (None, &text), kind, state);
             layout.choices.push((entry, 0, b));
             b.x0
+        }
+        Control::Fold { open } => {
+            let ink = if lit { ink::TEXT } else { ink::MUTED };
+            let x = right - 8.0 * s;
+            if open {
+                let (d, w) = (2.2 * s, 4.4 * s);
+                c.polyline(&[(x - w, mid - d), (x, mid + d), (x + w, mid - d)], (1.6 * s).max(1.1), ink);
+            } else {
+                chevron(c, s, x, mid, true, ink);
+            }
+            right - 16.0 * s
         }
         Control::Text => {
             let b = Rect::new(right - FIELD_W * s, mid - FIELD_H * s / 2.0, FIELD_W * s, FIELD_H * s).snapped();
@@ -1216,7 +1237,8 @@ fn paint_setting(
     };
     let dot = if setting.changed { 17.0 * s } else { 0.0 };
     let label = fit(f.label, &setting.label, (control - 18.0 * s - left - dot).max(40.0 * s));
-    let end = c.text(f.label, left, baseline(f.label, mid - 10.0 * s, 20.0 * s), &label, ink::TEXT);
+    let ink = if matches!(setting.control, Control::Fold { .. }) && !lit { ink::MUTED } else { ink::TEXT };
+    let end = c.text(f.label, left, baseline(f.label, mid - 10.0 * s, 20.0 * s), &label, ink);
     if setting.changed {
         c.dot(end + 11.0 * s, mid, 3.0 * s, ink::PINK);
     }
@@ -1265,7 +1287,9 @@ fn paint_slider(c: &mut Canvas, f: &Fonts, s: f32, at: At, setting: &Setting, la
 fn segments(f: &Fonts, s: f32, setting: &Setting) -> Option<Vec<f32>> {
     let widths: Vec<f32> =
         setting.values.iter().map(|v| f.control_on.measure(v) as f32 + 2.0 * size::SEG_PAD * s).collect();
-    (setting.chosen.is_some() && segmented_fits(&widths, size::SEG_GAP * s, size::SEG_MOST * s)).then_some(widths)
+    // (Neither chosen nor said: a question, its answers side by side with none lit.)
+    let known = setting.chosen.is_some() || setting.shown.is_empty();
+    (known && segmented_fits(&widths, size::SEG_GAP * s, size::SEG_MOST * s)).then_some(widths)
 }
 
 /// Whether choices `widths` wide (each with its padding) fit a segmented
@@ -1299,7 +1323,12 @@ fn paint_segments(
             c.round_rect(seg, R_KNOB * s, ink::CREAM);
         }
         let atlas = if on { f.control_on } else { f.control };
-        let ink = if on { ink::INK } else { ink::MUTED };
+        // (Before a question is answered, neither answer is the quiet one.)
+        let ink = match setting.chosen {
+            _ if on => ink::INK,
+            Some(_) => ink::MUTED,
+            None => ink::TEXT,
+        };
         let ink = if setting.is_disabled(i) { ink::dim(ink) } else { ink };
         let text_x = x + (wide - atlas.measure(v) as f32) / 2.0;
         c.text(atlas, text_x, baseline(atlas, seg.y0, seg.h()), v, ink);
@@ -1616,6 +1645,65 @@ mod tests {
             }
             assert_eq!(at_centre(&layout, &layout.reset.expect("back to the default")), Some(Hit::Reset));
         }
+    }
+
+    /// A question's answers stand side by side with none lit, each taken by a click; the button a page is for is filled;
+    /// a click on a fold is one on its row.
+    #[test]
+    fn a_question_a_filled_button_and_a_fold_are_painted_and_clicked() {
+        let row = |values: &[&str], shown: &str, control| {
+            Entry::Setting(Setting {
+                label: "Play?".into(),
+                values: values.iter().map(|v| (*v).to_owned()).collect(),
+                shown: shown.into(),
+                control,
+                ..Default::default()
+            })
+        };
+        let mut v = MenuView {
+            pages: vec!["Online".into()],
+            entries: vec![
+                row(&["Yes", "No"], "", Control::Choice),
+                row(&["Create"], "Create", Control::Main),
+                row(&[""], "", Control::Fold { open: false }),
+                row(&["Leave"], "Leave", Control::Button),
+            ],
+            heading: Some(("Friends".into(), "No answer".into())),
+            ..Default::default()
+        };
+        let mut fonts = Type::new(Box::new(Dots));
+        let (c, _, l) = paint_scaled(&v, 1.0, &mut fonts);
+        let answers: Vec<Rect> = l.choices.iter().filter(|x| x.0 == 0).map(|x| x.2).collect();
+        assert_eq!(answers.len(), 2);
+        for (value, b) in answers.iter().enumerate() {
+            let (x, y) = centre(b);
+            assert_eq!(hit(&l, x, y), Some(Hit::Choice { entry: 0, value }));
+        }
+        let pixel = |c: &Canvas, x: f32, y: f32| {
+            let i = ((y as i32 * c.w + x as i32) * 4) as usize;
+            [c.px[i], c.px[i + 1], c.px[i + 2]]
+        };
+        let cream = [ink::CREAM[0], ink::CREAM[1], ink::CREAM[2]];
+        // (Beside the words, inside the box.)
+        let ground = |c: &Canvas, b: &Rect| pixel(c, b.x0 + 5.0, (b.y0 + b.y1) / 2.0);
+        assert!(answers.iter().all(|b| ground(&c, b) != cream), "none is lit");
+        let button = |entry| l.choices.iter().find(|x| x.0 == entry).map(|x| x.2).expect("its button");
+        assert_eq!(ground(&c, &button(1)), cream);
+        assert_ne!(ground(&c, &button(3)), cream);
+        assert!(l.choices.iter().all(|x| x.0 != 2));
+        let fold = l.cards.iter().find(|x| x.0 == 2).expect("its row").1;
+        for x in [fold.x0 + 4.0, fold.x1 - 20.0] {
+            assert_eq!(hit(&l, x, centre(&fold).1), Some(Hit::Entry(2)));
+        }
+        // Open, warned and with another way out, it is another picture with its parts where they were.
+        let Entry::Setting(set) = &mut v.entries[2] else { unreachable!() };
+        set.control = Control::Fold { open: true };
+        v.heading_warn = true;
+        v.way_out = Some("Back to it".into());
+        let (after, _, moved) = paint_scaled(&v, 1.0, &mut fonts);
+        assert_ne!(after.px, c.px);
+        assert_eq!((moved.cards, moved.choices), (l.cards, l.choices));
+        assert!(moved.close.expect("the way out").w() > l.close.expect("the way out").w());
     }
 
     #[test]
