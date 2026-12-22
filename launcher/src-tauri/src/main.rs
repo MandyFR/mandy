@@ -12,7 +12,9 @@ mod message;
 mod mods;
 mod pcsetup;
 mod process;
+mod report;
 mod runtimes;
+mod scrub;
 mod selfinstall;
 mod settings;
 mod shortcuts;
@@ -47,6 +49,8 @@ struct Launcher {
     file_check: Arc<AtomicBool>,
     /// Asks the running full check to stop.
     file_check_cancel: Arc<AtomicBool>,
+    /// The report the window shows, the one that is sent or saved (`report.rs`).
+    report: Arc<Mutex<Option<report::Report>>>,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -255,6 +259,47 @@ async fn save_logs(state: State<'_, Launcher>, config: Config, diagnostic: bool)
             let (path, warning) = diagnostics::save_logs(&config, &base, diagnostic)?;
             diagnostics::reveal(&path)?;
             Ok(SavedLogs { path, warning })
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Makes the bug report the window shows: on the last run's `crash`, or on nothing in particular. Nothing is sent.
+#[tauri::command]
+async fn prepare_report(state: State<'_, Launcher>, config: Config, diagnostic: bool, crash: bool) -> Reply<report::Report> {
+    let (base, kept) = (state.base.clone(), state.report.clone());
+    let crash = state.runner.crash().filter(|_| crash);
+    async_runtime::spawn_blocking(move || {
+        let made = report::prepare(&config, &base, diagnostic, crash.as_ref());
+        *kept.lock().unwrap() = Some(made.clone());
+        made
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The report the window shows, or why there is none to send.
+fn shown_report(state: &Launcher) -> Reply<report::Report> {
+    state.report.lock().unwrap().clone().ok_or_else(|| "There is no report".to_owned())
+}
+
+/// The player pressed Send: the report they see, with what they wrote.
+#[tauri::command]
+async fn send_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<report::Sent> {
+    let (report, base) = (shown_report(&state)?, state.base.clone());
+    async_runtime::spawn_blocking(move || report::send(&report, &said, &reply, &base)).await.map_err(|error| error.to_string())
+}
+
+/// The same report as a text file in the logs folder, then Explorer on it.
+#[tauri::command]
+async fn save_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<PathBuf> {
+    let (report, base) = (shown_report(&state)?, state.base.clone());
+    async_runtime::spawn_blocking(move || {
+        self::reply((|| {
+            let path = report::save(&report, &said, &reply, &base, stats::now())?;
+            diagnostics::reveal(&path)?;
+            Ok(path)
         })())
     })
     .await
@@ -1024,6 +1069,7 @@ fn main() {
                 benchmark: Arc::default(),
                 file_check: Arc::default(),
                 file_check_cancel: Arc::default(),
+                report: Arc::default(),
             });
             let window = &app.config().app.windows[0];
             let window = tauri::WebviewWindowBuilder::from_config(app, window)?
@@ -1066,6 +1112,9 @@ fn main() {
             save_benchmark_report,
             copy_info,
             save_logs,
+            prepare_report,
+            send_report,
+            save_report,
             check_game_files,
             cancel_game_files_check,
             runtime_status,

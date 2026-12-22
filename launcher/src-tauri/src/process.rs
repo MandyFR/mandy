@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter};
 use crate::{
     config::{self, Config, GAME_EXE},
     live_count,
+    report::{Crash, Ending},
     settings::{self, DEFAULT, SETTINGS, Values},
     stats, video_memory,
 };
@@ -28,7 +29,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
@@ -36,6 +37,9 @@ impl Kind {
         }
     }
 }
+
+/// Every kind of run, as the log says where one starts (`<label> • <exe>`).
+pub(crate) const RUNS: [Kind; 3] = [Kind::Play, Kind::Shaders, Kind::Profile];
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +58,8 @@ struct Status {
     played_secs: Option<u64>,
     /// PLAY only, set when it failed: the mods the game had loaded, for the interface to say to try without them.
     mods: Vec<String>,
+    /// It ended on something the team can look into ([`Runner::crash`]): the interface offers to send a report.
+    reportable: bool,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -103,6 +109,8 @@ struct Active {
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
+    /// How the last run crashed, for a report on it (`report.rs`); none once another starts.
+    crash: Arc<Mutex<Option<Crash>>>,
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -1160,11 +1168,37 @@ struct RunReport {
     compatibility_mode: bool,
     /// The first Rust panic Mandy printed (`panicked at <file>:<line>`), if any.
     panic: Option<String>,
+    /// The line after it: what a panic says.
+    panic_said: Option<String>,
     /// Mandy's own crash report lines (`leonida: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
+    /// The calls under that fault (`  #0  <module>+<offset>`).
+    frames: Vec<String>,
+    /// The last `Error: …` leonida.exe gave up with.
+    error: Option<String>,
     /// The mods the game said it loaded (`Mod <name> loaded (<path>).`).
     mods: Vec<String>,
+}
+
+impl RunReport {
+    /// What a report to the team calls the way this run of `kind` ended; `None` when it ended well.
+    fn crash(&self, kind: Kind) -> Option<Crash> {
+        if self.exit.success() {
+            return None;
+        }
+        Crash::of(
+            kind,
+            Ending {
+                code: self.exit.code(),
+                panic: self.panic.as_deref(),
+                panic_said: self.panic_said.as_deref(),
+                fault: self.fault.first().map(String::as_str),
+                frames: &self.frames,
+                error: self.error.as_deref(),
+            },
+        )
+    }
 }
 
 struct Output {
@@ -1379,6 +1413,11 @@ impl Runner {
         self.active.lock().unwrap().kind.is_some()
     }
 
+    /// How the last run crashed, while no other has started.
+    pub fn crash(&self) -> Option<Crash> {
+        self.crash.lock().unwrap().clone()
+    }
+
     pub fn stop(&self) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         if active.kind.is_some() {
@@ -1441,6 +1480,7 @@ impl Runner {
                 reason: None,
                 played_secs: None,
                 mods: Vec::new(),
+                reportable: false,
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
@@ -1451,6 +1491,7 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
+        *self.crash.lock().unwrap() = None;
         output.message(format!("Starting {}", kind.label()));
         output.record_time(true);
         thread::spawn(move || {
@@ -1472,6 +1513,9 @@ impl Runner {
             let result = runner.run(first, &config, &root, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
+            let crash = result.as_ref().ok().filter(|_| !active.cancelled).and_then(|report| report.crash(kind));
+            output.status.reportable = crash.is_some();
+            *runner.crash.lock().unwrap() = crash;
             let message = run_end(
                 kind,
                 active.cancelled,
@@ -1580,7 +1624,10 @@ impl Runner {
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
         let mut panic: Option<String> = None;
+        let mut panic_said: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
+        let mut frames: Vec<String> = Vec::new();
+        let mut error: Option<String> = None;
         let mut mods: Vec<String> = Vec::new();
         let mut exit = None;
         let mut disconnected = false;
@@ -1608,15 +1655,21 @@ impl Runner {
                     update = Some(message);
                 }
                 let lower = line.text.to_ascii_lowercase();
-                if panic.is_none()
-                    && let Some(at) = lower.find("panicked at ")
-                {
-                    panic = Some(line.text[at..].trim().to_owned());
+                if panic.is_none() {
+                    panic = lower.find("panicked at ").map(|at| line.text[at..].trim().to_owned());
+                } else if panic_said.is_none() && line.source == "stderr" && !lower.trim().is_empty() && !lower.starts_with("note: ") {
+                    panic_said = Some(line.text.trim().to_owned());
+                }
+                if lower.starts_with("error: ") {
+                    error = Some(line.text.trim().to_owned());
                 }
                 if (fault.is_empty() && lower.contains("leonida: unhandled exception"))
                     || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
+                }
+                if !fault.is_empty() && frames.len() < 40 && lower.trim_start().starts_with('#') {
+                    frames.push(line.text.trim().to_owned());
                 }
                 if let Some(name) = loaded_mod(&line.text)
                     && mods.len() < 6
@@ -1661,7 +1714,10 @@ impl Runner {
             unknown_prepare,
             compatibility_mode: false,
             panic,
+            panic_said,
             fault,
+            frames,
+            error,
             mods,
         })
     }
@@ -1954,6 +2010,7 @@ mod tests {
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            reportable: false,
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2210,6 +2267,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 reason: None,
                 played_secs: None,
                 mods: Vec::new(),
+                reportable: false,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2235,6 +2293,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            reportable: false,
         }
     }
 
@@ -2645,7 +2704,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new(), mods: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), frames: Vec::new(), error: None, mods: Vec::new() }
     }
 
     /// What a run of `kind` whose leonida.exe said `lines` then exited with code 0 says at its end (`cancelled`: the
@@ -3878,7 +3937,10 @@ mod run_end_and_precompile_lines {
             unknown_prepare: false,
             compatibility_mode: false,
             panic: panic.map(str::to_owned),
+            panic_said: None,
             fault: Vec::new(),
+            frames: Vec::new(),
+            error: None,
             mods: Vec::new(),
         })
     }
@@ -3896,6 +3958,7 @@ mod run_end_and_precompile_lines {
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            reportable: false,
         }
     }
 

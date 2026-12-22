@@ -29,6 +29,22 @@ generation during benchmarks. The history and notes are stored locally.
   [tools/live-count](../tools/live-count/README.md) the relay. A launcher that runs from where cargo built it, the
   preview (`pnpm dev:mock`) and the tests send nothing.
 
+## Bug reports
+
+After a crash, _Send the report_ in its notice, or _Report a bug_ on PC SETUP: a window with two optional fields, the
+text that would leave, and _Send_. Nothing leaves without that press. `src-tauri/src/report.rs` makes it: the version,
+which bug it is (a module and an offset, or a panic without what changes from one PC to the next), the PC, and the end
+of the last game's log, within the relay's limits. `src-tauri/src/scrub.rs` first takes out what names the player and
+what belongs to the game; each rule has a test there, and **a new line of the game's log that names a player, a folder
+or an address needs one**. To read what a log becomes, from `src-tauri`:
+
+```powershell
+$env:MANDY_LOG = 'C:\path\launcher.log'; $env:MANDY_LOG_OUT = 'C:\path\report.txt'
+cargo test --offline report_of_a_log -- --ignored
+```
+
+A launcher that is not a released one makes the report and shows it, but sends nothing.
+
 ## Releases
 
 GitHub (`MandyFR/mandy`, the `GITHUB_REPO` constant of `src-tauri/src/updater.rs`) is the one source for versions and

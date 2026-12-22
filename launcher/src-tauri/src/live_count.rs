@@ -59,12 +59,17 @@ struct Answer {
 /// One writer of [`FILE`] at a time: the game's lines and the thread that waits for the answer.
 static KEPT: Mutex<()> = Mutex::new(());
 
-/// There is a relay for this launcher to tell, and it is a released one: the switch is shown. Never in a test, nor in a
-/// launcher that runs from where cargo built it, optimized or not.
+/// There is a relay for this launcher to tell, and it is a released one: the switch is shown.
 pub fn available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        usable(RELAY) && !cfg!(any(test, debug_assertions)) && !std::env::current_exe().is_ok_and(|exe| built_here(&exe))
+    usable(RELAY) && released()
+}
+
+/// This is a player's launcher: not a test, nor one that runs from where cargo built it, optimized or not. Only such a
+/// one writes to the team's relay (here and in `report.rs`).
+pub fn released() -> bool {
+    static RELEASED: OnceLock<bool> = OnceLock::new();
+    *RELEASED.get_or_init(|| {
+        !cfg!(any(test, debug_assertions)) && !std::env::current_exe().is_ok_and(|exe| built_here(&exe))
     })
 }
 
@@ -155,17 +160,18 @@ fn send(relay: &str, version: &str, last: Option<&str>) -> Result<String> {
     Ok(day)
 }
 
+/// The relay of the tests, here and in `report.rs`.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
+pub(crate) mod fake {
+    use std::{
+        io::{Read, Write},
+        thread,
+    };
 
-    const NOW: u64 = 1_797_940_800;
-
-    /// A relay on this PC that answers `answers` in turn and gives the requests it was sent.
-    fn relay(answers: &[&str]) -> (&'static str, thread::JoinHandle<Vec<String>>) {
+    /// A relay on this PC that answers `answers` in turn at `path` and gives the requests it was sent.
+    pub fn relay(path: &str, answers: &[&str]) -> (&'static str, thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/v1/play", listener.local_addr().unwrap());
+        let address = format!("http://{}{path}", listener.local_addr().unwrap());
         let answers: Vec<String> = answers.iter().map(|&a| a.to_owned()).collect();
         let server = thread::spawn(move || {
             answers
@@ -195,8 +201,20 @@ mod tests {
         (Box::leak(address.into_boxed_str()), server)
     }
 
-    fn ok(body: &str) -> String {
+    pub fn ok(body: &str) -> String {
         format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fake::ok;
+
+    const NOW: u64 = 1_797_940_800;
+
+    fn relay(answers: &[&str]) -> (&'static str, thread::JoinHandle<Vec<String>>) {
+        fake::relay("/v1/play", answers)
     }
 
     /// `tell`, waited for; whether a message left.

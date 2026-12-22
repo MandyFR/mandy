@@ -547,7 +547,7 @@ pub fn parse_zip_path(stdout: &str) -> Option<PathBuf> {
 }
 
 /// The last `max` bytes of a file, as text (a long launcher.log keeps its end, where the last run is).
-fn read_tail(path: &Path, max: u64) -> Option<String> {
+pub(crate) fn read_tail(path: &Path, max: u64) -> Option<String> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();

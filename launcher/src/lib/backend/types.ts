@@ -420,6 +420,22 @@ export interface GameFilesCheck {
   checkedAt: number
 }
 
+/**
+ * `prepare_report`: a bug report as it would be sent, already without what names the player (scrub.rs). The backend
+ * keeps it: what is sent or saved is this one, with what the player adds.
+ */
+export interface BugReport {
+  v: string
+  /** What tells one bug from another; `manual` for one the player reports by hand. */
+  bug: string
+  title: string
+  pc: string
+  log: string
+}
+
+/** `send_report`: how it went. `development` is a launcher that is not a released one, which sends nothing. */
+export type SentReport = { kind: 'sent'; number: number } | { kind: 'many' | 'failed' | 'development' }
+
 export interface SavedLogs {
   path: string
   warning: string | null
@@ -482,6 +498,8 @@ export interface ProcessStatus {
   playedSecs: number | null
   /** PLAY only, when it failed: the mods the game had loaded. */
   mods?: string[]
+  /** It ended on something the team can look into: a report on it can be sent. */
+  reportable?: boolean
 }
 
 /** `prepare_status`: whether the pipelines on record fit this exe, card and driver. */

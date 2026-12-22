@@ -15,6 +15,7 @@
   import PagePanel from './PagePanel.svelte'
   import PlayBar from './PlayBar.svelte'
   import type { Page } from './routes'
+  import ReportDialog from './ReportDialog.svelte'
   import Scene from './Scene.svelte'
   import SelfInstallPrompt from './SelfInstallPrompt.svelte'
   import ShortcutsPrompt from './ShortcutsPrompt.svelte'
@@ -151,6 +152,9 @@
   {:else if !introing && !stores.settings.config.shortcutsAsked}
     <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
     <ShortcutsPrompt />
+  {:else if !introing && stores.report.open}
+    <!-- The player asked for it: before what the launcher says by itself. -->
+    <ReportDialog />
   {:else if !introing && message && !reopened}
     <MessagePrompt {message} />
   {:else if !introing && news}

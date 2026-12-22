@@ -1,5 +1,6 @@
 import type {
   Bootstrap,
+  BugReport,
   BenchmarkOverview,
   BenchmarkRequest,
   Config,
@@ -18,6 +19,7 @@ import type {
   SelfInstallDone,
   SelfInstallTarget,
   SavedLogs,
+  SentReport,
   SetupCheck,
   TeamMessage,
   UpdateInfo,
@@ -57,6 +59,9 @@ export const COMMAND_NAMES: readonly string[] = [
   'save_benchmark_report',
   'copy_info',
   'save_logs',
+  'prepare_report',
+  'send_report',
+  'save_report',
   'check_game_files',
   'cancel_game_files_check',
   'runtime_status',
@@ -132,6 +137,12 @@ export interface Commands {
   clearShaderCache(config: Config): Promise<number>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
+  /** Makes the report to show, on the last run's crash or on nothing in particular; nothing is sent. */
+  prepareReport(config: Config, diagnostic: boolean, crash: boolean): Promise<BugReport>
+  /** Sends the report last made, with what the player wrote. */
+  sendReport(said: string, reply: string): Promise<SentReport>
+  /** Writes it in the logs folder and shows it in Explorer; resolves with the file. */
+  saveReport(said: string, reply: string): Promise<string>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
   /**
@@ -201,6 +212,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     clearShaderCache: (config) => call('clear_shader_cache', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
+    prepareReport: (config, diagnostic, crash) => call('prepare_report', { config, diagnostic, crash }),
+    sendReport: (said, reply) => call('send_report', { said, reply }),
+    saveReport: (said, reply) => call('save_report', { said, reply }),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),

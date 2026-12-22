@@ -184,6 +184,24 @@ const rows: Row[] = [
     command: 'save_logs',
     args: { config, diagnostic: true },
   },
+  {
+    method: 'prepareReport',
+    run: (c) => c.prepareReport(config, false, true),
+    command: 'prepare_report',
+    args: { config, diagnostic: false, crash: true },
+  },
+  {
+    method: 'sendReport',
+    run: (c) => c.sendReport('driving', 'jany'),
+    command: 'send_report',
+    args: { said: 'driving', reply: 'jany' },
+  },
+  {
+    method: 'saveReport',
+    run: (c) => c.saveReport('driving', ''),
+    command: 'save_report',
+    args: { said: 'driving', reply: '' },
+  },
   { method: 'openLogs', run: (c) => c.openLogs(), command: 'open_logs', args: undefined },
   { method: 'openLink', run: (c) => c.openLink('site'), command: 'open_link', args: { name: 'site' } },
   { method: 'fgTools', run: (c) => c.fgTools(config), command: 'fg_tools', args: { config } },
@@ -233,7 +251,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(45)
+    expect(COMMAND_NAMES).toHaveLength(48)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

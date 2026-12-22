@@ -129,7 +129,7 @@ describe('mock backend', () => {
     }
   })
 
-  test('scenarios cover the 12 play screens, the four screen scenarios, SETTINGS by card and what the launcher says by itself', () => {
+  test('scenarios cover the 12 play screens, the four screen scenarios, SETTINGS by card, what the launcher says by itself and the reports', () => {
     expect([...SCENARIO_NAMES].sort()).toEqual(
       [
         'first-run',
@@ -157,6 +157,8 @@ describe('mock backend', () => {
         'message',
         'news',
         'message-and-news',
+        'report-many',
+        'report-offline',
       ].sort(),
     )
   })

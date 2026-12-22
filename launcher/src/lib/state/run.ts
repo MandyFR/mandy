@@ -28,6 +28,8 @@ export type RunState =
       playedSecs: number | null
       /** The mods the game had loaded, when it had any. */
       mods?: string[]
+      /** A report on it can be sent to the team. */
+      reportable?: true
       /** The start was refused (by the backend, or the settings could not be saved first): the game never opened. */
       refused?: true
     }
@@ -106,6 +108,7 @@ function reduceStatus(state: RunState, status: ProcessStatus): RunState {
           message: status.message,
           playedSecs: status.playedSecs,
           ...(status.mods?.length ? { mods: status.mods } : {}),
+          ...(status.reportable ? { reportable: true as const } : {}),
         }
     }
   }

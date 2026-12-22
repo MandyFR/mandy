@@ -10,6 +10,7 @@ import type {
   Package,
   PrepareState,
   ProcessStatus,
+  SentReport,
   SetupCheck,
   TeamMessage,
   UpdateInfo,
@@ -44,6 +45,8 @@ export const SCENARIO_NAMES = [
   'message',
   'news',
   'message-and-news',
+  'report-many',
+  'report-offline',
 ] as const
 
 export type ScenarioName = (typeof SCENARIO_NAMES)[number]
@@ -68,6 +71,8 @@ export interface Scenario {
   update: UpdateInfo
   /** The team's message to show, if any. */
   message: TeamMessage | null
+  /** What the relay says to a report. Nothing leaves a mock. */
+  sent: SentReport
   checks: SetupCheck[]
   hardware: Hardware
   stats: LauncherStats
@@ -298,7 +303,17 @@ const failedStatus = status({
   message: 'The game stopped: the display driver reset (sample message).',
   reason: 'device_lost',
   playedSecs: 95,
+  reportable: true,
 })
+
+const crashed: Partial<Scenario> = {
+  startOnLoad: true,
+  statusScript: [
+    { delayMs: 0, status: starting },
+    { delayMs: 200, status: madeBefore },
+    { delayMs: 200, status: failedStatus },
+  ],
+}
 
 const busyScript: StatusStep[] = [
   { delayMs: 0, status: starting },
@@ -318,6 +333,7 @@ function scenario(overrides: Partial<Scenario>): Scenario {
     prepareState: 'prepared',
     update: upToDate,
     message: null,
+    sent: { kind: 'sent', number: 3 },
     checks: okChecks,
     hardware,
     stats: readyStats,
@@ -446,14 +462,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   playing: scenario({ startOnLoad: true }),
   // The game plays; press STOP to see Stopping (the game takes 5 s to stop here).
   stopping: scenario({ startOnLoad: true, stopDelayMs: 5000 }),
-  failed: scenario({
-    startOnLoad: true,
-    statusScript: [
-      { delayMs: 0, status: starting },
-      { delayMs: 200, status: madeBefore },
-      { delayMs: 200, status: failedStatus },
-    ],
-  }),
+  failed: scenario(crashed),
   'setup-problems': scenario({ checks: problemChecks }),
   'settings-loaded': scenario({
     settings: { upscaler: 'fsr', upscaler_mode: 'balanced', shadow_soft_shadows: 'medium', gamma: '18' },
@@ -487,4 +496,6 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   message: scenario({ bootstrap: { ...updated, config: sampleConfig }, message }),
   news: scenario({ bootstrap: updated }),
   'message-and-news': scenario({ bootstrap: updated, message }),
+  'report-many': scenario({ ...crashed, sent: { kind: 'many' } }),
+  'report-offline': scenario({ ...crashed, sent: { kind: 'failed' } }),
 }

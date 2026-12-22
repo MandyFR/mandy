@@ -3,6 +3,7 @@ import type { Commands } from '../commands'
 import type { Dialogs } from '../dialogs'
 import type { Events, Unlisten } from '../events'
 import type {
+  BugReport,
   GameFilesProgress,
   LauncherStats,
   LogLine,
@@ -65,6 +66,28 @@ const ended: ProcessStatus = {
   diagnostic: false,
   reason: null,
   playedSecs: null,
+}
+
+/** What `prepare_report` makes, in the shape of a real one. */
+function sampleReport(crash: boolean): BugReport {
+  const seconds = (at: number) => String(at % 60).padStart(2, '0')
+  return {
+    v: '2.2.0',
+    bug: crash ? 'gpu:887a0005' : 'manual',
+    title: crash ? 'Graphics device lost (0x887a0005)' : 'Sent by a player',
+    pc: [
+      'System: Windows 11 (25H2)',
+      'GPU: NVIDIA GeForce RTX 4070, 12 GB VRAM, driver 999.99',
+      'RAM: 32 GB',
+      'CPU: Sample processor',
+      'Profile: Series X',
+      'Upscaler: dlss (quality)',
+    ].join('\n'),
+    log: [
+      '[launcher] Play • <mandy>\\leonida.exe',
+      ...Array.from({ length: 60 }, (_, i) => `[stderr] 05:52:${seconds(i)}  INFO sample line ${i + 1}, folder=<data>`),
+    ].join('\n'),
+  }
 }
 
 function bus<T>(): { on(h: (p: T) => void): Unlisten; emit(p: T): void } {
@@ -309,6 +332,9 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     clearShaderCache: () => Promise.resolve(1234),
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),
     saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),
+    prepareReport: (_config, _diagnostic, crash) => Promise.resolve(sampleReport(crash)),
+    sendReport: () => new Promise((resolve) => setTimeout(() => resolve(scenario.sent), 300)),
+    saveReport: () => Promise.resolve('C:\\Example\\Logs\\mandy-report-1765000000.txt'),
     openLogs: () => Promise.resolve(),
     openLink: () => Promise.resolve(),
     createShortcuts: () =>

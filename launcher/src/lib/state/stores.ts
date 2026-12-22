@@ -15,6 +15,7 @@ import { shownRun } from './playView'
 import { PlayWindow } from './playWindow.svelte'
 import { PrepareStore } from './prepare.svelte'
 import { RecommendStore } from './recommend.svelte'
+import { ReportStore } from './report.svelte'
 import { RunStore } from './run.svelte'
 import { RuntimesStore } from './runtimes.svelte'
 import { SavesStore } from './saves.svelte'
@@ -40,6 +41,8 @@ export interface Stores {
   update: UpdateStore
   /** The team's message to every player. */
   message: MessageStore
+  /** A bug report the player sends to the team. */
+  report: ReportStore
   /** This launcher can count its games by version: the switch is shown (`Bootstrap.liveCount`). */
   liveCount: boolean
   fgTools: FgToolsStore
@@ -189,6 +192,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     prepare,
     update,
     message,
+    report: new ReportStore({ commands, config, diagnostic: () => setup.diagnostic, flush: () => settings.flush() }),
     liveCount: boot.liveCount === true,
     fgTools: new FgToolsStore({ commands, config }),
     recommend,

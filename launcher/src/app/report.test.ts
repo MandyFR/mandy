@@ -1,0 +1,271 @@
+import { cleanup, render, screen, waitFor, within } from '@testing-library/svelte'
+import userEvent from '@testing-library/user-event'
+import { flushSync } from 'svelte'
+import { beforeEach, describe, expect, test } from 'vitest'
+import type { Commands } from '../lib/backend'
+import type { BugReport, SentReport } from '../lib/backend/types'
+import { i18n } from '../lib/i18n/index.svelte'
+import { processStatus, testBackend } from '../lib/state/fixtures/testBackend'
+import type { MotionEnv } from '../lib/state/motion.svelte'
+import { reportText, written } from '../lib/state/report'
+import type { Stores } from '../lib/state/stores'
+import App from './App.svelte'
+
+// The bug report the player sends to the team (ReportDialog, report.svelte.ts): offered after a crash and on PC SETUP.
+
+const env: MotionEnv = {
+  now: () => Date.now(),
+  setTimer: () => () => {},
+  listen: () => () => {},
+  visible: () => true,
+  focused: () => Promise.resolve(true),
+  onFocusChanged: () => Promise.resolve(() => {}),
+  reducedMotion: () => ({ matches: true, onChange: () => () => {} }),
+  minimized: () => Promise.resolve(false),
+  onResized: () => Promise.resolve(() => {}),
+}
+
+const made: BugReport = {
+  v: '2.2.0',
+  bug: 'crash:game+23cf683',
+  title: 'Crash 0xc0000005 in game+0x23cf683',
+  pc: 'GPU: Sample card\nRAM: 32 GB',
+  log: 'line one\n<b>line two</b>',
+}
+
+let stores: Stores
+let handle: ReturnType<typeof testBackend>
+const user = userEvent.setup()
+
+beforeEach(() => {
+  i18n.setLang('en')
+  localStorage.clear()
+  localStorage.setItem('mandy.setupSeen', '1')
+})
+
+async function start(sent: SentReport | Error = { kind: 'sent', number: 3 }, commands: Partial<Commands> = {}) {
+  handle = testBackend({
+    commands: {
+      prepareReport: () => Promise.resolve(made),
+      sendReport: () => (sent instanceof Error ? Promise.reject(sent) : Promise.resolve(sent)),
+      ...commands,
+    },
+  })
+  render(App, { backend: handle.backend, motionEnv: env, onready: (s: Stores) => (stores = s) })
+  await screen.findByRole('tablist')
+}
+
+function crash(reportable = true): void {
+  handle.emit.status(processStatus({ kind: 'play', active: true, message: 'Game running' }))
+  handle.emit.status(
+    processStatus({
+      kind: 'play',
+      active: false,
+      failed: true,
+      message: 'Crash',
+      reason: 'access_violation',
+      reportable,
+    }),
+  )
+  flushSync()
+}
+
+const offer = () => screen.queryByRole('button', { name: 'Send the report' })
+const dialog = () => screen.queryByTestId('report')
+const button = (name: string) => within(dialog()!).getByRole('button', { name })
+const status = () => within(dialog()!).getByRole('status')
+const calls = (name: string) => handle.calls[name] ?? []
+
+async function openAfterCrash(): Promise<void> {
+  crash()
+  await user.click(offer()!)
+  await waitFor(() => expect(button('Send')).toBeEnabled())
+}
+
+describe('a report on a crash', () => {
+  test('is offered beside the logs, and nothing leaves before the press of Send', async () => {
+    await start()
+    expect(offer()).not.toBeInTheDocument()
+    crash()
+    expect(screen.getByRole('button', { name: 'Export logs' })).toBeInTheDocument()
+    expect(calls('prepareReport')).toEqual([])
+    await user.click(offer()!)
+    expect(screen.getByRole('dialog', { name: 'Send the crash report' })).toBeInTheDocument()
+    await waitFor(() => expect(button('Send')).toBeEnabled())
+    expect(calls('prepareReport').map((args) => args.slice(1))).toEqual([[false, true]])
+
+    const said = screen.getByRole('textbox', { name: /What were you doing\?/ })
+    expect(said).toHaveFocus()
+    await user.type(said, 'Driving{Enter}at night')
+    await user.type(screen.getByRole('textbox', { name: /Your Discord name/ }), 'jany{Enter}')
+    await user.click(screen.getByText('See what will be sent'))
+    expect(calls('sendReport')).toEqual([])
+
+    await user.click(button('Send'))
+    expect(calls('sendReport')).toEqual([['Driving\nat night', 'jany']])
+    await waitFor(() => expect(status()).toHaveTextContent('Thank you, report no. 3'))
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(button('Close')).toHaveFocus()
+    await user.click(button('Close'))
+    expect(dialog()).not.toBeInTheDocument()
+    // It arrived: not offered again for this crash, but for the next one.
+    expect(offer()).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Export logs' })).toBeInTheDocument()
+    stores.run.dismiss()
+    crash()
+    expect(offer()).toBeInTheDocument()
+    expect(calls('sendReport')).toHaveLength(1)
+  })
+
+  test('is not offered for an end that is no bug', async () => {
+    await start()
+    crash(false)
+    expect(screen.getByRole('button', { name: 'Export logs' })).toBeInTheDocument()
+    expect(offer()).not.toBeInTheDocument()
+  })
+
+  test('shows the very text that leaves, as text', async () => {
+    await start()
+    await openAfterCrash()
+    await user.type(screen.getByRole('textbox', { name: /What were you doing\?/ }), ' in a `car` ')
+    await user.click(screen.getByText('See what will be sent'))
+    expect(screen.getByRole('region', { name: 'See what will be sent' }).textContent).toBe(
+      [
+        'v: 2.2.0',
+        'bug: crash:game+23cf683',
+        'title: Crash 0xc0000005 in game+0x23cf683',
+        "said: in a 'car'",
+        'pc:',
+        'GPU: Sample card',
+        'RAM: 32 GB',
+        'log:',
+        'line one',
+        '<b>line two</b>',
+        '',
+      ].join('\n'),
+    )
+  })
+
+  test('Cancel and Escape send nothing and keep what was written', async () => {
+    await start()
+    await openAfterCrash()
+    await user.keyboard('half a sentence')
+    await user.click(button('Cancel'))
+    expect(dialog()).not.toBeInTheDocument()
+    await user.click(offer()!)
+    expect(screen.getByRole('textbox', { name: /What were you doing\?/ })).toHaveValue('half a sentence')
+    await user.keyboard('{Escape}')
+    expect(dialog()).not.toBeInTheDocument()
+    expect(offer()).toHaveFocus()
+    expect(calls('sendReport')).toEqual([])
+  })
+
+  test('several sent already, no network, a development version: said so, and it can be kept as a file', async () => {
+    for (const [sent, text] of [
+      [{ kind: 'many' }, 'You already sent several, try again later'],
+      [{ kind: 'failed' }, 'Not sent. Nothing is lost: you can try again or save the report'],
+      [new Error('gone'), 'Not sent. Nothing is lost: you can try again or save the report'],
+      [{ kind: 'development' }, 'Development version: nothing is sent'],
+    ] as [SentReport | Error, string][]) {
+      cleanup()
+      await start(sent, { saveReport: () => Promise.resolve('C:\\Example\\logs\\mandy-report-5.txt') })
+      await openAfterCrash()
+      expect(within(dialog()!).queryByRole('button', { name: 'Save the report' })).not.toBeInTheDocument()
+      await user.keyboard('driving')
+      await user.click(button('Send'))
+      await waitFor(() => expect(status()).toHaveTextContent(text))
+      expect(button('Try again')).toHaveFocus()
+      await user.click(button('Save the report'))
+      expect(calls('saveReport')).toEqual([['driving', '']])
+      await waitFor(() => expect(status()).toHaveTextContent('Saved: mandy-report-5.txt'))
+      expect(screen.getByRole('textbox', { name: /What were you doing\?/ })).toHaveValue('driving')
+      await user.click(button('Try again'))
+      expect(calls('sendReport')).toHaveLength(2)
+      stores.dispose()
+    }
+  })
+
+  test('one press sends one report, and the window stays until it is known how it went', async () => {
+    let answer: (sent: SentReport) => void = () => {}
+    await start(undefined, { sendReport: () => new Promise((resolve) => (answer = resolve)) })
+    await openAfterCrash()
+    await user.dblClick(button('Send'))
+    expect(calls('sendReport')).toHaveLength(1)
+    expect(status()).toHaveTextContent('Sending…')
+    await user.keyboard('{Escape}')
+    expect(dialog()).toBeInTheDocument()
+    answer({ kind: 'sent', number: 1 })
+    await waitFor(() => expect(status()).toHaveTextContent('Thank you, report no. 1'))
+  })
+
+  test('a report that cannot be made or saved says why', async () => {
+    await start({ kind: 'failed' }, { prepareReport: () => Promise.reject('no log') })
+    crash()
+    await user.click(offer()!)
+    await waitFor(() => expect(status()).toHaveTextContent('The report could not be made: no log'))
+    expect(button('Send')).toBeDisabled()
+    stores.dispose()
+    cleanup()
+    await start({ kind: 'failed' }, { saveReport: () => Promise.reject('disk full') })
+    await openAfterCrash()
+    await user.click(button('Send'))
+    await waitFor(() => expect(button('Save the report')).toBeEnabled())
+    await user.click(button('Save the report'))
+    await waitFor(() => expect(status()).toHaveTextContent('The report could not be saved: disk full'))
+  })
+
+  test('Tab goes through the fields, the fold and the buttons, and stays inside', async () => {
+    await start()
+    await openAfterCrash()
+    const reached = (): string => {
+      const at = document.activeElement!
+      return at.id || at.tagName + ':' + (at.textContent ?? '').trim().slice(0, 8)
+    }
+    const stops = [reached()]
+    for (let i = 0; i < 4; i++) {
+      await user.tab()
+      stops.push(reached())
+    }
+    expect(stops).toEqual(['report-said', 'report-reply', 'SUMMARY:See what', 'BUTTON:Cancel', 'BUTTON:Send'])
+    await user.tab()
+    expect(reached()).toBe('report-said')
+    // Open, the fold's text is a stop too: it scrolls.
+    await user.click(screen.getByText('See what will be sent'))
+    await user.tab()
+    expect(document.activeElement?.tagName).toBe('PRE')
+  })
+})
+
+describe('a report made by hand', () => {
+  test('opens from PC SETUP’s help card, about no crash', async () => {
+    await start()
+    await user.click(screen.getByRole('tab', { name: 'PC Setup' }))
+    await user.click(await screen.findByRole('button', { name: /Report a bug/ }))
+    expect(screen.getByRole('dialog', { name: 'Report a bug' })).toBeInTheDocument()
+    await waitFor(() => expect(calls('prepareReport').map((args) => args.slice(1))).toEqual([[false, false]]))
+    // The logs' own button is still there.
+    expect(screen.getByRole('button', { name: /Export logs/, hidden: true })).toBeInTheDocument()
+  })
+})
+
+test('what the player writes is cleaned as the relay would', () => {
+  expect(written(' a`b\r\nc\u202ed\u0007 ', false)).toBe("a'b c d")
+  expect(written('a\r\nb\u0007c', true)).toBe('a\nb c')
+  expect(reportText({ ...made, pc: '', log: '' }, '  ', '')).not.toMatch(/said|reply|pc|log/)
+})
+
+test('the mock sends nothing anywhere: its answer is the scenario’s', async () => {
+  const seen: unknown[] = []
+  const fetched = globalThis.fetch
+  globalThis.fetch = ((...args: unknown[]) => {
+    seen.push(args)
+    return Promise.reject(new Error('no network'))
+  }) as typeof fetch
+  try {
+    const { commands } = testBackend({ scenario: 'report-many' }).backend
+    expect(await commands.sendReport('', '')).toEqual({ kind: 'many' })
+    expect(seen).toEqual([])
+  } finally {
+    globalThis.fetch = fetched
+  }
+})

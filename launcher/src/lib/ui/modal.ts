@@ -1,10 +1,13 @@
+const REACHED = 'button, input, textarea, summary, [tabindex="0"]'
+
 /**
- * A window over the whole interface: its main button takes the focus and Tab stays inside; Escape closes it (unless a
- * control used it already), and closing gives the focus back to what had it.
+ * A window over the whole interface: its first field, else its main button takes the focus and Tab stays inside; Escape
+ * closes it (unless a control used it already), and closing gives the focus back to what had it.
  */
 export function modal(node: HTMLElement, onclose: () => void): { destroy(): void } {
   const before = document.activeElement
-  node.querySelector<HTMLButtonElement>('.btn.primary')?.focus({ preventScroll: true })
+  const first = node.querySelector<HTMLElement>('textarea, input') ?? node.querySelector<HTMLElement>('.btn.primary')
+  first?.focus({ preventScroll: true })
 
   function onkeydown(event: KeyboardEvent): void {
     if (event.defaultPrevented) return
@@ -12,11 +15,14 @@ export function modal(node: HTMLElement, onclose: () => void): { destroy(): void
       event.preventDefault()
       onclose()
     } else if (event.key === 'Tab') {
-      const buttons = [...node.querySelectorAll('button')]
-      const at = buttons.findIndex((button) => button === document.activeElement)
-      const next = event.shiftKey ? (at <= 0 ? buttons.length - 1 : at - 1) : (at + 1) % buttons.length
+      // Not what is greyed, nor what a closed fold holds.
+      const stops = [...node.querySelectorAll<HTMLElement>(REACHED)].filter(
+        (stop) => !stop.matches(':disabled') && !stop.closest('details:not([open]) > :not(summary)'),
+      )
+      const at = stops.findIndex((stop) => stop === document.activeElement)
+      const next = event.shiftKey ? (at <= 0 ? stops.length - 1 : at - 1) : (at + 1) % stops.length
       event.preventDefault()
-      buttons[next]?.focus()
+      stops[next]?.focus()
     }
   }
   window.addEventListener('keydown', onkeydown)
