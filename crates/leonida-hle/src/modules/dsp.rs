@@ -344,7 +344,7 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.frames as usize == BLOCK_SIZE
         && let Some(last) = stream.last.replace(std::time::Instant::now())
     {
-        super::audiothreads::mixer_gap(last);
+        crate::sound_log::mixer_gap(last);
     }
     if !command.output.is_null() {
         if let Some(conv) = stream.convolution.as_mut()
@@ -353,7 +353,7 @@ pub extern "system" fn XDspSubmitCommand(
             let gains = command.gains;
             // SAFETY: mono 1024-sample convolution stream; the title provides
             // one `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            unsafe {
+            crate::sound_log::convolution(|| unsafe {
                 run_block(command.input, command.output, input_copy(), |input, output| {
                     if reverb_enabled() {
                         conv.process(input, output, gains.map(|g| g * reverb_scale()));
@@ -361,7 +361,7 @@ pub extern "system" fn XDspSubmitCommand(
                         dry_passthrough(input, output, gains);
                     }
                 });
-            }
+            });
         } else {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.

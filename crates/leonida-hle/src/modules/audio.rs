@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
+use crate::sound_log::{self, Wait};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
@@ -955,6 +956,8 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// When its input was used up ([`sound_log::xma_fed`]).
+    ended_at: Option<Instant>,
     trace: Trace,
 }
 
@@ -982,8 +985,8 @@ struct Taken {
     takes: u32,
     partial_takes: u32,
     /// When the mixer took the ring's last block, until one is written again
-    /// (`super::audiothreads::xma_gap`).
-    emptied: Option<Instant>,
+    /// ([`sound_log::xma_gap`]).
+    emptied: Option<sound_log::Emptied>,
 }
 
 /// The mixer's read command must not wait for decoding: it only takes
@@ -1190,9 +1193,9 @@ impl Xma {
             return;
         };
         let slot = &self.slots[index as usize];
-        let mut voice = lock(&slot.voice);
+        let mut voice = sound_log::lock(&slot.voice, Wait::Voice);
         let words = {
-            let mut ring = lock(&slot.ring);
+            let mut ring = sound_log::lock(&slot.ring, Wait::Ring);
             context.set_field(2, 26, 6, 0);
             *ring = Taken::default();
             context.snapshot(&ring)
@@ -1219,6 +1222,7 @@ impl Xma {
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            ended_at: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1239,8 +1243,8 @@ impl Xma {
         };
         let slot = &self.slots[index as usize];
         let (voice, taken, words) = {
-            let mut voice = lock(&slot.voice);
-            let ring = lock(&slot.ring);
+            let mut voice = sound_log::lock(&slot.voice, Wait::Voice);
+            let ring = sound_log::lock(&slot.ring, Wait::Ring);
             slot.state.store(SLOT_INACTIVE, Ordering::Release);
             (voice.take(), *ring, context.snapshot(&ring))
         };
@@ -1280,7 +1284,7 @@ impl Xma {
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
         let slot = &self.slots[index as usize];
-        let mut taken = lock(&slot.ring);
+        let mut taken = sound_log::lock(&slot.ring, Wait::Ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
@@ -1299,7 +1303,7 @@ impl Xma {
             // whose input has ended runs out so too.)
             let empty = read == context.field(0, 27, 5) % size && context.field(1, 31, 1) != 0;
             if empty && context.field(0, 20, 2) != 0 {
-                taken.emptied.get_or_insert_with(Instant::now);
+                taken.emptied.get_or_insert_with(sound_log::Emptied::now);
             }
         }
         taken.blocks += blocks as usize;
@@ -1509,7 +1513,7 @@ fn put_block(out: &HeapSlice, voice: &mut Voice, channels: usize) {
 /// freed room, so using the snapshot here could lose that update.
 fn publish(context: Context, size: u32, write: u32, taken: &mut Taken) {
     if let Some(emptied) = taken.emptied.take() {
-        super::audiothreads::xma_gap(emptied);
+        sound_log::xma_gap(emptied);
     }
     context.set_field(0, 27, 5, write);
     // Keep our read-offset wrap fix too: an out-of-range read block must
@@ -1531,6 +1535,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             return false;
         }
         voice.ended = false;
+        if let Some(ended) = voice.ended_at.take() {
+            sound_log::xma_fed(ended);
+        }
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -1551,6 +1558,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
+            voice.ended_at = Some(Instant::now());
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -1934,7 +1942,7 @@ static ACP_METHODS: AcpMethods = AcpMethods {
 fn state(this: *mut Acp) -> MutexGuard<'static, State> {
     // SAFETY: title code calls methods on the object `AcpHalCreate` made,
     // which lives until `release`.
-    lock(unsafe { &(*this).state })
+    sound_log::lock(unsafe { &(*this).state }, Wait::Coprocessor)
 }
 
 extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRESULT {
@@ -1988,7 +1996,7 @@ fn wait_for_frame_copies(notification: u32, limit: std::time::Duration) -> bool 
     let mut waited = false;
     loop {
         let over = {
-            let heap = lock(&HEAP);
+            let heap = sound_log::lock(&HEAP, Wait::Heap);
             heap.slice(notification, size_of::<u32>())
                 .is_some_and(|word| heap.overlaps_input(word.ptr as usize, word.len))
         };
@@ -2019,7 +2027,7 @@ fn write_notification_with(notification: u32, checked: bool) -> bool {
     if notification == 0 || !notification.is_multiple_of(4) {
         return false;
     }
-    let heap = lock(&HEAP);
+    let heap = sound_log::lock(&HEAP, Wait::Heap);
     let Some(word) = heap.slice(notification, size_of::<u32>()) else {
         return false;
     };
@@ -2469,6 +2477,7 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            ended_at: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2957,6 +2966,7 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: false,
+            ended_at: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -3116,6 +3126,7 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: false,
+            ended_at: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -3281,6 +3292,7 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            ended_at: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -3346,6 +3358,7 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            ended_at: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

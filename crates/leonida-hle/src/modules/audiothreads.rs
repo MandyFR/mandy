@@ -1,5 +1,5 @@
-//! The threads that make the sound: how the host runs them, and how often
-//! the sound had a hole.
+//! The threads that make the sound: how the host runs them. How often they
+//! were late is `crate::sound_log`'s to say.
 //!
 //! The console decodes and convolves on coprocessors. Here XMA is decoded on
 //! a thread of ours, and Opus and the convolutions run inside the title's own
@@ -21,14 +21,10 @@
 //!   run at time-critical, join the "Pro Audio" class. On a small processor it
 //!   can take the time of threads the sound waits for.
 //!
-//! **Holes.** [`xma_gap`] and [`mixer_gap`] count them, in every build: one
-//! INFO line, `audio: holes in the sound so far`, at the first and then each
-//! power of two. Source: `docs/credits.md`.
+//! Source: `docs/credits.md`.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
 
 macro_rules! switch {
     ($fn:ident, $read:ident, $name:literal, $what:literal) => {
@@ -107,16 +103,28 @@ pub(crate) fn decoder_thread() {
     }
 }
 
+thread_local! {
+    static SEEN: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Called by a title thread at each block it has decoded or convolved: the
 /// first time, what the switches ask for it.
 #[inline]
 pub(crate) fn title_thread(what: &'static str) {
-    thread_local! {
-        static SEEN: Cell<bool> = const { Cell::new(false) };
-    }
     if !SEEN.replace(true) {
         title_thread_once(what);
     }
+}
+
+/// Whether the calling thread is one of the title's that make sound.
+#[inline]
+pub(crate) fn makes_sound() -> bool {
+    SEEN.get()
+}
+
+#[cfg(test)]
+pub(crate) fn make_sound_here() {
+    SEEN.set(true);
 }
 
 #[cold]
@@ -124,89 +132,22 @@ fn title_thread_once(what: &'static str) {
     #[cfg(windows)]
     {
         const TIME_CRITICAL: i32 = windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
-        // Asked for by the title and held at normal: given now if the switch
+        // Asked for by the title and held down: given now if the switch
         // says so, and said either way.
         let held = super::kernel::audio_priority(title_priority());
         let full_speed = high_qos() && keep_full_speed();
         let priority = priority();
         let pro_audio = mmcss() && priority == TIME_CRITICAL && join_pro_audio();
         tracing::info!(what, priority, held_at_normal = ?held, full_speed, pro_audio, "audio: a title thread that makes sound");
+        crate::sound_log::start();
     }
     #[cfg(not(windows))]
     let _ = what;
 }
 
-/// The shortest hole that counts: the title mixes a block of 5.3 ms every
-/// 5.3 ms, so a ring empty for two of them was asked and had nothing.
-const XMA_HOLE: Duration = Duration::from_millis(11);
-/// A convolution's blocks are 21.3 ms of sound: two in a row later than this
-/// left the output without one.
-const MIXER_HOLE: Duration = Duration::from_millis(43);
-/// A longer wait is a voice or a mixer that stood, not a hole.
-const STOOD: Duration = Duration::from_secs(1);
-
-/// Holes and the longest, in microseconds: of XMA voices, of the mixer.
-static XMA: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static MIXER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-fn is_hole(waited: Duration, least: Duration) -> bool {
-    (least..STOOD).contains(&waited)
-}
-
-fn hole(of: &[AtomicU64; 2], waited: Duration) {
-    let n = of[0].fetch_add(1, Relaxed) + 1;
-    of[1].fetch_max(waited.as_micros() as u64, Relaxed);
-    if n.is_power_of_two() {
-        let ms = |of: &[AtomicU64; 2]| of[1].load(Relaxed) as f64 / 1000.0;
-        tracing::info!(
-            xma_voices = XMA[0].load(Relaxed),
-            xma_longest_ms = ms(&XMA),
-            mixer_late = MIXER[0].load(Relaxed),
-            mixer_longest_ms = ms(&MIXER),
-            "audio: holes in the sound so far"
-        );
-    }
-}
-
-/// An XMA voice's ring, read empty at `emptied`, has a block again.
-pub(crate) fn xma_gap(emptied: Instant) {
-    let waited = emptied.elapsed();
-    if is_hole(waited, XMA_HOLE) {
-        hole(&XMA, waited);
-    }
-}
-
-/// A convolution stream's block comes, the one before it at `last`.
-pub(crate) fn mixer_gap(last: Instant) {
-    let waited = last.elapsed();
-    if is_hole(waited, MIXER_HOLE) {
-        hole(&MIXER, waited);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_hole_is_longer_than_two_blocks_and_shorter_than_a_stand() {
-        let ms = Duration::from_millis;
-        assert!(!is_hole(ms(10), XMA_HOLE));
-        assert!(is_hole(ms(11), XMA_HOLE));
-        assert!(!is_hole(ms(42), MIXER_HOLE));
-        assert!(is_hole(ms(90), MIXER_HOLE));
-        assert!(!is_hole(STOOD, XMA_HOLE));
-        assert!(!is_hole(ms(5000), MIXER_HOLE));
-    }
-
-    #[test]
-    fn holes_are_counted_with_the_longest() {
-        let of = [const { AtomicU64::new(0) }; 2];
-        hole(&of, Duration::from_millis(20));
-        hole(&of, Duration::from_millis(90));
-        hole(&of, Duration::from_millis(30));
-        assert_eq!(of.each_ref().map(|v| v.load(Relaxed)), [3, 90_000]);
-    }
 
     #[cfg(windows)]
     #[test]

@@ -219,6 +219,8 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     if let Err(e) = unsafe { leonida_loader::callhook::hook_entry(base + f.rva, &f.entry, audio_output_mode) } {
         tracing::warn!("hook: audio output mode not watched: {e}");
     }
+    // SAFETY: as above, with the mix's own entry.
+    unsafe { leonida_hle::sound_log::watch_mix(base, &p.mix) };
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; a read of its code.
     if unsafe { p.tail_code.read(base + p.tail) }.is_none() {
