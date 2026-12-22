@@ -137,11 +137,18 @@ pub struct Painter {
     /// The picture as it was after so many of that list's commands: a dash whose figures alone change is not painted
     /// again from its shadow up. With the work it took ([`Mask::spent`]).
     kept: Option<(usize, Vec<u8>, u64)>,
+    /// The paintings in a row that could have used a later one, and the fewest commands any of them had in common with
+    /// the one before it.
+    later: (u32, usize),
     /// The real picture's width and height: nothing is painted past them.
     within: (i32, i32),
     /// [`Painted::squeeze`] of what it paints.
     squeeze: (u32, u32),
 }
+
+/// The paintings in a row that have to start alike further than the picture kept before a later one takes its place: a
+/// list whose changes start now here, now a little further, would else lose it every other frame.
+const LATER: u32 = 16;
 
 /// A painted list: its top-left corner on the picture, its size, and its pixels as the renderer lays them over the
 /// frame (RGBA, straight colours, rows from the top).
@@ -224,6 +231,7 @@ impl Painter {
             last: Vec::new(),
             place: None,
             kept: None,
+            later: (0, usize::MAX),
             within: (MAX_W, MAX_H),
             squeeze: WHOLE,
         }
@@ -311,9 +319,23 @@ impl Painter {
                 (Canvas::new(w, h), 0, 0)
             }
         };
+        // Where the picture is kept for the next lists: at once when none is, else further once it has been of use.
+        self.later = if self.kept.is_some() && same > start {
+            (self.later.0 + 1, self.later.1.min(same))
+        } else {
+            (0, usize::MAX)
+        };
+        let keep = match self.later {
+            _ if self.kept.is_none() => same,
+            (LATER.., least) => {
+                self.later = (0, usize::MAX);
+                least
+            }
+            _ => 0,
+        };
         self.mask.spent = spent;
         for (i, (cmd, at)) in cmds.iter().zip(&boxes).enumerate().skip(start) {
-            if i == same && i > start {
+            if i == keep && i > start {
                 self.kept = Some((i, canvas.px.clone(), self.mask.spent));
             }
             let Some((a, b, c, d, line)) = *at else { continue };
@@ -629,6 +651,36 @@ mod tests {
             let fresh = Painter::new(Box::new(Dots)).paint(&cmds, scale).unwrap();
             assert!(kept.pixels == fresh.pixels, "{scale}");
         }
+    }
+
+    #[test]
+    fn a_list_whose_changes_start_here_and_there_keeps_the_same_start() {
+        // Its first eight commands stay, then one that changes every other time, then one that always does: as the
+        // speedometer's first lines, whose colours turn by less than a step.
+        let list = |i: u32| {
+            let mut all = vec![rect(0.0, 0.0, 200.0, 100.0); 8];
+            all.push(rect(0.0, 0.0, 10.0 + (i / 2) as f32, 5.0));
+            all.push(rect(0.0, 10.0, 10.0 + i as f32, 5.0));
+            all
+        };
+        let mut painter = Painter::new(Box::new(Dots));
+        let kept = |p: &Painter| p.kept.as_ref().map(|(n, ..)| *n);
+        let mut lost = 0;
+        for i in 0..40 {
+            let before = kept(&painter);
+            let p = painter.paint(&list(i), 1.0).unwrap();
+            assert!(p.pixels == Painter::new(Box::new(Dots)).paint(&list(i), 1.0).unwrap().pixels, "{i}");
+            lost += u32::from(before.is_some_and(|n| kept(&painter).is_none_or(|now| now < n)));
+        }
+        assert_eq!((lost, kept(&painter)), (1, Some(8)));
+        // The one before the last stays from now on: after a while, not at once, it is kept too.
+        for i in 0..=LATER {
+            assert!(i > LATER / 2 || kept(&painter) == Some(8), "{i}");
+            let mut same = list(39 + i);
+            same[8] = rect(0.0, 0.0, 29.0, 5.0);
+            painter.paint(&same, 1.0).unwrap();
+        }
+        assert_eq!(kept(&painter), Some(9));
     }
 
     #[test]
