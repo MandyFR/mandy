@@ -56087,6 +56087,18 @@ fn clear_guest_interior_pins(base: u64, _rvas: &RvaTable) {
     }
 }
 
+/// Leonida: the object `ped` holds as a weapon.
+fn held_weapon_object(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
+    if rvas.fn_get_ped_held_weapon_obj == 0 {
+        return None;
+    }
+    let ped = get_entity_script_handle(base, rvas, ped)?;
+    // SAFETY: the title's own function, called on its thread as `weapon_muzzle_world_pos` does.
+    let held_by: extern "system" fn(*const trainer::ScriptHandle) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_held_weapon_obj) as usize) };
+    Some(held_by(&ped)).filter(|&object| object > 0x10000)
+}
+
 /// Enumerates up to 32 `POPTYPE_MISSION` `CObject` props (`ent_type == 4` live in `object_pool`,
 /// excluding doors where `get_door_comp(ent_id) != 0` and attached weapons) within 80 m of anchors.
 fn enumerate_mission_script_objects(
@@ -56189,26 +56201,10 @@ fn enumerate_mission_script_objects(
                     return true;
                 }
             }
-            if rvas.fn_resolve_slot_weapon_obj != 0
-                && rvas.fn_get_ped_weapon_mgr != 0
-                && let Some(peid) = trainer::safe_read::<u32>((near_p + rvas.ped_entity_id) as usize)
-                && peid != 0
-            {
-                let get_wm: extern "system" fn(u32) -> u64 =
-                    unsafe { std::mem::transmute((base + rvas.fn_get_ped_weapon_mgr) as usize) };
-                let wm = get_wm(peid);
-                if wm > 0x10000 {
-                    let res_obj: extern "system" fn(u64, u32) -> u64 = unsafe {
-                        std::mem::transmute((base + rvas.fn_resolve_slot_weapon_obj) as usize)
-                    };
-                    for slot in 0u32..4 {
-                        if res_obj(wm, slot) == ent {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
+            // Leonida: the title's look-up by slot takes a slot and the entity that owns it. It was given a number from 0
+            // to 3 for the owner, and read that character's id at 0x9c (an access violation). What they hold is asked for
+            // instead; what they carry on them goes along with them, which the test above sees.
+            held_weapon_object(base, rvas, near_p) == Some(ent)
         });
         if is_attached_to_ped {
             continue;
@@ -57551,12 +57547,12 @@ include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
-include!("../leonida_shots.rs");
-include!("../leonida_boarding.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
+include!("../leonida_shots.rs");
+include!("../leonida_boarding.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
