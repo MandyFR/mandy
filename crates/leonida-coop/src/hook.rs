@@ -43374,6 +43374,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         && hpos[1].is_finite()
         && hpos[2].is_finite()
         && hpos[0].hypot(hpos[1]) > 10.0
+        // Leonida: on the ground under a host who flies.
+        && let Some(hpos) = down_beside(base, rvas, hpos)
     {
         apply_teleport_safe_ex(base, rvas, hpos, false, true);
         push_coop_toast(
