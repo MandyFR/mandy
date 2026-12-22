@@ -1470,6 +1470,17 @@ impl RecordSets {
     }
 }
 
+/// The render side's water pass and the turn of the two lists it adds to
+/// (`apps/leonida` `water_order.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WaterOrder {
+    /// The one call of the water pass.
+    pub pass: CallSite,
+    /// Turns the lists of what stirs the water over, once a frame, on a job
+    /// worker: a function of the lists' address.
+    pub turn: Function,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1515,6 +1526,7 @@ pub struct Hooks {
     pub pool_take: Option<PoolTake>,
     pub child_guard: Option<ChildGuard>,
     pub record_sets: Option<RecordSets>,
+    pub water_order: Option<WaterOrder>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -2011,6 +2023,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         drop_record: Function { rva: 0x4E4_E790, entry: Code::new(36, 0x71b3_6451_034a_dd64), rip_relative: &[] },
         close_gaps: Function { rva: 0x529_6600, entry: Code::new(48, 0x3c18_5f2e_a2e7_da21), rip_relative: &[] },
         capacity_store: Function { rva: 0x4DA_2EAC, entry: Code::new(9, 0x6fd6_9534_947c_3379), rip_relative: &[] },
+    }),
+    water_order: Some(WaterOrder {
+        pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
+        // push rsi, rdi; sub rsp, 28h.
+        turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
     }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
@@ -2640,7 +2657,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 201);
+        assert_eq!(all.len(), 203);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
