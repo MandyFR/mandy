@@ -41,6 +41,15 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 
+/// How fast the world goes, a float: 1, and 0.1 while the arrow down is held in a vehicle, the world blurred behind
+/// the camera's choices and the landmarks (seen three times out of three, cpt14, 23/12/2026).
+const TIME_SCALE: usize = 0x06df_5b80;
+/// The scene being played (0: none), and whether its camera is the one on the screen (a byte).
+const CUTSCENE: usize = 0x0800_2edc;
+const CUTSCENE_CAMERA: usize = 0x0801_29dc;
+/// How the screen's fade stands: 2 out (black), 3 going out, 4 in, 5 coming in.
+const SCREEN_FADE: usize = 0x098c_1444;
+
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
@@ -383,21 +392,34 @@ pub fn is_world_covered() -> bool {
     }
 }
 
-/// Whether anything of the title's own that is read or chosen from is over the
-/// world: what [`is_world_covered`] says, a shop's menu, the weapon and radio
-/// wheel. A picture a mod keeps on the screen (a speedometer) is out of place then.
+/// Whether the player is not playing, from how fast the world goes ([`TIME_SCALE`]; the F4 menu's slowest is 0.25),
+/// the scene being played, whether its camera is on the screen, and the fade.
+fn is_not_played(speed: f32, scene: u32, scene_camera: u8, fade: u32) -> bool {
+    speed < 0.11 || scene != 0 && scene_camera != 0 || matches!(fade, 2 | 3 | 5)
+}
+
+/// Whether the player has something else than the world to look at or cannot play: what [`is_world_covered`] says,
+/// a shop's menu, the weapon and radio wheel, the blurred screen of the camera's choices, a cutscene, a black screen.
+/// A picture a mod keeps on the screen (a speedometer) is out of place then.
 pub fn is_menu_shown() -> bool {
     let base = KNOWN.load(Ordering::Acquire);
-    // SAFETY: as in [`is_world_covered`]; the table is checked by `hud_table`.
-    is_world_covered()
-        || base != 0
-            && unsafe {
-                hud_table(base).is_some_and(|(entries, count)| {
-                    [HUD_SHOP_MENU, HUD_QUICK_SELECT]
-                        .into_iter()
-                        .any(|menu| hud_comp_visible(base, entries, count, menu))
-                })
-            }
+    if is_world_covered() {
+        return true;
+    }
+    // SAFETY: as in [`is_world_covered`]: values of the known build's `.data`; the table is checked by `hud_table`.
+    base != 0
+        && unsafe {
+            is_not_played(
+                *((base + TIME_SCALE) as *const f32),
+                *((base + CUTSCENE) as *const u32),
+                *((base + CUTSCENE_CAMERA) as *const u8),
+                *((base + SCREEN_FADE) as *const u32),
+            ) || hud_table(base).is_some_and(|(entries, count)| {
+                [HUD_SHOP_MENU, HUD_QUICK_SELECT]
+                    .into_iter()
+                    .any(|menu| hud_comp_visible(base, entries, count, menu))
+            })
+        }
 }
 
 /// Whether the title shows a shop's menu (`shop_menu`). Always false without
@@ -466,6 +488,18 @@ mod tests {
     use super::{
         HUD_PAUSE_MENU, HUD_SHOP_MENU, HUD_STD_STATE_VFN, hud_comp_visible, parse_direct_camera,
     };
+
+    #[test]
+    fn the_player_plays_at_any_speed_but_the_blurred_screens() {
+        use super::is_not_played;
+        for speed in [1.0, 0.75, 0.5, 0.25] {
+            assert!(!is_not_played(speed, 0, 0, 4), "{speed}");
+        }
+        assert!(is_not_played(f32::from_bits(0x3dcc_cccd), 0, 0, 4), "the camera's choices");
+        assert!(is_not_played(1.0, 3, 1, 4), "a cutscene");
+        assert!(!is_not_played(1.0, 3, 0, 4) && !is_not_played(1.0, 0, 1, 4), "a scene seen while playing");
+        assert!([2, 3, 5].iter().all(|fade| is_not_played(1.0, 0, 0, *fade)), "a black screen");
+    }
 
     #[test]
     fn a_hud_component_is_found_by_its_hash_and_its_visible_bits() {

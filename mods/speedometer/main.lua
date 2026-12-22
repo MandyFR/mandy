@@ -5,7 +5,7 @@
 -- are ViceHook's, 0x000NULL/vicehook, MIT); on an exe without it, estimated from the speed with a six-speed gearbox.
 -- The engine light: on while the engine turns (its own speed above 200 rpm). Telltales: the indicators (blinking
 -- arrows) and the headlights, read from the vehicle's lights component (VEHICLE_DASH and LIGHTS_DUMP).
--- Gone while the title shows a menu of its own (leonida.title_menu).
+-- There only while the player plays: gone in the menus, the cutscenes, a black screen (leonida.title_menu).
 --   F4, Vehicles, Speedometer: on / off (off at the start), its style, km/h or mph, where it sits, its size.
 --
 -- Natives by their hashes: GTA VI NativeDB from ScriptHook VI by modpapi (CC BY 4.0), build 1.0.2.1.
