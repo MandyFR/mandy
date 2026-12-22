@@ -2875,7 +2875,11 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
+    map.set_u32(c"DLSSG.MvecDilated", u32::from(vectors_dilated()));
+    if let Some(metres) = separation_metres() {
+        // (Unset, NGX keeps its own, as before.)
+        map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", object_separation(Some(metres), view.near));
+    }
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
@@ -2891,6 +2895,75 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// `LEONIDA_FG_SEPARATION`: how far apart in depth, in metres, two pixels
+/// side by side are for DLSS-G to take them for two objects, not one surface.
+/// None: DLSS-G's own ([`SEPARATION`]).
+fn separation_metres() -> Option<f32> {
+    static METRES: OnceLock<Option<f32>> = OnceLock::new();
+    *METRES.get_or_init(|| {
+        let value = std::env::var("LEONIDA_FG_SEPARATION").ok()?;
+        let metres = separation_from(&value);
+        match metres {
+            Some(metres) => tracing::info!(metres, "frame generation: depth between two objects given to DLSS-G (LEONIDA_FG_SEPARATION)"),
+            None if value.trim().is_empty() => {}
+            None => tracing::warn!("LEONIDA_FG_SEPARATION: {value:?} is not a distance from 0.05 to 100 metres; DLSS-G keeps its own"),
+        }
+        metres
+    })
+}
+
+fn separation_from(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|metres| (0.05..=100.0).contains(metres))
+}
+
+/// DLSS-G's default `minRelativeLinearDepthObjectSeparation`, in its unit: the
+/// inverse of the depth value (of one less it, not inverted), which is the
+/// distance over the near plane's. At the title's near plane on foot, 0.15 m,
+/// it is 6 m: a character and what is less than 6 m behind are one surface.
+const SEPARATION: f32 = 40.0;
+
+/// `metres` in that unit for a camera whose near plane is at `near`.
+fn object_separation(metres: Option<f32>, near: f32) -> f32 {
+    match metres {
+        Some(metres) if near.is_finite() && near > 0.0 => metres / near,
+        _ => SEPARATION,
+    }
+}
+
+/// `LEONIDA_FG_DILATED=1`: DLSS-G is told the motion vectors are dilated
+/// already, so it does not widen the nearer object's vectors by a pixel of
+/// the render size itself. The title's are not (its G-buffer's own, as given
+/// to DLSS), so off is right by the guide; for comparing the outline of a
+/// moving character.
+fn vectors_dilated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_FG_DILATED");
+        if on {
+            tracing::info!("frame generation: DLSS-G is told the motion vectors are dilated already (LEONIDA_FG_DILATED)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn object_separation_is_in_metres_and_dlss_gs_own_unless_asked() {
+    assert_eq!(object_separation(None, 0.15), 40.0);
+    // DLSS-G's own is 6 m on foot.
+    assert!((object_separation(Some(6.0), 0.15) - 40.0).abs() < 1e-3);
+    assert!((object_separation(Some(0.6), 0.15) - 4.0).abs() < 1e-3);
+    // The same distance whatever the near plane.
+    assert!((object_separation(Some(0.6), 0.3) - 2.0).abs() < 1e-3);
+    for near in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(object_separation(Some(1.0), near), 40.0);
+    }
+    assert_eq!(separation_from(" 0.8 "), Some(0.8));
+    for refused in ["", "0", "-1", "101", "NaN", "inf", "near"] {
+        assert_eq!(separation_from(refused), None, "{refused:?}");
+    }
 }
 
 /// Why a generation failed where NGX's evaluation returned the failure
@@ -4491,9 +4564,9 @@ impl ForStreamline {
             motion_vectors_3d: abi::FALSE,
             reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
+            motion_vectors_dilated: abi::boolean(vectors_dilated()),
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
+            min_relative_linear_depth_object_separation: object_separation(separation_metres(), camera.near),
         }
     }
 }
