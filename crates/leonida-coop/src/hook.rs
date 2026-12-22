@@ -12372,6 +12372,7 @@ fn warp_any_ped_into_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, sea
         || veh < 0x10000
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        || !ped_can_be_seated(base, rvas, ped, veh)
     {
         return false;
     }
@@ -17676,7 +17677,7 @@ fn read_ped_vehicle_ptr(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
 /// `veh` via native `fn_set_ped_into_vehicle_direct(ped, veh, find_any_pass=1, 0)`.
 /// Automatically skips the driver seat, skips occupied/unusable seats, and safely no-ops on full or 1-seat vehicles!
 fn seat_ped_in_any_passenger_seat(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
-    if ped <= 0x10000 || veh <= 0x10000 || rvas.fn_set_ped_into_vehicle_direct == 0 {
+    if ped <= 0x10000 || veh <= 0x10000 || rvas.fn_set_ped_into_vehicle_direct == 0 || !ped_can_be_seated(base, rvas, ped, veh) {
         return false;
     }
     let set_in: extern "system" fn(u64, u64, u8, i32) =
@@ -57285,6 +57286,7 @@ fn invalidate_lock_cash_snapshot() {
 
 include!("../leonida_tick.rs");
 include!("../leonida_updates.rs");
+include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");

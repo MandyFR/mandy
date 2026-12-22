@@ -1704,6 +1704,7 @@
   "cam_update_callsite": "0xa81960",
   "stat_perm_cardio": "0x151fa137",
   "loco_eval_ctx_callsite": "0x889331",
-  "update_entity_now": "0x5ba6e30"
+  "update_entity_now": "0x5ba6e30",
+  "seating_component_of": "0x4e29d40"
  }
 }
