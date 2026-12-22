@@ -122,6 +122,8 @@ static LONG_PASSES: Tally = Tally::NEW;
 static LONGEST_PARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static LATE_WAKES: Tally = Tally::NEW;
 static OPUS: Tally = Tally::NEW;
+/// Packets decoded on threads of ours, each from the title's call to its result.
+static OPUS_BESIDE: Tally = Tally::NEW;
 static CONVOLUTION: Tally = Tally::NEW;
 static LOCKS: [Tally; WAITS.len()] = [const { Tally::NEW }; WAITS.len()];
 static BUFFERS: AtomicU64 = AtomicU64::new(0);
@@ -186,6 +188,13 @@ fn timed<T>(tally: &Tally, of: usize, work: impl FnOnce() -> T) -> T {
 /// Decodes Opus in a title thread's own call.
 pub(crate) fn opus<T>(work: impl FnOnce() -> T) -> T {
     timed(&OPUS, OPUS_PART, work)
+}
+
+/// A command given to the Opus decoder's threads at `sent` is done.
+pub(crate) fn opus_beside(sent: Instant) {
+    if on() {
+        OPUS_BESIDE.add(sent.elapsed());
+    }
 }
 
 /// Runs a convolution in a title thread's own call.
@@ -714,6 +723,7 @@ fn say_minute(seconds: f64) {
     let (opus, convolution, short, late) = (OPUS.take(), CONVOLUTION.take(), XMA_SHORT.take(), CONVOLUTIONS_LATE.take());
     let (without, filled) = (XMA_WITHOUT.take(), XMA_FILLED.swap(0, Relaxed));
     let (xma_starved, opus_starved) = (XMA_STARVED.take(), OPUS_STARVED.take());
+    let beside = OPUS_BESIDE.take();
     let locks: Vec<String> = LOCKS
         .iter()
         .zip(WAITS)
@@ -730,7 +740,8 @@ fn say_minute(seconds: f64) {
         "audio: the last {seconds:.0} s: output buffers {buffers}, missed {missed}, refused {refused}, the longest time \
          between two {:.1} ms; mixer passes {} ({:.1} ms a second), over a block's 5.3 ms {} (the longest {:.1} ms: Opus \
          {:.1}, convolution {:.1}, our locks {:.1}, the rest {rest:.1}), woken 2 ms late or more {} (the longest {:.1}); \
-         on its threads a second, Opus {:.1} ms, convolution {:.1} ms; waits for our locks: {}; convolution blocks late \
+         on its threads a second, Opus {:.1} ms, convolution {:.1} ms; Opus packets beside them {} (the longest from the \
+         title's call to its result {:.1} ms); waits for our locks: {}; convolution blocks late \
          {} (the longest {:.1} ms); XMA rings read empty {filled}, \
          of which the mixer made a block without {} (the longest {:.1} ms), empty for 5.3 ms or more {} (the longest \
          {:.1} ms); input the title gave late: XMA voices {} (the longest {:.1} ms), Opus streams {} (the longest {:.1} ms) (LEONIDA_SOUND_LOG)",
@@ -746,6 +757,8 @@ fn say_minute(seconds: f64) {
         wakes.longest_ms,
         opus.ms / seconds,
         convolution.ms / seconds,
+        beside.n,
+        beside.longest_ms,
         if locks.is_empty() { "none".to_owned() } else { locks.join(", ") },
         late.n,
         late.longest_ms,
