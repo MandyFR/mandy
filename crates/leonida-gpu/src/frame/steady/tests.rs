@@ -244,6 +244,23 @@ fn a_hold_adds_to_the_part_of_the_wait_that_is_the_clocks() {
     let mut p = plan(us(5_333), us(8_333), 0, 0, us(30_000)).unwrap();
     p.hold(us(20_000), us(30_000));
     assert_eq!((p.planned, p.extra), (us(20_000), us(17_000)));
+    for (blocked, late, native) in [(20_500, 500, 3_000), (19_400, 400, 2_000), (16_000, 0, 0)] {
+        assert_eq!(p.cap_wait(us(blocked), us(late)), us(native));
+    }
+}
+
+#[test]
+fn a_hold_does_not_count_as_a_wait_for_the_cap() {
+    let mut missed = plan(ms(29), ms(10), 0, 0, ms(12)).unwrap();
+    assert_eq!((missed.hr, missed.planned), (S_OK, Duration::ZERO));
+    missed.hold(ms(4), ms(12));
+    assert_eq!(missed.planned, ms(4));
+    assert_eq!(missed.cap_wait(ms(5), ms(1)), Duration::ZERO);
+    let mut early = plan(ms(7), ms(10), 0, 0, ms(12)).unwrap();
+    assert_eq!(early.cap_wait(ms(4), ms(1)), ms(4));
+    early.hold(ms(8), ms(12));
+    // One millisecond of preemption leaves two of the original three.
+    assert_eq!(early.cap_wait(ms(8), ms(1)), ms(2));
 }
 
 #[test]

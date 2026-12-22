@@ -222,7 +222,8 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
+    let woken_late = crate::subrender::recording_threads(&hash, image.base());
+    leonida_gpu::frame::say_steady(woken_late);
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
     crate::draw_records::install(&hash, image.base());

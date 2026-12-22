@@ -17,7 +17,8 @@
 //!   deadline and a spin over the rest;
 //! - Reflex: the frame's submission ends before the wait
 //!   ([`crate::reflex::submit_end_before_pace`]), so the driver does not take
-//!   a hold for the title's work.
+//!   a hold for the title's work; and of a held wait only the clock's own part
+//!   says that a cap limits the frame rate ([`Plan::cap_wait`]).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -135,6 +136,18 @@ impl Plan {
             self.target = target;
             self.planned += extra;
             self.extra += extra;
+        }
+    }
+
+    /// The part of the wait that is the clock's own, of `blocked` in all that
+    /// ended `late`. Of a wait made longer it is what went by before the
+    /// clock's own deadline: the thread can have come to it late, and a late
+    /// end is the hold's.
+    fn cap_wait(&self, blocked: Duration, late: Duration) -> Duration {
+        if self.extra.is_zero() {
+            blocked
+        } else {
+            blocked.saturating_sub(late).saturating_sub(self.extra)
         }
     }
 }
@@ -263,14 +276,14 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
     } else {
         crate::framewaits::Call::EventWait
     });
-    let mut blocked = Duration::ZERO;
+    let (mut blocked, mut late) = (Duration::ZERO, Duration::ZERO);
     if !plan.planned.is_zero() {
         match start.checked_add(plan.target) {
             Some(deadline) => {
                 if kind != ORIGIN && !plan.poll {
                     crate::reflex::submit_end_before_pace();
                 }
-                (blocked, _) = wait_for_deadline(deadline);
+                (blocked, late) = wait_for_deadline(deadline);
             }
             None => plan.hr = TIMEOUT,
         }
@@ -284,6 +297,7 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
         complete(timer, index, generation, &plan, now);
     }
     crate::framewaits::slept(blocked.as_micros() as u64);
+    crate::reflex_cpu::waited_for_tick(plan.cap_wait(blocked, late).as_micros() as u64);
     Waited {
         hr: plan.hr,
         tick: plan.tick,

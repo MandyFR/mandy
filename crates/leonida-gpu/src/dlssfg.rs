@@ -552,6 +552,12 @@ pub(crate) fn generator_effective() -> bool {
         || (asked() != 0 && crate::dlss::on() && (streamline_count() != 0 || wanted().1 != 0))
 }
 
+/// A generator of the layer's or Streamline's runs, or is asked for and can,
+/// also before the present that starts it.
+pub(crate) fn runs_or_is_wanted() -> bool {
+    running().is_some() || (asked() != 0 && (streamline_count() != 0 || wanted().1 != 0))
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))

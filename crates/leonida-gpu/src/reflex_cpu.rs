@@ -29,6 +29,18 @@
 //! (Streamline's or Intel's) needs the sleep for its own pacing, so it ends a
 //! stretch. Each new mode given to the driver ([`given`]) starts the reports
 //! and the verdict anew. A line a minute says what was done.
+//!
+//! With `LEONIDA_FRAME_PACER=steady` it comes along, and goes by all that the
+//! port it is from goes by ([`whole`]; `docs/credits.md`, GPL-3.0-or-later):
+//!
+//! - the waits of a frame ([`Load`]): the submitting thread's for the card, and
+//!   the frame clock's own. A frame its cap holds back is not limited by the
+//!   processor, so that wait keeps the sleep; what the pacer adds to it does
+//!   not count ([`crate::frame`]);
+//! - reports of markers that are not ours, an overlay's, which are told by
+//!   their numbers ([`gpu_busy_among`]);
+//! - any frame generation asked for, before its first picture, and at the next
+//!   tick instead of the next present ([`needs_sleep`]).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -124,6 +136,8 @@ const SHORT_STRETCH: u32 = 240;
 /// below the first a stretch may begin, from the second on it ends.
 const BUSY_PERCENT: [u64; 2] = [88, 96];
 const PRESENT_US: [u64; 2] = [2_000, 5_000];
+/// The same of a frame's waits for the card, and for the frame clock's tick.
+const WAIT_US: [u64; 2] = [500, 2_000];
 /// Between two lines of the log.
 const LINE_EVERY: Duration = Duration::from_secs(60);
 
@@ -131,11 +145,13 @@ fn parse_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
-/// `LEONIDA_REFLEX_CPU_BOUND`, read once.
+/// `LEONIDA_REFLEX_CPU_BOUND`, read once; where it says nothing, on with
+/// `LEONIDA_FRAME_PACER=steady`.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_enabled(std::env::var("LEONIDA_REFLEX_CPU_BOUND").ok().as_deref());
+        let asked = std::env::var("LEONIDA_REFLEX_CPU_BOUND").ok().filter(|v| !v.trim().is_empty());
+        let on = asked.map_or_else(crate::frame::steady_asked, |v| parse_enabled(Some(&v)));
         if on {
             tracing::info!(
                 "Reflex: low latency mode paused while the processor limits the frame rate (LEONIDA_REFLEX_CPU_BOUND=1)"
@@ -143,6 +159,51 @@ pub(crate) fn enabled() -> bool {
         }
         on
     })
+}
+
+/// Whether the verdict goes by all that comes with the steady frame pacer.
+pub(crate) fn whole() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && crate::frame::steady_asked())
+}
+
+/// What a presented frame waited for, in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Load {
+    /// The submitting thread, for the card.
+    pub card_us: u64,
+    /// Inside the swap chain's present, which blocks on a full queue.
+    pub present_us: u64,
+    /// The frame clock's waits for its own ticks, without a pacer's hold.
+    pub cap_us: u64,
+}
+
+/// The waits since the last present, counted with [`whole`] only.
+static CARD_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static CAP_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// A thread stood waiting for the card for `us` microseconds.
+pub(crate) fn waited_for_card(us: u64) {
+    CARD_WAIT_US.fetch_add(us, Relaxed);
+}
+
+/// The frame clock had the title wait for a tick for `us` microseconds.
+pub(crate) fn waited_for_tick(us: u64) {
+    if us != 0 && whole() {
+        CAP_WAIT_US.fetch_add(us, Relaxed);
+    }
+}
+
+/// The waits of the frame just presented in `present_us`.
+pub(crate) fn load(present_us: u64) -> Load {
+    Load { card_us: CARD_WAIT_US.swap(0, Relaxed), present_us, cap_us: CAP_WAIT_US.swap(0, Relaxed) }
+}
+
+/// Whether frame generation needs the driver's sleep for its own pacing.
+pub(crate) fn needs_sleep() -> bool {
+    crate::dlssfg::streamline_count() != 0
+        || crate::xefg::presents()
+        || (whole() && crate::dlssfg::runs_or_is_wanted())
 }
 
 /// Why there is no busy share. The card counts as busy then.
@@ -160,6 +221,9 @@ enum Unread {
     Disordered,
     /// A report without the card's times.
     Untimed,
+    /// Others' markers left too few reports of ours, or none with times that
+    /// can be told apart.
+    Foreign,
     /// The newest report this many numbers behind the present.
     Stale(u64),
     /// No newer report than at the reading before.
@@ -198,6 +262,64 @@ fn gpu_busy(reports: &[FrameReport], since: u64, presented: u64) -> Result<(u64,
     fresh((active * 100 / frame).min(100), last, presented)
 }
 
+/// [`gpu_busy`] where some of the reports may be of markers that are not ours:
+/// an overlay's, whose numbers are above `issued`, the last we gave a frame.
+/// Those of ours between `presented` and it are not looked at yet. With
+/// another's among them a report's time from frame to frame can begin at that
+/// one's end, so the time is taken from our reports' ends; and what the card
+/// ran for the other one is counted as busy, unless it is of a frame of ours.
+fn gpu_busy_among(reports: &[FrameReport], since: u64, presented: u64, issued: u64) -> Result<(u64, u64), Unread> {
+    let (mut own, mut others) = (Vec::with_capacity(reports.len()), Vec::new());
+    for r in reports {
+        if r.frame > issued {
+            others.push(r);
+        } else if r.frame > since && r.frame <= presented {
+            own.push(r);
+        }
+    }
+    let mixed = !others.is_empty();
+    if own.len() < WINDOW {
+        return Err(if mixed { Unread::Foreign } else { Unread::Few });
+    }
+    let has_times = |r: &FrameReport| r.gpu_start != 0 && r.gpu_end > r.gpu_start && r.gpu_active_us != 0;
+    let timed = |r: &FrameReport| has_times(r) && (mixed || r.gpu_frame_us != 0);
+    let mut from = own.len() - WINDOW;
+    let newest = &own[from..];
+    if newest.windows(2).any(|w| w[0].frame >= w[1].frame) {
+        return Err(Unread::Disordered);
+    }
+    if !newest.iter().all(|r| timed(r)) || (mixed && newest.windows(2).any(|w| w[0].gpu_end >= w[1].gpu_end)) {
+        return Err(if mixed { Unread::Foreign } else { Unread::Untimed });
+    }
+    // One more, for its end, where the time goes from end to end.
+    let most = SHARE_FRAMES + usize::from(mixed);
+    while from > 0 && own.len() - from < most {
+        let before = own[from - 1];
+        if before.frame >= own[from].frame || !timed(before) || (mixed && before.gpu_end >= own[from].gpu_end) {
+            break;
+        }
+        from -= 1;
+    }
+    let last = own[own.len() - 1];
+    let counted = &own[from + usize::from(mixed)..];
+    let span = if mixed {
+        last.gpu_end - own[from].gpu_end
+    } else {
+        counted.iter().map(|r| u64::from(r.gpu_frame_us)).sum()
+    };
+    let mut active: u64 = counted.iter().map(|r| u64::from(r.gpu_active_us)).sum();
+    for r in others {
+        if has_times(r)
+            && r.gpu_end > own[from].gpu_end
+            && r.gpu_end <= last.gpu_end
+            && counted.binary_search_by_key(&r.gpu_end, |ours| ours.gpu_end).is_err()
+        {
+            active += u64::from(r.gpu_active_us);
+        }
+    }
+    fresh((active * 100 / span).min(100), last.frame, presented)
+}
+
 /// The reading while it is not too far behind the frame presented.
 fn fresh(busy: u64, newest: u64, presented: u64) -> Result<(u64, u64), Unread> {
     let behind = presented.wrapping_sub(newest);
@@ -214,12 +336,16 @@ enum Keeps {
     GpuBusy = 2,
     /// The presents block.
     Present = 3,
+    /// The submitting thread waits for the card.
+    CardWait = 4,
+    /// The frame clock holds the frames to its cap, whatever the card does.
+    Cap = 5,
 }
 
 impl Keeps {
     /// Whether the card may be the limit (not only something else's need).
     const fn card(self) -> bool {
-        !matches!(self, Self::Held)
+        !matches!(self, Self::Held | Self::Cap)
     }
 }
 
@@ -260,21 +386,25 @@ impl Verdict {
     }
 
     /// What speaks for the sleep at this frame, at the level of the state. In
-    /// a stretch a busy card has to last ([`BUSY_FRAMES`]), a blocked present
-    /// has not.
-    fn keeps(&self, busy: Option<u64>, held: bool) -> Option<Keeps> {
+    /// a stretch a busy card alone has to last ([`BUSY_FRAMES`]), a wait has
+    /// not. The cap comes last: with a busy card too, the card is the reason.
+    fn keeps(&self, load: Load, busy: Option<u64>, held: bool) -> Option<Keeps> {
         let level = usize::from(self.stretch.is_some());
         if held {
             return Some(Keeps::Held);
         }
         let Some(busy) = busy else { return Some(Keeps::Unread) };
-        if busy >= BUSY_PERCENT[level] && (level == 0 || self.busy >= BUSY_FRAMES) {
-            Some(Keeps::GpuBusy)
-        } else if self.present_us() >= PRESENT_US[level] {
-            Some(Keeps::Present)
-        } else {
-            None
+        let waits = [
+            (load.card_us >= WAIT_US[level], Keeps::CardWait),
+            (self.present_us() >= PRESENT_US[level], Keeps::Present),
+            (load.cap_us >= WAIT_US[level], Keeps::Cap),
+        ]
+        .into_iter()
+        .find_map(|(over, why)| over.then_some(why));
+        if busy < BUSY_PERCENT[level] || (waits.is_none() && level == 1 && self.busy < BUSY_FRAMES) {
+            return waits;
         }
+        Some(Keeps::GpuBusy)
     }
 
     /// A frame with the sleep, and what spoke for it: `need` goes down again
@@ -291,13 +421,13 @@ impl Verdict {
         }
     }
 
-    /// A frame presented in `present_us`, with the card's busy share
+    /// A frame presented after the waits `load`, with the card's busy share
     /// (`None`: unknown). Whether a stretch began or ended with it.
-    fn frame(&mut self, present_us: u64, busy: Option<u64>, held: bool) -> Option<Change> {
-        self.presents[self.at] = present_us;
+    fn frame(&mut self, load: Load, busy: Option<u64>, held: bool) -> Option<Change> {
+        self.presents[self.at] = load.present_us;
         self.at = (self.at + 1) % WINDOW;
         self.busy = if busy.is_some_and(|b| b >= BUSY_PERCENT[1]) { self.busy.saturating_add(1) } else { 0 };
-        let keeps = self.keeps(busy, held);
+        let keeps = self.keeps(load, busy, held);
         let Some(frames) = self.stretch else {
             self.calm = if keeps.is_none() { self.calm + 1 } else { 0 };
             self.ease(keeps);
@@ -389,7 +519,7 @@ struct Watch {
     /// busy shares' sum, all readings, refused pauses.
     bound_frames: u64,
     stretches: u64,
-    kept: [u64; 4],
+    kept: [u64; 6],
     usable: u64,
     busy_sum: u64,
     readings: u64,
@@ -409,7 +539,7 @@ impl Watch {
             results: LatencyResults { version: 0, reports: [FrameReport::ZERO; REPORTS], reserved: [0; 32] },
             bound_frames: 0,
             stretches: 0,
-            kept: [0; 4],
+            kept: [0; 6],
             usable: 0,
             busy_sum: 0,
             readings: 0,
@@ -427,8 +557,14 @@ impl Watch {
         self.next = 0;
     }
 
-    /// Reads the reports through `read` every [`WINDOW`] frames.
-    fn read(&mut self, presented: u64, read: impl FnOnce(&mut LatencyResults) -> Option<i32>) {
+    /// Reads the reports through `read` every [`WINDOW`] frames; `issued`: the
+    /// last number we gave a frame, where others' markers are told by it.
+    fn read(
+        &mut self,
+        presented: u64,
+        issued: Option<u64>,
+        read: impl FnOnce(&mut LatencyResults) -> Option<i32>,
+    ) {
         let due = self.next == 0;
         self.next = if due { WINDOW - 1 } else { self.next - 1 };
         if !due {
@@ -440,7 +576,10 @@ impl Watch {
         self.readings += 1;
         self.reading = match read(&mut self.results) {
             None => Err(Unread::NoFunction),
-            Some(0) => gpu_busy(&self.results.reports, self.since, presented),
+            Some(0) => match issued {
+                None => gpu_busy(&self.results.reports, self.since, presented),
+                Some(issued) => gpu_busy_among(&self.results.reports, self.since, presented, issued.max(presented)),
+            },
             Some(status) => Err(Unread::Refused(status)),
         };
         let Ok((busy, newest)) = self.reading else { return };
@@ -455,12 +594,12 @@ impl Watch {
     }
 
     /// One presented frame: whether a stretch began or ended.
-    fn frame(&mut self, present_us: u64, held: bool) -> Option<Change> {
+    fn frame(&mut self, load: Load, held: bool) -> Option<Change> {
         let busy = self.reading.ok().map(|(busy, _)| busy);
-        if let Some(why) = self.verdict.keeps(busy, held) {
+        if let Some(why) = self.verdict.keeps(load, busy, held) {
             self.kept[why as usize] += 1;
         }
-        let change = self.verdict.frame(present_us, busy, held);
+        let change = self.verdict.frame(load, busy, held);
         if change == Some(Change::Begins) {
             self.stretches += 1;
         }
@@ -482,10 +621,10 @@ impl Watch {
         self.line_at = Some(now);
         let skipped = SKIPPED.swap(0, Relaxed);
         let saved_us = SAVED_US.swap(0, Relaxed);
-        let [held, unread, busy, present] = std::mem::take(&mut self.kept);
+        let [held, unread, busy, present, card, cap] = std::mem::take(&mut self.kept);
         let usable = std::mem::take(&mut self.usable);
         tracing::info!(
-            "Reflex CPU-bound since the last line: {} frames judged CPU-bound in {} stretches, {} sleeps skipped (~{:.1} ms saved at the mean sleep of {:.2} ms); card {}% busy by the driver's reports ({} of {} readings usable); frames that kept the sleep: frame generation {}, no reading {}, a busy card {}, a blocked present {}; pauses refused {}; next stretch after {} calm frames",
+            "Reflex CPU-bound since the last line: {} frames judged CPU-bound in {} stretches, {} sleeps skipped (~{:.1} ms saved at the mean sleep of {:.2} ms); card {}% busy by the driver's reports ({} of {} readings usable); frames that kept the sleep: frame generation {}, no reading {}, a busy card {}, a blocked present {}, a wait for the card {}, the frame cap {}; pauses refused {}; next stretch after {} calm frames",
             std::mem::take(&mut self.bound_frames),
             std::mem::take(&mut self.stretches),
             skipped,
@@ -498,6 +637,8 @@ impl Watch {
             unread,
             busy,
             present,
+            card,
+            cap,
             std::mem::take(&mut self.refused),
             self.verdict.need,
         );
@@ -506,15 +647,17 @@ impl Watch {
 
 static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
 
-/// A frame numbered `frame` was presented through NVAPI's mode, its swap
-/// chain call taking `present_us`; `held`: frame generation needs the
-/// sleep. `read` asks the driver for its reports (`None`: no function).
+/// A frame numbered `frame` was presented through NVAPI's mode after the waits
+/// `load`; `held`: frame generation needs the sleep; `issued`: as
+/// [`Watch::read`]. `read` asks the driver for its reports (`None`: no
+/// function).
 /// Returns the pause the driver should have now with the generation it is
 /// of, when that differs from what it has.
 pub(crate) fn presented(
     frame: u64,
-    present_us: u64,
+    load: Load,
     held: bool,
+    issued: Option<u64>,
     read: impl FnOnce(&mut LatencyResults) -> Option<i32>,
 ) -> Option<(bool, u64)> {
     let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
@@ -522,8 +665,8 @@ pub(crate) fn presented(
     if watch.generation != generation {
         watch.restart(generation, SINCE.load(Relaxed));
     }
-    watch.read(frame, read);
-    if let Some(change) = watch.frame(present_us, held) {
+    watch.read(frame, issued, read);
+    if let Some(change) = watch.frame(load, held) {
         let reading = watch.reading;
         match change {
             Change::Begins => tracing::info!(
@@ -535,6 +678,8 @@ pub(crate) fn presented(
                 ?why,
                 ?reading,
                 present_us = watch.verdict.present_us(),
+                waited_for_card_us = load.card_us,
+                capped_us = load.cap_us,
                 next = watch.verdict.need,
                 "Reflex: low latency mode back, the driver's sleep before each tick again"
             ),
@@ -564,6 +709,11 @@ pub(crate) fn applied(paused: bool, generation: u64, ok: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame that waited for nothing but its present.
+    fn presents(us: u64) -> Load {
+        Load { present_us: us, ..Load::default() }
+    }
 
     fn report(frame: u64, active: u32, total: u32) -> FrameReport {
         FrameReport { frame, gpu_start: 10, gpu_end: 20, gpu_active_us: active, gpu_frame_us: total, ..FrameReport::ZERO }
@@ -606,27 +756,27 @@ mod tests {
     fn reflex_cpu_bound_stretch_begins_after_calm_frames_and_ends_by_hysteresis() {
         let mut v = Verdict::new();
         for _ in 0..CALM_FRAMES - 1 {
-            assert_eq!(v.frame(500, Some(70), false), None);
+            assert_eq!(v.frame(presents(500), Some(70), false), None);
         }
-        assert_eq!(v.frame(500, Some(70), false), Some(Change::Begins));
+        assert_eq!(v.frame(presents(500), Some(70), false), Some(Change::Begins));
         // Between the two thresholds the stretch goes on.
-        assert_eq!(v.frame(500, Some(BUSY_PERCENT[1] - 1), false), None);
-        assert_eq!(v.frame(PRESENT_US[1] - 1, Some(90), false), None);
+        assert_eq!(v.frame(presents(500), Some(BUSY_PERCENT[1] - 1), false), None);
+        assert_eq!(v.frame(presents(PRESENT_US[1] - 1), Some(90), false), None);
         assert!(v.bound());
         // A card that is busy for a few frames only does not end it.
         for _ in 0..BUSY_FRAMES - 1 {
-            assert_eq!(v.frame(500, Some(BUSY_PERCENT[1]), false), None);
+            assert_eq!(v.frame(presents(500), Some(BUSY_PERCENT[1]), false), None);
         }
-        assert_eq!(v.frame(500, Some(BUSY_PERCENT[1] - 1), false), None);
+        assert_eq!(v.frame(presents(500), Some(BUSY_PERCENT[1] - 1), false), None);
         for _ in 0..BUSY_FRAMES - 1 {
-            assert_eq!(v.frame(500, Some(BUSY_PERCENT[1]), false), None);
+            assert_eq!(v.frame(presents(500), Some(BUSY_PERCENT[1]), false), None);
         }
-        assert_eq!(v.frame(500, Some(BUSY_PERCENT[1]), false), Some(Change::Ends(Keeps::GpuBusy)));
+        assert_eq!(v.frame(presents(500), Some(BUSY_PERCENT[1]), false), Some(Change::Ends(Keeps::GpuBusy)));
         // Short: the next stretch needs twice the calm frames.
         assert_eq!(v.need, CALM_FRAMES * 2);
         // Between the thresholds no stretch begins.
         for _ in 0..CALM_FRAMES * 4 {
-            assert_eq!(v.frame(500, Some(BUSY_PERCENT[0]), false), None);
+            assert_eq!(v.frame(presents(500), Some(BUSY_PERCENT[0]), false), None);
         }
     }
 
@@ -653,16 +803,16 @@ mod tests {
         // Calm for less than a stretch needs, then a busy frame, again and again.
         for _ in 0..3 {
             for _ in 0..CALM_FRAMES + 16 {
-                assert_eq!(v.frame(500, Some(50), false), None);
+                assert_eq!(v.frame(presents(500), Some(50), false), None);
             }
-            assert_eq!(v.frame(500, Some(100), false), None);
+            assert_eq!(v.frame(presents(500), Some(100), false), None);
         }
         assert_eq!(v.need, CALM_MOST / 2);
         // As many busy frames as calm ones ease nothing.
         let mut v = Verdict::new();
         v.need = CALM_MOST;
         for n in 0..CALM_MOST * 4 {
-            v.frame(500, Some(if n % 2 == 0 { 50 } else { 100 }), false);
+            v.frame(presents(500), Some(if n % 2 == 0 { 50 } else { 100 }), false);
         }
         assert_eq!(v.need, CALM_MOST);
     }
@@ -671,21 +821,21 @@ mod tests {
     fn reflex_cpu_bound_unknown_card_or_frame_generation_keep_the_sleep() {
         let mut v = Verdict::new();
         for _ in 0..CALM_FRAMES * 2 {
-            assert_eq!(v.frame(500, None, false), None);
-            assert_eq!(v.frame(500, Some(10), true), None);
+            assert_eq!(v.frame(presents(500), None, false), None);
+            assert_eq!(v.frame(presents(500), Some(10), true), None);
         }
         let mut v = Verdict::new();
         for _ in 0..CALM_FRAMES {
-            v.frame(500, Some(10), false);
+            v.frame(presents(500), Some(10), false);
         }
         assert!(v.bound());
-        assert_eq!(v.frame(500, Some(10), true), Some(Change::Ends(Keeps::Held)));
+        assert_eq!(v.frame(presents(500), Some(10), true), Some(Change::Ends(Keeps::Held)));
         // Frame generation says nothing of the card: no backoff.
         assert_eq!(v.need, CALM_FRAMES);
         for _ in 0..CALM_FRAMES {
-            v.frame(500, Some(10), false);
+            v.frame(presents(500), Some(10), false);
         }
-        assert_eq!(v.frame(500, None, false), Some(Change::Ends(Keeps::Unread)));
+        assert_eq!(v.frame(presents(500), None, false), Some(Change::Ends(Keeps::Unread)));
         assert_eq!(v.need, CALM_FRAMES * 2);
     }
 
@@ -694,17 +844,17 @@ mod tests {
         let mut v = Verdict::new();
         v.need = CALM_MOST;
         for _ in 0..CALM_MOST {
-            v.frame(1_000, Some(50), false);
+            v.frame(presents(1_000), Some(50), false);
         }
         assert!(v.bound());
         for _ in 0..SHORT_STRETCH {
-            assert_eq!(v.frame(1_000, Some(50), false), None);
+            assert_eq!(v.frame(presents(1_000), Some(50), false), None);
         }
         assert_eq!(v.need, CALM_FRAMES, "a long stretch resets the backoff");
         // The mean of the last presents crosses the upper threshold.
         let mut ended = None;
         for _ in 0..WINDOW {
-            ended = ended.or(v.frame(PRESENT_US[1] * 2, Some(50), false));
+            ended = ended.or(v.frame(presents(PRESENT_US[1] * 2), Some(50), false));
         }
         assert_eq!(ended, Some(Change::Ends(Keeps::Present)));
         assert_eq!(v.need, CALM_FRAMES, "a long stretch costs the next nothing");
@@ -719,7 +869,7 @@ mod tests {
         assert_eq!(v.need, CALM_MOST);
         let mut v = Verdict::new();
         for _ in 0..CALM_FRAMES {
-            v.frame(500, Some(10), false);
+            v.frame(presents(500), Some(10), false);
         }
         v.abort();
         assert!(!v.bound());
@@ -737,7 +887,7 @@ mod tests {
         for _ in 0..(CALM_FRAMES as usize + 2) * WINDOW {
             frame += 1;
             let reports = reports(frame - WINDOW as u64 + 1, 5_000, 10_000);
-            let want = presented(frame, 300, false, |r| {
+            let want = presented(frame, presents(300), false, None, |r| {
                 r.reports.copy_from_slice(&reports);
                 Some(0)
             });
@@ -756,14 +906,14 @@ mod tests {
         // A refused read keeps the sleep.
         for _ in 0..(CALM_FRAMES as usize) * WINDOW {
             frame += 1;
-            assert_eq!(presented(frame, 300, false, |_| Some(-1)), None);
+            assert_eq!(presented(frame, presents(300), false, None, |_| Some(-1)), None);
         }
         // Frozen reports begin nothing.
         let stuck = reports(frame + 1, 5_000, 10_000);
         let top = frame + WINDOW as u64;
         for _ in 0..(CALM_FRAMES as usize) * WINDOW {
             assert_eq!(
-                presented(top, 300, false, |r| {
+                presented(top, presents(300), false, None, |r| {
                     r.reports.copy_from_slice(&stuck);
                     Some(0)
                 }),
@@ -785,5 +935,83 @@ mod tests {
         skipped();
         assert_eq!(SKIPPED.load(Relaxed) - before_n, 1);
         assert_eq!(SAVED_US.load(Relaxed) - before_us, 5_000);
+    }
+
+    /// The clock's own wait keeps the sleep, a wait for the card ends a
+    /// stretch at once, and neither says a word where nothing counts them.
+    #[test]
+    fn reflex_cpu_bound_goes_by_the_waits_for_the_card_and_for_the_cap() {
+        let calm = presents(400);
+        let stretch = || {
+            let mut v = Verdict::new();
+            for _ in 0..CALM_FRAMES - 1 {
+                assert_eq!(v.frame(calm, Some(60), false), None);
+            }
+            assert_eq!(v.frame(calm, Some(60), false), Some(Change::Begins));
+            v
+        };
+        for (load, why, need) in [
+            (Load { card_us: 2_000, ..calm }, Keeps::CardWait, CALM_FRAMES * 2),
+            // The cap says nothing of the card: the next stretch costs no more.
+            (Load { cap_us: 2_000, ..calm }, Keeps::Cap, CALM_FRAMES),
+        ] {
+            let mut v = stretch();
+            let under = Load { card_us: load.card_us.min(1_999), cap_us: load.cap_us.min(1_999), ..calm };
+            assert_eq!(v.frame(under, Some(60), false), None);
+            assert_eq!(v.frame(load, Some(60), false), Some(Change::Ends(why)));
+            assert_eq!(v.need, need);
+            // From 500 us on none begins.
+            for _ in 0..CALM_MOST * 2 {
+                let some = Load { card_us: load.card_us.min(500), cap_us: load.cap_us.min(500), ..calm };
+                assert_eq!(v.frame(some, Some(60), false), None);
+            }
+        }
+        // With a busy card and a cap's wait, the card is the reason; and a
+        // busy card with a wait does not have to last.
+        let mut v = stretch();
+        assert_eq!(
+            v.frame(Load { cap_us: 2_000, ..calm }, Some(100), false),
+            Some(Change::Ends(Keeps::GpuBusy))
+        );
+    }
+
+    /// A frame of ours on the card from `end - active` to `end`.
+    fn timed(frame: u64, end: u64, active: u32, total: u32) -> FrameReport {
+        FrameReport { frame, gpu_start: end - u64::from(active), gpu_end: end, gpu_active_us: active, gpu_frame_us: total, ..FrameReport::ZERO }
+    }
+
+    #[test]
+    fn reflex_cpu_bound_tells_an_overlays_reports_from_ours() {
+        const OTHER: u64 = 1 << 60;
+        // Ours every 20 ms, the card busy for 10 of them.
+        let ours: Vec<FrameReport> = (1..=32u64).map(|n| timed(n, 1_000_000 + n * 20_000, 10_000, 20_000)).collect();
+        let newest = 32;
+        // None of another's: as before, whatever number was issued ahead.
+        assert_eq!(gpu_busy_among(&ours, 0, newest, newest + 3), Ok((50, newest)));
+        assert_eq!(gpu_busy_among(&ours, 0, newest, newest + 3), gpu_busy(&ours, 0, newest));
+        // A number of ours ahead of its present is not looked at yet.
+        assert_eq!(gpu_busy_among(&ours, 0, newest - 2, newest), Ok((50, newest - 2)));
+        assert_eq!(gpu_busy(&ours, 0, newest - 2), Err(Unread::Disordered));
+        // An overlay marks its own 2 ms after each of ours. Our reports then
+        // name the time since its end, which would read as a busy card.
+        let mixed: Vec<FrameReport> = ours
+            .iter()
+            .flat_map(|r| [FrameReport { gpu_frame_us: 10_000, ..*r }, timed(OTHER + r.frame, r.gpu_end + 2_000, 2_000, 2_000)])
+            .collect();
+        assert_eq!(gpu_busy(&mixed, 0, newest), Err(Unread::Disordered));
+        assert_eq!(gpu_busy_among(&mixed, 0, newest, newest + 1), Ok((60, newest)));
+        // One that names the end of ours is ours, not counted twice.
+        let same: Vec<FrameReport> =
+            ours.iter().flat_map(|r| [*r, timed(OTHER + r.frame, r.gpu_end, 9_000, 9_000)]).collect();
+        assert_eq!(gpu_busy_among(&same, 0, newest, newest + 1), Ok((50, newest)));
+        // Too few of ours, none with times, or ends out of order.
+        assert_eq!(gpu_busy_among(&mixed, newest - 3, newest, newest + 1), Err(Unread::Foreign));
+        assert_eq!(gpu_busy_among(&ours, newest - 3, newest, newest), Err(Unread::Few));
+        let mut untimed = mixed.clone();
+        untimed[2 * newest as usize - 2].gpu_active_us = 0;
+        assert_eq!(gpu_busy_among(&untimed, 0, newest, newest + 1), Err(Unread::Foreign));
+        let mut back = mixed;
+        back[2 * newest as usize - 2].gpu_end = back[2 * newest as usize - 4].gpu_end;
+        assert_eq!(gpu_busy_among(&back, 0, newest, newest + 1), Err(Unread::Foreign));
     }
 }

@@ -60,7 +60,8 @@
 //!
 //! `LEONIDA_REFLEX_MARKERS=legacy` puts the markers back where they were:
 //! every frame numbered before the sleep, the submission from the origin
-//! event to the title's present.
+//! event to the title's present. `origin`, which comes with
+//! `LEONIDA_FRAME_PACER=steady`, is a third placement ([`Placement::Origin`]).
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -325,8 +326,9 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
 /// A frame presented through NVAPI's mode ([`around_present`]): the
 /// CPU-bound verdict, and the pause it asks for.
 fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
-    let held = crate::dlssfg::streamline_count() != 0 || crate::xefg::presents();
-    let want = crate::reflex_cpu::presented(frame, present_us, held, |results| {
+    let held = crate::reflex_cpu::needs_sleep();
+    let issued = crate::reflex_cpu::whole().then(|| LAST.load(Relaxed));
+    let want = crate::reflex_cpu::presented(frame, crate::reflex_cpu::load(present_us), held, issued, |results| {
         // SAFETY: the host device and a structure of the version it names.
         api.latency.map(|latency| unsafe { latency(api.device as *mut c_void, results) })
     });
@@ -422,16 +424,33 @@ enum Placement {
     /// every frame numbered, the submission from the origin event to the
     /// title's present, the present's markers around the layer's present.
     Legacy,
+    /// `LEONIDA_REFLEX_MARKERS=origin`, and with `LEONIDA_FRAME_PACER=steady`
+    /// unless the variable names another: every frame numbered before the
+    /// sleep and its submission from the origin event, as [`Self::Legacy`];
+    /// it ends before the first blocking wait for the flip, or else as the
+    /// title's present begins ([`submit_end_before_pace`]); the simulation
+    /// ends where the update thread flips the frame heaps, before it waits
+    /// for the render thread; the present's markers as in [`Self::Work`].
+    /// Taken over from the port `docs/credits.md` names, GPL-3.0-or-later.
+    Origin,
 }
 
-fn parse_placement(value: Option<&str>) -> Placement {
-    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy")) { Placement::Legacy } else { Placement::Work }
+fn parse_placement(value: Option<&str>, steady: bool) -> Placement {
+    let is = |word: &str| value.is_some_and(|v| v.trim().eq_ignore_ascii_case(word));
+    if is("legacy") {
+        Placement::Legacy
+    } else if is("origin") || (steady && !is("work")) {
+        Placement::Origin
+    } else {
+        Placement::Work
+    }
 }
 
 fn placement() -> Placement {
     static PLACEMENT: OnceLock<Placement> = OnceLock::new();
     *PLACEMENT.get_or_init(|| {
-        let placement = parse_placement(std::env::var("LEONIDA_REFLEX_MARKERS").ok().as_deref());
+        let asked = std::env::var("LEONIDA_REFLEX_MARKERS").ok();
+        let placement = parse_placement(asked.as_deref(), crate::frame::steady_asked());
         if placement == Placement::Legacy {
             tracing::info!("Reflex: markers at the origin event and the title's present (LEONIDA_REFLEX_MARKERS=legacy)");
         }
@@ -439,14 +458,20 @@ fn placement() -> Placement {
     })
 }
 
+/// Whether the markers are those that come with the steady frame pacer, for
+/// the line at the start.
+pub(crate) fn from_origin() -> bool {
+    placement() == Placement::Origin
+}
+
 /// Whether every frame takes a number, a frame no tick built too, and a
 /// tick's number is drawn before the driver's sleep: through Streamline,
 /// whose frame generation needs a number on every present and whose sleep
-/// takes the tick's, and with the legacy placement. Otherwise only ticks
-/// draw numbers, behind the sleep, so the ticks' numbers have no gaps and
-/// no present of a frame without a tick passes one.
+/// takes the tick's, and with the placements from the origin event. Otherwise
+/// only ticks draw numbers, behind the sleep, so the ticks' numbers have no
+/// gaps and no present of a frame without a tick passes one.
 fn every_frame(placement: Placement, streamline: bool) -> bool {
-    placement == Placement::Legacy || streamline
+    placement != Placement::Work || streamline
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -666,6 +691,10 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let mut frame = if every_frame(placement(), api.streamline) { number() } else { 0 };
+    if crate::reflex_cpu::whole() && crate::reflex_cpu::skips_sleep() && crate::reflex_cpu::needs_sleep() {
+        // Frame generation was asked for since the last present.
+        pause_driver(api, false, crate::reflex_cpu::generation());
+    }
     if sleep_enabled() && crate::reflex_cpu::skips_sleep() {
         // The CPU limits the frame rate: the mode is paused, no sleep.
         crate::reflex_cpu::skipped();
@@ -707,10 +736,17 @@ fn slept(us: u64) {
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
+        && !ends_at_flip(placement(), FLIPPED.load(Relaxed) == frame)
         && let Some(api) = api()
     {
         mark(api, frame, Kind::SimulationEnd);
     }
+}
+
+/// Whether a tick's simulation ends at its heap flip, not at its return:
+/// where it `flipped` them, with [`Placement::Origin`].
+fn ends_at_flip(placement: Placement, flipped: bool) -> bool {
+    placement == Placement::Origin && flipped
 }
 
 /// The update thread flips the frame heaps: the tick it is in has a frame
@@ -718,7 +754,15 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+    if frame == 0 || FLIPPED.swap(frame, Relaxed) == frame {
+        return;
+    }
+    if ends_at_flip(placement(), true)
+        && let Some(api) = active_api()
+    {
+        mark(api, frame, Kind::SimulationEnd);
+    }
+    if BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
     }
 }
@@ -751,12 +795,12 @@ pub fn frame_posted(token: u64) {
 /// with its first work sent to the card ([`StartPending`], [`queue_turn`]),
 /// behind the waits for the card ahead of it: a wait inside the submission
 /// is counted as the application's submitting time, by which the driver
-/// doses its sleep. (Legacy placement: here.)
+/// doses its sleep. (Legacy and origin placement: here.)
 pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
     let placement = placement();
     let frame = submitting().begin(placement, || own_frame(placement, api.streamline)).0;
-    if placement == Placement::Legacy && frame != 0 {
+    if placement != Placement::Work && frame != 0 {
         mark(api, frame, Kind::SubmitStart);
     }
 }
@@ -808,7 +852,7 @@ pub(crate) fn queue_turn() {
 
 #[cold]
 fn submit_started() {
-    if placement() == Placement::Legacy {
+    if placement() != Placement::Work {
         return;
     }
     let Some(api) = active_api() else { return };
@@ -897,12 +941,13 @@ pub(crate) fn present_begin() -> u64 {
         return 0;
     }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    if placement != Placement::Work && !ended {
+        mark(api, frame, Kind::SubmitEnd);
+    }
     if placement == Placement::Legacy {
-        if !ended {
-            mark(api, frame, Kind::SubmitEnd);
-        }
         mark(api, frame, Kind::PresentStart);
     } else {
+        let ended = ended || placement == Placement::Origin;
         SHOWING.with(|s| s.set((frame, Steps { ended, presented: false })));
     }
     PRESENTING.store(frame, Relaxed);
@@ -1050,7 +1095,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Mode, Placement, Steps, Submitting, every_frame, parse_placement, parse_sleep_enabled, paused_for_xefg};
+    use super::{Kind, Mode, Placement, Steps, Submitting, ends_at_flip, every_frame, parse_placement, parse_sleep_enabled, paused_for_xefg};
     use super::{SlSleep, parse_sl_sleep, sl_sleeps};
 
     #[test]
@@ -1082,11 +1127,18 @@ mod tests {
 
     #[test]
     fn reflex_markers_default_to_work_and_legacy_is_read() {
-        assert_eq!(parse_placement(None), Placement::Work);
-        assert_eq!(parse_placement(Some("")), Placement::Work);
-        assert_eq!(parse_placement(Some("1")), Placement::Work);
-        assert_eq!(parse_placement(Some("legacy")), Placement::Legacy);
-        assert_eq!(parse_placement(Some(" LEGACY ")), Placement::Legacy);
+        assert_eq!(parse_placement(None, false), Placement::Work);
+        assert_eq!(parse_placement(Some(""), false), Placement::Work);
+        assert_eq!(parse_placement(Some("1"), false), Placement::Work);
+        for steady in [false, true] {
+            assert_eq!(parse_placement(Some("legacy"), steady), Placement::Legacy);
+            assert_eq!(parse_placement(Some(" LEGACY "), steady), Placement::Legacy);
+            assert_eq!(parse_placement(Some("origin"), steady), Placement::Origin);
+            assert_eq!(parse_placement(Some("Work"), steady), Placement::Work);
+        }
+        // With the steady frame pacer, unless the variable names another.
+        assert_eq!(parse_placement(None, true), Placement::Origin);
+        assert_eq!(parse_placement(Some(""), true), Placement::Origin);
     }
 
     /// Only ticks draw numbers, behind the sleep, except through Streamline
@@ -1098,6 +1150,12 @@ mod tests {
         assert!(every_frame(Placement::Work, true));
         assert!(every_frame(Placement::Legacy, false));
         assert!(every_frame(Placement::Legacy, true));
+        assert!(every_frame(Placement::Origin, false));
+        assert!(every_frame(Placement::Origin, true));
+        // Only there does a tick's simulation end at its heap flip.
+        assert!(ends_at_flip(Placement::Origin, true));
+        assert!(!ends_at_flip(Placement::Origin, false), "a tick that built no frame");
+        assert!(!ends_at_flip(Placement::Work, true) && !ends_at_flip(Placement::Legacy, true));
     }
 
     /// A frame's submission starts once: at the first queue call behind its
@@ -1126,6 +1184,9 @@ mod tests {
         // Legacy: marked at the origin event, nothing left pending.
         assert_eq!(frames.begin(Placement::Legacy, || (11, false)), (11, false));
         assert_eq!(frames.start(), 0);
+        assert_eq!(frames.begin(Placement::Origin, || (12, false)), (12, false));
+        assert_eq!(frames.start(), 0);
+        assert!(frames.close(12), "started where it began");
     }
 
     /// Before the wait for the flip the submission ends once, on the thread

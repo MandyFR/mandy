@@ -1544,7 +1544,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
         // SAFETY: the caller's block.
         if let Some(cap) = unsafe { get(block, o.def.target) } {
-            leonida_gpu::frame::set_cap(cap as u32);
+            leonida_gpu::frame::set_cap(cap as u32, o.written().map(|v| v.round() as u32));
         }
     }
     if first {

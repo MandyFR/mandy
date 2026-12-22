@@ -99,11 +99,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
-use leonida_game::subrender::{PhaseQueue, Subrender};
+use leonida_game::subrender::{PLACES, PhaseQueue, Subrender};
 use leonida_gpu::phaseorder::Noted;
 
-/// Tasks in the title's ring.
-const PLACES: usize = 128;
 /// A phase shorter than this is never moved.
 const LONG_US: u32 = 3_000;
 /// How many numbers ahead of the oldest task in the ring one is moved at

@@ -152,6 +152,32 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// Tasks in the ring of [`PhaseQueue`].
+pub const PLACES: usize = 128;
+
+/// Where `frame_run_render_phases` wakes a batch's recording threads and ends
+/// the batch: with a null in the ring for each thread it woke, before it waits
+/// for the batch's tasks in turn. All on the render thread.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchWakes {
+    /// The call that sets a thread's start event, at one of the batch's first
+    /// tasks (rcx: the event).
+    pub wake: crate::mips::CallSite,
+    /// The call that locks the ring before each null is queued (rcx: the lock).
+    pub lock: crate::mips::CallSite,
+    /// The call that waits for a task to be done, the first thing waited for
+    /// behind the nulls (rcx: its event).
+    pub wait: crate::mips::CallSite,
+    /// The index of the last task put in the ring, and how many threads were
+    /// woken for the batch (`u32`).
+    pub write: usize,
+    pub woken: usize,
+    /// The code those calls are taken to stand in, compared before one is
+    /// replaced: the loop's entry up to the lock, the null queued behind it,
+    /// the loop's end, what leads to the wait, and the function that waits.
+    pub around: [Site; 5],
+}
+
 /// The ring of tasks `frame_run_render_phases` hands to the recording
 /// threads, and the threads' two calls around taking one (in
 /// `frame_subrender_worker_main`). Offsets in the image unless said.
@@ -190,6 +216,7 @@ pub struct PhaseQueue {
     /// The transient pool's pages, as the dealing counts them (`u32`, set
     /// when the title makes the pool).
     pub pages: usize,
+    pub wakes: BatchWakes,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -294,6 +321,20 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         id_at: 0x1C,
         reserve: 0x9C3_D7EC,
         pages: 0xA94_3914,
+        wakes: BatchWakes {
+            wake: CallSite { rva: 0x43C_407A, target: 0x5930 },
+            lock: CallSite { rva: 0x43C_3B41, target: 0x4E9_B640 },
+            wait: CallSite { rva: 0x43C_3D58, target: 0x17_84D0 },
+            write: 0x9C3_BE48,
+            woken: 0x9C3_D7DC,
+            around: [
+                Site { rva: 0x43C_3B24, old: Code::new(29, 0xd6ff_1499_9057_e69f) },
+                Site { rva: 0x43C_3B46, old: Code::new(85, 0xbfc5_3a66_1f74_92fa) },
+                Site { rva: 0x43C_3BE1, old: Code::new(21, 0xa603_93dc_a662_a8bd) },
+                Site { rva: 0x43C_3D3B, old: Code::new(29, 0xc7bb_71c0_a060_b6a2) },
+                Site { rva: 0x17_84D0, old: Code::new(12, 0xd8c1_df08_8414_edda) },
+            ],
+        },
     },
     count: Site { rva: 0x43C_38DC, old: Code::new(10, 0x6dc8_ba75_407c_1309) },
     index_store: Site { rva: 0x43C_41DB, old: Code::new(7, 0x34fd_1310_ea52_a293) },

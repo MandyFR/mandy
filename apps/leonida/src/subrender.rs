@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod longfirst;
 pub(crate) mod split;
+mod wakes;
 
 use leonida_game::subrender::{Act, By, Fill, Site, Subrender, Table};
 
@@ -444,6 +445,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     let run = leonida_gpu::phasestats::run_start();
     let result = original(list, b, c, d);
     leonida_gpu::phasestats::run_end(run);
+    wakes::run_ended();
     split::run_ended();
     result
 }
@@ -753,18 +755,19 @@ mod by_cores_tests {
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
-/// title runs.
-pub fn recording_threads(blake3_hex: &str, base: usize) {
+/// title runs. Whether a batch's threads are woken once it is queued
+/// ([`wakes`]).
+pub fn recording_threads(blake3_hex: &str, base: usize) -> bool {
     let Some(s) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
-        return;
+        return false;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(leonida_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(leonida_loader::MAX_ADDED)).min(8)) else { return false };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = leonida_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return;
+        return false;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
@@ -780,7 +783,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return;
+            return false;
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
@@ -800,8 +803,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             );
             let exec = longfirst::install(s, base, threads, split::wanted());
             split::install(s, base, exec);
+            wakes::install(s, base)
         }
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        Err(e) => {
+            tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            false
+        }
     }
 }
 
