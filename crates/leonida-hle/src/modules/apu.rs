@@ -154,7 +154,7 @@ struct State {
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
-    c.state.lock().unwrap_or_else(|e| e.into_inner())
+    crate::sound_log::lock(&c.state, crate::sound_log::Wait::Opus)
 }
 
 pub extern "system" fn XApuConnect(
@@ -288,6 +288,7 @@ pub extern "system" fn XApuEnqueueCommand(
     let slot = &mut state_ref.streams[stream];
     match id.kind {
         ACTIVATE => {
+            crate::sound_log::opus_fed(stream, true);
             // SAFETY: an activate command is this struct.
             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
             let (channels, start_pitch) = (activate.channels, activate.start_pitch);
@@ -313,6 +314,7 @@ pub extern "system" fn XApuEnqueueCommand(
             opus_log(handle, stream, None);
         }
         RESET => {
+            crate::sound_log::opus_fed(stream, true);
             if let Some(s) = slot {
                 s.reset(id.options & RESET_DECODER != 0);
             }
@@ -320,15 +322,16 @@ pub extern "system" fn XApuEnqueueCommand(
         NOTIFY => {}
         PROCESS => {
             super::audiothreads::title_thread("Opus");
+            crate::sound_log::opus_fed(stream, false);
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match slot {
+            crate::sound_log::opus(|| match slot {
                 Some(Stream { decoder: Some(d), converter: None, .. }) => {
                     process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
-            }
+            });
             #[cfg(feature = "diagnostics")]
             opus_log(handle, stream, Some(result.frames));
         }

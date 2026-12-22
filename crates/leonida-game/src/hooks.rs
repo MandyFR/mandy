@@ -1365,6 +1365,9 @@ pub struct AudioMixUnlock {
     /// title gives up on an output, 0 when it has one again; hooked to say
     /// so, every register kept.
     pub no_output: Function,
+    /// The mix's own entry (`aud_mix_output_streams_q`): `rdx` the blocks it
+    /// hands to the output rings, looked at by the sound's log.
+    pub mix: Function,
 }
 
 impl AudioMixUnlock {
@@ -2719,6 +2722,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         tail_code: Code::new(30, 0x6661_8a8e_4ae4_dc31),
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: Code::new(7, 0xe38b_79e4_3fe6_f432), rip_relative: &[] },
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
+        mix: Function { rva: 0x526_7720, entry: Code::new(12, 0x045a_a609_d2bd_b0de), rip_relative: &[] },
     }),
     spatial_audio_init: Some(SpatialAudioInit {
         // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.

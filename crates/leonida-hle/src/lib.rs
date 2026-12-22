@@ -43,6 +43,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod memcheck;
 pub mod settings;
+pub mod sound_log;
 pub mod spatial_fallback;
 pub mod vehicle;
 

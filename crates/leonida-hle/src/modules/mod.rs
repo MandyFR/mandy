@@ -10,7 +10,7 @@
 
 pub mod apu;
 pub mod audio;
-mod audiothreads;
+pub(crate) mod audiothreads;
 pub mod bink;
 pub mod d3d12x;
 pub mod dbghelp;

@@ -19,6 +19,9 @@
 //! and `ISpatialAudioObjectRenderStream::ActivateSpatialAudioObject`) are
 //! reached by their slots in the classes' method tables, when the title sets
 //! its output up on a playback device (`crate::spatial_fallback`).
+//!
+//! The first of them is also where `crate::sound_log` learns of the stream the
+//! title makes, on any output: with it on, that method is hooked always.
 
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, offset_of};
@@ -110,7 +113,7 @@ fn note(stream: usize, is_renamed: bool) {
 ///
 /// # Safety
 /// `object` is a live COM object.
-unsafe fn slot(object: *mut c_void, index: usize) -> *mut usize {
+pub(crate) unsafe fn slot(object: *mut c_void, index: usize) -> *mut usize {
     // SAFETY: a COM object begins with the address of its method table.
     unsafe { (*object.cast::<*mut usize>()).add(index) }
 }
@@ -125,7 +128,7 @@ fn original(at: *mut usize) -> Option<usize> {
 ///
 /// # Safety
 /// `at` is a slot of a live method table, and `to` has its method's signature.
-unsafe fn hook(at: *mut usize, to: usize) -> bool {
+pub(crate) unsafe fn hook(at: *mut usize, to: usize) -> bool {
     let mut hooked = HOOKED.lock().unwrap_or_else(PoisonError::into_inner);
     if hooked.iter().any(|h| h.0 == at as usize) {
         return true;
@@ -149,14 +152,15 @@ unsafe fn hook(at: *mut usize, to: usize) -> bool {
 /// # Safety
 /// `device` is null or a live `IMMDevice` for the time of the call.
 pub(crate) unsafe fn watch(device: *mut c_void) {
-    if device.is_null() || !on() {
+    let log = crate::sound_log::on();
+    if device.is_null() || !(on() || log) {
         return;
     }
     // SAFETY: borrowed: never released here.
     let device: ManuallyDrop<IMMDevice> = ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
-    let rear = unsafe { has_rear_speakers(&device) };
+    let rear = unsafe { has_rear_speakers(&device, log) } && on();
     REAR.store(rear, Ordering::Release);
-    if !rear {
+    if !rear && !log {
         return;
     }
     // SAFETY: a client of our own, let go at the end; its class's table stays.
@@ -165,22 +169,22 @@ pub(crate) unsafe fn watch(device: *mut c_void) {
             .Activate::<ISpatialAudioClient>(CLSCTX_ALL, None)
             .is_ok_and(|client| hook(slot(client.as_raw(), ACTIVATE_STREAM), activate_stream as ActivateStream as usize))
     };
-    if !hooked {
+    if !hooked && rear {
         tracing::warn!("audio: a 5.1 output with rear speakers, but its spatial client cannot be reached: the surrounds may be silent");
     }
 }
 
-/// Whether the device's own format is 5.1 with rear speakers.
+/// Whether the device's own format is 5.1 with rear speakers. With `said`, the format is said, with how often the
+/// device asks for a buffer.
 ///
 /// # Safety
 /// `device` is live.
-unsafe fn has_rear_speakers(device: &IMMDevice) -> bool {
+unsafe fn has_rear_speakers(device: &IMMDevice, said: bool) -> bool {
     // SAFETY: `GetMixFormat` gives memory to free with `CoTaskMemFree`; what follows a format's first
     // fields is read only where `cbSize` says it is there.
     unsafe {
-        let Ok(format) = device.Activate::<IAudioClient>(CLSCTX_ALL, None).and_then(|client| client.GetMixFormat()) else {
-            return false;
-        };
+        let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return false };
+        let Ok(format) = client.GetMixFormat() else { return false };
         if format.is_null() {
             return false;
         }
@@ -190,6 +194,21 @@ unsafe fn has_rear_speakers(device: &IMMDevice) -> bool {
         } else {
             0
         };
+        if said {
+            // In hundreds of nanoseconds.
+            let (mut period, mut least) = (0, 0);
+            let _ = client.GetDevicePeriod(Some(&mut period), Some(&mut least));
+            let (rate, bits) = ((*format).nSamplesPerSec, (*format).wBitsPerSample);
+            tracing::info!(
+                rate,
+                channels,
+                bits,
+                speakers = format_args!("{mask:#x}"),
+                period_ms = period as f64 / 1e4,
+                least_period_ms = least as f64 / 1e4,
+                "audio: the playback device's own format"
+            );
+        }
         CoTaskMemFree(Some(format.cast()));
         is_rear(channels, tag, extension, mask)
     }
@@ -237,7 +256,8 @@ unsafe extern "system" fn activate_stream(
     unsafe {
         let Some(to) = original(slot(this, ACTIVATE_STREAM)) else { return E_FAIL };
         let to = std::mem::transmute::<usize, ActivateStream>(to);
-        let wanted = REAR.load(Ordering::Acquire) && iid.as_ref() == Some(&ISpatialAudioObjectRenderStream::IID);
+        let render = iid.as_ref() == Some(&ISpatialAudioObjectRenderStream::IID);
+        let wanted = REAR.load(Ordering::Acquire) && render;
         let changed = if wanted { renamed_params(params) } else { None };
         let mut is_renamed = false;
         let mut hr = E_FAIL;
@@ -263,6 +283,9 @@ unsafe extern "system" fn activate_stream(
         let stream = if hr >= 0 { out.as_ref().copied().unwrap_or_default() } else { std::ptr::null_mut() };
         if !stream.is_null() {
             note(stream as usize, is_renamed);
+            if render {
+                crate::sound_log::stream_made(stream, params);
+            }
             if is_renamed && !hook(slot(stream, ACTIVATE_OBJECT), activate_object as ActivateObject as usize) {
                 tracing::warn!("audio: the stream's objects cannot be reached: the surrounds may be silent");
             }
