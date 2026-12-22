@@ -512,6 +512,7 @@ impl HostHeap {
                             AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                             MaxLOD: f32::MAX,
                             MaxAnisotropy: 1,
+                            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
                             ..Default::default()
                         };
                         for i in count..size {
@@ -674,9 +675,10 @@ impl HostHeap {
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // null instead, but a sampler heap's past the title's: those keep the
+        // plain sampler made above.
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_slots(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -698,14 +700,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = total.min(1 << 16);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -718,14 +723,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -738,6 +743,23 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// How many of a new heap's slots, from the first, are made null: every one of
+/// a view heap's, a sampler heap's `count` of the title's. (The fill went over
+/// the plain samplers past them, and what picks a sampler by an index it
+/// computes got points where it was to get a filter.) Adapted from a
+/// GPL-3.0-or-later port (docs/credits.md).
+fn null_slots(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+#[cfg(test)]
+#[test]
+fn the_plain_samplers_past_the_titles_are_left_as_made() {
+    assert_eq!(null_slots(true, 128, SAMPLERS), 128);
+    assert_eq!(null_slots(true, SAMPLERS, SAMPLERS), SAMPLERS);
+    assert_eq!(null_slots(false, 1000, 1_000_000), 1_000_000);
 }
 
 /// A plain point sampler at `at`.

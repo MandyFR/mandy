@@ -25,7 +25,11 @@
 //!   cannot be done. `online <host|host:<port>|join:<code or address>|leave|status>` hosts, joins or leaves a
 //!   session as F1's Online tab would (with its name), and logs the session in one line; `online share` logs what the
 //!   players made appear, `online share:see:<0|1>` hides or shows the others', `online share:all:<0|1>` is « share
-//!   everything », and `online together:<...>` does what the F4 menu's page of that name does.
+//!   everything », and `online together:<...>` does what the F4 menu's page of that name does. `fgsep <metres|0>`,
+//!   `fgdilated <0|1>` and `fgformats <0|1>` change what DLSS frame generation is told while the game runs, in place
+//!   of `LEONIDA_FG_SEPARATION` (0: DLSS-G's own), `LEONIDA_FG_DILATED` and `LEONIDA_FG_FORMATS`, to compare its
+//!   pictures within one run; these and `menu world.empty <0|1>` a mod can ask for too, with
+//!   `LEONIDA_GAME_ACTIONS=1` ([`test_command`]).
 //! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -896,6 +900,8 @@ enum Command {
     Check,
     /// The online session, as F1's Online tab asks for it.
     Online(String),
+    /// Another setting of DLSS frame generation, from the next frame on.
+    Compare(leonida_hle::dlssfg::Compared),
 }
 
 fn parse_command(text: &str) -> Result<Command, String> {
@@ -1013,6 +1019,12 @@ fn parse_command(text: &str) -> Result<Command, String> {
             return Ok(Command::Menu((*id).to_owned(), value));
         }
         "check" => return Ok(Command::Check),
+        "fgsep" => {
+            let setting = leonida_hle::dlssfg::Compared::separation(float(0)?);
+            return setting.map(Command::Compare).ok_or_else(|| "fgsep: 0, or 0.05 to 100 metres".to_owned());
+        }
+        "fgdilated" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Dilated(int(0)? != 0))),
+        "fgformats" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Formats(int(0)? != 0))),
         "online" => {
             let what = rest.first().ok_or("online: host, host:<port>, join:<code or address>, leave or status")?;
             return Ok(Command::Online((*what).to_owned()));
@@ -1099,6 +1111,10 @@ fn run_command(command: Command) {
                 _ => leonida_hle::settings::online_asked(&what),
             };
             return log(&format!("online {kind}: {said:?}"));
+        }
+        Command::Compare(what) => {
+            leonida_hle::dlssfg::compare(what);
+            return log(&format!("frame generation: {what:?}"));
         }
     };
     log(&format!("asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
@@ -2546,9 +2562,42 @@ fn ask_for_script(request: Request) -> Result<(), String> {
     Ok(())
 }
 
+/// The commands of a test a script can give too, where the run is one (`tests`: `LEONIDA_GAME_ACTIONS=1`, not the
+/// trainer alone): the streets emptied, and what DLSS frame generation is told. Done at once; `None` for any other.
+fn test_command(command: &Command, tests: bool) -> Option<Result<(), String>> {
+    let mine = match command {
+        Command::Compare(_) => true,
+        Command::Menu(id, _) => id == "world.empty",
+        _ => false,
+    };
+    if !mine {
+        return None;
+    }
+    if !tests {
+        return Some(Err("for a test: LEONIDA_GAME_ACTIONS=1 allows it".into()));
+    }
+    Some(match command {
+        Command::Compare(what) => {
+            leonida_hle::dlssfg::compare(*what);
+            Ok(())
+        }
+        Command::Menu(id, value) => menu_value(id, *value).and_then(|value| {
+            available(id).unwrap_or_else(|| Err(format!("{id}: not an action")))?;
+            apply(id, value).unwrap_or_else(|| Err(format!("{id}: not taken"))).map(|_| ())
+        }),
+        _ => return None,
+    })
+}
+
 /// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
 fn script_command(text: &str) -> Result<(), String> {
-    let request = match parse_command(text)? {
+    let command = parse_command(text)?;
+    let tests = places::wanted_with(std::env::var_os(places::ENV).as_deref(), false);
+    if let Some(done) = test_command(&command, tests) {
+        log(&format!("a script asks {command:?}: {done:?}"));
+        return done;
+    }
+    let request = match command {
         Command::Do(request) => request,
         Command::WeatherNamed(name) => {
             let found = GAME
@@ -2559,7 +2608,7 @@ fn script_command(text: &str) -> Result<(), String> {
                 found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32,
             )
         }
-        Command::Menu(..) | Command::Check | Command::Online(..) => {
+        Command::Menu(..) | Command::Check | Command::Online(..) | Command::Compare(..) => {
             return Err("menu, check and online are for tests, not for a script".into());
         }
     };
@@ -3927,6 +3976,26 @@ mod tests {
         assert!(parse_command("lookpush 0 0").is_err());
         assert_eq!(parse_command("online host:7788"), Ok(Command::Online("host:7788".to_owned())));
         assert!(parse_command("online").is_err());
+        // What frame generation is told, and what of a test's a script can ask for.
+        use leonida_hle::dlssfg::Compared;
+        let c = |what| Ok(Command::Compare(what));
+        assert_eq!(parse_command("fgsep 1.5"), c(Compared::Separation(Some(1.5))));
+        assert_eq!(parse_command("fgsep 0"), c(Compared::Separation(None)));
+        assert_eq!(parse_command("fgdilated 1"), c(Compared::Dilated(true)));
+        assert_eq!(parse_command("fgformats 0"), c(Compared::Formats(false)));
+        for wrong in ["fgsep", "fgsep -1", "fgsep 200", "fgsep near", "fgdilated", "fgformats on"] {
+            assert!(parse_command(wrong).is_err(), "{wrong:?}");
+        }
+        let empty = Command::Menu("world.empty".into(), Some(1.0));
+        for command in [&empty, &Command::Compare(Compared::Dilated(false))] {
+            assert!(test_command(command, false).is_some_and(|done| done.is_err()), "{command:?}");
+        }
+        assert_eq!(test_command(&Command::Compare(Compared::Separation(None)), true), Some(Ok(())));
+        // (The title's code is not there in a test: a reason, not a refusal as another item's.)
+        assert!(test_command(&empty, true).is_some());
+        for other in [Command::Check, Command::Online("host".into()), Command::Menu("weapons.all".into(), None), Command::Do(Request::Info)] {
+            assert_eq!(test_command(&other, true), None, "{other:?}");
+        }
         // A mod starts no session of its own.
         assert!(script_command("online host").is_err());
         assert_eq!(parse_command(" cheat 2 "), d(Request::Cheat(2)));

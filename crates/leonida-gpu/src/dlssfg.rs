@@ -2007,7 +2007,10 @@ fn the_sets_are_bounded_by_what_they_take() {
 enum Next {
     /// Nothing waits: until told.
     Idle,
+    /// A picture is due then.
     Wait(Duration),
+    /// The card has not made them yet: look again then.
+    Look(Duration),
     /// Something was shown: look again.
     Again,
 }
@@ -2370,7 +2373,7 @@ impl Presenting {
         }
         let made = made_batches(side.batches.iter().map(|b| b.made), finished);
         if made == 0 {
-            return Next::Wait(Duration::from_micros(500));
+            return Next::Look(Duration::from_micros(500));
         }
         if made > 2 {
             // Too far behind: this frame's generated pictures are let go.
@@ -2875,7 +2878,11 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
+    map.set_u32(c"DLSSG.MvecDilated", u32::from(vectors_dilated()));
+    if let Some(metres) = separation_metres() {
+        // (Unset, NGX keeps its own, as before.)
+        map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", object_separation(Some(metres), view.near));
+    }
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
@@ -2891,6 +2898,164 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// What a comparison of the generated frames changes while the game runs
+/// (`apps/leonida` `game_actions`, the commands `fgsep`, `fgdilated` and
+/// `fgformats` of a test): two settings filmed in one run, turn by turn, are
+/// compared at the same place and light; two runs are not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compared {
+    /// In place of `LEONIDA_FG_SEPARATION`, in metres; none: DLSS-G's own.
+    Separation(Option<f32>),
+    /// In place of `LEONIDA_FG_DILATED`.
+    Dilated(bool),
+    /// In place of `LEONIDA_FG_FORMATS`.
+    Formats(bool),
+}
+
+impl Compared {
+    /// The separation `metres` asks for: 0 for DLSS-G's own, else as
+    /// `LEONIDA_FG_SEPARATION`.
+    pub fn separation(metres: f32) -> Option<Compared> {
+        if metres == 0.0 {
+            return Some(Compared::Separation(None));
+        }
+        (0.05..=100.0).contains(&metres).then_some(Compared::Separation(Some(metres)))
+    }
+}
+
+/// [`Compared::Separation`] as last asked: its bits, 0 for DLSS-G's own.
+static SEPARATION_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+/// [`Compared::Dilated`] and [`Compared::Formats`] as last asked, 0 or 1.
+static DILATED_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+static FORMATS_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+/// The environment decides (as a distance's bits: not a number).
+const NOT_ASKED: u32 = u32::MAX;
+
+/// Takes `what` from the next frame given to DLSS-G on.
+pub fn compare(what: Compared) {
+    match what {
+        Compared::Separation(metres) => SEPARATION_ASKED.store(metres.map_or(0, f32::to_bits), Relaxed),
+        Compared::Dilated(on) => DILATED_ASKED.store(u32::from(on), Relaxed),
+        Compared::Formats(on) => FORMATS_ASKED.store(u32::from(on), Relaxed),
+    }
+    tracing::info!(?what, "frame generation: a test asks for another setting");
+}
+
+fn asked_or(asked: &AtomicU32, otherwise: impl FnOnce() -> bool) -> bool {
+    match asked.load(Relaxed) {
+        NOT_ASKED => otherwise(),
+        on => on != 0,
+    }
+}
+
+/// `LEONIDA_FG_FORMATS=1` (off unless asked), or a test's answer: DLSS-G's
+/// options name the formats of the frame's textures (`crate::slfg`).
+pub(crate) fn gives_formats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_or(&FORMATS_ASKED, || *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_FG_FORMATS")))
+}
+
+/// `LEONIDA_FG_SEPARATION`, or a test's answer ([`Compared`]): how far apart in
+/// depth, in metres, two pixels side by side are for DLSS-G to take them for
+/// two objects, not one surface. None: DLSS-G's own ([`SEPARATION`]).
+fn separation_metres() -> Option<f32> {
+    static METRES: OnceLock<Option<f32>> = OnceLock::new();
+    match SEPARATION_ASKED.load(Relaxed) {
+        NOT_ASKED => {}
+        0 => return None,
+        bits => return Some(f32::from_bits(bits)),
+    }
+    *METRES.get_or_init(|| {
+        let value = std::env::var("LEONIDA_FG_SEPARATION").ok()?;
+        let metres = separation_from(&value);
+        match metres {
+            Some(metres) => tracing::info!(metres, "frame generation: depth between two objects given to DLSS-G (LEONIDA_FG_SEPARATION)"),
+            None if value.trim().is_empty() => {}
+            None => tracing::warn!("LEONIDA_FG_SEPARATION: {value:?} is not a distance from 0.05 to 100 metres; DLSS-G keeps its own"),
+        }
+        metres
+    })
+}
+
+fn separation_from(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|metres| (0.05..=100.0).contains(metres))
+}
+
+/// DLSS-G's default `minRelativeLinearDepthObjectSeparation`, in its unit: the
+/// inverse of the depth value (of one less it, not inverted), which is the
+/// distance over the near plane's. At the title's near plane on foot, 0.15 m,
+/// it is 6 m: a character and what is less than 6 m behind are one surface.
+const SEPARATION: f32 = 40.0;
+
+/// `metres` in that unit for a camera whose near plane is at `near`.
+fn object_separation(metres: Option<f32>, near: f32) -> f32 {
+    match metres {
+        Some(metres) if near.is_finite() && near > 0.0 => metres / near,
+        _ => SEPARATION,
+    }
+}
+
+/// `LEONIDA_FG_DILATED=1`: DLSS-G is told the motion vectors are dilated
+/// already, so it does not widen the nearer object's vectors by a pixel of
+/// the render size itself. The title's are not (its G-buffer's own, as given
+/// to DLSS), so off is right by the guide; for comparing the outline of a
+/// moving character.
+fn vectors_dilated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_or(&DILATED_ASKED, || {
+        *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_FG_DILATED");
+            if on {
+                tracing::info!("frame generation: DLSS-G is told the motion vectors are dilated already (LEONIDA_FG_DILATED)");
+            }
+            on
+        })
+    })
+}
+
+/// The settings of a test go before the environment's, each until the next,
+/// and a distance NVIDIA's field has no use for is refused.
+#[cfg(test)]
+#[test]
+fn a_tests_setting_goes_before_the_environments() {
+    let asked = AtomicU32::new(NOT_ASKED);
+    assert!(asked_or(&asked, || true) && !asked_or(&asked, || false));
+    asked.store(0, Relaxed);
+    assert!(!asked_or(&asked, || true));
+    asked.store(1, Relaxed);
+    assert!(asked_or(&asked, || false));
+    // (None of the distances taken has the bits of "not asked" or of 0.)
+    for (metres, setting) in [
+        (0.0, Some(Compared::Separation(None))),
+        (0.05, Some(Compared::Separation(Some(0.05)))),
+        (100.0, Some(Compared::Separation(Some(100.0)))),
+        (0.01, None),
+        (101.0, None),
+        (-1.0, None),
+        (f32::NAN, None),
+    ] {
+        assert_eq!(Compared::separation(metres), setting, "{metres}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn object_separation_is_in_metres_and_dlss_gs_own_unless_asked() {
+    assert_eq!(object_separation(None, 0.15), 40.0);
+    // DLSS-G's own is 6 m on foot.
+    assert!((object_separation(Some(6.0), 0.15) - 40.0).abs() < 1e-3);
+    assert!((object_separation(Some(0.6), 0.15) - 4.0).abs() < 1e-3);
+    // The same distance whatever the near plane.
+    assert!((object_separation(Some(0.6), 0.3) - 2.0).abs() < 1e-3);
+    for near in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(object_separation(Some(1.0), near), 40.0);
+    }
+    assert_eq!(separation_from(" 0.8 "), Some(0.8));
+    for refused in ["", "0", "-1", "101", "NaN", "inf", "near"] {
+        assert_eq!(separation_from(refused), None, "{refused:?}");
+    }
 }
 
 /// Why a generation failed where NGX's evaluation returned the failure
@@ -3870,7 +4035,7 @@ pub(crate) fn present(
         if p.show.is_some() {
             p.to_show(VecDeque::from([Shown::Kept]));
             drop(presenting);
-            WAITING.notify_one();
+            crate::fgclock::wake(&WAITING);
             return true;
         }
         p.show(host, Shown::Kept);
@@ -3887,7 +4052,7 @@ pub(crate) fn present(
         // Each at its step behind the last one shown ([`Presenting::show_next`]).
         p.to_show((0..each as usize).map(Shown::Generated).chain([Shown::Kept]).collect());
         drop(presenting);
-        WAITING.notify_one();
+        crate::fgclock::wake(&WAITING);
         return true;
     }
     // The first generated frame now; the others and the title's own at
@@ -3901,7 +4066,7 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
-    WAITING.notify_one();
+    crate::fgclock::wake(&WAITING);
     true
 }
 
@@ -3957,8 +4122,10 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+/// The thread that shows the pictures that wait, each at its time
+/// ([`crate::fgclock`]).
 fn pacer() {
+    use crate::fgclock::End;
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
@@ -3972,7 +4139,8 @@ fn pacer() {
             presenting = match p.show_next(host) {
                 Next::Again => presenting,
                 Next::Idle => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-                Next::Wait(time) => WAITING.wait_timeout(presenting, time).unwrap_or_else(|e| e.into_inner()).0,
+                Next::Wait(time) => crate::fgclock::wait(&PRESENTING, presenting, &WAITING, time, End::Sharp),
+                Next::Look(time) => crate::fgclock::wait(&PRESENTING, presenting, &WAITING, time, End::Loose),
             };
             continue;
         }
@@ -3998,10 +4166,8 @@ fn pacer() {
                     *at += shift;
                 }
             } else {
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                presenting =
+                    crate::fgclock::wait(&PRESENTING, presenting, &WAITING, Duration::from_micros(500), End::Loose);
                 continue;
             }
         }
@@ -4011,7 +4177,7 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    crate::fgclock::wait(&PRESENTING, presenting, &WAITING, at - now, End::Sharp)
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -4491,9 +4657,9 @@ impl ForStreamline {
             motion_vectors_3d: abi::FALSE,
             reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
+            motion_vectors_dilated: abi::boolean(vectors_dilated()),
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
+            min_relative_linear_depth_object_separation: object_separation(separation_metres(), camera.near),
         }
     }
 }

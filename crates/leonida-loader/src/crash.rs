@@ -79,14 +79,25 @@ pub fn log_note(line: &str) {
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    append_record(file, now, std::process::id(), text);
+}
+
+/// Appends one record, its header and its text in a single write. Threads fail
+/// together (a removed device fails every list's reset), and a formatted write
+/// goes out piece by piece: records came out in one another ("unix time unix
+/// time 17..."), and the launcher found this run's in none. An append is put
+/// whole at the end of the file. Adapted from a GPL-3.0-or-later port
+/// (docs/credits.md).
+fn append_record(file: &std::path::Path, now: u64, process: u32, text: &str) {
+    use std::io::Write;
+    let record = format!("unix time {now}, process {process}\n{text}\n");
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = f.write_all(record.as_bytes());
     }
 }
 
@@ -1611,6 +1622,27 @@ mod tests {
                 .add(offset)
                 .cast::<u32>()
                 .write_unaligned(value);
+        }
+    }
+
+    #[test]
+    fn records_of_threads_that_fail_together_stay_whole() {
+        let file = std::env::temp_dir().join(format!("leonida-crash-records-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let body = "host GPU failure: a list did not reset\n  title said: loading";
+        std::thread::scope(|scope| {
+            for thread in 0..8u32 {
+                let file = &file;
+                scope.spawn(move || (0..50).for_each(|i| append_record(file, 1_797_353_951 + i, 21_032 + thread, body)));
+            }
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let records: Vec<&str> = text.split_terminator(&format!("\n{body}\n")).collect();
+        assert_eq!(records.len(), 8 * 50);
+        for header in records {
+            let (time, process) = header.strip_prefix("unix time ").and_then(|h| h.split_once(", process ")).unwrap();
+            assert!(time.parse::<u64>().is_ok() && process.parse::<u32>().is_ok(), "{header:?}");
         }
     }
 

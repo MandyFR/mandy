@@ -1039,17 +1039,41 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating (first generated frame presented)");
-        }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+    if noted(&SHOWN_EACH, &GENERATED, r.enabled, &status) {
+        tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating (first generated frame presented)");
     }
+}
+
+/// The pictures a present showed for the title's one, for the menu and the
+/// overlay (`shown`: 0 where it generated none, so that a present that was
+/// plain or failed does not leave the last one's multiplier up), and the
+/// generated ones counted. Whether they are the run's first. Adapted from a
+/// GPL-3.0-or-later port (docs/credits.md).
+fn noted(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, status: &PresentStatus) -> bool {
+    let each = if enabled && status.frame_gen_result >= 0 && status.frames_presented > 1 { status.frames_presented } else { 0 };
+    shown.store(each, Relaxed);
+    each != 0 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The multiplier said is the last present's: gone with a plain or failed
+    /// one, back with the next that generates, the first said once.
+    #[test]
+    fn a_plain_or_failed_present_takes_the_multiplier_down() {
+        let (shown, generated) = (AtomicU32::new(0), AtomicU64::new(0));
+        let status = |frames_presented, frame_gen_result| PresentStatus { frames_presented, frame_gen_result, ..Default::default() };
+        assert!(noted(&shown, &generated, true, &status(2, 0)));
+        for (enabled, plain) in [(true, status(1, 0)), (true, status(0, 0)), (true, status(2, -1)), (false, status(2, 0))] {
+            shown.store(2, Relaxed);
+            assert!(!noted(&shown, &generated, enabled, &plain));
+            assert_eq!((shown.load(Relaxed), generated.load(Relaxed)), (0, 1));
+        }
+        assert!(!noted(&shown, &generated, true, &status(4, 0)));
+        assert_eq!((shown.load(Relaxed), generated.load(Relaxed)), (4, 4));
+    }
 
     /// A present without a status counts as a present, its pictures not at all.
     #[test]

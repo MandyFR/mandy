@@ -4588,7 +4588,8 @@ impl State {
             {
                 let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
                 // SAFETY: an open list and a live pipeline (a raw one lives for the run).
-                unsafe { l.SetPipelineState(pso) };
+                let set = || unsafe { l.SetPipelineState(pso) };
+                if raw.pso.is_some() { set() } else { p.first_bind.run(pso.as_raw() as usize, set) }
             }
             self.host_pipeline = pso.as_raw() as usize;
             list.binds_pipeline(pso, &p.root, &p.name);
@@ -8942,6 +8943,10 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none() && split > 1)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // (Ahead of the refresh and of the fetch.)
+        if p.far_windows && crate::barriers::far_windows_wait() {
+            crate::barriers::wait(list, crate::barriers::Wait::FarWindows);
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {

@@ -273,7 +273,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // (Digits alone: a slice inside a longer character ends the game, and a
+    // sign passes for a digit.)
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -449,6 +451,38 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
     Triggers {
         left: transition(sent.left, wanted.left),
         right: transition(sent.right, wanted.right),
+    }
+}
+
+/// The triggers whose release a pad did not get: sent once more with the next
+/// report, though the title asks nothing new, or the trigger stays stiff until
+/// the next effect. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+#[cfg(any(windows, test))]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct Unreleased {
+    left: bool,
+    right: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Unreleased {
+    fn any(self) -> bool {
+        self.left || self.right
+    }
+
+    /// `next`, with the releases owed where it has nothing for the trigger:
+    /// owed no more.
+    fn with(&mut self, next: Triggers) -> Triggers {
+        let owed = std::mem::take(self);
+        let pick = |effect: Trigger, owed: bool| if owed && effect[0] == 0 { effect_off() } else { effect };
+        Triggers { left: pick(next.left, owed.left), right: pick(next.right, owed.right) }
+    }
+
+    /// The report with `next` was not written, over effects `sent` before it:
+    /// what it was to release is owed, once.
+    fn not_written(&mut self, sent: Triggers, next: Triggers) {
+        let released = |was: Trigger, next: Trigger| was[0] != 0 && was[0] != 0x05 && next[0] == 0x05;
+        *self = Unreleased { left: released(sent.left, next.left), right: released(sent.right, next.right) };
     }
 }
 
@@ -1821,6 +1855,7 @@ mod host {
         let mut headphones = false;
         let wired_dualsense = kind == Sony::DualSense && !bluetooth;
         let mut write_failed = false;
+        let mut unreleased = super::Unreleased::default();
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1840,13 +1875,14 @@ mod host {
                 AudioPath::Jack
             };
             let need_path = wanted_path != sent_path;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar || need_path)
+            let changed = wanted != sent || wanted_triggers != sent_triggers || need_lightbar || need_path;
+            if (changed || unreleased.any())
                 && reports.output > 0
                 && !wrote.is_null()
             {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                let next_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                let outgoing_triggers = unreleased.with(next_triggers);
                 sent = wanted;
-                sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
                 let mut report = rumble_report_with_lightbar(
                     kind,
@@ -1870,8 +1906,12 @@ mod host {
                         }
                     );
                 }
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                let written = write(handle, wrote, &report);
+                if !written && kind == Sony::DualSense {
+                    unreleased.not_written(sent_triggers, next_triggers);
+                }
+                sent_triggers = wanted_triggers;
+                if !written && !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -2734,6 +2774,36 @@ mod tests {
         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
         assert_eq!(parse_lightbar_color("invalid"), None);
+        assert_eq!(parse_lightbar_color(" 0afF01 "), Some([0x0A, 0xFF, 0x01]));
+        // Six bytes that are no colour: a character across two channels, a sign.
+        for raw in ["a\u{20ac}bc", "#ab\u{20ac}d", "\u{e9}\u{e9}\u{e9}", "#+f+f+f", "ff00+1", "#ff00zz", "", "#", "##123456"] {
+            assert_eq!(parse_lightbar_color(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_release_that_was_not_written_goes_out_once_more() {
+        let active = Triggers { left: [0x21; 11], right: [0x26; 11] };
+        let wanted = Triggers { left: [0; 11], ..active };
+        let mut owed = super::Unreleased::default();
+        let next = resolve_trigger_transition(active, wanted);
+        assert_eq!(owed.with(next).left, effect_off());
+        assert!(!owed.any());
+        // Not written: owed for the left alone, with nothing new asked.
+        owed.not_written(active, next);
+        assert_eq!(owed, super::Unreleased { left: true, right: false });
+        let next = resolve_trigger_transition(wanted, wanted);
+        assert_eq!(next.left, [0; 11]);
+        let again = owed.with(next);
+        assert_eq!((again.left, again.right), (effect_off(), active.right));
+        // Not written either: no third time.
+        owed.not_written(wanted, next);
+        assert!(!owed.any());
+        // A new effect goes before a release owed.
+        owed.not_written(active, resolve_trigger_transition(active, Triggers::default()));
+        assert_eq!(owed, super::Unreleased { left: true, right: true });
+        assert_eq!(owed.with(active), active);
+        assert!(!owed.any());
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

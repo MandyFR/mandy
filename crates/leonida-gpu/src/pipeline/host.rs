@@ -716,9 +716,19 @@ pub(crate) struct HostPipeline {
     /// A program of the hair resolve, whose table names the hair's colour
     /// textures (`crate::hairtables`).
     pub(crate) hair_resolve: bool,
+    /// The pixel shader of the distant buildings' lit windows is in it
+    /// (`crate::barriers::is_far_windows`).
+    pub(crate) far_windows: bool,
+    /// Whether a thread has bound it yet ([`super::first_bind`]).
+    pub(crate) first_bind: super::first_bind::FirstBind,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// Whether one of `stages` is the distant windows' pixel shader.
+fn draws_far_windows(stages: &[Stage]) -> bool {
+    stages.iter().any(|s| crate::barriers::is_far_windows(s.shader.stage, &s.shader.hash))
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -1098,6 +1108,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 hair_resolve: bound.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)),
+                far_windows: false,
+                first_bind: Default::default(),
                 mesh: false,
                 pso,
                 root,
@@ -1157,6 +1169,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 hair_resolve: false,
+                far_windows: draws_far_windows(&bound),
+                first_bind: Default::default(),
                 mesh: true,
                 pso,
                 root,
@@ -1286,6 +1300,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             hair_resolve: false,
+            far_windows: draws_far_windows(&bound),
+            first_bind: Default::default(),
             mesh: false,
             pso,
             root,

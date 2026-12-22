@@ -138,6 +138,8 @@ mod meshreport;
 pub(crate) mod fg_notice;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
 mod fgcap;
+/// The waits of the thread that shows leonida's own generated pictures.
+mod fgclock;
 mod low_commit;
 #[cfg(windows)]
 pub mod nvprofile;
