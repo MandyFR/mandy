@@ -227,7 +227,7 @@ fn present(folder: &Path, card: usize, from: usize) {
         waves.WaveLaneCountMax,
         rays.RaytracingTier.0 / 10,
         rays.RaytracingTier.0 % 10,
-        if wide { "large" } else { "portable" }
+        if wide { "large" } else { "portable only" }
     ));
     let barycentrics = more.BarycentricsSupported.as_bool();
     let yes = |b: bool| if b { "yes" } else { "no" };
@@ -295,10 +295,12 @@ fn wide_heap(device: &ID3D12Device) -> bool {
     unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.is_ok()
 }
 
-/// The shaders Mandy takes on such a card, sorted: those of the folder or of its large heap, the raw ones, NVIDIA's own.
+/// The shaders Mandy may take on such a card, sorted: the folder's own always, as it takes those on every card as long as one
+/// of them has no variant for the large heap (`missing_wide_variants`); those variants on a card that holds that heap; the raw
+/// ones; NVIDIA's own.
 fn files(folder: &Path, wide: bool, nvidia: bool) -> Vec<String> {
     let mut found = Vec::new();
-    for (within, taken) in [("", !wide), ("heap-2097152/", wide), ("raw/", true), ("nvidia-od/", nvidia)] {
+    for (within, taken) in [("", true), ("heap-2097152/", wide), ("raw/", true), ("nvidia-od/", nvidia)] {
         let entries = std::fs::read_dir(folder.join(within)).into_iter().flatten().flatten();
         let names = entries.filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".dxil"));
         found.extend(names.filter(|_| taken).map(|n| format!("{within}{n}")));
@@ -443,5 +445,25 @@ fn root_signature(device: &ID3D12Device, bindings: &[Binding]) -> windows::core:
         D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
         let blob = blob.expect("serialized");
         device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folders_own_shaders_are_always_among_those_presented() {
+        let folder = std::env::temp_dir().join(format!("shader-check-{}", std::process::id()));
+        for within in ["", "heap-2097152", "raw", "nvidia-od"] {
+            std::fs::create_dir_all(folder.join(within)).unwrap();
+            std::fs::write(folder.join(within).join("a.compute.dxil"), "").unwrap();
+            std::fs::write(folder.join(within).join("a.compute.views"), "").unwrap();
+        }
+        let [all, own, raw] = ["heap-2097152/a.compute.dxil", "a.compute.dxil", "raw/a.compute.dxil"].map(String::from);
+        assert_eq!(files(&folder, false, false), [own.clone(), raw.clone()]);
+        assert_eq!(files(&folder, true, false), [own, all, raw]);
+        assert_eq!(files(&folder, true, true).len(), 4);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

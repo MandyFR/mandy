@@ -31,55 +31,38 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
+use leonida_core::title_code::{Code, Expected, call_bytes};
 use leonida_loader::callhook::{self, Regs};
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
-// ---- the title's code, by offset in the image ----
+// ---- the title's code, by offset in the image (its length and hash: none of its bytes are here) ----
 
 /// The wait for a graph of tasks (`graph` in rcx): `push rsi; sub rsp, 20h`.
 const WAIT: usize = 0x0509_8940;
-const WAIT_BYTES: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20];
+const WAIT_CODE: Code = Code::new(5, 0xfd28_db75_7896_511c);
 /// Its last step, the graph's count set to 0, then a jump back to its return.
 const WAIT_END: usize = 0x0509_8990;
-const WAIT_END_BYTES: [u8; 7] = [0xC7, 0x41, 0x48, 0x00, 0x00, 0x00, 0x00];
-const WAIT_END_AFTER: [u8; 2] = [0xEB, 0xB3];
+const WAIT_END_CODE: Code = Code::new(7, 0xb8cf_a414_c8a3_56a7);
+const WAIT_END_AFTER: Code = Code::new(2, 0x0a71_8d07_b6d4_8f5b);
 /// Where the main thread's wait for the world's update returns to.
 const WORLD_WAIT_RETURN: usize = 0x0067_B779;
 /// `wake(pool, n)`: wakes sleepers until `n` workers of the pool are awake. Whole.
 const WAKE: usize = 0x04DA_4240;
-const WAKE_BYTES: [u8; 150] = [
-    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6, //
-    0x74, 0x79, 0x48, 0x8B, 0x01, 0x39, 0xF2, 0x49, 0x89, 0xF0, 0x0F, 0x4D, 0xD6, 0x49, 0xC1, 0xE0, //
-    0x06, 0x45, 0x31, 0xC9, 0x66, 0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, //
-    0x46, 0x8B, 0x54, 0x08, 0x10, 0x49, 0x83, 0xC1, 0x40, 0x44, 0x29, 0xD2, 0x4D, 0x39, 0xC8, 0x75, //
-    0xEF, 0x85, 0xD2, 0x7E, 0x46, 0xBF, 0x01, 0x00, 0x00, 0x00, 0xBB, 0x10, 0x00, 0x00, 0x00, 0x48, //
-    0x8B, 0x01, 0x44, 0x8B, 0x04, 0x18, 0x45, 0x85, 0xC0, 0x75, 0x20, 0xC7, 0x04, 0x18, 0x01, 0x00, //
-    0x00, 0x00, 0xFF, 0xCA, 0x49, 0x89, 0xCE, 0x48, 0x8B, 0x44, 0x18, 0x08, 0x89, 0xD5, 0x48, 0x89, //
-    0xC1, 0xE8, 0x7A, 0x16, 0x26, 0xFB, 0x4C, 0x89, 0xF1, 0x89, 0xEA, 0x48, 0x39, 0xF7, 0x73, 0x0B, //
-    0x48, 0xFF, 0xC7, 0x48, 0x83, 0xC3, 0x40, 0x85, 0xD2, 0x7F, 0xC4, 0x48, 0x83, 0xC4, 0x20, 0x5B, //
-    0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3,
-];
+const WAKE_CODE: Code = Code::new(150, 0xcb37_03ec_74e3_f60d);
 /// What makes a pool, with the address of the pools and their stride in it.
 const MAKE_POOL: usize = 0x0582_CAB0;
-const MAKE_POOL_BYTES: [u8; 21] = [
-    0x89, 0xC8, 0x49, 0x89, 0xD0, 0x89, 0xCA, 0x48, 0x8D, 0x0D, 0x42, 0x32, 0x99, 0x01, 0x48, 0xC1, 0xE0, 0x06, 0x48, //
-    0x01, 0xC1,
-];
+const MAKE_POOL_CODE: Code = Code::new(21, 0xaf2a_f06a_d9fa_954c);
 /// What takes a job from a pool, with the levels' stride in it.
 const TAKE_JOB: usize = 0x04D9_D9F0;
-const TAKE_JOB_BYTES: [u8; 33] = [
-    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x63, 0x79, 0x18, 0x48, 0x85, 0xFF, 0x78, 0x44, 0x48, 0x69, 0xDF, //
-    0x08, 0x60, 0x00, 0x00, 0x48, 0x89, 0xCE, 0x48, 0xFF, 0xC7, 0x48, 0x8B, 0x4E, 0x08,
-];
+const TAKE_JOB_CODE: Code = Code::new(33, 0xb19c_7114_db5c_c2a2);
 /// Whether a level is empty: its two counts compared.
 const LEVEL_EMPTY: usize = 0x04D9_DA50;
-const LEVEL_EMPTY_BYTES: [u8; 11] = [0x8B, 0x01, 0x8B, 0x49, 0x04, 0x39, 0xC8, 0x0F, 0x94, 0xC0, 0xC3];
+const LEVEL_EMPTY_CODE: Code = Code::new(11, 0x8be8_ba7f_8422_c8a8);
 /// The call by which a thread waits for a descriptor, and the function it calls.
 const DESCRIPTOR_WAIT: usize = 0x005D_F640;
-const DESCRIPTOR_WAIT_BYTES: [u8; 5] = [0xE8, 0x8B, 0x8E, 0xB9, 0xFF];
 const EVENT_WAIT: usize = 0x0017_84D0;
-const EVENT_WAIT_BYTES: [u8; 12] = [0xBA, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0xFF, 0x25, 0x44, 0xB6, 0x61, 0x06];
+const EVENT_WAIT_CODE: Code = Code::new(12, 0xd8c1_df08_8414_edda);
 
 /// The pools, side by side; the first two are those the frame's jobs go to.
 const POOLS: usize = 0x071B_FD00;
@@ -92,6 +75,20 @@ const WORKER_AWAKE: usize = 0x10;
 const LEVEL_STRIDE: usize = 0x6008;
 /// What a level holds at most.
 const LEVEL_ROOM: u32 = 2048;
+
+/// Every place looked at before one is changed, but the call that waits for a descriptor.
+fn places() -> [(usize, Code); 8] {
+    [
+        (WAIT, WAIT_CODE),
+        (WAIT_END, WAIT_END_CODE),
+        (WAIT_END + WAIT_END_CODE.length(), WAIT_END_AFTER),
+        (WAKE, WAKE_CODE),
+        (MAKE_POOL, MAKE_POOL_CODE),
+        (TAKE_JOB, TAKE_JOB_CODE),
+        (LEVEL_EMPTY, LEVEL_EMPTY_CODE),
+        (EVENT_WAIT, EVENT_WAIT_CODE),
+    ]
+}
 
 // ---- the switch ----
 
@@ -410,23 +407,17 @@ pub fn install(hash: &str, base: usize) {
         tracing::warn!("LEONIDA_JOIN_WAKE, LEONIDA_MAIN_PRIORITY: another build of the title; off");
         return;
     }
-    let code: [(usize, &[u8]); 9] = [
-        (WAIT, &WAIT_BYTES),
-        (WAIT_END, &WAIT_END_BYTES),
-        (WAIT_END + WAIT_END_BYTES.len(), &WAIT_END_AFTER),
-        (WAKE, &WAKE_BYTES),
-        (MAKE_POOL, &MAKE_POOL_BYTES),
-        (TAKE_JOB, &TAKE_JOB_BYTES),
-        (LEVEL_EMPTY, &LEVEL_EMPTY_BYTES),
-        (DESCRIPTOR_WAIT, &DESCRIPTOR_WAIT_BYTES),
-        (EVENT_WAIT, &EVENT_WAIT_BYTES),
-    ];
-    for (at, bytes) in code {
-        // SAFETY: code of the image of that build, mapped.
-        if unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) } != bytes {
-            tracing::warn!("LEONIDA_JOIN_WAKE, LEONIDA_MAIN_PRIORITY: other code at {at:#x}; off");
-            return;
-        }
+    let code = places();
+    let descriptor_wait_call = call_bytes(DESCRIPTOR_WAIT, EVENT_WAIT);
+    // SAFETY (the two): code of the image of that build, mapped.
+    let other = code
+        .iter()
+        .find(|(at, code)| unsafe { code.read(base + at) }.is_none())
+        .map(|&(at, _)| at)
+        .or_else(|| unsafe { descriptor_wait_call.read(base + DESCRIPTOR_WAIT) }.is_none().then_some(DESCRIPTOR_WAIT));
+    if let Some(at) = other {
+        tracing::warn!("LEONIDA_JOIN_WAKE, LEONIDA_MAIN_PRIORITY: other code at {at:#x}; off");
+        return;
     }
     let placed = Placed {
         base,
@@ -445,12 +436,12 @@ pub fn install(hash: &str, base: usize) {
     // SAFETY (the three): the code compared above, before the title runs; nothing jumps inside the bytes replaced
     // (an entry's, one instruction's, one call's).
     if mode != Mode::Off
-        && let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, wait_ends) }
+        && let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_CODE, wait_ends) }
     {
         tracing::warn!("LEONIDA_JOIN_WAKE: the wait's end not placed ({e:#}); off");
         return;
     }
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT, &WAIT_BYTES, wait_begins) } {
+    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT, &WAIT_CODE, wait_begins) } {
         tracing::warn!("LEONIDA_JOIN_WAKE, LEONIDA_MAIN_PRIORITY: the wait's start not placed ({e:#}); off");
         return;
     }
@@ -458,7 +449,7 @@ pub fn install(hash: &str, base: usize) {
         return;
     }
     if let Err(e) =
-        unsafe { leonida_loader::call_site(base + DESCRIPTOR_WAIT, &DESCRIPTOR_WAIT_BYTES, descriptor_wait as *const () as usize) }
+        unsafe { leonida_loader::call_site(base + DESCRIPTOR_WAIT, &descriptor_wait_call, descriptor_wait as *const () as usize) }
     {
         tracing::warn!("LEONIDA_JOIN_WAKE: the wait for descriptors not placed ({e})");
     }
@@ -471,6 +462,17 @@ pub fn install(hash: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable); skipped without.
+    #[test]
+    fn every_place_is_the_builds() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let there = |rva: usize, len: usize| leonida_core::title_code::in_file(&file, rva, len);
+        for (at, code) in places() {
+            assert!(there(at, code.length()).is_some_and(|found| code.is(found)), "title+{at:#x}");
+        }
+        assert_eq!(there(DESCRIPTOR_WAIT, 5), Some(&call_bytes(DESCRIPTOR_WAIT, EVENT_WAIT)[..]));
+    }
 
     #[test]
     fn the_values_read_as_documented() {
@@ -565,11 +567,6 @@ mod tests {
         assert_eq!(unsafe { pool(torn.pool.as_ptr() as usize, 1) }, Some(Pool { workers: 3, awake: 0, queued: 0 }));
         // SAFETY: a pool not made yet.
         assert_eq!(unsafe { pool([0u64; 8].as_ptr() as usize, 0) }, None);
-    }
-
-    #[test]
-    fn the_descriptor_call_names_the_event_wait() {
-        assert!(callhook::is_call_to(&DESCRIPTOR_WAIT_BYTES, DESCRIPTOR_WAIT, EVENT_WAIT));
     }
 
     #[test]

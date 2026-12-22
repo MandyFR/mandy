@@ -3,6 +3,7 @@
 //! target allocation and pause-map behavior are being validated.
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions};
+use leonida_core::title_code::Code;
 use leonida_pe::ImageInfo;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
@@ -196,8 +197,8 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     // The title normally rebuilds these resources only when its legacy UI
     // flag changes. This checked stub can request the same path for a size
     // change, while retaining the original comparison on all other resets.
-    let compare = base + 0x0248_d829;
-    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
+    let compare = base + 0x0248_d829; // it compares the flag, title+0xa9438f4
+    let expected = Code::new(6, 0xe5bb_f3b6_8ac7_4d08);
     let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
     // SAFETY: the title image is hash-verified and no title thread runs yet.
     unsafe { leonida_loader::call_stub(compare, &expected, &stub) }?;

@@ -746,14 +746,10 @@ impl Live {
     /// What `threads` recording threads do in the image at `base`, with `few`
     /// long phases ahead of their turn at once if the threads allow it.
     fn new(q: &PhaseQueue, base: usize, few: usize, threads: usize, priority: bool) -> Self {
-        let named = |site: &leonida_game::mips::CallSite| {
-            let rel = i32::from_le_bytes([site.bytes[1], site.bytes[2], site.bytes[3], site.bytes[4]]);
-            (base + site.rva + 5).wrapping_add_signed(rel as isize)
-        };
         Self {
             order: Order::new(Places::of(q, base), base),
-            lock: named(&q.lock_to_take),
-            exec: named(&q.exec),
+            lock: base + q.lock_to_take.target,
+            exec: base + q.exec.target,
             most: most_ahead(few, threads) as u32,
             now: AtomicU32::new(most_ahead(few, threads) as u32),
             asks_card: AtomicBool::new(false),
@@ -858,9 +854,7 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize, splits: bool) 
     // Both calls are looked at before one is replaced: a task moved and not
     // counted when done would be ahead of its turn for good.
     // SAFETY: the table is for this exact image (its hash), mapped at `base`.
-    let there = |site: &leonida_game::mips::CallSite| unsafe {
-        std::slice::from_raw_parts((base + site.rva) as *const u8, 5) == site.bytes
-    };
+    let there = |site: &leonida_game::mips::CallSite| unsafe { site.stands(base) };
     if !there(&q.exec) || !there(&q.lock_to_take) {
         tracing::warn!("long phases first: the recording threads' calls are not this build's; the title's order and priorities stay");
         return false;
@@ -871,12 +865,12 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize, splits: bool) 
     // SAFETY: as above; `call_site` compares the bytes again, and no title
     // code runs yet.
     unsafe {
-        if let Err(e) = leonida_loader::call_site(base + q.exec.rva, &q.exec.bytes, exec as *const () as usize) {
+        if let Err(e) = leonida_loader::call_site(base + q.exec.rva, &q.exec.bytes(), exec as *const () as usize) {
             tracing::warn!("long phases first: the call that records a task not replaced: {e}; the title's order and priorities stay");
             return false;
         }
         if most > 0
-            && let Err(e) = leonida_loader::call_site(base + q.lock_to_take.rva, &q.lock_to_take.bytes, lock_and_choose as *const () as usize)
+            && let Err(e) = leonida_loader::call_site(base + q.lock_to_take.rva, &q.lock_to_take.bytes(), lock_and_choose as *const () as usize)
         {
             tracing::warn!("long phases first: the lock before a task is taken not replaced: {e}; the title's order stays");
             return true;

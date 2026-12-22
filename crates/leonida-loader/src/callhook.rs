@@ -24,6 +24,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
+use leonida_core::title_code::Expected;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -169,16 +170,15 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// # Safety
 /// `entry` is mapped title code that no thread runs yet, and no code jumps
 /// into the middle of the prologue.
-pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
-    if prologue.len() < 5 {
-        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+pub unsafe fn hook_entry(entry: usize, prologue: &(impl Expected + ?Sized), before: Before) -> Result<()> {
+    if prologue.length() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.length());
     }
     // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
-    if found != prologue {
-        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
-    }
-    let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    let Some(prologue) = (unsafe { prologue.read(entry) }) else {
+        bail!("the {} bytes at {entry:#x} are not the code expected", prologue.length());
+    };
+    let thunk = place(entry, &before_thunk(before as usize, &prologue, entry + prologue.len()))?;
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
@@ -187,15 +187,14 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 }
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
-/// (refuses, changing nothing, otherwise; the error names what is there).
+/// (refuses, changing nothing, otherwise).
 ///
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
-pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
+pub unsafe fn patch_bytes(at: usize, expected: &(impl Expected + ?Sized), new: &[u8]) -> Result<()> {
     // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
-    if found != expected {
-        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
+    if unsafe { expected.read(at) }.is_none() {
+        bail!("the {} bytes at {at:#x} are not the code expected", expected.length());
     }
     // SAFETY: the caller's promise.
     unsafe { write_code(at, new) }

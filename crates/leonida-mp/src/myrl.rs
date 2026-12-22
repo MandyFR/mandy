@@ -1894,11 +1894,7 @@ pub fn query_master_list(
         .next()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "could not resolve relay address"))?;
 
-    let bind_addr = if target.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
+    let bind_addr = local_end_for(&target);
     let sock = UdpSocket::bind(bind_addr)?;
     let eff_timeout = timeout.max(Duration::from_millis(50));
     let deadline = Instant::now() + eff_timeout;
@@ -2019,6 +2015,18 @@ pub fn query_master_list(
     ))
 }
 
+/// Where a socket that talks to `target` alone listens: on this PC only for a relay of this PC (a
+/// test's), which Windows' firewall then has nothing to ask about.
+#[cfg(feature = "std")]
+fn local_end_for(target: &std::net::SocketAddr) -> &'static str {
+    match (target.is_ipv6(), target.ip().is_loopback()) {
+        (false, false) => "0.0.0.0:0",
+        (false, true) => "127.0.0.1:0",
+        (true, false) => "[::]:0",
+        (true, true) => "[::1]:0",
+    }
+}
+
 /// Measures UDP round-trip latency in milliseconds to a `menyoo-relay` endpoint using `MYRL` `Ping`/`Pong`.
 /// Returns `None` if address resolution fails or no matching `Pong` arrives before `timeout`.
 #[cfg(feature = "std")]
@@ -2028,11 +2036,7 @@ pub fn ping_relay_ms(relay_addr: &str, timeout: std::time::Duration) -> Option<u
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     let target: SocketAddr = relay_addr.trim().to_socket_addrs().ok()?.next()?;
-    let bind_addr = if target.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
+    let bind_addr = local_end_for(&target);
     let sock = UdpSocket::bind(bind_addr).ok()?;
     let eff_timeout = timeout.max(Duration::from_millis(25));
     let start = Instant::now();

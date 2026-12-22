@@ -20,8 +20,9 @@ answers. No path, no user name.
 - **not presented**: Mandy would not use the shader on this card (waves too narrow, another maker's card), or the card has
   no ray tracing tier 1.1 or no barycentrics.
 
-The shaders are chosen as `shader_replace.rs` and `probe_view_limit` choose them: the large heap's (`heap-2097152`) on a card
-that holds 2,097,152 views and is not AMD's, the folder's own on any other, and the raw ones. The root signature is made from
+The folder's own shaders and the raw ones are presented to every card. The large heap's (`heap-2097152`) are presented too on a
+card that holds 2,097,152 views and is not AMD's: Mandy takes them there in place of the folder's own, but only once each
+shader has one (`missing_wide_variants` in its log is 0). The root signature is made from
 what each shader declares: it is not the game's, so a refusal in the game that comes from the game's own is not seen here.
 
 ## Building

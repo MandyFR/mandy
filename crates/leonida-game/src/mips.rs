@@ -5,6 +5,8 @@
 //! read. Offsets are for one exact executable. What each function does
 //! is said at the replacements.
 
+use leonida_core::title_code::{Code, Expected, call_bytes};
+
 use crate::hooks::Function;
 
 /// The replaced functions.
@@ -59,11 +61,27 @@ pub struct Mips {
     pub globals: Globals,
 }
 
-/// A direct call in title code: where it is and its five bytes.
+/// A direct call (`call rel32`) in title code: where it is and what it calls.
 #[derive(Debug, Clone, Copy)]
 pub struct CallSite {
     pub rva: usize,
-    pub bytes: [u8; 5],
+    pub target: usize,
+}
+
+impl CallSite {
+    /// Its five bytes: a call that names its target from where it stands.
+    pub const fn bytes(&self) -> [u8; 5] {
+        call_bytes(self.rva, self.target)
+    }
+
+    /// Whether that call is at its place in the image mapped at `base`.
+    ///
+    /// # Safety
+    /// The image is mapped at `base` and the call lies inside it.
+    pub unsafe fn stands(&self, base: usize) -> bool {
+        // SAFETY: this function's contract.
+        unsafe { self.bytes().read(base + self.rva) }.is_some()
+    }
 }
 
 /// A CPU sampler view's fill: the view (its address: +8 the texels'
@@ -261,29 +279,29 @@ pub struct Globals {
 const MIPS: &[Mips] = &[Mips {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     // push r15, r14, r13, r12.
-    residency_update: Function { rva: 0x12_2CE0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+    residency_update: Function { rva: 0x12_2CE0, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
     // push r14, rsi, rdi, rbx; sub rsp, 28h.
-    release_levels: Function { rva: 0x12_1C70, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+    release_levels: Function { rva: 0x12_1C70, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
     // push rsi; sub rsp, 20h; mov rsi, r8.
-    release_ready: Function { rva: 0x4FD_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x89, 0xC6], rip_relative: &[] },
+    release_ready: Function { rva: 0x4FD_2620, entry: Code::new(8, 0xe638_1605_4eed_af07), rip_relative: &[] },
     // push r15, r14, rsi, rdi, rbp, rbx.
-    drop_ready: Function { rva: 0x4FD_26E0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+    drop_ready: Function { rva: 0x4FD_26E0, entry: Code::new(8, 0x98a9_81f6_60ac_e64d), rip_relative: &[] },
     // push rsi, rdi, rbp, rbx; movzx eax, word [rcx+6].
-    swap_in: Function { rva: 0x43C_4BF0, entry: &[0x56, 0x57, 0x55, 0x53, 0x0F, 0xB7, 0x41, 0x06], rip_relative: &[] },
+    swap_in: Function { rva: 0x43C_4BF0, entry: Code::new(8, 0x447d_c683_66ef_1e47), rip_relative: &[] },
     // push r15, r14, rsi, rdi, rbx.
-    slot_free_memory: Function { rva: 0x516_B5D0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+    slot_free_memory: Function { rva: 0x516_B5D0, entry: Code::new(7, 0x1ac5_4164_061b_7446), rip_relative: &[] },
     // sub rsp, 28h; mov rax, rcx.
-    gpu_address: Function { rva: 0x4EC_C8F0, entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8], rip_relative: &[] },
+    gpu_address: Function { rva: 0x4EC_C8F0, entry: Code::new(7, 0x0955_3c9c_419a_2139), rip_relative: &[] },
     // push r14, rsi, rdi, rbp, rbx.
-    write_view: Function { rva: 0x501_F530, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+    write_view: Function { rva: 0x501_F530, entry: Code::new(6, 0xd61a_03a0_d462_0581), rip_relative: &[] },
     // push r14, rsi, rdi, rbp, rbx.
-    rewrite_view: Function { rva: 0x4EC_C510, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+    rewrite_view: Function { rva: 0x4EC_C510, entry: Code::new(6, 0xd61a_03a0_d462_0581), rip_relative: &[] },
     // push r15, r14, r12, rsi, rdi, rbp, rbx.
-    readback_once: Function { rva: 0x12_3730, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+    readback_once: Function { rva: 0x12_3730, entry: Code::new(10, 0xd6ff_fcd8_3597_c478), rip_relative: &[] },
     // push rsi, rdi, rbp, rbx; sub rsp, 78h.
-    init_loaded: Function { rva: 0x32_5090, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78], rip_relative: &[] },
+    init_loaded: Function { rva: 0x32_5090, entry: Code::new(8, 0x0c00_ee7f_c02a_ffc3), rip_relative: &[] },
     // push rsi; sub rsp, 40h.
-    release: Function { rva: 0x4FB_0460, entry: &[0x56, 0x48, 0x83, 0xEC, 0x40], rip_relative: &[] },
+    release: Function { rva: 0x4FB_0460, entry: Code::new(5, 0xfd28_7b75_7895_adfc), rip_relative: &[] },
     // Each: push rsi; sub rsp, 20h; or sub rsp, 28h and the test of the
     // view's address (cmp qword [rip+disp], 0: never run again, so its
     // displacement needs no fixing).
@@ -292,7 +310,7 @@ const MIPS: &[Mips] = &[Mips {
             // tex_cpu_view_fill_rgba8_256x128_q
             function: Function {
                 rva: 0xB_4670,
-                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0x94, 0xBD, 0xE1, 0x07, 0x00],
+                entry: Code::new(12, 0x45f6_4e4c_32a7_6035),
                 rip_relative: &[],
             },
             view: 0x7ED_0408,
@@ -301,21 +319,21 @@ const MIPS: &[Mips] = &[Mips {
         },
         ViewFill {
             // tex_cpu_view_fill_heightmap_bc7_q
-            function: Function { rva: 0xB_46E0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+            function: Function { rva: 0xB_46E0, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
             view: 0x7EC_8948,
             texture: ViewTexture::Getter { call: 0x5CD_6EE0, thrice: true },
             layout: ViewLayout::Fixed(0),
         },
         ViewFill {
             // tex_cpu_view_fill_watersystemheightmap_q
-            function: Function { rva: 0xB_4760, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+            function: Function { rva: 0xB_4760, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
             view: 0x7ED_03C8,
             texture: ViewTexture::Getter { call: 0x504_3E10, thrice: true },
             layout: ViewLayout::Fixed(2),
         },
         ViewFill {
             // tex_cpu_view_fill_efc05bbf_q
-            function: Function { rva: 0x1F_2960, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+            function: Function { rva: 0x1F_2960, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
             view: 0x7EC_EB48,
             texture: ViewTexture::Getter { call: 0x504_3D40, thrice: true },
             layout: ViewLayout::Fixed(3),
@@ -324,7 +342,7 @@ const MIPS: &[Mips] = &[Mips {
             // tex_cpu_view_fill_9eaefcc6_q
             function: Function {
                 rva: 0x2D_EC90,
-                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0x94, 0x17, 0xBF, 0x07, 0x00],
+                entry: Code::new(12, 0xb79f_3bc0_0240_52f9),
                 rip_relative: &[],
             },
             view: 0x7ED_0428,
@@ -335,7 +353,7 @@ const MIPS: &[Mips] = &[Mips {
             // tex_cpu_view_fill_98d5b7cd_q
             function: Function {
                 rva: 0x2E7_8200,
-                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0xC4, 0x1F, 0x05, 0x05, 0x00],
+                entry: Code::new(12, 0x2caf_006c_e8ca_e6ad),
                 rip_relative: &[],
             },
             view: 0x7EC_A1C8,
@@ -346,7 +364,7 @@ const MIPS: &[Mips] = &[Mips {
             // tex_cpu_view_fill_f8abfe2d_q
             function: Function {
                 rva: 0x2E7_82A0,
-                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0xA4, 0x37, 0x05, 0x05, 0x00],
+                entry: Code::new(12, 0x9752_7a55_29d3_ecb5),
                 rip_relative: &[],
             },
             view: 0x7EC_BA48,
@@ -357,7 +375,7 @@ const MIPS: &[Mips] = &[Mips {
             // tex_cpu_view_fill_230beef4_q
             function: Function {
                 rva: 0x2E7_8340,
-                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0xA4, 0x80, 0x05, 0x05, 0x00],
+                entry: Code::new(12, 0x8f9e_d580_0e83_ea82),
                 rip_relative: &[],
             },
             view: 0x7ED_03E8,
@@ -366,13 +384,13 @@ const MIPS: &[Mips] = &[Mips {
         },
     ],
     // push rsi, rdi; sub rsp, 28h.
-    bc_level0: Function { rva: 0x56E_1990, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+    bc_level0: Function { rva: 0x56E_1990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
     // push r15, r14, rsi.
-    wind_levels: Function { rva: 0x97_82F0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+    wind_levels: Function { rva: 0x97_82F0, entry: Code::new(5, 0x32e7_a4b4_3d7f_319c), rip_relative: &[] },
     // push rbp, r15, r14.
-    rows_from_memory: Function { rva: 0x404_D770, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
-    ramp_address: CallSite { rva: 0x77_A75D, bytes: [0xE8, 0xDE, 0x81, 0x85, 0x04] },
-    ramp_layout: CallSite { rva: 0x77_A876, bytes: [0xE8, 0x45, 0xF3, 0x1F, 0x00] },
+    rows_from_memory: Function { rva: 0x404_D770, entry: Code::new(5, 0xa554_a23d_bce8_a863), rip_relative: &[] },
+    ramp_address: CallSite { rva: 0x77_A75D, target: 0x4FD_2940 },
+    ramp_layout: CallSite { rva: 0x77_A876, target: 0x97_9BC0 },
     calls: Calls {
         pool_release: 0x221_C130,
         round_size: 0x4FD_2840,

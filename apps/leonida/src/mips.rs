@@ -2675,7 +2675,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
     let differs = replacements
         .iter()
-        .find(|(_, f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+        .find(|(_, f, _)| !unsafe { f.stands(base) });
     if let Some((name, f, _)) = differs {
         return Err(format!(
             "{name} at title+{:#x} is not the code the table names (mips): the layer serves mip levels only under \
@@ -2689,7 +2689,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     ];
     // SAFETY: as above.
     if let Some((name, site, _)) =
-        sites.iter().find(|(_, s, _)| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, 5) } != s.bytes)
+        sites.iter().find(|(_, s, _)| !unsafe { s.stands(base) })
     {
         return Err(format!(
             "the colour ramp's call of {name} at title+{:#x} is not the code the table names (mips): the layer serves \
@@ -2701,7 +2701,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     for (name, site, hook) in sites {
         // SAFETY: a direct call of this exact image, compared above; the
         // hook has the called function's signature; no title code runs yet.
-        match unsafe { leonida_loader::call_site(base + site.rva, &site.bytes, hook) } {
+        match unsafe { leonida_loader::call_site(base + site.rva, &site.bytes(), hook) } {
             Ok(()) => tracing::debug!("hook: the colour ramp's call of {name} at title+{:#x} calls the layer (mips)", site.rva),
             Err(e) => panic!("the colour ramp's call of {name} at title+{:#x} not changed after it was compared: {e}", site.rva),
         }
@@ -2709,7 +2709,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
-        match unsafe { leonida_loader::replace(base + f.rva, f.entry, hook) } {
+        match unsafe { leonida_loader::replace(base + f.rva, &f.entry, hook) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (mips)", f.rva),
             // With some replaced and not all, a handle would reach title
             // code that takes it for an address.

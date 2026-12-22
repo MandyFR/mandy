@@ -18,6 +18,8 @@
 
 use std::sync::Mutex;
 
+use leonida_core::title_code::Code;
+
 use crate::player::mem;
 
 use super::Game;
@@ -136,36 +138,16 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
 
 const NO_ROOM: &str = "You carry this weapon already, or have no room for its kind.";
 
-/// The functions called, by their place in the image, and the bytes each starts with on 1.0.2.1.
+/// The functions called, by their place in the image, and the code each starts with on 1.0.2.1.
 const INVENTORY_OF: usize = 0x050A_B0D0;
 const WEAPON_INFO: usize = 0x0008_1790;
 const CAN_ADD: usize = 0x02EC_72C0;
 const GIVE: usize = 0x0192_D2A0;
-const PROLOGUES: [(usize, &[u8]); 4] = [
-    (
-        INVENTORY_OF,
-        &[
-            0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0,
-        ],
-    ),
-    (
-        WEAPON_INFO,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28,
-        ],
-    ),
-    (
-        CAN_ADD,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
-        ],
-    ),
-    (
-        GIVE,
-        &[
-            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00,
-        ],
-    ),
+const PROLOGUES: [(usize, Code); 4] = [
+    (INVENTORY_OF, Code::new(12, 0xd145_4c1e_aba2_d3f8)),
+    (WEAPON_INFO, Code::new(13, 0x3a84_471f_c598_bf40)),
+    (CAN_ADD, Code::new(12, 0xc8b2_cfc7_6f04_33c0)),
+    (GIVE, Code::new(12, 0xf399_7dbc_9349_b838)),
 ];
 
 /// The title's id of no transaction (a u32 it sets at start), which the give leaves when nothing was added.
@@ -286,7 +268,7 @@ unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
     }
     for (rva, code) in PROLOGUES {
-        if mem::read_vec(game.base + rva, code.len()).as_deref() != Some(code) {
+        if !mem::read_vec(game.base + rva, code.length()).is_some_and(|found| code.is(&found)) {
             return Err(format!(
                 "Not this build: the title's function at +{rva:#x} is not the one expected."
             ));
@@ -357,6 +339,16 @@ unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable); skipped without.
+    #[test]
+    fn the_functions_called_are_the_builds() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        for (rva, code) in PROLOGUES {
+            let found = leonida_core::title_code::in_file(&file, rva, code.length());
+            assert!(found.is_some_and(|found| code.is(found)), "title+{rva:#x}");
+        }
+    }
 
     #[test]
     fn a_weapon_takes_the_place_of_one_its_size() {
