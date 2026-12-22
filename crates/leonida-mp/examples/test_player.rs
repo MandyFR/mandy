@@ -12,6 +12,8 @@
 
 #[path = "test_player/player.rs"]
 mod player;
+#[path = "test_player/race.rs"]
+mod race;
 #[path = "test_player/self_test.rs"]
 mod self_test;
 #[path = "test_player/sim_host.rs"]
@@ -45,6 +47,8 @@ Faux joueur de test pour le multijoueur.
                       vehicule   monte en voiture, tourne à 12 m, redescend
                       helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
                                  260 m, revient et se pose (60 s au moins pour tout voir)
+                      course     marche, puis fait la course que l'hôte lance (F1 > En ligne >
+                                 Course) : en voiture, tout droit, et dit quand il arrive
                       hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
                                  3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
                                  un tour de 19 s, recommencé
@@ -62,6 +66,7 @@ pub enum Scenario {
     Aim,
     Drive,
     Fly,
+    Race,
     Heights,
     Chat,
     Mute,
@@ -75,6 +80,7 @@ impl Scenario {
             "visee" => Self::Aim,
             "vehicule" => Self::Drive,
             "helico" => Self::Fly,
+            "course" => Self::Race,
             "hauteur" => Self::Heights,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
@@ -342,6 +348,7 @@ mod tests {
         assert_eq!((c.name.as_str(), c.seconds, c.players), ("Bob", 5, 3));
         assert_eq!(c.scenario, Scenario::Drive);
         assert_eq!(Scenario::parse("helico"), Some(Scenario::Fly));
+        assert_eq!(Scenario::parse("course"), Some(Scenario::Race));
         assert_eq!(Scenario::parse("hauteur"), Some(Scenario::Heights));
         for no in [
             "",

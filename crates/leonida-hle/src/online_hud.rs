@@ -1,7 +1,8 @@
 //! What an online session shows over the game, F1 closed: the name over each other player with a
 //! thin bar of health, a mark at the picture's edge for one out of view, a card that lists the
 //! players when one comes or goes, and short messages (who came and went, the chat, and the chat
-//! line being typed: `settings::online::over_game`).
+//! line being typed: `settings::online::over_game`). In a race: the 3-2-1, who is where, and a mark
+//! on the finish.
 //!
 //! **Alone there is none of it.** [`begin`] is called once a session is on; it starts one thread
 //! and gives the renderer something to ask at each present (`leonida_gpu::overlay::sprites`). Both
@@ -22,13 +23,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use leonida_coop::coop::{self, HudCamera, HudPlayer, HudView};
+use leonida_coop::coop::{self, HudCamera, HudPlayer, HudRace, HudRacePhase, HudView};
 use leonida_core::i18n::{format, text as t};
 use leonida_gpu::overlay::sprites::{self, Picture, Placed};
 use leonida_mp::{CameraBasis, OffscreenCompassProjector};
 
 use crate::{online, settings};
-use brush::{Brush, Paint};
+use brush::{Brush, Paint, Racer};
 
 /// What the player wants shown (F1 > Online, `online.ini`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +107,8 @@ struct Story {
     chat: u64,
     messages: VecDeque<(Said, Instant)>,
     card_until: Option<Instant>,
+    /// Whether the players could shoot each other at the last look.
+    shoot: bool,
 }
 
 impl Story {
@@ -117,6 +120,7 @@ impl Story {
             chat,
             messages: VecDeque::new(),
             card_until: None,
+            shoot: false,
         }
     }
 
@@ -145,6 +149,10 @@ impl Story {
         }
         for (_, name) in was.iter().filter(|p| missing(&is, p.0)) {
             self.say(Said::Went(name.clone()), now);
+        }
+        if std::mem::replace(&mut self.shoot, view.shoot) != view.shoot {
+            let said = if view.shoot { "online.hud.shoot.on" } else { "online.hud.shoot.off" };
+            self.say(Said::Note(t(said).to_owned()), now);
         }
         for line in view.chat.iter().filter(|c| c.number > self.chat) {
             let from = online::printable(sender(&line.sender), NAME_LETTERS);
@@ -205,6 +213,9 @@ mod size {
     pub const MESSAGE: f32 = 15.0;
     pub const MESSAGE_W: f32 = 430.0;
     pub const GAP: f32 = 5.0;
+    /// The 3-2-1 of a race, and where it stands: a share of the picture's height.
+    pub const BIG: f32 = 72.0;
+    pub const BIG_AT: f32 = 0.20;
     /// Where the messages end, over the title's minimap: a share of the picture's height.
     pub const MESSAGES_AT: f32 = 0.70;
 }
@@ -264,6 +275,9 @@ struct Scene {
     /// By [`way`].
     arrows: Vec<Arc<Picture>>,
     card: Option<(Arc<Picture>, Option<Instant>)>,
+    /// Who is where in the race, and the 3-2-1.
+    board: Option<Arc<Picture>>,
+    big: Option<Arc<Picture>>,
     /// The oldest first, and when each goes.
     messages: Vec<(Arc<Picture>, Instant)>,
     draft: Option<Arc<Picture>>,
@@ -307,6 +321,13 @@ fn scene(
                 .map(|p| (p, story.card_until));
         }
     }
+    // A race is shown whatever is turned off: who is in it has to see its start and its finish.
+    let race = view.and_then(|v| Some((v, v.race.as_ref()?)));
+    if let Some((view, race)) = race {
+        tags.extend(view.camera.as_ref().and_then(|c| finish_tag(brush, race, c, now)));
+    }
+    let board = race.and_then(|(_, race)| brush.paint(board_of(race)?, now));
+    let big = race.and_then(|(_, race)| brush.paint(Paint::Big(big_of(race)?), now));
     let arrows = if tags.is_empty() {
         Vec::new()
     } else {
@@ -336,6 +357,8 @@ fn scene(
         tags,
         arrows,
         card,
+        board,
+        big,
         messages,
         draft,
         covered: around.covered,
@@ -364,6 +387,77 @@ fn tag(brush: &mut Brush, p: &HudPlayer, camera: &HudCamera, now: Instant) -> Op
         id: p.id,
         name: brush.paint(over, now)?,
         mark: brush.paint(mark, now)?,
+    })
+}
+
+/// The finish among the [`Tag`]s: a number no player has.
+const FINISH: u32 = 0;
+
+/// The mark on the finish of a race, near or far; none once it is over.
+fn finish_tag(brush: &mut Brush, race: &HudRace, camera: &HudCamera, now: Instant) -> Option<Tag> {
+    if race.phase == HudRacePhase::Over || race.rows.iter().any(|r| r.own && r.done_ms.is_some()) {
+        return None;
+    }
+    let mark = brush.paint(
+        Paint::Mark {
+            name: t("online.hud.race.finish").to_owned(),
+            distance: distance(apart(race.finish, camera.pos)),
+        },
+        now,
+    )?;
+    Some(Tag {
+        id: FINISH,
+        name: mark.clone(),
+        mark,
+    })
+}
+
+/// How long the start is said once it is there.
+const GO_FOR_MS: u32 = 1_200;
+
+/// What stands large in the middle: 3, 2, 1, go.
+fn big_of(race: &HudRace) -> Option<String> {
+    match race.phase {
+        HudRacePhase::Countdown { left_ms } => Some(left_ms.div_ceil(1_000).clamp(1, 9).to_string()),
+        HudRacePhase::Live { ms } if ms < GO_FOR_MS => Some(t("online.hud.race.go").to_owned()),
+        _ => None,
+    }
+}
+
+/// Rows of the board of a race; past them the others are counted.
+const MOST_RACERS: usize = 8;
+
+/// Who is where: the time of those who arrived, the way left of the others.
+fn board_of(race: &HudRace) -> Option<Paint> {
+    if race.rows.is_empty() {
+        return None;
+    }
+    let over = race.phase == HudRacePhase::Over;
+    let title = match race.rows.first() {
+        Some(first) if over && first.done_ms.is_some() => {
+            format("online.hud.race.won", &[&online::printable(&first.name, NAME_LETTERS)])
+        }
+        _ => t("online.hud.race").to_owned(),
+    };
+    let clock = match race.phase {
+        HudRacePhase::Live { ms } => format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60),
+        _ => String::new(),
+    };
+    let row = |(i, r): (usize, &coop::HudRacer)| Racer {
+        place: format!("{}", i + 1),
+        name: online::printable(&r.name, NAME_LETTERS),
+        right: match r.done_ms {
+            Some(ms) => {
+                format!("{}:{:02}.{}", ms / 60_000, ms / 1_000 % 60, ms / 100 % 10)
+            }
+            None => distance(r.metres),
+        },
+        own: r.own,
+    };
+    Some(Paint::Board {
+        title,
+        clock,
+        rows: race.rows.iter().enumerate().take(MOST_RACERS).map(row).collect(),
     })
 }
 
@@ -480,28 +574,50 @@ fn place(
     }
     let s = scale(size.1);
     let margin = (size::MARGIN * s).round() as i32;
-    let card = scene.card.as_ref().and_then(|(picture, until)| {
+    // Top right: the race, then the card; beside the menu while it is open, if there is room, and
+    // not under the trainer's.
+    let mut corner: Vec<Placed> = Vec::new();
+    // What they cover: names go under it.
+    let mut kept: Option<Area> = None;
+    let mut top = margin;
+    let mut show = |picture: &Arc<Picture>, otherwise: f32| {
         let wide = picture.width as i32;
         let opacity = match over.menu {
-            // Beside the menu while it is open, if there is room.
             Some(menu) if (size.0 as f32 - menu) / 2.0 >= (wide + 2 * margin) as f32 => 1.0,
             Some(_) => 0.0,
             None if over.trainer => 0.0,
-            None => until.map_or(0.0, |until| fading(until, now)),
+            None => otherwise,
         };
-        let at = (size.0 as i32 - wide - margin, margin);
-        (opacity > 0.0).then(|| Placed { picture: picture.clone(), at, opacity })
-    });
+        if opacity > 0.0 {
+            let at = (size.0 as i32 - wide - margin, top);
+            corner.push(Placed { picture: picture.clone(), at, opacity });
+            top += picture.height as i32;
+            let widest = kept.map_or(wide, |k| k.2.max(wide));
+            kept = Some((size.0 as i32 - widest - margin, margin, widest, top - margin));
+            top += (2.0 * size::GAP * s).round() as i32;
+        }
+    };
+    if let Some(board) = &scene.board {
+        show(board, 1.0);
+    }
+    if let Some((picture, until)) = &scene.card {
+        show(picture, until.map_or(0.0, |until| fading(until, now)));
+    }
     if over.menu.is_none() {
         let fresh = |v: &&HudView| now.saturating_duration_since(v.at) < FRESH;
         if let Some(view) = view.filter(fresh)
             && !scene.covered
             && let Some(camera) = &view.camera
         {
-            let kept: Option<Area> = card
-                .as_ref()
-                .map(|c| (c.at.0, c.at.1, c.picture.width as i32, c.picture.height as i32));
-            place_tags(scene, &view.players, camera, size, kept, &mut out);
+            place_tags(scene, view, camera, size, kept, &mut out);
+        }
+        if let Some(big) = &scene.big {
+            let x = (size.0 as i32 - big.width as i32) / 2;
+            out.push(Placed {
+                picture: big.clone(),
+                at: (x, (size.1 as f32 * size::BIG_AT) as i32),
+                opacity: 1.0,
+            });
         }
         // From the line being typed up to the oldest message.
         let mut bottom = (size.1 as f32 * size::MESSAGES_AT) as i32;
@@ -519,17 +635,17 @@ fn place(
             bottom = top - (size::GAP * s).round() as i32;
         }
     }
-    out.extend(card);
+    out.extend(corner);
     out
 }
 
 fn place_tags(
     scene: &Scene,
-    players: &[HudPlayer],
+    view: &HudView,
     camera: &HudCamera,
     size: (u32, u32),
-    // The player card's place: names go under it.
-    card: Option<Area>,
+    // The place of the race and the player card: names go under it.
+    kept: Option<Area>,
     out: &mut Vec<Placed>,
 ) {
     let s = scale(size.1);
@@ -537,7 +653,11 @@ fn place_tags(
         .tags
         .iter()
         .filter_map(|tag| {
-            let head = players.iter().find(|p| p.id == tag.id)?.head?;
+            let head = if tag.id == FINISH {
+                view.race.as_ref()?.finish
+            } else {
+                view.players.iter().find(|p| p.id == tag.id)?.head?
+            };
             Some((tag, seen(camera, head, size, size::EDGE * s)))
         })
         .filter(|(_, seen)| seen.at.0.is_finite() && seen.at.1.is_finite())
@@ -571,13 +691,15 @@ fn place_tags(
             h as i32,
         );
         let up = seen.in_view || seen.at.1 > size.1 as f32 / 2.0;
-        let area = clear_of(card.as_slice(), area, false);
+        let area = clear_of(kept.as_slice(), area, false);
         let area = clear_of(&taken, area, up);
         taken.push(area);
         out.push(Placed {
             picture: picture.clone(),
             at: (area.0, area.1),
             opacity: match (near, seen.in_view) {
+                // Where everybody is going: plain to see from afar.
+                _ if tag.id == FINISH => 1.0,
                 (true, _) => solid(seen.metres),
                 (false, true) => 0.7,
                 (false, false) => 0.9,

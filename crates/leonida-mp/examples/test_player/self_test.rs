@@ -7,7 +7,7 @@ use crate::player::{
     CAR, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
     RADIUS_WITH_HELICOPTER,
 };
-use crate::sim_host::{Guest, SILENCE, SimHost};
+use crate::sim_host::{Guest, RACE_LENGTH, SILENCE, SimHost};
 use crate::{Config, Scenario, run};
 
 /// What must hold after a run: the players' view, then the host's.
@@ -58,6 +58,13 @@ const CASES: &[Case] = &[
         seconds: 19,
         players: 1,
         check: heights,
+    },
+    Case {
+        title: "course",
+        scenario: Scenario::Race,
+        seconds: 12,
+        players: 1,
+        check: race,
     },
     Case {
         title: "chat",
@@ -120,7 +127,7 @@ pub fn run_all() -> bool {
 }
 
 fn run_case(case: &Case) -> Result<String, String> {
-    let host = SimHost::start().map_err(|e| format!("hôte simulé : {e}"))?;
+    let host = SimHost::start(case.scenario == Scenario::Race).map_err(|e| format!("hôte simulé : {e}"))?;
     let config = Config {
         to: host.addr,
         name: "Testeur".to_owned(),
@@ -263,6 +270,25 @@ fn fly(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     )?;
     ensure(g.cars == [HELICOPTER], "appareil inattendu")?;
     ensure(g.high > 10.0, &format!("monté à {:.1} m seulement", g.high))?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn race(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(
+        g.walking > 60 && g.driving > 60 && g.cars == [CAR],
+        "il doit marcher puis courir en voiture",
+    )?;
+    ensure(g.race.len() > 10, &format!("{} nouvelles de la course", g.race.len()))?;
+    let nearer = g.race.windows(2).all(|w| w[1].0 <= w[0].0 + 0.1);
+    ensure(nearer, "il doit s'approcher de l'arrivée")?;
+    ensure(g.race[0].0 > RACE_LENGTH - 10.0, "il part trop près de l'arrivée")?;
+    let Some(done) = g.race.iter().find(|r| r.1) else {
+        return Err("il n'est pas arrivé".to_owned());
+    };
+    ensure(done.0 <= 18.0 && done.2 > 1_000, "arrivée fausse")?;
+    let kept = g.race.iter().skip_while(|r| !r.1).all(|r| r.1 && r.2 == done.2);
+    ensure(kept, "son temps doit rester le même")?;
     ensure(g.said_bye, "départ non annoncé")
 }
 

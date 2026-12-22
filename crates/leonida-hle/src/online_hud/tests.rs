@@ -1,4 +1,4 @@
-use leonida_coop::coop::HudChat;
+use leonida_coop::coop::{HudChat, HudRacer};
 use leonida_menu::font::{Dots, FontSource};
 use leonida_menu::style;
 
@@ -40,7 +40,25 @@ fn view(players: Vec<HudPlayer>, at: Instant) -> HudView {
         camera: Some(camera()),
         players,
         chat: Vec::new(),
+        shoot: false,
+        race: None,
     }
+}
+
+/// A race whose finish is 340 m ahead to the right; `rows`: the name, whether it is this player,
+/// the time of who arrived and the way left.
+fn race(phase: HudRacePhase, rows: &[(&str, bool, Option<u32>, f32)]) -> Option<HudRace> {
+    let row = |r: &(&str, bool, Option<u32>, f32)| HudRacer {
+        name: r.0.to_owned(),
+        own: r.1,
+        done_ms: r.2,
+        metres: r.3,
+    };
+    Some(HudRace {
+        phase,
+        finish: [90.0, 330.0, 1.6],
+        rows: rows.iter().map(row).collect(),
+    })
 }
 
 fn around() -> Around {
@@ -356,6 +374,68 @@ fn the_card_counts_the_players_past_its_rows() {
     assert_eq!((names.len(), names[7].as_str(), ping.as_str()), (8, "P7", "24 ms"));
 }
 
+#[test]
+fn a_race_counts_down_ranks_and_marks_its_finish() {
+    let now = Instant::now();
+    let said = |phase| big_of(&race(phase, &[]).unwrap());
+    let left = |left_ms| said(HudRacePhase::Countdown { left_ms });
+    let count = [3000, 2001, 2000, 900, 0].map(|ms| left(ms).unwrap());
+    assert_eq!(count, ["3", "3", "2", "1", "1"]);
+    let go = Some(t("online.hud.race.go").to_owned());
+    assert_eq!(said(HudRacePhase::Live { ms: 100 }), go);
+    assert!(said(HudRacePhase::Live { ms: GO_FOR_MS }).is_none() && said(HudRacePhase::Over).is_none());
+
+    let on = [("Tweek", false, Some(61_240), 3.0), ("OreoFR", true, None, 338.0)];
+    let Some(Paint::Board { title, clock, rows }) =
+        board_of(&race(HudRacePhase::Live { ms: 65_900 }, &on).unwrap())
+    else {
+        panic!("a board")
+    };
+    assert_eq!((title.as_str(), clock.as_str()), (t("online.hud.race"), "1:05"));
+    let shown: Vec<_> = rows.iter().map(|r| (r.place.as_str(), r.right.as_str(), r.own)).collect();
+    assert_eq!(shown, [("1", "1:01.2", false), ("2", "340 m", true)]);
+    let Some(Paint::Board { title, .. }) = board_of(&race(HudRacePhase::Over, &on).unwrap()) else {
+        panic!("a board")
+    };
+    assert_eq!(title, format("online.hud.race.won", &[&"Tweek"]));
+    assert!(board_of(&race(HudRacePhase::Countdown { left_ms: 1 }, &[]).unwrap()).is_none());
+
+    // On the screen: the mark on the finish and the board, whatever is turned off.
+    let mut brush = Brush::new(dots, 1.0);
+    let off = Around {
+        screen: Screen { names: false, card: false, messages: false },
+        ..around()
+    };
+    let mut there = |phase, rows: &[_]| {
+        let v = HudView { race: race(phase, rows), ..view(Vec::new(), now) };
+        let s = scene(&mut brush, &Story::new(0), Some(&v), &off, now);
+        place(&s, Some(&v), Over::default(), OUT, now)
+    };
+    let live = there(HudRacePhase::Live { ms: 9_000 }, &on);
+    assert_eq!(live.len(), 2, "the mark, in view, and the board");
+    assert!(live[0].at.0 > 960 && live[1].at.1 == 28);
+    assert_eq!(there(HudRacePhase::Countdown { left_ms: 2_500 }, &[]).len(), 2, "the mark and 3");
+    // Arrived: no mark any more. Over: the board alone.
+    let arrived = [("OreoFR", true, Some(58_000), 2.0)];
+    assert_eq!(there(HudRacePhase::Live { ms: 60_000 }, &arrived).len(), 1);
+    assert_eq!(there(HudRacePhase::Over, &on).len(), 1);
+}
+
+#[test]
+fn the_players_are_told_when_the_shooting_is_on() {
+    let now = Instant::now();
+    let mut story = Story::new(0);
+    let look = |story: &mut Story, shoot| {
+        story.look(&HudView { shoot, ..view(Vec::new(), now) }, now);
+        story.messages.iter().map(|m| m.0.clone()).collect::<Vec<_>>()
+    };
+    let note = |key: &str| Said::Note(t(key).to_owned());
+    assert!(look(&mut story, false).is_empty(), "off is how it begins");
+    assert_eq!(look(&mut story, true), [note("online.hud.shoot.on")]);
+    assert_eq!(look(&mut story, true).len(), 1, "said once");
+    assert_eq!(look(&mut story, false).last(), Some(&note("online.hud.shoot.off")));
+}
+
 /// A picture behind the previews: sky, ground and a few boxes, no game picture.
 fn backdrop(w: u32, h: u32) -> Vec<[u8; 3]> {
     let (fw, fh) = (w as f32, h as f32);
@@ -396,9 +476,11 @@ fn ohud_previews() {
         player(4, "Дада", [22.0, 330.0, 8.0], 70),
     ];
     let three = players[..3].to_vec();
+    let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "ohud".to_owned());
+    let running = std::cell::RefCell::new(None);
     let draw = |file: &str, lang: &str, out: (u32, u32), players: Vec<HudPlayer>, draft: Option<&str>| {
         leonida_core::i18n::set_language(Some(lang));
-        let v = view(players, now);
+        let v = HudView { race: running.borrow().clone(), ..view(players, now) };
         let mut story = Story::new(0);
         story.look(&view(Vec::new(), now), now);
         story.say(Said::Went("Dada".to_owned()), now);
@@ -446,11 +528,23 @@ fn ohud_previews() {
         }
         let bytes: Vec<u8> = rgb.into_iter().flatten().collect();
         let png = leonida_menu::png::encode(out.0, out.1, 3, (out.0 * 3) as usize, &bytes);
-        std::fs::write(dir.join(format!("ohud-{file}.png")), png).expect("the preview is written");
+        std::fs::write(dir.join(format!("{tag}-{file}.png")), png).expect("the preview is written");
     };
     draw("1080p", "fr", OUT, three.clone(), None);
-    draw("1440p", "fr", (2560, 1440), three, Some("j'arrive dans deux min"));
+    draw("1440p", "fr", (2560, 1440), three.clone(), Some("j'arrive dans deux min"));
     draw("typing", "fr", OUT, players[..1].to_vec(), Some(""));
     draw("ru", "ru", OUT, players.clone(), None);
     draw("en-720p", "en", (1280, 720), players, Some("on my way"));
+    // A race: the countdown, on the way, and its end.
+    *running.borrow_mut() = race(HudRacePhase::Countdown { left_ms: 2_600 }, &[]);
+    draw("race-3", "fr", OUT, three.clone(), None);
+    let live = [("Tweek", false, None, 212.0), ("OreoFR", true, None, 341.0), ("Mooneyes", false, None, 655.0)];
+    *running.borrow_mut() = race(HudRacePhase::Live { ms: 400 }, &live);
+    draw("race-go", "fr", OUT, three.clone(), None);
+    *running.borrow_mut() = race(HudRacePhase::Live { ms: 42_000 }, &live);
+    draw("race-live", "fr", OUT, three.clone(), None);
+    let end = [("OreoFR", true, Some(63_400), 4.0), ("Tweek", false, Some(65_120), 9.0), ("Mooneyes", false, None, 120.0)];
+    *running.borrow_mut() = race(HudRacePhase::Over, &end);
+    draw("race-end", "fr", OUT, three.clone(), None);
+    draw("race-end-ru", "ru", OUT, three, None);
 }

@@ -4,12 +4,18 @@
 //! any of that to another's game, so that a session leaves the player's money and missions, and
 //! so the save, alone. On from [`crate::hook::leonida_attach`]; the engine's own tests run
 //! without it.
+//!
+//! What passes depends on what the session is **for this player** ([`Mode`]): the host's word
+//! alone opens nothing. A guest of a story session gets the host's missions only once this
+//! player said yes to them (`coop::leonida_story_yes`), from the host only and within [`Bounds`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::coop::{
-    CoopEventKind, CoopTickActions, RemotePeerRenderState, WS_PED_FLAG_DEAD, WorldEnvSyncCmd,
-    WorldNpcCombatStateCmd,
+    CoopEventKind, CoopTickActions, MissionLifecycleCmd, RemotePeerRenderState, ScreenFadeCmd,
+    WS_PED_FLAG_DEAD, WorldEnvSyncCmd, WorldNpcCombatStateCmd,
 };
 use crate::hook::MainThreadCmd;
 
@@ -22,6 +28,42 @@ pub(crate) fn set(on: bool) {
 #[inline]
 pub(crate) fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// What the session on is for this player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mode {
+    /// The world is shared, missions are each player's own.
+    Free = 0,
+    /// A guest who just came: the host's mode is not known yet, or it is the story and this
+    /// player has not said yes. Nothing of the host's reaches the game meanwhile.
+    Door = 1,
+    /// This player hosts the story: the missions are this game's own.
+    StoryHost = 2,
+    /// A guest who said yes to the host's story.
+    StoryGuest = 3,
+}
+
+static MODE: AtomicU8 = AtomicU8::new(Mode::Free as u8);
+
+pub fn mode() -> Mode {
+    match MODE.load(Ordering::Acquire) {
+        1 => Mode::Door,
+        2 => Mode::StoryHost,
+        3 => Mode::StoryGuest,
+        _ => Mode::Free,
+    }
+}
+
+pub(crate) fn enter(mode: Mode) {
+    MODE.store(mode as u8, Ordering::Release);
+}
+
+/// Whether missions are played together, as far as this player is concerned.
+#[inline]
+pub(crate) fn story() -> bool {
+    matches!(mode(), Mode::StoryHost | Mode::StoryGuest)
 }
 
 /// Whether a queued command is one the engine may not run. Only packets queue commands here
@@ -38,11 +80,27 @@ fn runs(cmd: &MainThreadCmd) -> bool {
     )
 }
 
-/// Leaves of a step's actions what a shared world is made of.
+/// Leaves of a step's actions what the session is made of for this player.
 pub(crate) fn keep(actions: &mut CoopTickActions) {
-    if on() {
-        *actions = allowed(std::mem::take(actions));
+    if !on() {
+        return;
     }
+    let mode = mode();
+    *actions = allowed(std::mem::take(actions), mode);
+    let mut bounds = BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    if mode == Mode::StoryGuest {
+        let host = actions.peers.iter().find(|p| p.is_host && p.has_valid_pose);
+        let host = host.map(|p| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos });
+        bounds.hold(actions, host, crate::coop::is_story_mission_active(), Instant::now());
+    } else if bounds.used {
+        // (A black picture is left to `hook::leonida_tick`, which gives it back at the end.)
+        *bounds = Bounds { black: bounds.black, ..Bounds::NEW };
+    }
+}
+
+/// Whether the host's black picture was on this player's screen when the story ended: told once.
+pub(crate) fn left_black() -> bool {
+    BOUNDS.lock().unwrap_or_else(|e| e.into_inner()).black.take().is_some()
 }
 
 /// The most messages of a step the player is shown.
@@ -53,31 +111,57 @@ const MAX_TOASTS: usize = 8;
 /// Everything is named here and the rest is a step's default: a field the engine gains later does
 /// nothing until it is looked at and added.
 ///
-/// Left out, and why:
+/// A guest of the story gets the host's missions as well, and what each leaves in the save:
+/// - `host_mission_objective`, `mission_feeds`, `mission_blips`: the marks, the objective and the
+///   subtitles; taken away at the mission's end, nothing is left;
+/// - `mission_lifecycle`, `mission_retry_flush`: where the mission is, and starting again from its
+///   checkpoint beside the host ([`Bounds::retry`]): **where the player is** is saved;
+/// - `story_mission_vehicles`, `seated_mission_occupants`, `mission_objects`, and the mission's
+///   part of `world_sync_entities`: cars, people and things of this session, taken away with it;
+///   a car the player keeps driving may be counted **as theirs** if the title saves it;
+/// - `door_sync`: doors locked or unlocked near the host. The title keeps their state: **may be
+///   left** in the save;
+/// - `interior_pins`: rooms kept loaded; let go at the end, nothing is left;
+/// - `screen_fades`: the host's black between two scenes, [`BLACK_MAX`] at most.
+///
+/// Beside these, the engine stops the guest's **own mission** (its checkpoint is lost), keeps new
+/// ones from starting and puts the guest's own partner out of the way until the session ends.
+///
+/// Left out in every mode, and why:
 /// - `summon_pos`, `sync_wanted_level`, `party_*`, `chaos_stop`: pulls the player about, gives
 ///   wanted stars, effects and props;
-/// - `story_*`, `mission_*`, `host_mission_objective`, `partner_control`, `cutscene_*`,
-///   `screen_fades`, `script_cam_fallback`, `seated_mission_occupants`, `interior_pins`: missions
-///   are not played together, and a host could black out the screen or hold the camera;
-/// - `door_sync`: the title keeps the state of its doors;
+/// - `partner_control`: puts the player anywhere and changes their character at the host's word;
+/// - `cutscene_*`, `script_cam_fallback`: a host could hold the camera;
+/// - `story_enemy_hits`, `mission_veh_claims`: a guest's word about the host's missions;
 /// - `world_npc_damage`, `world_veh_damage_from_guest`: a guest names any character or car of the
 ///   host's, a mission's too, and the host's player is blamed (stars, statistics). A guest's
 ///   shots are fired in the host's world anyway (`incoming_gunshots`);
 /// - `synced_radio_station`: sets this player's own station.
-fn allowed(from: CoopTickActions) -> CoopTickActions {
-    CoopTickActions {
-        // The engine's own step and its own characters to take away.
+///
+/// At the door ([`Mode::Door`]) only the engine's own work passes.
+fn allowed(from: CoopTickActions, mode: Mode) -> CoopTickActions {
+    // The engine's own step and its own characters to take away.
+    let own = CoopTickActions {
         tick_dt_s: from.tick_dt_s,
         despawn_entities: from.despawn_entities,
-        toasts: from.toasts.into_iter().take(MAX_TOASTS).collect(),
         host_migrated_to: from.host_migrated_to,
-        // The other players.
+        world_sync_clear: from.world_sync_clear,
+        ..CoopTickActions::default()
+    };
+    if mode == Mode::Door {
+        return own;
+    }
+    let together = matches!(mode, Mode::StoryHost | Mode::StoryGuest);
+    let guest = mode == Mode::StoryGuest;
+    let shared = CoopTickActions {
+        toasts: from.toasts.into_iter().take(MAX_TOASTS).collect(),
+        // The other players; in the story one of them has the partner's place.
         peers: from
             .peers
             .into_iter()
             .map(|p| RemotePeerRenderState {
-                bind_to_story_partner: false,
-                is_designated_story_partner: false,
+                bind_to_story_partner: p.bind_to_story_partner && together,
+                is_designated_story_partner: p.is_designated_story_partner && together,
                 ..p
             })
             .collect(),
@@ -92,10 +176,9 @@ fn allowed(from: CoopTickActions) -> CoopTickActions {
         incoming_veh_ownership: from.incoming_veh_ownership,
         // Joining takes the player next to the host: once a session, asked for by joining.
         auto_teleport_pos: from.auto_teleport_pos,
-        // The host's traffic and passers-by, without its missions' cast.
-        world_sync_clear: from.world_sync_clear,
+        // The host's traffic and passers-by; its missions' cast only for a guest of the story.
         world_sync_entities: from.world_sync_entities.map(|mut all| {
-            all.retain(|e| !e.is_mission());
+            all.retain(|e| guest || !e.is_mission());
             all
         }),
         // Whether a passer-by is dead, what it wears and holds; not that it fights this player.
@@ -115,8 +198,198 @@ fn allowed(from: CoopTickActions) -> CoopTickActions {
             snow_active: false,
             ..e
         }),
-        ..CoopTickActions::default()
+        ..own
+    };
+    if !guest {
+        return shared;
     }
+    CoopTickActions {
+        host_mission_objective: from.host_mission_objective,
+        mission_feeds: from.mission_feeds,
+        mission_blips: from.mission_blips,
+        mission_lifecycle: from.mission_lifecycle,
+        mission_retry_flush: from.mission_retry_flush,
+        story_mission_vehicles: from.story_mission_vehicles,
+        seated_mission_occupants: from.seated_mission_occupants,
+        mission_objects: from.mission_objects,
+        door_sync: from.door_sync,
+        interior_pins: from.interior_pins,
+        screen_fades: from.screen_fades,
+        ..shared
+    }
+}
+
+/// How far from the host's player what a mission brings may be, in metres.
+const NEAR_HOST_M: f32 = 300.0;
+/// How near the host has to be to the checkpoint a guest is taken to, and the partner's place to it.
+const RETRY_NEAR_M: f32 = 100.0;
+/// How long a checkpoint waits for the host to be there, and how long until the next one counts.
+const RETRY_WAITS: Duration = Duration::from_secs(5);
+const RETRY_EVERY: Duration = Duration::from_secs(10);
+/// How long a host may keep a guest's screen black, how long after that it may not, and the least
+/// time between two.
+const BLACK_MAX: Duration = Duration::from_secs(10);
+const BLACK_REST: Duration = Duration::from_secs(20);
+const BLACK_EVERY: Duration = Duration::from_secs(3);
+
+/// What a guest's game already took of the host's story: how much of what [`allowed`] lets
+/// through counts.
+struct Bounds {
+    used: bool,
+    /// The number of the last checkpoint looked at, of the last one that took the player along,
+    /// and when that was.
+    seen: u32,
+    applied: u32,
+    at: Option<Instant>,
+    /// A checkpoint the host is not at yet, and since when it waits.
+    waits: Option<(MissionLifecycleCmd, Instant)>,
+    /// Since when the host has the screen black, when it last began, and until when it may not.
+    black: Option<Instant>,
+    last_black: Option<Instant>,
+    rest: Option<Instant>,
+}
+
+static BOUNDS: Mutex<Bounds> = Mutex::new(Bounds::NEW);
+
+impl Bounds {
+    const NEW: Bounds = Bounds {
+        used: false,
+        seen: 0,
+        applied: 0,
+        at: None,
+        waits: None,
+        black: None,
+        last_black: None,
+        rest: None,
+    };
+
+    /// `actions` of a guest of the story: things only near the `host`'s player and during a
+    /// `mission` of theirs, one checkpoint at a time, and no black screen for long.
+    fn hold(
+        &mut self,
+        actions: &mut CoopTickActions,
+        host: Option<[f32; 3]>,
+        mission: bool,
+        now: Instant,
+    ) {
+        self.used = true;
+        let near = |pos: [f32; 3]| mission && host.is_some_and(|h| within(h, pos, NEAR_HOST_M));
+        actions.story_mission_vehicles.retain(|v| near(v.pos));
+        actions.interior_pins.retain(|p| !p.pin || near(p.interior_pos));
+        if let Some(all) = &mut actions.mission_objects {
+            all.retain(|o| near(o.pos));
+        }
+        if let Some(all) = &mut actions.door_sync {
+            all.retain(|d| near(d.pos));
+        }
+        if !mission {
+            // What takes them away still passes.
+            actions.mission_feeds.retain(|f| f.line1.is_empty() && f.body.is_empty());
+            actions.mission_blips = actions.mission_blips.take().filter(Vec::is_empty);
+            actions.seated_mission_occupants =
+                actions.seated_mission_occupants.take().filter(Vec::is_empty);
+        }
+        for feed in &mut actions.mission_feeds {
+            feed.line1 = plain(&feed.line1);
+            feed.body = plain(&feed.body);
+        }
+        for blip in actions.mission_blips.iter_mut().flatten() {
+            blip.name = plain(&blip.name);
+        }
+        actions.mission_lifecycle = self.retry(actions.mission_lifecycle.take(), host, now);
+        self.fade(&mut actions.screen_fades, mission, now);
+    }
+
+    /// Where the host's mission is, with a new checkpoint number only when the guest may be taken
+    /// there: once the host's player is there, and not twice in [`RETRY_EVERY`].
+    fn retry(
+        &mut self,
+        cmd: Option<MissionLifecycleCmd>,
+        host: Option<[f32; 3]>,
+        now: Instant,
+    ) -> Option<MissionLifecycleCmd> {
+        let mut out = None;
+        if let Some(cmd) = cmd {
+            if cmd.active && cmd.mission_retry_seq > self.seen {
+                self.waits = Some((cmd, now));
+            } else {
+                if !cmd.active {
+                    self.waits = None;
+                }
+                out = Some(MissionLifecycleCmd { mission_retry_seq: self.applied, ..cmd });
+            }
+        }
+        let Some((cmd, since)) = self.waits else { return out };
+        let there = host.is_some_and(|h| within(h, cmd.host_pos, RETRY_NEAR_M));
+        let rested = self.at.is_none_or(|at| now.saturating_duration_since(at) >= RETRY_EVERY);
+        if there && rested {
+            (self.seen, self.applied) = (cmd.mission_retry_seq, cmd.mission_retry_seq);
+            (self.at, self.waits) = (Some(now), None);
+            let partner = within(cmd.host_pos, cmd.partner_pos, RETRY_NEAR_M);
+            return Some(MissionLifecycleCmd {
+                partner_pos: if partner { cmd.partner_pos } else { [0.0; 3] },
+                partner_veh_nid: if partner { cmd.partner_veh_nid } else { 0 },
+                ..cmd
+            });
+        }
+        if now.saturating_duration_since(since) >= RETRY_WAITS {
+            // Not taken along: only where the mission is.
+            self.seen = cmd.mission_retry_seq;
+            self.waits = None;
+            return Some(MissionLifecycleCmd { mission_retry_seq: self.applied, ..cmd });
+        }
+        out
+    }
+
+    fn fade(&mut self, fades: &mut Vec<ScreenFadeCmd>, mission: bool, now: Instant) {
+        let since = |at: Option<Instant>| at.map(|at| now.saturating_duration_since(at));
+        fades.retain(|f| {
+            if f.fade_in {
+                return self.black.take().is_some();
+            }
+            let often = since(self.last_black).is_some_and(|d| d < BLACK_EVERY)
+                || self.rest.is_some_and(|until| now < until);
+            if !mission || often || self.black.is_some() {
+                return false;
+            }
+            (self.black, self.last_black) = (Some(now), Some(now));
+            true
+        });
+        if since(self.black).is_some_and(|d| d >= BLACK_MAX) {
+            (self.black, self.rest) = (None, Some(now + BLACK_REST));
+            fades.push(ScreenFadeCmd { fade_in: true, duration_ms: 400, hold_faded: false });
+        }
+    }
+}
+
+fn within(a: [f32; 3], b: [f32; 3], metres: f32) -> bool {
+    // (Not a number is not near.)
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) <= metres * metres
+}
+
+/// The host's words as the title may show them: its own short tokens (`~r~`) stay, its tags
+/// (`<img ...>`) and anything longer do not.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['<', '>', '~']) {
+        out.push_str(&rest[..at]);
+        let mark = rest.as_bytes()[at];
+        rest = &rest[at + 1..];
+        if mark == b'<' {
+            rest = rest.find('>').map_or("", |end| &rest[end + 1..]);
+        } else if mark == b'~'
+            && let Some(end) = rest.find('~')
+            && (1..=32).contains(&end)
+            && rest[..end].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            out.push('~');
+            out.push_str(&rest[..=end]);
+            rest = &rest[end + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The events that are something a player does, as [`crate::hook`] shows them.
@@ -165,11 +438,13 @@ mod tests {
         CoopEvent { peer_id: 7, kind }
     }
 
+    const AT: [f32; 3] = [500.0, 500.0, 20.0];
+
     /// Everything a host, a guest or a packet can put in a step, all at once. Every field is
     /// named, without `..`: a new one does not compile until it is filled here, and looked at
     /// below.
     fn hostile() -> CoopTickActions {
-        let at = [500.0, 500.0, 20.0];
+        let at = AT;
         CoopTickActions {
             peers: vec![],
             despawn_entities: vec![0x2_0000],
@@ -239,14 +514,23 @@ mod tests {
             cutscene_skip_triggered: true,
             chaos_stop: true,
             mission_retry_flush: true,
-            mission_lifecycle: Some(MissionLifecycleCmd::default()),
+            mission_lifecycle: Some(MissionLifecycleCmd {
+                active: true,
+                mission_retry_seq: u32::MAX,
+                host_pos: [9000.0; 3],
+                partner_pos: [-9000.0; 3],
+                ..MissionLifecycleCmd::default()
+            }),
             partner_control: vec![PartnerControlCmd::default()],
             mission_feeds: vec![MissionFeedCmd::default()],
             mission_blips: Some(vec![]),
             door_sync: Some(vec![]),
             interior_pins: vec![InteriorPinCmd::default()],
             mission_objects: Some(vec![]),
-            screen_fades: vec![ScreenFadeCmd::default()],
+            screen_fades: vec![
+                ScreenFadeCmd { fade_in: false, duration_ms: u32::MAX, hold_faded: true };
+                9
+            ],
             script_cam_fallback: Some(ScriptCamFallbackCmd::default()),
             world_env_sync: Some(WorldEnvSyncCmd {
                 weather_id: 3,
@@ -260,9 +544,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn of_a_hostile_step_only_the_shared_world_is_left() {
-        // Every field again: what a new one becomes has to be written down here.
+    /// What is left of [`hostile`] in `mode`: looked at field by field, each named again, so that
+    /// what a new one becomes in every mode has to be written down here.
+    fn check(mode: Mode) {
         let CoopTickActions {
             peers,
             despawn_entities,
@@ -307,39 +591,205 @@ mod tests {
             script_cam_fallback,
             world_env_sync,
             seated_mission_occupants,
-        } = allowed(hostile());
+        } = allowed(hostile(), mode);
 
-        // The players, their vehicles and shots, the traffic, the time and the weather.
-        assert!(peers.is_empty() && despawn_entities == [0x2_0000] && tick_dt_s == 0.05);
-        assert_eq!((sync_clock, sync_weather), (Some((3, 4)), Some(5)));
-        assert_eq!((incoming_gunshots.len(), incoming_explosions.len()), (1, 1));
-        assert_eq!((incoming_veh_damage.len(), incoming_veh_ownership.len()), (1, 1));
-        assert!(world_sync_clear && host_migrated_to.is_some() && auto_teleport_pos.is_some());
-        assert_eq!(toasts.len(), MAX_TOASTS);
+        // In no mode: money, stars, effects, props, being pulled or put somewhere, the camera, a
+        // guest's word on the host's people and cars, the radio.
+        assert!(summon_pos.is_none() && sync_wanted_level.is_none() && partner_control.is_empty());
+        assert!(story_enemy_hits.is_empty() && mission_veh_claims.is_empty());
+        assert!(party_chaos_events.is_empty() && party_spooner_batches.is_empty() && !chaos_stop);
+        assert!(!cutscene_paused && cutscene_cmd.is_none() && !cutscene_skip_triggered);
+        assert!(script_cam_fallback.is_none() && synced_radio_station.is_none());
+        assert!(world_npc_damage.is_empty() && world_veh_damage_from_guest.is_empty());
+
+        // The host's missions: a guest who agreed to them, and nobody else.
+        let open = usize::from(mode == Mode::StoryGuest);
+        assert_eq!(usize::from(host_mission_objective.is_some()), open);
+        assert_eq!(usize::from(mission_lifecycle.is_some()), open);
+        assert_eq!(usize::from(mission_retry_flush), open);
+        assert_eq!((mission_feeds.len(), story_mission_vehicles.len()), (open, open));
+        assert_eq!(usize::from(mission_blips.is_some()), open);
+        assert_eq!(usize::from(mission_objects.is_some()), open);
+        assert_eq!(usize::from(seated_mission_occupants.is_some()), open);
+        assert_eq!((usize::from(door_sync.is_some()), interior_pins.len()), (open, open));
+        assert_eq!(screen_fades.len(), 9 * open);
+
+        // The engine's own work, always.
+        assert!(despawn_entities == [0x2_0000] && tick_dt_s == 0.05);
+        assert!(world_sync_clear && host_migrated_to.is_some());
+
+        // The players, their vehicles and shots, the traffic, the time and the weather: not
+        // before the door is passed.
+        let there = usize::from(mode != Mode::Door);
+        assert!(peers.is_empty());
+        assert_eq!(sync_clock.is_some(), there == 1);
+        assert_eq!(sync_weather.is_some(), there == 1);
+        assert_eq!((incoming_gunshots.len(), incoming_explosions.len()), (there, there));
+        assert_eq!((incoming_veh_damage.len(), incoming_veh_ownership.len()), (there, there));
+        assert_eq!(auto_teleport_pos.is_some(), there == 1);
+        assert_eq!(toasts.len(), MAX_TOASTS * there);
         let kinds: Vec<_> = events.into_iter().map(|e| e.kind).collect();
+        let traffic: Vec<_> = world_sync_entities.iter().flatten().map(|e| e.net_id).collect();
+        if mode == Mode::Door {
+            assert!(kinds.is_empty() && traffic.is_empty() && world_sync_entities.is_none());
+            assert!(world_npc_combat_states.is_empty() && world_env_sync.is_none());
+            return;
+        }
         assert!(matches!(
             kinds[..],
             [CoopEventKind::EmoteTrigger { .. }, CoopEventKind::Explosion { .. }]
         ));
-        let traffic = world_sync_entities.expect("the traffic");
-        assert_eq!(traffic.iter().map(|e| e.net_id).collect::<Vec<_>>(), [1]);
+        assert_eq!(traffic, if open == 1 { vec![1, 2] } else { vec![1] }, "{mode:?}");
         assert_eq!(world_npc_combat_states[0].flags, WS_PED_FLAG_DEAD);
         let env = world_env_sync.expect("the time and the weather");
         assert_eq!((env.weather_id, env.hour, env.minute), (3, 5, 6));
         assert!(!env.clock_paused && !env.snow_active, "these would stay");
+    }
 
-        // And nothing else.
-        assert!(summon_pos.is_none() && sync_wanted_level.is_none());
-        assert!(story_enemy_hits.is_empty() && story_mission_vehicles.is_empty());
-        assert!(party_chaos_events.is_empty() && party_spooner_batches.is_empty() && !chaos_stop);
-        assert!(!cutscene_paused && cutscene_cmd.is_none() && !cutscene_skip_triggered);
-        assert!(world_npc_damage.is_empty() && world_veh_damage_from_guest.is_empty());
-        assert!(synced_radio_station.is_none() && host_mission_objective.is_none());
-        assert!(mission_veh_claims.is_empty() && !mission_retry_flush);
-        assert!(mission_lifecycle.is_none() && partner_control.is_empty());
-        assert!(mission_feeds.is_empty() && mission_blips.is_none() && mission_objects.is_none());
-        assert!(door_sync.is_none() && interior_pins.is_empty());
-        assert!(screen_fades.is_empty() && script_cam_fallback.is_none());
-        assert!(seated_mission_occupants.is_none());
+    #[test]
+    fn of_a_hostile_step_only_the_shared_world_is_left() {
+        check(Mode::Free);
+    }
+
+    #[test]
+    fn at_the_door_a_hostile_step_does_nothing() {
+        check(Mode::Door);
+    }
+
+    #[test]
+    fn a_guests_hostile_step_does_nothing_more_to_the_storys_host() {
+        check(Mode::StoryHost);
+    }
+
+    #[test]
+    fn a_host_gives_its_missions_to_a_guest_who_agreed_and_nothing_else() {
+        check(Mode::StoryGuest);
+    }
+
+    const HOST: [f32; 3] = [520.0, 480.0, 21.0];
+
+    fn seconds(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_missions_things_are_near_the_host_and_only_during_a_mission() {
+        let far = [AT[0] + 2.0 * NEAR_HOST_M, AT[1], AT[2]];
+        let step = || {
+            let at = |pos| StoryMissionVehCmd { model_hash: 1, pos, heading: 0.0, net_tag: 9 };
+            let object = |pos| SyncedMissionObject {
+                net_id: 1,
+                model_hash64: 1,
+                pos,
+                quat: [0.0, 0.0, 0.0, 1.0],
+                flags: 0,
+            };
+            let door = |pos| SyncedDoorEntry {
+                door_key: 1,
+                pos,
+                model_hash: 1,
+                is_locked: true,
+                open_ratio_q8: 0,
+            };
+            let pin = |interior_pos, pin| InteriorPinCmd { interior_pos, interior_hash: 1, pin };
+            let feed = |body: &str| MissionFeedCmd { body: body.into(), ..Default::default() };
+            CoopTickActions {
+                story_mission_vehicles: vec![at(AT), at(far), at([f32::NAN; 3])],
+                mission_objects: Some(vec![object(AT), object(far)]),
+                door_sync: Some(vec![door(AT), door(far)]),
+                interior_pins: vec![pin(AT, true), pin(far, true), pin(far, false)],
+                mission_feeds: vec![feed("go"), feed("")],
+                mission_blips: Some(vec![]),
+                ..CoopTickActions::default()
+            }
+        };
+        let now = Instant::now();
+        let left = |host, mission| {
+            let mut a = step();
+            let mut b = Bounds::NEW;
+            b.hold(&mut a, host, mission, now);
+            let objects = a.mission_objects.expect("still said, to take them away").len();
+            let doors = a.door_sync.map_or(0, |d| d.len());
+            assert!(a.mission_blips.is_some());
+            let feeds = a.mission_feeds.len();
+            (a.story_mission_vehicles.len(), objects, doors, a.interior_pins.len(), feeds)
+        };
+        assert_eq!(left(Some(HOST), true), (1, 1, 1, 2, 2));
+        assert_eq!(left(Some(HOST), false), (0, 0, 0, 1, 1), "no mission: only taking away");
+        assert_eq!(left(None, true), (0, 0, 0, 1, 2), "the host is nowhere");
+    }
+
+    #[test]
+    fn a_checkpoint_takes_the_guest_beside_the_host_and_not_at_will() {
+        let start = Instant::now();
+        let cmd = |seq, host_pos, partner_pos| {
+            Some(MissionLifecycleCmd {
+                active: true,
+                mission_retry_seq: seq,
+                host_pos,
+                partner_pos,
+                partner_veh_nid: 5,
+                ..MissionLifecycleCmd::default()
+            })
+        };
+        let mut b = Bounds::NEW;
+        // The mission begins, no checkpoint yet.
+        assert_eq!(b.retry(cmd(0, HOST, HOST), Some(HOST), start).unwrap().mission_retry_seq, 0);
+        // Somewhere the host is not: never.
+        let away = [9000.0, 9000.0, 0.0];
+        assert!(b.retry(cmd(1, away, away), Some(HOST), start).is_none());
+        let after = b.retry(None, Some(HOST), start + RETRY_WAITS).unwrap();
+        assert_eq!(after.mission_retry_seq, 0, "only where the mission is");
+        let same = b.retry(cmd(1, away, away), Some(away), start + RETRY_WAITS).unwrap();
+        assert_eq!(same.mission_retry_seq, 0, "that one is over");
+        // Where the host arrives a moment later: then. The partner's place far from it does not
+        // count.
+        let t = start + seconds(20);
+        assert!(b.retry(cmd(2, away, HOST), Some(HOST), t).is_none());
+        let there = b.retry(None, Some(away), t + seconds(1)).unwrap();
+        assert_eq!((there.mission_retry_seq, there.host_pos), (2, away));
+        assert_eq!((there.partner_pos, there.partner_veh_nid), ([0.0; 3], 0));
+        // Again at once: not before a while.
+        assert!(b.retry(cmd(3, away, away), Some(away), t + seconds(2)).is_none());
+        let late = b.retry(None, Some(away), t + seconds(8)).unwrap();
+        assert_eq!(late.mission_retry_seq, 2, "dropped");
+        let next = b.retry(cmd(4, away, away), Some(away), t + seconds(20)).unwrap();
+        assert_eq!((next.mission_retry_seq, next.partner_pos), (4, away));
+        // Its end always passes.
+        let end = MissionLifecycleCmd { active: false, ..Default::default() };
+        assert!(!b.retry(Some(end), None, t + seconds(21)).unwrap().active);
+    }
+
+    #[test]
+    fn a_host_cannot_keep_the_screen_black() {
+        let start = Instant::now();
+        let fade = |fade_in| ScreenFadeCmd { fade_in, duration_ms: 500, hold_faded: !fade_in };
+        let mut b = Bounds::NEW;
+        let mut step = |what: Vec<ScreenFadeCmd>, mission, after| {
+            let mut fades = what;
+            b.fade(&mut fades, mission, start + after);
+            fades.iter().map(|f| f.fade_in).collect::<Vec<bool>>()
+        };
+        assert_eq!(step(vec![fade(false)], false, seconds(0)), [false; 0], "no mission");
+        assert_eq!(step(vec![fade(false); 9], true, seconds(1)), [false], "one of them");
+        assert_eq!(step(vec![fade(true), fade(true)], true, seconds(2)), [true]);
+        assert_eq!(step(vec![fade(false)], true, seconds(3)), [false; 0], "no flicker");
+        assert_eq!(step(vec![fade(false)], true, seconds(5)), [false]);
+        assert_eq!(step(vec![], true, seconds(14)), [false; 0]);
+        assert_eq!(step(vec![], true, seconds(15)), [true], "given back by itself");
+        assert_eq!(step(vec![fade(false)], true, seconds(30)), [false; 0], "and not taken for a while");
+        assert_eq!(step(vec![fade(false)], true, seconds(36)), [false]);
+    }
+
+    #[test]
+    fn the_hosts_words_keep_the_titles_short_tokens_and_no_tag() {
+        let is = |text: &str, want: &str| assert_eq!(plain(text), want, "{text}");
+        is("Go to the ~y~port~s~.", "Go to the ~y~port~s~.");
+        is("Press ~INPUT_ENTER~", "Press ~INPUT_ENTER~");
+        is("a <img src='x'>b</img> c", "a b c");
+        is("1 < 2", "1 ");
+        is("~a b~ é ~", "a b é ");
+        is("", "");
+        assert_eq!(plain(&format!("~{}~x", "a".repeat(200))), format!("{}x", "a".repeat(200)));
     }
 }

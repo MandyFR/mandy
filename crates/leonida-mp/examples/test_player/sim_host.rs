@@ -40,6 +40,8 @@ pub struct Guest {
     pub weapons: Vec<u32>,
     pub models: Vec<u64>,
     pub chats: Vec<String>,
+    /// The race as the player told it: the way left, whether it arrived, its time.
+    pub race: Vec<(f32, bool, u32)>,
     /// Nearest and farthest from the host, flat distance.
     pub near: f32,
     pub far: f32,
@@ -73,14 +75,18 @@ pub struct SimHost {
     thread: JoinHandle<Vec<Guest>>,
 }
 
+/// How far ahead of the host the finish of its race is.
+pub const RACE_LENGTH: f32 = 60.0;
+
 impl SimHost {
-    pub fn start() -> std::io::Result<Self> {
+    /// `race`: starts one a second after the first player came, as the game's host does.
+    pub fn start(race: bool) -> std::io::Result<Self> {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         sock.set_nonblocking(true)?;
         let addr = sock.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || serve(&sock, &stopped));
+        let thread = std::thread::spawn(move || serve(&sock, &stopped, race));
         Ok(Self { addr, stop, thread })
     }
 
@@ -93,7 +99,7 @@ impl SimHost {
     }
 }
 
-fn serve(sock: &UdpSocket, stop: &AtomicBool) -> Vec<Guest> {
+fn serve(sock: &UdpSocket, stop: &AtomicBool, race: bool) -> Vec<Guest> {
     let start = Instant::now();
     let mut guests: Vec<Guest> = Vec::new();
     let mut gone: Vec<Guest> = Vec::new();
@@ -101,6 +107,8 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool) -> Vec<Guest> {
     let mut proven: Vec<SocketAddr> = Vec::new();
     let mut seq = 0u16;
     let mut next_state = start;
+    let mut race_at: Option<Instant> = None;
+    let mut races = 0;
     let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -191,7 +199,37 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool) -> Vec<Guest> {
                         g.chats.push(c.text);
                     }
                 }
+                MycpPacket::PartySync(p) => {
+                    pass_on(sock, &guests, p.peer_id, bytes);
+                    if let PartySyncMsg::RaceProgress {
+                        race_id: 1,
+                        dist_to_finish_m,
+                        finished,
+                        elapsed_ms,
+                    } = p.msg
+                        && let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id)
+                    {
+                        g.race.push((dist_to_finish_m, finished, elapsed_ms));
+                    }
+                }
                 _ => {}
+            }
+        }
+        // The start is said twice, the second time with what is left of the countdown.
+        if race && races < 2 && guests.iter().any(|g| g.states > 0) {
+            let since = now.duration_since(*race_at.get_or_insert(now)).as_millis();
+            if since >= 1_000 + 500 * races {
+                let msg = PartySyncMsg::RaceControl {
+                    phase: RACE_PHASE_COUNTDOWN,
+                    start_pos: pos,
+                    // (A point placed on the map has no height.)
+                    finish_pos: [100.0, 200.0 + RACE_LENGTH, 0.0],
+                    countdown_ms: 3_000 - 500 * races as u16,
+                    race_id: 1,
+                };
+                races += 1;
+                let said = PartySyncPacket { peer_id: HOST_ID, seq: races as u16, flags: 0, msg };
+                pass_on(sock, &guests, HOST_ID, &said.encode());
             }
         }
         while let Some(i) = guests
@@ -263,6 +301,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         weapons: Vec::new(),
         models: Vec::new(),
         chats: Vec::new(),
+        race: Vec::new(),
         near: f32::MAX,
         far: 0.0,
         high: 0.0,

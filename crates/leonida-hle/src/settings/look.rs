@@ -419,6 +419,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         Item::Console => set_console(s, raw),
         Item::KeyboardDriving => menu::set_keyboard_driving(s, raw != 0),
         Item::Online(row) if row.is_switch() => super::online::set_switch(s, row, raw != 0),
+        Item::Online(row) if row.has_values() => super::online::set_value(s, row, raw),
         Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {}
     }
 }
@@ -496,6 +497,7 @@ pub(super) fn dimmed(s: &State, item: Item, c: &Choices) -> Vec<bool> {
             let series_s = on_series_s(s);
             c.list.iter().map(|x| (x.raw == 0) != series_s).collect()
         }
+        Item::Online(row) => super::online::dimmed(row),
         _ => Vec::new(),
     };
     if out.contains(&true) { out } else { Vec::new() }
@@ -726,7 +728,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(Item::Online(row)) if !row.is_switch() => {
+            Some(Item::Online(row)) if !row.has_values() => {
                 if act & CONFIRM != 0 {
                     super::online::run(s, row);
                 }

@@ -41,6 +41,24 @@ pub(super) enum Paint {
     Message(Said),
     /// The chat line being typed.
     Draft(String),
+    /// Who is where in a race, and for how long it has been on.
+    Board {
+        title: String,
+        clock: String,
+        rows: Vec<Racer>,
+    },
+    /// The 3-2-1 of a race.
+    Big(String),
+}
+
+/// One of a race.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Racer {
+    pub place: String,
+    pub name: String,
+    /// The way left, or the time.
+    pub right: String,
+    pub own: bool,
 }
 
 /// Paints the pictures, and keeps those in use.
@@ -125,6 +143,8 @@ impl Brush {
             } => self.card(title, ping, names, foot),
             Paint::Message(said) => self.message(said),
             Paint::Draft(text) => self.draft(text),
+            Paint::Board { title, clock, rows } => self.board(title, clock, rows),
+            Paint::Big(text) => self.big(text),
         }
     }
 
@@ -232,6 +252,54 @@ impl Brush {
             let y = style::baseline(plain, y + gap, small);
             c.text(plain, x, y, &foot, colour::MUTED);
         }
+        c
+    }
+
+    /// The race: its time beside its name, then each racer's place, name and way left. This
+    /// player's row is the bright one.
+    fn board(&mut self, title: &str, clock: &str, rows: &[Racer]) -> Canvas {
+        let (pad, gap) = (self.px(14.0), self.px(9.0));
+        let (head, row) = (self.px(18.0), self.px(22.0));
+        let hair = self.px(1.0).max(1.0).round();
+        let place_w = self.px(18.0);
+        let height = 2.0 * pad + head + 2.0 * gap + hair + row * rows.len() as f32;
+        let mut c = canvas(self.px(size::CARD_W), height);
+        ground(&mut c, self.px(10.0), CARD_GROUND);
+        let (x, room) = (pad, c.w as f32 - 2.0 * pad);
+        let mut texts = vec![title, clock];
+        texts.extend(rows.iter().flat_map(|r| [r.place.as_str(), &r.name, &r.right]));
+        let [plain, bold] = self.faces(&texts, 14.5);
+        let taken = if clock.is_empty() { 0.0 } else { plain.measure(clock) as f32 + gap };
+        let title = style::fit(bold, title, room - taken);
+        let y = style::baseline(bold, pad, head);
+        c.text(bold, x, y, &title, colour::TEXT);
+        c.text_right(plain, x + room, y, clock, colour::PINK);
+        let mut y = pad + head + gap;
+        c.rect(Rect::new(x, y, room, hair), colour::LINE);
+        y += hair + gap;
+        for r in rows {
+            let (face, ink) = if r.own { (bold, colour::TEXT) } else { (plain, colour::MUTED) };
+            let line = style::baseline(face, y, row);
+            let right = plain.measure(&r.right) as f32;
+            let name = style::fit(face, &r.name, room - place_w - right - gap);
+            c.text(plain, x, line, &r.place, if r.own { colour::PINK } else { colour::MUTED });
+            c.text(face, x + place_w, line, &name, ink);
+            c.text_right(plain, x + room, line, &r.right, ink);
+            y += row;
+        }
+        c
+    }
+
+    /// A few letters, large.
+    fn big(&mut self, text: &str) -> Canvas {
+        let (pad_x, pad_y) = (self.px(26.0), self.px(8.0));
+        let most = self.px(900.0);
+        let [_, bold] = self.faces(&[text], size::BIG);
+        let text = style::fit(bold, text, most);
+        let (w, line) = (bold.measure(&text) as f32, bold.height() as f32);
+        let mut c = canvas(w + 2.0 * pad_x, line + 2.0 * pad_y);
+        ground(&mut c, pad_x * 0.6, GROUND);
+        c.text(bold, pad_x, style::baseline(bold, pad_y, line), &text, colour::TEXT);
         c
     }
 
