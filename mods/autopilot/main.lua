@@ -150,6 +150,14 @@ local config = {
   benchmark_record = false,    -- write the way driven to line-driven.txt when the benchmark ends (to make a
                                -- circuit.txt of it)
 }
+-- The page's destination, style and speed are kept for the next runs (a Mandy without `leonida.keep`: this run only);
+-- config.txt goes before them. Not the autopilot itself: a vehicle does not set off alone in the next run.
+local kept = leonida.kept or function() end
+local keep = leonida.keep or function() end
+local function keep_key(key) return (key:gsub("%s", "_")) end
+config.destination = kept("destination") or config.destination
+config.style = kept("style") or config.style
+local kept_speed = tonumber(kept("speed"))
 local function lines_of(file)
   local out = {}
   for line in (leonida.read_file(file) or ""):gmatch("[^\r\n]+") do
@@ -167,6 +175,7 @@ for _, line in ipairs(lines_of("config.txt")) do
       config[name] = tonumber(value) or config[name]
     else
       config[name] = value:lower()
+      if name == "style" then kept_speed = nil end
     end
   end
 end
@@ -326,8 +335,9 @@ local on, style, destination = false, 2, 1
 for i, s in ipairs(STYLES) do
   if s.name:lower() == config.style then style = i end
 end
+if kept_speed then STYLES[style].speed = math.max(20, math.min(250, kept_speed)) / 3.6 end
 for i, d in ipairs(DESTINATIONS) do
-  if d.key == config.destination then destination = i end
+  if d.key == config.destination or keep_key(d.key) == config.destination then destination = i end
 end
 local me, vehicle, waypoint = nil, nil, nil
 local driving = nil          -- what the task given last was for: { vehicle, mode, x, y }
@@ -1525,14 +1535,24 @@ toggle_on = page:toggle("Autopilot", on, function(value)
 end,
   "The game's own driving AI drives your vehicle (F7 too). Braking hands the car back to you.")
 if page.choice then
-  choice_destination = page:choice("Destination", names(DESTINATIONS), destination, function(i) set_destination(i) end,
+  choice_destination = page:choice("Destination", names(DESTINATIONS), destination, function(i)
+    set_destination(i)
+    keep("destination", keep_key(DESTINATIONS[destination].key))
+  end,
     "Free roam wanders the roads; Map waypoint drives to the waypoint of the map and stops there.")
-  choice_style = page:choice("Driving style", names(STYLES), style, function(i) set_style(i) end,
+  choice_style = page:choice("Driving style", names(STYLES), style, function(i)
+    set_style(i)
+    keep("style", STYLES[style].name:lower())
+    keep("speed", math.floor(STYLES[style].speed * 3.6 + 0.5))
+  end,
     "Cautious stops for everything, Normal drives like the traffic, Aggressive passes and runs the lights.")
 end
 if page.number then
   number_speed = page:number("Max speed", math.floor(STYLES[style].speed * 3.6 + 0.5),
-    { min = 20, max = 250, step = 5, decimals = 0, suffix = " km/h" }, function(value) set_speed(value) end)
+    { min = 20, max = 250, step = 5, decimals = 0, suffix = " km/h" }, function(value)
+      set_speed(value)
+      keep("speed", math.floor(STYLES[style].speed * 3.6 + 0.5))
+    end)
 end
 
 leonida.on("key", function(key, down)

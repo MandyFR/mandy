@@ -156,6 +156,9 @@ leonida.frame()           -- presents counted so far (as the Lua thread last saw
 leonida.time()            -- seconds since the mods started, a float
 leonida.read_file("data.txt")           -- the contents, or nil and why
 leonida.write_file("sub/data.txt", s)   -- true, or false and why
+leonida.keep("unit", "mph")             -- kept for the next runs, with the F4 menu's favourites: true, or false and why.
+                                       -- A name and a string, number or boolean, 40 characters each at most, no spaces
+leonida.kept("unit")                    -- what was kept, as a string, or nil
 leonida.tr("Saved positions")           -- a text of the F4 menu in the language it shows; as given if it has none
 require("helper")         -- helper.lua (or helper/init.lua; dots are folders) of the mod's own folder, run once
 ```

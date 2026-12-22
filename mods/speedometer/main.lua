@@ -28,6 +28,17 @@ local DOWN = 10
 
 local settings = { on = false, mph = false, place = 1, scale = 1.0 }
 local PLACES = { "Bottom right", "Bottom centre", "Right, middle" }
+-- What the player chose on the page is kept for the next runs (a Mandy without `leonida.keep`: this run only).
+local kept = leonida.kept or function() end
+local keep = leonida.keep or function() end
+settings.on = kept("on") == "true"
+settings.mph = kept("mph") == "true"
+settings.place = math.max(1, math.min(#PLACES, math.floor(tonumber(kept("place")) or settings.place)))
+settings.scale = math.max(0.6, math.min(1.6, tonumber(kept("scale")) or settings.scale))
+local function set(name, value)
+  settings[name] = value
+  keep(name, value)
+end
 
 local me, vehicle, heading, speed_ms, engine
 local asked = {}
@@ -335,17 +346,17 @@ leonida.on("frame", function()
 end)
 
 local page = leonida.menu.page("Speedometer")
-page:toggle("Speedometer", settings.on, function(value) settings.on = value end,
+page:toggle("Speedometer", settings.on, function(value) set("on", value) end,
   "A dash with the speed, the gear and the revs, shown only while you are in a vehicle.")
 if page.choice then
-  page:choice("Unit", { "km/h", "mph" }, settings.mph and 2 or 1, function(i) settings.mph = i == 2 end,
+  page:choice("Unit", { "km/h", "mph" }, settings.mph and 2 or 1, function(i) set("mph", i == 2) end,
     "Kilometres or miles an hour.")
-  page:choice("Position", PLACES, settings.place, function(i) settings.place = i end,
+  page:choice("Position", PLACES, settings.place, function(i) set("place", i) end,
     "Where the dash sits on the screen.")
 end
 if page.number then
   page:number("Size", settings.scale, { min = 0.6, max = 1.6, step = 0.1, decimals = 1, suffix = "x" },
-    function(value) settings.scale = value end, "How big the dash is.")
+    function(value) set("scale", value) end, "How big the dash is.")
 end
 
 say("loaded: shown in a vehicle; F4, Vehicles, Speedometer")

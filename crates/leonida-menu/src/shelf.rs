@@ -1,5 +1,5 @@
-//! What the player keeps in the trainer from one run to the next: favourite items, what was spawned last and named
-//! positions. A small text file beside the title's `settings.ini` (`trainer.txt`), a line each; without one (a
+//! What the player keeps in the trainer from one run to the next: favourite items, what was spawned last, named
+//! positions and the settings the Lua mods keep. A small text file beside the title's `settings.ini` (`trainer.txt`), a line each; without one (a
 //! test, a preview) it is kept for the run only.
 
 use std::collections::HashMap;
@@ -12,8 +12,21 @@ use crate::model::{Id, Item, Kind};
 const FAVOURITES: usize = 60;
 const RECENT: usize = 15;
 pub const POSITIONS: usize = 40;
+/// The settings one mod keeps, and those of all of them.
+const MOD_SETTINGS: usize = 32;
+const ALL_SETTINGS: usize = 400;
+/// The longest name of a setting and the longest value, in bytes.
+const SETTING: usize = 40;
 /// The longest name of a position, in characters.
 pub const NAME: usize = 24;
+
+/// A setting a mod keeps: `mod` is its folder's name.
+#[derive(Clone, Debug, PartialEq)]
+struct Setting {
+    of: String,
+    name: String,
+    value: String,
+}
 
 /// A position kept by the player.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +42,7 @@ struct Shelf {
     recent: Vec<String>,
     /// The last saved last.
     positions: Vec<Position>,
+    settings: Vec<Setting>,
 }
 
 impl Shelf {
@@ -43,6 +57,7 @@ impl Shelf {
                 }
                 "recent" if shelf.recent.len() < RECENT => shelf.recent.push(rest.to_owned()),
                 "position" if shelf.positions.len() < POSITIONS => shelf.positions.extend(position(rest)),
+                "mod" if shelf.settings.len() < ALL_SETTINGS => shelf.settings.extend(setting(rest)),
                 _ => {}
             }
         }
@@ -50,7 +65,7 @@ impl Shelf {
     }
 
     fn text(&self) -> String {
-        let mut out = String::from("# Mandy Trainer: favourites, last spawned, positions (x y z name).\n");
+        let mut out = String::from("# Mandy Trainer: favourites, last spawned, positions (x y z name), settings of the mods (name value mod).\n");
         for id in &self.favourites {
             out += &format!("favourite {id}\n");
         }
@@ -59,6 +74,9 @@ impl Shelf {
         }
         for Position { name, at: [x, y, z] } in &self.positions {
             out += &format!("position {x} {y} {z} {name}\n");
+        }
+        for Setting { of, name, value } in &self.settings {
+            out += &format!("mod {name} {value} {of}\n");
         }
         out
     }
@@ -82,6 +100,21 @@ impl Shelf {
         self.recent.truncate(RECENT);
     }
 
+    fn set(&mut self, of: &str, name: &str, value: &str) -> Result<(), String> {
+        let new = setting(&format!("{name} {value} {of}"))
+            .filter(|s| (s.of.as_str(), s.name.as_str(), s.value.as_str()) == (of, name, value))
+            .ok_or_else(|| format!("a name and a value of at most {SETTING} characters, without spaces"))?;
+        if let Some(there) = self.settings.iter_mut().find(|s| s.of == of && s.name == name) {
+            *there = new;
+            return Ok(());
+        }
+        if self.settings.iter().filter(|s| s.of == of).count() >= MOD_SETTINGS || self.settings.len() >= ALL_SETTINGS {
+            return Err(format!("at most {MOD_SETTINGS} settings are kept for a mod"));
+        }
+        self.settings.push(new);
+        Ok(())
+    }
+
     /// A position with a name already there takes its place; no name gives the first free number.
     fn keep(&mut self, name: &str, at: [f32; 3]) -> Result<String, String> {
         let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NAME).collect();
@@ -97,6 +130,17 @@ impl Shelf {
         self.positions.push(Position { name: name.clone(), at });
         Ok(name)
     }
+}
+
+/// `<name> <value> <mod>`; only the last may have spaces.
+fn setting(text: &str) -> Option<Setting> {
+    let mut parts = text.splitn(3, ' ');
+    let mut word = || {
+        parts.next().filter(|w| (1..=SETTING).contains(&w.len()) && !w.contains(|c: char| c.is_whitespace() || c.is_control()))
+    };
+    let (name, value) = (word()?.to_owned(), word()?.to_owned());
+    let of = parts.next()?.trim();
+    (!of.is_empty() && !of.contains(char::is_control)).then(|| Setting { of: of.to_owned(), name, value })
 }
 
 /// `<x> <y> <z> <name>`.
@@ -158,6 +202,16 @@ fn item(id: &str) -> Option<&'static Item> {
                 .collect()
         })
         .get(id)
+}
+
+/// The value the mod `of` keeps under `name`.
+pub fn kept_for_mod(of: &str, name: &str) -> Option<String> {
+    read(|s| s.settings.iter().find(|s| s.of == of && s.name == name).map(|s| s.value.clone()))
+}
+
+/// Keeps `value` under `name` for the mod `of`, for the next runs too.
+pub fn keep_for_mod(of: &str, name: &str, value: &str) -> Result<(), String> {
+    change(|s| s.set(of, name, value))
 }
 
 pub fn is_favourite(id: &str) -> bool {
@@ -268,6 +322,31 @@ mod tests {
         }
         assert!(s.keep("more", [0.0; 3]).is_err());
         assert!(s.keep("home", [3.0; 3]).is_ok(), "one already there is moved even when full");
+    }
+
+    #[test]
+    fn a_mods_settings_read_as_written_and_are_bounded() {
+        let mut s = Shelf::default();
+        s.set("My Dash", "unit", "mph").unwrap();
+        s.set("My Dash", "scale", "1.2").unwrap();
+        s.set("other", "unit", "km/h").unwrap();
+        s.set("My Dash", "unit", "km/h").unwrap();
+        assert_eq!(Shelf::parse(&s.text()), s);
+        assert_eq!(s.settings.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(), ["km/h", "1.2", "km/h"]);
+        // Nothing that would read as another line, or not at all.
+        let long = "x".repeat(SETTING + 1);
+        for (of, name, value) in
+            [("m", "a b", "1"), ("m", "a", "1 2"), ("m", "a", ""), ("m", "", "1"), ("m", "a", "1\nfavourite x"), ("", "a", "1"), ("m\nx", "a", "1"), ("m", "a", long.as_str())]
+        {
+            assert!(s.set(of, name, value).is_err(), "{of:?} {name:?} {value:?}");
+        }
+        assert_eq!(s.settings.len(), 3);
+        for n in 0..MOD_SETTINGS {
+            s.set("many", &n.to_string(), "1").unwrap();
+        }
+        assert!(s.set("many", "more", "1").is_err());
+        assert!(s.set("many", "0", "2").is_ok(), "one already there is changed even when full");
+        assert_eq!(Shelf::parse("mod a\nmod a b\nmod a b \n").settings, []);
     }
 
     #[test]
