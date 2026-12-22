@@ -3,6 +3,7 @@
 use std::net::UdpSocket;
 use std::time::Duration;
 
+use leonida_invite::Secret;
 use leonida_mp::{Offer, OfferKind, ThingKind};
 
 use crate::player::{
@@ -128,6 +129,8 @@ pub fn run_all() -> bool {
             .map(|case| (case.title, scope.spawn(move || run_case(case))))
             .collect();
         running.push(("hôte absent", scope.spawn(no_host)));
+        running.push(("autre invitation", scope.spawn(|| turned_away(Secret::random()))));
+        running.push(("sans invitation", scope.spawn(|| turned_away(None))));
         running
             .into_iter()
             .map(|(title, t)| {
@@ -150,9 +153,11 @@ pub fn run_all() -> bool {
 }
 
 fn run_case(case: &Case) -> Result<String, String> {
-    let host = SimHost::start(case.scenario == Scenario::Race).map_err(|e| format!("hôte simulé : {e}"))?;
+    let secret = Secret::random();
+    let host = host_with(&secret, case.scenario == Scenario::Race)?;
     let config = Config {
         to: host.addr,
+        secret,
         name: "Testeur".to_owned(),
         seconds: case.seconds,
         players: case.players,
@@ -424,6 +429,30 @@ fn crowd(players: &[Player], guests: &[Guest]) -> Result<(), String> {
     )
 }
 
+fn host_with(secret: &Option<Secret>, race: bool) -> Result<SimHost, String> {
+    let secret = secret.clone().ok_or("Windows ne donne pas de nombres au hasard")?;
+    SimHost::start(race, secret).map_err(|e| format!("hôte simulé : {e}"))
+}
+
+/// With another session's invitation, or none as an older game: the host lets nobody in, and the
+/// player says why.
+fn turned_away(secret: Option<Secret>) -> Result<String, String> {
+    let host = host_with(&Secret::random(), false)?;
+    let config = Config {
+        to: host.addr,
+        secret,
+        name: "Testeur".to_owned(),
+        seconds: 4,
+        players: 1,
+        scenario: Scenario::Walk,
+        object: None,
+    };
+    let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
+    ensure(host.finish().is_empty(), "l'hôte l'a laissé entrer")?;
+    ensure(players[0].is_out() && !players[0].met_host(), "le refus n'est pas dit")?;
+    Ok(players[0].verdict())
+}
+
 /// With nobody on the port, the player must say so and not claim a success.
 fn no_host() -> Result<String, String> {
     let to = UdpSocket::bind("127.0.0.1:0")
@@ -431,6 +460,7 @@ fn no_host() -> Result<String, String> {
         .map_err(|e| format!("port libre : {e}"))?;
     let config = Config {
         to,
+        secret: Secret::random(),
         name: "Testeur".to_owned(),
         seconds: 2,
         players: 1,
