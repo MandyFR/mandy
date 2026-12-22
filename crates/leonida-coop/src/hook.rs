@@ -31023,6 +31023,7 @@ fn drain_and_clear_coop_veh_pins(base: u64, rvas: &RvaTable) -> Vec<u64> {
     }
     // Drivers made and not seated yet go with the rest.
     let waiting_drivers = COOP_WS_SEATING.lock().map(|mut s| s.clear()).unwrap_or_default();
+    SEATING_WAITING.store(false, Ordering::Relaxed);
     for ptr in waiting_drivers {
         if ptr > 0x10000 && !unconsumed.contains(&ptr) {
             unconsumed.push(ptr);
@@ -31677,8 +31678,16 @@ static COOP_WS_SEATING: Mutex<crate::seating::Seating> = Mutex::new(crate::seati
 
 /// Runs `f` on the drivers' seating state; `None` when it is busy (the caller does nothing this update).
 fn with_ws_seating<R>(f: impl FnOnce(&mut crate::seating::Seating) -> R) -> Option<R> {
-    COOP_WS_SEATING.try_lock().ok().map(|mut s| f(&mut s))
+    let r = COOP_WS_SEATING.try_lock().ok().map(|mut s| {
+        let r = f(&mut s);
+        SEATING_WAITING.store(s.waiting(), Ordering::Relaxed);
+        r
+    });
+    r
 }
+
+/// Whether a driver waits to be seated, readable without the lock.
+static SEATING_WAITING: AtomicBool = AtomicBool::new(false);
 
 /// Removes any synced traffic driver ped associated with `v_ptr` from `COOP_WS_DRIVER_PEDS`,
 /// clears its mission ownership (`set_own(drv_ped, 0)`), and despawns it cleanly if live (`P0-3`).
@@ -31766,6 +31775,15 @@ fn drain_all_coop_world_sync_ptrs() -> Vec<u64> {
             if p > 0x10000 && !out.contains(&p) {
                 out.push(p);
             }
+        }
+    }
+    // Drivers made and not seated yet, and all that was held back, so nothing passes from one host to the
+    // next. (`despawn_coop_entities` checks that each pointer is still live in its pool.)
+    let waiting_drivers = COOP_WS_SEATING.lock().map(|mut q| q.clear()).unwrap_or_default();
+    SEATING_WAITING.store(false, Ordering::Relaxed);
+    for p in waiting_drivers {
+        if p > 0x10000 && !out.contains(&p) {
+            out.push(p);
         }
     }
     if let Ok(mut js) = COOP_WS_JITTER_SLOTS.lock() {
@@ -48547,6 +48565,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             })
                         })
                     } else {
+                        if (slot.veh_flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER) == 0
+                            && let Some(Some(p)) = with_ws_seating(|q| q.cancel(ws_seat_key))
+                        {
+                            // The car has no driver any more: the one waiting is taken away, not seated.
+                            expired_ws_ptrs.push(p);
+                        }
                         None
                     };
                     match ws_seat_step {
@@ -48660,9 +48684,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 );
                                 if drv_ped > 0x10000 {
                                     // Not seated here: it waits at least an update (and the seat's retries) above.
-                                    let arrival = with_ws_seating(|q| {
+                                    let (arrival, replaced) = with_ws_seating(|q| {
                                         q.arrived(ws_seat_key, slot.ent_ptr, drv_ped, tick)
-                                    });
+                                    })
+                                    .map_or((None, None), |(a, r)| (Some(a), r));
+                                    if let Some(old_ped) = replaced {
+                                        expired_ws_ptrs.push(old_ped);
+                                    }
                                     if arrival != Some(crate::seating::Arrival::Accepted) {
                                         expired_ws_ptrs.push(drv_ped);
                                         if arrival == Some(crate::seating::Arrival::SetAside) {
@@ -48824,19 +48852,6 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
             }
         }
-        // A car that left the title while its driver waited: the driver is not seated, it is taken away.
-        if let Some(lost) = with_ws_seating(|q| {
-            q.sweep(|v| v > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v))
-        }) {
-            for p in lost {
-                if p > 0x10000
-                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p)
-                    && !expired_ws_ptrs.contains(&p)
-                {
-                    expired_ws_ptrs.push(p);
-                }
-            }
-        }
         if !expired_ws_ptrs.is_empty() {
             despawn_coop_entities(
                 base,
@@ -48847,6 +48862,21 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 &peer_exclusions,
             );
         }
+    }
+    // A driver that waits for its seat while the car left the title, the entities stopped arriving or it waited
+    // too long: not seated, taken away. Nothing is done (no lock but a flag read) when none waits.
+    if SEATING_WAITING.load(Ordering::Relaxed)
+        && let Some(lost) = with_ws_seating(|q| {
+            let lost = q.sweep(tick, |v| {
+                v > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v)
+            });
+            SEATING_WAITING.store(q.waiting(), Ordering::Relaxed);
+            lost
+        })
+        && !lost.is_empty()
+    {
+        let lost: Vec<u64> = lost.into_iter().filter(|&p| p > 0x10000).collect();
+        despawn_coop_entities(base, rvas, &lost, ped, local_veh, &peer_exclusions);
     }
     // `v4.2.6` Guest Synced Vehicle Driver Damage Forwarding & Claim Keepalive:
     if !cutscene_paused && !crate::coop::is_world_sync_authority() {
