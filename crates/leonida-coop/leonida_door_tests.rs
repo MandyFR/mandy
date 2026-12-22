@@ -110,6 +110,8 @@ struct Pal {
     last: Option<Instant>,
     /// What came that is not the door's, and all that was sent and came, as it was.
     heard: Vec<(Way, Vec<u8>)>,
+    /// The session's name and rules, as the host said them.
+    rules: Vec<Vec<u8>>,
     said: Vec<(SocketAddr, Vec<u8>)>,
     came: Vec<Vec<u8>>,
     news: Vec<News>,
@@ -131,6 +133,7 @@ impl Pal {
             seq: 0,
             last: None,
             heard: Vec::new(),
+            rules: Vec::new(),
             said: Vec::new(),
             came: Vec::new(),
             news: Vec::new(),
@@ -366,6 +369,7 @@ impl Pal {
                 }) => {
                     self.kicked = true;
                 }
+                Some(RelayMessage::SetRoomMeta { .. }) => self.rules.push(payload.to_vec()),
                 Some(_) => {}
                 None => self.heard.push((way, payload.to_vec())),
             }
@@ -1290,6 +1294,146 @@ fn room_a_guest_without_a_door_does_not_become_its_host() {
         _ => false,
     };
     assert!(old.came.iter().any(hosts));
+}
+
+/// A relay of ours that lets this player into a room of `FRIEND`'s and then says what it is told
+/// to: a real one says such things after a cut.
+fn a_relay_that_says(code: RoomCode) -> (UdpSocket, SocketAddr) {
+    let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (at, answers) = (relay.local_addr().unwrap(), relay.try_clone().unwrap());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, src)) = answers.recv_from(&mut buf) {
+            if let Some(RelayMessage::JoinRoom { .. }) = RelayMessage::decode(&buf[..n]) {
+                let _ = answers.send_to(&joined(code, FRIEND), src);
+                return;
+            }
+        }
+    });
+    (relay, at)
+}
+
+fn joined(room_code: RoomCode, host_peer_id: u32) -> Vec<u8> {
+    RelayMessage::RoomJoined {
+        room_code,
+        assigned_slot: 1,
+        host_peer_id,
+        public_addr: WireAddr::from_socket_addr("203.0.113.9:7788".parse().unwrap()),
+        peers: Vec::new(),
+    }
+    .encode()
+}
+
+/// The relay names the host in two ways: when it changes, and to who comes in again after a cut.
+/// The second is as good as the first.
+#[test]
+fn room_who_is_named_the_host_as_they_come_in_again_is_as_by_a_change() {
+    let _shut = Shut::new();
+    let code = RoomCode::parse("K7M-9P2").unwrap();
+    let ends = || {
+        let from = Instant::now();
+        while is_active() && from.elapsed() < Duration::from_secs(3) {
+            go(&mut [], 20);
+            assert_ne!(current_mode(), COOP_MODE_HOST);
+        }
+        assert!(!is_active() && leonida_refused() == Some(Why::Over));
+    };
+    // Without a door this player hosts nothing.
+    let (relay, at) = a_relay_that_says(code);
+    join_room_by_code(&at.to_string(), &code.format_string(), OURS).expect("join");
+    go(&mut [], 50);
+    let (here, id) = us();
+    relay.send_to(&joined(code, FRIEND), here).unwrap();
+    go(&mut [], 50);
+    assert!(is_active(), "the same host");
+    relay.send_to(&joined(code, id), here).unwrap();
+    ends();
+
+    // With an invitation, but not in yet: another host is given nothing.
+    let (relay, at) = a_relay_that_says(code);
+    leonida_carry(Some(wrong()));
+    join_room_by_code(&at.to_string(), &code.format_string(), OURS).expect("join");
+    go(&mut [], 50);
+    relay.send_to(&joined(code, EVE), us().0).unwrap();
+    ends();
+    relay.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 1500];
+    while let Ok(n) = relay.recv(&mut buf) {
+        let to = RelayMessage::peek_relay_forward(&buf[..n]).map(|f| f.2);
+        assert_ne!(to, Some(EVE));
+    }
+
+    // And who is named themselves opens the room for the friends to come.
+    let (relay, at) = a_relay_that_says(code);
+    leonida_carry(Some(wrong()));
+    join_room_by_code(&at.to_string(), &code.format_string(), OURS).expect("join");
+    go(&mut [], 50);
+    let (here, id) = us();
+    relay.send_to(&joined(code, id), here).unwrap();
+    assert!(until(&mut [], |_| current_mode() == COOP_MODE_HOST));
+}
+
+/// Sealed packets of nobody, from all over the Internet and between two updates, do not hide the
+/// one a friend sends from a new port.
+#[test]
+fn a_friends_new_port_is_seen_in_a_crowd() {
+    let sees = |friend: &Pal| {
+        let rt = COOP_RUNTIME.lock().unwrap();
+        let door = friend.door.as_ref().unwrap();
+        let mut look = |from: SocketAddr, packet: &[u8]| {
+            let (mut buf, mut n, mut seen) = (packet.to_vec(), packet.len(), Vec::new());
+            assert!(!door_lets_in(&rt, from, &mut buf, &mut n, &mut seen));
+            seen
+        };
+        let sealed = door.seals(rt.local_peer_id, b"MYCP\x03\x02 here").unwrap();
+        let mut torn = sealed.clone();
+        torn[20] ^= 1;
+        let mut asked = 0;
+        for n in 1..=250u8 {
+            let from = SocketAddr::from((Ipv4Addr::new(198, 51, 100, n), 4_000));
+            asked += look(from, &torn).len();
+        }
+        let port = SocketAddr::from((Ipv4Addr::LOCALHOST, 4_321));
+        let seen = look(port, &sealed);
+        assert!(matches!(seen[..], [AtDoor::Stranger { id: FRIEND, .. }]));
+        asked
+    };
+    {
+        let (_shut, host, secret) = Shut::direct();
+        let mut friend = Pal::comes(FRIEND, host, Some(secret));
+        assert!(until(&mut [&mut friend], |p| p[0].hears_us()
+            && there() == [FRIEND]));
+        assert_eq!(
+            sees(&friend),
+            250,
+            "whoever knocks at a host's port is asked"
+        );
+    }
+    let (_shut, _relay, at, code, secret) = Shut::room();
+    let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
+    assert!(until(&mut [&mut friend], |p| p[0].hears_us()
+        && there() == [FRIEND]));
+    assert_eq!(sees(&friend), 0, "to a room one comes by its relay");
+}
+
+/// The players are told the session's name; the relay, and who has the short code, are not.
+#[test]
+fn room_the_sessions_name_is_for_the_players() {
+    let (_shut, _relay, at, code, secret) = Shut::room();
+    let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
+    let mut eve = Pal::enters(EVE, at, code, None);
+    let name = format!("{OURS}'s Lobby");
+    let told = |b: &[u8]| match RelayMessage::decode(b) {
+        Some(RelayMessage::SetRoomMeta { name, .. }) => Some(name),
+        _ => None,
+    };
+    let is_told = |p: &[&mut Pal]| p[0].rules.iter().any(|b| told(b).as_ref() == Some(&name));
+    assert!(until(&mut [&mut friend, &mut eve], is_told));
+    friend.is_read_by_nobody_else();
+    eve.knows_nothing();
+    for b in &eve.came {
+        assert!(told(b).is_none_or(|n| n == NOBODY));
+    }
 }
 
 /// The host of an older game knows of no invitation: once it is there, a question with its address

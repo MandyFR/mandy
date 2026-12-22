@@ -5364,19 +5364,24 @@ fn send_room_meta_locked(rt: &CoopRuntime, force_relay_forward: bool) {
             format!("{}'s Lobby", rt.player_name)
         };
     }
-    let name = name_at_relay(&name, rt.door.is_some());
-    let msg = RelayMessage::SetRoomMeta {
-        room_code: rt.room_code,
-        peer_id: rt.local_peer_id,
-        flags: current_room_meta_flags(),
-        max_players: lobby_max_players(),
-        name,
-    }
-    .encode();
+    let says = |name: String| {
+        RelayMessage::SetRoomMeta {
+            room_code: rt.room_code,
+            peer_id: rt.local_peer_id,
+            flags: current_room_meta_flags(),
+            max_players: lobby_max_players(),
+            name,
+        }
+        .encode()
+    };
+    // Leonida: the relay is not told the session's name (`leonida_door.rs`); the players are,
+    // sealed.
+    let to_relay = says(name_at_relay(&name, rt.door.is_some()));
+    let msg = says(name);
     if let Some(r_addr) = rt.relay_addr
         && !rt.room_code.is_zero()
     {
-        let _ = send_udp_locked(rt, &msg, r_addr);
+        let _ = send_udp_locked(rt, &to_relay, r_addr);
         // Also forward via RelayForward whenever peers are present OR a PeerIntro just arrived
         // (even before the guest's first PKT_STATE populates `rt.peers`), so every relay version
         // delivers the host's live custom lobby name to every guest immediately!

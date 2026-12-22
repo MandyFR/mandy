@@ -113,6 +113,9 @@ fn name_at_relay(name: &str, door: bool) -> String {
     }
 }
 
+/// Every packet an update reads may be answered with a question ([`leonida_invite::ASKS`]).
+const _: () = assert!(leonida_invite::ASKS >= 2 * MAX_UDP_DRAIN_PER_SOCKET);
+
 /// What came at the door in an update, for [`door_step`].
 enum AtDoor {
     /// A packet of the door.
@@ -218,12 +221,19 @@ fn door_lets_in(
                     ip: ip(&peer),
                 });
             }
-            Some(RelayMessage::RoomJoined { peers, .. }) => {
+            Some(RelayMessage::RoomJoined {
+                peers,
+                host_peer_id,
+                ..
+            }) => {
                 let there = |p: &PeerEndpoint| AtDoor::IsThere {
                     id: p.peer_id,
                     ip: ip(p),
                 };
                 seen.extend(peers.iter().map(there));
+                if rt.mode == COOP_MODE_CLIENT {
+                    seen.push(AtDoor::Host(host_peer_id));
+                }
             }
             Some(RelayMessage::PeerRemoved { peer_id, .. }) => seen.push(AtDoor::Left(peer_id)),
             Some(RelayMessage::HostMigrated {
@@ -279,9 +289,20 @@ fn door_lets_in(
     if rt.direct_banned_ips.contains(&src.ip()) {
         return false;
     }
+    // (All that a guest of a direct session hears comes from its host.)
+    let guest = rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT;
+    // Before a packet is tried with anybody's key: it can come from anywhere on the Internet.
+    let likely = if guest {
+        may_be_at(rt, rt.host_peer_id, src)
+    } else {
+        door.members().any(|id| may_be_at(rt, id, src))
+    };
+    if !likely && !is_direct_host(rt) {
+        return false;
+    }
     let id = if leonida_invite::is_sealed(bytes) {
         // (Of nobody: a guest of the session that was at this address before this one.)
-        door.whose(bytes).unwrap_or(0)
+        door.whose(bytes, likely).unwrap_or(0)
     } else if is_state(bytes, &[PKT_STATE, PKT_HELLO])
         && let Some(MycpPacket::State(p)) = MycpPacket::decode(bytes)
     {
@@ -289,8 +310,6 @@ fn door_lets_in(
     } else {
         return false;
     };
-    // (All that a guest of a direct session hears comes from its host.)
-    let guest = rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT;
     let id = if guest { rt.host_peer_id } else { id };
     if is_direct_host(rt) || is_a_players(rt, id, src) {
         seen.push(AtDoor::Stranger { way, id });
@@ -491,10 +510,6 @@ fn believe_the_relay(rt: &mut CoopRuntime, named: &mut NamedHost) {
     if named.moved.is_some() {
         rt.door_host = named.moved;
     }
-    if let Some(id) = named.rejoined.filter(|id| *id != 0 && !is_in(*id)) {
-        rt.door_host = Some((rt.room_code, id, rt.host_peer_id));
-        named.rejoined = Some(rt.host_peer_id);
-    }
     let now = rt.door_host.is_some_and(|(_, id, _)| is_in(id));
     named.moved = if now { rt.door_host.take() } else { None };
 }
@@ -516,6 +531,15 @@ fn door_step(
     now_ms: u64,
 ) -> DoorDid {
     let mut did = DoorDid::default();
+    // Another host, named as this player came into the room again, is a change of host as any.
+    let before = rt.host_peer_id;
+    if host_has_door()
+        && rt.mode == COOP_MODE_CLIENT
+        && let Some(id) = named.rejoined.filter(|id| *id != 0 && *id != before)
+    {
+        named.moved = named.moved.or(Some((rt.room_code, id, before)));
+        named.rejoined = Some(before);
+    }
     let Some(mut door) = rt.door.take() else {
         // A guest with the short code or the address alone: a host that knows of invitations asks
         // for one. (Not once the host is there, or in a direct session anybody, who came through
