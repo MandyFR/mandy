@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
 mod convolution;
@@ -48,6 +48,40 @@ fn reverb_enabled_value(value: Option<&str>) -> bool {
             "0" | "off" | "false" | "no"
         )
     })
+}
+
+/// `LEONIDA_DSP_REVERB_SCALE`: what the convolution's output is multiplied
+/// by (0 to 4; 1 when unset or not a number). For comparing by ear: whether
+/// the inverse transform's scale (`fft::IFFT_SCALE`, twice the one that undoes
+/// an unscaled forward transform) is the console's is not known. The loudest
+/// sample of each response, said when its stream starts, helps to tell.
+fn reverb_scale_value(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| (0.0..=4.0).contains(s)).unwrap_or(1.0)
+}
+
+fn reverb_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let scale = reverb_scale_value(std::env::var("LEONIDA_DSP_REVERB_SCALE").ok().as_deref());
+        if scale != 1.0 {
+            tracing::info!(scale, "audio DSP: the reverb is scaled (LEONIDA_DSP_REVERB_SCALE)");
+        }
+        scale
+    })
+}
+
+/// Says the length and the loudest sample of a new stream's response, for the
+/// first few.
+fn say_response(conv: &ConvolutionState) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            partitions = conv.partitions(),
+            loudest = format_args!("{:.4}", conv.loudest()),
+            "audio DSP: a reverb starts; its response's loudest sample, as an unscaled transform's inverse gives it \
+             (LEONIDA_DSP_REVERB_SCALE)"
+        );
+    }
 }
 
 fn reverb_enabled() -> bool {
@@ -271,7 +305,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        convolution: ConvolutionState::from_desc(desc).inspect(say_response),
         last: None,
     });
     // SAFETY: checked non-null.
@@ -322,7 +356,7 @@ pub extern "system" fn XDspSubmitCommand(
             unsafe {
                 run_block(command.input, command.output, input_copy(), |input, output| {
                     if reverb_enabled() {
-                        conv.process(input, output, gains);
+                        conv.process(input, output, gains.map(|g| g * reverb_scale()));
                     } else {
                         dry_passthrough(input, output, gains);
                     }
@@ -385,6 +419,16 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 mod tests {
     use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
+
+    #[test]
+    fn the_reverb_is_scaled_only_by_a_number_in_its_range() {
+        for (value, scale) in [("0.5", 0.5), (" 2 ", 2.0), ("0", 0.0), ("4", 4.0)] {
+            assert_eq!(reverb_scale_value(Some(value)), scale, "{value}");
+        }
+        for value in [None, Some(""), Some("half"), Some("-1"), Some("4.1"), Some("NaN"), Some("inf")] {
+            assert_eq!(reverb_scale_value(value), 1.0, "{value:?}");
+        }
+    }
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {

@@ -204,6 +204,7 @@ integration. The runtime acknowledges the DLL before first-start preparation and
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LEONIDA_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+| `LEONIDA_DSP_REVERB_SCALE` | `0` to `4` (takes effect on restart) | `1` | Multiplies the convolution reverb. For comparing by ear: the inverse transform here gives twice what undoes an unscaled forward transform, and which of the two the console's hardware gives is not known; `0.5` is the other. `play.log` says, for the first eight streams, the loudest sample of the response each uses (`audio DSP: a reverb starts`). |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
