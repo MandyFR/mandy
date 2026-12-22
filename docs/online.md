@@ -10,12 +10,12 @@ appear with the F4 menu, they see too, and you can give each other things. The e
 Be in the game's world, open F1 and go to Online. The tab is three short pages; Esc (or B) goes back from the second.
 
 - **Play with friends**: your name, *Join a friend* and *Create a session*.
-  - *Join a friend*: type or paste (Ctrl+V) a code, `CODE:password`, an address or an invite. One you copied is there
+  - *Join a friend*: type or paste (Ctrl+V) your friend's [invite](#the-invite), whole. One you copied is there
     already.
   - *Create a session* opens the second page.
 - **Create a session**: the mode, how many players, whether they may shoot each other, then *Create the session*: a
-  short code (`K7M-9P2`) is made and copied; friends choose *Join a friend* and type it.
-- **In the session**: over the page, how many you are, the mode, the code and who is there. Below, *Copy the invite*,
+  invite (`K7M-9P2-4HTQ-XB7P`) is made and copied; friends choose *Join a friend* and paste or type it.
+- **In the session**: over the page, how many you are, the mode, the invite and who is there. Below, *Copy the invite*,
   the chat (press Enter, type), the race and the shooting (the host's; a guest sees them while there is one), and
   *Leave the session*.
 
@@ -28,14 +28,41 @@ see your IP address, so play only with people you know.
   - **Share everything**, on: cars and things from the F4 menu, teleporting, wanted stars, radio, games and effects
     pass from one player to another ([what exactly](#share-everything)). Turn it off to play with strangers
     (`share = 0` in `online.ini`, beside `settings.ini`).
-  - **Host directly**: friends join your address, without a code. On the same network the one shown is enough; over the
-    internet they need your public address and UDP port 7788 open on your router (`port = ...` in `online.ini` for
-    another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in.
+  - **Host directly**: friends join your PC itself, with the same kind of invite (`192.168.1.20:7788#4HTQ-XB7P`). On the
+    same network the one shown is enough; over the internet put your public address in the place of that one, before the
+    `#`, and open UDP port 7788 on your router (`port = ...` in `online.ini` for another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in.
   - **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with a
     code asks your router to open a UDP port for the session.
 - In a session: **Do not get hit**, **Share everything**, and what is shown in game.
 
 F puts the whole tab back to its defaults, folded rows included; your name stays, and so does *Do not get hit*.
+
+## The invite
+
+What a friend needs is one text, copied by *Create the session* and by *Copy the invite*:
+
+| Session | The invite |
+| --- | --- |
+| With a code | `K7M-9P2-4HTQ-XB7P` |
+| Direct | `192.168.1.20:7788#4HTQ-XB7P` |
+| With a code, when Menyoo's relays cannot be reached (the relay is on the host's PC) | `192.168.1.40:27019 K7M-9P2-4HTQ-XB7P` |
+
+The last eight letters are a **secret** that the host's PC draws for each session. The game shows by itself that it knows
+them, and who does not know them does not get in: nobody is asked anything at the door. They can be dictated: capitals or
+not, spaces and dashes do not matter, and no letter looks like another (no `I`, `L`, `O`, `0` or `1`).
+
+- **Copy it whole.** With the short code or the address alone, the game says « Copy the whole invite » and the session
+  ends there. With the letters of another session it says that the invite is not for this one.
+- **It lasts as long as the session**, also when the host leaves and another player becomes the host: the same invite
+  still works. The next session has another.
+- **An older Mandy, or Menyoo DX12**, cannot show it, and does not get into a session of this version. The player is told
+  so in the chat, in the host's language and in English. The other way round nothing changes: with the short code or the
+  address of an older host, this version joins it as before.
+- **It is in no log**, no report and no captured frame: `***` stands for it there, and in F1 while the game may write
+  frames (`LEONIDA_CAPTURE`, a diagnostics build), where *Copy the invite* still gives it. Treat it as a key to your
+  session: who has it can come in and pass it on.
+
+[What it protects and what it does not](#what-the-secret-protects).
 
 ## What a session is for
 
@@ -142,7 +169,7 @@ off). No name shows over the pause menu or the map.
   asked only when you host or join. No Rockstar or Xbox service is used.
 - **Nothing starts by itself.** A `menyooStuff\auto_join.json` another program leaves is not read: a session starts
   only from the tab.
-- **Logs.** The default log has no chat, no player's name and no address of a player; only a diagnostics build
+- **Logs.** The default log has no chat, no player's name, no address of a player and nothing of the invite; only a diagnostics build
   asked for the engine's debug lines (`LEONIDA_LOG=info,leonida_coop=debug`) has the names. For a player's
   character or vehicle that blinks or goes, `LEONIDA_LOG=info,leonida_coop::proxy=debug` in the same build says each
   time one is made, taken away, put back in place or shown again, and why, with no name and no address. It also says
@@ -190,22 +217,72 @@ as they were at that moment (not checked in game). The copy made before the sess
 With *Share everything* off a guest does not see the host's cutscenes, and a mission that moves the partner leaves them
 behind.
 
+## What the secret protects
+
+**The door** (`crates/leonida-invite`, `crates/leonida-coop/leonida_door.rs`). Whatever the way in - a direct session, a
+relay's room, the local network - a packet of somebody who has not shown the secret goes no further than the door, and
+nothing of the session goes to them: no name, no place, no chat. The secret itself is never sent:
+
+1. Who knocks gets a number made for their address, and sends it back; nothing is computed for them before.
+2. The guest and the host each draw a key for this one time (X25519). The guest then proves the secret, by a code
+   (HMAC-SHA256) over all that was said, both players' numbers, the room and the address's number. Its key comes from the
+   exchange and from the secret, put through a slow derivation (PBKDF2, 1,500,000 rounds, a salt for each session).
+3. The host looks at the proof once, compares it in constant time, proves the same in turn, and gives the session's own key
+   (256 bits), sealed for this guest (ChaCha20-Poly1305).
+4. With that key the players show themselves to each other: each to each other one, at each address they speak from, when
+   their router gives them another port, when they come back after a cut, and when another player has become the host.
+
+A proof overheard is worth nothing: it is for one exchange, one address and one session. The parts are those of
+[`ring`](https://crates.io/crates/ring); none was made here.
+
+**Guessing it.** The secret has 8 letters out of 32: 2^40, about 1.1 million million.
+
+| Who tries | How many tries | The chance to find it |
+| --- | --- | --- |
+| One address, for 8 hours (3 tries, then a wait of 1 s to 30 s) | about 960 | 1 in 1,100 million |
+| All addresses together, for 8 hours (15 tries a second at most) | about 432,000 | 1 in 2.5 million |
+| Somebody who only listens on the way | none: nothing sent can be tried | - |
+| Somebody who **answers in the host's place** (the relay itself, or who can change what passes), at home, with one RTX 4090 | about 5,900 a second (estimate from published speeds, not measured here) | 5.9 years for all of them, 1 in 4,300 in 12 hours |
+
+The last one is why the derivation is slow: 0.22 s on the PC this was written on, once for each session. The secret is
+worth nothing once the session is over, so that is the time there is to find it. A password exchange of the PAKE kind
+would leave nothing to try there either, with a shorter secret; it needs one more library.
+
+Somebody who fails is made to wait, never shut out, and who is in is never counted: while secrets are tried from other
+addresses, a friend gets in and stays. Two limits to that: a friend behind the same public address as who tries (one
+home, some mobile networks) waits with them, up to half a minute; and hundreds of addresses at once can fill the queue
+of the first tries, so that friends take several attempts to get in.
+
+**What it does not protect:**
+
+- **The game's packets are not encrypted or signed** once somebody is in. Someone on the path between two players can read
+  them, and change them.
+- **Who can send with a friend's address** can speak for that friend once they are in: from the same public address in a
+  room (a home, a shared connection: the relay goes by it), or by forging the address in a direct session. They hear
+  nothing in the second case.
+- **A dishonest relay** can cut the session, name another host, see who plays with whom and from which address, and read
+  or change what passes through it. It cannot let somebody in who does not know the secret, but for what it does itself in
+  the name of a player who is in.
+- **Who finds the short code** gets nothing of the game, but the relay tells them how many players are in the room, their
+  public addresses and their numbers in the room; every player is called « Player » there. The host sends them out of the
+  room after 15 seconds.
+- **A friend who passes the invite on**: it is the same for all, and nobody can be shut out but by a new session.
+
 ## What a stranger can do
 
-- **To a direct host.** Anyone may knock at the port. An address that has not shown it is real gets one question
-  (20 bytes for the 160 it sent) and nothing else: no place in the session, nobody's position. The question is the
-  relay protocol's Ping, which Menyoo DX12 4.3.2 and the engines made from it send back by themselves, so their
-  players join as before; a client that does not answer it cannot join. A PC that runs such an engine answers for its
-  own address, so this does not stop someone who targets one of them.
-- **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second.
+- **To a direct host.** Anyone may knock at the port. They get a question, no longer than what they sent, a few times,
+  and the sentence for an older player; no place in the session, nobody's position.
+- **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second. For 3
+  seconds after a character jumped further than it could go - on foot, driven, flown, or caught up after a cut - its
+  explosions do not count: a player cannot appear beside everyone in turn. Being brought to a friend is such a jump too,
+  and changes nothing else.
   Things made to appear: 3 vehicles, 24 objects, 20 people and 6 weapons a player, within 150 m of their character, a few
   new ones at a time, each of a model the game has of that kind. Only somebody who is in the session and seen in it is
   heard, and only for themselves.
-- **From behind the same router.** A player is known by their address. Two who share one (a home, a shared connection) look
-  the same to the others: once the address of the second has answered the host, they can speak for the first.
 - **On your network.** In a session with a code, a private address speaks for a player only when that player is on
-  the same network as you.
-- Nothing is encrypted or signed: someone on the path between two players can still read and forge.
+  the same network as you. The ranges of virtual networks (25.x and 26.x of Hamachi and Radmin, 100.64.x to 100.127.x of
+  Tailscale) are private only when this PC is on one: elsewhere they are the Internet's, or other customers of your
+  provider.
 
 ## The game's code
 
