@@ -30,7 +30,8 @@ codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touch
     (`share = 0` in `online.ini`, beside `settings.ini`).
   - **Host directly**: friends join your address, without a code. On the same network the one shown is enough; over the
     internet they need your public address and UDP port 7788 open on your router (`port = ...` in `online.ini` for
-    another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in.
+    another). Windows asks whether the game may be reached: click *Allow*, or nobody can get in. A session with a code
+    does not need that: the PC calls the relay first, and only answers come in.
   - **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with a
     code asks your router to open a UDP port for the session.
 - In a session: **Do not get hit**, **Share everything**, and what is shown in game.
@@ -45,8 +46,9 @@ Chosen before hosting, in *Create a session*:
   missions. *Story for 2* and *Story for 4*: **the host plays their missions**, a guest takes the partner's place and
   the others go along. `LEONIDA_ONLINE_STORY=0` takes it away: it can be neither hosted nor joined on that PC, whose
   player stays in free roam beside a host who plays it.
-- **Players**: 2 to 8, the host included (`players` in `online.ini`). `PLAYERS_MOST` is the limit; the engine
-  and its relays take 16. A story has its own number.
+- **Players**: 2 to 8, the host included (`players` in `online.ini`; more is brought down to 8). The engine and the
+  relay in it hold to the same limit (`MAX_LOBBY_PLAYERS` in `crates/leonida-mp/src/myrl.rs`), also in a room or on a
+  server another engine opened for more: this game shows 7 others at most. A story has its own number.
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
   the tab while it is on and are told when it changes.
 

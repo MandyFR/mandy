@@ -160,8 +160,13 @@ pub const MAX_ROOM_NAME_BYTES: usize = 24;
 /// Maximum UTF-8 byte length of a public room host display name (`20` bytes).
 pub const MAX_HOST_NAME_BYTES: usize = 20;
 
-/// Maximum players allowed per lobby via `RLY_SET_ROOM_META` (`2..=16`).
-pub const MAX_LOBBY_PLAYERS: u8 = 16;
+/// The most players of a session, the host included (Mandy: 8; the engine this comes from takes
+/// 16). A bigger number, in a room's description or a setting, is brought down to it.
+pub const MAX_LOBBY_PLAYERS: u8 = 8;
+
+/// The most peers one `RLY_ROOM_JOINED` lists. Of the format, not of our sessions: a room another
+/// engine opened may hold more than [`MAX_LOBBY_PLAYERS`], and its list still reads.
+pub const MAX_LISTED_PEERS: usize = 16;
 
 /// Exact wire size of `WireAddr` (`20` bytes: `family(1) + res(1) + port(2) + octets(16)`).
 pub const WIRE_ADDR_SIZE: usize = 20;
@@ -1007,7 +1012,7 @@ impl RelayMessage {
                 peers,
             } => {
                 w.patch_u8(5, RLY_ROOM_JOINED);
-                let count = peers.len().min(usize::from(MAX_LOBBY_PLAYERS));
+                let count = peers.len().min(MAX_LISTED_PEERS);
                 w.write_bytes(room_code.as_bytes());
                 w.write_u8(*assigned_slot);
                 w.write_u8(count as u8);
@@ -1375,7 +1380,7 @@ impl RelayMessage {
                 let room_code = RoomCode::from_raw(r.read_fixed::<6>()?)?;
                 let assigned_slot = r.read_u8()?;
                 let peer_count = usize::from(r.read_u8()?);
-                if peer_count > usize::from(MAX_LOBBY_PLAYERS) {
+                if peer_count > MAX_LISTED_PEERS {
                     return None;
                 }
                 let host_peer_id = r.read_u32()?;

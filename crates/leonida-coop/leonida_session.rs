@@ -361,6 +361,77 @@ mod leonida_session_tests {
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), true), StoryGuest);
     }
 
+    /// Windows' firewall told no (« Cancel » in its window) lets in what answers this PC's own packets and nothing
+    /// else. A session by code asks the relay first, so all it needs comes that way: here the two never hear each
+    /// other but through the relay. Nor does it listen where a direct session or this PC's own relay would: those
+    /// ports are taken.
+    #[test]
+    fn a_session_by_code_needs_nothing_to_come_in_unasked() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        stop_embedded_relay();
+        let server = own_relay(0).expect("a relay");
+        let relay = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr().port()));
+        let ports = [DEFAULT_COOP_PORT, DEFAULT_CONFIG_RELAY_PORT];
+        let _taken = ports.map(|port| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)));
+        let code = create_room(&relay.to_string(), "Host").expect("a session by code");
+        let room_code = RoomCode::parse(&code).expect("a code");
+        assert_eq!(embedded_relay_port(), None, "no relay of its own");
+        let at = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).bind_port;
+        assert!(at != 0 && !ports.contains(&at), "{at}");
+
+        const GUEST: u32 = 0x4755_4553;
+        let guest = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+        guest.set_nonblocking(true).unwrap();
+        let join = RelayMessage::JoinRoom {
+            room_code,
+            peer_id: GUEST,
+            name: "Guest".into(),
+            platform: PlatformTag::PcWindows,
+            local_lan_port: guest.local_addr().unwrap().port(),
+        };
+        guest.send_to(&join.encode(), relay).unwrap();
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        let (mut heard, mut seen) = (false, false);
+        for seq in 1..=300u32 {
+            let state = CoopPacket {
+                kind: PKT_STATE,
+                peer_id: GUEST,
+                name: "Guest".into(),
+                pos: [100.0, 205.0, 10.0],
+                health_pct: 100,
+                seq: seq as _,
+                ..CoopPacket::default()
+            };
+            let (sender_peer_id, target_peer_id, payload) = (GUEST, 0, state.encode().to_vec());
+            let said = RelayMessage::RelayForward { room_code, sender_peer_id, target_peer_id, payload };
+            guest.send_to(&said.encode(), relay).unwrap();
+            let _ = tick_network_and_peers(&local);
+            let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
+            while let Ok((n, from)) = guest.recv_from(&mut buf) {
+                // What the host tries straight to the guest does not arrive either.
+                if from == relay
+                    && let Some(RelayMessage::RelayForward { payload, .. }) = RelayMessage::decode(&buf[..n])
+                    && let Some(MycpPacket::State(p)) = MycpPacket::decode(&payload)
+                {
+                    heard |= p.kind == PKT_STATE && p.peer_id == local_peer_id() && p.pos == local.pos;
+                }
+            }
+            seen |= hud_view().is_some_and(|v| v.players.iter().any(|p| p.name == "Guest"));
+            if heard && seen {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(seen, "the host does not see the guest");
+        assert!(heard, "the guest does not hear the host");
+        let paths = transport_summary();
+        assert_eq!((paths.direct_peers, paths.relayed_peers), (0, 1));
+        let _ = leave_lobby();
+        let _ = drain_pending_despawns();
+        server.stop();
+    }
+
     /// A host who keeps their streets to themselves: in the story too. What the missions need goes by itself
     /// (`mission_only_mode`), and a guest's own streets stay as long as only that comes.
     #[test]

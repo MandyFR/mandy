@@ -1102,15 +1102,27 @@ mod view_limit_tests {
 #[cfg(pgo_gen)]
 mod pgo_dump {
     unsafe extern "C" {
+        fn __llvm_profile_get_filename() -> *const std::ffi::c_char;
         fn __llvm_profile_write_file() -> i32;
     }
 
     pub(crate) fn start() {
         let _ = std::thread::Builder::new().name("leonida-pgo".into()).spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            // SAFETY: provided by the profile runtime that `-Cprofile-generate` links.
+            // SAFETY: provided by the profile runtime that `-Cprofile-generate` links; the name is a C string it
+            // leaves to the caller (a few bytes each time, never freed).
+            let name = unsafe { __llvm_profile_get_filename() };
+            // SAFETY: as above.
+            let file = (!name.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned());
+            // The runtime appends to the file it wrote before, and merging adds every copy up: the loading, written
+            // before the counters start from zero, would come back in, and the first minutes count many times. Only
+            // the last state is kept; the one before it stays as `.previous` for a game stopped while writing.
+            if let Some(file) = &file {
+                let _ = std::fs::rename(file, format!("{file}.previous"));
+            }
+            // SAFETY: as above.
             let written = unsafe { __llvm_profile_write_file() };
-            tracing::info!(written, "pgo: profile counters written");
+            tracing::info!(written, file, "pgo: profile counters written");
         });
     }
 }

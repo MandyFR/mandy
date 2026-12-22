@@ -246,9 +246,10 @@ impl Mode {
     }
 }
 
-/// The fewest and the most players of a session, the host included. The engine takes up to 16.
+/// The fewest and the most players of a session, the host included. The engine and its relay hold
+/// to the same limit ([`leonida_coop::MAX_LOBBY_PLAYERS`]).
 pub const PLAYERS_LEAST: u8 = 2;
-pub const PLAYERS_MOST: u8 = 8;
+pub const PLAYERS_MOST: u8 = leonida_coop::MAX_LOBBY_PLAYERS;
 
 /// What a host chose for the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

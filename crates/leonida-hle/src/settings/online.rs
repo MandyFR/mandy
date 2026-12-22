@@ -1163,9 +1163,10 @@ fn parse(text: &str) -> Config {
             }
             "port" => c.port = online::port(value).unwrap_or(c.port),
             "upnp" => c.open_port = value.trim() == "1",
+            // More than the most is the most.
             "players" => {
-                let read = value.trim().parse().ok();
-                c.players = read.filter(|n| (PLAYERS_LEAST..=PLAYERS_MOST).contains(n)).unwrap_or(c.players);
+                let read = value.trim().parse::<u64>().ok().filter(|n| *n >= PLAYERS_LEAST.into());
+                c.players = read.map_or(c.players, |n| n.min(PLAYERS_MOST.into()) as u8);
             }
             "share" => c.share = value.trim() != "0",
             "names" => c.screen.names = value.trim() != "0",
@@ -1334,6 +1335,9 @@ pub(super) mod tests {
         }
         let players = |text: &str| parse(text).players;
         assert_eq!((players("players = 2"), players("players=4 ")), (2, 4));
+        for more in ["9", "16", "300"] {
+            assert_eq!(players(&format!("players = 4\nplayers = {more}")), PLAYERS_MOST, "{more}");
+        }
         for text in ["", "players = 1", "players = 9", "players = 300", "players = x"] {
             assert_eq!(players(text), PLAYERS_MOST, "{text}");
         }

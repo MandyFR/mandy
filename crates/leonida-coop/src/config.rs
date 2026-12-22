@@ -2438,8 +2438,9 @@ impl MenyooConfig {
                     cfg.coop_room_password = sanitize_coop_room_password(v);
                 }
                 ("coop", "lobby_max_players") | ("settings", "coop_lobby_max_players") => {
-                    if let Ok(m) = v.trim().parse::<u8>() {
-                        cfg.coop_lobby_max_players = m.clamp(2, 16);
+                    if let Ok(m) = v.trim().parse::<u32>() {
+                        let most = u32::from(menyoo_mp_proto::MAX_LOBBY_PLAYERS);
+                        cfg.coop_lobby_max_players = m.clamp(2, most) as u8;
                     }
                 }
                 ("coop", "story_party_size") | ("settings", "coop_story_party_size") => {
@@ -3508,7 +3509,7 @@ impl MenyooConfig {
                 self.coop_lobby_name.trim()
             },
             sanitize_coop_room_password(&self.coop_room_password),
-            self.coop_lobby_max_players.clamp(2, 16),
+            self.coop_lobby_max_players.clamp(2, menyoo_mp_proto::MAX_LOBBY_PLAYERS),
             if self.coop_story_party_size >= 4 { 4 } else { 2 },
             b(self.coop_fair_play),
             self.coop_npc_sync_cap.min(COOP_SYNC_CAP_MAX),

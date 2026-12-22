@@ -4026,7 +4026,7 @@ fn effective_lobby_is_public() -> bool {
     is_lobby_public()
 }
 
-/// Sets maximum lobby player cap (`2..=16`, default `8`) and updates the relay if currently hosting.
+/// Sets maximum lobby player cap (`2..=8`, default `8`) and updates the relay if currently hosting.
 pub fn set_lobby_max_players(max: u8) {
     let clamped = max.clamp(2, MAX_LOBBY_PLAYERS);
     COOP_LOBBY_MAX_PLAYERS.store(clamped, Ordering::Relaxed);
@@ -14732,8 +14732,9 @@ pub fn join_dedicated_server(
             }
         }
         if reply.max_players >= 2 {
+            // A server may hold more: this game shows no more than a session of ours.
             COOP_SESSION_MAX_PLAYERS.store(
-                reply.max_players.clamp(2, u16::from(u8::MAX)) as u8,
+                reply.max_players.clamp(2, u16::from(MAX_LOBBY_PLAYERS)) as u8,
                 Ordering::Release,
             );
         }
@@ -18509,8 +18510,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     }
                 } else if rt.peers.len()
                     < usize::from(effective_lobby_max_players()).saturating_sub(1).max(1)
-                    && rt.peers.len()
-                        < usize::from(COOP_SESSION_MAX_PLAYERS.load(Ordering::Relaxed).clamp(16, 64))
                 {
                     tracing::debug!(
                         "[COOP] Peer joined: {} {} (id={:#x}, via_relay={via_relay}, valid_pose={pose_valid})",
@@ -23262,7 +23261,7 @@ mod tests {
         set_fair_play_no_godmode(true);
         assert!(is_lobby_public());
         assert_eq!(lobby_name(), "Downtown Cruise");
-        assert_eq!(lobby_max_players(), 12);
+        assert_eq!(lobby_max_players(), 8, "more than a session holds is brought down to it");
         assert!(is_fair_play_no_godmode());
 
         let code = create_room(&relay_str, "FreeRoamHost").expect("create room via 0.0.0.0 rewrite");
@@ -23273,7 +23272,7 @@ mod tests {
         assert_eq!(rooms.len(), 1);
         assert_eq!(rooms[0].room_code, parsed_code);
         assert_eq!(rooms[0].name, "Downtown Cruise");
-        assert_eq!(rooms[0].max_players, 12);
+        assert_eq!(rooms[0].max_players, 8);
         assert_ne!(rooms[0].flags & ROOM_FLAG_PUBLIC, 0);
         assert_ne!(rooms[0].flags & ROOM_FLAG_FAIR_PLAY_NO_GODMODE, 0);
         assert_ne!(rooms[0].flags & ROOM_FLAG_FRIENDLY_FIRE, 0);
@@ -23292,7 +23291,7 @@ mod tests {
         let bar = session_bar_snapshot().expect("session bar active");
         assert_eq!(bar.room_code, code);
         assert_eq!(bar.lobby_name, "Downtown Cruise");
-        assert_eq!(bar.max_players, 12);
+        assert_eq!(bar.max_players, 8);
         assert!(bar.fair_play_no_godmode);
         assert!(bar.friendly_fire);
         assert!(bar.is_public);
@@ -24350,7 +24349,7 @@ mod tests {
         // 2. Local client has its OWN saved default lobby name (`"Metro Free-Roam"`).
         //    Joining the host's room MUST display `"Sunset Touge Club"` without overwriting local config!
         set_lobby_name("Metro Free-Roam");
-        set_lobby_max_players(8);
+        set_lobby_max_players(5);
         set_lobby_public(false);
         set_relay_region(RelayRegion::Custom);
         set_relay_addr(&relay_str);
@@ -24363,11 +24362,11 @@ mod tests {
         };
         let _ = tick_network_and_peers(&local);
         assert_eq!(status().lobby_name, "Sunset Touge Club");
-        assert_eq!(status().lobby_max_players, 10);
+        assert_eq!(status().lobby_max_players, 8, "the room's 10, as many as a session holds");
         assert!(status().lobby_public);
         let bar = session_bar_snapshot().expect("session bar active");
         assert_eq!(bar.lobby_name, "Sunset Touge Club");
-        assert_eq!(bar.max_players, 10);
+        assert_eq!(bar.max_players, 8);
         assert!(bar.is_public);
         assert_eq!(lobby_name(), "Metro Free-Roam", "local saved lobby name must stay intact");
 
@@ -24376,7 +24375,7 @@ mod tests {
             room_code,
             peer_id: host_pid,
             flags: ROOM_FLAG_PUBLIC,
-            max_players: 14,
+            max_players: 6,
             name: "Beach Drift Night".into(),
         }
         .encode();
@@ -24384,7 +24383,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(15));
         let _ = tick_network_and_peers(&local);
         assert_eq!(status().lobby_name, "Beach Drift Night");
-        assert_eq!(status().lobby_max_players, 14);
+        assert_eq!(status().lobby_max_players, 6);
         assert_eq!(session_bar_snapshot().unwrap().lobby_name, "Beach Drift Night");
 
         // 4. Leaving restores local saved lobby name cleanly!
@@ -24746,7 +24745,7 @@ mod tests {
         apply_config(&cfg);
         assert!(is_lobby_public());
         assert_eq!(lobby_name(), "Vice Midnight Run");
-        assert_eq!(lobby_max_players(), 14);
+        assert_eq!(lobby_max_players(), 8);
         assert!(local_fair_play_no_godmode());
         assert!(friendly_fire_enabled());
         assert!(!COOP_SHOW_SESSION_BAR.load(Ordering::Relaxed));
@@ -30087,8 +30086,8 @@ mod tests {
         );
         let pill = hud_snapshot().session_pill_line.clone();
         assert!(
-            pill.contains("Metro RP Test") && pill.contains("1/32") && pill.contains("Dedicated"),
-            "dedicated HUD pill must show server name, 1/32 max players, and Dedicated badge: {pill:?}"
+            pill.contains("Metro RP Test") && pill.contains("1/8") && pill.contains("Dedicated"),
+            "dedicated HUD pill must show server name, 1/8 (the server says 32), and Dedicated badge: {pill:?}"
         );
 
         let frame = LocalCoopFrame {
@@ -31251,7 +31250,7 @@ mod tests {
         // Warm local cached ped bag, then drain server socket.
         let _ = submit_local_ped_bag(0x2222, 0x3333, 0, Vec::new());
         while mock_srv.recv_from(&mut rbuf).is_ok() {}
-        // Inject 24 remote players (exceeding legacy 16-slot MAX_LOBBY_PLAYERS!) -> ALL 24 must appear,
+        // Inject 24 remote players -> as many as a session of ours holds appear (7 others),
         // and client must emit ZERO join-storm StateBag broadcasts back to the dedicated server!
         for pid in 2..=25u32 {
             let st = CoopPacket {
@@ -31270,7 +31269,7 @@ mod tests {
             pos: [10.0, 20.0, 5.0],
             ..LocalCoopFrame::default()
         });
-        assert_eq!(a_64.peers.len(), 24, "64-slot dedicated server must admit >16 peers (got {})", a_64.peers.len());
+        assert_eq!(a_64.peers.len(), usize::from(MAX_LOBBY_PLAYERS) - 1, "of a server's 24 others");
         let mut storm_bags = 0usize;
         while let Ok((n, _)) = mock_srv.recv_from(&mut rbuf) {
             if matches!(MycpPacket::decode(&rbuf[..n]), Some(MycpPacket::StateBag(_))) {
