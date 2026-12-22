@@ -28,11 +28,19 @@ are labelled as a sample both on the page and in the source. Reset always restor
 
 ## Loading and merging
 
-Use the file picker to load one or several UTF-8 JSON files. A file is either an array of run
-objects or an object with a `records` array. The first successful upload replaces the sample.
-Each later upload appends its records to the library; the files are not required to be sorted.
-Loading more than one file at once processes them in picker order. A rejected file changes
-nothing. Invalid records inside an otherwise valid file are skipped and reported.
+Use the file picker to load one or several UTF-8 JSON files. A file is a JSON array of
+measurement objects or an object with a `measurements` array, matching the DOT measurement
+format. The first successful upload replaces the sample. Each later upload appends its
+measurements; file order and picker order do not matter. A file with the wrong syntax or
+no usable records is rejected without changing the library.
+
+This viewer is defensive: it displays a reportable measurement with missing or invalid
+data in a separate incomplete table with **Unknown** values and import notes, rather than
+dropping it or guessing a value. **That does not make the input valid under the DOT schema.**
+Only canonical, valid records belong in a submitted measurement file; check them with the
+tracker's validator. The picker does not implement the complete schema validation (for
+example, it does not check URL syntax, bridge-number syntax, date calendar validity or
+text-length limits).
 
 Targets desktop browsers with native ES modules and standard `File.text()`/`input.files`
 APIs (current Chrome, Edge, Firefox and Safari). Checked in headless Chrome only; other
@@ -40,75 +48,89 @@ browsers were not tested. No polyfills or packages are bundled.
 
 ## Run contract
 
-Only the fields below are read. Extra fields are ignored. Names, versions and values are
-plain strings unless noted.
+The input vocabulary is the canonical DOT measurement format, not an earlier viewer draft.
+Only the fields below are read; extra properties are ignored. The viewer retains input names
+in its normalized records, except that it exposes a derived display `status`.
 
-| Field | Type | Meaning |
+| Field | Canonical type | Meaning |
 |---|---|---|
-| `port` | text | Port name shown in the first column and used for the default order |
-| `version` | text | Software version shown in the table |
-| `machine.gpu` | text | Full GPU identity |
-| `machine.cpu` | text | Full CPU identity |
-| `machine.ram` | text | RAM description; `32 GB`, `16 GB` and `64 GB` are different values |
-| `machine.driver` | text | Driver identity as reported |
-| `setting.output` | text | Output resolution or display setting |
-| `setting.upscaler` | text | Upscaler |
-| `setting.mode` | text | Upscaler/scaler mode |
-| `setting.rt` | text | Ray-tracing setting |
-| `setting.frameGeneration` | text | Frame-generation setting |
-| `scene` | text | Scene or workload |
-| `runLengthSeconds` | number | Measured run length in seconds; finite and non-negative; fractions are kept |
-| `crashed` | boolean | `true` if the run was cut short by a crash, `false` if not |
-| `source` | text | Optional provenance label; shown but not used for grouping |
-| `date` | text | Optional date; shown as supplied, never parsed or used for grouping |
+| `port` | nonblank text | Port name shown in the first column and used for the default order |
+| `version` | nonblank text | Software version shown in the table |
+| `machine.gpu` | nonblank text | GPU model identity |
+| `machine.cpu` | nonblank text | CPU model identity |
+| `machine.ram` | JSON number, 1 to 4096 | Installed RAM in GB; shown with the unit, e.g. `32 GB` |
+| `machine.driver` | nonblank text | Driver identity and version |
+| `setting.output` | nonblank text | Output setting |
+| `setting.upscaler` | nonblank text | Upscaler |
+| `setting.upscaler_mode` | nonblank text | Upscaler mode |
+| `setting.rt` | nonblank text | Ray-tracing setting |
+| `setting.frame_generation` | nonblank text | Frame-generation setting |
+| `scene` | nonblank text | Scene or workload label |
+| `run_length` | JSON number, > 0 and <= 86400 | Run length in seconds; fractions are allowed |
+| `source` | canonical source string | Where the run can be checked; display only, not parsed by this viewer |
+| `date` | canonical YYYY-MM-DD date | Date supplied; display only, not checked for calendar validity here |
+| `crashed` | optional JSON boolean | **Viewer extension, not part of the canonical schema** |
 
-The top-level shape is deliberately the shared measurement vocabulary from the task, not a
-tracker-specific database format. **There is no separate status field**: status is derived
-from `crashed`. `true` shows **Crashed — run cut short**, `false` shows **Completed**, and a
-missing or non-boolean value shows **Unknown — crash flag not reported**. Unknown is never
-treated as completed. The crashed row has a red tint and left stripe, a warning icon and
-explicit words, so the state does not depend on colour. The table count also calls out crashed
-runs. The page does not infer a crash, truncation or completed status from a short run length.
+All fields except `crashed` belong to the DOT measurement format. The canonical schema leaves
+extra properties unvalidated, and **does not define `crashed`**. It is this view's own
+optional display hint: setting `crashed: true` visibly marks a run as cut short by a crash;
+`crashed: false` shows Completed. If the hint is missing or not a boolean, the status is
+**Unknown — crash flag not reported**, never Completed. This is not a canonical status field.
+The crashed row has a red tint and left stripe, a warning icon and explicit words, so the
+state does not depend on colour; the table count also calls out crashed runs. The viewer
+does not infer a crash, truncation or completed status from a short run length.
 
-Example (invented):
+Example (invented; both the link and bridge reference are fictional):
 
 ```json
-{
-  "port": "acacia-02",
-  "version": "3.0.0-test",
-  "machine": {
-    "gpu": "Fixture GPU One", "cpu": "Fixture CPU One",
-    "ram": "32 GB fixture", "driver": "100.1-fixture"
-  },
-  "setting": {
-    "output": "1440p fixture", "upscaler": "Fixture Upscale",
-    "mode": "Quality fixture", "rt": "off fixture", "frameGeneration": "off fixture"
-  },
-  "scene": "Fixture Cafe",
-  "runLengthSeconds": 45.5,
-  "crashed": true,
-  "source": "browser fixture",
-  "date": "2030-03-02"
-}
+[
+  {
+    "port": "acacia-02",
+    "version": "3.0.0-test",
+    "machine": {
+      "gpu": "Fixture GPU One", "cpu": "Fixture CPU One",
+      "ram": 32, "driver": "100.1-fixture"
+    },
+    "setting": {
+      "output": "1440p fixture", "upscaler": "Fixture Upscale",
+      "upscaler_mode": "Quality fixture", "rt": "off fixture",
+      "frame_generation": "off fixture"
+    },
+    "scene": "Fixture Cafe",
+    "run_length": 45.5,
+    "crashed": true,
+    "source": "https://example.invalid/dot/fixture/acacia.json",
+    "date": "2030-03-02"
+  }
+]
 ```
+
+`SYNTHETIC_RECORDS` in `app.js` is a JSON-serializable array in this canonical shape, with
+numeric RAM and run lengths and clearly fictional names. Its sources use the reserved
+`.invalid` domain or invented `bridge:` identifiers; they are not real links or bridge
+messages. For alignment checking, export that array as JSON and pass the file to the sibling
+`tools/dot-tracker/validate_measurements.py` validator. The sample was checked that way
+(`ok`, exit 0), not against any real run.
 
 ### Equality and unknowns
 
 The grouping criteria are all four `machine` fields, all five `setting` fields and `scene`.
-Text values are trimmed only at their outer edges; otherwise spelling, case, spacing inside
-a value, and meaning are preserved. Numbers, text and booleans are type-tagged and do not
-collide. Missing, blank, non-finite or wrongly typed criteria are shown as `Unknown`.
-An incomplete run gets **its own table**, labelled as having incomplete criteria; two runs
-with unknown or blank values are never assumed to be on the same machine, in the same scene
-or using the same settings. A `false` driver value is known text for identity purposes, not
-the same as Unknown.
+Text criteria accept **only nonblank strings**: they are trimmed only at their outer edges,
+while spelling, case, inner spacing and meaning are preserved. Numbers and booleans in a
+text criterion are rejected to `Unknown`, never converted to text. RAM must be a JSON number
+in GB in the inclusive range 1 to 4096; it is keyed as a numeric value (16 and 16.0 match,
+16 and 32 do not) and displayed with `GB`. A string such as `"16"` or `"16 GB"` is not a
+valid RAM value and becomes `Unknown`. `run_length` must be a finite number strictly greater
+than zero and at most 86400, otherwise it is `Unknown` with a note; a fractional value is
+neither rounded nor coerced from text.
 
-The internal grouping key is a JSON-encoded array of type-tagged tokens in fixed field order,
-not joined display strings, so separators or quotes inside values cannot forge another key.
-It is deliberately not a short hash, which would add collision risk for no UI benefit.
-Readable criteria are always shown above each table. Group ids (`group-0`, …) are local view
-positions assigned in first-seen order, not persistent ids or ranks; incomplete runs therefore
-also never share a sort because each has a distinct row id and table.
+An incomplete run gets **its own table**, labelled as having incomplete criteria; runs with
+unknown, blank or wrongly typed values are never assumed to share a machine, scene or
+settings with each other. The grouping key is a JSON-encoded array of fixed-position,
+type-tagged tokens rather than joined display strings, so separators inside values cannot
+forge another key. It is not a short hash: readable criteria appear above every table.
+Group ids (`group-0`, …) are local view positions in first-seen order, not persistent ids or
+ranks. Each isolated run also has its own sort state.
 
 ### Order and per-table sorting
 
@@ -121,17 +143,18 @@ also never share a sort because each has a distinct row id and table.
   ascends; clicking the active heading toggles ascending/descending. Other tables keep both
   their order and their own heading state. Loading more runs retains existing tables' sorts.
 * Sortable columns are Port, Version, Run length and Run status. Source and Date are display
-  only. Run length sorts numerically; Status groups Completed, then Crashed (descending puts
-  Crashed first); missing lengths and unknown status always go last.
+  only. The internal sort API key for Run length stays `runLength`. Run length sorts
+  numerically; Status groups Completed, then Crashed (descending puts Crashed first);
+  missing lengths and unknown status always go last.
 * No row has a global rank, score, medal or position across tables. Tables are not ordered by
   speed. A row's `data-row-id` is simply its load-order identity for diagnostics.
-* Run length is displayed in seconds with its unit as supplied, without rounding or converting
-  fractions. This is a length-of-run column, not a frame-rate result or a performance score.
+* Run length is displayed in numeric seconds with its unit, without rounding or converting
+  fractions. It is the length of the run, not a frame-rate result or performance score.
 
-Imports show notes for missing inputs and skipped non-object records. Only the first eight
-notes are expanded; the remainder is counted. No deduplication is performed: importing the
-same file again adds its runs again, so the user should reset or reload if they need a clean
-library. Reset clears all imported data and notes in this tab. Nothing is persisted.
+Imports show notes for missing/invalid inputs and skipped non-object records. Only the first
+eight notes are expanded; the remainder is counted. No deduplication is performed: importing
+the same file again adds its runs again, so reset or reload for a clean library. Reset clears
+all imported data and notes in this tab. Nothing is persisted.
 
 ## Tests
 
@@ -147,7 +170,8 @@ node --test
 run without a DOM. Tests use invented fixtures and cover each grouping criterion independently,
 two machines/scenes, deterministic default order, numeric and status sorts, independence of
 per-table sorting, escaped malicious strings, status and length rendering, parser rejection,
-replacement of the sample followed by merging, skipped records and unknown criteria.
+replacement of the sample followed by merging, skipped records, unknown criteria, rejection
+of wrongly typed text/RAM and out-of-range lengths, and numeric RAM boundaries.
 
 No browser test dependency is declared. Loading the served page and uploading a file are
 checked in a browser; `node --test` covers the model and generated markup without a DOM.

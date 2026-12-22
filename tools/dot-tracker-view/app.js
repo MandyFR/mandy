@@ -1,79 +1,159 @@
 // Shared by the browser (static ES module) and Node tests (no DOM needed for the model/view).
-// Everything below is an invented fixture: no real benchmark or hardware measurement.
+// SYNTHETIC_RECORDS is an invented fixture in the DOT measurement shape. `crashed` is an
+// optional view-only display hint outside that format: the canonical schema does not define it.
+
+// Plain text only: these outputs are escaped by the renderer, never parsed as markup or links.
+const readText = (value, field, warnings) => {
+  if (typeof value === "string" && value.trim() !== "") {
+    const raw = value.trim();
+    return { known: true, text: raw, token: JSON.stringify(["string", raw]) };
+  }
+  const why = value === undefined || value === null ? "is missing"
+    : typeof value === "string" ? "is empty" : "must be a nonblank string";
+  warnings.push({ field, message: `${why}; shown as Unknown` });
+  return UNKNOWN;
+};
+
 export const SYNTHETIC_RECORDS = Object.freeze([
   {
-    port: "zephyr-port",
-    version: "2.0.0-sample",
-    machine: { gpu: "Aster X1 (fictional)", cpu: "Bramble 8-core (fictional)", ram: "32 GB (fictional)", driver: "Sample Driver 1.0 (fictional)" },
-    setting: { output: "1440p (fictional)", upscaler: "Lumen Up (fictional)", mode: "Balanced (fictional)", rt: "Off (fictional)", frameGeneration: "Off (fictional)" },
-    scene: "Fictional harbour loop",
-    runLengthSeconds: 1830,
-    crashed: false,
-    source: "Synthetic sample",
-    date: "2026-01-01"
+    "port": "zephyr-port",
+    "version": "2.0.0-sample",
+    "machine": {
+      "gpu": "Aster X1 (fictional)",
+      "cpu": "Bramble 8-core (fictional)",
+      "driver": "Sample Driver 1.0 (fictional)",
+      "ram": 32
+    },
+    "setting": {
+      "output": "1440p (fictional)",
+      "upscaler": "Lumen Up (fictional)",
+      "upscaler_mode": "Balanced (fictional)",
+      "rt": "Off (fictional)",
+      "frame_generation": "Off (fictional)"
+    },
+    "scene": "Fictional harbour loop",
+    "run_length": 1830,
+    "crashed": false,
+    "source": "https://example.invalid/dot/sample/zephyr.json",
+    "date": "2026-01-01"
   },
   {
-    port: "cedar-port",
-    version: "2.0.0-sample",
-    machine: { gpu: "Aster X1 (fictional)", cpu: "Bramble 8-core (fictional)", ram: "32 GB (fictional)", driver: "Sample Driver 1.0 (fictional)" },
-    setting: { output: "1440p (fictional)", upscaler: "Lumen Up (fictional)", mode: "Balanced (fictional)", rt: "Off (fictional)", frameGeneration: "Off (fictional)" },
-    scene: "Fictional harbour loop",
-    runLengthSeconds: 412,
-    crashed: true,
-    source: "Synthetic sample",
-    date: "2026-01-01"
+    "port": "cedar-port",
+    "version": "2.0.0-sample",
+    "machine": {
+      "gpu": "Aster X1 (fictional)",
+      "cpu": "Bramble 8-core (fictional)",
+      "driver": "Sample Driver 1.0 (fictional)",
+      "ram": 32
+    },
+    "setting": {
+      "output": "1440p (fictional)",
+      "upscaler": "Lumen Up (fictional)",
+      "upscaler_mode": "Balanced (fictional)",
+      "rt": "Off (fictional)",
+      "frame_generation": "Off (fictional)"
+    },
+    "scene": "Fictional harbour loop",
+    "run_length": 412,
+    "crashed": true,
+    "source": "https://example.invalid/dot/sample/cedar.json",
+    "date": "2026-01-01"
   },
   {
-    port: "amber-port",
-    version: "2.0.0-sample",
-    machine: { gpu: "Aster X1 (fictional)", cpu: "Bramble 8-core (fictional)", ram: "32 GB (fictional)", driver: "Sample Driver 1.0 (fictional)" },
-    setting: { output: "1440p (fictional)", upscaler: "Lumen Up (fictional)", mode: "Balanced (fictional)", rt: "Off (fictional)", frameGeneration: "Off (fictional)" },
-    scene: "Fictional harbour loop",
-    runLengthSeconds: 950,
-    crashed: false,
-    source: "Synthetic sample",
-    date: "2026-01-02"
+    "port": "amber-port",
+    "version": "2.0.0-sample",
+    "machine": {
+      "gpu": "Aster X1 (fictional)",
+      "cpu": "Bramble 8-core (fictional)",
+      "driver": "Sample Driver 1.0 (fictional)",
+      "ram": 32
+    },
+    "setting": {
+      "output": "1440p (fictional)",
+      "upscaler": "Lumen Up (fictional)",
+      "upscaler_mode": "Balanced (fictional)",
+      "rt": "Off (fictional)",
+      "frame_generation": "Off (fictional)"
+    },
+    "scene": "Fictional harbour loop",
+    "run_length": 950,
+    "crashed": false,
+    "source": "bridge:1000000003",
+    "date": "2026-01-02"
   },
   {
-    port: "bravo-port",
-    version: "2.1.0-sample",
-    machine: { gpu: "Cinder V2 (fictional)", cpu: "Dune 6-core (fictional)", ram: "16 GB (fictional)", driver: "Sample Driver 2.0 (fictional)" },
-    setting: { output: "1080p (fictional)", upscaler: "Dawn Scaling (fictional)", mode: "Quality (fictional)", rt: "On (fictional)", frameGeneration: "2x (fictional)" },
-    scene: "Fictional ridge road",
-    runLengthSeconds: 1680,
-    crashed: false,
-    source: "Synthetic sample",
-    date: "2026-01-03"
+    "port": "bravo-port",
+    "version": "2.1.0-sample",
+    "machine": {
+      "gpu": "Cinder V2 (fictional)",
+      "cpu": "Dune 6-core (fictional)",
+      "driver": "Sample Driver 2.0 (fictional)",
+      "ram": 16
+    },
+    "setting": {
+      "output": "1080p (fictional)",
+      "upscaler": "Dawn Scaling (fictional)",
+      "upscaler_mode": "Quality (fictional)",
+      "rt": "On (fictional)",
+      "frame_generation": "2x (fictional)"
+    },
+    "scene": "Fictional ridge road",
+    "run_length": 1680,
+    "crashed": false,
+    "source": "https://example.invalid/dot/sample/bravo.json",
+    "date": "2026-01-03"
   },
   {
-    port: "delta-port",
-    version: "2.1.0-sample",
-    machine: { gpu: "Cinder V2 (fictional)", cpu: "Dune 6-core (fictional)", ram: "16 GB (fictional)", driver: "Sample Driver 2.0 (fictional)" },
-    setting: { output: "1080p (fictional)", upscaler: "Dawn Scaling (fictional)", mode: "Quality (fictional)", rt: "On (fictional)", frameGeneration: "2x (fictional)" },
-    scene: "Fictional ridge road",
-    runLengthSeconds: 1205,
-    crashed: false,
-    source: "Synthetic sample",
-    date: "2026-01-03"
+    "port": "delta-port",
+    "version": "2.1.0-sample",
+    "machine": {
+      "gpu": "Cinder V2 (fictional)",
+      "cpu": "Dune 6-core (fictional)",
+      "driver": "Sample Driver 2.0 (fictional)",
+      "ram": 16
+    },
+    "setting": {
+      "output": "1080p (fictional)",
+      "upscaler": "Dawn Scaling (fictional)",
+      "upscaler_mode": "Quality (fictional)",
+      "rt": "On (fictional)",
+      "frame_generation": "2x (fictional)"
+    },
+    "scene": "Fictional ridge road",
+    "run_length": 1205,
+    "crashed": false,
+    "source": "bridge:1000000005",
+    "date": "2026-01-03"
   },
   {
-    port: "alpha-port",
-    version: "2.1.0-sample",
-    machine: { gpu: "Aster X1 (fictional)", cpu: "Bramble 8-core (fictional)", ram: "32 GB (fictional)", driver: "Sample Driver 1.0 (fictional)" },
-    setting: { output: "1440p (fictional)", upscaler: "Lumen Up (fictional)", mode: "Balanced (fictional)", rt: "On (fictional)", frameGeneration: "Off (fictional)" },
-    scene: "Fictional harbour loop",
-    runLengthSeconds: 740,
-    crashed: false,
-    source: "Synthetic sample",
-    date: "2026-01-04"
+    "port": "alpha-port",
+    "version": "2.1.0-sample",
+    "machine": {
+      "gpu": "Aster X1 (fictional)",
+      "cpu": "Bramble 8-core (fictional)",
+      "driver": "Sample Driver 1.0 (fictional)",
+      "ram": 32
+    },
+    "setting": {
+      "output": "1440p (fictional)",
+      "upscaler": "Lumen Up (fictional)",
+      "upscaler_mode": "Balanced (fictional)",
+      "rt": "On (fictional)",
+      "frame_generation": "Off (fictional)"
+    },
+    "scene": "Fictional harbour loop",
+    "run_length": 740,
+    "crashed": false,
+    "source": "https://example.invalid/dot/sample/alpha.json",
+    "date": "2026-01-04"
   }
 ]);
 
-export const SORT_KEYS = Object.freeze(["port", "version", "runLengthSeconds", "status"]);
+export const SORT_KEYS = Object.freeze(["port", "version", "runLength", "status"]);
 const MACHINE_FIELDS = Object.freeze(["gpu", "cpu", "ram", "driver"]);
-const SETTING_FIELDS = Object.freeze(["output", "upscaler", "mode", "rt", "frameGeneration"]);
+const SETTING_FIELDS = Object.freeze(["output", "upscaler", "upscaler_mode", "rt", "frame_generation"]);
 const MACHINE_LABELS = Object.freeze({ gpu: "GPU", cpu: "CPU", ram: "RAM", driver: "Driver" });
-const SETTING_LABELS = Object.freeze({ output: "Output", upscaler: "Upscaler", mode: "Mode", rt: "Ray tracing (RT)", frameGeneration: "Frame generation" });
+const SETTING_LABELS = Object.freeze({ output: "Output", upscaler: "Upscaler", upscaler_mode: "Upscaler mode", rt: "Ray tracing (RT)", frame_generation: "Frame generation" });
 const DEFAULT_SORT = Object.freeze({ key: "port", direction: "asc" });
 const UNKNOWN = Object.freeze({ known: false, type: "unknown", text: "Unknown", token: null });
 const STATUS_VIEW = Object.freeze({
@@ -84,7 +164,7 @@ const STATUS_VIEW = Object.freeze({
 const COLUMNS = Object.freeze([
   { key: "port", label: "Port" },
   { key: "version", label: "Version" },
-  { key: "runLengthSeconds", label: "Run length" },
+  { key: "runLength", label: "Run length" },
   { key: "status", label: "Run status" },
   { key: null, label: "Source" },
   { key: null, label: "Date" }
@@ -92,32 +172,29 @@ const COLUMNS = Object.freeze([
 const collator = new Intl.Collator("en", { sensitivity: "base" });
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
-// Text criteria are trimmed and type-tagged. Nothing else about a present value is folded.
-function readCell(value, field, warnings) {
-  let tag;
-  let raw;
-  if (typeof value === "string" && value.trim() !== "") {
-    raw = value.trim();
-    tag = "string";
-  } else if (typeof value === "number" && Number.isFinite(value)) {
-    raw = Object.is(value, -0) ? "0" : String(value);
-    tag = "number";
-  } else if (typeof value === "boolean") {
-    raw = String(value);
-    tag = "boolean";
+// RAM is a finite JSON number of gigabytes, within the canonical 1–4096 GB range.
+const readRam = (value, warnings) => {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 4096) {
+    const raw = Object.is(value, -0) ? 0 : value;
+    const number = String(raw);
+    return { known: true, number: value, text: `${number} GB`, token: JSON.stringify(["number", number]) };
   }
-  if (tag) {
-    const text = tag === "string" ? raw : `${raw} (${tag})`;
-    return { known: true, type: tag, text, token: JSON.stringify([tag, raw]) };
-  }
-  if (warnings) {
-    const why = value === undefined || value === null ? "is missing"
-      : typeof value === "string" ? "is empty"
-      : typeof value === "number" ? "is not finite" : "has an unsupported type";
-    warnings.push({ field, message: `${why}; shown as Unknown` });
-  }
+  const why = value === undefined || value === null ? "is missing"
+    : typeof value !== "number" ? "must be a number of GB, not text or another type"
+    : !Number.isFinite(value) ? "is not finite"
+    : "must be between 1 and 4096 GB";
+  warnings.push({ field: "machine.ram", message: `${why}; shown as Unknown` });
   return UNKNOWN;
-}
+};
+
+// A known source/date is display-only, never a reason to treat an incomplete identity as complete.
+const readLabel = (value, field, warnings) => {
+  if (typeof value === "string" && value.trim() !== "") {
+    const raw = value.trim();
+    return { known: true, text: raw, token: JSON.stringify(["string", raw]) };
+  }
+  return warnings ? readText(value, field, warnings) : UNKNOWN;
+};
 
 function readSection(raw, property, fields, warnings) {
   const object = isObject(raw[property]) ? raw[property] : null;
@@ -125,7 +202,9 @@ function readSection(raw, property, fields, warnings) {
     warnings.push({ field: property, message: "is missing or not an object; its fields are shown as Unknown" });
     return Object.fromEntries(fields.map((name) => [name, UNKNOWN]));
   }
-  return Object.fromEntries(fields.map((name) => [name, readCell(object[name], `${property}.${name}`, warnings)]));
+  return Object.fromEntries(fields.map((name) => [name, name === "ram" && property === "machine"
+    ? readRam(object[name], warnings)
+    : readText(object[name], `${property}.${name}`, warnings)]));
 }
 
 export function normalizeRecord(raw, rowId) {
@@ -133,20 +212,22 @@ export function normalizeRecord(raw, rowId) {
   const warnings = [];
   const machine = readSection(raw, "machine", MACHINE_FIELDS, warnings);
   const setting = readSection(raw, "setting", SETTING_FIELDS, warnings);
-  const port = readCell(raw.port, "port", warnings);
-  const version = readCell(raw.version, "version", warnings);
-  const scene = readCell(raw.scene, "scene", warnings);
-  const source = readCell(raw.source, "source", null);
-  const date = readCell(raw.date, "date", null);
-  let runLengthSeconds = null;
-  if (typeof raw.runLengthSeconds === "number" && Number.isFinite(raw.runLengthSeconds) && raw.runLengthSeconds >= 0) {
-    runLengthSeconds = Object.is(raw.runLengthSeconds, -0) ? 0 : raw.runLengthSeconds;
+  const port = readText(raw.port, "port", warnings);
+  const version = readText(raw.version, "version", warnings);
+  const scene = readText(raw.scene, "scene", warnings);
+  const source = readLabel(raw.source, "source", null);
+  const date = readLabel(raw.date, "date", null);
+  let runLength = null;
+  if (typeof raw.run_length === "number" && Number.isFinite(raw.run_length) && raw.run_length > 0 && raw.run_length <= 86400) {
+    runLength = Object.is(raw.run_length, -0) ? 0 : raw.run_length;
   } else {
+    const why = raw.run_length === undefined || raw.run_length === null ? "is missing"
+      : typeof raw.run_length !== "number" ? "must be a number of seconds"
+      : !Number.isFinite(raw.run_length) ? "must be finite"
+      : "must be greater than 0 and no more than 86400 seconds";
     warnings.push({
-      field: "runLengthSeconds",
-      message: raw.runLengthSeconds === undefined || raw.runLengthSeconds === null
-        ? "is missing; shown as Unknown"
-        : "must be a non-negative finite number of seconds; shown as Unknown"
+      field: "run_length",
+      message: `${why}; shown as Unknown`
     });
   }
   let status = "unknown";
@@ -160,7 +241,7 @@ export function normalizeRecord(raw, rowId) {
         : "must be true or false; run status is Unknown"
     });
   }
-  // One JSON array of type-tagged tokens: positions and types are explicit, so no delimiter can collide.
+  // Fixed field positions with explicit JSON tokens: a delimiter inside a value cannot shift another field.
   const criteriaKey = JSON.stringify([
     ...MACHINE_FIELDS.map((name) => machine[name].token),
     ...SETTING_FIELDS.map((name) => setting[name].token),
@@ -169,7 +250,7 @@ export function normalizeRecord(raw, rowId) {
   // An incomplete identity cannot establish that two runs match: each such run owns a table.
   const complete = [...MACHINE_FIELDS.map((name) => machine[name]), ...SETTING_FIELDS.map((name) => setting[name]), scene].every((cell) => cell.known);
   const groupingKey = complete ? criteriaKey : JSON.stringify(["incomplete", rowId, criteriaKey]);
-  return { rowId, port, version, machine, setting, scene, runLengthSeconds, status, source, date, criteriaKey, groupingKey, complete, warnings };
+  return { rowId, port, version, machine, setting, scene, runLength, status, source, date, criteriaKey, groupingKey, complete, warnings };
 }
 
 export function parseDataset(text) {
@@ -180,8 +261,8 @@ export function parseDataset(text) {
   } catch {
     throw new Error("File is not valid JSON.");
   }
-  const rows = Array.isArray(data) ? data : isObject(data) && Array.isArray(data.records) ? data.records : null;
-  if (!rows) throw new Error('Expected a JSON array of runs or an object with a "records" array.');
+  const rows = Array.isArray(data) ? data : isObject(data) && Array.isArray(data.measurements) ? data.measurements : null;
+  if (!rows) throw new Error('Expected a JSON array of runs or an object with a "measurements" array.');
   if (rows.length === 0) throw new Error("The file contains no runs.");
   return rows;
 }
@@ -245,7 +326,7 @@ export function toggleGroupSort(state, groupId, key) {
 }
 
 function sortValue(record, key) {
-  if (key === "runLengthSeconds") return record.runLengthSeconds;
+  if (key === "runLength") return record.runLength ?? null;
   if (key === "status") {
     if (record.status === "unknown") return null;
     const view = STATUS_VIEW[record.status];
@@ -263,12 +344,13 @@ function comparePrimary(a, b, key) {
   const left = sortValue(a, key);
   const right = sortValue(b, key);
   if (left === null || right === null) return left === right ? 0 : left === null ? 1 : -1;
-  if (key === "runLengthSeconds") return compareCode(left, right);
+  if (key === "runLength") return compareCode(left, right);
   return collator.compare(left.text, right.text) || compareCode(left.token, right.token);
 }
 
 export function sortGroupRecords(records, sort) {
   const order = readSort(sort);
+  // Missing values are sorted last explicitly: null coerces to zero in a numeric comparator.
   return [...records].sort((a, b) => {
     const primary = comparePrimary(a, b, order.key);
     if (primary !== 0) {
@@ -333,7 +415,7 @@ export function renderGroup(group) {
   const rows = group.records.map((record) => {
     const status = STATUS_VIEW[record.status] || STATUS_VIEW.unknown;
     const crashed = record.status === "crashed";
-    return `<tr class="run${crashed ? " run--crashed" : ""}" data-row-id="${record.rowId}"><th scope="row">${renderCell(record.port)}</th><td>${renderCell(record.version)}</td><td class="num">${escapeHtml(formatRunLength(record.runLengthSeconds))}</td><td><span class="badge badge--${status.key}"><span class="badge-mark" aria-hidden="true">${status.icon}</span>${status.label}</span></td><td>${renderCell(record.source)}</td><td>${renderCell(record.date)}</td></tr>`;
+    return `<tr class="run${crashed ? " run--crashed" : ""}" data-row-id="${record.rowId}"><th scope="row">${renderCell(record.port)}</th><td>${renderCell(record.version)}</td><td class="num">${escapeHtml(formatRunLength(record.runLength))}</td><td><span class="badge badge--${status.key}"><span class="badge-mark" aria-hidden="true">${status.icon}</span>${status.label}</span></td><td>${renderCell(record.source)}</td><td>${renderCell(record.date)}</td></tr>`;
   }).join("\n");
   const count = group.records.length;
   const crashedCount = group.records.filter((record) => record.status === "crashed").length;
