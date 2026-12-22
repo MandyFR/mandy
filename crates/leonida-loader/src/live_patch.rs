@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, GetThreadId, ResumeThread, SuspendThread,
-    THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentThreadId, GetExitCodeThread, GetThreadId, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::detour::DetourError;
@@ -158,6 +158,19 @@ fn next_thread() -> Option<NextThread> {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
+/// Whether a thread is over: it runs no code any more, and cannot be stopped either. The kernel goes on listing it for as
+/// long as anybody holds a handle to it, which may be for good.
+///
+/// # Safety
+/// `thread` is a handle with the right to ask.
+unsafe fn is_over(thread: HANDLE) -> bool {
+    /// `STILL_ACTIVE`: also what a thread may return, and is then taken for running.
+    const RUNS: u32 = 259;
+    let mut code = RUNS;
+    // SAFETY: as this function's contract; a call into the kernel.
+    unsafe { GetExitCodeThread(thread, &mut code) != 0 && code != RUNS }
+}
+
 /// The process's threads, stopped but for the caller's; dropped, they go on.
 struct Stopped {
     /// Each thread found, in the kernel's order, and whether it was stopped here.
@@ -206,8 +219,8 @@ impl Stopped {
                     let other = GetThreadId(thread) != me;
                     let stopped = other && SuspendThread(thread) != u32::MAX;
                     self.threads.push((thread, stopped));
-                    if other && !stopped {
-                        // On its way out: gone by the next try.
+                    if other && !stopped && !is_over(thread) {
+                        // On its way out: over by the next try.
                         return Halt::Busy;
                     }
                 }
@@ -424,6 +437,60 @@ mod tests {
         // SAFETY: as above, and nobody runs it now.
         unsafe { patch_live(at, &spin, &new) }.expect("written");
         assert_eq!(run(&GO), 7);
+    }
+
+    /// A thread that is over, but that somebody still holds a handle to, holds nothing off: the title keeps those of the
+    /// threads it made, and from the first one on no long patch went in any more.
+    #[test]
+    fn a_finished_thread_holds_nothing_off() {
+        // At 8: mov eax, 1, nine nops (14 bytes, across a line), then ret.
+        let one = [0xB8, 1, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        let two = [0xB8, 2, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        let at = page(&[&[0x90; 8][..], &one, &[0xC3]].concat()) + 8;
+        // Not joined: its handle stays open.
+        let over = std::thread::spawn(|| {});
+        while !over.is_finished() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: our page, which nobody runs; whole instructions entered at the first.
+        unsafe { patch_live(at, &one, &two) }.expect("written");
+        // SAFETY: the page above: a leaf function that takes nothing and returns eax.
+        let run: extern "system" fn() -> u32 = unsafe { std::mem::transmute(at) };
+        assert_eq!(run(), 2);
+        over.join().expect("it did nothing");
+    }
+
+    /// A thread that is alive and cannot be stopped goes on holding it off.
+    #[test]
+    fn a_live_thread_that_cannot_be_stopped_holds_the_write_off() {
+        use std::os::windows::io::AsRawHandle;
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let alive = std::thread::spawn(move || wait.recv().is_ok());
+        let thread = alive.as_raw_handle() as HANDLE;
+        std::thread::sleep(Duration::from_millis(50));
+        let next = next_thread().expect("the kernel's list of threads");
+        let (held, over) = {
+            // Nobody else's patch meets it meanwhile.
+            let _alone = one_at_a_time();
+            // SAFETY: our thread, which waits for the message; let go again as often as it was stopped.
+            unsafe {
+                // Windows stops a thread 127 times at most: the next one is refused.
+                let mut times = 0;
+                while SuspendThread(thread) != u32::MAX {
+                    times += 1;
+                }
+                let held = matches!(Stopped::new().stop(next, 0..1), Halt::Busy);
+                let over = is_over(thread);
+                for _ in 0..times {
+                    ResumeThread(thread);
+                }
+                (held, over)
+            }
+        };
+        assert!(held && !over);
+        go.send(()).expect("it waits");
+        assert!(alive.join().expect("goes on"));
     }
 
     /// Within one line the bytes around are untouched, and other bytes than expected are refused.
