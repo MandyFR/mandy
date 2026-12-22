@@ -1758,6 +1758,8 @@ struct CoopRuntime {
     local_peer_id: u32,
     host_peer_id: u32,
     player_name: String,
+    /// Reads the sockets below on a thread of its own (`receive.rs`); none: they are read in the update.
+    receiver: Option<crate::receive::Receiver>,
     socket: Option<UdpSocket>,
     /// Paired IPv4 LAN socket on the same port when `socket` is IPv6 (Windows `IPV6_V6ONLY` safe!).
     ipv4_socket: Option<UdpSocket>,
@@ -1953,6 +1955,7 @@ impl CoopRuntime {
             local_peer_id: 0,
             host_peer_id: 0,
             player_name: String::new(),
+            receiver: None,
             socket: None,
             ipv4_socket: None,
             beacon_tx_socket: None,
@@ -12472,6 +12475,15 @@ fn bind_dual_stack_udp(
 }
 
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
+    rt.receiver = None;
+    // (The tests read their sockets in the update: they send and look at once.)
+    if !cfg!(test)
+        && let Some(sock) = &rt.socket
+    {
+        rt.receiver = crate::receive::Receiver::start(sock, rt.ipv4_socket.as_ref(), coop_now_ms)
+            .inspect_err(|e| tracing::warn!("online: no thread reads the packets, the update does: {e}"))
+            .ok();
+    }
     rt.peers.clear();
     rt.rx_budgets.clear();
     set_door(rt, None);
@@ -15351,6 +15363,7 @@ pub fn leave_lobby() -> Vec<u64> {
         // Leonida: with a door, goodbye is only for who is in.
         door_goodbye(&rt, &bye);
         let door = rt.door.is_some();
+        rt.receiver = None;
         let sock_v6 = rt.socket.take();
         let sock_v4 = rt.ipv4_socket.take();
         rt.beacon_tx_socket = None;
@@ -17190,7 +17203,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             veh_type_icon: StateBagPacket::peek_veh_type_icon(raw),
         }
     };
-    let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket)> = Vec::new();
+    let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket, u64)> = Vec::new();
     let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
     let mut punch_targets: Vec<(u32, Option<SocketAddr>, Option<SocketAddr>, u8)> = Vec::new();
     let mut need_punch_sync_broadcast = false;
@@ -17236,7 +17249,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             {
                 let rx_ext = extract_rx_ext(&frame);
                 COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                recv_mycp.push((src, false, rx_ext, pkt));
+                recv_mycp.push((src, false, rx_ext, pkt, now_ms));
             }
         }
     }
@@ -17245,8 +17258,13 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             continue;
         };
         for _ in 0..MAX_UDP_DRAIN_PER_SOCKET {
-            match sock.recv_from(&mut buf) {
-                Ok((mut n, raw_src)) if n >= 8 => {
+            // (With a receiver, which reads both sockets, the second turn finds what the first left.)
+            let next = match &rt.receiver {
+                Some(receiver) => receiver.recv(&mut buf),
+                None => sock.recv_from(&mut buf).map(|(n, src)| (n, src, coop_now_ms())),
+            };
+            match next {
+                Ok((mut n, raw_src, arrival_ms)) if n >= 8 => {
                     let src = canonicalize_socket_addr(raw_src);
                     // Leonida: only from who showed the invitation (`leonida_door.rs`).
                     if !door_lets_in(&rt, src, &mut buf, &mut n, &mut at_door) || n < 8 {
@@ -17282,7 +17300,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     {
                                         let rx_ext = extract_rx_ext(&payload);
                                         COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                                        recv_mycp.push((src, true, rx_ext, pkt));
+                                        recv_mycp.push((src, true, rx_ext, pkt, arrival_ms));
                                     }
                                 }
                                 RelayMessage::SetRoomMeta {
@@ -17367,7 +17385,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     observed_addr,
                                     ..
                                 } if from_expected_ctrl => {
-                                    let sample = now_ms.saturating_sub(client_ms).min(9999) as u32;
+                                    let sample = arrival_ms.saturating_sub(client_ms).min(9999) as u32;
                                     rtt_samples.push(sample);
                                     observed_public_update = Some(observed_addr);
                                 }
@@ -17390,7 +17408,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     }
                                 }
                                 RelayMessage::Pong { client_ms, .. } if from_expected_ctrl => {
-                                    let sample = now_ms.saturating_sub(client_ms).min(9999) as u32;
+                                    let sample = arrival_ms.saturating_sub(client_ms).min(9999) as u32;
                                     rtt_samples.push(sample);
                                 }
                                 RelayMessage::PeerRemoved {
@@ -17446,7 +17464,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         if let Some(pkt) = MycpPacket::decode(&buf[..n]) {
                             let rx_ext = extract_rx_ext(&buf[..n]);
                             COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                            recv_mycp.push((src, false, rx_ext, pkt));
+                            recv_mycp.push((src, false, rx_ext, pkt, arrival_ms));
                         }
                     }
                 }
@@ -17841,7 +17859,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     }
 
     note_moves(&mut rt, now_ms);
-    for (src, via_relay, rx_ext, packet) in recv_mycp {
+    for (src, via_relay, rx_ext, packet, arrival_ms) in recv_mycp {
         if !via_relay && rt.mode == COOP_MODE_HOST && rt.direct_banned_ips.contains(&src.ip()) {
             continue;
         }
@@ -18195,7 +18213,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         if !peer.has_valid_pose && pose_valid {
                             let snap_stamp = peer
                                 .clock_mapper
-                                .map_timestamp(pkt.tx_stamp_ms, now_ms as u32);
+                                .map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
                             peer.has_valid_pose = true;
                             peer.last_pos = eff_ped_pos;
                             peer.last_vel = pkt.vel;
@@ -18248,7 +18266,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 {
                                     let snap_stamp = peer
                                         .clock_mapper
-                                        .map_timestamp(pkt.tx_stamp_ms, now_ms as u32);
+                                        .map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
                                     peer.ped_jitter.push(PoseSnapshot {
                                         stamp_ms: snap_stamp,
                                         pos: eff_ped_pos,
@@ -18475,7 +18493,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     if pose_valid {
                         let (snap_stamp, transit_delta_ms) = peer
                             .clock_mapper
-                            .map_timestamp_with_delta(pkt.tx_stamp_ms, now_ms as u32);
+                            .map_timestamp_with_delta(pkt.tx_stamp_ms, arrival_ms as u32);
                         if peer.last_state_stamp_ms != 0 {
                             let step_ms = snap_stamp.wrapping_sub(peer.last_state_stamp_ms) as i32;
                             if (10..=120).contains(&step_ms) {
@@ -18619,7 +18637,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         DEFAULT_HIGH_LATENCY_MAX_EXTRAP_MS,
                     );
                     if pose_valid {
-                        let snap_stamp = clock_mapper.map_timestamp(pkt.tx_stamp_ms, now_ms as u32);
+                        let snap_stamp = clock_mapper.map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
                         ped_jb.push(PoseSnapshot {
                             stamp_ms: snap_stamp,
                             pos: eff_ped_pos,
