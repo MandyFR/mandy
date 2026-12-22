@@ -74,11 +74,19 @@ fn both(frames: &[Work]) -> (Shown, Shown) {
 #[test]
 fn the_switch_is_off_unless_asked_for() {
     for on in ["1", " on ", "TRUE", "yes"] {
-        assert!(parse(Some(on)), "{on}");
+        assert_eq!(parse(Some(on)), Mode::Even, "{on}");
+    }
+    for steady in ["steady", " Steady "] {
+        assert_eq!(parse(Some(steady)), Mode::Steady, "{steady}");
     }
     for off in [None, Some(""), Some("0"), Some("off"), Some("2")] {
-        assert!(!parse(off), "{off:?}");
+        assert_eq!(parse(off), Mode::Off, "{off:?}");
     }
+    // The settings' on is the variable's mode, or this pacer.
+    assert_eq!(mode_of(true, Mode::Steady), Mode::Steady);
+    assert_eq!(mode_of(true, Mode::Off), Mode::Even);
+    assert_eq!(mode_of(true, Mode::Even), Mode::Even);
+    assert_eq!(mode_of(false, Mode::Steady), Mode::Off);
 }
 
 #[test]

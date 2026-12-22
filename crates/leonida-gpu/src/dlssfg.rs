@@ -543,6 +543,15 @@ pub(crate) fn armed() -> bool {
     generated_each() != 0 || PAUSED_EACH.load(Relaxed) != 0
 }
 
+/// A generator of the layer's or Streamline's runs, paused or not, or can run
+/// for what is asked of it. One asked for that cannot, or while the layer
+/// upscales nothing, is none: the frame clock still paces the title's own
+/// frames then (`crate::frame`).
+pub(crate) fn generator_effective() -> bool {
+    running().is_some()
+        || (asked() != 0 && crate::dlss::on() && (streamline_count() != 0 || wanted().1 != 0))
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 mod pacer;
+mod steady;
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
@@ -34,6 +35,19 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    /// The events' own clocks while the pacer is `steady`, made at its first
+    /// wait from this one's phase.
+    steady: Option<steady::Timer>,
+}
+
+/// The clock, made here where nothing has yet.
+fn made(clock: &mut Option<Clock>) -> &mut Clock {
+    clock.get_or_insert_with(|| Clock {
+        start: Instant::now(),
+        interval: current_interval(),
+        first: 0,
+        steady: None,
+    })
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -93,6 +107,11 @@ pub fn set_cap(fps: u32) {
 fn restart(c: &mut Clock, interval: Duration) {
     c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
     c.start = Instant::now();
+    // (Asked for the same again, the steady pacer keeps its phase and what it
+    // learnt.)
+    if steady::whole_us(c.interval) != steady::whole_us(interval) {
+        c.steady = None;
+    }
     c.interval = interval;
 }
 
@@ -114,12 +133,7 @@ pub(crate) extern "system" fn set_interval(
     let mut clock = clock();
     ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
     let interval = current_interval();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval,
-        first: 0,
-    });
-    restart(c, interval);
+    restart(made(&mut clock), interval);
     S_OK
 }
 
@@ -171,11 +185,8 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// and the clock's start and first tick it was counted from.
 fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant, u64) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: current_interval(),
-        first: 0,
-    });
+    let c = made(&mut clock);
+    c.steady = None;
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
@@ -336,6 +347,18 @@ fn rephase(start: Instant, first: u64, tick: u64, now: Instant) -> bool {
         _ => false,
     }
 }
+
+/// What a wait for an event came to: its answer, and for the diagnostics the
+/// tick it ended on and the time slept.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code, reason = "traced and counted there"))]
+struct Waited {
+    hr: HRESULT,
+    tick: u64,
+    slept: Duration,
+    /// Until the title has its answer (`LEONIDA_CARD_TIMES`).
+    _timed: crate::framewaits::Timed,
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -351,8 +374,57 @@ pub(crate) extern "system" fn wait(
     leonida_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval, start, first) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    let waited = if pacer::mode() == pacer::Mode::Steady {
+        steady::wait(kind, limit)
+    } else {
+        ticked(kind, limit)
+    };
+    let hr = waited.hr;
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::PaceWaits, 1);
+        add(C::PaceUs, waited.slept.as_micros() as u64);
+    }
+    // A frame begun on a time-out takes no tick: its flip still does.
+    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        // `LEONIDA_ANTILAG2=1` (AMD cards): the driver's call for the frame, made where the
+        // frame begins, before anything of the frame is counted.
+        crate::antilag::frame_begins();
+        // Tokens count frames (consecutive), not ticks.
+        let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // The title's frame as it begins one: the origin event's new token.
+        leonida_tracy::frame_mark_named!("title frame (origin event)");
+        crate::host::tick();
+        // The streamed pool's elastic budget takes its step (small cards).
+        crate::pager::frame_begins();
+        crate::stall::start();
+        // Reflex: the frame begins here; its submission is marked at its
+        // first work (`crate::reflex::StartPending`).
+        crate::reflex::submit_begin();
+        if !token.is_null() {
+            // SAFETY: checked non-null; the title passes its token.
+            unsafe { token.write(frame) };
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    tracing::trace!(
+        kind,
+        timeout_ms,
+        flags,
+        hr,
+        tick = waited.tick,
+        wait_us = waited.slept.as_micros() as u64,
+        frame = current(),
+        "frame wait: returned"
+    );
+    hr
+}
+
+/// Waits for the event `kind` on the one clock, `limit` at most.
+fn ticked(kind: u32, limit: Duration) -> Waited {
+    let (mut tick, mut wait, interval, start, first) = next_tick(kind);
     let blocking = limit >= interval;
     let absolute = absolute();
     let stats = crate::phasestats::on();
@@ -360,7 +432,7 @@ pub(crate) extern "system" fn wait(
     let mut beyond = false;
     let mut rephased = false;
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
+    let timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -384,7 +456,7 @@ pub(crate) extern "system" fn wait(
     }
     // The frame before a present, let go by the clock: the pacer may hold it
     // longer (`LEONIDA_FRAME_PACER`).
-    let paced = kind == FLIP && blocking && wait <= limit && pacer::on();
+    let paced = kind == FLIP && blocking && wait <= limit && pacer::mode() == pacer::Mode::Even;
     let mut held = None;
     if paced {
         let now = Instant::now();
@@ -430,45 +502,12 @@ pub(crate) extern "system" fn wait(
     if stats && blocking {
         note_pace(late, beyond, rephased, spun, Instant::now());
     }
-    #[cfg(feature = "diagnostics")]
-    {
-        use crate::copystat::{C, add};
-        add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
-    }
-    // A frame begun on a time-out takes no tick: its flip still does.
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
-        // `LEONIDA_ANTILAG2=1` (AMD cards): the driver's call for the frame, made where the
-        // frame begins, before anything of the frame is counted.
-        crate::antilag::frame_begins();
-        // Tokens count frames (consecutive), not ticks.
-        let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-        // The title's frame as it begins one: the origin event's new token.
-        leonida_tracy::frame_mark_named!("title frame (origin event)");
-        crate::host::tick();
-        // The streamed pool's elastic budget takes its step (small cards).
-        crate::pager::frame_begins();
-        crate::stall::start();
-        // Reflex: the frame begins here; its submission is marked at its
-        // first work (`crate::reflex::StartPending`).
-        crate::reflex::submit_begin();
-        if !token.is_null() {
-            // SAFETY: checked non-null; the title passes its token.
-            unsafe { token.write(frame) };
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    tracing::trace!(
-        kind,
-        timeout_ms,
-        flags,
+    Waited {
         hr,
         tick,
-        wait_us = wait.as_micros() as u64,
-        frame = current(),
-        "frame wait: returned"
-    );
-    hr
+        slept: wait.min(limit),
+        _timed: timed,
+    }
 }
 
 /// Device method: no statistics are kept, so none are returned.
