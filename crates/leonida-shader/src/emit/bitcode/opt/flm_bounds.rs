@@ -394,7 +394,7 @@ impl Module {
         })
     }
 
-    fn is_f32(&self, ty: Ty) -> bool {
+    pub(super) fn is_f32(&self, ty: Ty) -> bool {
         matches!(self.types[ty.0 as usize], TypeDef::Float)
     }
 

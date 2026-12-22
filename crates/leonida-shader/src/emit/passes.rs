@@ -137,9 +137,16 @@ pub enum FastMath {
     /// The zero test goes where no infinity or NaN is seen to reach the multiply, with inputs,
     /// constants, textures and buffers supposed finite.
     Flm3,
+    /// The host's own arithmetic (`bitcode/opt/fast_math.rs`): the zero test goes where neither
+    /// factor comes right from an operation that makes an infinity, sums and products may be
+    /// reordered and fused, and maxima, minima, medians, sines and the narrowing to 16 bits are
+    /// the card's instructions as they come; but for what the position, the depth and the tests
+    /// for an infinity or a NaN are computed from.
+    Full,
 }
 
-/// The mode of a card that takes one ([`fast_math_card`]) with neither switch set.
+/// The mode of a card that takes one ([`fast_math_card`]) with neither switch set. The one line
+/// to change for [`FastMath::Full`] by default.
 const CARD_DEFAULT: FastMath = FastMath::Flm3;
 
 /// Whether the host card takes fast maths by default: NVIDIA's, Intel's and the Radeon RX 9000;
@@ -199,6 +206,11 @@ pub(crate) fn flm3_enabled() -> bool {
     fast_math() == FastMath::Flm3
 }
 
+/// Whether the program being translated takes the host's own arithmetic ([`FastMath::Full`]).
+pub(crate) fn full_fast_math() -> bool {
+    fast_math() == FastMath::Full
+}
+
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
 pub(crate) const NAMES: [&str; 18] = [
@@ -223,9 +235,14 @@ pub(crate) const NAMES: [&str; 18] = [
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over
-/// operands bounded away from overflow, and +0 kept for a zero factor of either sign.
+/// operands bounded away from overflow, and +0 kept for a zero factor of either sign. None of
+/// [`FastMath::Full`] in such a program: its infinities are values it computes with.
 pub(crate) fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    if on { with_flm_fmad(true, || with_legacy_mul_zero_sign(true, f)) } else { f() }
+    if !on {
+        return f();
+    }
+    let sound = || with_flm_fmad(true, || with_legacy_mul_zero_sign(true, f));
+    if full_fast_math() { with_fast_math(FastMath::Flm3, sound) } else { sound() }
 }
 
 /// Whether the host has native 16-bit shader operations (`D3D12_OPTIONS4`): 0 not said (a tool
@@ -336,5 +353,25 @@ mod tests {
             assert_eq!(fast_math(), FastMath::Flm3);
         });
         assert_eq!(fast_math(), before);
+    }
+
+    /// The programs that compute with infinities keep the sound products of `flm3` in `full`, and
+    /// exact ones in `0`.
+    #[test]
+    fn a_program_of_sound_products_takes_no_full_fast_maths() {
+        use super::{FastMath, fast_math, with_fast_math, with_sound_legacy_muls};
+        for (mode, want) in [
+            (FastMath::Full, FastMath::Flm3),
+            (FastMath::Flm3, FastMath::Flm3),
+            (FastMath::Exact, FastMath::Exact),
+        ] {
+            with_fast_math(mode, || {
+                with_sound_legacy_muls(true, || {
+                    assert_eq!(fast_math(), want, "{mode:?}");
+                    assert!(super::flm_fmad_enabled() && super::legacy_mul_zero_sign_enabled());
+                });
+                with_sound_legacy_muls(false, || assert_eq!(fast_math(), mode));
+            });
+        }
     }
 }

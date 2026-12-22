@@ -902,6 +902,8 @@ struct Lower<'a> {
     submerged_pixel_uv: Option<(Value, Value)>,
     /// `by_hash::DECAL_FINITE_MATH`: 0 off, 1 guard `rsq`/`sqrt`.
     decal_finite_math: u8,
+    /// Whether the program tests the class of a float (`v_cmp_class_f32` and the like).
+    has_class_test: bool,
     /// `by_hash::DECAL_GUARDED_RECIPROCALS`: the machine offsets of the `v_rcp_f32` guarded.
     decal_guarded_reciprocals: &'static [usize],
     /// `by_hash::RAY_CHECKED_TAPS`: the radiance reads that keep a texel only where a ray wrote it.
@@ -1109,7 +1111,7 @@ pub(super) fn max_min_in(s: &mut Shader, c: usize, max: bool, a: V, b: V) -> V {
         &[a, b],
     );
     // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
-    if host_float_bits() & 1 != 0 {
+    if host_float_bits() & 1 != 0 || super::passes::full_fast_math() {
         return r;
     }
     // amd-only: begin
@@ -4840,6 +4842,7 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        super::float_counts::begin();
         Lower {
             s,
             x,
@@ -4988,6 +4991,9 @@ impl<'a> Lower<'a> {
             submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
+            has_class_test: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i.name(), "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16")
+            }),
             decal_guarded_reciprocals: super::by_hash::current_lowering().decal_guarded_reciprocals,
             ray_checked: super::by_hash::current_lowering().ray_checked,
             root_constants: select_root_constants(x, &fixed.descriptors, &fixed.scalar),
@@ -7307,6 +7313,10 @@ impl<'a> Lower<'a> {
             return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
         }
         // amd-only: end
+        // (the card's conversion: a last bit of the half)
+        if super::passes::full_fast_math() {
+            return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         let x = self.as_int(f);
         f16_bits_in(&mut self.s, self.cur, x, rtz)
     }
@@ -7362,6 +7372,9 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if super::passes::full_fast_math() {
+            return self.med3_of_numbers(a, b, third);
+        }
         // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
         if host_float_bits() & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
@@ -7393,6 +7406,30 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, nan, least, median)
     }
 
+    /// [`Self::med3`] of three numbers (`LEONIDA_FAST_MATH=full`): a clamp where two are
+    /// constants, a saturation where those are 0 and 1.
+    fn med3_of_numbers(&mut self, a: V, b: V, third: V) -> V {
+        let k = [a, b, third].map(|x| self.s.m.float_k(x).filter(|k| k.is_finite()));
+        let clamped = match k {
+            [Some(x), Some(y), _] => Some((third, (a, x), (b, y))),
+            [Some(x), _, Some(y)] => Some((b, (a, x), (third, y))),
+            [_, Some(x), Some(y)] => Some((a, (b, x), (third, y))),
+            _ => None,
+        };
+        if let Some((v, one, other)) = clamped {
+            let (lo, hi) = if one.1 <= other.1 { (one, other) } else { (other, one) };
+            if lo.1 == 0.0 && hi.1 == 1.0 {
+                return self.unary(7, v);
+            }
+            let raised = self.binary(35, v, lo.0);
+            return self.binary(36, raised, hi.0);
+        }
+        let lo = self.binary(36, a, b);
+        let hi = self.binary(35, a, b);
+        let t = self.binary(36, hi, third);
+        self.binary(35, lo, t)
+    }
+
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
     /// would round to it (a tiny negative `a`), the result is `below_one`,
     /// the largest value under 1.0 in the operation's width. Hosts differ
@@ -7422,6 +7459,12 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if super::passes::full_fast_math() {
+            // (neither the sign of a zero nor the exact +0 of a half turn)
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());
@@ -7461,10 +7504,48 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        if super::passes::flm3_enabled() {
-            return self.legacy_mul_of_finite(a, b, guard);
+        super::float_counts::legacy_product();
+        match super::passes::fast_math() {
+            super::passes::FastMath::Exact => legacy_product_in(&mut self.s, c, a, b),
+            super::passes::FastMath::Flm3 => self.legacy_mul_of_finite(a, b, guard),
+            super::passes::FastMath::Full => self.legacy_mul_of_host(a, b),
         }
-        legacy_product_in(&mut self.s, c, a, b)
+    }
+
+    /// [`Self::legacy_mul`] with `LEONIDA_FAST_MATH=full`: the host's product where neither factor
+    /// comes right from an operation that makes an infinity
+    /// (`bitcode::Module::may_be_non_finite`); of one that does and one that does not, the zero
+    /// test asks the second alone. A program with a float class test keeps the exact form, noted
+    /// for the clean-up, which takes the host's product where no such test reads it
+    /// (`bitcode::Module::relax_class_products`).
+    fn legacy_mul_of_host(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        // (what the factors' own instructions prove holds in every program)
+        if plain_product(&self.s.m, a, b) {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let made = |x: V| self.s.m.may_be_non_finite(x, 3);
+        let (made_a, made_b) = (made(a), made(b));
+        if !self.has_class_test {
+            if !made_a && !made_b {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            if made_a != made_b {
+                let number = if made_a { b } else { a };
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                if self.s.m.float_k(number).is_some_and(|k| k.is_finite() && k != 0.0) {
+                    return product;
+                }
+                let zero = self.s.m.f32(0);
+                let z = self.s.m.cmp(c, pred::OEQ, number, zero);
+                return self.s.m.select(c, z, zero, product);
+            }
+        }
+        let product = legacy_product_in(&mut self.s, c, a, b);
+        if !made_a && !made_b {
+            self.s.m.note_class_product(product);
+        }
+        product
     }
 
     /// [`Self::legacy_mul`] with `LEONIDA_FAST_MATH=flm3` ([`super::passes::flm3_enabled`]), for a lane
@@ -15557,6 +15638,7 @@ impl<'a> Lower<'a> {
                     let x = self.fsrc(inst, 0)?;
                     self.as_int(x)
                 };
+                self.s.m.note_class_input(x);
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
@@ -21391,7 +21473,9 @@ mod legacy_mul_tests {
     use super::super::bitcode::{
         Attr, Bin, Cast, FloatSign, Host, Line, MinMaxNan, Module, Round, Step, V, pred,
     };
+    use super::super::float_counts::with;
     use super::super::lmul;
+    use super::super::passes::{FastMath, with_fast_math};
     use super::super::shader::Shader;
     use super::int_image_load_tests::{image_load_2d, lower_image_load_cs_with, vop1};
 
@@ -21767,6 +21851,71 @@ mod legacy_mul_tests {
             ]),
             1
         );
+    }
+
+    const RCP_F32: u16 = 0x2A;
+    const CNDMASK: u8 = 0x01;
+    /// `v_cmp_class_f32 vcc, src0, v(vsrc1)`.
+    const fn cmp_class(src0: u16, vsrc1: u8) -> u32 {
+        0x3E << 25 | 0x88 << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// [`lowered`] in the float mode `mode`.
+    fn in_mode(mode: FastMath, body: &[u32]) -> ([usize; 4], Vec<u8>) {
+        with_fast_math(mode, || lowered(Some(true), body))
+    }
+
+    /// `LEONIDA_FAST_MATH=full`: the host's product of two factors the program reads; one test
+    /// where one factor is a quotient; both where both are; and nothing of it in `0`, whose code
+    /// is as it was.
+    #[test]
+    fn with_full_fast_maths_a_zero_test_stays_only_beside_a_made_infinity() {
+        let cases = [
+            (vec![vop2(MUL_LEGACY, 0, 2, V + 1)], (0, 0)),
+            (vec![vop1(RCP_F32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, V + 2)], (1, 1)),
+            (vec![vop1(RCP_F32, 5, V + 1), vop1(RCP_F32, 6, V + 2), vop2(MUL_LEGACY, 0, 6, V + 5)], (2, 1)),
+            // (a quotient by a constant other than 0: the constant asks nothing)
+            (vec![vop1(RCP_F32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, MINUS_TWO)], (0, 0)),
+        ];
+        for (body, (compares, selects)) in cases {
+            let (n, _) = in_mode(FastMath::Full, &body);
+            assert_eq!((n[FCMP], n[SELECT]), (compares, selects), "{n:?}");
+            let (exact, dxil) = in_mode(FastMath::Exact, &body);
+            assert_eq!(exact[SELECT], 1, "{exact:?}");
+            assert_eq!(dxil, lowered(Some(true), &body).1);
+        }
+    }
+
+    /// A program with a float class test: the product the test reads keeps its zero test, the one
+    /// beside it does not.
+    #[test]
+    fn with_full_fast_maths_a_class_test_keeps_the_products_it_reads() {
+        let body = |read: bool| {
+            [
+                vop2(MUL_LEGACY, 5, 2, V + 1), // v5 = v1 * v2
+                vop2(MUL_LEGACY, 6, 4, V + 3), // v6 = v3 * v4
+                cmp_class(if read { V + 5 } else { V + 1 }, 3),
+                vop2(CNDMASK, 0, 6, V + 5),
+            ]
+        };
+        assert_eq!(in_mode(FastMath::Exact, &body(true)).0[FMUL], 2);
+        let tests = |read| with(|| in_mode(FastMath::Full, &body(read))).1.zero_tests;
+        assert_eq!((tests(true), tests(false)), (1, 0));
+    }
+
+    /// The other operations `full` takes as the card has them: a median of a value, 0 and 1 is a
+    /// saturation, the conversion to 16 bits the card's.
+    #[test]
+    fn with_full_fast_maths_a_median_is_a_clamp_and_a_half_is_the_cards() {
+        let names = |mode, body: &[u32]| super::int_image_load_tests::dxil_names(&in_mode(mode, body).1);
+        // v_med3_f32 v0, v1, 0, 1.0
+        let median = [0x35 << 26 | 0x157 << 16, 242 << 18 | 128 << 9 | (V as u32 + 1)];
+        let full = names(FastMath::Full, &median);
+        assert!(full.iter().any(|n| n == "dx.op.unary.f32") && !full.iter().any(|n| n == "dx.op.binary.f32"), "{full:?}");
+        assert!(names(FastMath::Exact, &median).iter().any(|n| n == "dx.op.binary.f32"));
+        let half = [vop1(0x0A, 0, V + 1)];
+        let narrows = |mode| names(mode, &half).iter().any(|n| n == "dx.op.legacyF32ToF16");
+        assert!(narrows(FastMath::Full) && !narrows(FastMath::Exact) && !narrows(FastMath::Flm3));
     }
 
     /// A hand-written program with two legacy products: `2.0 × float(u32 v1)`, proven, takes

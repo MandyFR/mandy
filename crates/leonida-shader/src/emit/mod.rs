@@ -109,6 +109,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod float_counts;
 pub mod lmul;
 pub mod hpairs;
 /// The 16-bit pairs kept packed, translated with each level.
