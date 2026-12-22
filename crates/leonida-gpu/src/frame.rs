@@ -776,6 +776,8 @@ mod tests {
     #[test]
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
         let interval = || clock().as_ref().map(|c| c.interval);
+        // Without the steady pacer, whose clock follows what the title asks for ([`asked`]).
+        pacer::ask(false);
         // A cap seen before the clock is made by a wait.
         set_cap(40, None);
         next_tick(ORIGIN);
@@ -787,5 +789,6 @@ mod tests {
         set_cap(0, None);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
         *clock() = None;
+        pacer::ask(true);
     }
 }

@@ -681,7 +681,7 @@
     "setting.texture_level_bias.label": "Сдвиг уровня текстур",
     "setting.texture_quality.about": "Качество текстур; чтение этой опции в игре не найдено.",
     "setting.texture_quality.label": "Качество текстур",
-    "setting.texture_sharpness.about": "Насколько чёткие текстуры с DLSS или FSR. «Полностью» ещё чётче, но освещённые дороги ночью могут мерцать.",
+    "setting.texture_sharpness.about": "Насколько чёткие текстуры с DLSS или FSR. «Полная» ещё чётче, но освещённые дороги ночью могут мерцать.",
     "setting.texture_sharpness.label": "Чёткость текстур",
     "setting.texture_streaming_quality.about": "Качество стриминга текстур.",
     "setting.texture_streaming_quality.label": "Качество стриминга текстур",
