@@ -1191,11 +1191,11 @@ impl RunReport {
             kind,
             Ending {
                 code: self.exit.code(),
-                panic: self.panic.as_deref(),
-                panic_said: self.panic_said.as_deref(),
-                fault: self.fault.first().map(String::as_str),
-                frames: &self.frames,
-                error: self.error.as_deref(),
+                panic: self.panic.clone(),
+                panic_said: self.panic_said.clone(),
+                fault: self.fault.first().cloned(),
+                frames: self.frames.clone(),
+                error: self.error.clone(),
             },
         )
     }

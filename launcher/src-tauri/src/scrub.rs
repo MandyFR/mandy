@@ -33,13 +33,24 @@ struct Names {
 /// A folder of the player.
 const FOLDER: &str = "<folder>";
 
+/// A pattern for `name` as a log may have it: an accent that Windows wrote in another code page comes as one to three
+/// replacement characters (`J\u{fffd}r\u{fffd}me`).
+fn spelled(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let same = regex::escape(c.encode_utf8(&mut [0; 4]));
+            if c.is_ascii() { same } else { format!("(?:{same}|\u{fffd}{{1,3}})") }
+        })
+        .collect()
+}
+
 /// The drive and the names of a full path, ready for a pattern; `None` for a drive alone and for no path.
 fn parts(folder: &Path) -> Option<Vec<String>> {
     let parts: Vec<String> = folder
         .components()
         .filter_map(|part| match part {
-            Component::Prefix(prefix) => Some(regex::escape(&prefix.as_os_str().to_string_lossy())),
-            Component::Normal(name) => Some(regex::escape(&name.to_string_lossy())),
+            Component::Prefix(prefix) => Some(spelled(&prefix.as_os_str().to_string_lossy())),
+            Component::Normal(name) => Some(spelled(&name.to_string_lossy())),
             _ => None,
         })
         .collect();
@@ -110,7 +121,7 @@ impl Private {
         let word = |name: &String, any_case: bool| {
             let name = name.trim();
             (name.chars().count() >= 3 && !COMMON.contains(&name.to_lowercase().as_str()))
-                .then(|| compiled(&format!("{}{}", if any_case { "(?i)" } else { "" }, regex::escape(name))))
+                .then(|| compiled(&format!("{}{}", if any_case { "(?i)" } else { "" }, spelled(name))))
         };
         let user = names.user.iter().filter_map(|name| Some((word(name, true)?, "<user>")));
         let pc = names.pc.iter().filter_map(|name| Some((word(name, true)?, "<pc>")));
@@ -167,15 +178,19 @@ fn online_name(ini: &str) -> Option<String> {
         .map(|(_, name)| name.trim().to_owned())
 }
 
-/// `text` with each match of `pattern` that `instead` has something for replaced by it.
+/// `text` with each match of `pattern` that `instead` has something for replaced by it. One it has nothing for may
+/// hide another that starts inside it: the search goes on from its second character.
 fn replace_where<'a>(text: &str, pattern: &Regex, instead: impl Fn(&str, Range<usize>) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    for found in pattern.find_iter(text) {
+    let (mut copied, mut from) = (0, 0);
+    while let Some(found) = pattern.find_at(text, from) {
         if let Some(instead) = instead(text, found.range()) {
             out.push_str(&text[copied..found.start()]);
             out.push_str(instead);
             copied = found.end();
+            from = found.end();
+        } else {
+            from = found.start() + found.as_str().chars().next().map_or(1, char::len_utf8);
         }
     }
     out.push_str(&text[copied..]);
@@ -193,41 +208,83 @@ fn whole_word(text: &str, at: &Range<usize>) -> bool {
 
 /// The lines of the online game that name players, or repeat what somebody wrote: the sentence stays, not the name.
 fn players(line: &str) -> String {
-    static STATUS: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?i)(game actions: online [\w -]+:).*"));
-    static NAMED: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
+    // What the game answers to its own online commands, and one given to it in the advanced options.
+    static SAID: LazyLock<Regex> =
+        LazyLock::new(|| compiled(r"(?i)(game actions: online [\w -]+:|\bonline[ _](?:join|chat|say|name)\b).*"));
+    static GIVEN: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?i)(LEONIDA_GAME_ACTIONS_RUN=)[^;]*"));
+    static NAMED: LazyLock<[(Regex, &str); 6]> = LazyLock::new(|| {
         [
             (compiled(r"(PeerRemoved:).*?(\(id=|$)"), "$1 <player> $2"),
             (compiled(r"(DamageHit RX from).*?(dmg=|$)"), "$1 <player> $2"),
             (compiled(r"((?:disconnected client|unsafe summon|auto_join\.json[^:]*):).*"), "$1 <removed>"),
             (compiled(r"(Relay (?:reported|error)[ (]+\w+\)?)[: ].*"), "$1 <removed>"),
             (compiled(r"\b(peer_id|peer|id|host|from|target|prev|it)(=\(?)0x[0-9a-fA-F]+"), "$1$2<player>"),
+            // Whatever else it repeats stands in quotes.
+            (compiled(r"\x22[^\x22]*\x22|“[^”]*”|«[^»]*»"), "<removed>"),
         ]
     });
-    if STATUS.is_match(line) {
-        return STATUS.replace(line, "$1 <removed>").into_owned();
+    let line = GIVEN.replace_all(line, "$1<removed>");
+    if SAID.is_match(&line) {
+        return SAID.replace(&line, "$1 <removed>").into_owned();
     }
-    if !line.to_ascii_lowercase().contains("coop") {
-        return line.to_owned();
+    let lower = line.to_ascii_lowercase();
+    if !["coop", "leonida_mp", "online:"].iter().any(|word| lower.contains(word)) {
+        return line.into_owned();
     }
-    NAMED.iter().fold(line.to_owned(), |line, (pattern, instead)| pattern.replace_all(&line, *instead).into_owned())
+    NAMED.iter().fold(line.into_owned(), |line, (pattern, instead)| pattern.replace_all(&line, *instead).into_owned())
 }
 
-/// A room's code (`K7M-9P2`, with what may follow it) and an invite to a Discord server.
+/// An invitation to a session as it is copied, typed or read out (docs/online.md, `leonida_invite::text`), the older
+/// ones without a secret, and an invite to a Discord server. The letters have no I, O, 0 or 1.
 fn invites(line: &str) -> String {
-    static CODE: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}(?::[^\s,;)\x22]+)?"));
-    static TOLD: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"\b((?i:room|invite|invitation|join|code)\b[\s:=#\x22']{1,4})([A-HJ-NP-Z2-9]{6})\b"));
-    static DISCORD: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"(?i)\bdiscord(?:\.gg|(?:app)?\.com/invite)/[\w-]+"));
-    let line = replace_where(line, &CODE, |text, at| {
+    // `K7M-9P2-4HTQ-XB7P`: a room's code and the session's secret, with or without its dashes, or spaces in their place.
+    static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
+        compiled(concat!(
+            r"(?i)[A-HJ-NP-Z2-9]{3}[-_\s\u{2010}-\u{2015}\u{2212}]?[A-HJ-NP-Z2-9]{3}[-_\s\u{2010}-\u{2015}\u{2212}]?",
+            r"[A-HJ-NP-Z2-9]{4}[-_\s\u{2010}-\u{2015}\u{2212}]?[A-HJ-NP-Z2-9]{4}"
+        ))
+    });
+    // `192.168.1.20:7788#4HTQ-XB7P`: an address (gone already, or a name) and the secret, whole or a part of it.
+    static BEHIND: LazyLock<Regex> = LazyLock::new(|| {
+        compiled(concat!(
+            r"(?i)(?:<address>\s?|[\w.-]+\.[\w-]+(?::\d{1,5})?)#\s?[A-HJ-NP-Z2-9]{1,8}(?:[-_\s\u{2010}-\u{2015}\u{2212}][A-HJ-NP-Z2-9]{1,4}\b)?",
+            r"|#[A-HJ-NP-Z2-9]{4}[-_\s\u{2010}-\u{2015}\u{2212}]?[A-HJ-NP-Z2-9]{4}"
+        ))
+    });
+    // The secret alone, as the game writes it.
+    static SECRET: LazyLock<Regex> = LazyLock::new(|| compiled(r"[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}"));
+    // The short code alone, with what may follow it: a part of a secret, or a password.
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        compiled(r"[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}(?:-[A-HJ-NP-Z2-9]{1,8}){0,2}(?::[^\s,;)\x22]+)?")
+    });
+    static TOLD: LazyLock<Regex> = LazyLock::new(|| {
+        compiled(concat!(
+            r"(?i)\b((?:room|invite|invitation|join|code|secret)\b[\s:=#\x22']{1,4})",
+            r"([A-HJ-NP-Z2-9]{3}-?[A-HJ-NP-Z2-9]{3}(?::[^\s,;)\x22]+)?|[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4})\b"
+        ))
+    });
+    static DISCORD: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?i)\bdiscord(?:\.gg|(?:app)?\.com/invite)/[\w-]+"));
+    let letter = |text: &str| text.bytes().any(|b| b.is_ascii_alphabetic());
+    let digit = |text: &str| text.bytes().any(|b| b.is_ascii_digit());
+    // Not words of a sentence that happen to be as long: a digit among the letters, or all capitals.
+    let drawn = |text: &str| letter(text) && (digit(text) || !text.bytes().any(|b| b.is_ascii_lowercase()));
+    let line = replace_where(line, &WHOLE, |text, at| {
+        (whole_word(text, &at) && drawn(&text[at.clone()])).then_some("<invite>")
+    });
+    let line = replace_where(&line, &BEHIND, |text, at| {
+        let (to, secret) = text[at.clone()].split_once('#').unwrap_or_default();
+        let sure = to.starts_with('<') || to.contains(':') || drawn(secret);
+        (!text[at.end..].starts_with(char::is_alphanumeric) && sure).then_some("<invite>")
+    });
+    let line = replace_where(&line, &SECRET, |text, at| {
+        (whole_word(text, &at) && letter(&text[at.clone()])).then_some("<invite>")
+    });
+    let line = replace_where(&line, &CODE, |text, at| {
         let hash = matches!(&text[at.clone()], "SHA-256" | "SHA-384" | "SHA-512");
         (whole_word(text, &at) && !hash).then_some("<invite>")
     });
     let line = TOLD.replace_all(&line, |found: &Captures| {
-        let code = &found[2];
-        let one = code.bytes().any(|b| b.is_ascii_alphabetic()) && code.bytes().any(|b| b.is_ascii_digit());
-        if one { format!("{}<invite>", &found[1]) } else { found[0].to_owned() }
+        if letter(&found[2]) && digit(&found[2]) { format!("{}<invite>", &found[1]) } else { found[0].to_owned() }
     });
     DISCORD.replace_all(&line, "<invite>").into_owned()
 }
@@ -291,7 +348,7 @@ fn secrets(line: &str) -> String {
     static SHAPED: LazyLock<Regex> = LazyLock::new(|| {
         compiled(concat!(
             // A bearer's, GitHub's, a JWT, a Discord bot's.
-            r"(?i:\bbearer\s+)\S+|\bgh[opsur]_\w{16,}|\bgithub_pat_\w+|\beyJ[\w-]{8,}(?:\.[\w-]+){1,2}",
+            r"(?i:\bbearer\s+)\S+|://[^/\s@]+@|\bgh[opsur]_\w{16,}|\bgithub_pat_\w+|\beyJ[\w-]{8,}(?:\.[\w-]+){1,2}",
             r"|\b[\w-]{20,}\.[\w-]{5,}\.[\w-]{20,}",
             // An account's number in Windows, and a GUID.
             r"|\bS-1-\d+(?:-\d+)+|\b[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b",
@@ -324,15 +381,18 @@ fn addresses(line: &str) -> String {
     let alone = |text: &str, at: &Range<usize>| {
         whole_word(text, at) && !text[..at.start].ends_with(['.', ':', '_']) && !text[at.end..].starts_with([':', '_'])
     };
-    let line = replace_where(line, &V4, |text, at| {
-        let numbers = text[at.clone()].split(':').next().unwrap_or("");
-        (alone(text, &at) && numbers.parse::<std::net::Ipv4Addr>().is_ok()).then_some("<address>")
-    });
-    let line = replace_where(&line, &V6, |text, at| {
+    let line = replace_where(line, &V6, |text, at| {
         let found = text[at.clone()].trim_start_matches('[');
         let address = found.split([']', '%']).next().unwrap_or("");
         // `05:38:17` is an hour, `::` a path in the code.
         (alone(text, &at) && address != "::" && address.parse::<std::net::Ipv6Addr>().is_ok()).then_some("<address>")
+    });
+    let line = replace_where(&line, &V4, |text, at| {
+        let numbers = text[at.clone()].split(':').next().unwrap_or("");
+        // Four numbers are an address, but for a part of a longer number or a version (`v1.2.3.4`).
+        let longer = text[..at.start].ends_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | 'v' | 'V'))
+            || text[at.end..].starts_with(|c: char| c.is_ascii_digit());
+        (!longer && numbers.parse::<std::net::Ipv4Addr>().is_ok()).then_some("<address>")
     });
     replace_where(&line, &CARD, |text, at| alone(text, &at).then_some("<address>"))
 }
@@ -447,12 +507,13 @@ mod tests {
             ("peer [2001:db8::1]:7788 joined", "peer <address> joined"),
             ("at fe80::1ff:fe23:4567:890a%12, up", "at <address>, up"),
             ("mapped ::ffff:192.168.1.5 seen", "mapped <address> seen"),
+            ("peer_192.168.1.5, udp192.168.1.5/24", "peer_<address>, udp<address>/24"),
             ("card 00:1A:2b:3c:4D:5e and 00-1a-2b-3c-4d-5e", "card <address> and <address>"),
         ]);
         // Hours, versions, paths of the code and offsets are none.
         for text in [
             "2026-12-22T05:38:17.836804Z  INFO leonida_gpu::host: 23.8 fps",
-            "driver 32.0.16.2140, Windows 10.0.26300.8000",
+            "driver 32.0.16.2140, Windows 10.0.26300.8000, plugin v2.9.0.0",
             "RT-HOST 32ed072b9f845048: 1 sites, mods::fade, std::fs, a :: b",
             "leonida-image-b99f876b74d4a77f.dll+0x23cf683",
         ] {
@@ -460,21 +521,62 @@ mod tests {
         }
     }
 
+    /// The invitations of docs/online.md, as they are copied, typed and read out: nothing of the code nor of the secret
+    /// is left, whatever stands around.
     #[test]
-    fn invites_are_taken_out() {
+    fn invitations_are_taken_out_in_every_form() {
         all(&[
+            // With a code.
+            ("room K7M-9P2-4HTQ-XB7P is open", "room <invite> is open"),
+            ("pasted k7m9p24htqxb7p.", "pasted <invite>."),
+            ("read K7M 9P2 4HTQ XB7P", "read <invite>"),
+            ("read k7m 9p2 4htq xb7p, then", "read <invite>, then"),
+            ("dashes K7M\u{2013}9P2\u{2013}4HTQ\u{2013}XB7P", "dashes <invite>"),
+            ("underscores K7M_9P2_4HTQXB7P", "underscores <invite>"),
+            ("no digit in it KXM-QPR-HTQW-XBTP", "no digit in it <invite>"),
+            // Direct.
+            ("at 192.168.1.20:7788#4HTQ-XB7P", "at <invite>"),
+            ("at 192.168.1.20#4htq-xb7p now", "at <invite> now"),
+            ("at 192.168.1.20:9000#4HTQXB7P", "at <invite>"),
+            ("at [2001:db8::1]:7788#4HTQ-XB7P", "at <invite>"),
+            ("at jane.example.net:7788#4HTQ-XB7P", "at <invite>"),
+            // The relay on the host's PC.
+            ("ip 192.168.1.40:27019 K7M-9P2-4HTQ-XB7P", "ip <address> <invite>"),
+            // A part of one, and the secret alone.
+            ("cut K7M-9P2-4HTQ", "cut <invite>"),
+            ("cut 192.168.1.20:7788#4HTQ", "cut <invite>"),
+            ("shown 4HTQ-XB7P, #4HTQ-XB7P and #4HTQXB7P", "shown <invite>, <invite> and <invite>"),
+            ("the secret: 4htqxb7p", "the secret: <removed>"),
+            // Six letters before it could be the code.
+            ("secret 4htqxb7p", "<invite>"),
+            // The older ones.
             ("room K7M-9P2 is open", "room <invite> is open"),
             ("join K7M-9P2:hunter2, now", "join <invite>, now"),
             ("invite code: K7M9P2", "invite code: <invite>"),
+            ("Advanced options: X=1; LEONIDA_GAME_ACTIONS_RUN=online join: hi; Y=2", "Advanced options: X=1; LEONIDA_GAME_ACTIONS_RUN=<removed>; Y=2"),
+            ("then online join: anything at all", "then online join <removed>"),
+            // Discord's.
             ("see https://discord.gg/GrandTheftPC now", "see https://<invite> now"),
-            ("SHA-256, exit code 222222, code ABCDEF", "SHA-256, exit code 222222, code ABCDEF"),
         ]);
+        // What the log says beside them.
+        for text in [
+            "SHA-256, exit code 222222, code ABCDEF",
+            "  #0  leonida-image-b99f876b74d4a77f.dll+0x23cf683",
+            "  #12 KERNEL32.DLL+0x2dda7",
+            "they can use them here and then the game ends",
+            "222 333 4444 5555, 2222-3333, 24576x4096",
+            "RT-HOST 32ed072b9f845048: 1 sites as host ray queries, in place of the walks",
+            "issue #3345, panicked at host.rs:1204:9",
+        ] {
+            assert_eq!(scrubbed(text), text);
+        }
     }
 
     #[test]
     fn the_names_of_players_are_taken_out() {
         all(&[
             ("name shown: Jany", "name shown: <player>"),
+            (r#"INFO leonida_coop::coop: a word from "Zoé": hello"#, "INFO leonida_coop::coop: a word from <removed>: hello"),
             ("janya and Janyx", "janya and Janyx"),
             (
                 r#"Leonida: game actions: online status: Ok("Bob et Zoé · 192.168.1.167:7788")"#,
@@ -505,6 +607,7 @@ mod tests {
             ("{3F2504E0-4F89-11D3-9A0C-0305E82C3301}", "{<removed>}"),
             ("S-1-5-21-3623811015-3361044348-30300820-1013", "<removed>"),
             ("write to jane.doe@example.org!", "write to <e-mail>!"),
+            ("GET https://jane:pw@example.org/x", "GET https<removed>example.org/x"),
         ]);
         // Put together here, so that no file holds a token's shape: GitHub's, a web token, a Discord bot's.
         let made = [
@@ -548,6 +651,16 @@ mod tests {
         ] {
             assert_eq!(scrubbed(line), line);
         }
+    }
+
+    #[test]
+    fn a_name_with_accents_is_known_when_they_were_lost() {
+        let names = Names { user: vec!["Jérôme".into()], ..Names::default() };
+        let private = Private::new(&[(PathBuf::from(r"D:\Été\Mandy"), "<mandy>")], &[], names);
+        for text in ["Jérôme", "JÉRÔME", "J\u{fffd}r\u{fffd}me", "J\u{fffd}\u{fffd}r\u{fffd}\u{fffd}me"] {
+            assert_eq!(private.scrub(&format!("by {text}.")), "by <user>.", "{text}");
+        }
+        assert_eq!(private.scrub("D:\\\u{fffd}t\u{fffd}\\Mandy\\a.log"), "<mandy>\\a.log");
     }
 
     #[test]

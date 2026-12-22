@@ -86,26 +86,25 @@ pub enum Sent {
 // Which bug
 // ---------------------------------------------------------------------------
 
-/// A run that ended badly, as a report names it.
+/// A run that ended badly, for a report on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Crash {
     kind: Kind,
-    bug: String,
-    title: String,
+    end: Ending,
 }
 
 /// What a run's exit code and lines say of its end.
-#[derive(Clone, Copy, Default)]
-pub struct Ending<'a> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ending {
     pub code: Option<i32>,
     /// `panicked at <file>:<line>:<column>:`, and the line after it.
-    pub panic: Option<&'a str>,
-    pub panic_said: Option<&'a str>,
+    pub panic: Option<String>,
+    pub panic_said: Option<String>,
     /// `unhandled exception <code> at <module>+<offset> …`, and the frames under it.
-    pub fault: Option<&'a str>,
-    pub frames: &'a [String],
+    pub fault: Option<String>,
+    pub frames: Vec<String>,
     /// `Error: …`, what leonida.exe says when it gives up by itself.
-    pub error: Option<&'a str>,
+    pub error: Option<String>,
 }
 
 /// Windows' own: an exception raised there (every C++ one is) belongs to whoever called.
@@ -115,26 +114,35 @@ const SYSTEM: &[&str] = &[
 ];
 
 impl Crash {
-    /// The bug of a run of `kind`; `None` for what is no bug: the NVIDIA profile step, and a card that cannot run the game.
+    /// The end of a run of `kind`; `None` for what is no bug: the NVIDIA profile step, and a card that cannot run the game.
     pub fn of(kind: Kind, end: Ending) -> Option<Self> {
-        if kind == Kind::Profile || end.code == Some(78) {
-            return None;
+        (kind != Kind::Profile && end.code != Some(78)).then_some(Self { kind, end })
+    }
+
+    /// What tells this bug from another, and its title. What the run said is cleaned before a name is made of it: a
+    /// name whose digits are gone would no longer be known.
+    fn named(&self, private: &Private) -> (String, String) {
+        let clean = |said: &Option<String>| said.as_deref().map(|said| private.scrub(said));
+        let end = Ending { panic_said: clean(&self.end.panic_said), error: clean(&self.end.error), ..self.end.clone() };
+        let (mut bug, mut title) = name(&end);
+        if self.kind == Kind::Shaders {
+            // This step has ends of its own; a module's place is the same bug in both.
+            if !bug.starts_with("crash:") {
+                bug.insert_str(0, "prepare-");
+            }
+            title.insert_str(0, "Preparing shaders: ");
         }
-        let (bug, title) = name(&end);
-        // The step that prepares the shaders has ends of its own; a module's place is the same bug in both.
-        let mut bug = if kind == Kind::Shaders && !bug.starts_with("crash:") { format!("prepare-{bug}") } else { bug };
         bug.truncate(MAX_BUG);
-        let title = if kind == Kind::Shaders { format!("Preparing shaders: {title}") } else { title };
-        Some(Self { kind, bug, title })
+        (bug, plain(&private.scrub(&title), MAX_TITLE, false))
     }
 }
 
 fn name(end: &Ending) -> (String, String) {
-    if let Some(panic) = end.panic {
-        return panicked(panic, end.panic_said.unwrap_or(""));
+    if let Some(panic) = &end.panic {
+        return panicked(panic, end.panic_said.as_deref().unwrap_or(""));
     }
     let code = end.code.map(|code| code as u32);
-    if let Some((said, at)) = end.fault.and_then(fault) {
+    if let Some((said, at)) = end.fault.as_deref().and_then(fault) {
         let outside = |at: &str| place(at).filter(|(module, _)| !SYSTEM.contains(&module.as_str()));
         let under = |frame: &String| outside(frame.trim().strip_prefix('#')?.split_once(' ')?.1);
         return match outside(at).or_else(|| end.frames.iter().find_map(under)) {
@@ -142,7 +150,7 @@ fn name(end: &Ending) -> (String, String) {
                 (format!("crash:{module}+{offset}"), format!("Crash {said} in {module}+0x{offset}"))
             }
             // Nowhere with a name: the address changes at every start.
-            None => (format!("crash:{}", said.trim_start_matches("0x")), format!("Crash {said}")),
+            None => (format!("crash:{}", key(said.trim_start_matches("0x"))), format!("Crash {said}")),
         };
     }
     match code {
@@ -150,7 +158,7 @@ fn name(end: &Ending) -> (String, String) {
             (format!("gpu:{code:x}"), format!("Graphics device lost ({code:#x})"))
         }
         Some(code) if code >= 0x8000_0000 => (format!("exit:{code:x}"), format!("Ended with {code:#x}")),
-        code => match end.error.map(steady).filter(|said| !said.is_empty()) {
+        code => match end.error.as_deref().map(steady).filter(|said| !said.is_empty()) {
             Some(said) => (format!("error:{}", key(&said)), format!("Error: {said}")),
             None => {
                 let code = code.map_or("none".to_owned(), |code| code.to_string());
@@ -196,7 +204,7 @@ fn steady(said: &str) -> String {
     static CHANGES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#""[^"]*"?|(?i:\b[a-z]:[\\/][^"<>|*?:\r\n\t]*)|[\w.-]*[\\/][\w.\\/-]+|\b0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8,}\b"#,
-            r"|\d+(?:[.,]\d+)*"
+            r"|\b\d[\w.,]*"
         ))
         .unwrap()
     });
@@ -234,11 +242,12 @@ pub fn prepare(config: &Config, base: &Path, diagnostic: bool, crash: Option<&Cr
 }
 
 fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &str, private: &Private) -> Report {
-    let (bug, title) = crash.map_or(("manual", "Sent by a player"), |crash| (crash.bug.as_str(), crash.title.as_str()));
+    let (bug, title) =
+        crash.map_or_else(|| ("manual".to_owned(), "Sent by a player".to_owned()), |crash| crash.named(private));
     let mut report = Report {
         v: version.to_owned(),
-        bug: bug.to_owned(),
-        title: plain(&private.scrub(title), MAX_TITLE, false),
+        bug,
+        title,
         pc: plain(&private.scrub(pc), MAX_PC, true),
         log: String::new(),
     };
@@ -428,11 +437,10 @@ mod tests {
     }
 
     fn crash(end: Ending) -> (String, String) {
-        let crash = Crash::of(Kind::Play, end).unwrap();
+        let (bug, title) = Crash::of(Kind::Play, end).unwrap().named(&nobody());
         // What the relay takes (`KEY` in reports.js).
-        let bug = Regex::new("^[a-z0-9][a-z0-9_.:+-]{2,79}$").unwrap();
-        assert!(bug.is_match(&crash.bug), "{}", crash.bug);
-        (crash.bug, crash.title)
+        assert!(Regex::new("^[a-z0-9][a-z0-9_.:+-]{2,79}$").unwrap().is_match(&bug), "{bug}");
+        (bug, title)
     }
 
     fn named(bug: &str, title: &str) -> (String, String) {
@@ -441,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_crash_is_named_by_its_module_and_offset() {
-        let at = |fault| crash(Ending { code: Some(0xC000_0005_u32 as i32), fault: Some(fault), ..Ending::default() });
+        let at = |fault: &str| crash(Ending { code: Some(0xC000_0005_u32 as i32), fault: Some(fault.into()), ..Ending::default() });
         assert_eq!(
             at("unhandled exception 0xc0000005 at nvwgf2umx.dll+0x1A2b (read 0x7ff612345678: nothing mapped there)"),
             named("crash:nvwgf2umx.dll+1a2b", "Crash 0xc0000005 in nvwgf2umx.dll+0x1a2b")
@@ -457,23 +465,25 @@ mod tests {
     fn an_exception_raised_by_windows_belongs_to_its_caller() {
         let thrown = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0x12345 (C++ std::bad_alloc thrown)";
         let calls = frames(&["#0  KERNELBASE.dll+0x12345", "#1  VCRUNTIME140.dll+0x66", "#2  sl.dlss_g.dll+0xabc", "#3  ntdll.dll+0x1"]);
-        let end = Ending { fault: Some(thrown), frames: &calls, ..Ending::default() };
+        let end = Ending { fault: Some(thrown.into()), frames: calls.clone(), ..Ending::default() };
         assert_eq!(crash(end), named("crash:sl.dlss_g.dll+abc", "Crash 0xe06d7363 in sl.dlss_g.dll+0xabc"));
         // Nothing with a name: a bare address changes at every start.
-        let end = Ending { fault: Some("unhandled exception 0xc0000005 at 0x1055ed49 (execute)"), frames: &calls[..2], ..Ending::default() };
+        let end = Ending { fault: Some("unhandled exception 0xc0000005 at 0x1055ed49 (execute)".into()), frames: calls[..2].to_vec(), ..Ending::default() };
         assert_eq!(crash(end), named("crash:c0000005", "Crash 0xc0000005"));
     }
 
     #[test]
     fn a_panic_is_named_by_its_file_and_message_without_what_changes() {
-        let at = |panic, said| crash(Ending { code: Some(101), panic: Some(panic), panic_said: Some(said), ..Ending::default() });
+        let at = |panic: &str, said: &str| {
+            crash(Ending { code: Some(101), panic: Some(panic.into()), panic_said: Some(said.into()), ..Ending::default() })
+        };
         let one = at(r"panicked at crates\leonida-gpu\src\host.rs:1204:9:", r#"no heap of 4096 bytes for "C:\Users\Jane\x" at 0x7ff6123"#);
         assert_eq!(one, named("panic:host.rs:no-heap-of-_-bytes-for-_-at", "Panic in host.rs: no heap of _ bytes for _ at _"));
         assert_eq!(one.0, at("panicked at src/host.rs:1310:9:", r#"no heap of 8 bytes for "D:\y" at 0x1"#).0);
         // Rust's own words say nothing: the line does.
         assert_eq!(
             at("panicked at /rustc/48a2/library/x.rs:7:5:", "called `Option::unwrap()` on a `None` value"),
-            named("panic:x.rs:7:called-option-unwrap-on-a-none-value", "Panic in x.rs: called `Option::unwrap()` on a `None` value")
+            named("panic:x.rs:7:called-option-unwrap-on-a-none-value", "Panic in x.rs: called 'Option::unwrap()' on a 'None' value")
         );
         assert_eq!(at("panicked at src/a.rs:12:1:", ""), named("panic:a.rs:12", "Panic in a.rs:12"));
         let long = "word ".repeat(60);
@@ -487,8 +497,8 @@ mod tests {
         assert_eq!(code(0xC000_0409), named("exit:c0000409", "Ended with 0xc0000409"));
         assert_eq!(code(3), named("exit:3", "Ended with exit code 3"));
         assert_eq!(crash(Ending::default()), named("exit:none", "Ended with exit code none"));
-        let error = Ending { code: Some(1), error: Some(r"Error: opening D:\Games\x.rpf: 3 of 5"), ..Ending::default() };
-        assert_eq!(crash(error), named("error:opening-_-_-of", "Error: opening _: _ of _"));
+        let error = Ending { code: Some(1), error: Some(r"Error: opening D:\Games\x.rpf: 3 of 5".into()), ..Ending::default() };
+        assert_eq!(crash(error), named("error:opening-folder-_-_-of", "Error: opening <folder>_: _ of _"));
     }
 
     #[test]
@@ -496,7 +506,7 @@ mod tests {
         assert_eq!(Crash::of(Kind::Play, Ending { code: Some(78), ..Ending::default() }), None);
         assert_eq!(Crash::of(Kind::Profile, Ending { code: Some(2), ..Ending::default() }), None);
         let step = Crash::of(Kind::Shaders, Ending { code: Some(3), ..Ending::default() }).unwrap();
-        assert_eq!((step.bug.as_str(), step.title.as_str()), ("prepare-exit:3", "Preparing shaders: Ended with exit code 3"));
+        assert_eq!(step.named(&nobody()), named("prepare-exit:3", "Preparing shaders: Ended with exit code 3"));
     }
 
     const LOG: &str = "[launcher] Play • C:\\a.exe\n[stdout] first\n[launcher] Play • C:\\a.exe\n[stdout] second\n\
@@ -582,10 +592,13 @@ mod tests {
     #[test]
     fn nothing_of_the_player_is_left_in_any_field() {
         let private = "at 192.168.1.20, token=abc, room K7M-9P2, C:\\Users\\Jane\\x.log";
-        let crash = Crash { kind: Kind::Play, bug: "exit:1".into(), title: private.into() };
+        let end = Ending { code: Some(1), error: Some(format!("Error: {private}")), ..Ending::default() };
+        let crash = Crash::of(Kind::Play, end).unwrap();
         let report = build("2.2.0", Some(&crash), private, &format!("{private}\n  code 48 8b 01\n"), &nobody());
         let clean = "at <address>, token=<removed>, room <invite>, <folder>\\x.log";
-        assert_eq!((report.title.as_str(), report.pc.as_str()), (clean, clean));
+        assert_eq!(report.pc, clean);
+        assert_eq!(report.title, "Error: at <address>, token=<removed>, room <invite>, <folder>_");
+        assert_eq!(report.bug, "error:at-address-token-removed-room-invite-folder");
         assert_eq!(report.log, format!("{clean}\n[game data left out]"));
     }
 
