@@ -1,6 +1,6 @@
-//! F3's sizes, at the upper left, under the title's own bars: small (the fps pill,
-//! [`super::pill`]: the rate, the upscaler and frame generation, pipelines
-//! compiling), medium (the panel, [`super::panel`]) and off. The pill
+//! F3's sizes, at the upper left: small (the fps pill, [`super::pill`], over
+//! the title's own bars: the rate, the upscaler and frame generation, pipelines
+//! compiling), medium (the panel, [`super::panel`], under them) and off. The pill
 //! shows from the start; F3 goes to the panel, then off, then the pill again.
 //! The settings menu, in the middle, shows beside it.
 //!

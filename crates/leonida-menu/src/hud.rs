@@ -327,6 +327,8 @@ mod pill {
 /// (health, stamina, focus), and the third ends at 0.1003. Measured on pictures of the game 1440 and 1381 lines high.
 const LEFT: f32 = 44.0 / 1440.0;
 const TOP: f32 = 0.108;
+/// Where the title's own bars begin (the ring around the heart), as a share of its height: the pill fits over them.
+const BARS_TOP: f32 = 31.0 / 1440.0;
 
 /// The top left corner of what F3 shows on the title's picture, `size` big, in its pixels. The title's interface is
 /// the whole of a 16:9 picture (and of a narrower one, pressed in), and the middle of a wider one.
@@ -334,6 +336,11 @@ pub fn corner(size: (u32, u32)) -> (f32, f32) {
     let (w, h) = (size.0 as f32, size.1 as f32);
     let interface = (h * 16.0 / 9.0).min(w);
     ((w - interface) / 2.0 + interface * LEFT * 9.0 / 16.0, h * TOP)
+}
+
+/// The line of the title's picture, `height` lines high, where its own bars begin ([`corner`] is under them).
+pub fn bars_top(height: u32) -> f32 {
+    height as f32 * BARS_TOP
 }
 
 /// The smallest scale: below it the letters cannot be read (a 1280x720 window).
