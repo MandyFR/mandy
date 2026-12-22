@@ -1,4 +1,4 @@
-//! The water's own surface in the guides of DLSS Ray Reconstruction (`LEONIDA_RR_WATER`, off by
+//! The water's own surface in the guides of DLSS Ray Reconstruction (`LEONIDA_RR_WATER`, on by
 //! default, and with no effect while ray reconstruction does not answer).
 //!
 //! The title draws water after its G-buffer, so the guides ([`super::decode`]) hold the ground
@@ -97,10 +97,10 @@ pub(super) fn source() -> Option<String> {
     Some(format!("{constants}{functions}{ENTRY}"))
 }
 
-/// `LEONIDA_RR_WATER`: `1`, `on`, `true` or `yes`; off otherwise. Read once.
+/// `LEONIDA_RR_WATER`: on unless `0`, `off`, `false` or `no`. Read once.
 pub(super) fn switch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::switch(std::env::var("LEONIDA_RR_WATER").ok().as_deref(), false))
+    *ON.get_or_init(|| super::switch(std::env::var("LEONIDA_RR_WATER").ok().as_deref(), true))
 }
 
 /// Ray reconstruction is asked for with the switch on: `crate::draw` looks the programs up from
@@ -432,9 +432,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_is_off_unless_asked_and_asking_for_ray_reconstruction_alone_arms_nothing() {
+    fn it_is_armed_with_ray_reconstruction_alone_and_let_go_with_it() {
         if std::env::var_os("LEONIDA_RR_WATER").is_none() {
+            assert!(!armed());
             arm(true);
+            assert!(armed());
+            arm(false);
             assert!(!armed());
         }
         assert!(!HOLDING.load(Relaxed));

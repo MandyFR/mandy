@@ -21,7 +21,7 @@
 //! With `LEONIDA_RR_HIT_DISTANCE` ([`hit`], off by default) the distance the
 //! reflections' rays went, which the title's reflection resolve holds for a
 //! moment, is copied, filtered by the decode pass and given to NGX
-//! (`DLSSD.SpecularHitDistance`). With `LEONIDA_RR_WATER` ([`water`], off by default) the title's
+//! (`DLSSD.SpecularHitDistance`). With `LEONIDA_RR_WATER` ([`water`], on by default) the title's
 //! water, drawn after its G-buffer, has its own surface in the guides.
 
 mod decode;

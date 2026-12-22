@@ -127,7 +127,8 @@ switch!(
 );
 switch!(
     /// `LEONIDA_WORK_GATES`: work for one side of a select goes behind a branch the wave takes together.
-    work_gates, with_work_gates, "LEONIDA_WORK_GATES", false
+    /// Unset: on NVIDIA's cards, whose driver took every program of the corpus it changes.
+    work_gates, with_work_gates, "LEONIDA_WORK_GATES", super::host_nvidia()
 );
 switch!(
     /// `LEONIDA_WAVE_SCANS`: the sums [`joined_scans`] sends through group memory are the wave's own
