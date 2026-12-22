@@ -5017,17 +5017,7 @@ impl State {
         };
         let mut shifts = 0u32;
         for (v, &param) in promoted.cbvs.iter().zip(&plan.cbvs) {
-            let gpu = match self.promoted_view(compute, v.table, v.entry) {
-                Some(View::Constant(address, size)) if address != 0 && size != 0 => {
-                    let ended = end(v.table, v.entry).and_then(|end| self.ended_constants(list, address, size, end));
-                    let gpu = match ended {
-                        Some((_, _, gpu, _)) => Some(gpu),
-                        None => self.upload_view(list, address).map(|(_, _, gpu, _)| gpu).filter(|gpu| gpu % 256 == 0),
-                    };
-                    gpu.or_else(|| self.promoted_constants(list, address, size, end(v.table, v.entry)))
-                }
-                _ => None,
-            };
+            let gpu = self.view_constants(list, compute, v.table, v.entry, end(v.table, v.entry));
             if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
                 return None;
             }
@@ -5105,6 +5095,22 @@ impl State {
         // SAFETY: an open list; the slots are in the bound view heap and held by the list.
         unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(first).ptr) };
         Some(shifts)
+    }
+
+    /// The host address, on 256 bytes, of the constants the view at entry `entry` of the title's
+    /// table at root parameter `table` names, `end` where the program's fixed reads of them end:
+    /// where the list holds them so, else as [`State::promoted_constants`] says. None for no view of
+    /// constants.
+    fn view_constants(&mut self, list: &HostList, compute: bool, table: u8, entry: u32, end: Option<u32>) -> Option<u64> {
+        let Some(View::Constant(address, size)) = self.promoted_view(compute, table, entry) else { return None };
+        if address == 0 || size == 0 {
+            return None;
+        }
+        let gpu = match end.and_then(|end| self.ended_constants(list, address, size, end)) {
+            Some((_, _, gpu, _)) => Some(gpu),
+            None => self.upload_view(list, address).map(|(_, _, gpu, _)| gpu).filter(|gpu| gpu % 256 == 0),
+        };
+        gpu.or_else(|| self.promoted_constants(list, address, size, end))
     }
 
     /// The host address, on 256 bytes, of the `size` bytes of constants at title `address` for
@@ -7251,7 +7257,7 @@ impl State {
             }
         };
         if !stage.table_lists.is_empty() || !stage.root_constants.is_empty() {
-            self.root_lists(stage, host, compute, if lone { &[] } else { &starts[..] }, words)?;
+            self.root_lists(list, stage, host, compute, if lone { &[] } else { &starts[..] }, words)?;
         }
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
@@ -7863,6 +7869,7 @@ impl State {
     /// slots, a view that is no constant one as zeros. `words`: the stage's own lists.
     fn root_lists(
         &mut self,
+        list: &HostList,
         stage: &crate::pipeline::host::Stage,
         host: &crate::descriptor::host::HostHeap,
         compute: bool,
@@ -7893,7 +7900,12 @@ impl State {
                 }),
                 Some(w) => self.constant_places.get(&w).copied(),
             };
-            let (gpu, row) = place.and_then(|(gpu, room)| root_constants_at(gpu, room, of.end)).unwrap_or((zeros, 0));
+            let (mut gpu, mut row) = place.and_then(|(gpu, room)| root_constants_at(gpu, room, of.end)).unwrap_or((zeros, 0));
+            // Rows named in the code: a copy on 256 bytes, as a replacement's constants get.
+            if of.named && row != 0 {
+                gpu = self.view_constants(list, compute, of.table, u32::from(of.entry), Some(of.end)).unwrap_or(zeros);
+                row = 0;
+            }
             roots.push((param, gpu));
             rows |= row << (4 * u32::from(of.reg));
         }

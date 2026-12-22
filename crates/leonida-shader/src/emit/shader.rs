@@ -45,6 +45,36 @@ pub struct RootConstants {
     pub reg: u8,
     /// The end of the bytes the program reads, at places fixed in its code.
     pub end: u32,
+    /// The constants begin at the root view's address, a copy of them where they do not lie on 256
+    /// bytes, and the code names their rows ([`named_constants`]); else they begin at the row
+    /// [`USER_CONSTANT_ROWS`] says.
+    pub named: bool,
+}
+
+/// The rows a compute program reads of its [`RootConstants`] from which on it is worth a copy of
+/// them to name the rows: a program so large runs a few times a frame, small ones thousands.
+pub(super) const NAMED_ROWS_LEAST: u32 = 64;
+
+/// `LEONIDA_NAMED_CONSTANTS`: whether a compute program that reads [`NAMED_ROWS_LEAST`] rows of its
+/// root constants or more names them ([`RootConstants::named`]). Unset: on NVIDIA's cards, whose
+/// instructions take a constant at a place the code names as an operand and load one at any other
+/// place. Measured on an RTX 4070 Laptop, four passes over 2560x1440 with 48 rows a pixel: 0.47 ms
+/// named, as with none, against 1.04 ms.
+pub(super) fn named_constants() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NAMED_CONSTANTS_TEST.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| super::passes::switch_word(std::env::var("LEONIDA_NAMED_CONSTANTS").ok().as_deref()))
+        .unwrap_or_else(super::host_nvidia)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`named_constants`] answers on this thread.
+    pub(crate) static NAMED_CONSTANTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `RootType::Other` code of a user-data dword the host computes: four bits per [`RootConstants`]

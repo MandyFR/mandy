@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// `Some` for `1`, `on`, `true` or `yes`, and for `0`, `off`, `false` or `no`.
-fn switch_word(value: Option<&str>) -> Option<bool> {
+pub(super) fn switch_word(value: Option<&str>) -> Option<bool> {
     match value?.trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Some(true),
         "0" | "off" | "false" | "no" => Some(false),

@@ -914,7 +914,7 @@ struct Lower<'a> {
     /// The constants read through root constant buffers ([`select_root_constants`]), and of each
     /// register read so far, its handle and its constants' first row there.
     root_constants: std::collections::BTreeMap<(u8, u16), super::RootConstants>,
-    root_rows: HashMap<u8, (V, V)>,
+    root_rows: HashMap<u8, (V, Option<V>)>,
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
     /// The ordinal of a site of the program, where its walks are substituted
     /// ([`super::sites::first_synthetic`]).
@@ -3077,6 +3077,7 @@ fn select_root_constants(
         load_sites: u32,
         dword_count: u32,
         max_bytes: u32,
+        rows: u32,
     }
 
     let mut disqualified: std::collections::BTreeSet<(u8, u16)> = std::collections::BTreeSet::new();
@@ -3140,6 +3141,7 @@ fn select_root_constants(
                     c.load_sites += 1;
                     c.dword_count += count;
                     c.max_bytes = c.max_bytes.max(end);
+                    c.rows += (end - 1) / 16 - base / 16 + 1;
                 }
                 _ => {}
             }
@@ -3179,8 +3181,11 @@ fn select_root_constants(
     let lists = tables.len().min(super::shader::TABLE_LISTS_MOST) as u32;
     let taken = (user + 4).next_multiple_of(4) + 2 * (views + lists) + 14;
     let room = (64u32.saturating_sub(taken) / 2) as usize;
-    for (reg, ((table, entry), cand)) in ranked.into_iter().take(room.min(super::shader::ROOT_CONSTANTS_MOST)).enumerate() {
-        out.insert((table, entry), super::RootConstants { table, entry, reg: reg as u8, end: cand.max_bytes });
+    ranked.truncate(room.min(super::shader::ROOT_CONSTANTS_MOST));
+    let rows: u32 = ranked.iter().map(|(_, cand)| cand.rows).sum();
+    let named = rows >= super::shader::NAMED_ROWS_LEAST && super::shader::named_constants();
+    for (reg, ((table, entry), cand)) in ranked.into_iter().enumerate() {
+        out.insert((table, entry), super::RootConstants { table, entry, reg: reg as u8, end: cand.max_bytes, named });
     }
     out
 }
@@ -11051,7 +11056,11 @@ impl<'a> Lower<'a> {
                     Some(&r) => r,
                     None => {
                         let row = self.s.m.i32(byte >> 4);
-                        let row = if byte >> 4 == 0 { first } else { self.s.m.bin(c, Bin::Add, row, first) };
+                        let row = match first {
+                            None => row,
+                            Some(first) if byte >> 4 == 0 => first,
+                            Some(first) => self.s.m.bin(c, Bin::Add, row, first),
+                        };
                         let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
                         rows.insert(byte >> 4, r);
                         r
@@ -12800,9 +12809,15 @@ impl<'a> Lower<'a> {
     }
 
     /// The handle of the constants `of`, and the row they begin at there
-    /// ([`super::shader::USER_CONSTANT_ROWS`]), made in the entry block.
-    fn root_rows(&mut self, of: super::RootConstants) -> (V, V) {
+    /// ([`super::shader::USER_CONSTANT_ROWS`]), made in the entry block; no row where it is the
+    /// first ([`super::RootConstants::named`]).
+    fn root_rows(&mut self, of: super::RootConstants) -> (V, Option<V>) {
         if let Some(&found) = self.root_rows.get(&of.reg) {
+            return found;
+        }
+        if of.named {
+            let found = (self.s.root_constants_handle(of), None);
+            self.root_rows.insert(of.reg, found);
             return found;
         }
         let rows = self.host_word(RootType::Other(super::shader::USER_CONSTANT_ROWS), 0, 0);
@@ -12811,8 +12826,8 @@ impl<'a> Lower<'a> {
         let (at, keep) = (self.s.m.i32(4 * u32::from(of.reg)), self.s.m.i32(15));
         let first = self.s.m.bin(entry, Bin::LShr, rows, at);
         let first = self.s.m.bin(entry, Bin::And, first, keep);
-        self.root_rows.insert(of.reg, (h, first));
-        (h, first)
+        self.root_rows.insert(of.reg, (h, Some(first)));
+        (h, Some(first))
     }
 
     /// A table list's word without the shift it may hold ([`super::shader::PACKED_SHIFT_BITS`]).

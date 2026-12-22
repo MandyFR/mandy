@@ -2805,10 +2805,32 @@ mod gpu {
                     _ => return Err("a root UAV".to_owned()),
                 }
             }
+            // The list, and the constants its entry names (at the view's bytes, or a copy of them
+            // on 256 bytes where the code names their rows), through the root.
+            let first = if entry & super::super::CONSTANTS_IN_HEAP != 0 { (entry & !super::super::CONSTANTS_IN_HEAP) << 4 } else { 512 };
+            let copy = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            copy.Map(0, None, Some(&mut p)).map_err(err)?;
+            (0..1u32 << 14).for_each(|i| p.cast::<u32>().add(i as usize).write(constant_at(first / 4 + i)));
+            copy.Unmap(0, None);
+            let mut param = 1 + views.len() as u32;
+            for _ in &shader.table_lists {
+                list.SetComputeRootConstantBufferView(param, lists.GetGPUVirtualAddress());
+                param += 1;
+            }
+            let mut rows = 0;
+            for c in &shader.root_constants {
+                let there = constants.GetGPUVirtualAddress() + u64::from(first);
+                list.SetComputeRootConstantBufferView(param, if c.named { copy.GetGPUVirtualAddress() } else { there & !255 });
+                rows |= if c.named { 0 } else { (there as u32 & 255) >> 4 << (4 * u32::from(c.reg)) };
+                param += 1;
+            }
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
                 if let (RootType::Constants, 0, k @ 0..2) = (u.root, u.slot, u.dword as usize) {
                     ud[u.index as usize] = offsets[k];
+                } else if u.root == RootType::Other(super::super::USER_CONSTANT_ROWS) {
+                    ud[u.index as usize] = rows;
                 }
             }
             list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
@@ -2909,6 +2931,27 @@ mod gpu {
             words.push(vop1(0x001, 0, s as u16));
             words.extend(buffer_store_dword(0, 16, 4 * k as u16));
         }
+        constants_program(bits, words)
+    }
+
+    /// As [`fixed_reads_cs`], one dword of each of the constants' first `rows` rows, stored in order.
+    fn rows_cs(rows: u16) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        for k in 0..rows {
+            words.extend(s_buffer_load(8, 20, 8, ROW_READ * u32::from(k), 125));
+            words.push(vop1(0x001, 0, 20));
+            words.extend(buffer_store_dword(0, 16, 4 * k));
+        }
+        constants_program(super::super::CONSTANTS_CBV_DEFAULT, words)
+    }
+    /// The bytes from one read of [`rows_cs`] to the next: another dword of the next row.
+    const ROW_READ: u32 = 20;
+
+    /// The program of `words` over the table [`fixed_reads_cs`] says, translated with
+    /// `LEONIDA_CONSTANTS_CBV=bits`.
+    fn constants_program(bits: u32, mut words: Vec<u32>) -> HostShader {
         words.push(S_ENDPGM);
         let used = |kind, at: u32| UsedResource {
             kind,
@@ -2946,6 +2989,59 @@ mod gpu {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         shader
+    }
+
+    /// [`rows_cs`] with its list and constants read as without a root, through the root at rows the
+    /// host gives, and at rows the code names.
+    fn rows_forms(rows: u16) -> [HostShader; 3] {
+        use crate::emit::shader::{NAMED_CONSTANTS_TEST, ROOT_TABLES_TEST};
+        [(false, false), (true, false), (true, true)].map(|(root, named)| {
+            ROOT_TABLES_TEST.set(Some(root));
+            NAMED_CONSTANTS_TEST.set(Some(named));
+            let shader = rows_cs(rows);
+            (ROOT_TABLES_TEST.set(None), NAMED_CONSTANTS_TEST.set(None));
+            shader
+        })
+    }
+
+    /// A compute program of many constant rows names them, with the switch on, and asks the host for
+    /// no row they begin at; one of fewer, or with the switch off, asks.
+    #[test]
+    fn a_program_of_many_constant_rows_names_them() {
+        use crate::emit::shader::NAMED_ROWS_LEAST;
+        let asks = |s: &HostShader| s.user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_CONSTANT_ROWS));
+        let of = |s: &HostShader| (s.root_constants.iter().map(|c| c.named).collect::<Vec<_>>(), asks(s));
+        let most = NAMED_ROWS_LEAST as u16;
+        let [plain, given, named] = rows_forms(most);
+        assert_eq!((of(&plain), of(&given), of(&named)), ((vec![], false), (vec![false], true), (vec![true], false)));
+        assert_eq!(named.root_constants[0].end, ROW_READ * u32::from(most - 1) + 4);
+        let [_, _, few] = rows_forms(most - 1);
+        assert_eq!(of(&few), (vec![false], true), "fewer rows");
+    }
+
+    /// The three forms of [`rows_forms`] store the same dwords, the memory's own, on the hardware and
+    /// on WARP, for constants that begin on 256 bytes and between.
+    #[test]
+    fn constants_are_the_same_at_rows_the_code_names() {
+        let heap = super::super::CONSTANTS_IN_HEAP;
+        let forms = rows_forms(64);
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            for (entry, byte) in [(heap, 0u32), (heap | 1, 16), (heap | 0x7FF, 0x7FF0), (heap | 0x1234, 0x1_2340), (PAIR, 512)] {
+                let want: Vec<u32> = (0..64).map(|k| constant_at((byte + ROW_READ * k) / 4)).collect();
+                for (form, what) in forms.iter().zip(["no root", "rows given", "rows named"]) {
+                    let got = run_constants_n(&host, form, entry, [0, 0], 64).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                    assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
     }
 
     /// Fixed reads of a table's constants at every place in a row (bytes 4, 8 and 12 modulo 16),
