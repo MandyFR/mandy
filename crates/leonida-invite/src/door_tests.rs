@@ -1,0 +1,720 @@
+//! Doors that talk to each other with no network: what is said goes from one to another, and the
+//! tests lose some of it, say it again or say something else.
+
+use std::net::Ipv4Addr;
+
+use super::*;
+
+const HOST: u32 = 10;
+const ANA: u32 = 20;
+const BOB: u32 = 30;
+const EVE: u32 = 66;
+const CODE: &[u8] = b"K7M9P2";
+
+fn secret() -> Secret {
+    Secret::parse("4HTQ-XB7P").unwrap()
+}
+
+fn wrong() -> Secret {
+    Secret::parse("4HTQ-XB7Q").unwrap()
+}
+
+/// Where the player `id` is.
+fn addr(id: u32) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::new(198, 51, 100, id as u8), 7788))
+}
+
+struct Pc {
+    id: u32,
+    at: SocketAddr,
+    door: Door,
+}
+
+/// What was said: by whom, to whom, how.
+type Said = (u32, u32, Way, Vec<u8>);
+
+struct Net {
+    now_ms: u64,
+    pcs: Vec<Pc>,
+    said: Vec<Said>,
+    /// What is lost on the way.
+    lose: Box<dyn FnMut(&Said) -> bool>,
+}
+
+impl Net {
+    fn direct() -> Self {
+        let door = Door::host(secret(), &[], HOST).unwrap();
+        Self::of(Pc {
+            id: HOST,
+            at: addr(HOST),
+            door,
+        })
+    }
+
+    fn room() -> Self {
+        let door = Door::host(secret(), CODE, HOST).unwrap();
+        Self::of(Pc {
+            id: HOST,
+            at: addr(HOST),
+            door,
+        })
+    }
+
+    fn of(host: Pc) -> Self {
+        Self {
+            now_ms: 1_000_000,
+            pcs: vec![host],
+            said: vec![],
+            lose: Box::new(|_| false),
+        }
+    }
+
+    /// A guest of a direct session, who knows the host's address.
+    fn calls(&mut self, id: u32, secret: Secret) {
+        let host = Way::Straight(addr(HOST));
+        let door = Door::guest(secret, &[], id, host, 0).unwrap();
+        self.pcs.push(Pc {
+            id,
+            at: addr(id),
+            door,
+        });
+    }
+
+    /// Somebody comes into the room: the relay tells everybody.
+    fn enters(&mut self, id: u32, secret: Secret) {
+        let host = self
+            .pcs
+            .iter()
+            .find(|p| p.door.hosts)
+            .map_or(HOST, |p| p.id);
+        let mut door = Door::guest(secret, CODE, id, Way::Relay(host), host).unwrap();
+        for p in &mut self.pcs {
+            p.door.introduced(id, Some(addr(id).ip()), self.now_ms);
+            door.introduced(p.id, Some(p.at.ip()), self.now_ms);
+        }
+        self.pcs.push(Pc {
+            id,
+            at: addr(id),
+            door,
+        });
+    }
+
+    fn door(&mut self, id: u32) -> &mut Door {
+        &mut self.pcs.iter_mut().find(|p| p.id == id).unwrap().door
+    }
+
+    /// `ms` go by, an update every 16 ms.
+    fn run(&mut self, ms: u64) {
+        let until = self.now_ms + ms;
+        while self.now_ms < until {
+            // The slow derivation is done in real time.
+            let from = std::time::Instant::now();
+            while self.pcs.iter().any(|p| p.door.work.is_some()) && from.elapsed().as_secs() < 20 {
+                for p in &mut self.pcs {
+                    p.door.step(self.now_ms);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.now_ms += 16;
+            for p in &mut self.pcs {
+                p.door.step(self.now_ms);
+            }
+            self.carry();
+        }
+    }
+
+    /// Everything said reaches who it is for.
+    fn carry(&mut self) {
+        let mut out = Vec::new();
+        for p in &mut self.pcs {
+            out.extend(
+                p.door
+                    .take_out()
+                    .into_iter()
+                    .map(|(way, b)| (p.id, p.at, way, b)),
+            );
+        }
+        for (from, at, way, bytes) in out {
+            let there = |p: &&mut Pc| match way {
+                Way::Straight(to) => p.at == to,
+                Way::Relay(to) => p.id == to,
+            };
+            let Some(to) = self.pcs.iter_mut().find(there) else {
+                continue;
+            };
+            let said = (from, to.id, way, bytes);
+            if !(self.lose)(&said) {
+                let from = match way {
+                    Way::Straight(_) => Way::Straight(at),
+                    Way::Relay(_) => Way::Relay(from),
+                };
+                to.door.hear(from, true, &said.3, self.now_ms);
+            }
+            self.said.push(said);
+        }
+    }
+
+    /// `bytes` reach the host as if they came from there, and what it answers to that.
+    fn host_hears(&mut self, from: Way, bytes: &[u8]) -> Vec<Packet> {
+        let now = self.now_ms;
+        let door = self.door(HOST);
+        let before = door.take_out();
+        door.hear(from, true, bytes, now);
+        let answers = door.take_out();
+        door.out = before;
+        answers
+            .iter()
+            .filter_map(|(_, b)| Packet::decode(b))
+            .collect()
+    }
+}
+
+fn whats(bytes: &[u8]) -> u8 {
+    bytes[8]
+}
+
+#[test]
+fn a_guest_with_the_invitation_is_in_and_the_secret_is_never_said() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    assert!(net.door(ANA).is_in());
+    assert_eq!(net.door(HOST).at(addr(ANA)), Some(ANA));
+    assert_eq!(net.door(ANA).at(addr(HOST)), Some(HOST));
+    let news = net.door(HOST).take_news();
+    assert_eq!(
+        news,
+        [News::In {
+            id: ANA,
+            way: Way::Straight(addr(ANA)),
+            new: true
+        }]
+    );
+    let room = *net
+        .door(ANA)
+        .room
+        .as_ref()
+        .unwrap()
+        .prove(1, 2, &[0; COOKIE])
+        .first_chunk::<8>()
+        .unwrap();
+    assert_eq!(
+        room,
+        net.door(HOST)
+            .room
+            .as_ref()
+            .unwrap()
+            .prove(1, 2, &[0; COOKIE])[..8]
+    );
+    for (.., bytes) in &net.said {
+        let plain = |s: &[u8]| bytes.to_ascii_uppercase().windows(s.len()).any(|w| w == s);
+        assert!(!plain(b"4HTQ") && !plain(b"XB7P"));
+    }
+    // Five packets when nothing is lost, and the knock's question before the slow derivation.
+    assert!(net.said.len() < 16, "{}", net.said.len());
+}
+
+#[test]
+fn a_guest_with_another_secret_is_refused_and_stays_out() {
+    let mut net = Net::direct();
+    net.calls(EVE, wrong());
+    net.run(2_000);
+    assert!(!net.door(EVE).is_in() && net.door(HOST).at(addr(EVE)).is_none());
+    assert_eq!(net.door(EVE).take_news()[0], News::Refused(Why::Wrong));
+    assert!(net.door(HOST).take_news().is_empty() && net.door(HOST).members().count() == 0);
+}
+
+/// They answer the question, from their own address, as anybody can: it was all it took.
+#[test]
+fn a_stranger_who_answers_the_question_is_not_in() {
+    let mut net = Net::direct();
+    let way = Way::Straight(addr(EVE));
+    let now = net.now_ms;
+    net.door(HOST).stranger(way, EVE, now);
+    let (_, ask) = net.door(HOST).take_out().remove(0);
+    let Some(Packet {
+        say: Say::Ask { cookie, .. },
+        ..
+    }) = Packet::decode(&ask)
+    else {
+        panic!("not a question");
+    };
+    let say = |say| {
+        Packet {
+            from: EVE,
+            to: HOST,
+            say,
+        }
+        .encode()
+    };
+    for proof in [[0; PROOF], cookie] {
+        assert!(
+            net.host_hears(way, &say(Say::Here { cookie, proof }))
+                .is_empty()
+        );
+    }
+    // An exchange of their own, with a proof of nothing.
+    let half = Half::new().unwrap();
+    let share = half.share;
+    let answer = net.host_hears(way, &say(Say::Open { cookie, share }));
+    assert!(matches!(
+        answer[..],
+        [Packet {
+            say: Say::Reply { .. },
+            ..
+        }]
+    ));
+    let proof = say(Say::Proof {
+        echo: echo(&share),
+        proof: [7; PROOF],
+    });
+    let refusal = net.host_hears(way, &proof);
+    assert!(matches!(
+        refusal[..],
+        [Packet {
+            say: Say::Refuse { why: 2, .. },
+            ..
+        }]
+    ));
+    // One look at one proof: the exchange is over.
+    assert!(net.host_hears(way, &proof).is_empty());
+    assert!(net.door(HOST).members().count() == 0 && net.door(HOST).take_news().is_empty());
+}
+
+#[test]
+fn what_was_said_once_is_worth_nothing_said_again_or_elsewhere() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    let caught: Vec<Vec<u8>> = net
+        .said
+        .iter()
+        .filter(|s| s.1 == HOST)
+        .map(|s| s.3.clone())
+        .collect();
+    assert!(
+        caught.iter().any(|b| whats(b) == 4),
+        "a proof is among them"
+    );
+    net.pcs.truncate(1);
+    // From another address, at once; and from hers too, once she is gone.
+    for (way, later) in [
+        (Way::Straight(addr(EVE)), 0),
+        (Way::Straight(SocketAddr::new(addr(ANA).ip(), 1)), 0),
+        (Way::Straight(addr(ANA)), 11_000),
+        (Way::Straight(addr(ANA)), 60_000),
+    ] {
+        net.now_ms += later;
+        net.door(HOST).gone(ANA);
+        net.run(32);
+        net.door(HOST).take_news();
+        for bytes in caught.iter().chain(&caught) {
+            net.host_hears(way, bytes);
+        }
+        assert_eq!(
+            net.door(HOST).members().count(),
+            0,
+            "{way:?} after {later} ms"
+        );
+        assert!(net.door(HOST).take_news().is_empty());
+    }
+}
+
+/// Every packet of the exchange is lost once, then half of them all: she is in all the same.
+#[test]
+fn what_is_lost_is_said_again() {
+    let mut lost = std::collections::BTreeSet::new();
+    let mut net = Net::direct();
+    net.lose = Box::new(move |s| lost.insert((s.0, whats(&s.3))));
+    net.calls(ANA, secret());
+    net.run(6_000);
+    assert!(net.door(ANA).is_in() && net.door(HOST).at(addr(ANA)).is_some());
+    let mut n = 1u32;
+    let mut net = Net::direct();
+    net.lose = Box::new(move |_| {
+        n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        n >> 31 == 0
+    });
+    net.calls(ANA, secret());
+    net.run(12_000);
+    assert!(net.door(ANA).is_in() && net.door(HOST).at(addr(ANA)).is_some());
+}
+
+/// A room: each one to each other one, and a stranger with the short code to nobody.
+#[test]
+fn in_a_room_everybody_shows_it_to_everybody() {
+    let mut net = Net::room();
+    net.enters(EVE, wrong());
+    net.enters(ANA, secret());
+    net.enters(BOB, secret());
+    net.run(4_000);
+    let sorted = |door: &mut Door| {
+        let mut all: Vec<u32> = door.by_relay().collect();
+        all.sort_unstable();
+        all
+    };
+    assert_eq!(sorted(net.door(HOST)), [ANA, BOB]);
+    assert_eq!(sorted(net.door(ANA)), [HOST, BOB]);
+    assert_eq!(sorted(net.door(BOB)), [HOST, ANA]);
+    assert!(sorted(net.door(EVE)).is_empty() && !net.door(EVE).is_in());
+    // Only the host was given anything to look at: a stranger in the room gets no proof to try
+    // secrets on.
+    assert!(net.said.iter().all(|s| whats(&s.3) != 4 || s.1 == HOST));
+    // The host sends her away after a while, and only her.
+    let (now, late) = (net.now_ms, net.now_ms + OVERDUE_MS);
+    assert!(net.door(HOST).overdue(now).is_empty());
+    assert_eq!(net.door(HOST).overdue(late), [EVE]);
+    assert!(net.door(HOST).overdue(late).is_empty() && net.door(ANA).overdue(late).is_empty());
+}
+
+#[test]
+fn the_new_host_lets_in_with_the_same_invitation() {
+    let mut net = Net::room();
+    net.enters(ANA, secret());
+    net.enters(BOB, secret());
+    net.run(3_000);
+    net.pcs.remove(0);
+    for id in [ANA, BOB] {
+        net.door(id).gone(HOST);
+        net.door(id).host_is(ANA);
+    }
+    net.run(500);
+    assert!(
+        net.door(ANA).knows(BOB) && net.door(BOB).knows(ANA),
+        "who was in still is"
+    );
+    assert_eq!(net.door(ANA).secret(), &secret());
+    let carol = 40;
+    net.enters(carol, secret());
+    net.enters(EVE, wrong());
+    net.run(3_000);
+    assert!(net.door(carol).knows(ANA) && net.door(carol).knows(BOB));
+    assert!(net.door(BOB).knows(carol) && !net.door(ANA).knows(EVE) && !net.door(BOB).knows(EVE));
+    assert_eq!(net.door(EVE).take_news()[0], News::Refused(Why::Wrong));
+    // A stranger whom the relay makes the host opens nothing: those who were in stay together.
+    net.pcs.remove(0);
+    for id in [BOB, carol, EVE] {
+        net.door(id).gone(ANA);
+        net.door(id).host_is(EVE);
+    }
+    net.run(3_000);
+    assert!(net.door(BOB).knows(carol) && !net.door(BOB).knows(EVE) && !net.door(carol).knows(EVE));
+}
+
+/// Left alone in the room before anybody let them in: it is theirs, and a friend finds them.
+#[test]
+fn who_is_made_the_host_before_they_were_in_opens_the_room_anew() {
+    let mut net = Net::room();
+    net.lose = Box::new(|_| true);
+    net.enters(ANA, secret());
+    net.run(500);
+    net.pcs.remove(0);
+    net.lose = Box::new(|_| false);
+    net.door(ANA).gone(HOST);
+    net.door(ANA).host_is(ANA);
+    net.run(100);
+    net.enters(BOB, secret());
+    net.run(2_000);
+    assert!(net.door(ANA).knows(BOB) && net.door(BOB).knows(ANA));
+}
+
+#[test]
+fn after_a_cut_a_player_shows_it_again_without_a_new_exchange() {
+    let mut net = Net::room();
+    net.enters(ANA, secret());
+    net.enters(BOB, secret());
+    net.run(3_000);
+    net.said.clear();
+    // Her line is cut: she and the others forget each other. Then it is back, and nobody has to
+    // speak first.
+    let now = net.now_ms;
+    for id in [HOST, BOB] {
+        net.door(id).silent(ANA, now);
+        net.door(ANA).silent(id, now);
+        assert!(!net.door(id).knows(ANA) && !net.door(ANA).knows(id));
+    }
+    net.lose = Box::new(|s| s.0 == ANA || s.1 == ANA);
+    net.run(5_000);
+    assert!(net.door(HOST).knows(BOB) && !net.door(HOST).knows(ANA));
+    net.lose = Box::new(|_| false);
+    net.run(1_100);
+    assert!(net.door(HOST).knows(ANA) && net.door(BOB).knows(ANA));
+    assert!(net.door(ANA).knows(HOST) && net.door(ANA).knows(BOB));
+    assert!(
+        net.said.iter().all(|s| matches!(whats(&s.3), 1 | 7)),
+        "a question and its answer"
+    );
+    // Her number taken by somebody else once she left: the relay says who came in.
+    net.door(HOST).gone(ANA);
+    net.pcs.retain(|p| p.id != ANA);
+    net.enters(ANA, wrong());
+    net.run(3_000);
+    assert!(!net.door(HOST).knows(ANA) && !net.door(BOB).knows(ANA));
+}
+
+/// The same with the host of a direct session: she asks at its address, it asks her in turn.
+#[test]
+fn after_a_cut_a_guest_and_a_direct_host_find_each_other_again() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    let now = net.now_ms;
+    net.door(HOST).silent(ANA, now);
+    net.door(ANA).silent(HOST, now);
+    assert!(net.door(HOST).at(addr(ANA)).is_none() && net.door(ANA).at(addr(HOST)).is_none());
+    net.said.clear();
+    net.run(2_500);
+    assert_eq!(net.door(HOST).at(addr(ANA)), Some(ANA));
+    assert_eq!(net.door(ANA).at(addr(HOST)), Some(HOST));
+    assert!(net.said.iter().all(|s| matches!(whats(&s.3), 1 | 7)));
+    // Goodbye is for good, but for what was on its way.
+    let now = net.now_ms;
+    net.door(HOST).leaves(ANA, now);
+    assert_eq!(net.door(HOST).at(addr(ANA)), Some(ANA));
+    net.pcs.truncate(1);
+    net.run(GOODBYE_MS + 50);
+    assert_eq!(net.door(HOST).members().count(), 0);
+    net.run(3_000);
+    assert!(net.door(HOST).strangers.is_empty());
+}
+
+#[test]
+fn a_new_port_is_shown_from_before_it_is_believed() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    let new = SocketAddr::new(addr(ANA).ip(), 40_001);
+    net.pcs[1].at = new;
+    assert_eq!(net.door(HOST).at(new), None);
+    // Somebody else says to be her, from the port beside: asked, and that is all.
+    let beside = SocketAddr::new(addr(ANA).ip(), 40_002);
+    let now = net.now_ms;
+    net.door(HOST).stranger(Way::Straight(beside), ANA, now);
+    net.run(100);
+    assert_eq!(net.door(HOST).at(beside), None);
+    let now = net.now_ms;
+    net.door(HOST).stranger(Way::Straight(new), ANA, now);
+    net.run(50);
+    assert_eq!(net.door(HOST).at(new), Some(ANA));
+    let news = net.door(HOST).take_news();
+    assert_eq!(
+        news.last(),
+        Some(&News::In {
+            id: ANA,
+            way: Way::Straight(new),
+            new: false
+        })
+    );
+    // The host's own port may change too.
+    let moved = SocketAddr::new(addr(HOST).ip(), 9_000);
+    net.pcs[0].at = moved;
+    let now = net.now_ms;
+    net.door(ANA).stranger(Way::Straight(moved), HOST, now);
+    net.run(50);
+    assert_eq!(net.door(ANA).at(moved), Some(HOST));
+}
+
+/// A question from where that player cannot be is not answered: what is shown there could be
+/// carried to who asked.
+#[test]
+fn a_player_answers_only_who_may_be_there() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    let ask = net.door(HOST).question(ANA, addr(ANA), 0).unwrap();
+    let now = net.now_ms;
+    let ana = net.door(ANA);
+    ana.take_out();
+    ana.hear(Way::Straight(addr(EVE)), false, &ask, now);
+    assert!(ana.take_out().is_empty());
+    ana.hear(Way::Straight(addr(HOST)), true, &ask, now);
+    assert_eq!(ana.take_out().len(), 1);
+}
+
+#[test]
+fn an_invitation_is_for_one_session() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    // The host leaves and opens another session, at the same address.
+    let again = Secret::parse("7777-7777").unwrap();
+    net.pcs[0].door = Door::host(again, &[], HOST).unwrap();
+    let now = net.now_ms;
+    net.door(HOST).stranger(Way::Straight(addr(ANA)), ANA, now);
+    net.run(100);
+    assert_eq!(
+        net.door(ANA).take_news().last(),
+        Some(&News::Refused(Why::Over))
+    );
+    assert_eq!(net.door(HOST).at(addr(ANA)), None);
+    net.pcs.truncate(1);
+    net.calls(ANA, secret());
+    net.run(2_000);
+    assert_eq!(net.door(ANA).take_news()[0], News::Refused(Why::Wrong));
+}
+
+#[test]
+fn a_friend_comes_in_while_somebody_tries_secrets() {
+    let mut net = Net::direct();
+    // They begin an exchange at every update from eight ports, with and without a proof of it.
+    let ports: Vec<Way> = (1..=8)
+        .map(|p| Way::Straight((addr(EVE).ip(), p).into()))
+        .collect();
+    let attack = |net: &mut Net, n: u32| {
+        let (mut open, mut wrong) = (0, 0);
+        for (i, way) in ports.iter().enumerate() {
+            let knock = Say::Open {
+                cookie: [0; COOKIE],
+                share: [0; SHARE],
+            };
+            let say = |say| {
+                Packet {
+                    from: EVE,
+                    to: 0,
+                    say,
+                }
+                .encode()
+            };
+            let Some(Packet {
+                say: Say::Ask { cookie, .. },
+                ..
+            }) = net.host_hears(*way, &say(knock)).pop()
+            else {
+                continue;
+            };
+            let share = Half::new().unwrap().share;
+            let answers = net.host_hears(*way, &say(Say::Open { cookie, share }));
+            if matches!(
+                answers[..],
+                [Packet {
+                    say: Say::Reply { .. },
+                    ..
+                }]
+            ) {
+                open += 1;
+                if (n as usize + i).is_multiple_of(2) {
+                    let proof = Say::Proof {
+                        echo: echo(&share),
+                        proof: [1; PROOF],
+                    };
+                    wrong += net.host_hears(*way, &say(proof)).len();
+                }
+            }
+        }
+        (open, wrong)
+    };
+    let (mut open, mut wrong) = (0, 0);
+    let mut in_after = None;
+    for n in 0..1_800 {
+        let (a, b) = attack(&mut net, n);
+        (open, wrong) = (open + a, wrong + b);
+        if n == 600 {
+            net.calls(ANA, secret());
+        }
+        net.run(16);
+        if n >= 600 && in_after.is_none() && net.door(ANA).is_in() {
+            in_after = Some((n - 600) * 16);
+        }
+    }
+    let in_after = in_after.expect("she is in");
+    assert!(in_after < 1_000, "after {in_after} ms");
+    assert!(open < 30, "{open} exchanges for them in 29 s");
+    assert!(wrong < 30 && net.door(HOST).members().collect::<Vec<_>>() == [ANA]);
+    // Who is in is not counted: she shows herself again from a new port at once.
+    let new = SocketAddr::new(addr(ANA).ip(), 40_001);
+    net.pcs[1].at = new;
+    let now = net.now_ms;
+    net.door(HOST).stranger(Way::Straight(new), ANA, now);
+    net.run(50);
+    assert_eq!(net.door(HOST).at(new), Some(ANA));
+}
+
+#[test]
+fn a_full_session_says_so_and_who_was_in_comes_back() {
+    let mut net = Net::direct();
+    net.door(HOST).lets_in(1);
+    net.calls(ANA, secret());
+    net.run(2_000);
+    net.calls(BOB, secret());
+    net.run(2_000);
+    assert_eq!(net.door(BOB).take_news()[0], News::Refused(Why::Full));
+    assert_eq!(net.door(HOST).at(addr(BOB)), None);
+    let new = SocketAddr::new(addr(ANA).ip(), 40_001);
+    net.pcs[1].at = new;
+    let now = net.now_ms;
+    net.door(HOST).stranger(Way::Straight(new), ANA, now);
+    net.run(50);
+    assert_eq!(net.door(HOST).at(new), Some(ANA));
+}
+
+/// An older engine speaks at once and answers no question: the host is told to say it in words, a
+/// few times. One that answers is not.
+#[test]
+fn an_older_player_is_told_in_words() {
+    let mut net = Net::direct();
+    let old = Way::Straight(addr(EVE));
+    let mut told = 0;
+    for _ in 0..600 {
+        let now = net.now_ms;
+        net.door(HOST).stranger(old, EVE, now);
+        net.run(33);
+        let news = net.door(HOST).take_news();
+        told += news
+            .iter()
+            .filter(|n| **n == News::Old { id: EVE, way: old })
+            .count();
+        assert!(news.len() <= 1);
+    }
+    assert!((4..=6).contains(&told), "{told} times in 20 s");
+    let mut net = Net::room();
+    net.enters(ANA, wrong());
+    for _ in 0..100 {
+        let now = net.now_ms;
+        net.door(HOST).stranger(Way::Relay(ANA), ANA, now);
+        net.run(33);
+    }
+    assert!(net.door(HOST).take_news().is_empty());
+}
+
+/// Whatever comes, nothing breaks, nothing grows and nobody is in.
+#[test]
+fn hostile_packets_change_nothing() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.run(2_000);
+    let caught: Vec<Vec<u8>> = net.said.iter().map(|s| s.3.clone()).collect();
+    net.pcs.truncate(1);
+    net.door(HOST).gone(ANA);
+    net.now_ms += 60_000;
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for n in 0..40_000u32 {
+        let mut bytes = caught[random() as usize % caught.len()].clone();
+        for _ in 0..random() % 4 {
+            let at = random() as usize % bytes.len();
+            bytes[at] = random() as u8;
+        }
+        bytes.truncate(random() as usize % (4 * bytes.len()));
+        let from = SocketAddr::from((Ipv4Addr::from(random() as u32), random() as u16));
+        let way = if n % 3 == 0 {
+            Way::Relay(random() as u32 % 90)
+        } else {
+            Way::Straight(from)
+        };
+        let now = net.now_ms + u64::from(n);
+        let door = net.door(HOST);
+        door.stranger(way, random() as u32, now);
+        door.hear(way, true, &bytes, now);
+        if n % 50 == 0 {
+            door.step(now);
+            door.take_out();
+        }
+        assert!(door.trials.len() <= TRIALS && door.strangers.len() <= STRANGERS);
+    }
+    assert_eq!(net.door(HOST).members().count(), 0);
+}
