@@ -529,8 +529,22 @@ impl RetryError {
     }
 }
 
+/// How many bytes past its declared end a record of an archive that does not
+/// decode is read again with. The title's own 64 KiB records may leave out the
+/// end of the stream's four-byte checksum. A smaller page of an archive made
+/// by a mod's tools can be declared a few bytes shorter than its stream (one
+/// of 2,400 bytes declared at 418 that needs 423), and its request failed.
+/// The stream says itself where it ends and is checked, so what is read past
+/// it does nothing.
+fn past_end(output: usize) -> u64 {
+    match output {
+        0x1_0000 => 4,
+        1..=0x10_0000 => 4096,
+        _ => 0,
+    }
+}
+
 fn finish_record(source: &mut Vec<u8>, out: &mut [u8], tail: &[u8]) -> Result<usize, RetryError> {
-    let tail = &tail[..tail.len().min(4)];
     if source.len() > MAX_RECORD_BYTES - tail.len() {
         return Err(RetryError::Other("record size outside archive retry limits"));
     }
@@ -584,18 +598,19 @@ fn retry_archive(
     decoded.resize(output.len(), 0);
     let mut trailer_read = 0;
     let result = super::inflate_zlib(&fresh, &mut decoded).or_else(|why| {
-        // #827: some 64 KiB RPF records omit the end of the four-byte
-        // Adler-32 trailer from source_size. Never read beyond EOF.
-        if output.len() != 65536 || !archive.is_some_and(|name| name.ends_with(".rpf")) {
+        // #827: a record of an archive may omit the end of its stream
+        // from source_size ([`past_end`]). Never read beyond EOF.
+        let past = past_end(output.len());
+        if past == 0 || !archive.is_some_and(|name| name.ends_with(".rpf")) {
             return Err(RetryError::Decode(why));
         }
         let at = offset.checked_add(source.len() as u64).ok_or("record offset overflow")?;
         let available = length.ok_or("archive length unknown")?.saturating_sub(at);
-        let tail = available.min(4) as usize;
+        let tail = available.min(past) as usize;
         if tail == 0 {
             return Err(RetryError::Decode(why));
         }
-        let mut extra = [0; 4];
+        let mut extra = [0; 4096];
         read_part(&mut extra[..tail], at, "trailer")?;
         trailer_read = tail;
         finish_record(&mut fresh, &mut decoded, &extra[..tail])
@@ -1076,6 +1091,49 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_small_page_declared_short_is_completed_from_what_follows_it() {
+        // 2,400 bytes that do not compress to nothing, and an archive that goes on after their stream.
+        let page: Vec<u8> = (0..2400u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut stream = vec![0; zlib_rs::compress_bound(page.len())];
+        let (stream, code) = zlib_rs::compress_slice(&mut stream, &page, Default::default());
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        let mut disk = vec![0x77; 40];
+        disk.extend_from_slice(stream);
+        disk.extend([0x5A; 9000]);
+        let declared = &stream[..stream.len() - 5];
+        let read = |archive: &str, declared: &[u8], length: usize| {
+            let mut out = vec![0xa5; page.len()];
+            let result = retry_archive(declared, &mut out, Some(archive), 40, Some(length as u64), |dest, at| {
+                dest.copy_from_slice(&disk[at as usize..at as usize + dest.len()]);
+                Ok(())
+            });
+            (result.is_ok(), out)
+        };
+        assert_eq!(read("mod.rpf", declared, disk.len()), (true, page.clone()));
+        // The stream's last bytes alone behind it, and none of them.
+        assert_eq!(read("mod.rpf", declared, 40 + stream.len()), (true, page.clone()));
+        let untouched = vec![0xa5; page.len()];
+        assert_eq!(read("mod.rpf", declared, 40 + declared.len()), (false, untouched.clone()));
+        // Another kind of file, and a stream that is damaged.
+        assert_eq!(read("mod.bin", declared, disk.len()), (false, untouched.clone()));
+        let mut damaged = declared.to_vec();
+        damaged[declared.len() / 2] ^= 0x10;
+        let mut out = vec![0xa5; page.len()];
+        let result = retry_archive(&damaged, &mut out, Some("mod.rpf"), 40, Some(disk.len() as u64), |dest, at| {
+            let at = at as usize;
+            dest.copy_from_slice(if at == 40 { &damaged[..] } else { &disk[at..at + dest.len()] });
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(out, untouched);
+    }
+
+    #[test]
+    fn what_is_read_past_a_record_follows_its_size() {
+        assert_eq!([0, 1, 2400, 0xFFFF, 0x1_0000, 0x1_0001, 0x10_0000, 0x10_0001].map(past_end), [0, 4096, 4096, 4096, 4, 4096, 4096, 0]);
+    }
+
+    #[test]
     fn short_archive_trailer_requires_checksum_and_exact_length() {
         // zlib-compressed 4096 x 'A'.
         let data = [
@@ -1086,12 +1144,9 @@ pub(super) mod tests {
             let (head, tail) = data.split_at(data.len() - missing);
             let mut out = vec![0; 4096];
             let result = finish_record(&mut head.to_vec(), &mut out, tail);
-            if missing == 5 {
-                assert!(result.is_err());
-            } else {
-                assert_eq!(result.unwrap(), 4096);
-                assert!(out.iter().all(|&b| b == b'A'));
-            }
+            // (How many bytes a caller passes is its own rule, [`past_end`].)
+            assert_eq!(result.unwrap(), 4096);
+            assert!(out.iter().all(|&b| b == b'A'));
             assert!(finish_record(&mut head.to_vec(), &mut out, &[0; 4]).is_err());
             assert!(finish_record(&mut head.to_vec(), &mut [0; 4097], tail).is_err());
         }

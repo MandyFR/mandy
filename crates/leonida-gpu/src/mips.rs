@@ -967,16 +967,17 @@ fn source_lacks(base: Option<u32>, whole: bool, behind: bool, from: u32) -> bool
 /// the whole texture and the texture shown may not hold the levels the change
 /// keeps ([`source_lacks`]). Without this each later change copies the gap
 /// on, and the texture stays incomplete, or stays the coarse one, for good.
-/// Only a 2D texture in place and not shifted; the change takes them once
-/// every piece has landed ([`note_pieces`]). Adapted from a GPL-3.0 port (see
-/// docs/credits.md).
+/// Only a 2D texture or a volume in place and not shifted; the change takes
+/// them once every piece has landed ([`note_pieces`]). Adapted from a GPL-3.0
+/// port (see docs/credits.md).
 fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    use leonida_formats::texture::Dimension::{Tex2d, Tex3d};
     let layout = shape.layout();
     let whole_read = offset == 0
         && len as u64 >= layout.size
         && r.range.kind == Kind::InPlace
         && !r.range.shifted
-        && layout.desc.dimension == leonida_formats::texture::Dimension::Tex2d;
+        && matches!(layout.desc.dimension, Tex2d | Tex3d);
     let keeps_levels = !c.found && c.new.0 < c.new.1 && c.new.1 < layout.desc.mips;
     let base = r.shown.as_ref().map(|(base, ..)| *base);
     let behind = r.changes.front().is_some_and(|front| front.id != c.id);
@@ -1019,7 +1020,11 @@ mod repair_tests {
     /// A handle of a 64x64 RGBA8 2D texture of seven levels and `slices`
     /// slices in place, that shows nothing.
     fn handle(slices: u32, kind: Kind, shifted: bool) -> Record {
-        let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 0x109, 0, 0];
+        handle_of([3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 0x109, 0, 0], kind, shifted)
+    }
+
+    /// A handle of the texture `key` describes, that shows nothing.
+    fn handle_of(key: [u32; 14], kind: Kind, shifted: bool) -> Record {
         let size = crate::texevents::handle_shape(&key, 0).expect("a console layout").layout().size;
         Record {
             range: Range { kind, texinfo: 0, class: 0, desc: key, first: 2, size, cpu_read: false, shifted, content: None },
@@ -1095,6 +1100,23 @@ mod repair_tests {
             let at = change(&mut r, 1, (1, 2));
             assert_eq!(levels(&r, at, 0, 0), (1, 2));
         }
+    }
+
+    /// A 64x64x64 RGBA8 volume of seven levels: each level is one piece.
+    #[test]
+    fn a_volume_is_repaired_like_a_2d_texture() {
+        let mut r = handle_of([4, 0, 0, 0, 64, 0, 64, (7 << 16) | 64, 28, 1, 0, 0x109, 0, 0], Kind::InPlace, false);
+        let at = change(&mut r, 1, (1, 2));
+        let shape = r.changes[at].shape.clone().expect("a console layout");
+        assert_eq!((shape.layout().desc.mips, piece_slices(&shape)), (7, 1));
+        let new = levels(&r, at, 0, 0);
+        assert_eq!(new, (1, 7));
+        assert_eq!(levels(&r, at, 0, 1), (1, 2), "a part of it");
+        let c = &mut r.changes[at];
+        note_pieces(c, new, 1, (1..6).map(|l| (l, 0)).collect());
+        assert_eq!(c.new, (1, 2));
+        note_pieces(c, new, 1, vec![(6, 0)]);
+        assert_eq!(c.new, new);
     }
 
     #[test]

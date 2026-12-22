@@ -225,6 +225,9 @@ pub fn run(
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
     crate::draw_records::install(&hash, image.base());
+    crate::child_guard::install(&hash, image.base());
+    crate::record_sets::install(&hash, image.base());
+    crate::water_order::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -267,6 +270,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::no_vignette(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::hair_sun_shadows(&hash, image.base());
     crate::hooks::gi_probe_latch(&hash, image.base());
     crate::gi_levels::install(&hash, image.base());
     if let Some(line) = leonida_shader::emit::reflect::summary() {

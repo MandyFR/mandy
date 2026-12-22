@@ -6,6 +6,7 @@
 mod advisor;
 mod agility;
 mod census;
+mod child_guard;
 mod copyback;
 mod draw_records;
 mod fgtools;
@@ -34,6 +35,7 @@ mod pieces;
 #[cfg(windows)]
 mod recipes;
 mod recommend;
+mod record_sets;
 mod run;
 mod shader;
 mod subrender;
@@ -42,6 +44,7 @@ mod translate;
 mod virage;
 #[cfg(windows)]
 mod warm;
+mod water_order;
 mod ziplogs;
 
 use std::path::PathBuf;
