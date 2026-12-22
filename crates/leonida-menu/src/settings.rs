@@ -14,7 +14,8 @@ use crate::i18n::{Lang, tr_in};
 use crate::style::{Canvas, Rect, Rgba, Type, baseline, fit, mix, wrap_at_most};
 
 /// Leonida: the F1 menu's colours, the launcher's own values (`tokens.css`); its whites with an alpha are kept so, laid
-/// over the panel as the launcher lays them. What F3 shows takes them too ([`crate::hud`]).
+/// over the panel as the launcher lays them. What F3 shows takes them too ([`crate::hud`]), and so does the trainer
+/// menu ([`crate::paint`]).
 pub mod ink {
     use crate::style::Rgba;
     /// The window's ground (`--surface-menu`), at the menu's default opacity.
@@ -589,33 +590,35 @@ fn entry_height(entry: &Entry, f: &Fonts, s: f32, width: f32) -> f32 {
 }
 
 /// A chevron centred on (`x`, `y`), as the launcher's lists have one: pointing right, or left.
-fn chevron(c: &mut Canvas, s: f32, x: f32, y: f32, right: bool, ink: Rgba) {
+pub(crate) fn chevron(c: &mut Canvas, s: f32, x: f32, y: f32, right: bool, ink: Rgba) {
     let (d, h) = (if right { 2.2 * s } else { -2.2 * s }, 4.4 * s);
     c.polyline(&[(x - d, y - h), (x + d, y), (x - d, y + h)], (1.6 * s).max(1.1), ink);
 }
 
-/// A key with `text` on it, from `x` in a band from `top`; where it ends.
-fn keycap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str, round: bool) -> f32 {
-    let h = size::KEY * s;
-    let w = keycap_width(f, s, text);
-    let b = Rect::new(x, top, w, h);
-    let r = if round { h / 2.0 } else { size::R_BUTTON * s };
+/// A key with nothing on it, `wide` from (`x`, `top`); its box.
+pub(crate) fn blank_key(c: &mut Canvas, s: f32, (x, top): (f32, f32), wide: f32, round: bool) -> Rect {
+    let b = Rect::new(x, top, wide, size::KEY * s);
+    let r = if round { b.h() / 2.0 } else { size::R_BUTTON * s };
     c.round_rect(b, r, ink::FIELD);
     c.outline(b, r, 1.0, ink::LINE);
-    c.text(f.key, x + (w - f.key.measure(text) as f32) / 2.0, baseline(f.key, top, h), text, ink::TEXT);
-    x + w
+    b
 }
 
-fn keycap_width(f: &Fonts, s: f32, text: &str) -> f32 {
-    (f.key.measure(text) as f32 + 12.0 * s).max(size::KEY * s)
+/// A key with `text` on it, from `x` in a band from `top`; where it ends.
+pub(crate) fn keycap(c: &mut Canvas, key: &Atlas, s: f32, x: f32, top: f32, text: &str, round: bool) -> f32 {
+    let b = blank_key(c, s, (x, top), keycap_width(key, s, text), round);
+    c.text(key, x + (b.w() - key.measure(text) as f32) / 2.0, baseline(key, top, b.h()), text, ink::TEXT);
+    b.x1
+}
+
+pub(crate) fn keycap_width(key: &Atlas, s: f32, text: &str) -> f32 {
+    (key.measure(text) as f32 + 12.0 * s).max(size::KEY * s)
 }
 
 /// The pad's d-pad: a cross on a key.
 fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32) {
     let h = size::KEY * s;
-    let b = Rect::new(x, top, h, h);
-    c.round_rect(b, size::R_BUTTON * s, ink::FIELD);
-    c.outline(b, size::R_BUTTON * s, 1.0, ink::LINE);
+    blank_key(c, s, (x, top), h, false);
     let (cx, cy) = (x + h / 2.0, top + h / 2.0);
     let (arm, half) = (h * 0.32, (h * 0.11).max(1.0));
     c.round_rect(Rect { x0: cx - arm, y0: cy - half, x1: cx + arm, y1: cy + half }, half, ink::TEXT);
@@ -632,7 +635,7 @@ enum Hint<'a> {
 
 fn hint_width(f: &Fonts, s: f32, part: &Hint) -> f32 {
     match part {
-        Hint::Key(t) | Hint::Pad(t) => keycap_width(f, s, t) + 4.0 * s,
+        Hint::Key(t) | Hint::Pad(t) => keycap_width(f.key, s, t) + 4.0 * s,
         Hint::Dpad => size::KEY * s + 4.0 * s,
         Hint::Label(t) => f.hint.measure(t) as f32 + 20.0 * s,
     }
@@ -662,10 +665,10 @@ fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, (top, h): (f32, f32), de
         for part in group {
             match part {
                 Hint::Key(t) => {
-                    keycap(c, f, s, x, key_top, t, false);
+                    keycap(c, f.key, s, x, key_top, t, false);
                 }
                 Hint::Pad(t) => {
-                    keycap(c, f, s, x, key_top, t, true);
+                    keycap(c, f.key, s, x, key_top, t, true);
                 }
                 Hint::Dpad => dpad(c, s, x, key_top),
                 Hint::Label(t) => {
@@ -722,7 +725,7 @@ fn button(
     }
     let mut x = b.x0 + left_pad;
     if let Some((k, round)) = key {
-        x = keycap(c, f, s, x, top + (h - size::KEY * s) / 2.0, k, round) + 8.0 * s;
+        x = keycap(c, f.key, s, x, top + (h - size::KEY * s) / 2.0, k, round) + 8.0 * s;
     }
     c.text(f.hint_on, x, baseline(f.hint_on, b.y0, h), text, ink);
     b
@@ -730,7 +733,7 @@ fn button(
 
 fn button_width(f: &Fonts, s: f32, key: Option<&str>, text: &str) -> f32 {
     let pad = size::BUTTON_PAD * s;
-    let before = key.map_or(pad, |k| 3.0 * s + keycap_width(f, s, k) + 8.0 * s);
+    let before = key.map_or(pad, |k| 3.0 * s + keycap_width(f.key, s, k) + 8.0 * s);
     before + f.hint_on.measure(text) as f32 + pad
 }
 
@@ -772,12 +775,12 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     let brand = crate::mark::paint_logo(&mut c, left, (header - logo_h) / 2.0, logo_h);
     let close_key = if pad_keys { "B" } else { "Esc" };
     let words = view.way_out.as_deref().unwrap_or_else(|| f.tr("Close"));
-    let cap = keycap_width(&f, s, close_key);
+    let cap = keycap_width(f.key, s, close_key);
     let wide = cap + 8.0 * s + f.hint.measure(words) as f32;
     let close = Rect::new(right - wide, (header - KEY * s) / 2.0, wide, KEY * s);
     let ink = if view.hover == Some(Spot::Close) { ink::TEXT } else { ink::MUTED };
     c.text(f.hint, close.x0, baseline(f.hint, close.y0, close.h()), words, ink);
-    keycap(&mut c, &f, s, right - cap, close.y0, close_key, pad_keys);
+    keycap(&mut c, f.key, s, right - cap, close.y0, close_key, pad_keys);
     layout.close = Some(close);
     paint_tabs(&mut c, &f, s, view, (brand + 26.0 * s, close.x0 - 20.0 * s), header, &mut layout);
 
@@ -1292,17 +1295,24 @@ fn paint_setting(
     }
 }
 
-/// The launcher's switch (`Switch.svelte`); where it starts. A click takes the other state.
-fn paint_switch(c: &mut Canvas, s: f32, at: At, setting: &Setting, layout: &mut Layout) -> f32 {
+/// The launcher's switch (`Switch.svelte`) ending at `right` with its middle at `mid`, faded where it cannot be used; its
+/// box.
+pub(crate) fn switch(c: &mut Canvas, s: f32, (right, mid): (f32, f32), on: bool, usable: bool) -> Rect {
     use size::*;
-    let on = setting.chosen == Some(1);
-    let other = usize::from(!on);
-    let b = Rect::new(at.right - SWITCH_W * s, at.mid - SWITCH_H * s / 2.0, SWITCH_W * s, SWITCH_H * s).snapped();
-    let faded = |ink: Rgba| if setting.is_disabled(other) { ink::dim(ink) } else { ink };
+    let b = Rect::new(right - SWITCH_W * s, mid - SWITCH_H * s / 2.0, SWITCH_W * s, SWITCH_H * s).snapped();
+    let faded = |ink: Rgba| if usable { ink } else { ink::dim(ink) };
     let half = b.h() / 2.0;
     c.round_rect(b, half, faded(if on { ink::CREAM } else { ink::OFF }));
     let x = if on { b.x1 - half } else { b.x0 + half };
     c.dot(x, b.y0 + half, SWITCH_KNOB * s / 2.0, faded(if on { ink::INK } else { ink::WHITE }));
+    b
+}
+
+/// A setting's switch ([`switch`]); where it starts. A click takes the other state.
+fn paint_switch(c: &mut Canvas, s: f32, at: At, setting: &Setting, layout: &mut Layout) -> f32 {
+    let on = setting.chosen == Some(1);
+    let other = usize::from(!on);
+    let b = switch(c, s, (at.right, at.mid), on, !setting.is_disabled(other));
     layout.choices.push((at.entry, other, b.inset(-6.0 * s)));
     b.x0
 }

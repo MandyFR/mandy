@@ -76,6 +76,8 @@ pub struct Shared {
     pub handlers: Vec<Handler>,
     /// What is drawn this pass.
     pub draw: Vec<Cmd>,
+    /// The points of its shapes.
+    pub points: usize,
     pub pages: Vec<PageDef>,
     pub next_page: u64,
     pub pages_dirty: bool,
@@ -174,6 +176,7 @@ impl Runtime {
             mods: Vec::new(),
             handlers: Vec::new(),
             draw: Vec::new(),
+            points: 0,
             pages: Vec::new(),
             next_page: 1,
             pages_dirty: false,

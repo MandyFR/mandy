@@ -631,11 +631,17 @@ fn tag_stub(s: &Subrender, title: Vec<u8>) -> Vec<u8> {
 /// The recording threads to run, if more than the build's: what
 /// `LEONIDA_SUBRENDER_WORKERS` asks for, else `most`; with
 /// `LEONIDA_SUBRENDER_BY_CORES` on, no more than [`by_cores`] gives for the
-/// processors the title's threads run on. Says the choice in one line.
+/// processors the title's threads run on. Unset, that is on where they are few
+/// and of one kind (`placement::few_like_cores`). Says the choice in one line.
 fn asked(most: usize) -> Option<usize> {
     let text = std::env::var("LEONIDA_SUBRENDER_WORKERS").ok();
     let wanted = wanted(text.as_deref(), most);
-    let on = leonida_core::switch::on("LEONIDA_SUBRENDER_BY_CORES");
+    let said = std::env::var("LEONIDA_SUBRENDER_BY_CORES").is_ok_and(|v| !v.trim().is_empty());
+    let on = if said {
+        leonida_core::switch::on("LEONIDA_SUBRENDER_BY_CORES")
+    } else {
+        leonida_hle::modules::placement::few_like_cores()
+    };
     let logical = leonida_hle::modules::placement::effective_frame_threads();
     let chosen = capped(wanted, on.then_some(logical), most);
     // An Intel hybrid processor: no more than its performance cores give room for.
@@ -674,7 +680,7 @@ fn wanted(text: Option<&str>, most: usize) -> Option<usize> {
 /// The source found eight recording threads beside its own list translators
 /// oversubscribe a six-core processor; this tree has no such translators, so
 /// here that is a hypothesis to A/B. Unlike the source, the cap also lowers an
-/// explicit `LEONIDA_SUBRENDER_WORKERS`, since the launcher always sets it.
+/// explicit `LEONIDA_SUBRENDER_WORKERS`: a launcher before 2.2.0 always set it.
 ///
 /// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
 fn by_cores(most: usize, logical: usize) -> Option<usize> {

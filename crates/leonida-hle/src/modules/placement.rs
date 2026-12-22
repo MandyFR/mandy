@@ -406,7 +406,7 @@ pub fn effective_frame_threads() -> usize {
 /// logical ones or fewer, with cores of one class. More processors leave the sound's threads room, and a hybrid
 /// processor has slower cores that take the background work. Read once; false where the host does not describe its
 /// cores.
-pub(crate) fn few_like_cores() -> bool {
+pub fn few_like_cores() -> bool {
     static FEW: OnceLock<bool> = OnceLock::new();
     *FEW.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(0, |n| n.get());

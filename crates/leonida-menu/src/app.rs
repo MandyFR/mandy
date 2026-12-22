@@ -182,9 +182,6 @@ pub struct Frame {
     /// Changes whenever the picture does.
     pub version: u64,
     pub layers: Arc<Layers>,
-    /// Where its top-left corner goes on the picture, for an overlay that
-    /// has its own place (the Lua mods'); `None`: the menu's corner.
-    pub origin: Option<(i32, i32)>,
 }
 
 /// The height of the picture presented: the menu is painted for it. Told
@@ -208,7 +205,6 @@ pub fn frame(height: u32) -> Option<Frame> {
     Some(Frame {
         version: painted.0,
         layers,
-        origin: None,
     })
 }
 
@@ -312,6 +308,7 @@ impl App {
         let hints = crate::paint::HINTS.map(crate::i18n_trainer::tr);
         let mut texts = vec![view.caption.as_str(), view.footer.as_str()];
         texts.extend(view.query.as_deref());
+        texts.extend(view.path.iter().map(String::as_str));
         texts.extend(hints.iter().map(String::as_str));
         for row in &view.rows {
             texts.push(&row.label);
@@ -327,12 +324,13 @@ impl App {
     }
 }
 
-/// The trainer's fonts: the system's, smoothed as the F1 menu's are; else the dot font.
+/// The trainer's fonts: the F1 menu's, the built-in face with the system's for what it lacks (elsewhere the dot font's).
 fn menu_fonts() -> Box<dyn FontSource + Send> {
     #[cfg(windows)]
-    return Box::new(crate::gdi::GdiSmooth);
+    let system = crate::gdi::GdiSmooth;
     #[cfg(not(windows))]
-    Box::new(crate::font::Dots)
+    let system = crate::font::Dots;
+    Box::new(crate::embedded::Embedded::new(system))
 }
 
 /// The system's fonts where there are, else the dot font.

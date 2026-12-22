@@ -139,6 +139,13 @@ const BLOCK: u32 = 256;
 /// the submitting thread looks.
 const IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
+/// The part of the tables' pages one sweep looks at: a quarter.
+const SWEEP_PARTS: usize = 4;
+/// Frames after the title placed its alias pool anew in which each frame's
+/// sweep looks at the whole tables ([`Pace`]): the three the title may have
+/// recorded ahead, [`IDLE_FRAMES`] for the views nothing ends but their
+/// disuse, and as many again for objects it releases later.
+const RESET_FRAMES: u64 = 12;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2333,7 +2340,52 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
+/// When [`sweep`] looks at the tables, and at how much of them.
+///
+/// A view whose resource the title released answers no more at once
+/// ([`forgot`]), but holds the host resource until a sweep comes to its
+/// entry: a quarter of the pages every [`SWEEP_FRAMES`] frames, so 16 frames
+/// for all. That is half a second in play. At a change of the render size
+/// (the title's frame reset, which places its alias pool anew) every target
+/// of the old size waits for it, and one view left holds the whole heap of
+/// the pool (`crate::poolheap`): 940 and 1,117 MB of two past sizes stayed
+/// beside the new pool's 1,451 on an RTX 4070 Laptop 8 GB, the card 3.8 GB
+/// over its budget, where a frame took 4.5 s and 16 of them over a minute.
+/// So for [`RESET_FRAMES`] frames from a new placement, every frame's sweep
+/// looks at all of it (`LEONIDA_RESIZE_LET_GO`). What a sweep lets go of, and
+/// what still waits for the lists that may name it ([`retire`]), is the same.
+struct Pace {
+    /// The frame of the last sweep.
+    swept: u64,
+    /// The title's placements of its alias pool at the last look.
+    placements: u64,
+    /// The sweeps before this frame look at the whole tables.
+    until: u64,
+}
+
+impl Pace {
+    const NEW: Pace = Pace { swept: 0, placements: 0, until: 0 };
+
+    /// In `frame`, the title having placed its alias pool `placements` times
+    /// (0: not to be looked at): `None` if no sweep is due, else whether it
+    /// looks at the whole tables. The start's placement ends no view.
+    fn due(&mut self, frame: u64, placements: u64) -> Option<bool> {
+        let anew = placements > 1 && placements != self.placements;
+        self.placements = placements;
+        if anew {
+            self.until = frame.saturating_add(RESET_FRAMES);
+        }
+        let whole = frame < self.until;
+        let every = if whole { 1 } else { SWEEP_FRAMES };
+        if !anew && frame < self.swept.saturating_add(every) {
+            return None;
+        }
+        self.swept = frame;
+        Some(whole)
+    }
+}
+
+/// Sweeps up to `ceil(allocated / parts)` allocated pages of `table` starting at
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` outside `e.kept` locks while synchronizing
 /// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
@@ -2342,6 +2394,7 @@ fn sweep_table_incremental(
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
     let_go: N,
     cursor: &AtomicUsize,
+    parts: usize,
     now: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
@@ -2349,7 +2402,7 @@ fn sweep_table_incremental(
     if alloc_count == 0 {
         return 0;
     }
-    let budget = alloc_count.div_ceil(4);
+    let budget = alloc_count.div_ceil(parts);
     let start = cursor.load(Relaxed) % PAGES;
     let mut swept = 0usize;
     let mut next_cursor = start;
@@ -2397,26 +2450,34 @@ fn sweep_table_incremental(
     swept
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
+/// Every [`SWEEP_FRAMES`] frames, and at every frame after a change of the
+/// render size ([`Pace`]): lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
-    static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static PACE: Mutex<Pace> = Mutex::new(Pace::NEW);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
-    let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
-        return;
-    }
+    let placements = if crate::perf_flags::resize_let_go() { crate::regions::pool_placements() } else { 0 };
+    let Some(whole) = PACE.lock().unwrap_or_else(|e| e.into_inner()).due(frame, placements) else { return };
+    let parts = if whole { 1 } else { SWEEP_PARTS };
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental(table, ranged, let_go, cursor, parts, now, &mut retired);
+    }
+    if whole && !retired.is_empty() {
+        tracing::info!(
+            views = retired.len(),
+            frame,
+            "staged views: let go in one look at the whole tables, the title having placed its alias pool anew \
+             (LEONIDA_RESIZE_LET_GO)"
+        );
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -3133,7 +3194,7 @@ mod tests {
 
         // Empty table returns 0 and leaves cursor unchanged.
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired), 0);
         assert!(retired.is_empty());
 
         // Sparse non-contiguous pages including the last page (`PAGES - 1`):
@@ -3149,7 +3210,7 @@ mod tests {
         let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
         for (step, expected) in expected_batches.iter().enumerate() {
             retired.clear();
-            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired);
             assert_eq!(swept, 2, "step {step} swept wrong page count");
             assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
             for &p in expected {
@@ -3165,9 +3226,70 @@ mod tests {
         put_entry(&table, &ranged, 0, 10, 2, None);
         put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
         retired.clear();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired), 2);
         assert_eq!(retired.len(), 2);
         assert_eq!(cursor.load(Relaxed), 4);
+    }
+
+    /// The frames of `frames` in which a sweep is due, with whether it looks at the whole tables; the alias pool
+    /// placed anew at the frames of `resets`, after that frame's first submission.
+    fn sweeps(frames: std::ops::Range<u64>, resets: &[u64], on: bool) -> Vec<(u64, bool)> {
+        let mut pace = Pace::NEW;
+        let mut placed = 1;
+        let mut out = Vec::new();
+        for frame in frames {
+            for submission in 0..3 {
+                if submission == 1 && resets.contains(&frame) {
+                    placed += 1;
+                }
+                out.extend(pace.due(frame, if on { placed } else { 0 }).map(|whole| (frame, whole)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_new_placement_is_swept_whole_at_every_frame_for_a_while() {
+        // In play, and at the start's own placement: a part every fourth frame.
+        assert_eq!(sweeps(100..110, &[], true), [(100, false), (104, false), (108, false)]);
+        // At the next submission after the reset, whatever was swept in that frame, then once a frame.
+        let after = sweeps(100..100 + RESET_FRAMES + 4, &[100], true);
+        assert_eq!(after[..3], [(100, false), (100, true), (101, true)]);
+        assert_eq!(after.iter().filter(|s| s.1).count() as u64, RESET_FRAMES);
+        assert_eq!(after.last(), Some(&(100 + RESET_FRAMES + 3, false)));
+        // Another reset within the while starts it again.
+        let twice = sweeps(100..130, &[100, 102], true);
+        assert_eq!(twice.iter().filter(|s| s.1).map(|s| s.0).max(), Some(102 + RESET_FRAMES - 1));
+        // Switched off: as in play.
+        assert_eq!(sweeps(100..110, &[100, 102], false), sweeps(100..110, &[], true));
+    }
+
+    #[test]
+    fn a_whole_sweep_ends_every_released_view_and_leaves_what_is_in_use() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(5);
+        let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
+        for &p in &pages {
+            init_page(&table, p);
+            // One the title released this frame ([`forgot`]) and one a list used this frame.
+            for i in 0..2 {
+                put_entry(&table, &ranged, (p * PAGE + i) as u32, 100, 1, None);
+            }
+            table.made((p * PAGE) as u32).unwrap().key.store(0, Release);
+        }
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 1, 101, &mut retired), pages.len());
+        assert_eq!(retired.len(), pages.len());
+        for &p in &pages {
+            assert!(table.made((p * PAGE) as u32).unwrap().kept.lock().unwrap().is_none(), "page {p} not swept");
+            assert!(table.made((p * PAGE + 1) as u32).unwrap().kept.lock().unwrap().is_some(), "page {p}: in use");
+        }
+        // They wait for the lists live at the sweep all the same.
+        let mut order = Order { serial: 5, live: BTreeSet::from([5]), ended: VecDeque::new() };
+        assert!(order.retire_batch(retired).is_empty());
+        order.live.remove(&5);
+        assert_eq!(order.ready().len(), pages.len());
     }
 
     #[test]
@@ -3189,8 +3311,8 @@ mod tests {
         // do NOT attempt to acquire `ranged.lock()`.
         let _ranged_guard = ranged_a.lock().unwrap();
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
-        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, SWEEP_PARTS, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, SWEEP_PARTS, 100, &mut retired), 1);
         drop(_ranged_guard);
 
         assert_eq!(retired.len(), 40);
@@ -3312,7 +3434,8 @@ mod tests {
             }
             let t0 = Instant::now();
             retired.clear();
-            let swept_pages = sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept_pages =
+                sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired);
             let retired_n = retired.len();
             if !retired.is_empty() {
                 let ready = new_order.lock().unwrap().retire_batch(retired.drain(..));

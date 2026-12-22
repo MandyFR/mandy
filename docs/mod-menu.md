@@ -58,10 +58,14 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 
 ## What it does
 
+- It looks as the F1 menu does: its letters, colours, switches and keys (`crates/leonida-menu/src/settings.rs`), the
+  logo at the head, the way to the page over its title (`Trainer › Vehicles`), the selected line in full white on a
+  lighter box with a pink edge, the keys at the foot and the line's help in a card under them
+  (`crates/leonida-menu/src/paint.rs`; `cargo run -p leonida-menu --example preview` shows it without the game).
 - Player, Appearance, NPCs, Vehicles, Weapons, Teleport, World, Weather (33 types by name, any other by its
   number), Time, Misc (radio, camera shake, colour filters), Favourites, Search (every item of the menu by its
   name, in English or in the language shown), Settings (the menu's size) and, while Lua mods run
-  (`mods/`), Mods with the pages they add (Autopilot and Speedometer, Mandy's own, are in Vehicles). The 33 weather names are those of the title's 167 types whose hashes
+  (`mods/`), Mods with the pages they add (Autopilot and Speedometer, Mandy's own, are in Vehicles; the speedometer has ten styles and a size from 60 to 160 %). The 33 weather names are those of the title's 167 types whose hashes
   match a name of ScriptHook VI's lists; "(ambient)" marks its `am_` variants.
 - The menu speaks the language chosen in the launcher or the F1 menu, and changes with it while the game runs: the
   texts are in `crates/leonida-menu/src/i18n_trainer/table.rs`, by their English wording. A text or a language that

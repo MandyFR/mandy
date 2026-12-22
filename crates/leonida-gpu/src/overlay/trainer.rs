@@ -37,13 +37,13 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// For each present of an output `height` lines high: starts the menu's
+/// For each present of an output `width` by `height`: starts the menu's
 /// thread the first time the settings' `trainer` option is on (one load
 /// while it is off), and shows, moves or hides its picture. What the Lua
 /// mods draw is shown whether the trainer is on or not ([`mods`]).
-pub(crate) fn present(height: u32) {
+pub(crate) fn present(width: u32, height: u32) {
     leonida_menu::start();
-    mods();
+    mods(width);
     let Some(frame) = leonida_menu::frame(height) else {
         if SHOWN.swap(0, Ordering::Relaxed) != 0 {
             let mut s = state();
@@ -73,34 +73,24 @@ static MODS_SHOWN: AtomicU64 = AtomicU64::new(0);
 /// For each present: shows what the Lua mods draw (`leonida_menu::overlay`)
 /// at the place their drawing says, when it changed, or hides it when they
 /// draw nothing. While no mod draws, one load ([`leonida_menu::work`]).
-fn mods() {
+fn mods(width: u32) {
     let frame = (leonida_menu::work() & leonida_menu::LUA_DRAW != 0)
         .then(leonida_menu::overlay::frame)
         .flatten();
-    let Some(frame) = frame else {
+    let Some((version, painted)) = frame else {
         // One read while no mod draws; the swap only once, when what they drew goes.
         if MODS_SHOWN.load(Ordering::Relaxed) != 0 && MODS_SHOWN.swap(0, Ordering::Relaxed) != 0 {
             super::hide_mods();
         }
         return;
     };
-    if MODS_SHOWN.load(Ordering::Relaxed) == frame.version {
+    leonida_menu::overlay::set_width(width);
+    if MODS_SHOWN.load(Ordering::Relaxed) == version {
         return;
     }
-    let layers = frame.layers;
-    let (w, h) = (layers.width, layers.height);
-    if w == 0 || h == 0 || layers.pixels.len() != (2 * w * h * 4) as usize {
-        return;
-    }
-    // Marked shown once it is known good: a bad picture is looked at again, the one before kept meanwhile.
-    MODS_SHOWN.store(frame.version, Ordering::Relaxed);
-    // A drawing of the mods is small (a banner): turned straight here.
-    let pixels: Arc<Vec<[u8; 4]>> = Arc::new(straight(&layers));
-    let (x, y) = frame.origin.unwrap_or((0, 0));
-    super::show_painted_at(
-        Arc::new(move |_, _| Some((w, h, pixels.as_ref().clone()))),
-        (x.max(0) as u32, y.max(0) as u32),
-    );
+    MODS_SHOWN.store(version, Ordering::Relaxed);
+    // (Painted straight already, by the mods' own thread: a dash changes at every frame.)
+    super::show_mods(painted);
 }
 
 /// The thread that turns each new picture straight and hands it to the
