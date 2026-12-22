@@ -698,24 +698,83 @@ impl PlacedFootprint {
         Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
     }
 
-    /// For a read back through a host buffer: this footprint at offset 0
-    /// with its rows pitched as the host wants them (multiples of 256
-    /// bytes), then the bytes that buffer needs, the bytes of a row, the
-    /// rows, and the title's own pitch.
-    pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
+    /// This footprint at offset 0 with its rows pitched as the host wants
+    /// them (multiples of 256 bytes).
+    pub(crate) fn host_pitched(&self) -> Option<PlacedFootprint> {
         let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
         let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
-        let host = PlacedFootprint {
-            offset: 0,
-            row_pitch: u32::try_from(pitch).ok()?,
-            ..*self
+        Some(PlacedFootprint { offset: 0, row_pitch: u32::try_from(row.max(1).next_multiple_of(256)).ok()?, ..*self })
+    }
+
+    /// For a read back through a host buffer: `[w, h, d]` texels that land
+    /// at `[x, y, z]` of this footprint, and nothing else of it: the rest of
+    /// a row, the rows and the slices around them stay the title's. `None`
+    /// for an unknown format, for texels outside the footprint, or for a
+    /// corner inside a block. (Source: docs/credits.md.)
+    pub(crate) fn read_back(&self, [x, y, z]: [u32; 3], [w, h, d]: [u32; 3]) -> Option<ReadBack> {
+        let (element, block) = element(self.format)?;
+        let blocks = |n: u32| u64::from(n).div_ceil(block);
+        let inside = |at: u32, n: u32, all: u32| {
+            n > 0 && u64::from(at).is_multiple_of(block) && at.checked_add(n).is_some_and(|end| blocks(end) <= blocks(all))
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        if !inside(x, w, self.width) || !inside(y, h, self.height) || d == 0 || z.checked_add(d)? > self.depth {
+            return None;
+        }
+        let pitch = u64::from(self.row_pitch);
+        let slice_rows = blocks(self.height);
+        if slice_rows * u64::from(self.depth) > 1 && blocks(self.width) * element > pitch {
+            return None;
+        }
+        let (row, rows) = (blocks(w) * element, blocks(h));
+        // Whole slices follow each other at the title's pitch; parts of them
+        // are copied a slice at a time.
+        let (pieces, depth) = if d == 1 || rows == slice_rows { (1, d) } else { (d, 1) };
+        let host_pitch = row.next_multiple_of(256);
+        let rows = rows * u64::from(depth);
+        let at = (u64::from(z) * slice_rows + u64::from(y) / block) * pitch + u64::from(x) / block * element;
+        Some(ReadBack {
+            footprint: PlacedFootprint {
+                offset: 0,
+                format: self.format,
+                width: w.next_multiple_of(block as u32),
+                height: h.next_multiple_of(block as u32),
+                depth,
+                row_pitch: u32::try_from(host_pitch).ok()?,
+            },
+            size: host_pitch * rows,
+            rows: [usize::try_from(row).ok()?, usize::try_from(rows).ok()?, self.row_pitch as usize],
+            at: usize::try_from(at).ok()?,
+            pieces,
+            slice: usize::try_from(slice_rows * pitch).ok()?,
+        })
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+/// The host buffers of a read back ([`PlacedFootprint::read_back`]), one
+/// for each piece, all alike, and where their texels go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadBack {
+    /// A piece in its buffer: the texels copied and no others.
+    pub(crate) footprint: PlacedFootprint,
+    /// The bytes of a buffer.
+    pub(crate) size: u64,
+    /// The bytes of a row, a piece's rows, and the title's row pitch.
+    pub(crate) rows: [usize; 3],
+    /// The first row's bytes from the title's footprint.
+    at: usize,
+    /// More than one: a slice each.
+    pub(crate) pieces: u32,
+    /// The title's bytes from a slice to the next.
+    slice: usize,
+}
+
+impl ReadBack {
+    /// Where piece `n`'s first row goes, from the title's footprint.
+    pub(crate) fn place(&self, n: u32) -> usize {
+        self.at + n as usize * self.slice
+    }
+}
 
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     offset: u64::MAX,
@@ -4576,6 +4635,80 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod read_back_tests {
+    use super::*;
+
+    /// 80x4 texels of 4 bytes, 3 slices, rows 336 bytes apart.
+    const RGBA: PlacedFootprint = PlacedFootprint { offset: 512, format: 28, width: 80, height: 4, depth: 3, row_pitch: 336 };
+
+    /// Where each row of `r` lands in the title's footprint.
+    fn lines(r: &ReadBack) -> Vec<usize> {
+        let [_, rows, pitch] = r.rows;
+        (0..r.pieces).flat_map(|n| (0..rows).map(move |line| (n, line))).map(|(n, line)| r.place(n) + line * pitch).collect()
+    }
+
+    #[test]
+    fn a_whole_footprint_lands_as_one_piece() {
+        let r = RGBA.read_back([0; 3], [80, 4, 3]).unwrap();
+        assert_eq!((r.pieces, r.size, r.rows), (1, 512 * 12, [320, 12, 336]));
+        assert_eq!(r.footprint, PlacedFootprint { row_pitch: 512, offset: 0, ..RGBA });
+        assert_eq!(lines(&r), (0..12).map(|n| n * 336).collect::<Vec<_>>());
+        assert_eq!(RGBA.host_pitched(), Some(r.footprint));
+        // The last row ends where the footprint does.
+        assert_eq!(Some((r.place(0) + 11 * 336 + r.rows[0]) as u64), RGBA.bytes());
+        // The title's two small targets: a row of 80 and one of 16 bytes.
+        for width in [5, 1] {
+            let line = PlacedFootprint { offset: 0, format: 2, width, height: 1, depth: 1, row_pitch: 256 };
+            let r = line.read_back([0; 3], [width, 1, 1]).unwrap();
+            assert_eq!((r.pieces, r.size, r.rows, lines(&r)), (1, 256, [width as usize * 16, 1, 256], vec![0]));
+        }
+    }
+
+    #[test]
+    fn a_part_lands_at_its_corner_and_leaves_the_rest_alone() {
+        let r = RGBA.read_back([78, 2, 1], [2, 2, 2]).unwrap();
+        assert_eq!((r.pieces, r.size, r.rows), (2, 512, [8, 2, 336]));
+        assert_eq!(r.footprint, PlacedFootprint { offset: 0, width: 2, height: 2, depth: 1, row_pitch: 256, ..RGBA });
+        assert_eq!(lines(&r), [2328, 2664, 3672, 4008]);
+        let mut title = vec![0xffu8; RGBA.bytes().unwrap() as usize];
+        for at in lines(&r) {
+            title[at..at + r.rows[0]].fill(42);
+        }
+        assert_eq!(title.iter().filter(|&&b| b == 42).count(), 32);
+        assert_eq!(title.iter().filter(|&&b| b == 0xff).count(), title.len() - 32);
+        // Whole slices of it: one piece.
+        let r = RGBA.read_back([10, 0, 1], [4, 4, 2]).unwrap();
+        assert_eq!((r.pieces, r.rows), (1, [16, 8, 336]));
+        assert_eq!(lines(&r)[..2], [4 * 336 + 40, 5 * 336 + 40]);
+        for (corner, extent) in [
+            ([79, 2, 1], [2, 2, 2]),
+            ([78, 3, 1], [2, 2, 2]),
+            ([78, 2, 2], [2, 2, 2]),
+            ([u32::MAX, 0, 0], [2, 2, 2]),
+            ([0; 3], [0, 1, 1]),
+            ([0; 3], [1, 1, 0]),
+        ] {
+            assert_eq!(RGBA.read_back(corner, extent), None, "{corner:?} {extent:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_are_counted_whole() {
+        let bc1 = PlacedFootprint { offset: 0, format: 71, width: 16, height: 12, depth: 1, row_pitch: 48 };
+        let r = bc1.read_back([4, 4, 0], [8, 8, 1]).unwrap();
+        assert_eq!((r.rows, lines(&r)), ([16, 2, 48], vec![56, 104]));
+        assert_eq!((r.footprint.width, r.footprint.height), (8, 8));
+        // A mip smaller than a block still takes one.
+        let r = bc1.read_back([0; 3], [2, 1, 1]).unwrap();
+        assert_eq!((r.rows, r.footprint.width, r.footprint.height), ([8, 1, 48], 4, 4));
+        assert_eq!(bc1.read_back([2, 4, 0], [8, 8, 1]), None, "a corner inside a block");
+        assert_eq!(bc1.read_back([0; 3], [20, 8, 1]), None);
+        assert_eq!(PlacedFootprint { format: 0, ..bc1 }.read_back([0; 3], [1, 1, 1]), None);
+        assert_eq!(PlacedFootprint { row_pitch: 16, ..bc1 }.read_back([0; 3], [4, 4, 1]), None, "rows over each other");
     }
 }
 

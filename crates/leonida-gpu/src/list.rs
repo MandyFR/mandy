@@ -1472,8 +1472,7 @@ pub(crate) struct CopyLocation {
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
-/// buffer filled at submission. Texture to buffer (read back) is not done
-/// yet.
+/// buffer filled at submission; texture to buffer is [`read_back`]'s.
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -1666,8 +1665,17 @@ fn owned_footprint_source(
     Some((through, 0))
 }
 
+/// The texels a read back copies: the box's, or with none all of the source's
+/// subresource (`whole`), which may be less than the destination's footprint.
+/// `None` for a box with nothing in it.
+fn read_back_extent(source_box: Option<[u32; 6]>, whole: impl FnOnce() -> [u32; 3]) -> Option<[u32; 3]> {
+    let Some([left, top, front, right, bottom, back]) = source_box else { return Some(whole()) };
+    (left < right && top < bottom && front < back).then(|| [right - left, bottom - top, back - front])
+}
+
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
-/// into `list`, or says why not.
+/// into `list`, or says why not. Only the texels copied are written in the
+/// title's buffer.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 fn read_back(
     list: &crate::host::HostList,
@@ -1678,24 +1686,34 @@ fn read_back(
     src: CopyLocation,
     source_box: *const [u32; 6],
 ) -> Result<(), &'static str> {
-    use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
     }
-    if (x, y, z) != (0, 0, 0) {
-        return Err("a destination corner other than the footprint's");
-    }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
+    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // SAFETY: the title's box, or null.
+    let region = unsafe { source_box.as_ref() }.copied();
+    let Some(extent) = read_back_extent(region, || {
+        let mut its = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: a live texture; one footprint into a local.
+        unsafe {
+            let desc = texture.GetDesc();
+            host.device.GetCopyableFootprints(&desc, src.footprint.offset as u32, 1, 0, Some(&mut its), None, None, None);
+        }
+        [its.Footprint.Width, its.Footprint.Height, its.Footprint.Depth]
+    }) else {
+        return Ok(());
+    };
+    let back = dst.footprint.read_back([x, y, z], extent).ok_or("an unknown format, or texels outside the footprint")?;
+    // The title's buffer holds every row of the footprint at its own pitch.
+    let bytes = dst.footprint.bytes().ok_or("an unknown format")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
     // go to title memory.
     crate::bufobj::destination(data as usize, bytes as usize);
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     // Memory the GPU owns: straight into its host copy, on the card, where
     // the title's rows are pitched as the host's and the offset suits a
     // placed footprint; else not made (said once).
@@ -1705,7 +1723,7 @@ fn read_back(
         title.offset = 0;
         let copy = crate::shadow::find(data as u64, bytes).filter(|s| s.left(data as u64) >= bytes);
         let Some(copy) = copy.filter(|c| {
-            title == footprint && c.offset(data as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+            Some(title) == title.host_pitched() && c.offset(data as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
         }) else {
             crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
             return Err("into memory the GPU owns, with rows or an offset the host cannot copy to");
@@ -1734,16 +1752,21 @@ fn read_back(
         crate::barriers::wait_ahead_of_copy(list);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
-        // footprint lies in the copy (checked above); the box is the
-        // title's.
+        // footprint lies in the copy (checked above); the corner and the box
+        // are the title's.
         unsafe {
             list.list
-                .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+                .CopyTextureRegion((&raw const to).cast(), x, y, z, (&raw const from).cast(), host_box)
         };
         crate::barriers::wait_behind_copy(list);
         return Ok(());
     }
-    let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
+    let buffers: Vec<_> = (0..back.pieces)
+        .map_while(|_| host.read_back_buffer(crate::hostmem::Pool::ReadBack, back.size))
+        .collect();
+    if buffers.len() < back.pieces as usize {
+        return Err("no read-back buffer");
+    }
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(src.resource);
@@ -1751,26 +1774,50 @@ fn read_back(
     uses(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
-    let mut to = dst;
-    to.resource = buffer.as_raw().cast_const().cast();
-    to.footprint = footprint;
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
-            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
+            "read back of {:?} sub {} into buffer {:?}+{:#x} at {x},{y},{z}: {extent:?} texels, box {region:?}",
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
-    // SAFETY: an open list; both locations in the host's layout (asserted
-    // in `copy_texture_region`), naming a live texture and our buffer, which
-    // the list keeps until it is reset; the box is the title's.
-    unsafe {
-        list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
-    };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    let [left, top, front, ..] = region.unwrap_or_default();
+    for (n, buffer) in (0..).zip(buffers) {
+        let mut to = dst;
+        to.resource = buffer.as_raw().cast_const().cast();
+        to.footprint = back.footprint;
+        let slice = D3D12_BOX {
+            left,
+            top,
+            front: front + n,
+            right: left + extent[0],
+            bottom: top + extent[1],
+            back: front + n + 1,
+        };
+        let host_box =
+            if back.pieces > 1 { Some(&raw const slice) } else { region.map(|_| source_box.cast::<D3D12_BOX>()) };
+        // SAFETY: an open list; both locations in the host's layout (asserted
+        // in `copy_texture_region`), naming a live texture and our buffer,
+        // which the list keeps until it is reset and which holds the texels
+        // copied and no others; the box is the title's, or a slice of it.
+        unsafe {
+            list.list
+                .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+        };
+        // SAFETY: inside the title's footprint, which its buffer holds.
+        let into = unsafe { data.add(back.place(n)) };
+        list.defer_read_back(buffer, into, back.rows);
+    }
     Ok(())
+}
+
+#[test]
+fn a_read_back_copies_its_box_or_the_whole_source_level() {
+    assert_eq!(read_back_extent(None, || [16, 8, 1]), Some([16, 8, 1]));
+    assert_eq!(read_back_extent(Some([9, 3, 1, 11, 5, 3]), || unreachable!()), Some([2, 2, 2]));
+    for empty in [[9, 3, 1, 8, 5, 3], [9, 3, 1, 9, 5, 3], [0, 0, 1, 1, 1, 1]] {
+        assert_eq!(read_back_extent(Some(empty), || unreachable!()), None);
+    }
 }
 
 /// The title's copy of a readback item's level, where it states it
