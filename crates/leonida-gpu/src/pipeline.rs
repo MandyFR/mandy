@@ -386,6 +386,39 @@ impl Shader {
         })
     }
 
+    /// A program whose translation is `translated`, made already.
+    fn with_translation(stage: &'static str, hash: String, container: Vec<u8>, translated: Translated) -> Shader {
+        Shader {
+            stage,
+            hash,
+            container,
+            translated: OnceLock::from(Some(translated)),
+            quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+        }
+    }
+
+    /// This program run as translated where its code is a replacement's ([`refused`]). None where it does not
+    /// translate (its replacement's interface is the console layout's, [`untranslated`]).
+    fn own(&self) -> Option<Arc<Shader>> {
+        match translate(&self.container, Form::Plain) {
+            Ok(translated) => {
+                let (hash, container) = (self.hash.clone(), self.container.clone());
+                Some(Arc::new(Shader::with_translation(self.stage, hash, container, translated)))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader replacement refused by the driver, and the program has no translation to run in its place"
+                );
+                None
+            }
+        }
+    }
+
     /// Its program's translation in the form `form`.
     pub(crate) fn translation(&self, form: Form) -> Option<&Translated> {
         match form {
@@ -464,8 +497,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
             return None;
         }
     };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let translated = Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -473,17 +505,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
-    }));
-    Some(Arc::new(Shader {
-        stage: "pixel",
-        // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
-        translated,
-        quad: OnceLock::new(),
-        unpacked: OnceLock::new(),
-        quad_unpacked: OnceLock::new(),
-    }))
+    };
+    // (not a program's hash: nothing is found by it)
+    Some(Arc::new(Shader::with_translation("pixel", format!("{}-quad-mask", first.hash), Vec::new(), translated)))
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -1147,6 +1171,7 @@ mod make;
 mod no_dxil;
 /// Leonida (this base): what the first start and the precompile ask of this base beside Mandy's book.
 pub mod precompile;
+mod refused;
 pub(crate) mod samplers;
 /// Leonida (this base): Mandy's tags. Not reached here: the run's notes (`note_drawn`, `note_compiled`,
 /// `note_presented`, `Run`'s), which the tags' point 6 hooks in.
