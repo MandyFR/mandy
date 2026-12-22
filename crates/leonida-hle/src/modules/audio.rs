@@ -1446,7 +1446,12 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, le
         // (A frame that gave nothing ends the round, as a malformed loop
         // would never end it.)
         let (ahead, had) = (lead_samples(lead, decoding.rate(), decoding.channels()), voice.pcm.len());
-        return had < ahead && decoding.field(0, 20, 2) != 0 && decode(&mut decoding, voice) && voice.pcm.len() > had;
+        let more = had < ahead && decoding.field(0, 20, 2) != 0 && decode(&mut decoding, voice) && voice.pcm.len() > had;
+        // The mixer read the ring meanwhile, and could not fill it itself.
+        if lead != 0 {
+            refill(index, context, voice, &mut lock(ring));
+        }
+        return more;
     }
     // Preserve complete-block publication and the bounded empty-step guard
     // for skipped frames, input boundaries and malformed looping streams.
@@ -1465,13 +1470,19 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, le
         return false;
     };
     put_block(&out, voice, decoding.channels());
-    publish(context, size, (write + 1) % size, &mut lock(ring));
+    let mut taken = lock(ring);
+    publish(context, size, (write + 1) % size, &mut taken);
+    if lead != 0 {
+        // All of it, from the samples there: this voice's next turn comes after the others'.
+        refill(index, context, voice, &mut taken);
+    }
     true
 }
 
 /// Fills the ring from the samples decoded ahead, whole blocks only (a
-/// stream's end is the decoder's to write), on the title's mixer: nothing is
-/// decoded and no lock waited for. The caller holds the voice and its ring.
+/// stream's end is the decoder's to write): nothing is decoded and no lock
+/// waited for, as the mixer waits for the ring. The caller holds the voice and
+/// its ring.
 fn refill(index: u32, context: Context, voice: &mut Voice, taken: &mut Taken) {
     let size = context.field(0, 22, 5);
     while size != 0 && context.field(1, 31, 1) != 0 && voice.pcm.len() >= SAMPLES_PER_BLOCK {
@@ -2759,6 +2770,18 @@ mod tests {
         state.advance_read_with(0, 4, 60);
         drop(heap);
         assert_eq!((positions(), left()), ((2, 2, 1), 4 * SAMPLES_PER_BLOCK + 64));
+        // One turn of the decoder's then fills the whole ring, not a block of it.
+        {
+            let slot = &state.slots[0];
+            let mut voice = lock(&slot.voice);
+            let voice = voice.as_mut().unwrap();
+            assert!(step(0, context, voice, &slot.ring, 60));
+            assert_eq!((positions(), voice.pcm.len()), ((2, 2, 0), 64));
+            assert!(lock(&slot.ring).emptied.is_none());
+            // Put back as it was: the ring empty, four blocks and a half decoded.
+            voice.pcm = (0..(4 * SAMPLES_PER_BLOCK + 64) as i16).collect();
+            context.set_field(1, 31, 1, 1);
+        }
         // With no lead the mixer writes nothing, as before.
         state.advance_read_with(0, 4, 0);
         assert_eq!((positions(), left()), ((2, 2, 1), 4 * SAMPLES_PER_BLOCK + 64));
