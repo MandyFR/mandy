@@ -1778,6 +1778,20 @@ pub(crate) fn sync_wait(list: &HostList) {
     recorded(list, stats::SITE_SYNC);
 }
 
+/// A full barrier of ours on `list`, `why` for diagnostics: ALL / COMMON to
+/// ALL / COMMON, as [`sync_wait`]'s.
+pub(crate) fn full(list: &HostList, why: &'static str) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, {why}): global {}", FULL.text()));
+        other_barrier(list);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = why;
+    list.list.barrier(&[FULL], &[]);
+}
+
 /// The title's wait for earlier work as [`sync_wait`] records it, into
 /// `list`, a list of ours; the error of its cast to
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists

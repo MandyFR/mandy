@@ -110,6 +110,7 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 mod compact;
+pub(crate) mod gathers;
 
 pub(crate) mod opt;
 

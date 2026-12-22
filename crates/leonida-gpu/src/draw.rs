@@ -9036,6 +9036,8 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // (`crate::rt::gathers`: on AMD cards, a full barrier on both sides of two ray traced gathers)
+        let apart = kind == DISPATCH && crate::rt::gathers::before(list, p);
         let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -9060,6 +9062,9 @@ impl State {
             }
         };
         drop(card);
+        if apart {
+            crate::rt::gathers::after(list);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
