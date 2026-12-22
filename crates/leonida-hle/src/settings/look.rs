@@ -32,6 +32,8 @@ pub(super) struct Place {
     /// The start options changed in this run, with what each was at the start
     /// (`super::extra::STARTS`): the ones that wait for the next start.
     pub(super) started_with: std::collections::BTreeMap<usize, usize>,
+    /// The Online tab's page (`super::online`).
+    pub(super) online: super::online::Place,
 }
 
 /// A slider held by the mouse: its row, and the value the mouse is at.
@@ -83,6 +85,7 @@ pub(super) enum Item {
 }
 
 pub(super) struct Section {
+    /// Its heading; empty: none.
     pub(super) title: &'static str,
     pub(super) items: Vec<Item>,
 }
@@ -316,11 +319,9 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
         last.sections.extend(UNTESTED.iter().zip(untested).map(|(title, items)| Section { title, items }));
     }
     // Online play, before the last tab (none with `LEONIDA_ONLINE=0`).
-    let online = super::online::sections()
-        .into_iter()
-        .map(|(title, rows)| Section { title, items: rows.into_iter().map(Item::Online).collect() })
-        .collect();
-    tabs.insert(tabs.len().saturating_sub(1), Tab { name: super::online::TAB, sections: online });
+    let online = super::online::shown_rows(s).into_iter().map(Item::Online).collect();
+    let online = Tab { name: super::online::TAB, sections: vec![Section { title: "", items: online }] };
+    tabs.insert(tabs.len().saturating_sub(1), online);
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -516,6 +517,11 @@ pub(super) fn select(s: &mut State, tab: usize, row: usize) {
     s.menu.look.choosing = None;
 }
 
+/// Whether the Online tab is the one shown.
+pub(super) fn on_online(s: &State) -> bool {
+    tabs(s).get(s.menu.look.tab).is_some_and(|tab| tab.name == super::online::TAB)
+}
+
 /// Tab `tab` brought up (a click on its name), on the row it was left at.
 pub(super) fn select_tab(s: &mut State, tab: usize) {
     let row = s.menu.look.row.get(tab).copied().unwrap_or(0);
@@ -526,6 +532,7 @@ pub(super) fn select_tab(s: &mut State, tab: usize) {
 /// or a value of the list being chosen from, and stops at either end (where
 /// the keys go round). Whether it moved.
 pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
+    super::online::follow(s);
     let tabs = tabs(s);
     let n = tabs.len();
     if n == 0 || s.menu.look.ask_reset {
@@ -621,6 +628,11 @@ fn step_row(s: &mut State, item: Item, back: bool, enter: bool) {
 
 /// The menu's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
+    let online = on_online(s);
+    // (The rows it was made on are gone, or not read yet.)
+    if online && (super::online::follow(s) || (act & CONFIRM != 0 && super::online::just_turned(s))) {
+        return;
+    }
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -633,7 +645,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
-        if act & CONFIRM != 0 {
+        if act & CONFIRM != 0 && online {
+            s.menu.look.ask_reset = false;
+            super::online::reset(s);
+        } else if act & CONFIRM != 0 {
             for &item in &list {
                 match item {
                     // A set of keys goes with every key, which that row resets.
@@ -654,9 +669,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = None;
             return;
         };
-        if act & UP != 0 {
+        // (Side by side on the Online tab, so by the arrows that way too.)
+        let (up, down) = if online { (UP | LEFT, DOWN | RIGHT) } else { (UP, DOWN) };
+        if act & up != 0 {
             s.menu.look.choosing = Some((k + n - 1) % n);
-        } else if act & DOWN != 0 {
+        } else if act & down != 0 {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
@@ -728,6 +745,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            // An answer is lit first, yes unless the arrow asks for no; Enter takes it.
+            Some(Item::Online(super::online::Row::Story)) => {
+                if act & (LEFT | RIGHT | CONFIRM) != 0 {
+                    s.menu.look.choosing = Some(usize::from(act & RIGHT != 0));
+                }
+            }
+            Some(Item::Online(super::online::Row::More)) if act & (LEFT | RIGHT) != 0 => super::online::unfold(s, !back),
             Some(Item::Online(row)) if !row.has_values() => {
                 if act & CONFIRM != 0 {
                     super::online::run(s, row);
@@ -746,7 +770,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(item) => step_row(s, item, back, act & CONFIRM != 0),
             None => {}
         }
-    } else if act & BACK != 0 {
+    } else if act & BACK != 0 && !(online && super::online::back(s)) {
         menu::close(s);
     }
 }
@@ -768,7 +792,7 @@ pub(super) fn label(s: &State, item: Item) -> String {
         Item::Opt(o) => return menu::setting_label(s.opts[o].def).to_owned(),
         Item::Start(i) => return t(&format!("look.start.{}.label", super::extra::STARTS[i].key)).to_owned(),
         Item::Bind(c) => return key_label(c),
-        Item::Online(row) => return super::online::label(row),
+        Item::Online(row) => return super::online::label(s, row),
         Item::Console => "look.console.label",
         Item::See => "look.see.label",
         Item::MenuSize => "look.menu_size.label",
@@ -795,7 +819,7 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
         Item::KeyReset => t("look.key_reset.value").to_owned(),
         Item::Bind(c) if s.menu.rebind.is_some_and(|r| r.control == c) => t("look.key.waiting").to_owned(),
         Item::Bind(c) => key_text(c),
-        Item::Online(row) => super::online::shown(&s.path, row),
+        Item::Online(row) => super::online::shown(s, row),
         _ => return None,
     })
 }
@@ -806,7 +830,7 @@ fn about(s: &State, item: Item) -> String {
         Item::Opt(o) => return menu::setting_about(s.opts[o].def).to_owned(),
         Item::Start(i) => return t(&format!("look.start.{}.about", super::extra::STARTS[i].key)).to_owned(),
         Item::Export => return leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
-        Item::Online(row) => return super::online::about(&s.path, row),
+        Item::Online(row) => return super::online::about(s, row),
         Item::Console => ["look.console.about_s", "look.console.about_x", "look.console.about_pro"][console_now(s)],
         Item::See => "look.see.about",
         Item::MenuSize => "look.menu_size.about",
@@ -862,6 +886,10 @@ pub(super) fn waiting(s: &State) -> usize {
 /// What is known of a row: when it applies, its default, the size it gives.
 fn facts(s: &State, item: Item, c: Option<&Choices>) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    // (Few words there: the pink dot and the button back to the default say it.)
+    if matches!(item, Item::Online(_)) {
+        return out;
+    }
     let mut fact = |key: &str, value: String| out.push((t(key).to_owned(), value));
     if let Item::Opt(o) = item
         && let Some(size) = render_size(s, &s.opts[o])
@@ -928,7 +956,7 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             say(t("look.heap.admin").to_owned(), Tone::Info);
         }
         Item::Online(row) => {
-            for (text, tone) in super::online::notes(row) {
+            for (text, tone) in super::online::notes(s, row) {
                 say(text, tone);
             }
         }
@@ -990,7 +1018,9 @@ pub(super) fn view(s: &State) -> View {
             reset: !fixed(s, item) && c.as_ref().is_some_and(Choices::changed),
         }
     });
-    let foot_note = s.menu.note.clone().or_else(|| match waiting(s) {
+    // What waits for the next start is none of the Online tab's.
+    let waits = if tabs[tab].name == super::online::TAB { 0 } else { waiting(s) };
+    let foot_note = s.menu.note.clone().or_else(|| match waits {
         0 => None,
         1 => Some(t("look.waiting.one").to_owned()),
         n => Some(leonida_core::i18n::format("look.waiting.many", &[&n])),
@@ -1173,7 +1203,8 @@ mod tests {
         for tab in tabs(&s) {
             assert!(leonida_core::i18n::lookup(tab.name).is_some(), "{}", tab.name);
             for section in &tab.sections {
-                assert!(leonida_core::i18n::lookup(section.title).is_some(), "{}", section.title);
+                let named = section.title.is_empty() || leonida_core::i18n::lookup(section.title).is_some();
+                assert!(named, "{}", section.title);
                 for &item in &section.items {
                     for text in [label(&s, item), about(&s, item)] {
                         assert!(!text.is_empty() && !text.starts_with("look.") && !text.starts_with("setting."), "{text}");

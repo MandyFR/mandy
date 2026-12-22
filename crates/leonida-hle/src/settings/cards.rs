@@ -19,10 +19,10 @@ use super::look::{self, Item};
 use super::menu::MouseAct;
 
 /// The control of a row whose value is not chosen from a list.
-fn control_of(item: Item) -> Control {
+fn control_of(s: &State, item: Item) -> Control {
     match item {
         Item::Bind(_) => Control::Key,
-        Item::Online(row) => super::online::control(row),
+        Item::Online(row) => super::online::control(s, row),
         _ => Control::Button,
     }
 }
@@ -33,7 +33,7 @@ fn setting_of(s: &State, item: Item, choosing: Option<usize>) -> Setting {
     let label = look::label(s, item);
     let Some(c) = choices::of(s, item) else {
         let shown = look::action(s, item).unwrap_or_default();
-        return Setting { label, values: vec![shown.clone()], shown, control: control_of(item), ..Default::default() };
+        return Setting { label, values: vec![shown.clone()], shown, control: control_of(s, item), ..Default::default() };
     };
     if look::fixed(s, item) {
         // What the environment or the command line says, whatever the file has.
@@ -51,7 +51,8 @@ fn setting_of(s: &State, item: Item, choosing: Option<usize>) -> Setting {
     Setting {
         label,
         shown,
-        chosen: Some(choosing.unwrap_or(c.at)),
+        // (None where nothing is answered yet.)
+        chosen: choosing.or(Some(c.at).filter(|at| *at < c.list.len())),
         control: c.control,
         changed: c.changed(),
         disabled: look::dimmed(s, item, &c),
@@ -90,7 +91,9 @@ pub(super) fn menu_view(s: &State) -> MenuView {
     let mut selected = None;
     let mut row = 0;
     for section in &tabs[v.tab].sections {
-        entries.push(Entry::Group(t(section.title)));
+        if !section.title.is_empty() {
+            entries.push(Entry::Group(t(section.title)));
+        }
         for &item in &section.items {
             let picked = row == v.picked;
             if picked {
@@ -123,9 +126,18 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         }),
         ..Default::default()
     };
+    if tabs[v.tab].name == super::online::TAB {
+        // The page's own words over it, and none of the frame rate's: the tab is about who plays.
+        let (title, text, said) = super::online::heading(s);
+        view.heading = Some((title, text));
+        view.heading_warn = said;
+        view.live = None;
+        view.way_out = super::online::can_go_back(s).then(|| t("online.back"));
+    }
     if v.ask_reset {
         // Reset the tab? The question over the page, yes or no (Enter or back) at its foot.
         view.heading = Some((t("look.reset.title"), t("look.reset.text")));
+        view.heading_warn = false;
         view.note = None;
         view.selected = None;
         view.detail = None;
@@ -143,6 +155,7 @@ fn texts(v: &MenuView, lookup: impl Fn(&str) -> Option<&'static str>) -> Vec<&st
     let mut texts: Vec<&str> = Vec::new();
     texts.extend(v.pages.iter().map(String::as_str));
     texts.push(&v.lead);
+    texts.extend(v.way_out.as_deref());
     texts.extend(v.heading.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]));
     texts.extend(v.note.iter().map(|n| n.0.as_str()));
     for e in &v.entries {
@@ -251,6 +264,7 @@ impl Maps {
         // The live numbers and what they say change as the game runs: not a change of what a click is on.
         key.live = None;
         key.heading = None;
+        key.heading_warn = false;
         if self.view.as_ref() != Some(&key) {
             self.retire();
             self.view = Some(key);
@@ -370,6 +384,11 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
             let tab = s.menu.look.tab;
             let entry = match hit {
                 Some(Hit::Close) => {
+                    if look::on_online(s) && super::online::back(s) {
+                        s.menu.look.choosing = None;
+                        s.menu.look.hover = None;
+                        return (true, true);
+                    }
                     super::menu::close(s);
                     return (true, false);
                 }
@@ -413,10 +432,17 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                 Some(_)
                     if matches!(
                         item,
-                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend | Item::Online(_))
+                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend)
                     ) =>
                 {
                     look::act_on(s, CONFIRM)
+                }
+                // Only its button: a click on the name of "Leave the session" is no yes.
+                Some(on) if matches!(item, Some(Item::Online(row)) if !row.has_values()) => {
+                    let wide = matches!(item, Some(Item::Online(row)) if row.is_wide());
+                    if wide || matches!(on, Hit::Choice { .. }) {
+                        look::act_on(s, CONFIRM);
+                    }
                 }
                 // A set of keys replaces every key: a click lights it, the
                 // next one (or Enter) takes it.
@@ -489,7 +515,15 @@ pub(super) fn point(fx: f32, fy: f32) -> Option<Pointed> {
 /// changed. A click on cards no longer shown is taken and does nothing; one on
 /// a slider holds it from there on ([`drag`]).
 pub(super) fn apply(s: &mut State, act: MouseAct, at: &Pointed) -> (bool, bool) {
+    // The Online tab's rows may be others by now: what was aimed at is gone.
+    if act != MouseAct::Move && look::on_online(s) && super::online::follow(s) {
+        return (true, true);
+    }
     if at.stamp != maps().stamp || at.shown != shown(s) {
+        return (true, false);
+    }
+    // The second half of a double click on what opened a page is no click on that page.
+    if act == MouseAct::Click && look::on_online(s) && super::online::just_turned(s) {
         return (true, false);
     }
     let done = mouse_on(s, act, at.hit, at.spot);
@@ -759,7 +793,7 @@ pub(super) mod tests {
             assert_eq!(cards.len(), rows.len(), "tab {tab}");
             for (card, &item) in cards.iter().zip(&rows) {
                 assert_eq!(card.label, look::label(&s, item), "tab {tab}");
-                // Only told: what is set elsewhere, and online play's status and players.
+                // Only told: what is set elsewhere, and what a guest sees of the host's rules.
                 let told = matches!(item, Item::Online(row) if row.is_told());
                 assert_eq!(card.control == Control::Info, look::fixed(&s, item) || told, "tab {tab}: {}", card.label);
             }
@@ -1387,6 +1421,46 @@ pub(super) mod tests {
         assert!(!s.menu.look.ask_reset);
     }
 
+    /// The Online tab with the mouse: a button works its row, a click on the row's name only picks it (the fold opens
+    /// wherever it is clicked), a segment takes its value, and the way out goes back before it closes.
+    #[test]
+    fn the_online_tabs_buttons_are_clicked_and_its_names_are_not() {
+        use super::super::online::{self, Row, tests as pretend};
+        let mut s = state(None);
+        let click = |s: &mut State, hit: Hit| {
+            pretend::a_while_later(s);
+            mouse_on(s, MouseAct::Click, Some(hit), None);
+        };
+        // (No headings there: a row's entry is its place.)
+        let at = |s: &State, row: Row| online::shown_rows(s).iter().position(|r| *r == row).expect("the row");
+        pretend::before_a_session(&mut s);
+        let entry = at(&s, Row::New);
+        click(&mut s, Hit::Entry(entry));
+        assert_eq!((picked_row(&s), online::can_go_back(&s)), (entry, false), "its name");
+        click(&mut s, Hit::Choice { entry, value: 0 });
+        assert!(online::can_go_back(&s), "its button");
+        assert_eq!(menu_view(&s).way_out.as_deref(), Some(leonida_core::i18n::text("online.back")));
+        let short = online::shown_rows(&s).len();
+        let fold = at(&s, Row::More);
+        click(&mut s, Hit::Entry(fold));
+        assert!(online::shown_rows(&s).len() > short);
+        let entry = at(&s, Row::Players);
+        click(&mut s, Hit::Slide { entry, value: 0 });
+        assert_eq!(cards(&menu_view(&s))[entry].shown, "2");
+        click(&mut s, Hit::Reset);
+        assert_eq!(cards(&menu_view(&s))[entry].shown, "8");
+        click(&mut s, Hit::Close);
+        assert!(!online::can_go_back(&s) && menu_view(&s).way_out.is_none(), "back, not out");
+        assert_eq!(picked_row(&s), at(&s, Row::New));
+        // In a session: a click beside the button leaves nothing.
+        pretend::as_a_guest(&mut s);
+        let entry = at(&s, Row::Leave);
+        click(&mut s, Hit::Entry(entry));
+        assert_eq!((picked_row(&s), s.menu.note.clone()), (entry, None));
+        click(&mut s, Hit::Choice { entry, value: 0 });
+        assert_eq!(s.menu.note.as_deref(), Some(leonida_core::i18n::text("online.done.left")));
+    }
+
     #[test]
     fn a_double_click_on_restart_only_arms_it() {
         let mut s = state(None);
@@ -1457,31 +1531,24 @@ pub(super) mod tests {
         std::fs::write(path, png).expect("the preview is written");
     }
 
-    /// Writes the Online tab before a session and in one, as its host, as a guest and as a guest asked into a story,
-    /// in French and some of it in other languages, as PNGs into the folder `LEONIDA_F1_SHOTS` names:
-    /// `cargo test -p leonida-hle --lib modes_previews -- --ignored`, alone (it changes the language).
-    /// `LEONIDA_ONLINE_STORY=1` shows the story open.
+    /// Writes the Online tab's pages, before a session and in one, as its host, as a guest and as a guest asked into a
+    /// story, in every language, as PNGs into the folder `LEONIDA_F1_SHOTS` names:
+    /// `cargo test -p leonida-hle --lib online_previews -- --ignored`, alone (it changes the language).
+    /// `LEONIDA_F1_SHOTS_LANGS=fr,de` for some of them.
     #[test]
     #[ignore = "writes PNG previews of the Online tab: set LEONIDA_F1_SHOTS to a folder"]
-    fn modes_previews() {
+    fn online_previews() {
         let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS").map(std::path::PathBuf::from) else {
             return;
         };
-        let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "modes".to_owned());
+        let langs = std::env::var("LEONIDA_F1_SHOTS_LANGS")
+            .unwrap_or_else(|_| "fr,en,de,es,it,pl,pt-BR,ru,tr,zh-CN,zh-TW".to_owned());
         std::fs::create_dir_all(&dir).expect("the folder");
         leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
-        let mut s = state(None);
-        for (lang, all) in [("fr", true), ("en", false), ("de", false), ("ru", false), ("zh-CN", false)] {
+        for lang in langs.split(',') {
             leonida_core::i18n::set_language(Some(lang));
-            super::super::online::tests::in_each_state(|name, row| {
-                if !all && !matches!(name, "mode" | "host-race" | "door") {
-                    return;
-                }
-                let tabs = look::tabs(&s);
-                let tab = tabs.iter().position(|t| t.name == super::super::online::TAB).expect("the tab");
-                let at = look::rows(&tabs[tab]).iter().position(|i| *i == Item::Online(row)).expect("the row");
-                look::select(&mut s, tab, at);
-                write_preview(&s, (1920, 1080), 1.0, &dir.join(format!("{tag}-{lang}-{name}.png")));
+            super::super::online::tests::in_each_state(&mut state(None), |s, name| {
+                write_preview(s, (1920, 1080), 1.0, &dir.join(format!("{lang}-{name}.png")));
             });
         }
     }

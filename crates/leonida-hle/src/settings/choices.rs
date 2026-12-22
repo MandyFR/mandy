@@ -251,13 +251,13 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
         ),
         Item::Online(row) if row.is_switch() => Choices::plain(
             off_on(),
-            usize::from(super::online::switch(&s.path, row)),
-            Some(usize::from(row.on_by_default())),
+            usize::from(super::online::switch(s, row)),
+            row.default_on().map(usize::from),
             Control::Switch,
         ),
         Item::Online(row) if row.has_values() => {
-            let (names, at, default) = super::online::values(&s.path, row);
-            Choices::plain(names, at, Some(default), super::online::control(row))
+            let (names, at, default) = super::online::values(s, row);
+            Choices::plain(names, at, default, super::online::control(s, row))
         }
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {
             return None;
