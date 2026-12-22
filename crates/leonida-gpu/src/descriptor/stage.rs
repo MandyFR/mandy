@@ -1256,6 +1256,31 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// The pages of the first `n` entries, made for a test.
+#[cfg(test)]
+pub(crate) fn make_pages(n: u32) {
+    (0..n).step_by(PAGE).for_each(|i| assert!(TABLE.entry(i).is_some()));
+}
+
+/// Asks the processor for the entry [`quick`] will look at for `r`, where its
+/// page is made. A hint: nothing is read, made or followed.
+#[inline]
+pub(crate) fn prefetch(r: &Record) {
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(entry) = entry {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: a hint, which never faults; the entry of a page made, kept for the run.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = entry;
+}
+
 /// A slot carried in a record ([`carry`]).
 struct Carried {
     index: u32,

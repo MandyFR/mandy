@@ -1529,7 +1529,8 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32, held: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        // (The bit that says the slot is in `buffers`, without its lock.)
+        if self.is_buffer.get(index as usize >> 6).is_some_and(|w| w.load(Relaxed) & 1 << (index & 63) != 0) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             if held {
                 return;
@@ -1588,6 +1589,16 @@ impl HostHeap {
                 .get(word)
                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
         {
+            return;
+        }
+        // Written again with a buffer view, as most of what the title streams
+        // is: the slot is in the set, which holds some 80,000. (Bit and set
+        // change together, under the lock of the slot's makings.)
+        let there = opt
+            && stride.is_some()
+            && self.is_buffer.get(word).is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
+        if there {
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
             return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());

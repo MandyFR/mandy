@@ -594,7 +594,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1348,6 +1348,19 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
+/// With `LEONIDA_DESCRIPTOR_COARSE_STRIPES`, the slots in a row that share a
+/// stripe of the 4,096, as a power of two: a table read whole
+/// ([`read_records_batch`]) then loads one word for eight of its slots, and
+/// views copied in a row ([`copy_slots`]) are counted as one write by eight.
+/// A reader waits for a write of any of the eight. (After an idea of a
+/// GPL-3.0 port, see docs/credits.md.)
+const COARSE_SHIFT: u32 = 3;
+
+/// How many slots in a row share a stripe, as a power of two.
+fn stripe_shift(wide: bool) -> u32 {
+    if wide && crate::perf_flags::coarse_stripes() { COARSE_SHIFT } else { 0 }
+}
+
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     stripe_in(handle, crate::perf_flags::descriptor_read_park())
@@ -1359,7 +1372,11 @@ fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
 /// does not share one either. (Adapted from VODKA v0.6.2,
 /// GPL-3.0-or-later.)
 fn stripe_in(handle: u64, wide: bool) -> &'static std::sync::atomic::AtomicU64 {
-    let slot = (handle >> 5) as usize;
+    stripe_by(handle, wide, stripe_shift(wide))
+}
+
+fn stripe_by(handle: u64, wide: bool, shift: u32) -> &'static std::sync::atomic::AtomicU64 {
+    let slot = (handle >> (5 + shift)) as usize;
     let i = if wide { (slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES } else { slot % NARROW_STRIPES };
     &STRIPE[i].0
 }
@@ -1974,6 +1991,7 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, view);
     }
@@ -2106,12 +2124,11 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
+        let shift = if kind == VIEWS_KIND { stripe_shift(crate::perf_flags::descriptor_read_park()) } else { 0 };
+        copy_slots(dst, count, step, back, shift, writing, |at| {
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
-        }
+        });
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }
@@ -2119,6 +2136,28 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
         }
+    }
+}
+
+/// Copies `count` slots of `step` bytes to `dst`, one after the other (from the
+/// last on, `back`): `copy` is given each one's offset. The slots in a row of
+/// one stripe, `1 << shift` of them, are one write of it: `write` is given the
+/// first, and what it gives is kept until the last is copied.
+#[inline]
+fn copy_slots<W>(dst: u64, count: u32, step: u64, back: bool, shift: u32, write: impl Fn(u64) -> W, mut copy: impl FnMut(u64)) {
+    let together = 1u32 << shift;
+    let mut done = 0;
+    while done < count {
+        let slot = |n: u32| if back { count - 1 - n } else { n };
+        let first = dst + u64::from(slot(done)) * step;
+        // This one's place among the slots of its stripe.
+        let place = (first >> 5) as u32 & (together - 1);
+        let to = count.min(done + if back { place + 1 } else { together - place });
+        let _writing = write(first);
+        for n in done..to {
+            copy(u64::from(slot(n)) * step);
+        }
+        done = to;
     }
 }
 
@@ -2442,9 +2481,92 @@ mod stream_tests {
         let base = 0x1234_0000;
         assert!(std::ptr::eq(stripe_in(base, false), stripe_in(base + 2048, false)));
         for step in [32, 2048, 4096, 131_072, 1_048_576] {
-            assert!(!std::ptr::eq(stripe_in(base, true), stripe_in(base + step, true)), "{step}");
+            assert!(!std::ptr::eq(stripe_by(base, true, 0), stripe_by(base + step, true, 0)), "{step}");
         }
         assert!(std::ptr::eq(stripe_in(base, true), stripe_in(base + 16, true)));
+        // Eight slots in a row together, and no ninth.
+        for step in [256, 2048, 4096, 131_072, 1_048_576] {
+            assert!(!std::ptr::eq(stripe_by(base, true, COARSE_SHIFT), stripe_by(base + step, true, COARSE_SHIFT)), "{step}");
+        }
+        assert!((1..8).all(|n| std::ptr::eq(stripe_by(base, true, COARSE_SHIFT), stripe_by(base + n * 32, true, COARSE_SHIFT))));
+    }
+
+    #[test]
+    fn slots_of_one_stripe_are_copied_as_one_write_of_it() {
+        for shift in [0, COARSE_SHIFT] {
+            for back in [false, true] {
+                // (A heap need not begin at an aligned address.)
+                for dst in (0..8).map(|n| 0x1230_0007u64 + n * 32) {
+                    for count in 0..=33u32 {
+                        let writes = std::cell::RefCell::new(Vec::new());
+                        let mut order = Vec::new();
+                        let of = |handle: u64| stripe_by(handle, true, shift).as_ptr();
+                        copy_slots(dst, count, 32, back, shift, |first| writes.borrow_mut().push(of(first)), |at| {
+                            assert_eq!(writes.borrow().last(), Some(&of(dst + at)), "its stripe has a write under way");
+                            order.push((at / 32) as u32);
+                        });
+                        let mut expected: Vec<u32> = (0..count).collect();
+                        if back {
+                            expected.reverse();
+                        }
+                        assert_eq!(order, expected);
+                        let mut stripes = writes.into_inner();
+                        let all = stripes.len();
+                        stripes.sort_unstable();
+                        stripes.dedup();
+                        assert_eq!(stripes.len(), all, "one write of each");
+                        assert!(all <= count.div_ceil(1 << shift) as usize + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `cargo test --release -p leonida-gpu --lib bench_views_copied_and_read_in_a_row -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_views_copied_and_read_in_a_row() {
+        const SLOTS: usize = 80_000;
+        const TABLE: usize = 19;
+        let heap = vec![[1u64; 4]; SLOTS];
+        let mut other = vec![[2u64; 4]; SLOTS];
+        let (src, dst) = (heap.as_ptr() as u64, other.as_mut_ptr() as u64);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let at: Vec<u64> = (0..4_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 8) % (SLOTS - 64) as u64 * 32
+            })
+            .collect();
+        for shift in [0, COARSE_SHIFT] {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..200 {
+                let began = std::time::Instant::now();
+                for &at in &at {
+                    let write = |first| writing_in(stripe_by(first, true, shift));
+                    copy_slots(dst + at, TABLE as u32, 32, false, shift, write, |o| {
+                        // SAFETY: the test's two arrays.
+                        unsafe { std::ptr::copy((src + at + o) as *const u8, (dst + at + o) as *mut u8, 32) };
+                    });
+                }
+                best[0] = best[0].min(began.elapsed().as_nanos() as f64 / at.len() as f64);
+                let began = std::time::Instant::now();
+                let mut sum = 0u64;
+                for &at in &at {
+                    for n in 0..TABLE as u64 {
+                        let handle = dst + at + n * 32 * 3 % (64 * 32);
+                        let word = stripe_by(handle, true, shift);
+                        let before = word.load(std::sync::atomic::Ordering::Acquire);
+                        sum = sum.wrapping_add(u64::from(read_words::<8>(handle)[0]) + before);
+                    }
+                }
+                std::hint::black_box(sum);
+                best[1] = best[1].min(began.elapsed().as_nanos() as f64 / at.len() as f64);
+            }
+            println!("stripes of {}: {TABLE} views copied in {:.0} ns, a table of {TABLE} read in {:.0} ns", 1 << shift, best[0], best[1]);
+        }
     }
 
     /// Readers that park on a stripe stay asleep while one of two writes is

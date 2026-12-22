@@ -828,7 +828,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !read_system(system, into) {
         add(UNREADABLE, 1);
     }
     let mut g = state();
@@ -850,6 +850,66 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     });
     reservation.commit(s);
     HAS_COPIES.store(true, Ordering::Release);
+}
+
+/// The bytes of a piece's system copy at `system` into `into`, upload memory
+/// of ours. Whether all were read.
+///
+/// The copy lies in the streaming allocator's arena (`crate::pager`), our own
+/// reservation: its pages are readable or not committed, never a guard page.
+/// `crate::host::read_title` does not know them for readable and asked the
+/// kernel for every piece. Here they are copied where they lie: at a piece's
+/// making and at a vertex copy's fill the title is inside the call the chunk is
+/// for. If the pager takes the block back meanwhile the copy faults, and
+/// the kernel is asked as before, for every byte again.
+/// `LEONIDA_PIECES_READ_IN_PLACE=0`: the kernel alone.
+fn read_system(system: usize, into: &mut [u8]) -> bool {
+    let in_place = crate::perf_flags::pieces_read_in_place() && crate::pager::in_arena(system, into.len());
+    read_system_by(system, into, in_place, crate::safecopy::copy_known, crate::host::read_title)
+}
+
+fn read_system_by(
+    system: usize,
+    into: &mut [u8],
+    in_place: bool,
+    known: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    asked: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if in_place {
+        crate::regions::read_any(system, into.len());
+    }
+    in_place && known(system as *const u8, into.as_mut_ptr(), into.len()) || asked(system as *const u8, into)
+}
+
+#[cfg(test)]
+mod system_copy_tests {
+    use super::read_system_by;
+
+    #[test]
+    fn a_system_copy_is_read_where_it_lies_or_else_by_the_kernel() {
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        let at = bytes.as_ptr() as usize;
+        let read = |in_place: bool, faults: bool, readable: bool| {
+            let mut into = vec![0u8; bytes.len()];
+            let asked = std::cell::Cell::new(false);
+            let known = |src, dst: *mut u8, len| {
+                // (A fault leaves what was copied before it.)
+                let ok = crate::safecopy::copy_known(src, dst, if faults { len / 2 } else { len });
+                assert!(in_place);
+                ok && !faults
+            };
+            let all = read_system_by(at, &mut into, in_place, known, |src, into| {
+                asked.set(true);
+                readable && crate::host::read_title(src, into)
+            });
+            (all, asked.get(), into == bytes)
+        };
+        assert_eq!(read(true, false, true), (true, false, true));
+        assert_eq!(read(true, true, true), (true, true, true), "every byte again");
+        assert!(!read(true, true, false).0, "given back meanwhile");
+        assert_eq!(read(false, false, true), (true, true, true), "outside the arena");
+    }
 }
 
 impl State {

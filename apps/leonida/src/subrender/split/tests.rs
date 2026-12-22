@@ -47,6 +47,7 @@ fn the_calls_replaced_name_the_functions_the_hooks_call() {
     for site in [SITE_LIGHT_3F, SITE_LIGHT_47, SITE_LIGHT_49, SITE_LIGHT_4E, SITE_P11_58, SITE_P11_6D] {
         assert_eq!(named(site), 0x36_9A50, "{}", site.name);
     }
+    assert_eq!(named(SITE_LIGHT_VP), 0x500_3EE0);
     assert_eq!(named(SITE_LIGHT_5120), 0x50C_CB70);
     assert_eq!(named(SITE_LIGHT_5A86), 0x200_CB00);
     assert_eq!(named(SITE_LIGHT_49B), 0x329_8510);
@@ -144,14 +145,14 @@ fn every_place_is_the_builds() {
         is(check.name, check.rva, check.expected);
     }
     for site in [
-        SITE_LIGHT_3F, SITE_LIGHT_5120, SITE_LIGHT_47, SITE_LIGHT_5A86, SITE_LIGHT_49, SITE_LIGHT_49B, SITE_LIGHT_63B4, SITE_LIGHT_4E,
-        SITE_LIGHT_6C53, SITE_P11_58, SITE_P11_6D,
+        SITE_LIGHT_VP, SITE_LIGHT_3F, SITE_LIGHT_5120, SITE_LIGHT_47, SITE_LIGHT_5A86, SITE_LIGHT_49, SITE_LIGHT_49B, SITE_LIGHT_63B4,
+        SITE_LIGHT_4E, SITE_LIGHT_6C53, SITE_P11_58, SITE_P11_6D,
     ] {
         is(site.name, site.rva, Code::of(&site.expected()));
     }
     is(LIGHT_49_TARGET_CHECK.name, LIGHT_49_TARGET_CHECK.rva, LIGHT_49_TARGET_CHECK.prefix);
     is("its load", LIGHT_49_TARGET_CHECK.rva + LIGHT_49_TARGET_CHECK.prefix.length(), Code::of(&TLS_RCX_LOAD));
-    assert_eq!(looked, 45);
+    assert_eq!(looked, 50);
 }
 
 // The title's list.
@@ -507,6 +508,11 @@ fn part_c_begins_when_a_is_past_what_they_share_and_not_at_mark_47() {
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert!(!c.is_finished(), "past mark 46 alone is too early");
             LIGHT_SYNC.passed();
+            if tier == 4 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!c.is_finished(), "A1 has the render targets' lock");
+                LIGHT_SYNC.signal(Turns::A1_DONE);
+            }
             assert!(c.join().unwrap() > 10_000, "the wait is counted as none of the piece's work");
         });
         // Not waited for once it stands.
@@ -581,6 +587,12 @@ fn a_piece_that_ends_by_any_path_lets_the_others_go() {
     drop(begin(PART_B_PHASE.addr(), 0));
     drop(begin(PART_C_PHASE.addr(), 0));
     assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), 0);
+    // The first of four says it has left, and not that A is done.
+    LIGHT_SYNC.reset(0);
+    LIGHT_TIER.store(4, Ordering::Relaxed);
+    LIGHT_SRC_PHASE.store(first, Ordering::Release);
+    drop(begin(first, LIGHT_FN));
+    assert_eq!(LIGHT_SYNC.flags.load(Ordering::Acquire), Turns::A1_DONE);
     // Another phase is none of it, and a second lighting is whole.
     assert!(begin(at(&others[0]), 0x100).is_none());
     assert!(begin(first, LIGHT_FN).is_some_and(|p| p.kind.light == 4));
@@ -602,12 +614,15 @@ enum Step {
 /// What the lighting phase does to the words its pieces share, by where in the
 /// phase: the writes and reads found in the code its passes call. 0: the slots
 /// `0x8769d2c`, `0x8769dc4`; 1: `0x8d422a0`, `0x8d422b0`; 2: the batch
-/// renderer's, which the mirrors' pass uses too.
-const SHARED: [(usize, Step); 8] = [
+/// renderer's, which the mirrors' pass uses too; 3: the lock on the render
+/// targets.
+const SHARED: [(usize, Step); 10] = [
+    (0x15B_511B, Step::Write(3)),
     (0x15B_57E3, Step::Write(0)),
     (0x15B_57F2, Step::Read(1)),
     (0x15B_5A10, Step::Read(1)),
     (0x15B_621B, Step::Write(2)),
+    (0x15B_63B5, Step::Read(3)),
     (0x15B_64FF, Step::Read(0)),
     (0x15B_64FF, Step::Write(1)),
     (0x15B_6C63, Step::Read(2)),
@@ -620,6 +635,9 @@ type Steps = Vec<(usize, Step)>;
 /// `each_piece_ends_at_its_cut_and_says_so` holds those at a cut to it).
 fn hooks(role: u8, tier: u8) -> Steps {
     let mut out = Vec::new();
+    if role == 1 && tier == 4 {
+        out.push((LIGHT_EPILOG, Step::Signal(Turns::A1_DONE)));
+    }
     if role == 4 || role == 1 && tier != 4 {
         out.push((SITE_LIGHT_47.rva, Step::Signal(Turns::PASSED_46)));
         if tier >= 3 {
@@ -635,7 +653,7 @@ fn hooks(role: u8, tier: u8) -> Steps {
         });
     }
     if role == 3 {
-        out.push((SITE_LIGHT_63B4.rva, Step::Wait(Turns::PASSED)));
+        out.push((SITE_LIGHT_63B4.rva, Step::Wait(Turns::PASSED | if tier == 4 { Turns::A1_DONE } else { 0 })));
         out.push((SITE_LIGHT_6C53.rva, Step::Wait(Turns::A_DONE | Turns::B_DONE)));
     }
     out
@@ -665,7 +683,7 @@ fn program(tier: u8, hooks: impl Fn(u8, u8) -> Steps) -> Vec<Vec<Step>> {
 /// not, or if no piece can go on.
 fn every_order(pieces: &[Vec<Step>]) -> Result<usize, String> {
     // The write each step makes or finds in the whole phase: the pieces one after the other.
-    let (mut last, mut made) = ([0u32; 3], 0);
+    let (mut last, mut made) = ([0u32; 4], 0);
     let mut whole: Vec<Vec<u32>> = Vec::new();
     for steps in pieces {
         let mut of = Vec::new();
@@ -683,7 +701,7 @@ fn every_order(pieces: &[Vec<Step>]) -> Result<usize, String> {
         whole.push(of);
     }
     let mut seen = std::collections::HashSet::new();
-    let mut left = vec![(vec![0usize; pieces.len()], [0u32; 3], 0u32)];
+    let mut left = vec![(vec![0usize; pieces.len()], [0u32; 4], 0u32)];
     while let Some(state) = left.pop() {
         if !seen.insert(state.clone()) {
             continue;
@@ -729,8 +747,10 @@ fn without_a_wait_or_a_signal_some_order_goes_wrong() {
     let early = |role: u8, tier: u8| {
         let mut steps = hooks(role, tier);
         for (_, step) in &mut steps {
-            if *step == Step::Wait(Turns::PASSED) {
-                *step = Step::Wait(Turns::PASSED_46);
+            if let Step::Wait(flags) = step
+                && *flags & Turns::PASSED != 0
+            {
+                *flags = *flags & !Turns::PASSED | Turns::PASSED_46;
             }
         }
         steps
@@ -739,9 +759,12 @@ fn without_a_wait_or_a_signal_some_order_goes_wrong() {
         assert!(every_order(&program(tier, early)).unwrap_err().contains("word 1"), "{tier} pieces");
     }
     // One of them left out. The wait at 49B is for what is bound by name,
-    // which is not in this model; the signals ahead of the cut say early what
-    // the one at the cut says again.
-    let spare = [SITE_LIGHT_49B.rva, SITE_LIGHT_47.rva, SITE_LIGHT_5A86.rva];
+    // which is not in this model (of two pieces it is for the lock on the
+    // render targets too); the signals ahead of the cut say early what the one
+    // at the cut says again.
+    let spare = |tier: u8, site: usize| {
+        site == SITE_LIGHT_47.rva || site == SITE_LIGHT_5A86.rva || site == SITE_LIGHT_49B.rva && tier != 2
+    };
     let mut needed = 0;
     for tier in 2..=4u8 {
         for &(role, _, _) in stretches(tier) {
@@ -754,13 +777,14 @@ fn without_a_wait_or_a_signal_some_order_goes_wrong() {
                     steps
                 };
                 let ran = every_order(&program(tier, without));
-                assert_eq!(ran.is_ok(), spare.contains(&site), "{step:?} of role {role} of {tier} at {site:#x}: {ran:?}");
+                assert_eq!(ran.is_ok(), spare(tier, site), "{step:?} of role {role} of {tier} at {site:#x}: {ran:?}");
                 needed += usize::from(ran.is_err());
             }
         }
     }
-    // Two: A's end, B's wait. Three and four: A's end, B's end, C's two waits.
-    assert_eq!(needed, 2 + 4 + 4);
+    // Two: A's end, B's two waits. Three: A's end, B's end, C's two waits.
+    // Four: A1's end too.
+    assert_eq!(needed, 3 + 4 + 5);
 }
 
 // What a later piece is given.
@@ -1013,6 +1037,19 @@ leonida_test_epilog_49:
     ret
 2:
     ud2
+
+    .globl leonida_test_site_vp
+leonida_test_site_vp:
+    push rbx
+    sub rsp, 0xa0
+    mov rbx, rdx
+    mov [rsp + 0x98], rcx
+    call leonida_light_vp
+    mov rdx, [rsp + 0x98]
+    mov [rbx], rdx
+    add rsp, 0xa0
+    pop rbx
+    ret
     "
 );
 
@@ -1023,6 +1060,71 @@ unsafe extern "C" {
     fn leonida_test_resume_3f();
     fn leonida_test_site_49(a: u64, b: u64) -> u64;
     fn leonida_test_epilog_49();
+    fn leonida_test_site_vp(original: usize, saved: *mut usize) -> usize;
+}
+
+#[test]
+fn each_piece_writes_its_own_viewport_and_the_whole_phase_the_titles() {
+    extern "system" fn set(viewport: usize) -> usize {
+        viewport
+    }
+    let _one = nothing_in_flight();
+    LIGHT_SET_VP_TARGET.store(set as *const () as usize, Ordering::Release);
+    let titles = [0xABu8; VIEWPORT_SIZE];
+    let original = titles.as_ptr() as usize;
+    let mut kept = 0;
+    // SAFETY: the stub called as at its site, the viewport kept at the same
+    // place of the stack; a whole viewport to copy.
+    let mut site = |role| unsafe {
+        as_role(role, 4);
+        let set = leonida_test_site_vp(original, &raw mut kept);
+        as_role(0, 0);
+        (set, kept)
+    };
+    assert_eq!(site(0), (original, original));
+    let copies: Vec<usize> = (1..=4)
+        .map(|role| {
+            let (set, kept) = site(role);
+            assert_eq!(set, kept);
+            // SAFETY: the piece's own copy, this test's alone meanwhile.
+            let copy = unsafe { std::slice::from_raw_parts_mut(set as *mut u8, VIEWPORT_SIZE) };
+            assert_eq!(copy, titles);
+            copy.fill(role);
+            set
+        })
+        .collect();
+    for (role, &copy) in (1u8..).zip(&copies) {
+        // SAFETY: as above.
+        assert!(unsafe { std::slice::from_raw_parts(copy as *const u8, VIEWPORT_SIZE) }.iter().all(|&b| b == role));
+    }
+    assert_eq!(titles, [0xAB; VIEWPORT_SIZE]);
+}
+
+#[test]
+fn the_scene_colours_use_is_stated_for_a_live_texture_alone() {
+    extern "system" fn note(gctx: usize, write: u8, texture: usize, range: *const u8, state: u16) {
+        // SAFETY: the test's context, and eight bytes of a range.
+        unsafe { (gctx as *mut [usize; 4]).write([texture, write.into(), state.into(), range.cast::<usize>().read_unaligned()]) };
+    }
+    let mut context = vec![0usize; 0x1_2200 / 8];
+    let gctx = context.as_mut_ptr() as usize;
+    let texture = std::cell::UnsafeCell::new([0u16; 12]);
+    let at = texture.get() as usize;
+    // SAFETY: the test's own memory, as long as what is read there.
+    let mut says = |texture: usize, id: u16| unsafe {
+        let view = [0usize, texture, 0x0605_0403_0201_FFFF];
+        ((at + 0x12) as *mut u16).write(id);
+        (gctx as *mut [usize; 4]).write([0; 4]);
+        ((gctx + 0x1_21A4) as *mut u8).write(0);
+        track_scene_colour(gctx, view.as_ptr() as usize, 7, note);
+        ((gctx as *const [usize; 4]).read(), ((gctx + 0x1_21A4) as *const u8).read())
+    };
+    for (texture, id) in [(0, 7), (at, 0), (at, 8), (at, u16::MAX)] {
+        assert_eq!(says(texture, id), ([0; 4], 0), "{id}");
+    }
+    assert_eq!(says(at, 7), ([at, 1, 0x105, 0x0605_0403_0201], 1));
+    // SAFETY: no view, nothing read.
+    unsafe { track_scene_colour(gctx, 0, 7, note) };
 }
 
 extern "C" fn callee(a: u64, b: u64) -> u64 {
