@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -356,17 +356,59 @@ fn unaligned_blocks() -> bool {
     })
 }
 
-/// Shapes by description key, first level shown and whether the texture is
-/// a mip handle's (`crate::mips`); `None`: the layout library does not know
-/// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+/// What a shape is kept by: a description key, the first level shown and
+/// whether the texture is a mip handle's (`crate::mips`).
+type ShapeKey = ([u32; 14], u32, bool);
+
+/// The most shapes kept ([`Shapes`]).
+const SHAPES_KEPT: usize = 4096;
+
+/// Shapes made, by what they are made from; `None`: the layout library does
+/// not know the description. At most [`SHAPES_KEPT`]: without a bound, a run
+/// that streams for hours holds the layout and the footprints of every
+/// description it ever met. The one kept longest goes first, and is made
+/// again if asked for. A texture has its shape by an `Arc` of its own, which
+/// this does not take away. (Source: docs/credits.md.)
+struct Shapes {
+    kept: BTreeMap<ShapeKey, Option<Arc<Shape>>>,
+    /// `kept`'s keys, the first kept in front.
+    order: VecDeque<ShapeKey>,
+}
+
+static SHAPES: Mutex<Shapes> = Mutex::new(Shapes::new());
+
+impl Shapes {
+    const fn new() -> Self {
+        Self { kept: BTreeMap::new(), order: VecDeque::new() }
+    }
+}
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
+    let id = (*key, first, handle);
+    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).kept.get(&id) {
         return s.clone();
     }
-    let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
+    keep_shape(&SHAPES, id, make_shape(key, first, handle).map(Arc::new))
+}
+
+/// Keeps `made` under `id`, or answers with the one another thread kept
+/// there meanwhile, so that one description has one shape and one set of
+/// footprints. What gives way is dropped behind the lock.
+fn keep_shape(shapes: &Mutex<Shapes>, id: ShapeKey, made: Option<Arc<Shape>>) -> Option<Arc<Shape>> {
+    let mut guard = shapes.lock().unwrap_or_else(|e| e.into_inner());
+    let shapes = &mut *guard;
+    if let Some(there) = shapes.kept.get(&id) {
+        return there.clone();
+    }
+    let gone = if shapes.order.len() >= SHAPES_KEPT {
+        shapes.order.pop_front().and_then(|oldest| shapes.kept.remove(&oldest))
+    } else {
+        None
+    };
+    shapes.order.push_back(id);
+    shapes.kept.insert(id, made.clone());
+    drop(guard);
+    drop(gone);
     made
 }
 
@@ -5610,6 +5652,36 @@ mod slot_filter_tests {
             t.join().unwrap();
         }
         assert_eq!(f.count(known), 1);
+    }
+}
+
+#[cfg(test)]
+mod shapes_tests {
+    use super::*;
+
+    /// A 48x48 texture of one level.
+    const KEY: [u32; 14] = [3, 0, 0, 0, 48, 0, 48, 0x10001, 28, 1, 0, 1, 0, 0];
+
+    #[test]
+    fn the_shapes_kept_are_bounded_and_a_texture_keeps_the_one_it_has() {
+        let shapes = Mutex::new(Shapes::new());
+        let id = (KEY, 0, true);
+        let held = keep_shape(&shapes, id, make_shape(&KEY, 0, true).map(Arc::new)).expect("a layout");
+        // Kept by another thread first: that one is the answer.
+        let again = keep_shape(&shapes, id, make_shape(&KEY, 0, true).map(Arc::new)).expect("a layout");
+        assert!(Arc::ptr_eq(&held, &again));
+        drop(again);
+        // Descriptions with no layout count too.
+        for first in 1..=SHAPES_KEPT as u32 {
+            assert!(keep_shape(&shapes, (KEY, first, true), None).is_none());
+        }
+        let shapes = shapes.into_inner().unwrap();
+        assert_eq!((shapes.kept.len(), shapes.order.len()), (SHAPES_KEPT, SHAPES_KEPT));
+        assert!(!shapes.kept.contains_key(&id), "the first kept went first");
+        assert!(shapes.order.iter().all(|k| shapes.kept.contains_key(k)));
+        // The texture's own is the last one left of it.
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(held.levels(), (0, 0));
     }
 }
 
