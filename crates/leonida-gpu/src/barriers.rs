@@ -1353,6 +1353,9 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Before an indirect draw of the lit windows of distant buildings
+    /// ([`is_far_windows`]).
+    FarWindows,
     /// Before the byte dump's copies (`LEONIDA_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1367,6 +1370,8 @@ impl Wait {
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
     /// - After a copy: its reads and writes before; anything after.
+    /// - Before the distant windows: their culling's writes before; the
+    ///   fetch of the arguments and the shaders' reads after.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// A global barrier whose access before is any (COMMON) has any after:
@@ -1407,6 +1412,10 @@ impl Wait {
             Wait::CardCopyBefore => CARD_COPY_WAIT,
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::FarWindows => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump if copy_source => COPY_SOURCE_WAIT,
             #[cfg(feature = "diagnostics")]
@@ -1422,6 +1431,7 @@ impl Wait {
             Wait::CardCopyBefore => "before a copy on the card of what shaders wrote",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::FarWindows => "before a draw of distant windows",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1434,9 +1444,36 @@ impl Wait {
             Wait::CardCopyBefore => stats::SITE_CARD_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::FarWindows => stats::SITE_FAR_WINDOWS,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// Whether a program is the pixel shader of the distant buildings' lit
+/// windows (asked once a pipeline: `HostPipeline::far_windows`).
+///
+/// Their culling, a dispatch, writes what the draw after it reads twice: as
+/// its indirect arguments and from its shaders. The title's own barrier does
+/// not name both, which a console's caches forgive; on a PC the draw could
+/// start with last frame's instances or none, and the windows stood white or
+/// flashed at night. [`Wait::FarWindows`] goes ahead of each such draw
+/// (`crate::draw` `State::execute_indirect`), of no other. Adapted from a
+/// GPL-3.0-or-later port (docs/credits.md).
+pub(crate) fn is_far_windows(stage: &str, hash: &str) -> bool {
+    stage == "pixel" && hash.eq_ignore_ascii_case("a09dcf112c9345a7")
+}
+
+/// `LEONIDA_FAR_WINDOWS_WAIT` (on; `0`: the title's barriers alone), read
+/// once, at the first such draw.
+#[cold]
+pub(crate) fn far_windows_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_FAR_WINDOWS_WAIT");
+        tracing::info!(on, "distant windows: a wait for their culling before their indirect draws (LEONIDA_FAR_WINDOWS_WAIT)");
+        on
+    })
 }
 
 /// [`Wait::CopyBefore`] on `list`, ahead of one buffer copy that
@@ -2275,7 +2312,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_CARD_COPY_BEFORE: usize = 34;
-    const COUNTERS: usize = 35;
+    pub(crate) const SITE_FAR_WINDOWS: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2444,7 +2482,7 @@ pub(crate) mod stats {
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before copies on the card of what shaders wrote \
              (LEONIDA_COPY_SOURCE_BARRIER), {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} before draws of distant windows; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2455,6 +2493,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_FAR_WINDOWS],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2465,6 +2504,25 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wait_ahead_of_distant_windows_covers_the_arguments_and_the_shaders() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let g = Wait::FarWindows.global_with(true);
+        assert!(g.orders_indirect());
+        let after = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        assert_eq!(g.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, after as u32]);
+        let reads = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+        assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
+    }
+
+    #[test]
+    fn only_the_distant_windows_pixel_shader_asks_for_the_wait() {
+        assert!(is_far_windows("pixel", "a09dcf112c9345a7") && is_far_windows("pixel", "A09DCF112C9345A7"));
+        for (stage, hash) in [("vertex", "a09dcf112c9345a7"), ("compute", "a09dcf112c9345a7"), ("pixel", "a09dcf112c9345a6"), ("pixel", "")] {
+            assert!(!is_far_windows(stage, hash), "{stage} {hash}");
+        }
+    }
 
     #[test]
     fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {

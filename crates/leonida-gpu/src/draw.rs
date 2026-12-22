@@ -8943,6 +8943,10 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none() && split > 1)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // (Ahead of the refresh and of the fetch.)
+        if p.far_windows && crate::barriers::far_windows_wait() {
+            crate::barriers::wait(list, crate::barriers::Wait::FarWindows);
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
