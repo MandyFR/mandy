@@ -5,13 +5,20 @@
 //! `multiplier` pictures. Where that runs past the screen's refresh, the
 //! pictures above it are dropped or tear, and on a variable-refresh screen
 //! the frames leave its range: generated frames are shown unevenly. The cap
-//! paces the title's own frames through Reflex's frame limiter
-//! (`sl::ReflexOptions::frameLimitUs`) so that `base x multiplier` stays at
-//! the shown rate asked for: `auto` takes the screen's refresh less the usual
-//! variable-refresh margin (`hz - hz^2 / 3600`: 138 at 144 Hz, 116 at 120 Hz,
-//! 224 at 240 Hz), or a number names the shown rate. The limiter goes with
-//! the multiplier DLSS-G was switched to, and is lifted (0) when the cap is
-//! off or cannot be worked out (no refresh known, a base rate under 10).
+//! goes through Reflex's frame limiter (`sl::ReflexOptions::frameLimitUs`):
+//! `auto` takes the screen's refresh less the usual variable-refresh margin
+//! (`hz - hz^2 / 3600`: 138 at 144 Hz, 116 at 120 Hz, 224 at 240 Hz), or a
+//! number names the shown rate.
+//!
+//! The limiter counts the pictures shown, the generated ones among them, so
+//! it is given the interval of the shown rate as it is, whatever the
+//! multiplier: the title's own frames come out at the cap divided by it. (On
+//! an RTX 4070 Laptop at 2x, 2026-12-22, a limit of 50,000 us showed 20 to 22
+//! pictures a second and one of 25,000 us 40 to 41, half of them the title's.
+//! The limit was the shown interval times the multiplier before, which asked
+//! for half the cap at 2x and a quarter at 4x.) It is lifted (0) when the cap
+//! is off or cannot be worked out: no refresh known, or a cap that would
+//! leave the title under 10 frames a second of its own.
 
 use std::sync::OnceLock;
 
@@ -93,18 +100,18 @@ pub(crate) fn shown_millihz(request: Request, refresh_millihz: Option<u32>) -> O
     }
 }
 
-/// Reflex's frame limit for the title's frames, in microseconds, with each
-/// shown as `multiplier` pictures (1: none generated). 0: no limit.
+/// Reflex's frame limit for the cap, in microseconds, with each of the
+/// title's frames shown as `multiplier` pictures (1: none generated): the
+/// time between two pictures shown, which is what the limiter counts. The
+/// multiplier only says whether the title keeps a base rate worth limiting.
+/// 0: no limit.
 pub(crate) fn interval_us(request: Request, refresh_millihz: Option<u32>, multiplier: u32) -> u32 {
     let Some(shown) = shown_millihz(request, refresh_millihz) else { return 0 };
-    let multiplier = u64::from(multiplier.clamp(1, 6));
-    let base = shown / multiplier;
-    if base < MIN_BASE_MILLIHZ {
+    if shown / u64::from(multiplier.clamp(1, 6)) < MIN_BASE_MILLIHZ {
         return 0;
     }
-    // 1 s / base, rounded up: never a hair faster than the cap.
-    let us = (1_000_000_000 * multiplier).div_ceil(shown);
-    u32::try_from(us).unwrap_or(0)
+    // 1 s / shown, rounded up: never a hair faster than the cap.
+    u32::try_from(1_000_000_000u64.div_ceil(shown)).unwrap_or(0)
 }
 
 /// The refresh of the screen window `hwnd` is on, in thousandths of a
@@ -176,20 +183,42 @@ mod tests {
         assert_eq!(shown_millihz(Request::Shown(100_000), None), Some(100_000));
     }
 
+    /// What the limiter makes of a limit: pictures shown a second, and the
+    /// title's own among them.
+    fn paced(us: u32, multiplier: u32) -> (f64, f64) {
+        let shown = 1e6 / f64::from(us);
+        (shown, shown / f64::from(multiplier))
+    }
+
+    /// 2026-12-22, `LEONIDA_FG_FRAME_CAP=40` at 2x: 20 pictures a second, ten
+    /// of them the title's.
     #[test]
-    fn the_title_is_paced_so_base_times_multiplier_is_the_cap() {
-        // 144 Hz, auto: 138.24 shown; 2x -> 69.12 base -> 14 468 us.
-        assert_eq!(interval_us(Request::Auto, Some(144_000), 2), 14_468);
-        // 3x: 46.08 base.
-        assert_eq!(interval_us(Request::Auto, Some(144_000), 3), 21_702);
-        // No frame generation: the shown cap is the base.
+    fn a_cap_of_40_at_2x_shows_40_of_which_20_are_the_titles() {
+        let us = interval_us(Request::Shown(40_000), None, 2);
+        assert_eq!(us, 25_000);
+        assert_eq!(paced(us, 2), (40.0, 20.0));
+        // As measured with that limit, and with the one it was given before.
+        assert_eq!(paced(50_000, 2), (20.0, 10.0));
+    }
+
+    #[test]
+    fn the_limit_is_the_shown_rates_whatever_the_multiplier() {
+        // 144 Hz, auto: 138.24 shown, at 2x to 6x and with none generated.
+        for multiplier in 1..=6 {
+            let us = interval_us(Request::Auto, Some(144_000), multiplier);
+            assert_eq!(us, 7_234);
+            let (shown, own) = paced(us, multiplier);
+            assert!(shown <= 138.24 && shown > 138.2, "{shown}");
+            assert!((own * f64::from(multiplier) - shown).abs() < 1e-9);
+        }
         assert_eq!(interval_us(Request::Shown(120_000), None, 1), 8_334);
         // Off, or no refresh known with auto: no limit.
         assert_eq!(interval_us(Request::Off, Some(144_000), 2), 0);
         assert_eq!(interval_us(Request::Auto, None, 2), 0);
-        // A base under 10 a second is not a cap.
+        // The title left under 10 frames a second: not a cap anyone wants.
         assert_eq!(interval_us(Request::Shown(30_000), None, 4), 0);
+        assert_ne!(interval_us(Request::Shown(30_000), None, 3), 0);
         // The multiplier is held to what DLSS-G gives (6x at most).
-        assert_eq!(interval_us(Request::Shown(600_000), None, 9), interval_us(Request::Shown(600_000), None, 6));
+        assert_ne!(interval_us(Request::Shown(60_000), None, 9), 0);
     }
 }

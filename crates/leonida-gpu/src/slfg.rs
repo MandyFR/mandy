@@ -978,9 +978,10 @@ pub(crate) fn frame_limit_us() -> u32 {
     CAP_US.load(Relaxed)
 }
 
-/// The shown-frame cap (`LEONIDA_FG_FRAME_CAP`) kept to the multiplier
-/// DLSS-G was switched to: Reflex's frame limit given again when it changes.
-/// Off (the default), nothing is done.
+/// The shown-frame cap (`LEONIDA_FG_FRAME_CAP`) given to Reflex: its frame
+/// limit, again where it changes (the screen's refresh with `auto`, or a
+/// multiplier too high for the cap, [`crate::fgcap::interval_us`]). Off (the
+/// default), nothing is done.
 fn keep_cap(hwnd: windows::Win32::Foundation::HWND, multiplier: u32) {
     let request = crate::fgcap::request();
     if request == crate::fgcap::Request::Off {
@@ -997,7 +998,8 @@ fn keep_cap(hwnd: windows::Win32::Foundation::HWND, multiplier: u32) {
         multiplier,
         refresh_hz = refresh.map(|r| r / 1000),
         frame_limit_us = us,
-        base_fps = if us == 0 { 0.0 } else { 1e6 / f64::from(us) },
+        shown_fps = if us == 0 { 0.0 } else { 1e6 / f64::from(us) },
+        own_fps = if us == 0 { 0.0 } else { 1e6 / f64::from(us) / f64::from(multiplier.max(1)) },
         result = abi::result_name(code),
         "Streamline: Reflex frame limit for the shown-frame cap (LEONIDA_FG_FRAME_CAP)"
     );
