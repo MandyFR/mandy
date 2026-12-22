@@ -464,16 +464,17 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
-    let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
-    let mask = s.m.extract(b, r, 0);
+    let zeroed = lower::user_zero_wanted(HwStage::Ps);
+    let mask = quad_mask_dword(&mut s, h, zeroed);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let dword = |index, kind| UserData { index, slot: 0, root: RootType::Other(kind), dword: 0 };
+    let mut user_data = vec![dword(0, USER_QUAD_MASK)];
+    user_data.extend(zeroed.then(|| dword(1, USER_ZERO)));
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -489,6 +490,26 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         lds_meetings: [0; 2],
         packed_outputs: false,
     })
+}
+
+/// [`quad_mask_ps`]'s mask, user-data dword 0, read through `h` in the entry block; with
+/// `zeroed`, at a row the host's zero is added to (dword 1, [`USER_ZERO`]), as every other read
+/// of a graphics stage's user data on NVIDIA (`lower::Lower::user_at`). (Source:
+/// docs/credits.md.)
+fn quad_mask_dword(s: &mut shader::Shader, h: bitcode::V, zeroed: bool) -> bitcode::V {
+    let b = s.entry;
+    s.user_data = 1 + u32::from(zeroed);
+    let load = |s: &mut shader::Shader, row| {
+        s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row])
+    };
+    let row = s.m.i32(0);
+    let mut r = load(s, row);
+    if zeroed {
+        let zero = s.m.extract(b, r, 1);
+        let row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        r = load(s, row);
+    }
+    s.m.extract(b, r, 0)
 }
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh

@@ -3930,7 +3930,7 @@ pub fn host_nvidia() -> bool {
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -20281,6 +20281,41 @@ pub(super) mod int_image_load_tests {
         let (user_data, dxil) = lower_with_user_zero(false);
         assert!(user_data.iter().all(|u| u.root != zero), "{user_data:?}");
         assert_eq!(dxil, emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]));
+    }
+
+    #[test]
+    fn the_quad_mask_of_a_pipeline_without_a_pixel_stage_is_read_at_an_unknown_row() {
+        // The mask's own row, then the zero's and the mask's at that row plus the zero.
+        let rows = |zeroed: bool| {
+            let mut s = crate::emit::shader::Shader::new(true);
+            let h = s.user_data_handle();
+            crate::emit::quad_mask_dword(&mut s, h, zeroed);
+            (s.m.cbuffer_rows(h).into_iter().map(|(row, added)| (row, added.is_some())).collect::<Vec<_>>(), s.user_data)
+        };
+        assert_eq!(rows(false), (vec![(0, false)], 1));
+        assert_eq!(rows(true), (vec![(0, false), (0, true)], 2));
+        // The stage made for a first stage that writes a position alone: a container of one part,
+        // `OSG1`, with SV_Position in four floats at row 0.
+        let mut part: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xf, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        part.extend(b"SV_Position\0");
+        let mut first = b"DXBC".to_vec();
+        first.extend([0; 16]);
+        first.extend([1, 44 + part.len() as u32, 1, 36].iter().flat_map(|v: &u32| v.to_le_bytes()));
+        first.extend(b"OSG1");
+        first.extend((part.len() as u32).to_le_bytes());
+        first.extend(part);
+        for nvidia in [false, true] {
+            super::TEST_HOST_NVIDIA.set(Some(nvidia));
+            let made = crate::emit::quad_mask_ps(&first);
+            super::TEST_HOST_NVIDIA.set(None);
+            let made = made.expect("a stage");
+            let mut asked = vec![(0, RootType::Other(crate::emit::USER_QUAD_MASK))];
+            asked.extend(nvidia.then_some((1, RootType::Other(crate::emit::USER_ZERO))));
+            assert_eq!(made.user_data.iter().map(|u| (u.index, u.root)).collect::<Vec<_>>(), asked);
+            if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut made.dxil.clone()).expect("DXIL validation failed");
+            }
+        }
     }
 
     /// A pixel program that reads its four root constants (user data 0 to 3, `s0..s3`) and
