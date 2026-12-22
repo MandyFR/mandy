@@ -13,6 +13,17 @@
 const ANY_V4: Ipv4Addr = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
 const ANY_V6: Ipv6Addr = if cfg!(test) { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
 
+/// The address of this PC on one of its networks, for a socket of that network: not in the tests
+/// either, where Windows' firewall would ask the person at the PC about each new test program.
+const fn on_adapter(ip: Ipv4Addr) -> Ipv4Addr {
+    if cfg!(test) { Ipv4Addr::LOCALHOST } else { ip }
+}
+
+/// The relay of this PC's own rooms; the tests' is heard on this PC alone, as their sockets are.
+fn own_relay(port: u16) -> std::io::Result<RelayServerHandle> {
+    if cfg!(test) { RelayServerHandle::spawn_loopback(port) } else { RelayServerHandle::spawn_local(port) }
+}
+
 /// The player a packet speaks for. A kill notice names two and speaks for neither.
 fn packet_speaker(packet: &MycpPacket) -> Option<u32> {
     match packet {
