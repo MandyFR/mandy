@@ -600,6 +600,13 @@ fn cube_arrays_on() -> bool {
     *ON.get_or_init(|| std::env::var("LEONIDA_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
 }
 
+/// Pixel programs that read the words of their tables' lists through root constant buffers, as
+/// every compute program does (`shader::root_lists`). The constant cache serves a word every pixel
+/// reads at one place faster than a memory load does, but each draw sets the buffers and the cache is
+/// small, so not every pixel program gains: those here do, or are of a kind that does (with the
+/// entries). `LEONIDA_ROOT_TABLES_PIXEL=0` leaves them all out.
+const ROOT_LISTS: &[u64] = include!("by_hash/root_lists.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -637,10 +644,18 @@ pub(super) struct Lowering {
     pub decal_guarded_reciprocals: &'static [usize],
     /// [`RAY_CHECKED_TAPS`].
     pub ray_checked: Option<RayChecked>,
+    /// [`ROOT_LISTS`].
+    pub root_lists: bool,
     /// The program's hash and the ray-tracing diagnostics switched on for it
     /// (`sites::rt_diagnostics`): only where one is on and its sites give the corners
     /// (`sites::gives_corners`).
     pub rt_diagnostics: Option<(u64, u8)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the details [`lowering_of`] gives every program on this thread.
+    static LOWERING_TEST: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
 }
 
 /// The lowering details of the program in `c`.
@@ -649,6 +664,10 @@ pub(super) fn lowering(c: &Container) -> Lowering {
 }
 
 fn lowering_of(h: u64) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = LOWERING_TEST.get() {
+        return l;
+    }
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -672,6 +691,7 @@ fn lowering_of(h: u64) -> Lowering {
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
+        root_lists: ROOT_LISTS.contains(&h) && super::shader::root_tables_pixel(),
         rt_diagnostics: rt_diagnostics_of(h, super::sites::rt_diagnostics()),
     }
 }
@@ -702,6 +722,7 @@ thread_local! {
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
             ray_checked: None,
+            root_lists: false,
             rt_diagnostics: None,
         }) };
 }
@@ -856,6 +877,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             *f.finalize().as_bytes()
         }
     };
+    // And the form a replacement takes, for the programs that have one.
+    let digest = super::shader::replaced_keyed(digest, h);
     // (the code is scanned only with the switch on)
     let on = super::lower::cube_grad_sample();
     let cube_grads = on
@@ -1030,7 +1053,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, cube_arrays, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math, decal_guarded_reciprocals, ray_checked,
+            decal_finite_math, decal_guarded_reciprocals, ray_checked, root_lists,
             // keyed by `rt_diagnostics_keyed`, only where on
             rt_diagnostics: _,
         } = l;
@@ -1061,7 +1084,7 @@ fn rules_digest_with_scoped(
             f.u64(10);
         }
         if cube_arrays {
-            f.u64(25);
+            f.u64(26);
         }
         if shadow_atlas {
             f.u64(19);
@@ -1088,6 +1111,9 @@ fn rules_digest_with_scoped(
             }
             f.u32(no_ray);
             f.list(taps, |f, &at| f.usize(at));
+        }
+        if root_lists {
+            f.u64(25);
         }
         any = true;
     }
@@ -1308,7 +1334,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1322,6 +1348,8 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("ROOT_LISTS", ROOT_LISTS.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1775,6 +1803,23 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// The cache keeps apart a program that samples a cube array, one that reads its lists through
+    /// the root, one that does both and one that does neither, whichever lists name it.
+    #[test]
+    fn cube_arrays_and_root_lists_are_told_apart_in_a_programs_key() {
+        let of = |cube_arrays: bool, root_lists: bool| {
+            LOWERING_TEST.set(Some(Lowering { cube_arrays, root_lists, ..Lowering::default() }));
+            let digest = rules_digest(1, None, Rules::default(), false, None);
+            LOWERING_TEST.set(None);
+            digest
+        };
+        let forms = [of(false, false), of(true, false), of(false, true), of(true, true)];
+        for (k, form) in forms.iter().enumerate() {
+            assert!(!forms[..k].contains(form), "form {k} has another's key");
+        }
+        assert!(CUBE_ARRAYS.iter().all(|h| !ROOT_LISTS.contains(h)), "no program is in both today");
     }
 
     /// The far lamps' six programs, and no other, sample a cube array.

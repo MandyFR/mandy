@@ -28,7 +28,8 @@
 //! (256 by default), or sooner when storing more would leave its drive
 //! with less than [`KEEP_FREE`] free ([`Room`]).
 //!
-//! With `LEONIDA_DSTORAGE_STORE_ZLIB` (on by default) plain zlib requests
+//! With `LEONIDA_DSTORAGE_STORE_ZLIB=1` (off by default: writing these while
+//! the game streams froze it for seconds) plain zlib requests
 //! from a file of [`ZLIB_STORE_MIN_BYTES`] or more are kept too, in the same
 //! two files. They have a budget of their own, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`
 //! (8192 by default), which takes nothing from BCPack's, and the drive's
@@ -230,10 +231,16 @@ fn parse_zlib_cap_bytes(raw: Option<&str>) -> u64 {
 }
 
 /// `LEONIDA_DSTORAGE_STORE_ZLIB`: plain zlib requests are kept and served
-/// too; on by default, read once.
+/// too; off by default, read once.
 fn store_zlib_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_STORE_ZLIB"))
+    *ON.get_or_init(|| store_zlib_asked(std::env::var_os("LEONIDA_DSTORAGE_STORE_ZLIB").as_deref()))
+}
+
+/// Only when asked for: these are written while the game streams, and the
+/// writes froze it for seconds, with the store full or still filling.
+fn store_zlib_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    leonida_core::switch::value_on("LEONIDA_DSTORAGE_STORE_ZLIB", value)
 }
 
 /// Plain zlib requests served from the store and the bytes of them, and
@@ -1302,6 +1309,14 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_zlib_is_written_to_the_drive_only_when_asked_for() {
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert!(!store_zlib_asked(off.map(std::ffi::OsStr::new)), "{off:?}");
+        }
+        assert!(store_zlib_asked(Some(std::ffi::OsStr::new("1"))));
+    }
 
     const GB: u64 = 1 << 30;
 

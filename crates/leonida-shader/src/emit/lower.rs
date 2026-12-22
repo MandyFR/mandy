@@ -3066,7 +3066,7 @@ fn select_root_constants(
 ) -> std::collections::BTreeMap<(u8, u16), super::RootConstants> {
     use std::collections::BTreeMap;
     let mut out = BTreeMap::new();
-    if x.native.stage != HwStage::Cs || !super::root_tables() {
+    if x.native.stage != HwStage::Cs || !super::shader::program_root_tables() {
         return out;
     }
     #[derive(Default)]
@@ -12234,7 +12234,7 @@ impl<'a> Lower<'a> {
         if props != (11, 0) {
             self.note_slot(src);
             // (a texture's slot has no shift; typed, raw and structured buffers: shapes 10 to 12)
-            if matches!(props.0 & 0xFF, 10..=12) && super::shader::packed_shifts() && self.through_tables(src, false) {
+            if matches!(props.0 & 0xFF, 10..=12) && super::shader::program_packed_shifts() && self.through_tables(src, false) {
                 return self.without_shift(index);
             }
             return index;
@@ -12316,7 +12316,7 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let named = if buffer && super::shader::packed_shifts() { self.without_shift(entry) } else { entry };
+        let named = if buffer && super::shader::program_packed_shifts() { self.without_shift(entry) } else { entry };
         let slot = self.s.m.select(c, in_heap, heap_view, named);
         // (The shift drops the flag: offsets are below 2^32 bytes.) With `CBV_RAW_GROUPS`, the
         // host's bound on the units stated in the code ([`super::shader::IN_HEAP_UNITS`]: every
@@ -12761,7 +12761,7 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let shift = if !super::shader::packed_shifts() {
+        let shift = if !super::shader::program_packed_shifts() {
             self.shift_at(index)
         } else if self.through_tables(src, true) {
             let c = self.cur;
@@ -12961,13 +12961,12 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
-        // A table's entry at a place fixed in a compute program's code: its word, through a root
-        // constant buffer.
+        // A table's entry at a place fixed in the code of a program that reads its lists so
+        // ([`super::shader::root_lists`]): its word, through a root constant buffer.
         if root == RootType::Table
             && !sampler
-            && self.x.native.stage == HwStage::Cs
             && a.dynamic.is_none()
-            && super::root_tables()
+            && super::shader::root_lists(self.x.native.stage)
             && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
             && at / 32 < super::shader::TABLE_LIST_WORDS
             && let slot = self.x.native.layout[a.param].slot
@@ -21573,6 +21572,121 @@ mod cube_grad_tests {
         for dxil in [&array, &cubes] {
             let names = super::int_image_load_tests::dxil_names(dxil);
             assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+        }
+    }
+
+    /// A pixel program that samples an array image, its view and its sampler in the table `s[0:1]`,
+    /// at the coordinates in `s[4:6]`; validated where `dxil.dll` is.
+    fn sampled_array_ps(cube_arrays: bool, root_lists: bool) -> super::Lowered {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        use super::super::shader::ROOT_TABLES_TEST;
+        use super::super::validator::Validator;
+        use crate::native::{HwStage, NativeProgram, RootParam, StageIo};
+        use crate::{io, ir, resource, structure};
+        // s_mov_b32 s1, 0; s_load_dwordx8 s[16:23], s[0:1], 0; s_load_dwordx4 s[24:27], s[0:1], 32;
+        // v_mov_b32 v1..v3, s4..s6; image_sample_lz v5, [v1, v2, v3], s[16:23], s[24:27] dmask:0x1
+        // dim:SQ_RSRC_IMG_2D_ARRAY; exp mrt0 v5, v5, v5, v5 done vm; s_endpgm
+        let words = [
+            0xBE81_0380,
+            0x3D << 26 | 0x03 << 18 | 16 << 6,
+            125 << 25,
+            0x3D << 26 | 0x02 << 18 | 24 << 6,
+            125 << 25 | 32,
+            vop1(0x001, 1, 4),
+            vop1(0x001, 2, 5),
+            vop1(0x001, 3, 6),
+            0x3C << 26 | 0x27 << 18 | 1 << 8 | 5 << 3,
+            6 << 21 | 4 << 16 | 5 << 8 | 1,
+            0xF800_180F,
+            0x0505_0505,
+            0xBF81_0000,
+        ];
+        let param = |root, sgprs, user_data, slot| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind, table_offset_dwords, dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![param(RootType::Table, 1, 0, 1), param(RootType::Constants, 4, 4, 0)],
+            used: vec![used(ResourceType::Srv, 0, 8), used(ResourceType::Sampler, 8, 4)],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xf,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let _lowering = enter_lowering(Lowering { cube_arrays, root_lists, ..Lowering::default() });
+        ROOT_TABLES_TEST.set(Some(true));
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        ROOT_TABLES_TEST.set(None);
+        let lowered = lowered.expect("lower");
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone()).expect("a valid program");
+        }
+        lowered
+    }
+
+    /// A pixel program both `by_hash::CUBE_ARRAYS` and `by_hash::ROOT_LISTS` name has what each of
+    /// them gives: the cube array sampled, and its lists read through the root.
+    #[test]
+    fn a_program_in_both_lists_samples_a_cube_array_through_root_lists() {
+        let forms = [(false, false), (true, false), (false, true), (true, true)];
+        let lowered = forms.map(|(cube_arrays, root_lists)| sampled_array_ps(cube_arrays, root_lists));
+        for ((cube_arrays, root_lists), l) in forms.iter().zip(&lowered) {
+            let form = format!("cube array {cube_arrays}, root lists {root_lists}");
+            assert_eq!(!l.table_lists.is_empty(), *root_lists, "{form}");
+            let names = super::int_image_load_tests::dxil_names(&l.dxil);
+            assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{form}: {names:?}");
+        }
+        for k in 1..forms.len() {
+            for j in 0..k {
+                assert_ne!(lowered[k].dxil, lowered[j].dxil, "{:?} and {:?}", forms[k], forms[j]);
+            }
         }
     }
 

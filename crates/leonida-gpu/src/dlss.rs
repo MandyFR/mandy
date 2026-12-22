@@ -254,7 +254,57 @@ pub fn not_used(why: &str) {
 
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
-    NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+    NOT_USED.get().is_none()
+        && RESET_REQUEST.load(Relaxed) != 0
+        && RENDER_THREAD.load(Relaxed)
+        && !reset_later()
+}
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// Whether a change of upscaler while the title runs waits for the next
+/// start on this card (`LEONIDA_UPSCALER_RESET_LATER`): `auto` (unset, the
+/// default) on AMD's cards, `1` on every card, `0` on none. On AMD a frame
+/// reset in play was followed by a lost device, or kept the old size's
+/// memory, in reports of other ports (docs/credits.md). Known once the host
+/// device is made; before it, `auto` is no.
+fn reset_later() -> bool {
+    static LATER: OnceLock<bool> = OnceLock::new();
+    if let Some(&later) = LATER.get() {
+        return later;
+    }
+    // Not `crate::xefg::host_vendor`, which would make the host device here.
+    let Some(vendor) = crate::host::host_if_initialized().and_then(|h| h.adapter_vendor_id())
+    else {
+        return reset_later_for(
+            std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(),
+            None,
+        );
+    };
+    *LATER.get_or_init(|| {
+        let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
+        let later = reset_later_for(value.as_deref(), Some(vendor));
+        tracing::info!(
+            later,
+            vendor = format_args!("{vendor:#06x}"),
+            "upscaler: a change while the title runs waits for the next start (LEONIDA_UPSCALER_RESET_LATER)"
+        );
+        later
+    })
+}
+
+/// [`reset_later`] for the value `value` of the variable on a card of
+/// vendor `vendor`.
+fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>) -> bool {
+    let said = value
+        .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match said.as_str() {
+        "1" | "on" | "true" | "yes" => true,
+        "0" | "off" | "false" | "no" => false,
+        _ => vendor == Some(AMD),
+    }
 }
 
 /// For the settings menu: how the upscaler stands against what was asked
@@ -310,6 +360,9 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    if reset_later() {
+        return;
+    }
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -340,7 +393,15 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
-    let asked = asked_for();
+    let mut asked = asked_for();
+    // A reset of the title's own while it runs keeps what was taken where a
+    // change waits for the next start ([`reset_later`]).
+    if reset_later()
+        && let was = TAKEN.load(Relaxed)
+        && was != NOT_TAKEN
+    {
+        asked = was;
+    }
     tell_mip_bias(asked);
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -2898,4 +2959,30 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod reset_later_tests {
+    use super::{AMD, reset_later_for};
+    use std::ffi::OsStr;
+
+    const NVIDIA: u32 = 0x10DE;
+
+    #[test]
+    fn unset_waits_on_amd_alone() {
+        assert!(reset_later_for(None, Some(AMD)));
+        assert!(!reset_later_for(None, Some(NVIDIA)));
+        assert!(!reset_later_for(None, None));
+        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD)));
+    }
+
+    #[test]
+    fn set_values_hold_on_every_card() {
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA)), "{on}");
+        }
+        for off in ["0", "off", "False", " no "] {
+            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD)), "{off}");
+        }
+    }
 }
