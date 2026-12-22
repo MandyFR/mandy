@@ -3626,6 +3626,81 @@ fn idle(p: &mut Presenting, each: u32, has_inputs: bool) {
     }
 }
 
+/// The title's frames with inputs FSR's frame generation is held back for on an AMD card ([`fsr_held`]).
+const FSR_HOLD_RADEON: u32 = 120;
+
+/// The title's frames in a row without inputs and out of play ([`crate::pipeline::in_play`]) after which the next ones
+/// with inputs are held back again: a loading screen. Its map and pause screens come without inputs too, in play.
+const FSR_HOLD_GAP: u32 = 30;
+
+/// `LEONIDA_FSR_FG_HOLD_FRAMES`: that many frames on any card (`0`: none); unset, or no number,
+/// [`FSR_HOLD_RADEON`] on an AMD card on Windows (`radeon`) and none on any other.
+fn fsr_hold_frames(asked: Option<&str>, radeon: bool) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if radeon { FSR_HOLD_RADEON } else { 0 })
+}
+
+/// Where [`fsr_held`] stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FsrHold {
+    /// The title's frames without inputs and out of play since the last one with inputs.
+    loading: u32,
+    /// The frames with inputs still to hold back.
+    left: u32,
+}
+
+impl FsrHold {
+    /// At the start: the first `frames` with inputs are held back.
+    const fn new(frames: u32) -> FsrHold {
+        FsrHold { loading: 0, left: frames }
+    }
+
+    /// A frame of the title's, with inputs or not, in play or not: whether it is held back. After more than
+    /// [`FSR_HOLD_GAP`] of a loading screen's the next `frames` with inputs are again.
+    fn step(&mut self, has_inputs: bool, in_play: bool, frames: u32) -> bool {
+        if !has_inputs {
+            self.loading = self.loading.saturating_add(u32::from(!in_play));
+            if self.loading > FSR_HOLD_GAP {
+                self.left = frames;
+            }
+            return false;
+        }
+        self.loading = 0;
+        let held = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        held
+    }
+}
+
+/// Whether FSR's frame generation leaves this frame of the title's alone: neither a context made nor a frame
+/// generated, the frame presented as it is, in the first frames with inputs after the start and after a loading
+/// screen ([`fsr_hold_frames`]). On RX 6000 and RX 9000 cards another port saw the card stop about 40 ms after the
+/// world's first frame with it on, while the world's textures and structures are still made; about two seconds later
+/// it runs as ever. Every picture of the title's is shown meanwhile. Not for the other generators.
+// Adapted: see docs/credits.md.
+fn fsr_held(generator: Generator, has_inputs: bool) -> bool {
+    if generator != Generator::Fsr {
+        return false;
+    }
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_FSR_FG_HOLD_FRAMES").ok();
+        let frames = fsr_hold_frames(asked.as_deref(), crate::radeon::on_windows().is_some());
+        if frames > 0 {
+            tracing::info!(
+                frames,
+                "FSR frame generation: held back for the first frames of the world and after each loading screen \
+                 (LEONIDA_FSR_FG_HOLD_FRAMES=0: not)"
+            );
+        }
+        frames
+    });
+    if frames == 0 {
+        return false;
+    }
+    static HOLD: Mutex<Option<FsrHold>> = Mutex::new(None);
+    held(&HOLD).get_or_insert(FsrHold::new(frames)).step(has_inputs, has_inputs || crate::pipeline::in_play(), frames)
+}
+
 /// NGX's `PlatformError`.
 const PLATFORM_ERROR: u32 = 0xBAD0_0002;
 
@@ -3736,9 +3811,13 @@ pub(crate) fn present(
     }
     let Some(inputs) = inputs else {
         idle(p, each, false);
+        fsr_held(generator, false);
         return aside(p, &NO_INPUTS);
     };
     idle(p, each, true);
+    if fsr_held(generator, true) {
+        return aside(p, &STEPPED_ASIDE);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -4862,6 +4941,52 @@ mod held_tests {
             assert_eq!(held_count(true, asked), 0, "{asked}");
             assert_eq!(held_count(false, asked), asked, "{asked}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fsr_hold_tests {
+    use super::{FSR_HOLD_GAP, FSR_HOLD_RADEON, FsrHold, fsr_hold_frames};
+
+    #[test]
+    fn only_a_radeon_is_held_back_unless_asked() {
+        assert_eq!(fsr_hold_frames(None, true), FSR_HOLD_RADEON);
+        assert_eq!(fsr_hold_frames(None, false), 0, "an NVIDIA or Intel card, or Wine: as before");
+        assert_eq!(fsr_hold_frames(Some("0"), true), 0);
+        assert_eq!(fsr_hold_frames(Some(" 30 "), false), 30);
+        assert_eq!(fsr_hold_frames(Some("on"), true), FSR_HOLD_RADEON);
+        assert_eq!(fsr_hold_frames(Some("on"), false), 0);
+    }
+
+    #[test]
+    fn the_first_frames_are_held_back_and_those_after_a_loading_screen() {
+        let mut hold = FsrHold::new(3);
+        let run = |hold: &mut FsrHold, inputs: bool, in_play: bool, n: u32| {
+            (0..n).filter(|_| hold.step(inputs, in_play, 3)).count()
+        };
+        // Menus without inputs before the world, then its first frames.
+        assert_eq!(run(&mut hold, false, false, 500), 0);
+        assert_eq!(run(&mut hold, true, true, 100), 3);
+        // The map or a pause, however long: the title is in play.
+        assert_eq!(run(&mut hold, false, true, 5000), 0);
+        assert_eq!(run(&mut hold, true, true, 100), 0);
+        // A loading screen.
+        assert_eq!(run(&mut hold, false, false, FSR_HOLD_GAP + 1), 0);
+        assert_eq!(run(&mut hold, true, true, 100), 3);
+        // A few frames without inputs hold nothing back.
+        assert_eq!(run(&mut hold, false, false, FSR_HOLD_GAP), 0);
+        assert_eq!(run(&mut hold, true, true, 10), 0);
+    }
+
+    /// The hold is asked at both kinds of frame, and before anything of the generator's is made.
+    #[test]
+    fn a_frame_held_back_makes_no_context() {
+        let text = include_str!("dlssfg.rs").replace("\r\n", "\n");
+        let present = &text[text.find("pub(crate) fn present(\n    host: &Host,").expect("present")..];
+        let at = |what: &str| present.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+        assert!(at("fsr_held(generator, false);") < at("if fsr_held(generator, true) {"));
+        assert!(at("if fsr_held(generator, true) {") < at("p.pictures_for("));
+        assert!(at("p.pictures_for(") < at("make_feature(list, wanted)"));
     }
 }
 

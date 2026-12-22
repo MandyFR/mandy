@@ -1221,6 +1221,11 @@ pub fn ingame_tick() {
     make::ingame_tick();
 }
 
+/// Whether the title is in play: neither its main menu nor a loading screen (`make::in_play`).
+pub(crate) fn in_play() -> bool {
+    make::in_play()
+}
+
 /// Sets what places the calling pipeline worker on a hybrid processor's efficiency cores in play (`true`) or
 /// back on all of the process's processors (`false`), and what puts another worker (a thread handle with the
 /// rights to set its affinity) back on all of them when a title thread waits for its pipeline

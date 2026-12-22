@@ -1423,7 +1423,7 @@ fn note_held(now: u64) {
 /// [`IN_PLAY_WAITS_AT_MOST_MS`]). Not during the menu and the loadings, nor in the first start's processes,
 /// nor at all without the tick's hook for this build: nothing changes from the earlier behaviour then. Logs
 /// nothing (asked under the queue's lock).
-fn in_play() -> bool {
+pub(super) fn in_play() -> bool {
     in_play_from(
         LAST_TICK_MS.load(Ordering::Relaxed),
         IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed),
