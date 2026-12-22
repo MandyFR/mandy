@@ -70,6 +70,9 @@ fn view_in(lang: &str, mut view: View) -> View {
         return view;
     }
     view.caption = tr_in(lang, &view.caption);
+    for above in &mut view.path {
+        *above = tr_in(lang, above);
+    }
     view.footer = tr_in(lang, &view.footer);
     for r in &mut view.rows {
         r.label = tr_in(lang, &r.label);
