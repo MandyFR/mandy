@@ -172,6 +172,9 @@ pub(crate) mod fmf {
     /// `AllowReciprocal` (`arcp`): permits lowering `1.0 / x` to hardware `rcp(x)`
     /// without assuming inputs are non-NaN/non-Inf or ignoring signed zeros.
     pub const ARCP: u8 = 1 << 4;
+    /// `fast`: every flag. The operation may be reordered and fused with others, its operands and
+    /// result supposed finite, the sign of a zero not kept (`opt/fast_math.rs`).
+    pub const FAST: u8 = 0x1F;
 }
 
 /// LLVM 3.7 `OverflowingBinaryOperatorOptionalFlags` for integer `Op::Bin` (`FUNC_CODE_INST_BINOP`).
@@ -274,6 +277,17 @@ pub(crate) struct Module {
     /// `Bin::Add` instruction ids emitted by `v_mad_legacy_f32`/`v_mac_legacy_f32` eligible
     /// for post-guard `FMad` fusion in `Module::fuse_fmad_candidates`.
     fmad_candidates: Vec<u32>,
+    /// The rules of `opt/fast_math.rs` run on this module (`LEONIDA_FAST_MATH=full`).
+    pub(crate) fast_math: bool,
+    /// Instructions of the translation's own, by number, that keep their arithmetic as written
+    /// ([`Module::keep_exact_from`]).
+    exact_code: Vec<std::ops::Range<u32>>,
+    /// Output signature rows two passes compare bit for bit ([`Module::set_strict_outputs`]).
+    strict_outputs: Vec<u32>,
+    /// Selects of legacy products exact for a class test alone ([`Module::note_class_product`]).
+    class_products: Vec<u32>,
+    /// The bits the program's float class tests ask ([`Module::note_class_input`]).
+    class_inputs: Vec<V>,
     /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for `Module::strip_bounded_loop_guards`.
     loop_limit_guards: Vec<u32>,
     /// Set only for an all-lane, exact count plan with real count operands.

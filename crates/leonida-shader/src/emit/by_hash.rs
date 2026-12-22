@@ -211,7 +211,7 @@ pub(super) fn rules(c: &Container) -> Rules {
 }
 
 /// The programs whose legacy multiplies are translated soundly
-/// ([`super::passes::with_sound_legacy_muls`]) where `LEONIDA_FLM3` is on: they multiply zero
+/// ([`super::passes::with_sound_legacy_muls`]) where `LEONIDA_FAST_MATH` is not `0`: they multiply zero
 /// factors read from memory with HDR values that can be infinite (bloom, spatial and temporal
 /// filters, screen probes, shadow masks and their denoising, the final gathers of global
 /// illumination, two decal programs), and went wrong in another port without the zero test.
@@ -279,6 +279,25 @@ const SOUND_LEGACY_MULS: &[u64] = &[
 /// Whether the legacy multiplies of `c` are translated soundly ([`SOUND_LEGACY_MULS`]).
 pub(super) fn sound_legacy_muls(c: &Container) -> bool {
     SOUND_LEGACY_MULS.binary_search(&hash(c)).is_ok()
+}
+
+/// The programs `LEONIDA_FAST_MATH=full` translates as `flm3` does, beside
+/// [`SOUND_LEGACY_MULS`] ([`super::passes::with_own_rounding`]): a rule of this module changes
+/// what they do at the edge of a tile or of a cell, where a last bit decides, or their tiles are
+/// read by a program that must find them where the writer put them.
+const OWN_ROUNDING: &[u64] = &[
+    0x2f03_a2df_1050_3cef, // the sun shadow tiles' flags ([`SUN_TILE_PACK`])
+    0x4e9b_58cc_637d_9272, // CS_WriteRTClassificationResults ([`Lowering::uint_buffer`])
+    0x6735_3810_417f_6c19, // CS_CalcRTClassificationListCounts (the same flags)
+    0x926c_46ba_b3b8_6bd6, // the submerged volume, its columns cut at borders groups share
+    0x9991_e29f_eaa2_6e3e, // CS_ShadowTileClassify (the same flags)
+    0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (the same flags)
+    0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts (the same flags)
+];
+
+/// Whether `c` is one of [`OWN_ROUNDING`].
+pub(super) fn own_rounding(c: &Container) -> bool {
+    OWN_ROUNDING.binary_search(&hash(c)).is_ok()
 }
 
 thread_local! {

@@ -1963,6 +1963,7 @@ mod tests {
             }
             h.update(&[0]);
         }
+        h.update(format!("{:?}", leonida_shader::emit::fast_math()).as_bytes());
         h.finalize().to_hex()[..16].to_owned()
     }
 }

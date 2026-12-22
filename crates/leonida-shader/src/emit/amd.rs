@@ -14,12 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static HOST_AMD: AtomicBool = AtomicBool::new(false);
 static HOST_RDNA2: AtomicBool = AtomicBool::new(false);
+static HOST_RX_9000: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: the host's vendor as [`host_amd`] answers it, whatever
     /// [`set_host_amd`] said.
     pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The same for [`host_rx_9000`].
+    pub(crate) static TEST_HOST_RX_9000: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tells the translation whether the host GPU is AMD's.
@@ -44,6 +47,28 @@ pub fn set_host_rdna2(rdna2: bool) {
 /// Whether the host GPU is an RX 6000 card ([`set_host_rdna2`]).
 pub fn host_rdna2() -> bool {
     HOST_RDNA2.load(Ordering::Relaxed)
+}
+
+/// Tells the translation whether the host GPU is a Radeon RX 9000 ([`rx_9000_device`]).
+pub fn set_host_rx_9000(rx_9000: bool) {
+    HOST_RX_9000.store(rx_9000, Ordering::Relaxed);
+}
+
+/// Whether the host GPU is a Radeon RX 9000 ([`set_host_rx_9000`]).
+pub fn host_rx_9000() -> bool {
+    #[cfg(test)]
+    if let Some(rx_9000) = TEST_HOST_RX_9000.get() {
+        return rx_9000;
+    }
+    HOST_RX_9000.load(Ordering::Relaxed)
+}
+
+/// Whether the PCI device id of an AMD adapter is an RDNA 4 chip fast maths
+/// ([`super::passes::fast_math_card`]) were played on: Navi 48 (`0x7550`: RX 9070, 9070 XT) and
+/// Navi 44 (`0x7590`: RX 9060 XT). No other id is taken for one.
+// Adapted: see docs/credits.md.
+pub fn rx_9000_device(device: u32) -> bool {
+    matches!(device, 0x7550 | 0x7590)
 }
 
 /// Whether the PCI device id of an AMD adapter is a discrete RDNA 2 chip: Navi 21
@@ -396,6 +421,14 @@ mod tests {
         // (RDNA 4), an APU's graphics, and the ids just outside the ranges.
         for id in [0x731F, 0x744C, 0x747E, 0x7480, 0x73F0, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(id), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn rx_9000_cards_by_device_id() {
+        assert!(rx_9000_device(0x7550) && rx_9000_device(0x7590));
+        for id in [0, 0x73DF, 0x73F0, 0x744C, 0x7480, 0x754F, 0x7551, 0x758F, 0x7591, 0x75A0] {
+            assert!(!rx_9000_device(id), "{id:#06x}");
         }
     }
 
