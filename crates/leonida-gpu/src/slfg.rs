@@ -1381,6 +1381,7 @@ pub(crate) fn hudless_target(device: &ID3D12Device, size: [u32; 2], format: DXGI
         once!(warn, width = size[0], height = size[1], "Streamline: no HUD-less picture of ours (no texture); frames are tagged without it");
         return None;
     };
+    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
     tracing::info!(width = size[0], height = size[1], format = format.0, "Streamline: a HUD-less picture of ours made; it is tagged with each frame");
     if let Some((old, _, _)) = made.replace((texture.clone(), size, format.0)) {
         // Lists in flight may still read the one made before.

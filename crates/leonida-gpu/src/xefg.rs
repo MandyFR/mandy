@@ -805,6 +805,7 @@ pub(crate) fn hudless_target(
     };
     match (result, made) {
         (Ok(()), Some(t)) => {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &t);
             tracing::info!(
                 width = size[0],
                 height = size[1],
