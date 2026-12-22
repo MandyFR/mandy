@@ -1,0 +1,20 @@
+name = "mandy-live-count"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# No request logs: they would hold the players' addresses.
+[observability]
+enabled = false
+
+[vars]
+# Where a day begins and ends.
+TIME_ZONE = "Europe/Paris"
+
+[[durable_objects.bindings]]
+name = "COUNTS"
+class_name = "Counts"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Counts"]
