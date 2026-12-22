@@ -611,7 +611,8 @@ pub fn run(
                             start_retry_on(),
                             &interrupted,
                             |rest| {
-                                child(rest, None, |n, ms, there| {
+                                child_with(std::env::current_exe(), rest, None, None, &Mutex::default(), |n, ms, came| {
+                                let there = matches!(came, 1 | 2);
                                 if ms >= SLOW_MS {
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
@@ -634,7 +635,7 @@ pub fn run(
                                 if there || done_all {
                                     let mut out = lock(&done_out);
                                     let _ = writeln!(out, "{mark} {}", keys[n]);
-                                    if there && let Some(name) = names.get(&n) {
+                                    if let Some(name) = made_by_content(came, names.get(&n)) {
                                         let _ = writeln!(out, "{by_content} {name}");
                                     }
                                     // Its twins are made with it: marked now, so that they stay in `made_now`
@@ -1945,7 +1946,8 @@ fn child_command(exe: PathBuf, list: &str, store: bool) -> Command {
 }
 
 /// The third word of a process's `made <n> <ms> <word>` line: `1` made (and kept, or from its blob for the
-/// driver-blobs step), `2` made again after its blob was refused or damaged, `3` not made though its blob is kept (the
+/// driver-blobs step), `2` made again after its blob was refused or damaged (the driver-blobs step) or made as
+/// translated where the driver refused a replacement ([`known::make`]), `3` not made though its blob is kept (the
 /// driver-blobs step), anything else 0.
 fn came_of(word: &str) -> u8 {
     match word {
@@ -1954,6 +1956,13 @@ fn came_of(word: &str) -> u8 {
         "3" => 3,
         _ => 0,
     }
+}
+
+/// The name (`name`, [`known::names`]) under which a pipeline that came as `came` ([`came_of`]) is noted made by what is
+/// in it: none for one made as translated in place of a refused replacement, whose name is that replacement's. (Its
+/// key is noted all the same: it is made, and its blob kept, for this translation and driver.)
+fn made_by_content(came: u8, name: Option<&String>) -> Option<&String> {
+    name.filter(|_| came == 1)
 }
 
 /// Leonida: the exit code of a driver-blobs process that did not make a pipeline whose blob is kept, or whose device
@@ -2397,7 +2406,7 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
     known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, came)) => writeln!(out, "made {n} {ms:.2} {came}"),
         };
         if told.and_then(|()| out.flush()).is_err() {
             // Whoever asked is gone.
@@ -4062,6 +4071,18 @@ d x
         assert_eq!(super::came_of("3"), 3);
         assert_eq!(super::came_of("0"), 0);
         assert_eq!(super::came_of("x"), 0);
+    }
+
+    /// A pipeline the driver made only as translated, its replacement refused, is made (its key is noted) but not
+    /// under its name, which the replacement's code is part of: a later translation of the same names would take the
+    /// replacement for made.
+    #[test]
+    fn a_pipeline_made_as_translated_is_not_noted_under_its_replacements_name() {
+        let name = "0f1e2d3c4b5a69788796a5b4c3d2e1f0".to_owned();
+        assert_eq!(super::made_by_content(1, Some(&name)), Some(&name));
+        assert_eq!(super::made_by_content(2, Some(&name)), None);
+        assert_eq!(super::made_by_content(0, Some(&name)), None, "none made");
+        assert_eq!(super::made_by_content(1, None), None);
     }
 
     /// The step's process is the store's, with `--present`: not idle, the store's silence limit.

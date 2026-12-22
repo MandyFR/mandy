@@ -44,7 +44,7 @@ use super::host::{GraphicsState, HostPipeline};
 pub mod recipes;
 // Leonida (this base): the tests of the forced adaptations and of the shipped file.
 #[cfg(test)]
-mod base_tests;
+pub(super) mod base_tests;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -885,9 +885,10 @@ fn go_through(
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// the number before, and what came of it after: milliseconds, and 0 for none,
+/// 1 for one, 2 for one that runs a translation where the driver refused a
+/// replacement (`super::refused`): its name ([`names`]) is the replacement's.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, u8)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
@@ -915,7 +916,8 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, g.as_deref(), quad))
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let came = if made { 1 + u8::from(super::refused::take_own()) } else { 0 };
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, came)));
     }
 }
 

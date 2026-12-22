@@ -31016,16 +31016,38 @@ fn drain_and_clear_coop_veh_pins(base: u64, rvas: &RvaTable) -> Vec<u64> {
     unconsumed
 }
 
-/// Restores local player friendly-targeting PCFs if Co-Op Friendly Fire had set them (without
-/// interfering with `Hurt Protected NPCs` when active).
-fn restore_coop_local_ff_pcfs_if_needed(base: u64, rvas: &RvaTable, local_ped: u64) {
-    let prev = COOP_LOCAL_FF_PED.swap(0, Ordering::AcqRel);
-    if prev != 0
-        && local_ped > 0x10000
-        && !HURT_PROTECTED_WAS_ACTIVE.load(Ordering::Relaxed)
+/// Leonida: `(ped, flag, (base bit, override bit))` of the local player's flags as they were before shooting between
+/// players first changed them.
+static COOP_LOCAL_PVP_FLAGS_BEFORE: Mutex<Vec<(u64, u32, (bool, bool))>> = Mutex::new(Vec::new());
+
+/// Sets a flag of the local player for shooting between players; [`restore_coop_local_ff_pcfs_if_needed`] gives back
+/// what it was.
+fn set_local_pvp_flag(base: u64, rvas: &RvaTable, ped: u64, flag: u32, enable: bool) {
+    let mut before = COOP_LOCAL_PVP_FLAGS_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    if !before.iter().any(|b| (b.0, b.1) == (ped, flag))
+        && let Some(was) = read_ped_config_flag_pair(base, rvas, ped, flag)
     {
-        for flag in [33u32, 9, 214, 232, 233] {
-            set_ped_config_flag(base, rvas, local_ped, flag, false);
+        before.push((ped, flag, was));
+    }
+    drop(before);
+    set_ped_config_flag(base, rvas, ped, flag, enable);
+}
+
+/// Restores local player friendly-targeting PCFs if Co-Op Friendly Fire had set them (without
+/// interfering with `Hurt Protected NPCs` when active). Leonida: to what they were, not all to off.
+fn restore_coop_local_ff_pcfs_if_needed(base: u64, rvas: &RvaTable, local_ped: u64) {
+    COOP_LOCAL_FF_PED.store(0, Ordering::Release);
+    let before = std::mem::take(
+        &mut *COOP_LOCAL_PVP_FLAGS_BEFORE.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    if before.is_empty() {
+        return;
+    }
+    // (Nor does the next update of the session's end turn flag 9 off after this.)
+    COOP_LOCAL_PVP_LOCKON_ACTIVE.store(false, Ordering::Release);
+    if local_ped > 0x10000 && !HURT_PROTECTED_WAS_ACTIVE.load(Ordering::Relaxed) {
+        for (_, flag, (was, over)) in before.into_iter().filter(|b| b.0 == local_ped) {
+            write_ped_config_flag_pair(base, rvas, local_ped, flag, was, over);
         }
     }
 }
@@ -31183,8 +31205,27 @@ fn remove_guest_coop_objective_blip(base: u64, rvas: &RvaTable) {
     }
 }
 
+/// Leonida: the local player was set never to fall off a vehicle, as another player's passenger.
+static COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Leonida: the local player may fall off vehicles again. Once they are no passenger any more, and at a session's
+/// end: one that ended on board left it for the rest of the game.
+fn unlock_local_passenger_knockoff(base: u64, rvas: &RvaTable, local_ped: u64) {
+    if local_ped > 0x10000
+        && COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.swap(false, Ordering::AcqRel)
+        && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_SEATBELT) == 0
+        && rvas.fn_set_ped_can_be_knocked_off_vehicle != 0
+    {
+        let set_ko: extern "system" fn(u64, u32) = unsafe {
+            std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
+        };
+        set_ko(local_ped, 0);
+    }
+}
+
 /// Clears all Co-Op edge-change caches cleanly on leave OR `RoomNotFound` auto-disconnect.
 fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
+    unlock_local_passenger_knockoff(base, rvas, local_ped);
     COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::Relaxed);
     COOP_TRANSITION_PINS_RELEASED.store(false, Ordering::Release);
     release_coop_weather(base, rvas);
@@ -39067,7 +39108,8 @@ fn fire_coop_remote_bullet(
         end,
         weapon_hash,
         25.0,
-        crate::coop::effective_friendly_fire(),
+        // Leonida: nor at a player who is out of it.
+        crate::coop::effective_friendly_fire() && !crate::coop::passive_mode_enabled(),
     )
 }
 
@@ -42644,7 +42686,6 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // vehicle, latch the driver's station and keep enforcing it every 12 ticks so passengers
     // always hear the driver's exact station and cannot override the driver's music!
     static COOP_LOCKED_DRIVER_RADIO: Mutex<(u32, u32)> = Mutex::new((0, 0));
-    static COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED: AtomicBool = AtomicBool::new(false);
     if !actions.cutscene_paused && local_veh > 0x10000 && ride_host_peer_id != 0 {
         // Prevent physics/sync micro-snaps from knocking the local passenger out of a friend's car/bike!
         if (!COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.swap(true, Ordering::AcqRel) || tick % 30 == 0)
@@ -42674,15 +42715,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             let _ = apply_local_player_radio_station_hash(base, rvas, target_station);
         }
     } else {
-        if COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.swap(false, Ordering::AcqRel)
-            && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_SEATBELT) == 0
-            && rvas.fn_set_ped_can_be_knocked_off_vehicle != 0
-        {
-            let set_ko: extern "system" fn(u64, u32) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-            };
-            set_ko(ped, 0);
-        }
+        unlock_local_passenger_knockoff(base, rvas, ped);
         if let Ok(mut lr) = COOP_LOCKED_DRIVER_RADIO.try_lock() {
             *lr = (0, 0);
         }
@@ -42795,10 +42828,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // missiles & vehicle weapons acquire remote PvP players cleanly!
     let want_local_lockon = ff_enabled && !local_passive && !actions.cutscene_paused;
     if COOP_LOCAL_PVP_LOCKON_ACTIVE.swap(want_local_lockon, Ordering::AcqRel) != want_local_lockon {
-        set_ped_config_flag(base, rvas, ped, 9, want_local_lockon);
+        set_local_pvp_flag(base, rvas, ped, 9, want_local_lockon);
         if want_local_lockon {
-            set_ped_config_flag(base, rvas, ped, 8, false);
-            set_ped_config_flag(base, rvas, ped, 331, false);
+            set_local_pvp_flag(base, rvas, ped, 8, false);
+            set_local_pvp_flag(base, rvas, ped, 331, false);
         }
     }
     let local_god = (effective_loop_mask_for_fair_play(
@@ -43828,10 +43861,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         ensure_coop_pvp_damage_hooks_installed(base, rvas);
         if COOP_LOCAL_FF_PED.swap(ped, Ordering::AcqRel) != ped {
             for flag in [33u32, 9, 214, 232, 233] {
-                set_ped_config_flag(base, rvas, ped, flag, true);
+                set_local_pvp_flag(base, rvas, ped, flag, true);
             }
             for flag in [8u32, 331, 25, 272, 273] {
-                set_ped_config_flag(base, rvas, ped, flag, false);
+                set_local_pvp_flag(base, rvas, ped, flag, false);
             }
         }
     } else {
@@ -48975,6 +49008,93 @@ mod prologue_key_tests {
             other[i] ^= 1;
             assert!(!key.matches(&other), "byte {i}");
         }
+    }
+}
+
+/// Leonida: what a session changes of the player's character, given back at its end, on a character of our own.
+#[cfg(test)]
+mod session_end_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    static KNOCK_OFF: AtomicU32 = AtomicU32::new(9);
+    static FLAGS: [AtomicU32; 80] = [const { AtomicU32::new(0) }; 80];
+
+    extern "system" fn set_knock_off(_ped: u64, state: u32) {
+        KNOCK_OFF.store(state, Ordering::SeqCst);
+    }
+
+    extern "system" fn flags_of(_id: u32) -> u64 {
+        FLAGS.as_ptr() as u64
+    }
+
+    /// The title's calls answered by ours, at a base of zero.
+    fn table() -> RvaTable {
+        RvaTable {
+            fn_set_ped_can_be_knocked_off_vehicle: set_knock_off as *const () as u64,
+            fn_get_ped_config_flags_comp: flags_of as *const () as u64,
+            ped_entity_id: 0,
+            ped_config_flags_base: 0,
+            ped_config_flags_override: 160,
+            ..RvaTable::default()
+        }
+    }
+
+    #[test]
+    fn a_player_who_was_a_passenger_falls_off_again_after_the_session() {
+        let _one = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let id = 7u32;
+        let (table, ped) = (table(), &raw const id as u64);
+        let clear = |ped| clear_all_coop_runtime_caches(0, &table, ped);
+        KNOCK_OFF.store(1, Ordering::SeqCst);
+        COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.store(true, Ordering::SeqCst);
+        clear(0);
+        assert_eq!(KNOCK_OFF.load(Ordering::SeqCst), 1, "no character yet: it waits");
+        clear(ped);
+        assert_eq!(KNOCK_OFF.load(Ordering::SeqCst), 0);
+        // Set by something else: not ours to take away.
+        KNOCK_OFF.store(1, Ordering::SeqCst);
+        clear(ped);
+        assert_eq!(KNOCK_OFF.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_players_flags_are_what_they_were_before_shooting_between_players() {
+        let _one = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let id = 7u32;
+        let (table, ped) = (table(), &raw const id as u64);
+        const TOUCHED: [u32; 10] = [33, 9, 214, 232, 233, 8, 331, 25, 272, 273];
+        // Before: some on, some off, one in the title's own bits only.
+        for word in &FLAGS {
+            word.store(0, Ordering::SeqCst);
+        }
+        for flag in [9, 214, 8, 272] {
+            write_ped_config_flag_pair(0, &table, ped, flag, true, true);
+        }
+        write_ped_config_flag_pair(0, &table, ped, 232, true, false);
+        let now = || TOUCHED.map(|f| read_ped_config_flag_pair(0, &table, ped, f).expect("read"));
+        let before = now();
+        // As an update does: locking on first, then the rest; off and on again meanwhile.
+        for on in [true, false, true] {
+            COOP_LOCAL_PVP_LOCKON_ACTIVE.store(on, Ordering::SeqCst);
+            set_local_pvp_flag(0, &table, ped, 9, on);
+            set_local_pvp_flag(0, &table, ped, 8, false);
+        }
+        COOP_LOCAL_FF_PED.store(ped, Ordering::SeqCst);
+        for flag in [33, 9, 214, 232, 233] {
+            set_local_pvp_flag(0, &table, ped, flag, true);
+        }
+        for flag in [8, 331, 25, 272, 273] {
+            set_local_pvp_flag(0, &table, ped, flag, false);
+        }
+        assert_ne!(now(), before);
+        clear_all_coop_runtime_caches(0, &table, ped);
+        assert_eq!(now(), before);
+        assert!(!COOP_LOCAL_PVP_LOCKON_ACTIVE.load(Ordering::SeqCst));
+        // Given back once: what the game sets afterwards stays.
+        write_ped_config_flag_pair(0, &table, ped, 214, false, false);
+        clear_all_coop_runtime_caches(0, &table, ped);
+        assert_eq!(read_ped_config_flag_pair(0, &table, ped, 214), Some((false, false)));
     }
 }
 

@@ -23,6 +23,8 @@
 
 use std::path::{Path, PathBuf};
 
+use leonida_hle::modules::d3d12x::shader_replace;
+
 use crate::out::say;
 
 /// The shipped list's file name.
@@ -114,6 +116,10 @@ fn note(path: &Path, line: &str) {
 /// `game` is the title's executable; its folder holds `shaders.rpf`.
 pub(crate) fn ensure(game: &Path) {
     let Some(list) = shipped() else { return };
+    // Said where the player follows the preparation, not in the log alone: it is made without them.
+    if let Some(dir) = shader_replace::missing() {
+        say!("Warning: {}.", shader_replace::missing_said(&dir));
+    }
     ensure_with(game, &list, &mut Real::default());
 }
 

@@ -9,6 +9,7 @@ vehicle = sultan         # sultan | buffalo | dominator | sanchez (only these: a
 destination = roam       # roam | waypoint | the name of a place of places.txt
 style = normal           # cautious | normal | aggressive
 show_hud = false         # draw the autopilot's indicator at the top of the picture
+key = none               # a key that turns the autopilot on and off: F9, K, Num5... (F1 and F3 to F8 are Mandy's own)
 
 # The benchmark: the player is moved to the start of circuit.txt in a spawned vehicle, which is driven along
 # the line of that circuit, lap after lap, the same run every time. The frame rate of each lap goes to

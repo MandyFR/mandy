@@ -39,6 +39,7 @@ fn setting_of(s: &State, item: Item, choosing: Option<usize>) -> Setting {
         // What the environment or the command line says, whatever the file has.
         let shown = match item {
             Item::Opt(o) => s.opts[o].env.as_ref().map_or_else(String::new, |(text, _)| text.clone()),
+            Item::Start(i) => super::extra::fixed_text(i).unwrap_or_else(|| c.shown().to_owned()),
             _ => c.shown().to_owned(),
         };
         return Setting { label, shown, ..Default::default() };

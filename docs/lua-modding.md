@@ -198,7 +198,8 @@ the gear, the revs, the headlights and the indicators) and `mods\leonida_benchma
 `route.txt`, its frame rate in `report.txt`) are made of these. The first two are compiled into `leonida.exe`
 (`crates/leonida-lua/src/files.rs`): with the trainer menu on they need no file, and have their pages in F4, Vehicles.
 A mod of yours with the same name (its folder's, or the `"name"` of its `mod.json`), on or off, stands in the place of
-Mandy's: a copy of `mods\autopilot` is how its `config.txt` is changed. The benchmark ships disabled.
+Mandy's: a copy of `mods\autopilot` is how its `config.txt` is changed (`key = F9` there gives the autopilot a key; it
+has none as shipped). The benchmark ships disabled.
 `mods\gate_driver` takes an unattended run from the menus into the world for in-game tests (its logic is in
 `driver.lua`, tested by `crates/leonida-lua` on a stub with a simulated clock). A route of your own, a saved place
 to start from and a run's screenshots come from the game: keep them on your machine.
