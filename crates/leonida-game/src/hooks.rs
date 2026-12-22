@@ -91,6 +91,47 @@ pub struct Load {
     pub new: Code,
 }
 
+/// The title's table of its global illumination's quality levels, Low to Ultra, a row each
+/// (`apps/leonida` `gi_levels.rs`). Read at every frame reset.
+#[derive(Debug, Clone, Copy)]
+pub struct GiLevels {
+    /// Where the first row is.
+    pub table: usize,
+}
+
+impl GiLevels {
+    /// A row's bytes, and the table's.
+    pub const ROW: usize = 0x100;
+    pub const SIZE: usize = Self::ROW * 4;
+    /// The rows of these levels; Ultra's is the last.
+    pub const MEDIUM: usize = 1;
+    pub const ULTRA: usize = 3;
+    /// In a row, three switches of a dword each: reflections on half the grid, for each of the
+    /// title's kinds of reflecting surface.
+    pub const HALF_GRID: usize = 0x20;
+    /// In a row, three ranges of four floats, the first two of them the ends. The title takes the
+    /// reciprocal of their distance.
+    pub const RANGES: [usize; 3] = [0x80, 0x90, 0xA0];
+}
+
+/// The two lists of tiles the title keeps for its reflections, for each of its kinds of reflecting
+/// surface: one by texels of the half grid, one by pixels (`apps/leonida` `gi_levels.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionLists {
+    /// The frame reset's callback `(reset)` that makes the reflections' textures and buffers for
+    /// the quality level, each from the object its slot holds. On the full grid (Ultra) one list
+    /// does, and the second list's slots get the first's buffer and view.
+    pub setup: Function,
+    /// The places of the first list's slots and the second's: the buffers, then their views. A
+    /// pointer for each kind.
+    pub slots: [(usize, usize); 2],
+}
+
+impl ReflectionLists {
+    /// The kinds of reflecting surface.
+    pub const KINDS: usize = 3;
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -1539,6 +1580,10 @@ pub struct Hooks {
     /// probe buffers are sized for 32. The `cmovae` becomes `mov r15d, esi;
     /// nop`: the selected row's spacing, always (the `cmp` and its flags stay).
     pub gi_probe_latch: Option<Load>,
+    /// The quality levels of the global illumination, for the reflections' grid and Ultra's ranges.
+    pub gi_levels: Option<GiLevels>,
+    /// The reflections' tile lists, which stay one after a level that traces on the full grid.
+    pub reflection_lists: Option<ReflectionLists>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2380,6 +2425,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         at: 3,
         to: &[0x41, 0x89, 0xF7, 0x90],
         new: Code::new(7, 0x8f56_40cc_65cb_2629),
+    }),
+    gi_levels: Some(GiLevels { table: 0x6B4_D760 }),
+    reflection_lists: Some(ReflectionLists {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
 }];
 

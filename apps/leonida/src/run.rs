@@ -268,6 +268,7 @@ pub fn run(
     crate::hooks::no_vignette(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::gi_probe_latch(&hash, image.base());
+    crate::gi_levels::install(&hash, image.base());
     if let Some(line) = leonida_shader::emit::reflect::summary() {
         tracing::info!("{line}");
     }

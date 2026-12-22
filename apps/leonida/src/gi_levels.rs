@@ -1,0 +1,328 @@
+//! What the title keeps for each quality level of its global illumination, and what a change of
+//! level leaves behind (build 1.0.2.1 only). Three things, all off by default:
+//!
+//! - **Full-detail reflections** (`LEONIDA_FULL_REFLECTIONS=1`). The title's table of levels says,
+//!   for each of its three kinds of reflecting surface, whether reflections are traced on half the
+//!   grid. They are at every level but Ultra. The switch takes that one choice of Ultra's for the
+//!   levels below it ([`full_grids`]): none of Ultra's other costs, no code of the title's and no
+//!   shader changed.
+//! - **Ultra's ranges** (with `LEONIDA_RT_GI_ULTRA=1`, which lets that level run). Every frame
+//!   reset the title takes the reciprocal of the length of three ranges of the level. Ultra ships
+//!   with three ranges of no length, which no other level has: the reciprocals are infinite. They
+//!   are given Medium's ([`ranges`]).
+//! - **The reflections' tile lists** (with `LEONIDA_RT_GI_ULTRA=1`). Traced on the full grid the
+//!   reflections need one list of tiles instead of two, and the title puts the first list's buffer
+//!   and view in the second one's slots. Back at a lower level it makes each list from the object
+//!   its slot holds: one buffer for both, and a pass that reads one list finds the other's tiles
+//!   (reflections in squares until the next start). The second list gets its own objects back
+//!   before the title's set-up runs ([`with_own_lists`]).
+//!
+//! Without the switches nothing is read, written or detoured.
+//!
+//! Adapted from a GPL-3.0 port (see docs/credits.md).
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+
+use leonida_game::hooks::{GiLevels, ReflectionLists};
+
+/// The set-up of the reflections as it was.
+static SETUP: AtomicUsize = AtomicUsize::new(0);
+/// The addresses of the lists' slots: buffers, then views; the first list's, then the second's.
+static SLOTS: OnceLock<[(usize, usize); 2]> = OnceLock::new();
+/// The second list's own objects while its slots hold the first list's.
+static KEPT: [Slots; 2] = [const { [const { AtomicUsize::new(0) }; ReflectionLists::KINDS] }; 2];
+
+type Slots = [AtomicUsize; ReflectionLists::KINDS];
+
+/// Places what the switches ask for in the image at `base`. Call before the title runs.
+pub fn install(blake3_hex: &str, base: usize) {
+    let full = leonida_core::switch::on("LEONIDA_FULL_REFLECTIONS");
+    // (Read as the settings read it, which hold the level at High without it.)
+    let ultra = std::env::var("LEONIDA_RT_GI_ULTRA").is_ok_and(|v| v.trim() == "1");
+    if !full && !ultra {
+        return;
+    }
+    let hooks = leonida_game::hooks::hooks(blake3_hex);
+    let Some(levels) = hooks.and_then(|h| h.gi_levels) else {
+        tracing::warn!("global illumination: no table of levels known for this build, its levels are left as they are");
+        return;
+    };
+    let start = base + levels.table;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base` with its `SIZE` bytes
+    // of data in it; no title code runs yet.
+    let table = unsafe { std::slice::from_raw_parts(start as *const u8, GiLevels::SIZE) }.to_vec();
+    if full {
+        write(start, &table, full_grids(&table), "reflections on the full grid at every level (LEONIDA_FULL_REFLECTIONS)");
+    }
+    if ultra {
+        write(start, &table, ranges(&table), "Ultra given Medium's ranges for its three of no length (LEONIDA_RT_GI_ULTRA)");
+        match hooks.and_then(|h| h.reflection_lists) {
+            Some(lists) => tile_lists(&lists, base),
+            None => tracing::warn!("reflections: no tile lists known for this build, they can break into squares after Ultra"),
+        }
+    }
+}
+
+/// Bytes of the table to write at an offset.
+type Change = (usize, Vec<u8>);
+
+/// Writes `changes` over the `table` at `start`, each whole by itself, or says why not.
+fn write(start: usize, table: &[u8], changes: Option<Vec<Change>>, what: &str) {
+    let Some(changes) = changes else {
+        tracing::warn!("global illumination: the table of levels is not as the title ships it, left alone: not done: {what}");
+        return;
+    };
+    let done = changes.iter().try_for_each(|(at, new)| {
+        // SAFETY: inside the title's table, read just before, which no title code reads yet; the
+        // patch compares the bytes first.
+        unsafe { leonida_loader::patch(start + at, &table[*at..at + new.len()], new) }
+    });
+    match done {
+        Ok(()) => tracing::info!("global illumination: {what}"),
+        Err(e) => tracing::warn!("global illumination: not done whole: {what}: {e}"),
+    }
+}
+
+/// The dword of `row` at `at`.
+fn word(table: &[u8], row: usize, at: usize) -> Option<u32> {
+    let at = row * GiLevels::ROW + at;
+    Some(u32::from_le_bytes(table.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// The half grid's switches turned off at every level below Ultra; `None` where they are not on at
+/// all of those and off at Ultra, as the title ships them.
+fn full_grids(table: &[u8]) -> Option<Vec<Change>> {
+    let switches = |row: usize| (0..3).map(move |i| word(table, row, GiLevels::HALF_GRID + 4 * i));
+    let shipped = (0..GiLevels::ULTRA).all(|row| switches(row).all(|on| on == Some(1)))
+        && switches(GiLevels::ULTRA).all(|on| on == Some(0));
+    shipped.then(|| (0..GiLevels::ULTRA).map(|row| (row * GiLevels::ROW + GiLevels::HALF_GRID, vec![0; 12])).collect())
+}
+
+/// Medium's ranges at Ultra; `None` where Ultra's have a length, or another level's have none.
+fn ranges(table: &[u8]) -> Option<Vec<Change>> {
+    let length = |row: usize, range: usize| {
+        let end = |i: usize| word(table, row, range + 4 * i).map(f32::from_bits).filter(|v| v.is_finite());
+        Some(end(1)? - end(0)?)
+    };
+    let every = |rows: std::ops::Range<usize>, is: fn(f32) -> bool| {
+        rows.into_iter().all(|row| GiLevels::RANGES.iter().all(|&range| length(row, range).is_some_and(is)))
+    };
+    let shipped = every(0..GiLevels::ULTRA, |l| l != 0.0) && every(GiLevels::ULTRA..GiLevels::ULTRA + 1, |l| l == 0.0);
+    shipped.then(|| {
+        GiLevels::RANGES
+            .iter()
+            .map(|&range| {
+                let medium = GiLevels::MEDIUM * GiLevels::ROW + range;
+                (GiLevels::ULTRA * GiLevels::ROW + range, table[medium..medium + 16].to_vec())
+            })
+            .collect()
+    })
+}
+
+/// Detours the title's set-up of its reflections.
+fn tile_lists(lists: &ReflectionLists, base: usize) {
+    let _ = SLOTS.set(lists.slots.map(|(first, second)| (base + first, base + second)));
+    let f = &lists.setup;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
+    // the call; the replacement has the function's signature and no title code runs yet.
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, set_up as *const () as usize, &SETUP) } {
+        Ok(()) => tracing::info!("hook: the reflections' set-up at title+{:#x} (their two tile lists kept apart after Ultra)", f.rva),
+        Err(e) => tracing::warn!(
+            "hook: the reflections' set-up at title+{:#x} not placed: {e}; reflections can break into squares after Ultra",
+            f.rva
+        ),
+    }
+}
+
+/// In place of the set-up of the reflections' textures and buffers, a callback of the frame reset
+/// that the title's start calls once too.
+extern "system" fn set_up(reset: *const c_void) {
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(*const c_void) = unsafe { std::mem::transmute(SETUP.load(Acquire)) };
+    let Some(slots) = SLOTS.get() else { return original(reset) };
+    // SAFETY: aligned pointers in the title's data, `KINDS` at each place (the table is for this
+    // image). Nothing draws while the set-up, which writes them itself, runs.
+    let at = |address: usize| unsafe { &*(address as *const Slots) };
+    let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &KEPT[i]));
+    let shared = with_own_lists(&lists, || original(reset));
+    if shared != 0 {
+        tracing::info!(shared, "reflections: the second tile list has slots of its own again");
+    }
+}
+
+/// Runs `original` with every slot of a second list that holds the first list's object given back
+/// what it held before (`kept`), or nothing: the title then makes it an object. One of its own that
+/// `original` puts the first list's in place of goes to `kept`. How many slots were shared.
+fn with_own_lists(lists: &[(&Slots, &Slots, &Slots)], original: impl FnOnce()) -> usize {
+    let each = || {
+        lists
+            .iter()
+            .flat_map(|&(first, second, kept)| first.iter().zip(second).zip(kept).map(|((a, b), own)| (a, b, own)))
+    };
+    let shares = |a: &AtomicUsize, b: &AtomicUsize| {
+        let object = b.load(Relaxed);
+        object != 0 && object == a.load(Relaxed)
+    };
+    let mut shared = 0;
+    for (a, b, own) in each() {
+        if shares(a, b) {
+            b.store(own.swap(0, Relaxed), Relaxed);
+            shared += 1;
+        }
+    }
+    let before: Vec<usize> = each().map(|(_, b, _)| b.load(Relaxed)).collect();
+    original();
+    for ((a, b, own), before) in each().zip(before) {
+        if before != 0 && shares(a, b) {
+            own.store(before, Relaxed);
+        }
+    }
+    shared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table with the shape of the title's and values of ours.
+    fn table() -> Vec<u8> {
+        let mut table = vec![0xA5; GiLevels::SIZE];
+        for row in 0..=GiLevels::ULTRA {
+            let ultra = row == GiLevels::ULTRA;
+            let mut put = |at: usize, value: u32| {
+                let at = row * GiLevels::ROW + at;
+                table[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            };
+            for i in 0..3 {
+                put(GiLevels::HALF_GRID + 4 * i, u32::from(!ultra));
+            }
+            for range in GiLevels::RANGES {
+                let from = row as f32 * 0.125;
+                let to = if ultra { from } else { from + 0.25 };
+                for (i, v) in [from, to, from, from].into_iter().enumerate() {
+                    put(range + 4 * i, v.to_bits());
+                }
+            }
+        }
+        table
+    }
+
+    fn changed(mut table: Vec<u8>, changes: &[Change]) -> Vec<u8> {
+        for (at, new) in changes {
+            table[*at..at + new.len()].copy_from_slice(new);
+        }
+        table
+    }
+
+    #[test]
+    fn the_full_grid_is_the_three_switches_of_each_level_below_ultra() {
+        let shipped = table();
+        let changes = full_grids(&shipped).expect("as shipped");
+        assert_eq!(changes.iter().map(|c| (c.0, c.1.len())).collect::<Vec<_>>(), [(0x20, 12), (0x120, 12), (0x220, 12)]);
+        let full = changed(shipped.clone(), &changes);
+        for row in 0..=GiLevels::ULTRA {
+            assert!((0..3).all(|i| word(&full, row, GiLevels::HALF_GRID + 4 * i) == Some(0)), "level {row}");
+        }
+        assert_eq!(full_grids(&full), None, "nothing more to change");
+        // A level that is not as shipped, or a table cut short: nothing is written.
+        for row in 0..=GiLevels::ULTRA {
+            let mut other = shipped.clone();
+            other[row * GiLevels::ROW + GiLevels::HALF_GRID + 4] ^= 1;
+            assert_eq!(full_grids(&other), None, "level {row}");
+        }
+        assert_eq!(full_grids(&shipped[..GiLevels::SIZE - GiLevels::ROW]), None);
+    }
+
+    #[test]
+    fn ultra_gets_medium_s_ranges_and_nothing_else_changes() {
+        let shipped = table();
+        let changes = ranges(&shipped).expect("as shipped");
+        let mended = changed(shipped.clone(), &changes);
+        for range in GiLevels::RANGES {
+            let row = |row: usize| (0..4).map(|i| word(&mended, row, range + 4 * i).unwrap()).collect::<Vec<_>>();
+            assert_eq!(row(GiLevels::ULTRA), row(GiLevels::MEDIUM));
+        }
+        let differ = (0..GiLevels::SIZE).filter(|&at| mended[at] != shipped[at]).map(|at| at / GiLevels::ROW);
+        assert!(differ.into_iter().all(|row| row == GiLevels::ULTRA));
+        assert_eq!(ranges(&mended), None, "mended once");
+        let mut other = shipped.clone();
+        let at = GiLevels::RANGES[1] + 4;
+        other[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(ranges(&other), None, "a value that is no number");
+        // Both in either order.
+        assert!(full_grids(&mended).is_some());
+        assert!(ranges(&changed(shipped.clone(), &full_grids(&shipped).unwrap())).is_some());
+    }
+
+    /// The title's set-up as we know it: a list is made from the object its slot holds, or a new
+    /// one; on the full grid the second list's slots get the first's.
+    fn title(first: &Slots, second: &Slots, full: bool, next: &AtomicUsize) {
+        for (a, b) in first.iter().zip(second) {
+            for (slot, wanted) in [(a, true), (b, !full)] {
+                if wanted && slot.load(Relaxed) == 0 {
+                    slot.store(next.fetch_add(0x10, Relaxed), Relaxed);
+                }
+            }
+            if full {
+                b.store(a.load(Relaxed), Relaxed);
+            }
+        }
+    }
+
+    fn slots() -> Slots {
+        [const { AtomicUsize::new(0) }; ReflectionLists::KINDS]
+    }
+
+    fn values(s: &Slots) -> [usize; ReflectionLists::KINDS] {
+        s.each_ref().map(|v| v.load(Relaxed))
+    }
+
+    #[test]
+    fn without_the_hook_both_lists_stay_one_after_the_full_grid() {
+        let (first, second, next) = (slots(), slots(), AtomicUsize::new(0x100));
+        title(&first, &second, false, &next);
+        assert_ne!(values(&first), values(&second));
+        title(&first, &second, true, &next);
+        title(&first, &second, false, &next);
+        assert_eq!(values(&first), values(&second), "the defect");
+    }
+
+    #[test]
+    fn the_second_list_keeps_its_own_objects_over_levels_that_share() {
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let run = |full| with_own_lists(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(false), 0);
+        let (a, b) = (values(&first), values(&second));
+        for _ in 0..3 {
+            assert_eq!(run(true), 0);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(true), ReflectionLists::KINDS, "another reset on the full grid");
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(false), ReflectionLists::KINDS);
+            assert_eq!((values(&first), values(&second), values(&own)), (a, b, [0; ReflectionLists::KINDS]));
+        }
+        assert_eq!(next.load(Relaxed), 0x100 + 2 * ReflectionLists::KINDS * 0x10, "no object made or lost on the way");
+    }
+
+    #[test]
+    fn a_start_on_the_full_grid_gets_a_second_list_after_it() {
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let run = |full| with_own_lists(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), ReflectionLists::KINDS);
+        assert!(values(&first).iter().all(|a| !values(&second).contains(a)));
+    }
+
+    #[test]
+    fn the_places_do_not_overlap() {
+        let hooks = leonida_game::hooks::hooks(crate::hooks::RETAIL_BUILD).expect("the build's entry");
+        assert!(hooks.gi_levels.is_some_and(|l| l.table % 16 == 0));
+        let lists = hooks.reflection_lists.expect("the build's lists");
+        let mut at: Vec<usize> = lists.slots.iter().flat_map(|&(a, b)| [a, b]).collect();
+        at.sort_unstable();
+        assert!(at.iter().all(|a| a % 8 == 0));
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= ReflectionLists::KINDS * 8));
+    }
+}
