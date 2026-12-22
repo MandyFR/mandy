@@ -68,6 +68,7 @@ impl Instrument {
 pub(crate) struct PassConfig {
     pub passes: u32,
     pub flm3: bool,
+    pub fast_math: bool,
     pub bounded_loops: bool,
     pub half_joins: bool,
     pub uniform_viewid: bool,
@@ -88,6 +89,7 @@ impl PassConfig {
         Self {
             passes,
             flm3: crate::emit::passes::flm3_enabled(),
+            fast_math: crate::emit::passes::full_fast_math(),
             bounded_loops: crate::emit::passes::bounded_loops_enabled(),
             half_joins: crate::emit::passes::native_f16_ext_on(),
             uniform_viewid: crate::emit::passes::uniform_viewid_enabled(),
