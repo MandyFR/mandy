@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light">
+  <title>DOT · Grouped measurements</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <p class="wordmark"><span class="dot" aria-hidden="true"></span> DOT <span class="wordmark-sub">grouped measurements</span></p>
+    <h1>Runs, like with like.</h1>
+    <p class="lede">Measurements from different machines, scenes or settings never share a table or a sort. Pick a column heading to order the runs inside that table alone.</p>
+  </header>
+
+  <main>
+    <section class="workbench" aria-label="Measurement data">
+      <div class="picker">
+        <label for="file-input">Load measurement JSON</label>
+        <input id="file-input" type="file" accept=".json,application/json" multiple>
+        <button id="reset" type="button" class="secondary">Reset to synthetic sample</button>
+      </div>
+      <p id="file-status" class="file-status" role="status" aria-live="polite"></p>
+      <ul class="legend">
+        <li>Each table has one scene, one full machine and one full settings combination.</li>
+        <li>Tables start in alphabetical order by port. Ties go to version, then file order. A sort applies to one table only.</li>
+        <li><span class="legend-mark" aria-hidden="true">⚠</span> <strong>Crashed</strong> means the run was cut short. A missing crash flag is shown as Unknown, not Completed. A run with any unknown criterion gets its own table.</li>
+      </ul>
+    </section>
+    <div id="view"><noscript><p class="empty">This viewer needs JavaScript to group and display runs. All processing is local; no data leaves this page.</p></noscript></div>
+  </main>
+
+  <footer>
+    <p>DOT team · Task #3836 · Runs stay in this browser tab. Nothing is uploaded or saved.</p>
+  </footer>
+</body>
+</html>

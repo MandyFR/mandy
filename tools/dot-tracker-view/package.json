@@ -1,0 +1,10 @@
+{
+  "name": "dot-tracker-view",
+  "private": true,
+  "type": "module",
+  "description": "Standalone grouped measurement tables for Mandy DOT task #3836",
+  "scripts": {
+    "check": "node --check app.js",
+    "test": "node --test"
+  }
+}
