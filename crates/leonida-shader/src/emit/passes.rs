@@ -160,12 +160,13 @@ pub fn fast_math_card() -> bool {
     true
 }
 
-/// The mode the switches ask for: `LEONIDA_FAST_MATH` (`flm3`, or an off word or `exact`), else
+/// The mode the switches ask for: `LEONIDA_FAST_MATH` (`flm3`, `full`, or an off word or `exact`), else
 /// `LEONIDA_FLM3` (on or off), else `None`.
 fn fast_math_asked(mode: Option<&str>, flm3: Option<&str>) -> Option<FastMath> {
     let word = mode.map(|v| v.trim().to_ascii_lowercase());
     match word.as_deref() {
         Some("flm3") => return Some(FastMath::Flm3),
+        Some("full") => return Some(FastMath::Full),
         Some("exact") => return Some(FastMath::Exact),
         Some(w) if switch_word(Some(w)) == Some(false) => return Some(FastMath::Exact),
         _ => {}
@@ -308,11 +309,13 @@ mod tests {
 
     #[test]
     fn the_fast_math_switches_read_as_documented() {
-        use super::FastMath::{Exact, Flm3};
+        use super::FastMath::{Exact, Flm3, Full};
         for (mode, flm3, want) in [
             (None, None, None),
             (Some("flm3"), None, Some(Flm3)),
             (Some(" FLM3 "), Some("0"), Some(Flm3)),
+            (Some("full"), None, Some(Full)),
+            (Some(" Full"), Some("1"), Some(Full)),
             (Some("0"), Some("1"), Some(Exact)),
             (Some("off"), None, Some(Exact)),
             (Some("exact"), None, Some(Exact)),
