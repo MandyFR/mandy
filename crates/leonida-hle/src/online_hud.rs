@@ -741,6 +741,15 @@ pub(crate) fn tell(text: String) {
     }
 }
 
+/// The messages `f` shows, as if a session were on.
+#[cfg(test)]
+pub(crate) fn said_by(f: impl FnOnce()) -> Vec<String> {
+    *lock(&RUNS) = true;
+    f();
+    *lock(&RUNS) = false;
+    std::mem::take(&mut *lock(&NOTES))
+}
+
 /// A session is on: shows what this module shows until it ends.
 pub(crate) fn begin() {
     let mut runs = lock(&RUNS);

@@ -363,6 +363,8 @@
         "online.hud.taken": "{0} a accepté",
         "online.hud.refused": "{0} a refusé",
         "online.hud.no_answer": "{0} n’a pas répondu",
+        "online.hud.not_given": "Le jeu n’a pas pu te donner ça : {0}",
+        "online.hud.not_got": "{0} a accepté, mais son jeu n’a pas pu le donner",
         "online.hud.summoned": "Tu es à côté de {0}",
         "online.gift.weapon": "une arme",
         "online.gift.heal": "soins et armure",

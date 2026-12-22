@@ -85,7 +85,8 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
   well. Who comes to it takes it with the key, the first one gets it. The game's own pickup stays on your side.
 - **Gifts** (F4 > Together > Give something): the weapon in your hand, health and armour, money. The other one is told
   « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys) or in F4 > Together, within 20
-  seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes.
+  seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
+  (they carry that weapon already, or all the money they may), both of you are told.
 
 The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
 placed; one you are sitting in goes once you are out. Your own vehicle and people stay with you. A host with an older

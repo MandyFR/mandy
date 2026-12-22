@@ -343,9 +343,9 @@ fn note_share(g: &mut Guest, p: &SharePacket) -> Option<SharePacket> {
         }
         ShareMsg::Offer { to: HOST_ID, id, offer } => {
             g.offers.push(*offer);
-            let yes = offer.kind != OfferKind::Money;
+            let reply = if offer.kind == OfferKind::Money { Reply::No } else { Reply::Yes };
             let again = g.offers.iter().filter(|o| *o == offer).count() == 2;
-            let msg = ShareMsg::Answer { to: g.id, id: *id, yes };
+            let msg = ShareMsg::Answer { to: g.id, id: *id, reply };
             again.then_some(SharePacket { peer_id: HOST_ID, seq: *id, msg })
         }
         _ => None,

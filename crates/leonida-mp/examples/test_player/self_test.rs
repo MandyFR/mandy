@@ -3,7 +3,7 @@
 use std::net::UdpSocket;
 use std::time::Duration;
 
-use leonida_mp::{Offer, OfferKind, ThingKind};
+use leonida_mp::{Offer, OfferKind, Reply, ThingKind};
 
 use crate::player::{
     CAR, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
@@ -366,7 +366,7 @@ fn gift(players: &[Player], guests: &[Guest]) -> Result<(), String> {
         &format!("cadeaux : {:?}", g.offers),
     )?;
     ensure(
-        players[0].share.answers == [true, false],
+        players[0].share.answers == [Reply::Yes, Reply::No],
         "l'arme devait être prise et l'argent refusé",
     )?;
     ensure(g.said_bye, "départ non annoncé")

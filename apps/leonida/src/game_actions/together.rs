@@ -1,10 +1,11 @@
 //! The F4 menu's Together page (`together.*`), in a session with other players only, and what this player took of what
 //! they hold out: given here, on the title's thread, by the same functions as the menu's own Weapons and Player pages.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use leonida_hle::online::share::{self, ObjectSaid};
-use leonida_hle::online::together::{self, Gift, Given, Offer, OfferKind, TogetherSaid};
+use leonida_hle::online::together::{self, Gift, Given, Offer, OfferKind, Taken, TogetherSaid, pocket};
 use leonida_menu::knobs::tell;
 use leonida_menu::model::Value;
 use leonida_menu::together as page;
@@ -67,27 +68,103 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
             share::weapon_gone(weapon, !carried);
         }
     }
-    if let Some(offer) = together::taken() {
+    // (Cash the title was asked for comes some updates later: one at a time, so that it is known whose it is.)
+    let mut money = MONEY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(waits) = *money {
+        if let Some(there) = waits.look(pocket().map(|p| p.1), frame) {
+            *money = None;
+            log(&format!("update {frame}: a gift of cash: {}", if there { "there" } else { "the game did not give it" }));
+            together::given(waits.taken, there);
+        }
+        return;
+    }
+    if let Some(taken) = together::taken() {
         // SAFETY: forwarded from this function's contract.
-        let done = unsafe { take(game, offer) };
+        let done = unsafe { take(game, taken.offer) };
         log(&format!("update {frame}: a gift taken: {done:?}"));
+        match done {
+            Ok(Took::Later { before }) => *money = Some(Money { taken, before, until: frame + MONEY_WAIT }),
+            Ok(Took::There(_)) => together::given(taken, true),
+            Ok(Took::Not(_)) | Err(_) => together::given(taken, false),
+        }
+    }
+}
+
+/// What came of a gift.
+#[derive(Debug)]
+enum Took {
+    There(String),
+    Not(String),
+    /// The title was asked for cash; the player carried this much `before`.
+    Later { before: i64 },
+}
+
+/// Cash the title was asked for.
+#[derive(Clone, Copy, Debug)]
+struct Money {
+    taken: Taken,
+    before: i64,
+    until: u64,
+}
+
+static MONEY: Mutex<Option<Money>> = Mutex::new(None);
+/// The updates the title may take to give it: a second or two.
+const MONEY_WAIT: u64 = 90;
+
+impl Money {
+    /// Whether it is there, once that is known; `carried` by the title's own count.
+    fn look(self, carried: Option<i64>, frame: u64) -> Option<bool> {
+        match carried {
+            Some(now) if now > self.before => Some(true),
+            _ => (frame >= self.until).then_some(false),
+        }
     }
 }
 
 /// # Safety
 /// As [`step`].
-unsafe fn take(game: &Game, offer: Offer) -> Result<String, String> {
+unsafe fn take(game: &Game, offer: Offer) -> Result<Took, String> {
     match offer.kind {
-        // SAFETY: forwarded from this function's contract.
-        OfferKind::Weapon => unsafe { weapons::give_one(game, offer.item, offer.amount) },
-        // SAFETY: as above.
-        OfferKind::Money => unsafe { effects::add_cash(game, offer.amount) },
+        OfferKind::Weapon => {
+            // SAFETY: forwarded from this function's contract.
+            let (given, line) = unsafe { weapons::give_one(game, offer.item, offer.amount) }?;
+            Ok(if given { Took::There(line) } else { Took::Not(line) })
+        }
+        OfferKind::Money => cash(game, offer.amount),
         OfferKind::Health => {
             super::ask(super::Request::Cheat(super::CHEAT_HEALTH));
-            Ok("health and armour".into())
+            Ok(Took::There("health and armour".into()))
         }
         other => Err(format!("{other:?} is not given")),
     }
+}
+
+/// Cash for the character played: more of what they carry, as the Player page's own item does it; and if they carry none,
+/// or if the title does not count that as theirs, the title is asked to give it.
+fn cash(game: &Game, dollars: u32) -> Result<Took, String> {
+    let Some((inventory, before)) = pocket() else {
+        // SAFETY: on the title's thread, by the contract of [`step`], this function's one way in.
+        return unsafe { effects::add_cash(game, dollars) }.map(Took::There);
+    };
+    if before >= together::CASH_MOST {
+        return Ok(Took::Not(format!("{before} $ carried already")));
+    }
+    // SAFETY: as above.
+    let written = unsafe { effects::add_cash_of(game, inventory, dollars) };
+    if let Ok(written) = &written {
+        let now = pocket().map_or(before, |p| p.1);
+        if now > before {
+            return Ok(Took::There(format!("cash {before} -> {now} $")));
+        }
+        written.undo();
+    }
+    if together::ask_cash(dollars) {
+        return Ok(Took::Later { before });
+    }
+    Err(match written {
+        Err(why) => format!("{why}, and the game took no request for it"),
+        Ok(_) => "the game does not count it as the player's, and took no request for it".into(),
+    })
 }
 
 pub(super) fn available(id: &str) -> Option<Result<(), String>> {
@@ -167,4 +244,20 @@ pub(super) fn apply(id: &str, value: Value) -> Option<Result<Option<String>, Str
             _ => return None,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The title gives the cash some updates after it was asked, or not at all.
+    #[test]
+    fn cash_is_there_once_the_title_counts_it_and_given_up_after_a_while() {
+        let offer = Offer { kind: OfferKind::Money, item: 0, amount: 5_000 };
+        let money = Money { taken: Taken { offer, of: Some((5, 1)) }, before: 0, until: 190 };
+        assert_eq!([money.look(Some(0), 100), money.look(None, 189)], [None, None], "not yet");
+        assert_eq!(money.look(Some(5_000), 101), Some(true));
+        assert_eq!(money.look(Some(10), 101), Some(true), "they spent some meanwhile");
+        assert_eq!([money.look(Some(0), 190), money.look(None, 500)], [Some(false); 2]);
+    }
 }

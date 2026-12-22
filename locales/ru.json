@@ -362,6 +362,8 @@
     "online.hud.taken": "{0}: подарок принят",
     "online.hud.refused": "{0}: отказ",
     "online.hud.no_answer": "{0} не отвечает",
+    "online.hud.not_given": "Игра не смогла выдать тебе это: {0}",
+    "online.hud.not_got": "{0} принимает, но его игра не смогла это выдать",
     "online.hud.summoned": "Ты рядом с игроком {0}",
     "online.gift.weapon": "оружие",
     "online.gift.heal": "здоровье и броня",

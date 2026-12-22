@@ -1656,7 +1656,7 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
             // SAFETY: forwarded from this function's contract.
-            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash, weapons::AMMO) },
+            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash, weapons::AMMO) }.map(|done| done.1),
             Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }

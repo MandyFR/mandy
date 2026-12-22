@@ -11,7 +11,9 @@ use leonida_coop::gifts::{self, Happened};
 use leonida_coop::hook::{self, TogetherAsk};
 use leonida_coop::{coop, guard};
 
-pub use leonida_coop::hook::TogetherSaid;
+pub use leonida_coop::hook::{
+    LEONIDA_CASH_MOST as CASH_MOST, TogetherSaid, leonida_ask_cash as ask_cash, leonida_pocket as pocket,
+};
 pub use leonida_coop::{Offer, OfferKind};
 
 use super::{format, hosting, printable, t};
@@ -150,23 +152,41 @@ fn held_text(from: &str, offer: Offer) -> String {
     }
 }
 
-/// What this player took and does not have yet: the application's to give, on the title's thread.
-static TAKEN: Mutex<VecDeque<Offer>> = Mutex::new(VecDeque::new());
+/// What this player took and does not have yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub offer: Offer,
+    /// Who gives it and their number of it; none for a weapon off the ground.
+    pub of: Option<(u32, u16)>,
+}
+
+/// The application's to give, on the title's thread ([`taken`], then [`given`]).
+static TAKEN: Mutex<VecDeque<Taken>> = Mutex::new(VecDeque::new());
 
 /// This player's yes or no to [`held`].
 pub fn answer(yes: bool) -> bool {
-    let Some((from, offer)) = gifts::answer(yes) else { return yes && gifts::pick_up() };
+    let Some((from, id, offer)) = gifts::answer(yes) else { return yes && gifts::pick_up() };
     match offer.kind {
         _ if !yes => {}
         OfferKind::Come => go_to(from),
-        _ => lock(&TAKEN).push_back(offer),
+        _ => lock(&TAKEN).push_back(Taken { offer, of: Some((from, id)) }),
     }
     true
 }
 
 /// The next of what this player took, once.
-pub fn taken() -> Option<Offer> {
+pub fn taken() -> Option<Taken> {
     TAKEN.try_lock().ok().and_then(|mut t| t.pop_front())
+}
+
+/// What was taken is there, or the game could not give it: both players are told, over the game.
+pub fn given(taken: Taken, there: bool) {
+    if let Some((from, id)) = taken.of {
+        gifts::given(from, id, there);
+    }
+    if !there {
+        crate::online_hud::tell(format("online.hud.not_given", &[&words(taken.offer)]));
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -208,7 +228,7 @@ pub(super) fn step() {
         tell(match happened {
             Happened::AtFeet { weapon } => ask(weapon_words(weapon)),
             Happened::Got { offer } => {
-                lock(&TAKEN).push_back(offer);
+                lock(&TAKEN).push_back(Taken { offer, of: None });
                 continue;
             }
             Happened::Held { from, offer } => {
@@ -218,6 +238,7 @@ pub(super) fn step() {
             Happened::Taken { by, .. } => format("online.hud.taken", &[&name_of(by)]),
             Happened::Refused { by, .. } => format("online.hud.refused", &[&name_of(by)]),
             Happened::NoAnswer { by, .. } => format("online.hud.no_answer", &[&name_of(by)]),
+            Happened::Failed { by, .. } => format("online.hud.not_got", &[&name_of(by)]),
         });
     }
     let due = lock(&REMIND).take_if(|at| now >= *at).is_some();
@@ -299,6 +320,16 @@ mod tests {
         let money = held_text("Tweek", offer(OfferKind::Money, 0, 5_000));
         assert!(money.starts_with("Tweek") && money.contains("5000"), "{money}");
         assert!(held_text("Tweek", offer(OfferKind::Come, 0, 0)).contains("Tweek"));
+    }
+
+    /// What the game could not give is said to this player, whoever it came from.
+    #[test]
+    fn what_could_not_be_given_is_told() {
+        let offer = Offer { kind: OfferKind::Money, item: 0, amount: 5_000 };
+        let said = |there| crate::online_hud::said_by(|| given(Taken { offer, of: Some((5, 1)) }, there));
+        assert!(said(true).is_empty());
+        let said = said(false);
+        assert!(said.len() == 1 && said[0].contains("5000"), "{said:?}");
     }
 
     #[test]

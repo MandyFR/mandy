@@ -133,14 +133,23 @@ pub struct Offer {
     pub amount: u32,
 }
 
+/// What came of an offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    No = 0,
+    Yes = 1,
+    /// They said yes, and their game could not take it.
+    Failed = 2,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShareMsg {
     /// All the things of `kind` the player has in the world now.
     Things { kind: ThingKind, things: Vec<Thing> },
     /// Held out to the player `to`, under the giver's number `id`.
     Offer { to: u32, id: u16, offer: Offer },
-    /// To the giver `to`: whether its offer `id` was taken.
-    Answer { to: u32, id: u16, yes: bool },
+    /// To the giver `to`: what came of its offer `id`.
+    Answer { to: u32, id: u16, reply: Reply },
     /// Asks `owner` for the weapon it says is on the ground.
     Take { owner: u32, id: u16 },
     /// The owner's word: the weapon `id` is `by`'s now.
@@ -180,11 +189,11 @@ impl SharePacket {
                 w.write_u32(offer.item);
                 w.write_u32(offer.amount);
             }
-            ShareMsg::Answer { to, id, yes } => {
+            ShareMsg::Answer { to, id, reply } => {
                 w.write_u8(3);
                 w.write_u32(*to);
                 w.write_u16(*id);
-                w.write_u8(u8::from(*yes));
+                w.write_u8(*reply as u8);
             }
             ShareMsg::Take { owner, id } => {
                 w.write_u8(4);
@@ -232,9 +241,10 @@ impl SharePacket {
             3 => ShareMsg::Answer {
                 to: r.read_u32()?,
                 id: r.read_u16()?,
-                yes: match r.read_u8()? {
-                    0 => false,
-                    1 => true,
+                reply: match r.read_u8()? {
+                    0 => Reply::No,
+                    1 => Reply::Yes,
+                    2 => Reply::Failed,
                     _ => return None,
                 },
             },
@@ -301,7 +311,8 @@ mod tests {
             list(0),
             list(1),
             list(MAX_THINGS),
-            of(ShareMsg::Answer { to: 5, id: 2, yes: true }),
+            of(ShareMsg::Answer { to: 5, id: 2, reply: Reply::Yes }),
+            of(ShareMsg::Answer { to: 5, id: 2, reply: Reply::Failed }),
             of(ShareMsg::Take { owner: 5, id: 2 }),
             of(ShareMsg::Taken { by: 5, id: 2 }),
         ];
@@ -373,7 +384,7 @@ mod tests {
         }
         assert!(with(28, &50.0f32.to_le_bytes()).is_some());
         let mut answer = all_messages()[3].encode();
-        *answer.last_mut().unwrap() = 2;
-        assert!(SharePacket::decode(&answer).is_none(), "neither yes nor no");
+        *answer.last_mut().unwrap() = 3;
+        assert!(SharePacket::decode(&answer).is_none(), "no answer there is");
     }
 }

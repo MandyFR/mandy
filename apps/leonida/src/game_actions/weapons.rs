@@ -242,7 +242,7 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-pub(super) unsafe fn give_one(game: &Game, hash: u32, rounds: u32) -> Result<String, String> {
+pub(super) unsafe fn give_one(game: &Game, hash: u32, rounds: u32) -> Result<(bool, String), String> {
     if !weapon_items(game.base)?.contains(&hash) {
         leonida_menu::knobs::tell("The game does not have this weapon.", true);
         return Err(format!("weapon {hash:08x} is not in the registry"));
@@ -255,19 +255,19 @@ pub(super) unsafe fn give_one(game: &Game, hash: u32, rounds: u32) -> Result<Str
         let others = in_its_place(hash, &carried);
         if carried.contains(&hash) || others.is_empty() {
             leonida_menu::knobs::tell(NO_ROOM, true);
-            return Ok(format!("weapon {hash:08x}: carried already, or no place to make for it"));
+            return Ok((false, format!("weapon {hash:08x}: carried already, or no place to make for it")));
         }
         // SAFETY: as above.
         let in_car = unsafe { game.vehicle_ref() }.is_ok();
         if in_car {
             leonida_menu::knobs::tell("Get out of the vehicle to change weapons.", true);
-            return Ok(format!("weapon {hash:08x}: no change of weapons in a vehicle"));
+            return Ok((false, format!("weapon {hash:08x}: no change of weapons in a vehicle")));
         }
         *SWAP.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Swap { wanted: hash, rounds, others, next: Next::Equip, at: 0 });
-        return Ok(format!("weapon {hash:08x}: its place is taken, making room"));
+        return Ok((true, format!("weapon {hash:08x}: its place is taken, making room")));
     }
-    Ok(format!("weapon {hash:08x}: {given} given, {full} not taken"))
+    Ok((true, format!("weapon {hash:08x}: {given} given, {full} not taken")))
 }
 
 /// Gives `items` one after the other, each with `rounds`: how many were added, and how many the inventory did not take.

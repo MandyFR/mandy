@@ -623,8 +623,12 @@ impl Player {
         if self.share.host_things > 0 {
             line.push_str(&format!(" | choses de l'hôte {}", self.share.host_things));
         }
-        for yes in &self.share.answers {
-            line.push_str(if *yes { " | cadeau pris" } else { " | cadeau refusé" });
+        for reply in &self.share.answers {
+            line.push_str(match reply {
+                Reply::Yes => " | cadeau pris",
+                Reply::No => " | cadeau refusé",
+                Reply::Failed => " | cadeau accepté, mais leur jeu n'a pas pu le donner",
+            });
         }
         line
     }

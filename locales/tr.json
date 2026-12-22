@@ -360,6 +360,8 @@
         "online.hud.taken": "{0} kabul etti",
         "online.hud.refused": "{0} reddetti",
         "online.hud.no_answer": "{0} yanıt vermedi",
+        "online.hud.not_given": "Oyun bunu sana veremedi: {0}",
+        "online.hud.not_got": "{0} kabul etti ama oyunu bunu veremedi",
         "online.hud.summoned": "{0} adlı oyuncunun yanındasın",
         "online.gift.weapon": "bir silah",
         "online.gift.heal": "can ve zırh",

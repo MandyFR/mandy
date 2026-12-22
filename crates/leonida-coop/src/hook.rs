@@ -57466,5 +57466,6 @@ include!("../leonida_height.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");
+include!("../leonida_money.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");

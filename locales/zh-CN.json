@@ -363,6 +363,8 @@
         "online.hud.taken": "{0} 已接受",
         "online.hud.refused": "{0} 已拒绝",
         "online.hud.no_answer": "{0} 没有回应",
+        "online.hud.not_given": "游戏没能把这个给你：{0}",
+        "online.hud.not_got": "{0} 接受了，但对方的游戏没能给出来",
         "online.hud.summoned": "你已在 {0} 身边",
         "online.gift.weapon": "一把武器",
         "online.gift.heal": "生命值和护甲",

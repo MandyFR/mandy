@@ -1111,6 +1111,19 @@ fn cash_amount_at(base: usize) -> Option<usize> {
         .iter()
         .find(|&&(id, _)| id == CASH_INVENTORY)
         .map(|&(_, at)| at)?;
+    cash_amount_in(inventory)
+}
+
+/// The same in an inventory known already.
+fn cash_amount_in(inventory: usize) -> Option<usize> {
+    use crate::player::mem;
+    let word =
+        |at: usize| mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let ptr = |at: usize| {
+        mem::read_u64(at)
+            .map(|v| v as usize)
+            .filter(|&v| v >= 0x1_0000)
+    };
     let tag = word(inventory + 0x0C)?;
     let items = ptr(inventory + 0x10)?;
     let (name, category) = (joaat("currency_cash"), joaat("currency"));
@@ -1163,6 +1176,41 @@ pub(super) unsafe fn add_cash(game: &Game, dollars: u32) -> Result<String, Strin
         return Err("the cash could not be written".into());
     }
     Ok(format!("cash {before} -> {after} $"))
+}
+
+/// Cash written over what an inventory held.
+#[derive(Debug)]
+pub(super) struct Written {
+    at: usize,
+    before: u32,
+}
+
+impl Written {
+    /// It was not the player's: back to what it was.
+    pub(super) fn undo(&self) {
+        crate::player::mem::write(self.at, &self.before.to_le_bytes());
+    }
+}
+
+/// Adds `dollars` to the cash in the inventory at `inventory`, up to the title's cap, as [`add_cash`] does to one
+/// character's.
+///
+/// # Safety
+/// As [`add_cash`]; `inventory` is one of the title's.
+pub(super) unsafe fn add_cash_of(game: &Game, inventory: usize, dollars: u32) -> Result<Written, String> {
+    use crate::player::mem;
+    if !known_build(game) {
+        return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
+    }
+    let at = cash_amount_in(inventory).ok_or("no cash in the player's inventory")?;
+    let before = mem::read_vec(at, 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or("unreadable")?;
+    let after = before.saturating_add(dollars).min(CASH_CAP.max(before));
+    if !mem::write(at, &after.to_le_bytes()) {
+        return Err("the cash could not be written".into());
+    }
+    Ok(Written { at, before })
 }
 
 /// 1.0.2.1: where the title keeps its local player's ped; the places below are this build's only, so a build whose

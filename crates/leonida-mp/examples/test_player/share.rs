@@ -32,7 +32,7 @@ pub struct Share {
     empties: u8,
     seq: u16,
     /// What was answered to each gift, in their order.
-    pub answers: Vec<bool>,
+    pub answers: Vec<Reply>,
     /// The most things of a kind the host said it has.
     pub host_things: usize,
 }
@@ -54,8 +54,8 @@ impl Share {
     /// A packet of another player of the session.
     pub fn heard(&mut self, p: &SharePacket, me: u32) {
         match &p.msg {
-            ShareMsg::Answer { to, id, yes } if *to == me && usize::from(*id) == self.answers.len() + 1 => {
-                self.answers.push(*yes);
+            ShareMsg::Answer { to, id, reply } if *to == me && usize::from(*id) == self.answers.len() + 1 => {
+                self.answers.push(*reply);
             }
             ShareMsg::Things { kind, things } => {
                 self.host_things = self.host_things.max(things.len());
@@ -177,7 +177,7 @@ impl Share {
         }
         out.push(self.packet(me, ShareMsg::Take { owner: host, id: turn }));
         out.push(self.packet(me, ShareMsg::Taken { by: host, id: turn }));
-        out.push(self.packet(me, ShareMsg::Answer { to: host, id: turn, yes: true }));
+        out.push(self.packet(me, ShareMsg::Answer { to: host, id: turn, reply: Reply::Yes }));
         // Damaged: places that are no numbers, a list cut short, one with too much after it.
         let mut bad = self.packet(me, ShareMsg::Things { kind: ThingKind::Vehicle, things: many(cars, 4.0) });
         bad[28..32].copy_from_slice(&f32::NAN.to_le_bytes());
