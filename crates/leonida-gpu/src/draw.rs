@@ -4593,7 +4593,8 @@ impl State {
             {
                 let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
                 // SAFETY: an open list and a live pipeline (a raw one lives for the run).
-                unsafe { l.SetPipelineState(pso) };
+                let set = || unsafe { l.SetPipelineState(pso) };
+                if raw.pso.is_some() { set() } else { p.first_bind.run(pso.as_raw() as usize, set) }
             }
             self.host_pipeline = pso.as_raw() as usize;
             list.binds_pipeline(pso, &p.root, &p.name);

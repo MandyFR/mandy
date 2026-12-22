@@ -1153,6 +1153,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod compiler_guard;
 pub(crate) use blobs::BlobScope;
+pub(crate) mod first_bind;
 mod guard;
 pub(crate) mod host;
 /// Leonida (this base): Mandy's book. Not reached here: `each_container`, `read_container` and `stage_name`
