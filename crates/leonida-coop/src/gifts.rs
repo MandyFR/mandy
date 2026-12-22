@@ -4,7 +4,7 @@
 //! Nothing gets into anybody's game by being sent: it waits for that player's yes, a few seconds,
 //! and is gone if they say nothing. Nothing is taken from the giver either. The giver says it each
 //! second until it is answered, and one who was asked answers each time it is said again, so that a
-//! lost packet changes nothing. What passes at all is `crate::guard`'s.
+//! lost packet changes nothing. After a yes, the answer is what became of it in the game ([`given`]). What passes at all is `crate::guard`'s.
 //!
 //! A weapon another player put down is the other way round: this player asks for the one at their
 //! feet, and its owner's word gives it, only while it is asked for.
@@ -13,13 +13,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use menyoo_mp_proto::{Offer, OfferKind, ShareMsg, Thing};
+use menyoo_mp_proto::{Offer, OfferKind, Reply, ShareMsg, Thing};
 
 /// How long something is held out, and how often that is said.
 pub const HELD_FOR: Duration = Duration::from_secs(20);
 const SAID_EVERY: Duration = Duration::from_secs(1);
 /// How long an answer is remembered: longer than the giver asks.
 const ANSWERED_FOR: Duration = Duration::from_secs(60);
+const CALLS_AGAIN: Duration = Duration::from_secs(10);
+/// How long the game may take to give what was taken, before it is said that it could not.
+const GIVEN_WITHIN: Duration = Duration::from_secs(6);
 /// What this player holds out at once, and what is held out to them: by one player, and in all.
 const GIVING_MOST: usize = 8;
 const HELD_BY_ONE: usize = 2;
@@ -33,6 +36,8 @@ pub enum Happened {
     Taken { by: u32, offer: Offer },
     Refused { by: u32, offer: Offer },
     NoAnswer { by: u32, offer: Offer },
+    /// They said yes, and their game could not give it to them.
+    Failed { by: u32, offer: Offer },
     /// This weapon of another player's lies at this player's feet.
     AtFeet { weapon: u32 },
     /// The weapon asked for is this player's.
@@ -60,7 +65,8 @@ struct Held {
 struct Answered {
     from: u32,
     id: u16,
-    yes: bool,
+    /// None while the game is giving it, until `until`.
+    reply: Option<Reply>,
     until: Instant,
     /// To be said (again).
     due: bool,
@@ -121,8 +127,9 @@ impl Gifts {
     fn hear(&mut self, from: u32, msg: &ShareMsg, now: Instant) {
         match *msg {
             ShareMsg::Offer { id, offer, .. } => {
-                if let Some(a) = self.answered.iter_mut().find(|a| (a.from, a.id) == (from, id)) {
-                    a.due = true;
+                let was = |a: &&mut Answered| (a.from, a.id) == (from, id) && now < a.until;
+                if let Some(a) = self.answered.iter_mut().find(was) {
+                    a.due = id != 0;
                     return;
                 }
                 let by_one = self.held.iter().filter(|h| h.from == from).count();
@@ -135,13 +142,13 @@ impl Gifts {
                 self.held.push(Held { from, id, offer, until: now + HELD_FOR });
                 self.happened.push(Happened::Held { from, offer });
             }
-            ShareMsg::Answer { id, yes, .. } => {
+            ShareMsg::Answer { id, reply, .. } => {
                 if let Some(i) = self.giving.iter().position(|g| (g.to, g.id) == (from, id)) {
                     let Giving { offer, .. } = self.giving.remove(i);
-                    self.happened.push(if yes {
-                        Happened::Taken { by: from, offer }
-                    } else {
-                        Happened::Refused { by: from, offer }
+                    self.happened.push(match reply {
+                        Reply::Yes => Happened::Taken { by: from, offer },
+                        Reply::No => Happened::Refused { by: from, offer },
+                        Reply::Failed => Happened::Failed { by: from, offer },
                     });
                 }
             }
@@ -165,10 +172,12 @@ impl Gifts {
             let offer = Offer { kind: OfferKind::Weapon, item: t.item, amount: u32::from(t.amount) };
             (owner, t.id, offer)
         });
-        if now != self.feet {
-            self.feet = now;
+        // (Told again for another weapon, not for another number of rounds.)
+        let what = |at: Option<(u32, u16, Offer)>| at.map(|(owner, id, offer)| (owner, id, offer.item));
+        if what(now) != what(self.feet) {
             self.happened.extend(now.map(|(.., offer)| Happened::AtFeet { weapon: offer.item }));
         }
+        self.feet = now;
     }
 
     /// Asks for the weapon at this player's feet.
@@ -185,22 +194,40 @@ impl Gifts {
         self.held.first().map(|h| (h.from, h.offer))
     }
 
-    /// This player's answer to it: what they took, or refused.
-    fn answer(&mut self, yes: bool, now: Instant) -> Option<(u32, Offer)> {
+    /// This player's answer to it: whose it is, under which number, and what they took, or refused. What they took and
+    /// the game is to give is only answered once it did ([`Gifts::given`]).
+    fn answer(&mut self, yes: bool, now: Instant) -> Option<(u32, u16, Offer)> {
         if self.held.is_empty() {
             return None;
         }
         let Held { from, id, offer, .. } = self.held.remove(0);
-        // (0: an invitation of the original engine, which waits for no answer.)
-        if id != 0 {
-            self.answered.push(Answered { from, id, yes, until: now + ANSWERED_FOR, due: true });
+        // (0: an invitation of the original engine, which waits for no answer and says it with each packet: not asked
+        // again for a while. After a yes, sooner: the next one may be from another place.)
+        let (reply, kept) = match yes {
+            true if id == 0 => (Some(Reply::Yes), CALLS_AGAIN),
+            true if offer.kind != OfferKind::Come => (None, GIVEN_WITHIN),
+            true => (Some(Reply::Yes), ANSWERED_FOR),
+            false => (Some(Reply::No), ANSWERED_FOR),
+        };
+        self.answered.push(Answered { from, id, reply, until: now + kept, due: id != 0 });
+        Some((from, id, offer))
+    }
+
+    /// What this player took of `from`, under their number `id`, is there, or could not be given.
+    fn given(&mut self, from: u32, id: u16, there: bool, now: Instant) {
+        let being_given = |a: &&mut Answered| (a.from, a.id, a.reply) == (from, id, None);
+        if let Some(a) = self.answered.iter_mut().find(being_given) {
+            a.reply = Some(if there { Reply::Yes } else { Reply::Failed });
+            (a.until, a.due) = (now + ANSWERED_FOR, true);
         }
-        Some((from, offer))
     }
 
     /// What is to be said now, the players being those `there`.
     fn say(&mut self, there: &[u32], now: Instant) -> Vec<ShareMsg> {
         self.held.retain(|h| now < h.until && there.contains(&h.from));
+        for a in self.answered.iter_mut().filter(|a| a.reply.is_none() && now >= a.until) {
+            (a.reply, a.until, a.due) = (Some(Reply::Failed), now + ANSWERED_FOR, true);
+        }
         self.answered.retain(|a| now < a.until && there.contains(&a.from));
         let happened = &mut self.happened;
         self.giving.retain(|g| {
@@ -226,8 +253,10 @@ impl Gifts {
         }
         out.extend(self.handed_over.drain(..).map(|(by, id)| ShareMsg::Taken { by, id }));
         for a in self.answered.iter_mut().filter(|a| a.due) {
-            a.due = false;
-            out.push(ShareMsg::Answer { to: a.from, id: a.id, yes: a.yes });
+            if let Some(reply) = a.reply {
+                a.due = false;
+                out.push(ShareMsg::Answer { to: a.from, id: a.id, reply });
+            }
         }
         out
     }
@@ -264,9 +293,15 @@ pub fn held() -> Option<(u32, Offer)> {
     if ANY.load(Ordering::Acquire) { with(|g| g.first()) } else { None }
 }
 
-/// This player's yes or no to [`held`], and what it was to.
-pub fn answer(yes: bool) -> Option<(u32, Offer)> {
+/// This player's yes or no to [`held`], and what it was to: whose, their number of it, and the thing. What they took is
+/// the application's to give, and to say what became of it: [`given`].
+pub fn answer(yes: bool) -> Option<(u32, u16, Offer)> {
     if ANY.load(Ordering::Acquire) { with(|g| g.answer(yes, Instant::now())) } else { None }
+}
+
+/// What this player took of `from`, under their number `id`, is there, or the game could not give it: they are told.
+pub fn given(from: u32, id: u16, there: bool) {
+    with(|g| g.given(from, id, there, Instant::now()));
 }
 
 /// What happened since the last call.
@@ -347,9 +382,13 @@ mod tests {
             }
             if s == 5 {
                 assert_eq!(friend.first(), Some((ME, MONEY)));
-                assert_eq!(friend.answer(true, now), Some((ME, MONEY)));
+                assert_eq!(friend.answer(true, now), Some((ME, 1, MONEY)));
             }
-            talk((&mut friend, FRIEND), (&mut me, ME), now, s == 5);
+            if s == 6 {
+                assert_eq!(me.happened, [], "it is not there yet");
+                friend.given(ME, 1, true, now);
+            }
+            talk((&mut friend, FRIEND), (&mut me, ME), now, s == 6);
             taken += me.happened.drain(..).filter(|h| *h == Happened::Taken { by: FRIEND, offer: MONEY }).count();
         }
         assert_eq!(friend.happened, [Happened::Held { from: ME, offer: MONEY }], "told once");
@@ -361,7 +400,7 @@ mod tests {
         let (mut me, mut friend, start) = (Gifts::NEW, Gifts::NEW, Instant::now());
         assert!(me.give(FRIEND, MONEY, start) && me.give(FRIEND, GUN, start));
         talk((&mut me, ME), (&mut friend, FRIEND), start, false);
-        assert_eq!(friend.answer(false, start), Some((ME, MONEY)));
+        assert_eq!(friend.answer(false, start), Some((ME, 1, MONEY)));
         talk((&mut friend, FRIEND), (&mut me, ME), start, false);
         assert_eq!(me.happened, [Happened::Refused { by: FRIEND, offer: MONEY }]);
         let late = start + HELD_FOR;
@@ -372,6 +411,29 @@ mod tests {
         // One who left has nothing to give, and is waited for no more.
         assert!(me.give(FRIEND, GUN, late));
         assert!(me.say(&[9], late).is_empty() && me.giving.is_empty());
+    }
+
+    /// The friend's game cannot give it, or says nothing: who gave it is told, and not that they have it.
+    #[test]
+    fn what_a_game_could_not_give_is_told_to_who_gave_it() {
+        for says in [true, false] {
+            let (mut me, mut friend, start) = (Gifts::NEW, Gifts::NEW, Instant::now());
+            assert!(me.give(FRIEND, MONEY, start));
+            talk((&mut me, ME), (&mut friend, FRIEND), start, false);
+            assert!(friend.answer(true, start).is_some());
+            for ms in (0..=7_000).step_by(500) {
+                let now = start + Duration::from_millis(ms);
+                if says && ms == 1_000 {
+                    friend.given(ME, 1, false, now);
+                }
+                talk((&mut me, ME), (&mut friend, FRIEND), now, false);
+                talk((&mut friend, FRIEND), (&mut me, ME), now, false);
+            }
+            assert_eq!(me.happened, [Happened::Failed { by: FRIEND, offer: MONEY }]);
+            // Too late to say another thing.
+            friend.given(ME, 1, true, start + Duration::from_secs(8));
+            assert!(friend.answered.iter().all(|a| a.reply == Some(Reply::Failed)));
+        }
     }
 
     #[test]
@@ -410,6 +472,39 @@ mod tests {
         assert_eq!(std::mem::take(&mut me.asked_for), [(FRIEND, 1)]);
     }
 
+    /// An invitation of the original engine comes with each packet, and has no number of its own.
+    #[test]
+    fn a_no_to_an_invitation_without_a_number_holds() {
+        let (mut me, start) = (Gifts::NEW, Instant::now());
+        let come = Offer { kind: OfferKind::Come, item: 0, amount: 0 };
+        let mut asked = |yes: bool, seconds: std::ops::Range<u64>| {
+            let mut asked = 0;
+            for ms in (seconds.start * 1_000..seconds.end * 1_000).step_by(100) {
+                let now = start + Duration::from_millis(ms);
+                me.hear(FRIEND, &ShareMsg::Offer { to: ME, id: 0, offer: come }, now);
+                asked += u32::from(me.answer(yes, now).is_some());
+                assert!(me.say(&[FRIEND], now).is_empty(), "nothing is answered to it");
+            }
+            assert_eq!(me.happened.drain(..).count(), asked as usize);
+            asked
+        };
+        assert_eq!(asked(false, 0..59), 1, "no, once and for a minute");
+        assert_eq!(asked(true, 61..70), 1);
+        assert_eq!(asked(false, 72..80), 1, "after a yes they may be called to another place soon");
+    }
+
+    #[test]
+    fn rounds_that_change_do_not_fill_the_messages() {
+        let mut me = Gifts::NEW;
+        for amount in 0..300 {
+            me.at_feet(Some((FRIEND, Thing { id: 4, item: 77, amount, ..Thing::default() })));
+        }
+        assert_eq!(me.happened, [Happened::AtFeet { weapon: 77 }]);
+        assert_eq!(me.feet.unwrap().2.amount, 299, "what is given is what is there now");
+        me.at_feet(Some((FRIEND, Thing { id: 5, item: 77, ..Thing::default() })));
+        assert_eq!(me.happened.len(), 2, "another one");
+    }
+
     #[test]
     fn one_player_cannot_bury_another_under_gifts() {
         let (mut me, now) = (Gifts::NEW, Instant::now());
@@ -424,8 +519,8 @@ mod tests {
         // An answer to what was not asked, or of another player, is none.
         assert!(me.give(FRIEND, GUN, now));
         me.happened.clear();
-        me.hear(3, &ShareMsg::Answer { to: ME, id: 1, yes: true }, now);
-        me.hear(FRIEND, &ShareMsg::Answer { to: ME, id: 9, yes: true }, now);
+        me.hear(3, &ShareMsg::Answer { to: ME, id: 1, reply: Reply::Yes }, now);
+        me.hear(FRIEND, &ShareMsg::Answer { to: ME, id: 9, reply: Reply::Yes }, now);
         assert!(me.happened.is_empty() && me.giving.len() == 1);
     }
 }

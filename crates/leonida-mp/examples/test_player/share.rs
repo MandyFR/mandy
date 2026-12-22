@@ -32,9 +32,11 @@ pub struct Share {
     empties: u8,
     seq: u16,
     /// What was answered to each gift, in their order.
-    pub answers: Vec<bool>,
+    pub answers: Vec<Reply>,
     /// The most things of a kind the host said it has.
     pub host_things: usize,
+    /// The vehicles of the F4 menu it said it has, at first and last.
+    pub host_cars: Option<(usize, usize)>,
 }
 
 impl Share {
@@ -48,14 +50,21 @@ impl Share {
             seq: 0,
             answers: Vec::new(),
             host_things: 0,
+            host_cars: None,
         }
     }
 
     /// A packet of another player of the session.
-    pub fn heard(&mut self, p: &SharePacket, me: u32) {
+    pub fn heard(&mut self, p: &SharePacket, me: u32, host: Option<u32>) {
+        if let ShareMsg::Things { kind: ThingKind::Vehicle, things } = &p.msg
+            && host == Some(p.peer_id)
+        {
+            let first = self.host_cars.map_or(things.len(), |c| c.0);
+            self.host_cars = Some((first, things.len()));
+        }
         match &p.msg {
-            ShareMsg::Answer { to, id, yes } if *to == me && usize::from(*id) == self.answers.len() + 1 => {
-                self.answers.push(*yes);
+            ShareMsg::Answer { to, id, reply } if *to == me && usize::from(*id) == self.answers.len() + 1 => {
+                self.answers.push(*reply);
             }
             ShareMsg::Things { kind, things } => {
                 self.host_things = self.host_things.max(things.len());
@@ -64,6 +73,13 @@ impl Share {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn says_cars(&self) -> String {
+        match self.host_cars {
+            None => "l'hôte n'a partagé aucune voiture".to_owned(),
+            Some((first, now)) => format!("voitures de l'hôte : {first} au début, {now} maintenant"),
         }
     }
 
@@ -177,7 +193,7 @@ impl Share {
         }
         out.push(self.packet(me, ShareMsg::Take { owner: host, id: turn }));
         out.push(self.packet(me, ShareMsg::Taken { by: host, id: turn }));
-        out.push(self.packet(me, ShareMsg::Answer { to: host, id: turn, yes: true }));
+        out.push(self.packet(me, ShareMsg::Answer { to: host, id: turn, reply: Reply::Yes }));
         // Damaged: places that are no numbers, a list cut short, one with too much after it.
         let mut bad = self.packet(me, ShareMsg::Things { kind: ThingKind::Vehicle, things: many(cars, 4.0) });
         bad[28..32].copy_from_slice(&f32::NAN.to_le_bytes());

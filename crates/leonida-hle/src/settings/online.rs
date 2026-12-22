@@ -145,7 +145,7 @@ struct Now {
     racing: bool,
     /// The mode chosen for a session of the player's own.
     chosen: Mode,
-    /// Whether the story can be chosen, and said yes to.
+    /// Whether the story can be chosen, and said yes to (`LEONIDA_ONLINE_STORY=0`: not).
     story_open: bool,
 }
 
@@ -342,6 +342,9 @@ pub(super) fn heading(s: &State) -> (String, String, bool) {
                 let names = with(s);
                 if !names.is_empty() {
                     format("online.with", &[&names.join(", ")])
+                } else if is.host && !is.invite {
+                    // (A host always has one, but once the relay that knows the code is gone.)
+                    t("online.relay.gone").to_owned()
                 } else if is.host {
                     t("online.alone.text").to_owned()
                 } else {
@@ -443,7 +446,7 @@ pub(super) fn set_value(s: &mut State, row: Row, to: usize) {
                 lock(&CHOSEN).mode = *mode;
                 follow(s);
             } else {
-                s.menu.note = Some(t("online.mode.not_yet").to_owned());
+                s.menu.note = Some(t("online.mode.closed").to_owned());
             }
         }
         Row::Players => {
@@ -557,7 +560,6 @@ pub(super) fn about(s: &State, row: Row) -> String {
     let key = match row {
         Row::HostDirect => return format("online.host_direct.about", &[&config(&s.path).port]),
         Row::Mode if is.chosen != Mode::Free => "online.mode.about_story",
-        Row::Mode if !is.story_open => "online.mode.about_soon",
         Row::Story if is.mode.is_some() => "online.story.about_beside",
         _ => return t(&format!("online.{}.about", key(row))).to_owned(),
     };
@@ -735,7 +737,7 @@ pub fn asked(what: &str) -> Result<String, String> {
         Some(("mode", n)) => {
             let mode = n.parse().map_or(Mode::Free, Mode::Story);
             if !Mode::ALL.contains(&mode) || !mode.can_be_chosen() {
-                return Err(t("online.mode.not_yet").to_owned());
+                return Err(t("online.mode.closed").to_owned());
             }
             lock(&CHOSEN).mode = mode;
             None
@@ -1567,7 +1569,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_modes_are_shown_and_a_closed_one_cannot_be_chosen() {
+    fn the_modes_are_shown_and_each_can_be_chosen() {
         let mut s = state();
         let (names, at, default) = values(&s, Row::Mode);
         assert_eq!((names.len(), at, default), (3, 0, Some(0)));
@@ -1578,8 +1580,7 @@ pub(super) mod tests {
             assert_eq!(names[1], format("online.mode.story", &[&2]));
             set_value(&mut s, Row::Mode, 1);
             assert_eq!(lock(&CHOSEN).mode, Mode::Free);
-            assert_eq!(s.menu.note.as_deref(), Some(t("online.mode.not_yet")));
-            assert_eq!(about(&s, Row::Mode), t("online.mode.about_soon"), "said on its row, and nowhere else");
+            assert_eq!(s.menu.note.as_deref(), Some(t("online.mode.closed")));
         }
         let (names, _, default) = values(&s, Row::Players);
         assert_eq!((names.first().map(String::as_str), default), (Some("2"), Some(names.len() - 1)));
@@ -1601,7 +1602,7 @@ pub(super) mod tests {
         };
         let en = read("en");
         assert!(en.len() >= 90, "{}", en.len());
-        // The modes stand side by side, so that those to come are seen: at the scale where the letters are rounded up
+        // The modes stand side by side, so that all of them are seen: at the scale where the letters are rounded up
         // the most.
         let mut fonts = leonida_menu::style::Type::new(crate::settings::cards::font_source());
         let side_by_side = |fonts: &mut leonida_menu::style::Type, texts: &std::collections::BTreeMap<String, String>| {
@@ -1669,12 +1670,13 @@ pub(super) mod tests {
             }
         }
         let words = "tab back home.title home.text create.text connecting.text cancel.text alone.text with mode.free mode.story \
-            mode.about_soon mode.about_story mode.not_yet story.about_beside story.asked story.until story.beside \
+            mode.about_story mode.closed story.about_beside story.asked story.until story.beside \
             shoot_told.out race.on do.join do.create do.host do.cancel do.invite do.write do.start do.stop do.leave \
             hud.race hud.race.go hud.race.finish hud.race.won hud.shoot.on hud.shoot.off \
             err.no_point err.no_race err.no_story hud.joined hud.left hud.you hud.more hud.key hud.write \
             warning partly typing done.copied done.left done.ended status.off status.connecting status.alone \
-            status.waiting status.players status.code status.offered err.off err.already err.broken err.no_game err.build \
+            status.waiting status.players status.code status.code_dead status.offered relay.gone relay.back err.busy \
+            err.sent_away hud.not_given hud.not_got err.off err.already err.broken err.no_game err.build \
             err.hook err.saves no_saves err.no_room err.full err.password err.no_answer err.other err.copy err.join_text \
             err.not_said";
         words

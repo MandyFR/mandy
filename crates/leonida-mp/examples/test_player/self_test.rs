@@ -3,13 +3,14 @@
 use std::net::UdpSocket;
 use std::time::Duration;
 
-use leonida_mp::{Offer, OfferKind, ThingKind};
+use leonida_mp::{Offer, OfferKind, Reply, ThingKind};
 
 use crate::player::{
     CAR, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
     RADIUS_WITH_HELICOPTER,
 };
-use crate::sim_host::{Guest, RACE_LENGTH, SILENCE, SimHost};
+use crate::sim_host::{Guest, HOST_CAR, Plays, RACE_LENGTH, SILENCE, SimHost};
+use crate::visit::{DRIVEN_FOR, FAR, HIT, HITS};
 use crate::{Config, Scenario, run};
 
 /// What must hold after a run: the players' view, then the host's.
@@ -83,6 +84,20 @@ const CASES: &[Case] = &[
         check: gift,
     },
     Case {
+        title: "loin",
+        scenario: Scenario::Far,
+        seconds: 18,
+        players: 1,
+        check: far,
+    },
+    Case {
+        title: "emprunt",
+        scenario: Scenario::Borrow,
+        seconds: 17,
+        players: 2,
+        check: borrow,
+    },
+    Case {
         title: "hostile-partage",
         scenario: Scenario::HostileShare,
         seconds: 5,
@@ -150,7 +165,13 @@ pub fn run_all() -> bool {
 }
 
 fn run_case(case: &Case) -> Result<String, String> {
-    let host = SimHost::start(case.scenario == Scenario::Race).map_err(|e| format!("hôte simulé : {e}"))?;
+    let plays = match case.scenario {
+        Scenario::Race => Plays::Race,
+        Scenario::Far => Plays::Visits,
+        Scenario::Borrow => Plays::Car,
+        _ => Plays::Nothing,
+    };
+    let host = SimHost::start(plays).map_err(|e| format!("hôte simulé : {e}"))?;
     let config = Config {
         to: host.addr,
         name: "Testeur".to_owned(),
@@ -203,10 +224,11 @@ fn ensure(ok: bool, why: &str) -> Result<(), String> {
 fn common(guests: &[Guest], case: &Case) -> Result<(), String> {
     let players = case.players;
     // Only the round of heights goes up at once, and runs on for the second it is not heard.
-    let step = if case.scenario == Scenario::Heights {
-        HEIGHTS_STEP + 2.0
-    } else {
-        2.0
+    let step = match case.scenario {
+        Scenario::Heights => HEIGHTS_STEP + 2.0,
+        // (From beside the host into their car.)
+        Scenario::Borrow => 15.0,
+        _ => 2.0,
     };
     ensure(
         guests.len() == players,
@@ -283,6 +305,25 @@ fn drive(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     )?;
     ensure(g.cars == [CAR], "véhicule inattendu")?;
     ensure(g.said_bye, "départ non annoncé")
+}
+
+fn far(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(g.far > FAR - 10.0 && g.near < 10.0, &format!("de {:.0} à {:.0} m de l'hôte", g.near, g.far))?;
+    let said = players[0].visit.says();
+    let least = 100.0 - f32::from(HITS) * HIT;
+    ensure(players[0].visit.hurt() && said.contains(&format!("{least} %")), &said)?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn borrow(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    // The one who takes the car is gone before the other.
+    let (g, witness) = (&guests[0], &guests[1]);
+    ensure(players[0].borrowed.took() && !players[1].is_out(), players[0].borrowed.says())?;
+    ensure(g.cars == [HOST_CAR] && witness.cars.is_empty(), "ce n'est pas la voiture de l'hôte")?;
+    let states = DRIVEN_FOR.as_secs() as u32 * 25;
+    ensure(g.driving > states && g.said_bye, &format!("conduite {} états, départ {}", g.driving, g.said_bye))?;
+    ensure(players[1].share.host_cars == Some((1, 1)), &players[1].share.says_cars())
 }
 
 fn fly(_: &[Player], guests: &[Guest]) -> Result<(), String> {
@@ -366,7 +407,7 @@ fn gift(players: &[Player], guests: &[Guest]) -> Result<(), String> {
         &format!("cadeaux : {:?}", g.offers),
     )?;
     ensure(
-        players[0].share.answers == [true, false],
+        players[0].share.answers == [Reply::Yes, Reply::No],
         "l'arme devait être prise et l'argent refusé",
     )?;
     ensure(g.said_bye, "départ non annoncé")

@@ -91,7 +91,16 @@ fn model_ready(title: &Title<'_>, objects: &mut Objects, model: u64) -> bool {
     let ready = is_loaded(id) != 0;
     if let Some(asked) = objects.models.iter_mut().find(|m| m.0 == model) {
         asked.2 = title.tick;
-    } else if !ready && objects.models.len() < MODELS_MOST && has_model_request_api(rvas) {
+    } else if !ready && has_model_request_api(rvas) {
+        if objects.models.len() >= MODELS_MOST {
+            // The one not wanted for the longest makes room, if it has not been wanted just now.
+            let Some(oldest) = (0..objects.models.len()).min_by_key(|i| objects.models[*i].2) else { return ready };
+            if title.tick.saturating_sub(objects.models[oldest].2) < 2 {
+                return ready;
+            }
+            let (_, mut token, _) = objects.models.swap_remove(oldest);
+            release_str_request(base, rvas, &mut token);
+        }
         let mut token = 0u32;
         let _ = request_model_nonblocking(base, rvas, &mut token, id);
         objects.models.push((model, token, title.tick));
@@ -219,7 +228,7 @@ fn step_objects(title: &Title<'_>, session: bool, free: bool) {
                 true
             }
             0 => false,
-            uid => crate::share::with(|s| s.theirs.made(uid, entity)),
+            uid => crate::share::with(|s| s.theirs.made(uid, entity, title.number(entity))),
         };
         if !wanted {
             destroy_object(title, entity);

@@ -96,10 +96,17 @@ pub fn leonida_over() {
     *agreed() = Agreed::NEW;
     COOP_STORY_COOP_ACTIVE_MODE.store(false, Ordering::Release);
     COOP_STORY_MISSION_ACTIVE.store(false, Ordering::Release);
+    LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::Release);
     COOP_PASSIVE_MODE.store(false, Ordering::Release);
     COOP_FRIENDLY_FIRE.store(false, Ordering::Release);
     COOP_SHARED_WANTED.store(false, Ordering::Release);
     set_story_sync(true);
+}
+
+/// The engine failed while it held some of these: they are taken as they are ([`crate::hook::leonida_clean_up`]).
+pub(crate) fn leonida_unpoison() {
+    COOP_RUNTIME.clear_poison();
+    PENDING_DESPAWN_ENTITIES.clear_poison();
 }
 
 /// A session was on at the last update.
@@ -278,6 +285,53 @@ pub fn leonida_racing() -> bool {
     hud_view().is_some_and(|v| v.race.as_ref().is_some_and(|r| r.phase != HudRacePhase::Over))
 }
 
+/// How long the relay of a room may say nothing: it is asked every two seconds and answers at once.
+const RELAY_SILENT_MS: u64 = 15_000;
+/// The most one update of the game counts for: what came while the title loads waits in the socket.
+const RELAY_STEP_MS: u64 = 500;
+
+/// How long a room's relay has said nothing, by the updates of the game that looked.
+struct RelayWatch {
+    /// The session looked at, and when.
+    session: u64,
+    at_ms: u64,
+    silent_ms: u64,
+}
+
+impl RelayWatch {
+    const NEW: RelayWatch = RelayWatch { session: 0, at_ms: 0, silent_ms: 0 };
+
+    /// A look at an update: whether the room's relay is gone. `room`: there is one.
+    fn look(&mut self, session: u64, room: bool, heard: bool, now_ms: u64) -> bool {
+        if self.session != session || !room || heard {
+            *self = RelayWatch { session, at_ms: now_ms, silent_ms: 0 };
+            return false;
+        }
+        self.silent_ms += now_ms.saturating_sub(self.at_ms).min(RELAY_STEP_MS);
+        self.at_ms = now_ms;
+        self.silent_ms >= RELAY_SILENT_MS
+    }
+}
+
+static RELAY_WATCH: Mutex<RelayWatch> = Mutex::new(RelayWatch::NEW);
+static RELAY_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Told at each update of a session, once what came was read.
+fn look_at_the_relay(rt: &CoopRuntime, heard: bool, now_ms: u64) {
+    let room = rt.relay_addr.is_some() && !rt.room_code.is_zero();
+    let mut watch = RELAY_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let gone = watch.look(current_session_gen(), room, heard, now_ms);
+    if RELAY_GONE.swap(gone, Ordering::AcqRel) != gone {
+        tracing::info!("online: the room's relay {}", if gone { "says nothing any more" } else { "answers again" });
+    }
+}
+
+/// Whether the relay of the room says nothing any more: nobody can join by its code, and those who speak through it are
+/// not heard. Those connected straight stay. Lock-free.
+pub fn leonida_relay_gone() -> bool {
+    is_active() && RELAY_GONE.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 mod leonida_session_tests {
     use super::*;
@@ -376,6 +430,139 @@ mod leonida_session_tests {
         let _ = leave_lobby();
         let _ = drain_pending_despawns();
         server.stop();
+    }
+
+    /// A host who keeps their streets to themselves: in the story too. What the missions need goes by itself
+    /// (`mission_only_mode`), and a guest's own streets stay as long as only that comes.
+    #[test]
+    fn the_hosts_streets_stay_theirs_in_a_story_too() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for story in [guard::Mode::Free, guard::Mode::StoryHost, guard::Mode::StoryGuest] {
+            guard::enter(story);
+            leonida_share_traffic(false);
+            assert!(!proximity_traffic_sync_enabled(), "{story:?}");
+            leonida_share_traffic(true);
+            assert!(proximity_traffic_sync_enabled(), "{story:?}");
+        }
+        guard::enter(guard::Mode::Free);
+        LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::SeqCst);
+        assert!(!leonida_host_traffic_comes(), "nothing but a mission's came");
+        LEONIDA_HOST_TRAFFIC_MS.store(coop_now_ms().max(1), Ordering::SeqCst);
+        assert!(leonida_host_traffic_comes());
+        LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::SeqCst);
+    }
+
+    /// Over this PC's own loopback: of a host in a mission who keeps their streets, only the mission's cars go out.
+    #[test]
+    fn a_mission_brings_its_own_cars_and_no_others() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        host_lobby_inner(0, "MissionHost").expect("a session");
+        let host = SocketAddr::from(([127, 0, 0, 1], status().remote_port));
+        let guest = UdpSocket::bind("127.0.0.1:0").expect("a socket");
+        guest.set_nonblocking(true).unwrap();
+        let state = CoopPacket {
+            kind: PKT_STATE,
+            peer_id: 0x7788_99AA,
+            name: "Guest".into(),
+            platform: PlatformTag::PcWindows,
+            ped_model: 0x0D71_14C9,
+            pos: [525.0, 300.0, 20.0],
+            health_pct: 100,
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        guest.send_to(&state.encode(), host).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let me = LocalCoopFrame { pos: [500.0, 300.0, 20.0], health_pct: 100, ..LocalCoopFrame::default() };
+        let _ = tick_network_and_peers(&me);
+        assert_eq!(status().peer_count, 1);
+        let car = |net_id: u32, flags: u8| WorldSyncEntity {
+            net_id,
+            is_veh: true,
+            model_hash: 0xCAFE,
+            pos: [540.0 + net_id as f32 * 10.0, 330.0, 20.0],
+            heading_deg: 0.0,
+            vel: [0.0; 3],
+            flags,
+        };
+        guard::enter(guard::Mode::StoryHost);
+        for (shares, goes) in [(false, vec![2]), (true, vec![1, 2])] {
+            leonida_share_traffic(shares);
+            {
+                let mut rt = COOP_RUNTIME.lock().unwrap();
+                rt.story.active = true;
+                rt.last_world_sync_tx = None;
+                rt.ws_delta.reset();
+            }
+            assert!(submit_host_world_sync_inner(me.pos, &[car(1, 0), car(2, WORLD_ENT_FLAG_MISSION)], &[], &[], &[]));
+            std::thread::sleep(Duration::from_millis(25));
+            let (mut got, mut buf) = (Vec::new(), [0u8; MAX_UDP_PAYLOAD + 64]);
+            while let Ok((n, _)) = guest.recv_from(&mut buf) {
+                if let Some(MycpPacket::WorldSync(ws)) = MycpPacket::decode(&buf[..n]) {
+                    got.extend(ws.entities.iter().map(|e| e.net_id));
+                }
+            }
+            got.sort_unstable();
+            assert_eq!(got, goes, "shared: {shares}");
+        }
+        guard::enter(guard::Mode::Free);
+        let _ = leave_lobby();
+    }
+
+    #[test]
+    fn a_relay_is_gone_after_fifteen_seconds_of_the_game_without_a_word() {
+        let (mut w, mut none) = (RelayWatch::NEW, RelayWatch::NEW);
+        let mut at = 1_000;
+        assert!(!w.look(1, true, true, at));
+        // One word a second is enough; nor does a session without a room have one to lose.
+        for i in 0..1_000 {
+            at += 33;
+            assert!(!w.look(1, true, i % 30 == 0, at) && !none.look(1, false, false, at));
+        }
+        assert!(!w.look(1, true, true, at));
+        // The title loads for a minute: what the relay said meanwhile was not read yet.
+        at += 60_000;
+        assert!(!w.look(1, true, false, at));
+        let from = at;
+        while at - from < 60_000 && !w.look(1, true, false, at) {
+            at += 33;
+        }
+        assert!((14_000..15_100).contains(&(at - from)), "{}", at - from);
+        assert!(w.look(1, true, false, at + 33));
+        assert!(!w.look(1, true, true, at + 66), "it is back");
+        for _ in 0..1_000 {
+            at += 33;
+            w.look(1, true, false, at);
+        }
+        assert!(!w.look(2, true, false, at), "another session begins anew");
+    }
+
+    /// Over this PC's own loopback: the relay of a room this PC hosts stops, and the host is told.
+    #[test]
+    fn a_host_is_told_that_the_relay_of_its_room_is_gone() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        let relay = own_relay(0).expect("a relay of our own");
+        let at = format!("127.0.0.1:{}", relay.local_addr().port());
+        create_room(&at, "RoomHost").expect("a room");
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        let mut updates = |n: usize| {
+            for _ in 0..n {
+                let _ = tick_network_and_peers(&local);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        updates(100);
+        assert!(is_active() && !leonida_relay_gone());
+        relay.stop();
+        // (As if the fourteen seconds before had gone by.)
+        updates(100);
+        RELAY_WATCH.lock().unwrap().silent_ms += RELAY_SILENT_MS - 300;
+        updates(120);
+        assert!(is_active() && leonida_relay_gone(), "the session goes on, and says so");
+        let _ = leave_lobby();
+        assert!(!leonida_relay_gone());
     }
 
     /// A race over this PC's own loopback, the guest being a socket: the start is said twice, the

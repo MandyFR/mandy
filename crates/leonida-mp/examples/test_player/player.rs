@@ -10,6 +10,7 @@ use leonida_mp::*;
 
 use crate::race::Race;
 use crate::share::Share;
+use crate::visit::{Borrowed, TURN, Visit};
 use crate::{Config, Scenario};
 
 /// The two protagonists' models (`protag_model_hash_0` and `_1` of `leonida-coop`'s address table).
@@ -156,6 +157,10 @@ pub struct Player {
     chat_sent: bool,
     race: Race,
     pub share: Share,
+    pub visit: Visit,
+    pub borrowed: Borrowed,
+    /// The model of the car driven.
+    car: u64,
 
     sent: u64,
     received: u64,
@@ -210,6 +215,9 @@ impl Player {
             chat_sent: false,
             race: Race::default(),
             share: Share::new(config.object),
+            visit: Visit::default(),
+            borrowed: Borrowed::default(),
+            car: CAR,
             sent: 0,
             received: 0,
             ping_ms: None,
@@ -306,6 +314,8 @@ impl Player {
                         pos: s.pos,
                         model: s.ped_model,
                     });
+                    self.visit.host(&s, now);
+                    self.borrowed.host(&s, now);
                 }
             }
             MycpPacket::State(s) if s.kind == PKT_BYE => {
@@ -331,7 +341,7 @@ impl Player {
                     "renvoyé par l'hôte"
                 });
             }
-            MycpPacket::Share(p) => self.share.heard(&p, self.id),
+            MycpPacket::Share(p) => self.share.heard(&p, self.id, self.host_id),
             // Only the host starts and stops a race.
             MycpPacket::PartySync(p) if self.host_id == Some(p.peer_id) => {
                 self.race.told(&p.msg, now);
@@ -352,7 +362,7 @@ impl Player {
             Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Fly
             }
-            Scenario::Drive | Scenario::Fly | Scenario::Chat => Doing::Walk,
+            Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
         }
@@ -412,8 +422,17 @@ impl Player {
             // The path instead of the circle, and beside the finish once there.
             (self.center, self.radius) = (at, 0.0);
             doing = Doing::Drive;
+        } else if self.scenario == Scenario::Borrow
+            && self.index == 0
+            && let Some((model, middle, angle)) = self.borrowed.drives(now)
+        {
+            // The first player takes the car, the others watch.
+            (self.car, self.angle, self.radius) = (model, angle % TAU, TURN);
+            self.center = [middle[0], middle[1], middle[2] + CAR_ORIGIN_DROP];
+            doing = Doing::Drive;
         } else {
-            self.step(host_pos, doing, dt);
+            let around = self.visit.place.filter(|_| self.scenario == Scenario::Far);
+            self.step(around.unwrap_or(host_pos), doing, dt);
         }
         if let Some(msg) = self.race.progress(self.pos, now) {
             let seq = self.seq;
@@ -429,6 +448,16 @@ impl Player {
         self.send(&state.encode());
 
         let host_id = self.host_id.unwrap_or(0);
+        if self.scenario == Scenario::Far
+            && let Some(hit) = self.visit.hit(self.id, host_id, now)
+        {
+            self.send(&hit);
+        }
+        if self.scenario == Scenario::Borrow && self.index == 0 && self.borrowed.is_over(now) {
+            self.say_goodbye();
+            self.out = Some("parti avec la voiture de l'hôte");
+            return;
+        }
         for bytes in self.share.due(self.scenario, (t, self.seconds), (self.id, host_id), host_pos, now) {
             self.send(&bytes);
         }
@@ -560,12 +589,15 @@ impl Player {
                 s.flags |= FLAG_IN_VEHICLE;
                 s.action_flags = ACT_IN_VEH;
                 s.seat_idx = 0;
-                s.veh_model = CAR;
+                s.veh_model = self.car;
                 s.veh_pos = [pos[0], pos[1], pos[2] - CAR_ORIGIN_DROP];
                 s.veh_heading_deg = self.heading;
                 s.veh_yaw_rate_deg_s = if r > 0.0 { (CAR_SPEED / r).to_degrees() } else { 0.0 };
-                s.veh_rgb = [255, 64, 160];
-                s.has_veh_rgb = true;
+                // (Another player's car keeps its colour.)
+                if self.scenario != Scenario::Borrow {
+                    s.veh_rgb = [255, 64, 160];
+                    s.has_veh_rgb = true;
+                }
                 s.veh_steer_rad = 0.24;
                 s.veh_throttle_brake = 72;
                 s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
@@ -623,8 +655,18 @@ impl Player {
         if self.share.host_things > 0 {
             line.push_str(&format!(" | choses de l'hôte {}", self.share.host_things));
         }
-        for yes in &self.share.answers {
-            line.push_str(if *yes { " | cadeau pris" } else { " | cadeau refusé" });
+        match self.scenario {
+            Scenario::Far => line.push_str(&format!(" | {}", self.visit.says())),
+            Scenario::Borrow if self.index == 0 => line.push_str(&format!(" | {}", self.borrowed.says())),
+            Scenario::Borrow => line.push_str(&format!(" | {}", self.share.says_cars())),
+            _ => {}
+        }
+        for reply in &self.share.answers {
+            line.push_str(match reply {
+                Reply::Yes => " | cadeau pris",
+                Reply::No => " | cadeau refusé",
+                Reply::Failed => " | cadeau accepté, mais leur jeu n'a pas pu le donner",
+            });
         }
         line
     }
@@ -636,8 +678,14 @@ impl Player {
             (false, false) if self.port_closed => "ÉCHEC : aucun hôte n'écoute sur ce port",
             (false, false) => "ÉCHEC : aucune réponse de l'hôte",
         };
+        let seen = match self.scenario {
+            Scenario::Far => format!(" ; {}", self.visit.says()),
+            Scenario::Borrow if self.index == 0 => format!(" ; {}", self.borrowed.says()),
+            Scenario::Borrow => format!(" ; {}", self.share.says_cars()),
+            _ => String::new(),
+        };
         format!(
-            "{} : {what} ({} envoyés, {} reçus)",
+            "{} : {what}{seen} ({} envoyés, {} reçus)",
             self.name, self.sent, self.received
         )
     }

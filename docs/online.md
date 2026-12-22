@@ -1,7 +1,7 @@
 # Playing together (F1 > Online)
 
 The Online tab opens or joins a session with other players: they appear in your world with their looks, moves,
-weapons and vehicles, and share the host's time and weather (not its traffic: `LEONIDA_ONLINE_TRAFFIC`). What you make
+weapons and vehicles, and share the host's time, weather, passers-by and traffic. What you make
 appear with the F4 menu, they see too, and you can give each other things. The engine is Menyoo DX12's
 ([credits](credits.md)), so its players and ours can meet.
 
@@ -19,8 +19,8 @@ Be in the game's world, open F1 and go to Online. The tab is three short pages; 
   the chat (press Enter, type), the race and the shooting (the host's; a guest sees them while there is one), and
   *Leave the session*.
 
-Until you are in a session the first page says it plainly: nothing is encrypted, the other players and the servers used
-see your IP address, so play only with people you know.
+Until you are in a session the first page says it plainly: nothing is encrypted, the other players, the server for the
+codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touches)), so play only with people you know.
 
 **More options**, closed until you open it (Enter, a click or the right arrow), has what is seldom needed:
 
@@ -44,14 +44,18 @@ Chosen before hosting, in *Create a session*:
 
 - **Mode**: *Free roam* (the default at every start of the game): together in the host's world, each with their own
   missions. *Story for 2* and *Story for 4*: **the host plays their missions**, a guest takes the partner's place and
-  the others go along. Both are dimmed, and the help of that row says "soon", until `STORY_READY` in `crates/leonida-hle/src/online.rs` is true: it needs
-  the host's cars and people, whose sharing still stops a guest's title. `LEONIDA_ONLINE_STORY=1` opens it for tests
-  (on every PC of the session) and shares them for that session.
+  the others go along. `LEONIDA_ONLINE_STORY=0` takes it away: it can be neither hosted nor joined on that PC, whose
+  player stays in free roam beside a host who plays it.
 - **Players**: 2 to 8, the host included (`players` in `online.ini`; more is brought down to 8). The engine and the
   relay in it hold to the same limit (`MAX_LOBBY_PLAYERS` in `crates/leonida-mp/src/myrl.rs`), also in a room or on a
   server another engine opened for more: this game shows 7 others at most. A story has its own number.
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
   the tab while it is on and are told when it changes.
+
+**When the relay stops answering.** A session with a code lives on its relay. After 15 s without a word from it (of the
+game's running: a loading does not count) the game says so, over the picture and in the tab, the code is shown as not
+working and can no longer be copied; it says so too when the relay is back. Those who are connected straight to each
+other go on playing, the others stop moving and go after 20 s.
 
 In a session, everybody has **Do not get hit** in *More options* (the engine's passive mode: this player neither hurts nor is hurt by the
 others, until the session ends). It does not depend on the story, and neither does the race.
@@ -82,7 +86,8 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
   well. Who comes to it takes it with the key, the first one gets it. The game's own pickup stays on your side.
 - **Gifts** (F4 > Together > Give something): the weapon in your hand, health and armour, money. The other one is told
   « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys) or in F4 > Together, within 20
-  seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes.
+  seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
+  (they carry that weapon already, or all the money they may), both of you are told.
 
 The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
 placed; one you are sitting in goes once you are out. Your own vehicle and people stay with you. A host with an older
@@ -100,6 +105,7 @@ them do more to your game, each within its limits (`crates/leonida-coop/src/guar
 | Shared stars, if the host turns them on | 5 at most; your own come back at the end; those you lost are not given back at once |
 | The radio of the car you ride in | your own station comes back at the end |
 | A clock that stands still, snow | given back at the end |
+| The host's passers-by and traffic, in place of yours around the host | each player's own come back with it off, and at the end; `LEONIDA_ONLINE_TRAFFIC=0` leaves them out alone |
 | Your shots on the host's passers-by and cars, and theirs on yours | only while the host shares its traffic; the kills count for the host's statistics |
 | Objects a host of the original engine places | 80, as one of ours' |
 | In a story: the host's cutscenes and camera, being put at the partner's place | 300 m around the host; let go 8 s after its last word, or after 15 minutes |
@@ -168,7 +174,8 @@ alone does not get them hurt by the others, nor the others by them.
 
 Of what a host, a player or a server sends, only what is named in `crates/leonida-coop/src/guard.rs` reaches the
 game, by the mode **this player** agreed to. In free roam: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather
-(given back to the game when the session ends), what the players make appear and give, and what
+(your own come back when the session ends: your time of day as it would be by then, and the weather you had; a save
+written during it has the host's), what the players make appear and give, and what
 [*Share everything*](#share-everything) opens. Everything else the original engine does is left out: a host or server
 setting your money, placing vehicles by command, fading your screen, opening or locking doors, and its story mode, which
 ends the guests' own missions. Joining still takes you next to the host, once.
@@ -207,7 +214,20 @@ behind.
   the same to the others: once the address of the second has answered the host, they can speak for the first.
 - **On your network.** In a session with a code, a private address speaks for a player only when that player is on
   the same network as you.
+- **The relay itself.** The PCs believe what comes through it. Whoever runs it (Menyoo's public relays, or one you set
+  yourself) can read everything that passes, chat, places and addresses, speak for any player, the host included, send
+  somebody away or name another host, and hold packets back. The code and its password keep out other players, not the
+  relay. What it says is held to the same limits as what a player or a host says (`crates/leonida-coop/src/guard.rs`), so
+  that it gives nobody money, a weapon or a call without their yes, and runs none of the engine's commands. To do without
+  one, *Host directly*.
 - Nothing is encrypted or signed: someone on the path between two players can still read and forge.
+
+## If it fails
+
+An error inside the engine ends the session, and no other can be started until the game is started again. What the session
+had made of your game goes in the updates that follow: the others' characters, cars and things, the effects, the stars,
+the radio, the time and the weather (`leonida_clean_up` in `crates/leonida-coop/leonida_give_back.rs`). The F4 menu works
+again as soon as that is done.
 
 ## The game's code
 

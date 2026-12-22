@@ -1,0 +1,501 @@
+// A title of our own for this module's tests: pools, entities and the few calls the engine makes of them, so that what is
+// done to a game can be looked at without one. Included into `hook.rs` for tests alone. Written for Leonida.
+//
+// Nothing of it is the title's: the places in an entity are those the tests' own table names.
+
+#[cfg(test)]
+pub(crate) mod fake_title {
+    use super::*;
+
+    /// Low enough for every function and every block of memory here to be over it.
+    pub(crate) const BASE: u64 = 0x2_0000;
+    const SLOTS: usize = 24;
+    /// Bytes of an entity, of what goes with it (a character's seat, a vehicle's seats), and its places.
+    const EACH: usize = 0x200;
+    const BESIDE: usize = 0x900;
+    const RIGHT: usize = 0x40;
+    const PLACE: usize = 0x70;
+    const NUMBER: usize = 0x9C;
+    const INSTANCE: usize = 0xB0;
+    const PROOFS: usize = 0x100;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Kind {
+        Ped = 0,
+        Vehicle = 1,
+        Object = 2,
+    }
+    const KINDS: [Kind; 3] = [Kind::Ped, Kind::Vehicle, Kind::Object];
+
+    /// One of the title's pools: its head as [`table`] names it, its flags, its entities and what is beside them.
+    #[repr(C, align(16))]
+    struct Pool {
+        head: [u64; 8],
+        flags: [u32; SLOTS],
+        entities: [[u8; EACH]; SLOTS],
+        beside: [[u8; BESIDE]; SLOTS],
+    }
+
+    #[repr(C, align(16))]
+    struct Memory {
+        pools: [Pool; 3],
+        /// Pointers of the title's: the three pools, the player's character and vehicle.
+        points: [u64; 8],
+        /// The time of day in hours, minutes and seconds; how many weathers there are, and the one that comes.
+        world: [i32; 5],
+        calls: [u64; 128],
+    }
+
+    /// What was asked of the title, in order.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Did {
+        Deleted(u64),
+        Out(u64),
+        Froze(u64),
+        Freed(u64),
+        Moved(u64, [f32; 3]),
+        Ragdoll(u64, bool),
+        Gravity(f32),
+        Speed(f32),
+        Stars(i32),
+        Radio(u32),
+    }
+
+    pub(crate) struct Title {
+        pub(crate) table: RvaTable,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static DID: Mutex<Vec<Did>> = Mutex::new(Vec::new());
+    /// How high the ground is, once it is there.
+    static GROUND: Mutex<Option<f32>> = Mutex::new(None);
+    /// The title takes nothing away it is asked to.
+    static KEEPS: AtomicBool = AtomicBool::new(false);
+    static NEXT_NUMBER: AtomicU32 = AtomicU32::new(1);
+
+    fn memory() -> *mut Memory {
+        static AT: OnceLock<usize> = OnceLock::new();
+        // SAFETY: plain numbers, for which all zero is a value; never freed.
+        *AT.get_or_init(|| Box::into_raw(unsafe { Box::<Memory>::new_zeroed().assume_init() }) as usize) as *mut Memory
+    }
+
+    fn did(what: Did) {
+        DID.lock().unwrap_or_else(|e| e.into_inner()).push(what);
+    }
+
+    fn at<T: Copy>(from: u64, off: usize) -> T {
+        trainer::safe_read::<T>(from as usize + off).expect("memory of the tests")
+    }
+
+    fn put<T: Copy>(to: u64, off: usize, what: T) {
+        assert!(trainer::safe_write::<T>(to as usize + off, what), "memory of the tests");
+    }
+
+    /// The pool and the slot of an entity.
+    fn slot(entity: u64) -> (Kind, usize) {
+        for kind in KINDS {
+            // SAFETY: a place in the block that is never freed.
+            let first = unsafe { &raw const (*memory()).pools[kind as usize].entities } as u64;
+            if (first..first + (SLOTS * EACH) as u64).contains(&entity) {
+                return (kind, (entity - first) as usize / EACH);
+            }
+        }
+        panic!("{entity:#x} is no entity");
+    }
+
+    fn beside(entity: u64) -> u64 {
+        let (kind, i) = slot(entity);
+        // SAFETY: as above.
+        unsafe { &raw const (*memory()).pools[kind as usize].beside[i] as u64 }
+    }
+
+    fn flag(entity: u64) -> u64 {
+        let (kind, i) = slot(entity);
+        // SAFETY: as above.
+        unsafe { &raw const (*memory()).pools[kind as usize].flags[i] as u64 }
+    }
+
+    fn by_number(number: u32) -> Option<u64> {
+        let all = KINDS.into_iter().flat_map(|k| (0..SLOTS).map(move |i| entity_at(k, i)));
+        all.into_iter().find(|e| number != 0 && at::<u32>(*e, NUMBER) == number && at::<u32>(flag(*e), 0) != 0)
+    }
+
+    fn entity_at(kind: Kind, i: usize) -> u64 {
+        // SAFETY: as above.
+        unsafe { &raw const (*memory()).pools[kind as usize].entities[i] as u64 }
+    }
+
+    // ---- The title's calls ----
+
+    extern "system" fn delete(entity: u64) {
+        did(Did::Deleted(entity));
+        if !KEEPS.load(Ordering::SeqCst) {
+            remove(entity);
+        }
+    }
+
+    extern "system" fn delete_with(entity: u64, _how: u8) {
+        delete(entity);
+    }
+
+    /// A character's seat: a vehicle at 0x898, and whether it sits at 0x10.
+    extern "system" fn seat_of(ped: u64) -> u64 {
+        beside(ped)
+    }
+
+    extern "system" fn get_out(seat: u64, _how: u64) {
+        for i in 0..SLOTS {
+            let ped = entity_at(Kind::Ped, i);
+            if beside(ped) == seat {
+                if at::<u8>(seat, 0x10) & 0x20 != 0 {
+                    did(Did::Out(ped));
+                }
+                stand_up(ped);
+            }
+        }
+    }
+
+    /// A vehicle's seats: their characters from 0x100 on.
+    extern "system" fn seats_of(number: u32) -> u64 {
+        by_number(number).map_or(0, beside)
+    }
+
+    extern "system" fn ped_in_seat(seats: u64, seat: i32) -> u64 {
+        if (0..4).contains(&seat) { at::<u64>(seats - 0x40, 0x100 + 8 * seat as usize) } else { 0 }
+    }
+
+    extern "system" fn proofs_of(entity: u64) -> u64 {
+        entity + PROOFS as u64
+    }
+
+    extern "system" fn proofs_by_number(number: u32) -> u64 {
+        by_number(number).map_or(0, |e| e + PROOFS as u64)
+    }
+
+    extern "system" fn set_proof(proofs: u64, bit: u32, on: u8) {
+        let was = at::<u32>(proofs, 0x10);
+        put(proofs, 0x10, if on != 0 { was | 1 << bit } else { was & !(1 << bit) });
+    }
+
+    extern "system" fn freeze(entity: u64) {
+        did(Did::Froze(entity));
+    }
+
+    extern "system" fn unfreeze(entity: u64) {
+        did(Did::Freed(entity));
+    }
+
+    extern "system" fn ragdoll_of(number: u32) -> u64 {
+        by_number(number).unwrap_or(0)
+    }
+
+    extern "system" fn can_ragdoll(ped: u64, can: u8) {
+        did(Did::Ragdoll(ped, can != 0));
+    }
+
+    extern "system" fn move_ped(ped: u64, to: *const trainer::Vec4A, _: f32, _: u8, _: u8, _: u8, _: u8) {
+        // SAFETY: what the engine gives the title.
+        let [x, y, z, _] = unsafe { (*to).0 };
+        did(Did::Moved(ped, [x, y, z]));
+        set_place(ped, [x, y, z]);
+    }
+
+    extern "system" fn move_other(entity: u64, to: *const trainer::Mat34V, _: u8, _: u8, _: u8) {
+        // SAFETY: as above.
+        let to = trainer::unpack_sector_pos(unsafe { (*to).pos_packed });
+        did(Did::Moved(entity, to));
+        set_place(entity, to);
+    }
+
+    extern "system" fn set_gravity(to: f32) {
+        did(Did::Gravity(to));
+    }
+
+    extern "system" fn set_speed(to: f32) {
+        did(Did::Speed(to));
+    }
+
+    fn world(i: usize) -> u64 {
+        // SAFETY: a place in the block that is never freed.
+        unsafe { &raw const (*memory()).world[i] as u64 }
+    }
+
+    extern "system" fn set_clock(hour: i32, minute: i32, second: i32) {
+        [hour, minute, second].into_iter().enumerate().for_each(|(i, v)| put(world(i), 0, v));
+    }
+
+    extern "system" fn set_weather(to: i32, _: u32) {
+        put(world(4), 0, to);
+    }
+
+    static STARS: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
+
+    extern "system" fn stars_of(_number: u32) -> u64 {
+        &raw const STARS as u64
+    }
+
+    extern "system" fn set_stars(_ped: u64, to: i32, _: u8, _: u8, _: u8) {
+        did(Did::Stars(to));
+        STARS[1].store(to, Ordering::SeqCst);
+    }
+
+    extern "system" fn set_radio(to: *const [u32; 16]) -> u8 {
+        // SAFETY: what the engine gives the title.
+        let to = unsafe { *to };
+        did(Did::Radio(to.into_iter().find(|v| *v == 77).unwrap_or(0)));
+        1
+    }
+
+    /// A ray hits the ground, if it goes through it.
+    extern "system" fn ray(ray: *const WorldProbeRaySegment, hit: *mut WorldProbeRaycastResult, _: *const u8, _: u32, _: u64) -> i32 {
+        let Some(z) = *GROUND.lock().unwrap_or_else(|e| e.into_inner()) else { return 0 };
+        // SAFETY: as above.
+        let (ray, hit) = unsafe { (&*ray, &mut *hit) };
+        if !(ray.end[2]..=ray.start[2]).contains(&z) {
+            return 0;
+        }
+        hit.hit_pos = [ray.start[0], ray.start[1], z, 0.0];
+        1
+    }
+
+    // ---- What the tests do ----
+
+    fn table() -> RvaTable {
+        let of = |f: *const ()| f as u64 - BASE;
+        // SAFETY: a place in the block that is never freed.
+        let points = unsafe { &raw const (*memory()).points as u64 } - BASE;
+        RvaTable {
+            loaded: true,
+            ped_pool: points,
+            vehicle_pool: points + 8,
+            object_pool: points + 16,
+            local_player_ped: points + 24,
+            current_vehicle: points + 32,
+            g_loading_screen_ctx: points + 40,
+            clock_datetime: world(0) - BASE,
+            clock_hour: 0,
+            clock_minute: 4,
+            clock_second: 8,
+            fn_clock_set_time: of(set_clock as *const ()),
+            weather_struct: world(3) - BASE,
+            weather_next_type: 4,
+            fn_weather_set_now: of(set_weather as *const ()),
+            pool_storage: 0,
+            pool_elem_size: 8,
+            pool_max_count: 16,
+            pool_flags: 24,
+            ped_right_vec: RIGHT as u64,
+            ped_forward_vec: RIGHT as u64 + 0x10,
+            ped_up_vec: RIGHT as u64 + 0x20,
+            ped_pos_packed: PLACE as u64,
+            ped_entity_id: NUMBER as u64,
+            entity_ph_inst: INSTANCE as u64,
+            entity_type: 0x30,
+            fn_delete_vehicle_helper: of(delete as *const ()),
+            fn_destroy_ped_deferred: of(delete as *const ()),
+            fn_destroy_entity: of(delete_with as *const ()),
+            fn_get_ped_seat_warp_comp: of(seat_of as *const ()),
+            fn_ped_detach_from_vehicle: of(get_out as *const ()),
+            fn_get_veh_seat_mgr: of(seats_of as *const ()),
+            fn_veh_get_ped_in_seat: of(ped_in_seat as *const ()),
+            fn_get_or_create_damage_proof_comp: of(proofs_of as *const ()),
+            fn_get_damage_proof_comp: of(proofs_by_number as *const ()),
+            fn_set_damage_proof_comp_flag: of(set_proof as *const ()),
+            fn_phys_freeze: of(freeze as *const ()),
+            fn_phys_unfreeze: of(unfreeze as *const ()),
+            fn_get_ped_ragdoll_comp: of(ragdoll_of as *const ()),
+            fn_set_ped_can_ragdoll_direct: of(can_ragdoll as *const ()),
+            fn_ped_teleport: of(move_ped as *const ()),
+            fn_worldprobe_raycast_sync: of(ray as *const ()),
+            fn_set_world_gravity: of(set_gravity as *const ()),
+            fn_world_set_wind_or_scale: of(set_speed as *const ()),
+            fn_get_wanted_comp_ex: of(stars_of as *const ()),
+            wanted_level_off: 4,
+            fn_set_wanted_level: of(set_stars as *const ()),
+            fn_set_player_radio_station_spec: of(set_radio as *const ()),
+            ..RvaTable::default()
+        }
+    }
+
+    /// An empty world, one test at a time.
+    pub(crate) fn title() -> Title {
+        let alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the block is ours, and this test's alone for as long as it holds the lock.
+        unsafe {
+            let m = memory();
+            std::ptr::write_bytes(m, 0, 1);
+            (*m).calls = [move_other as *const () as u64; 128];
+            (*m).world = [12, 0, 0, 10, 0];
+            for kind in KINDS {
+                let pool = &raw mut (*m).pools[kind as usize];
+                (*pool).head[0] = &raw const (*pool).entities as u64;
+                (*pool).head[1] = EACH as u64;
+                (*pool).head[2] = SLOTS as u64;
+                (*pool).head[3] = &raw const (*pool).flags as u64;
+                (*m).points[kind as usize] = &raw const (*pool).head as u64;
+            }
+        }
+        DID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        KEEPS.store(false, Ordering::SeqCst);
+        // What another test left of the engine's own notes.
+        MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        LENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        ANY_LENT.store(false, Ordering::SeqCst);
+        *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Taken::NOTHING;
+        CHARACTER_WAITS.store(false, Ordering::SeqCst);
+        *PENDING_WP_SETTLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::SeqCst);
+        for mark in [&TELEPORT_FALL_SHIELD_UNTIL_US, &TELEPORT_FALL_SHIELD_PED, &WP_SETTLE_FROZEN_ENT, &WP_SETTLE_RAGDOLL_PED] {
+            mark.store(0, Ordering::SeqCst);
+        }
+        Title { table: table(), _alone: alone }
+    }
+
+    pub(crate) fn remove(entity: u64) {
+        put(flag(entity), 0, 0u32);
+    }
+
+    pub(crate) fn place(entity: u64) -> [f32; 3] {
+        trainer::unpack_sector_pos(at(entity, PLACE))
+    }
+
+    pub(crate) fn set_place(entity: u64, to: [f32; 3]) {
+        put(entity, PLACE, trainer::pack_sector_pos(to));
+    }
+
+    fn stand_up(ped: u64) {
+        // SAFETY: a place in the block that is never freed.
+        let points = unsafe { &raw const (*memory()).points as u64 };
+        if at::<u64>(points, 24) == ped {
+            put(points, 32, 0u64);
+        }
+        let seat = beside(ped);
+        put(seat, 0x10, 0u8);
+        put(seat, 0x898, 0u64);
+        for i in 0..SLOTS {
+            let seats = beside(entity_at(Kind::Vehicle, i));
+            for s in 0..4 {
+                if at::<u64>(seats, 0x100 + 8 * s) == ped {
+                    put(seats, 0x100 + 8 * s, 0u64);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn number(entity: u64) -> u32 {
+        at(entity, NUMBER)
+    }
+
+    /// What keeps an entity from harm, one bit each.
+    pub(crate) fn proofs(entity: u64) -> u32 {
+        at(entity, PROOFS + 0x10)
+    }
+
+    pub(crate) fn set_proofs(entity: u64, bits: u32) {
+        put(entity, PROOFS + 0x10, bits);
+    }
+
+    /// Another one at the same address.
+    pub(crate) fn renumber(entity: u64) {
+        put(entity, NUMBER, NEXT_NUMBER.fetch_add(1, Ordering::SeqCst));
+    }
+
+    /// What the title takes it for: traffic (5), one it keeps (6), a mission's (7).
+    pub(crate) fn set_kind(entity: u64, kind: u32) {
+        put(entity, 0xE8, kind << 18);
+    }
+
+    pub(crate) fn sits_in(ped: u64) -> Option<u64> {
+        Some(at::<u64>(beside(ped), 0x898)).filter(|v| *v != 0)
+    }
+
+    impl Title {
+        /// The title makes one: in the first free place, with a number of its own.
+        pub(crate) fn make(&self, kind: Kind, to: [f32; 3]) -> u64 {
+            let entity = (0..SLOTS).map(|i| entity_at(kind, i)).find(|e| at::<u32>(flag(*e), 0) == 0).expect("room");
+            // SAFETY: a slot of the block, which nothing else uses.
+            unsafe { std::ptr::write_bytes(entity as *mut u8, 0, EACH) };
+            // SAFETY: a place in the block that is never freed.
+            put(entity, 0, unsafe { &raw const (*memory()).calls as u64 });
+            put(entity, 0x30, if kind == Kind::Ped { 3u8 } else { 2 });
+            put(entity, NUMBER, NEXT_NUMBER.fetch_add(1, Ordering::SeqCst));
+            for i in 0..3 {
+                put(entity, RIGHT + 0x14 * i, 1.0f32);
+            }
+            put(flag(entity), 0, 1u32);
+            set_place(entity, to);
+            entity
+        }
+
+        /// The player, on foot.
+        pub(crate) fn player(&self, to: [f32; 3]) -> u64 {
+            let ped = self.make(Kind::Ped, to);
+            put(BASE + self.table.local_player_ped, 0, ped);
+            ped
+        }
+
+        pub(crate) fn sit(&self, ped: u64, vehicle: u64, seat: usize) {
+            stand_up(ped);
+            put(beside(ped), 0x10, 0x20u8);
+            put(beside(ped), 0x898, vehicle);
+            put(beside(vehicle), 0x100 + 8 * seat, ped);
+            if at::<u64>(BASE + self.table.local_player_ped, 0) == ped {
+                put(BASE + self.table.current_vehicle, 0, vehicle);
+            }
+        }
+
+        /// What the title says of the vehicle the player is in.
+        pub(crate) fn player_drives(&self) -> Option<u64> {
+            Some(at::<u64>(BASE + self.table.current_vehicle, 0)).filter(|v| *v != 0)
+        }
+
+        pub(crate) fn ground(&self, z: Option<f32>) {
+            *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = z;
+        }
+
+        pub(crate) fn keeps_all(&self, on: bool) {
+            KEEPS.store(on, Ordering::SeqCst);
+        }
+
+        pub(crate) fn live(&self, entity: u64) -> bool {
+            at::<u32>(flag(entity), 0) != 0
+        }
+
+        /// The title's loading screen is on, or gone.
+        pub(crate) fn loads(&self, on: bool) {
+            put(BASE + self.table.g_loading_screen_ctx, 0, u64::from(on));
+        }
+
+        pub(crate) fn clock(&self, hour: i32, minute: i32) {
+            set_clock(hour, minute, 0);
+        }
+
+        pub(crate) fn time(&self) -> (i32, i32) {
+            (at(world(0), 0), at(world(1), 0))
+        }
+
+        pub(crate) fn weather(&self, to: i32) {
+            set_weather(to, 0);
+        }
+
+        pub(crate) fn weather_now(&self) -> i32 {
+            at(world(4), 0)
+        }
+
+        /// The stars the title says the player has.
+        pub(crate) fn stars(&self, now: i32) {
+            STARS[1].store(now, Ordering::SeqCst);
+        }
+
+        /// What was asked of the title since the last look.
+        pub(crate) fn did(&self) -> Vec<Did> {
+            std::mem::take(&mut *DID.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        pub(crate) fn deleted(&self) -> Vec<u64> {
+            let one = |d| if let Did::Deleted(e) = d { Some(e) } else { None };
+            self.did().into_iter().filter_map(one).collect()
+        }
+    }
+}

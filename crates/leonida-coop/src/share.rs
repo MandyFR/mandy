@@ -44,8 +44,12 @@ const MAKE_WAIT: Duration = Duration::from_secs(8);
 const AGAIN: Duration = Duration::from_secs(10);
 const LATER: Duration = Duration::from_secs(60);
 const TRIES: u8 = 4;
-/// How long a model may take to load before another thing has its turn.
+/// How long a model may take to load before the thing is put off for a while.
 const MODEL_WAIT: Duration = Duration::from_secs(20);
+/// The models waited for at once, and for how long one is before those not asked for yet: a model that never comes is not
+/// to keep the others from theirs.
+const MODELS_AT_ONCE: usize = 6;
+const MODEL_TURN: Duration = Duration::from_secs(2);
 /// How long one that somebody used stays where they left it: the maker's game hears of it later.
 const LEFT_ALONE: Duration = Duration::from_secs(3);
 /// How long a copy stays that its maker says is driven while nobody is in it here: its driver has
@@ -167,6 +171,8 @@ impl Mine {
 pub(crate) enum Make {
     /// Its model is on its way, or the title has no room now: asked again at another update.
     NotYet,
+    /// It has a place in the session's line of characters: nothing else is asked for before it.
+    InLine,
     /// The title makes it: [`Theirs::made`] will be told.
     Asked,
     Made(u64),
@@ -177,6 +183,8 @@ pub(crate) trait World {
     /// Whether the title has this model and it is of this kind.
     fn knows(&self, kind: ThingKind, thing: &Thing) -> bool;
     fn live(&self, kind: ThingKind, entity: u64) -> bool;
+    /// The title's own number of what is at this address: another entity there has another.
+    fn number(&self, entity: u64) -> u32;
     /// Where it is and how it is turned (heading, pitch, roll in degrees).
     fn place(&self, entity: u64) -> Option<([f32; 3], [f32; 3])>;
     /// Somebody sits in it, or it is the vehicle of a player.
@@ -188,6 +196,8 @@ pub(crate) trait World {
     /// Whether nothing stands where it is to be.
     fn room(&self, kind: ThingKind, thing: &Thing) -> bool;
     fn make(&mut self, uid: u32, kind: ThingKind, thing: &Thing) -> Make;
+    /// What was asked for as `uid`, and may be in line still, is not wanted any more.
+    fn not_wanted(&mut self, uid: u32);
     fn put(&mut self, kind: ThingKind, entity: u64, thing: &Thing);
     /// Somebody made to appear walks as their maker's does, who said so `ago` seconds ago; at each
     /// update.
@@ -216,6 +226,10 @@ struct Held {
     uid: u32,
     stage: Stage,
     entity: u64,
+    /// The title's number of it: while its world changes, another may get the same address.
+    number: u32,
+    /// Somebody asked for, who has a place in the session's line of characters.
+    in_line: bool,
     tries: u8,
     /// When somebody was last seen in it, and since when it is driven elsewhere.
     used: Option<Instant>,
@@ -229,9 +243,23 @@ struct Held {
 #[derive(Default)]
 pub(crate) struct Theirs {
     all: Vec<Held>,
-    /// Copies to take away once nobody uses them.
-    going: Vec<(ThingKind, u64)>,
+    /// Copies to take away once nobody uses them: their address and the title's number of them.
+    going: Vec<(ThingKind, u64, u32)>,
+    /// People asked for whom nobody wants any more ([`World::not_wanted`]).
+    dropped: Vec<u32>,
     last_uid: u32,
+}
+
+impl Held {
+    fn is_there(&mut self, entity: u64, number: u32) {
+        (self.entity, self.number, self.stage, self.tries) = (entity, number, Stage::There, 0);
+        self.in_line = false;
+    }
+}
+
+/// Whether the copy with this address and number is still in the title's world: not another that got its address.
+fn still_there(w: &impl World, kind: ThingKind, entity: u64, number: u32) -> bool {
+    w.live(kind, entity) && w.number(entity) == number
 }
 
 impl Theirs {
@@ -257,6 +285,8 @@ impl Theirs {
                 uid: self.last_uid,
                 stage: Stage::Wanted { from: now, begun: None },
                 entity: 0,
+                number: 0,
+                in_line: false,
                 tries: 0,
                 used: None,
                 elsewhere: None,
@@ -268,12 +298,13 @@ impl Theirs {
 
     /// Forgets those `which` says; their copies go.
     fn let_go(&mut self, which: impl Fn(&Held) -> bool) {
-        let going = &mut self.going;
+        let (going, dropped) = (&mut self.going, &mut self.dropped);
         self.all.retain(|h| {
             let goes = which(h);
             if goes && h.entity != 0 {
-                going.push((h.kind, h.entity));
+                going.push((h.kind, h.entity, h.number));
             }
+            dropped.extend((goes && h.in_line).then_some(h.uid));
             !goes
         });
     }
@@ -289,11 +320,11 @@ impl Theirs {
         self.let_go(|_| true);
     }
 
-    /// The title made the copy asked for as `uid`. False when nobody wants it any more.
-    pub(crate) fn made(&mut self, uid: u32, entity: u64) -> bool {
+    /// The title made the copy asked for as `uid`, and gave it this number. False when nobody wants it any more.
+    pub(crate) fn made(&mut self, uid: u32, entity: u64, number: u32) -> bool {
         let asked = |h: &&mut Held| h.uid == uid && matches!(h.stage, Stage::Asked { .. });
         let Some(h) = self.all.iter_mut().find(asked) else { return false };
-        (h.entity, h.stage, h.tries) = (entity, Stage::There, 0);
+        h.is_there(entity, number);
         true
     }
 
@@ -312,7 +343,7 @@ impl Theirs {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.all.is_empty() && self.going.is_empty()
+        self.all.is_empty() && self.going.is_empty() && self.dropped.is_empty()
     }
 
     /// The copies there are, by what they are.
@@ -339,9 +370,10 @@ impl Theirs {
     /// One update of the game, for the player at `me`: what is to go goes, what is off its place is
     /// put back, and at most one copy is asked of the title, if it `may_make` one now.
     pub(crate) fn step(&mut self, w: &mut impl World, me: [f32; 3], now: Instant, may_make: bool) {
+        self.dropped.drain(..).for_each(|uid| w.not_wanted(uid));
         let mut one_gone = false;
-        self.going.retain(|&(kind, entity)| {
-            if !w.live(kind, entity) {
+        self.going.retain(|&(kind, entity, number)| {
+            if !still_there(w, kind, entity, number) {
                 return false;
             }
             if one_gone || w.used(kind, entity) {
@@ -353,8 +385,8 @@ impl Theirs {
         });
         for h in self.all.iter_mut().filter(|h| h.entity != 0) {
             if let Some(from) = step_copy(h, w, me, now) {
-                if w.live(h.kind, h.entity) {
-                    self.going.push((h.kind, h.entity));
+                if still_there(w, h.kind, h.entity, h.number) {
+                    self.going.push((h.kind, h.entity, h.number));
                 }
                 (h.entity, h.elsewhere, h.used) = (0, None, None);
                 h.stage = Stage::Wanted { from, begun: None };
@@ -374,18 +406,29 @@ impl Theirs {
                 }
             }
         }
-        let mut near: Vec<(f32, usize)> = self
+        // Those far away wait, and their place in line goes to another.
+        for h in self.all.iter_mut().filter(|h| h.in_line && apart(h.thing.pos, me) > NEAR_M) {
+            w.not_wanted(h.uid);
+            h.in_line = false;
+            h.stage = Stage::Wanted { from: now, begun: None };
+        }
+        // The nearest first, but for one whose model had its time ([`MODEL_TURN`]); somebody in line is looked for first.
+        let long = |at: Instant| now.saturating_duration_since(at) > MODEL_TURN;
+        let had_its_turn =
+            |h: &Held| !h.in_line && matches!(h.stage, Stage::Wanted { begun: Some(at), .. } if long(at));
+        let mut near: Vec<((bool, bool), f32, usize)> = self
             .all
             .iter()
             .enumerate()
             .filter(|(_, h)| matches!(h.stage, Stage::Wanted { from, .. } if now >= from))
             // One with somebody at the wheel is that player's vehicle, which the engine makes.
             .filter(|(_, h)| h.thing.flags & THING_DRIVEN == 0)
-            .map(|(i, h)| (apart(h.thing.pos, me), i))
-            .filter(|(d, _)| *d <= NEAR_M)
+            .map(|(i, h)| ((!h.in_line, had_its_turn(h)), apart(h.thing.pos, me), i))
+            .filter(|n| n.1 <= NEAR_M)
             .collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, i) in near {
+        near.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut on_their_way = 0;
+        for (.., i) in near {
             let h = &mut self.all[i];
             if !w.knows(h.kind, &h.thing) {
                 h.stage = Stage::Refused;
@@ -394,25 +437,38 @@ impl Theirs {
             if h.kind == ThingKind::Vehicle
                 && let Some(entity) = w.left_by(h.owner, &h.thing)
             {
-                (h.entity, h.stage) = (entity, Stage::There);
+                let tries = h.tries;
+                h.is_there(entity, w.number(entity));
+                h.tries = tries;
                 continue;
             }
             if waiting || !may_make || !w.room(h.kind, &h.thing) {
                 continue;
             }
             let Stage::Wanted { from, begun } = h.stage else { continue };
-            match w.make(h.uid, h.kind, &h.thing) {
-                Make::NotYet => {
+            let made = w.make(h.uid, h.kind, &h.thing);
+            match made {
+                Make::NotYet | Make::InLine => {
                     let begun = begun.unwrap_or(now);
                     h.stage = Stage::Wanted { from, begun: Some(begun) };
+                    h.in_line = made == Make::InLine;
                     if now.saturating_duration_since(begun) > MODEL_WAIT {
+                        if h.in_line {
+                            w.not_wanted(h.uid);
+                        }
                         put_off(h, now);
+                    }
+                    if made == Make::InLine && !long(begun) {
+                        return;
                     }
                 }
                 Make::Asked => h.stage = Stage::Asked { at: now },
-                Make::Made(entity) => (h.entity, h.stage, h.tries) = (entity, Stage::There, 0),
+                Make::Made(entity) => h.is_there(entity, w.number(entity)),
             }
-            return;
+            on_their_way += 1;
+            if matches!(made, Make::Asked | Make::Made(_)) || on_their_way >= MODELS_AT_ONCE {
+                return;
+            }
         }
     }
 }
@@ -421,11 +477,12 @@ fn put_off(h: &mut Held, now: Instant) {
     h.tries = h.tries.saturating_add(1);
     let wait = if h.tries < TRIES { AGAIN } else { LATER };
     h.stage = Stage::Wanted { from: now + wait, begun: None };
+    h.in_line = false;
 }
 
 /// One copy at an update. `Some`: it is not to be there any more, and when it may be made again.
 fn step_copy(h: &mut Held, w: &mut impl World, me: [f32; 3], now: Instant) -> Option<Instant> {
-    if !w.live(h.kind, h.entity) {
+    if !still_there(w, h.kind, h.entity, h.number) {
         return Some(now + LEFT_ALONE);
     }
     if w.used(h.kind, h.entity) {
@@ -523,12 +580,19 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         entities: HashMap<u64, ([f32; 3], [f32; 3])>,
+        /// The numbers of those that have another than their address's own.
+        numbers: HashMap<u64, u32>,
         used: Vec<u64>,
         wrecked: Vec<u64>,
         left: Option<u64>,
         blocked: bool,
         model_loads: bool,
+        /// Models from this number on never load.
+        mute_from: Option<u64>,
+        /// People stand in line.
+        line: bool,
         asked: Vec<u32>,
+        not_wanted: Vec<u32>,
         put: Vec<u64>,
         walked: Vec<u64>,
         removed: Vec<u64>,
@@ -540,6 +604,9 @@ mod tests {
         }
         fn live(&self, _: ThingKind, entity: u64) -> bool {
             self.entities.contains_key(&entity)
+        }
+        fn number(&self, entity: u64) -> u32 {
+            self.numbers.get(&entity).copied().unwrap_or(entity as u32)
         }
         fn place(&self, entity: u64) -> Option<([f32; 3], [f32; 3])> {
             self.entities.get(&entity).copied()
@@ -556,9 +623,15 @@ mod tests {
         fn room(&self, _: ThingKind, _: &Thing) -> bool {
             !self.blocked
         }
-        fn make(&mut self, uid: u32, _: ThingKind, _: &Thing) -> Make {
-            if self.model_loads {
+        fn not_wanted(&mut self, uid: u32) {
+            self.not_wanted.push(uid);
+        }
+        fn make(&mut self, uid: u32, _: ThingKind, thing: &Thing) -> Make {
+            if self.model_loads || self.mute_from.is_some_and(|from| thing.model >= from) {
                 return Make::NotYet;
+            }
+            if self.line {
+                return Make::InLine;
             }
             self.asked.push(uid);
             Make::Asked
@@ -592,7 +665,7 @@ mod tests {
             let h = t.all.iter().find(|h| h.uid == uid).expect("asked for");
             let entity = 0x1000 + u64::from(uid);
             w.entities.insert(entity, (h.thing.pos, h.thing.turn));
-            assert!(t.made(uid, entity));
+            assert!(t.made(uid, entity, w.number(entity)));
         }
     }
 
@@ -663,7 +736,7 @@ mod tests {
         t.step(&mut w, ME, now + ms(8_000), true);
         assert!(w.entities.is_empty() && t.is_empty());
         // One that arrives for a maker who left is nobody's.
-        assert!(!t.made(3, 0x9999));
+        assert!(!t.made(3, 0x9999, 1));
     }
 
     #[test]
@@ -757,20 +830,94 @@ mod tests {
         assert_eq!(w.removed.len(), 2);
         t.step(&mut w, ME, now, true);
         assert_eq!(w.asked, [3]);
-        // A model that never loads lets another have its turn.
+        // A model that is loading lets another have its turn.
         let mut t = Theirs::default();
-        w = Fake { model_loads: true, ..Fake::default() };
-        t.hear(5, VEHICLE, &[car(1), car(2)], now);
+        w = Fake { mute_from: Some(50), ..Fake::default() };
+        t.hear(5, VEHICLE, &[Thing { model: 50, ..car(1) }, car(2)], now);
         t.step(&mut w, ME, now, true);
-        t.step(&mut w, ME, now + MODEL_WAIT + ms(1), true);
-        w.model_loads = false;
-        t.step(&mut w, ME, now + MODEL_WAIT + ms(2), true);
         assert_eq!(w.asked, [2]);
         // One the title never tells of is asked again later, not at each update.
-        t.step(&mut w, ME, now + MODEL_WAIT + MAKE_WAIT + ms(10), true);
+        t.step(&mut w, ME, now + MAKE_WAIT + ms(10), true);
+        t.step(&mut w, ME, now + MAKE_WAIT + ms(20), true);
         assert_eq!(w.asked, [2]);
-        t.step(&mut w, ME, now + MODEL_WAIT + AGAIN + ms(10), true);
+        w.mute_from = None;
+        t.step(&mut w, ME, now + MAKE_WAIT + ms(30), true);
         assert_eq!(w.asked, [2, 1]);
+        w.asked.remove(0);
+        finish(&mut t, &mut w);
+        t.step(&mut w, ME, now + MAKE_WAIT + AGAIN + ms(30), true);
+        assert_eq!(w.asked, [2]);
+    }
+
+    /// The title emptied and filled its tables behind a black picture: something of the player's own world has the
+    /// address of a friend's.
+    #[test]
+    fn what_got_a_copys_address_is_not_moved_nor_taken_away() {
+        for kind in ThingKind::ALL {
+            let (mut t, mut w, now) = (Theirs::default(), Fake::default(), Instant::now());
+            t.hear(5, kind, &[car(1), car(2)], now);
+            for _ in 0..2 {
+                t.step(&mut w, ME, now, true);
+                finish(&mut t, &mut w);
+            }
+            w.walked.clear();
+            // One the friend still has, and one that was to go when nobody was looking.
+            t.hear(5, kind, &[car(1)], now + ms(4_000));
+            let other = ([103.0, 90.0, 10.0], [45.0; 3]);
+            for entity in [0x1001, 0x1002] {
+                w.entities.insert(entity, other);
+                w.numbers.insert(entity, 77);
+            }
+            for i in 0..100 {
+                t.step(&mut w, ME, now + ms(4_000 + 33 * i), false);
+            }
+            assert!(w.put.is_empty() && w.walked.is_empty() && w.removed.is_empty(), "{kind:?}: {:?}", w.removed);
+            assert_eq!([w.entities[&0x1001], w.entities[&0x1002]], [other; 2]);
+            // The friend's own is made again, elsewhere, and goes with them.
+            t.hear(5, kind, &[car(1)], now + ms(8_000));
+            t.step(&mut w, ME, now + ms(8_000), true);
+            assert_eq!(w.asked, [1]);
+            t.clear();
+            t.step(&mut w, ME, now + ms(8_000), true);
+            assert!(w.removed.is_empty() && t.is_empty());
+        }
+    }
+
+    /// Things nearer than a friend's car whose models never come: it is there within half a minute all the same.
+    #[test]
+    fn models_that_never_come_do_not_keep_the_others_from_theirs() {
+        for mute in [1u16, 2, 5, 20, 80] {
+            let (mut t, start) = (Theirs::default(), Instant::now());
+            let mut w = Fake { mute_from: Some(50), ..Fake::default() };
+            let all: Vec<_> = (1..=mute).map(|id| Thing { model: 50 + u64::from(id % 40), pos: ME, ..car(id) }).collect();
+            let after = (0..60_000).step_by(100).find(|at| {
+                let now = start + ms(*at);
+                t.hear(5, ThingKind::Object, &all, now);
+                t.hear(6, VEHICLE, &[Thing { pos: [170.0, 100.0, 10.0], ..car(1) }], now);
+                t.step(&mut w, ME, now, true);
+                !w.asked.is_empty()
+            });
+            assert!(after.is_some_and(|at| at <= 30_000), "{mute} of them: {after:?} ms");
+            // And those are left alone for a while in the end, not asked for at each update for ever.
+            assert!(t.all.iter().filter(|h| h.owner == 5).all(|h| h.entity == 0));
+        }
+    }
+
+    #[test]
+    fn somebody_nobody_wants_any_more_leaves_the_line() {
+        let (mut t, start) = (Theirs::default(), Instant::now());
+        let mut w = Fake { line: true, ..Fake::default() };
+        t.hear(5, ThingKind::Person, &[car(1), car(2)], start);
+        t.step(&mut w, ME, start, true);
+        t.hear(5, ThingKind::Person, &[], start + ms(100));
+        assert!(!t.is_empty(), "there is a step to do still");
+        t.step(&mut w, ME, start + ms(100), true);
+        assert!(w.not_wanted == [1] && t.is_empty(), "the other one was not asked for");
+        // This player goes away before it was made.
+        t.hear(5, ThingKind::Person, &[car(1)], start + ms(200));
+        t.step(&mut w, ME, start + ms(200), true);
+        t.step(&mut w, [2_000.0; 3], start + ms(300), true);
+        assert_eq!(w.not_wanted, [1, 3]);
     }
 
     #[test]
