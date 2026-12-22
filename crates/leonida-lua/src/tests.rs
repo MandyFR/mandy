@@ -1850,6 +1850,62 @@ fn the_speedometer_mod_loads_with_its_page_and_draws_nothing_on_foot() {
     assert_eq!(drawn(&fake), (false, 0));
 }
 
+/// Plays the player's changes (item, value) on the mod's page.
+fn change(fake: &Fake, rt: &mut Runtime, changes: &[(usize, MenuValue)]) {
+    *fake.events.borrow_mut() = changes.iter().map(|&(item, value)| Event { page: 0, item, value }).collect();
+    pass(rt, 1);
+}
+
+#[test]
+fn the_speedometer_and_the_autopilot_find_the_players_settings_again() {
+    let kinds = |fake: &Fake| fake.pages.borrow().last().unwrap()[0].items.iter().map(|i| i.kind.clone()).collect::<Vec<_>>();
+    // Their folders' names are this test's own: what is kept is the process's.
+    let dash = [("dash_kept", include_str!("../../../mods/speedometer/main.lua"))];
+    let (_d, fake, mut rt) = rig(&dash);
+    pass(&mut rt, 1);
+    change(&fake, &mut rt, &[(0, MenuValue::Bool(true)), (1, MenuValue::Index(1)), (2, MenuValue::Index(2)), (3, MenuValue::Number(1.3))]);
+    let (_d, fake, mut rt) = rig(&dash);
+    pass(&mut rt, 1);
+    let found = kinds(&fake);
+    assert_eq!(found[0], ModKind::Toggle(true));
+    assert!(matches!(found[1], ModKind::Choice { index: 1, .. }), "{found:?}");
+    assert!(matches!(found[2], ModKind::Choice { index: 2, .. }), "{found:?}");
+    assert!(matches!(found[3], ModKind::Number { value, .. } if (value - 1.3).abs() < 1e-3), "{found:?}");
+
+    let pilot = [("pilot_kept", include_str!("../../../mods/autopilot/main.lua"))];
+    let (_d, fake, mut rt) = rig(&pilot);
+    pass(&mut rt, 1);
+    change(&fake, &mut rt, &[(0, MenuValue::Bool(true)), (1, MenuValue::Index(1)), (2, MenuValue::Index(2)), (3, MenuValue::Number(150.0))]);
+    let (_d, fake, mut rt) = rig(&pilot);
+    pass(&mut rt, 1);
+    let found = kinds(&fake);
+    assert_eq!(found[0], ModKind::Toggle(false), "a vehicle does not set off alone in the next run");
+    assert!(matches!(found[1], ModKind::Choice { index: 1, .. }), "{found:?}");
+    assert!(matches!(found[2], ModKind::Choice { index: 2, .. }), "{found:?}");
+    assert!(matches!(found[3], ModKind::Number { value, .. } if (value - 150.0).abs() < 0.5), "{found:?}");
+    // Another style: its own speed again.
+    change(&fake, &mut rt, &[(2, MenuValue::Index(0))]);
+    let (_d, fake, mut rt) = rig(&pilot);
+    pass(&mut rt, 1);
+    assert!(matches!(kinds(&fake)[3], ModKind::Number { value, .. } if (value - 47.0).abs() < 0.5), "{:?}", kinds(&fake));
+}
+
+#[test]
+fn a_mod_keeps_short_values_and_is_told_why_not() {
+    let code = r#"
+        leonida.log("none", leonida.kept("unit"))
+        leonida.log("kept", leonida.keep("unit", "mph"), leonida.keep("n", 3), leonida.keep("on", false))
+        leonida.log("back", leonida.kept("unit"), leonida.kept("n"), leonida.kept("on"))
+        leonida.log("spaces", leonida.keep("unit", "miles an hour"))
+        leonida.log("table", leonida.keep("unit", {}))
+    "#;
+    let (_d, fake, _rt) = rig(&[("keeps", code)]);
+    let logs = fake.of("keeps");
+    assert_eq!(logs[..3], ["none nil", "kept true true true", "back mph 3 false"]);
+    assert!(logs[3].starts_with("spaces false a name and a value"), "{logs:?}");
+    assert!(logs[4].starts_with("table false keep(name, value)"), "{logs:?}");
+}
+
 #[test]
 fn the_executables_own_mods_run_with_no_folder_and_their_texts_are_translated() {
     let fake = Fake::new();
