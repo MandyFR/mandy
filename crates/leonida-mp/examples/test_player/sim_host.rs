@@ -34,6 +34,7 @@ pub struct Guest {
     pub driving: u32,
     pub aiming: u32,
     pub trigger: u32,
+    pub jumping: u32,
     pub shots: u32,
     pub cars: Vec<u64>,
     pub weapons: Vec<u32>,
@@ -47,6 +48,8 @@ pub struct Guest {
     pub top_speed: f32,
     /// The longest way between two states, in metres.
     pub biggest_step: f32,
+    /// The longest wait between two states, in seconds.
+    pub longest_wait: f32,
     last_pos: Option<[f32; 3]>,
     pub said_bye: bool,
     pub timed_out: bool,
@@ -254,6 +257,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         driving: 0,
         aiming: 0,
         trigger: 0,
+        jumping: 0,
         shots: 0,
         cars: Vec::new(),
         weapons: Vec::new(),
@@ -264,6 +268,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         high: 0.0,
         top_speed: 0.0,
         biggest_step: 0.0,
+        longest_wait: 0.0,
         last_pos: None,
         said_bye: false,
         timed_out: false,
@@ -279,13 +284,16 @@ fn note_state(g: &mut Guest, s: &CoopStatePacket, host: [f32; 3], now: Instant) 
     }
     g.last_seq = Some(s.seq);
     g.first_state.get_or_insert(now);
-    g.last_state = Some(now);
+    if let Some(last) = g.last_state.replace(now) {
+        g.longest_wait = g.longest_wait.max(now.duration_since(last).as_secs_f32());
+    }
     g.states += 1;
     let is = |flag: u16| u32::from(s.action_flags & flag != 0);
     g.walking += is(ACT_WALK);
     g.running += is(ACT_RUN);
     g.aiming += is(ACT_AIM);
     g.trigger += is(ACT_FIRE);
+    g.jumping += is(ACT_JUMP);
     if s.flags & FLAG_IN_VEHICLE != 0 && s.seat_idx == 0 {
         g.driving += 1;
         note(&mut g.cars, s.veh_model);

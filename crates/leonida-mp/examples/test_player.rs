@@ -45,6 +45,9 @@ Faux joueur de test pour le multijoueur.
                       vehicule   monte en voiture, tourne à 12 m, redescend
                       helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
                                  260 m, revient et se pose (60 s au moins pour tout voir)
+                      hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
+                                 3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
+                                 un tour de 19 s, recommencé
                       chat       envoie un message
                       muet       rejoint l'hôte puis n'envoie plus rien
                       coupure    disparaît à la fin sans prévenir
@@ -59,6 +62,7 @@ pub enum Scenario {
     Aim,
     Drive,
     Fly,
+    Heights,
     Chat,
     Mute,
     Vanish,
@@ -71,6 +75,7 @@ impl Scenario {
             "visee" => Self::Aim,
             "vehicule" => Self::Drive,
             "helico" => Self::Fly,
+            "hauteur" => Self::Heights,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
             "coupure" => Self::Vanish,
@@ -337,6 +342,7 @@ mod tests {
         assert_eq!((c.name.as_str(), c.seconds, c.players), ("Bob", 5, 3));
         assert_eq!(c.scenario, Scenario::Drive);
         assert_eq!(Scenario::parse("helico"), Some(Scenario::Fly));
+        assert_eq!(Scenario::parse("hauteur"), Some(Scenario::Heights));
         for no in [
             "",
             "--name Bob",
