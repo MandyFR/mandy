@@ -329,7 +329,7 @@
         "online.mode.label": "Mod",
         "online.mode.about": "Sizin dünyanızda birliktesiniz ve herkes kendi görevlerini korur.",
         "online.mode.free": "Serbest dünya",
-        "online.mode.story": "{0} kişilik hikâye",
+        "online.mode.story": "Hikâye ({0})",
         "online.mode.not_yet": "Birlikte hikâye yakında geliyor.",
         "online.most_players.label": "Oyuncular",
         "online.most_players.about": "Siz dahil en çok kaç kişi olabileceğiniz.",

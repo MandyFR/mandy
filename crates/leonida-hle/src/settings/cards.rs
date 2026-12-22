@@ -717,10 +717,9 @@ pub(super) mod tests {
             let v = menu_view(&s);
             assert_eq!(v.page, tab);
             assert_eq!(v.pages.len(), n);
-            assert!(
-                matches!(v.entries.first(), Some(Entry::Group(_))),
-                "tab {tab} opens on a heading"
-            );
+            // (The Online tab's pages are too short for one.)
+            let online = look::tabs(&s)[tab].name == super::super::online::TAB;
+            assert_eq!(matches!(v.entries.first(), Some(Entry::Group(_))), !online, "tab {tab} opens on a heading");
             labels.extend(cards(&v).iter().map(|c| c.label.clone()));
         }
         for def in SETTINGS

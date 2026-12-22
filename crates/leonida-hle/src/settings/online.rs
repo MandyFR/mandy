@@ -123,7 +123,7 @@ pub(super) struct Place {
     /// The page and its rows at the last look ([`follow`]).
     page: Page,
     rows: Vec<Row>,
-    /// When the page last changed.
+    /// When the page last changed, or the host's question came.
     since: Option<Instant>,
     #[cfg(test)]
     pretended: Option<tests::Pretended>,
@@ -263,10 +263,13 @@ pub(super) fn follow(s: &mut State) -> bool {
         None => kept,
     };
     let another = place.rows.get(at) != rows.get(to);
+    let asked = rows.contains(&Row::Story) && !place.rows.contains(&Row::Story);
     (place.page, place.rows) = (page, rows);
     s.menu.look.row[tab] = to;
-    if turned {
+    if turned || asked {
         place.since = Some(Instant::now());
+    }
+    if turned {
         stop_typing();
     }
     if s.menu.look.tab == tab && !first {
@@ -1495,6 +1498,7 @@ pub(super) mod tests {
         pretend(&mut s, asked);
         act_on(&mut s, CONFIRM);
         assert_eq!((picked(&s), s.menu.note.clone()), (Row::Leave, None), "nobody left");
+        assert!(just_turned(&s), "nor is a click where the question came one on it");
         // The session ends while its folded rows are open: the first page, and no press on it.
         put(&mut s, asked, Row::More);
         act_on(&mut s, CONFIRM);
@@ -1593,8 +1597,22 @@ pub(super) mod tests {
         };
         let en = read("en");
         assert!(en.len() >= 90, "{}", en.len());
+        // The modes stand side by side, so that those to come are seen: at the scale where the letters are rounded up
+        // the most.
+        let mut fonts = leonida_menu::style::Type::new(crate::settings::cards::font_source());
+        let side_by_side = |fonts: &mut leonida_menu::style::Type, texts: &std::collections::BTreeMap<String, String>| {
+            use leonida_menu::settings::{segmented_fits, size};
+            let story = &texts["online.mode.story"];
+            let names = [texts["online.mode.free"].clone(), story.replace("{0}", "2"), story.replace("{0}", "4")];
+            names.iter().for_each(|name| fonts.want(name));
+            let [atlas] = fonts.atlases([(leonida_menu::font::Face::Bold, size::CONTROL_PX.round() as u32)]);
+            let widths = names.map(|name| atlas.measure(&name) as f32 + 2.0 * size::SEG_PAD);
+            segmented_fits(&widths, size::SEG_GAP, size::SEG_MOST)
+        };
+        assert!(side_by_side(&mut fonts, &en));
         for lang in ["de", "es", "fr", "it", "pl", "pt-BR", "ru", "tr", "zh-CN", "zh-TW"] {
             let there = read(lang);
+            assert!(side_by_side(&mut fonts, &there), "{lang}: the modes do not fit side by side");
             assert!(there.keys().eq(en.keys()), "{lang} has not the same texts");
             for (key, said) in &there {
                 assert_eq!(said.matches("{0}").count(), en[key].matches("{0}").count(), "{lang} {key}");

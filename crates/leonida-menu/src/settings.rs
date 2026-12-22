@@ -1340,7 +1340,7 @@ fn paint_segments(
 
 /// `‹ value ›` in the box of the launcher's lists (`Select.svelte`), one width for all; where it starts. With `gauge`,
 /// the levels from that value on stand under it, filled up to the chosen one, each taken by a click. An arrow with
-/// nothing past it is faded.
+/// nothing past it that can be chosen is faded.
 fn paint_field(
     c: &mut Canvas,
     f: &Fonts,
@@ -1358,8 +1358,9 @@ fn paint_field(
     let many = setting.values.len();
     let cy = (b.y0 + b.y1) / 2.0;
     let arrow = |past: bool| if past { ink::MUTED } else { ink::dim(ink::SUB) };
-    chevron(c, s, b.x0 + side / 2.0, cy, false, arrow(setting.chosen.is_none_or(|k| k > 0)));
-    chevron(c, s, b.x1 - side / 2.0, cy, true, arrow(setting.chosen.is_none_or(|k| k + 1 < many)));
+    let open = |mut to: std::ops::Range<usize>| to.any(|i| !setting.is_disabled(i));
+    chevron(c, s, b.x0 + side / 2.0, cy, false, arrow(setting.chosen.is_none_or(|k| open(0..k))));
+    chevron(c, s, b.x1 - side / 2.0, cy, true, arrow(setting.chosen.is_none_or(|k| open(k + 1..many))));
     layout.steps.push((at.entry, -1, Rect { x1: b.x0 + side, ..b }));
     layout.steps.push((at.entry, 1, Rect { x0: b.x1 - side, ..b }));
     let middle = Rect { x0: b.x0 + side, x1: b.x1 - side, ..b };
