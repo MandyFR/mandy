@@ -107,6 +107,26 @@ thread_local! {
     static SEEN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Called by a thread that decodes Opus beside the title's mixer
+/// (`super::apu`) as it starts: at "highest", below the mixer.
+pub(crate) fn opus_thread() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        // SAFETY: the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        if fast_cores() {
+            super::placement::bind_audio();
+        }
+        if high_qos() {
+            keep_full_speed();
+        }
+        if mmcss() {
+            join_pro_audio();
+        }
+    }
+}
+
 /// Called by a title thread at each block it has decoded or convolved: the
 /// first time, what the switches ask for it.
 #[inline]
