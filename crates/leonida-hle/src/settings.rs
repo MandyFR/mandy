@@ -130,7 +130,7 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !leonida_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("neither DLSS nor FSR is there, no hook of the title's frame reset, or a change waits for the next start on this card (LEONIDA_UPSCALER_RESET_LATER)")
             }
             w => w,
         }

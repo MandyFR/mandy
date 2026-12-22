@@ -254,7 +254,10 @@ pub fn not_used(why: &str) {
 
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
-    NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed) && !reset_later()
+    NOT_USED.get().is_none()
+        && RESET_REQUEST.load(Relaxed) != 0
+        && RENDER_THREAD.load(Relaxed)
+        && !reset_later()
 }
 
 /// AMD's PCI vendor id.
@@ -271,8 +274,13 @@ fn reset_later() -> bool {
     if let Some(&later) = LATER.get() {
         return later;
     }
-    let Some(vendor) = crate::xefg::host_vendor() else {
-        return reset_later_for(std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(), None);
+    // Not `crate::xefg::host_vendor`, which would make the host device here.
+    let Some(vendor) = crate::host::host_if_initialized().and_then(|h| h.adapter_vendor_id())
+    else {
+        return reset_later_for(
+            std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(),
+            None,
+        );
     };
     *LATER.get_or_init(|| {
         let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
@@ -289,7 +297,9 @@ fn reset_later() -> bool {
 /// [`reset_later`] for the value `value` of the variable on a card of
 /// vendor `vendor`.
 fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>) -> bool {
-    let said = value.map(|v| v.to_string_lossy().trim().to_ascii_lowercase()).unwrap_or_default();
+    let said = value
+        .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+        .unwrap_or_default();
     match said.as_str() {
         "1" | "on" | "true" | "yes" => true,
         "0" | "off" | "false" | "no" => false,
