@@ -2052,10 +2052,10 @@ pub struct RvaTable {
     pub fn_fallen_snow_set_mode: u64,
     pub fn_fallen_snow_create_buf: u64,
     // Schema v53 (`v3.4.2` #53 Phone Swap Stability): Optional 5-byte `scrThread::Run`
-    // `IOFFSET_LOAD` null-dereference guard callsite (`[48 8b 4c 11 08 e9]`).
+    // `IOFFSET_LOAD` null-dereference guard callsite.
     pub scr_vm_ioffset_load_site: u64,
     // Schema v54 (`v3.4.3` #53 Phone/Script Swap Stability): Optional 6-byte `scrThread::Run`
-    // virtual method-call null-object guard callsite (`[49 8b 3f 48 89 f9 c5 f8 77]`).
+    // virtual method-call null-object guard callsite.
     pub scr_vm_method_call_site: u64,
     // Schema v55 (`v3.4.4` Heavy Rain Visible Raindrops): Native `CWeather::SetWeatherNow(id, flags)`
     // that immediately refreshes precipitation/raindrop emitters, clouds, wind & wetness.
