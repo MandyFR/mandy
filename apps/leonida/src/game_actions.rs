@@ -22,7 +22,8 @@
 //!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //!   `menu <menu id> [value]` gives any item of the menu a value as its keys would, `check` logs the items that
-//!   cannot be done.
+//!   cannot be done. `online <host|host:<port>|join:<code or address>|leave|status>` hosts, joins or leaves a
+//!   session as F1's Online tab would (with its name), and logs the session in one line.
 //! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -868,6 +869,8 @@ enum Command {
     Menu(String, Option<f64>),
     /// Every item of the menu that cannot be done now, into the log.
     Check,
+    /// The online session, as F1's Online tab asks for it.
+    Online(String),
 }
 
 fn parse_command(text: &str) -> Result<Command, String> {
@@ -985,6 +988,10 @@ fn parse_command(text: &str) -> Result<Command, String> {
             return Ok(Command::Menu((*id).to_owned(), value));
         }
         "check" => return Ok(Command::Check),
+        "online" => {
+            let what = rest.first().ok_or("online: host, host:<port>, join:<code or address>, leave or status")?;
+            return Ok(Command::Online((*what).to_owned()));
+        }
         _ => return Err(format!("{name}: not a command")),
     }))
 }
@@ -1057,6 +1064,11 @@ fn run_command(command: Command) {
                 }
             }
             return log("check done");
+        }
+        // Without the code or address asked for: the session's own line says what F1 shows of it.
+        Command::Online(what) => {
+            let kind = what.split(':').next().unwrap_or_default();
+            return log(&format!("online {kind}: {:?}", leonida_hle::settings::online_asked(&what)));
         }
     };
     log(&format!("asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
@@ -2521,7 +2533,9 @@ fn script_command(text: &str) -> Result<(), String> {
                 found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32,
             )
         }
-        Command::Menu(..) | Command::Check => return Err("menu and check are for tests, not for a script".into()),
+        Command::Menu(..) | Command::Check | Command::Online(..) => {
+            return Err("menu, check and online are for tests, not for a script".into());
+        }
     };
     let spawn = matches!(request, Request::Spawn(_));
     if spawn {
@@ -3879,6 +3893,10 @@ mod tests {
         assert!(parse_command("lookpush 2 0 1").is_err());
         assert!(parse_command("lookpush 0 0 61").is_err());
         assert!(parse_command("lookpush 0 0").is_err());
+        assert_eq!(parse_command("online host:7788"), Ok(Command::Online("host:7788".to_owned())));
+        assert!(parse_command("online").is_err());
+        // A mod starts no session of its own.
+        assert!(script_command("online host").is_err());
         assert_eq!(parse_command(" cheat 2 "), d(Request::Cheat(2)));
         assert_eq!(parse_command("wanted 3"), d(Request::Wanted(3)));
         assert_eq!(
