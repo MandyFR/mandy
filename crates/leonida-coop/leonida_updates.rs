@@ -67,11 +67,12 @@ fn step_updates_left_out(tick: u64) {
         return;
     }
     if left_out.look(tick, updated_entity) {
-        let UpdatesLeftOut { waiting, asked, done, longest, gone, late } = &*left_out;
+        let UpdatesLeftOut { waiting, asked, done, longest, gone, late, unseen } = &*left_out;
         let waiting = waiting.len();
         tracing::info!(
             "online: {asked} updates of one entity left to the title's next run so far: {done} done, {longest} updates of the \
-             game later at most, {waiting} to come, {gone} gone before, {late} not done after {FOLLOWED_FOR}"
+             game later at most, {waiting} to come, {gone} gone before, {late} not done after {FOLLOWED_FOR}, \
+             {unseen} not followed"
         );
     }
 }
@@ -100,15 +101,22 @@ struct UpdatesLeftOut {
     longest: u64,
     gone: u64,
     late: u64,
+    /// Those asked for with [`FOLLOWED`] followed already.
+    unseen: u64,
 }
 
 impl UpdatesLeftOut {
-    const NONE: Self = Self { waiting: Vec::new(), asked: 0, done: 0, longest: 0, gone: 0, late: 0 };
+    const NONE: Self = Self { waiting: Vec::new(), asked: 0, done: 0, longest: 0, gone: 0, late: 0, unseen: 0 };
 
     fn add(&mut self, entity: usize, id: u32, tick: u64) {
         self.asked += 1;
-        if self.waiting.len() < FOLLOWED && !self.waiting.iter().any(|w| (w.0, w.1) == (entity, id)) {
+        if self.waiting.iter().any(|w| (w.0, w.1) == (entity, id)) {
+            return;
+        }
+        if self.waiting.len() < FOLLOWED {
             self.waiting.push((entity, id, tick));
+        } else {
+            self.unseen += 1;
         }
     }
 
@@ -160,6 +168,8 @@ mod leonida_updates_tests {
         assert!(!l.look(610, read(&[])));
         assert!(l.look(611, read(&[])), "one that never comes to its state is told");
         assert_eq!((l.done, l.gone, l.late, l.waiting.len()), (2, 1, 1, 0));
+        (0..FOLLOWED + 3).for_each(|i| l.add(0x1_0000 + i, 1, 700));
+        assert_eq!((l.waiting.len(), l.unseen), (FOLLOWED, 3), "those past what is followed are counted");
     }
 
     #[test]

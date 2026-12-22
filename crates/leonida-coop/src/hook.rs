@@ -48703,7 +48703,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             if taken_by_other {
                                 let _ = with_ws_seating(|s| s.seated(ws_seat_key));
                                 expired_ws_ptrs.push(drv_ped);
-                            } else if warp_any_ped_into_vehicle(base, rvas, drv_ped, slot.ent_ptr, 0)
+                            } else if driver_can_be_seated(base, rvas, drv_ped, slot.ent_ptr)
+                                && warp_any_ped_into_vehicle(base, rvas, drv_ped, slot.ent_ptr, 0)
                                 && read_ped_vehicle_ptr(base, rvas, drv_ped) == Some(slot.ent_ptr)
                             {
                                 let _ = with_ws_seating(|s| s.seated(ws_seat_key));
