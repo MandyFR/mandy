@@ -422,6 +422,12 @@ pub(crate) struct Outputs {
     pub(crate) normal_roughness: ID3D12Resource,
     pub(crate) specular: ID3D12Resource,
 }
+impl Outputs {
+    /// Three textures of eight bytes a pixel.
+    fn bytes(&self) -> u64 {
+        u64::from(self.size[0]) * u64::from(self.size[1]) * 8 * 3
+    }
+}
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Outputs {}
 // SAFETY: as above.
@@ -537,6 +543,18 @@ fn outputs_for(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<Outputs>, &'
             *slot = Some(made.clone());
             Ok(made)
         }
+    }
+}
+
+/// Lets go of the guides' textures (some 40 MB at 1707x960, 200 MB at 3840x2160), if they are
+/// held: made again by the next frame that is decoded. A list that names them holds its own
+/// share, so they go once the lists that name them have run.
+pub(super) fn release() {
+    let old = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(old) = old {
+        let mb = old.bytes() >> 20;
+        drop(old);
+        tracing::info!(mb, "DLSS Ray Reconstruction: not in use, the memory of its guides is given back");
     }
 }
 
@@ -687,6 +705,25 @@ mod tests {
         if let Err(e) = crate::host::compile(SOURCE, s!("decode_guides"), s!("cs_5_1")) {
             panic!("{e}");
         }
+    }
+
+    /// What was held after ray reconstruction stopped stayed on the card for the run. (Turns the
+    /// upscaler asked for to the title's own for the reset, and back.)
+    #[test]
+    #[ignore = "requires D3D12 (device test)"]
+    fn the_guides_go_once_ray_reconstruction_does_not_answer() {
+        let host = crate::host::host().expect("a D3D12 device");
+        let held = || OUTPUTS.lock().unwrap().is_some();
+        let list_share = outputs_for(&host.device, [64, 32]).unwrap();
+        assert!(held());
+        super::super::idle();
+        assert!(!held(), "turned off while DLSS runs");
+        assert_eq!(Arc::strong_count(&list_share), 1, "a list that names them keeps its own share");
+        let again = outputs_for(&host.device, [64, 32]).unwrap();
+        assert!(held() && !Arc::ptr_eq(&again, &list_share));
+        crate::dlss::ask_upscaler(Some(crate::dlss::OWN));
+        crate::dlss::resetting();
+        assert!(!held(), "another upscaler took over at the title's frame reset");
     }
 
     #[test]

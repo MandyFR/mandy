@@ -128,6 +128,14 @@ pub(crate) fn fell_back(why: Option<&'static str>) {
     }
 }
 
+/// Ray reconstruction does not answer any more (another upscaler, turned off, broken): the
+/// textures of its guides and of its hit distance go, to be made again by the next frame it has.
+/// Costs two free locks where nothing is held.
+pub(crate) fn idle() {
+    decode::release();
+    hit::idle();
+}
+
 pub(crate) fn evaluated() {
     RECONSTRUCTED.fetch_add(1, Relaxed);
 }

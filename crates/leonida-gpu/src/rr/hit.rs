@@ -441,7 +441,8 @@ fn snapshot_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<Arc<Slot>> 
 /// hit distance texture (title resource `source`, whose active size the constant buffer says,
 /// `cbv`) into the next snapshot. In doubt, no copy: what stood for the frame is dropped.
 pub(crate) fn snapshot(list: &HostList, source: usize, cbv: Option<[f32; 2]>, frame: u64) {
-    if !crate::rr::wanted() {
+    // (Under another upscaler no evaluation takes it, and [`release`] let the textures go.)
+    if !crate::rr::wanted() || crate::dlss::upscaler() != crate::dlss::DLSS {
         return;
     }
     // Before the first dispatch of the upscaler there is no frame to guide.

@@ -404,6 +404,10 @@ pub fn resetting() {
     }
     tell_mip_bias(asked);
     let was = TAKEN.swap(asked, Relaxed);
+    if upscaler_of(asked) != DLSS {
+        // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
+        crate::rr::idle();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -2217,9 +2221,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::rr::fell_back(found.as_ref().err().copied());
             found.ok()
         } else {
-            // Not asked for (any more): its feature goes, and so do the textures of its hit distance.
+            // Not asked for (any more): its feature goes, and so do the textures of its guides and
+            // of its hit distance.
             drop(ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take());
-            crate::rr::hit::idle();
+            crate::rr::idle();
             None
         };
         // A frame or two without guides: the last picture stays.
