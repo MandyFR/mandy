@@ -25,6 +25,8 @@ tracing.workspace = true
 leonida-loader.workspace = true
 menyoo-mp-proto = { package = "leonida-mp", path = "../leonida-mp" }
 menyoo-relay = { package = "leonida-mp-relay", path = "../leonida-mp-relay" }
+# The invitation and how it is shown at the door.
+leonida-invite = { path = "../leonida-invite" }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

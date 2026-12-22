@@ -823,7 +823,7 @@ fn run() {
         }
         let by_itself = !on && online::ended_by_itself();
         if was_on && by_itself {
-            story.say(Said::Note(t("online.done.ended").to_owned()), now);
+            story.say(Said::Note(online::ended()), now);
         }
         was_on = on;
         for note in lock(&NOTES).drain(..) {

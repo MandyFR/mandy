@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use leonida_invite::{Door, Secret, Way};
 use leonida_mp::*;
 
 const HOST_ID: u32 = 0x00C0_FFEE;
@@ -100,13 +101,15 @@ pub struct SimHost {
 pub const RACE_LENGTH: f32 = 60.0;
 
 impl SimHost {
-    pub fn start(plays: Plays) -> std::io::Result<Self> {
+    /// `secret`: what its invitation has behind the address.
+    pub fn start(plays: Plays, secret: Secret) -> std::io::Result<Self> {
+        let door = Door::host(secret, &[], HOST_ID).ok_or(std::io::ErrorKind::Other)?;
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         sock.set_nonblocking(true)?;
         let addr = sock.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || serve(&sock, &stopped, plays));
+        let thread = std::thread::spawn(move || serve(&sock, &stopped, plays, door));
         Ok(Self { addr, stop, thread })
     }
 
@@ -119,12 +122,10 @@ impl SimHost {
     }
 }
 
-fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays) -> Vec<Guest> {
+fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> Vec<Guest> {
     let start = Instant::now();
     let mut guests: Vec<Guest> = Vec::new();
     let mut gone: Vec<Guest> = Vec::new();
-    // The addresses that sent back the question's numbers.
-    let mut proven: Vec<SocketAddr> = Vec::new();
     let mut seq = 0u16;
     let mut next_state = start;
     let mut race_at: Option<Instant> = None;
@@ -135,6 +136,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays) -> Vec<Guest> {
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let t = now.duration_since(start).as_secs_f32();
+        let ms = now.duration_since(start).as_millis() as u64 + 1_000;
         // Strolls along X.
         let strolls = [100.0 + 0.5 * t, 200.0, 10.0];
         if met.is_none() && guests.iter().any(|g| g.states > 0) {
@@ -155,6 +157,19 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays) -> Vec<Guest> {
                 Err(_) => continue,
             };
             let bytes = &buf[..n];
+            // As the game's direct host: nobody is heard, or sent anything, who has not shown the
+            // invitation.
+            let way = Way::Straight(src);
+            if leonida_invite::is_ours(bytes) {
+                door.hear(way, true, bytes, ms);
+                continue;
+            }
+            if door.at(src).is_none() {
+                if let Some(MycpPacket::State(s)) = MycpPacket::decode(bytes) {
+                    door.stranger(way, s.peer_id, ms);
+                }
+                continue;
+            }
             if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
                 let _ = sock.send_to(&RelayMessage::Pong { nonce, client_ms }.encode(), src);
                 if let Some(g) = guests.iter_mut().find(|g| g.addr == src) {
@@ -162,22 +177,9 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays) -> Vec<Guest> {
                 }
                 continue;
             }
-            // As the game's direct host: an address answers before it is let in or sent anything.
-            let (nonce, client_ms) = question(src);
-            if let Some(RelayMessage::Pong { nonce: n, client_ms: ms }) = RelayMessage::decode(bytes)
-            {
-                if (n, ms) == (nonce, client_ms) && !proven.contains(&src) {
-                    proven.push(src);
-                }
-                continue;
-            }
             let Some(packet) = MycpPacket::decode(bytes) else {
                 continue;
             };
-            if !proven.contains(&src) {
-                let _ = sock.send_to(&RelayMessage::Ping { nonce, client_ms }.encode(), src);
-                continue;
-            }
             match packet {
                 MycpPacket::State(s) if s.peer_id == 0 || s.peer_id == HOST_ID => {}
                 MycpPacket::State(s) if s.kind == PKT_BYE => {
@@ -258,6 +260,12 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays) -> Vec<Guest> {
                 _ => {}
             }
         }
+        door.step(ms);
+        for (way, bytes) in door.take_out() {
+            if let Way::Straight(to) = way {
+                let _ = sock.send_to(&bytes, to);
+            }
+        }
         // The start is said twice, the second time with what is left of the countdown.
         if plays == Plays::Race && races < 2 && guests.iter().any(|g| g.states > 0) {
             let since = now.duration_since(*race_at.get_or_insert(now)).as_millis();
@@ -313,14 +321,6 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays) -> Vec<Guest> {
     }
     gone.append(&mut guests);
     gone
-}
-
-/// What `src` has to send back.
-fn question(src: SocketAddr) -> (u32, u64) {
-    (
-        0x5EED_0000 | u32::from(src.port()),
-        !u64::from(src.port()),
-    )
 }
 
 /// Sends a packet to every player but the one it comes from.

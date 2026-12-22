@@ -12,3 +12,7 @@ default = ["std"]
 std = []
 
 [dependencies]
+
+[dev-dependencies]
+# The test player shows an invitation, as the game does.
+leonida-invite = { path = "../leonida-invite" }

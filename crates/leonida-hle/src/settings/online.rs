@@ -513,7 +513,10 @@ pub(super) fn label(s: &State, row: Row) -> String {
 
 /// The text typed on `row`, while one is.
 fn being_typed(row: Row) -> Option<String> {
-    lock(&TYPING).as_ref().filter(|typed| typed.row == row).map(|typed| format!("{}_", typed.text))
+    let hidden = row == Row::Join && online::filmed();
+    lock(&TYPING).as_ref().filter(|typed| typed.row == row).map(|typed| {
+        format!("{}_", if hidden { "*".repeat(typed.text.chars().count()) } else { typed.text.clone() })
+    })
 }
 
 /// What stands at the right of a row: what it says, or what its button does.
@@ -692,7 +695,7 @@ pub(super) fn run(s: &mut State, row: Row) {
             go(s, if row == Row::HostCode { Ask::HostCode } else { direct })
         }
         Row::Invite => Some(match online::invite() {
-            Some(text) if online::copy(&text) => format("online.done.copied", &[&text]),
+            Some(text) if online::copy(&text) => format("online.done.copied", &[&online::on_screen(&text)]),
             _ => t("online.err.copy").to_owned(),
         }),
         Row::Cancel => {
@@ -716,7 +719,8 @@ pub(super) fn unfold(s: &mut State, open: bool) {
 }
 
 /// The session as the tab's rows would, for a test that has no keyboard (the game actions' `online`): `host`
-/// (a room code), `host:<port>` (by this PC's address), `join:<code or address>`, `leave`, `status`; before
+/// (a room code), `host:<port>` (by this PC's address), `join:<invitation>`, `invite` (copies the session's: nothing
+/// of it is in the answer, which goes into a log), `leave`, `status`; before
 /// hosting `mode:free`, `mode:2` or `mode:4` (the story, where it is open); `shoot:0` or `1`, `untouched:0` or `1`,
 /// `race:1` or `0`, `point:<x>,<y>`, where the next race ends in place of the point on the map, and `story:yes`, a
 /// guest's yes to the host's story. With the tab's own name and its choice about
@@ -734,6 +738,10 @@ pub fn asked(what: &str) -> Result<String, String> {
             None
         }
         None if what == "host" => Some(Ask::HostCode),
+        None if what == "invite" => {
+            let copied = online::invite().is_some_and(|text| online::copy(&text));
+            return if copied { Ok("copied".to_owned()) } else { Err(t("online.err.copy").to_owned()) };
+        }
         Some(("mode", n)) => {
             let mode = n.parse().map_or(Mode::Free, Mode::Story);
             if !Mode::ALL.contains(&mode) || !mode.can_be_chosen() {
@@ -771,12 +779,12 @@ pub fn asked(what: &str) -> Result<String, String> {
         Some(("host", port)) => Some(Ask::HostDirect(
             port.parse().map_err(|_| format!("{port} is not a port"))?,
         )),
-        Some(("join", to)) => Some(Ask::Join(
-            online::join_text(to).ok_or_else(|| t("online.err.join_text").to_owned())?,
-        )),
+        Some(("join", to)) => Some(Ask::Join(online::join_text(to).ok_or_else(|| not_one(to))?)),
         _ => {
+            // (Without the rest of the line: it may be an invitation.)
+            let what = what.split(':').next().unwrap_or_default();
             return Err(format!(
-                "{what}: not host, host:<port>, join:<code or address>, leave, status, mode:<free, 2 or 4>, \
+                "{what}: not host, host:<port>, join:<invitation>, invite, leave, status, mode:<free, 2 or 4>, \
                  shoot:<0 or 1>, untouched:<0 or 1>, race:<0 or 1>, point:<x>,<y> or story:yes"
             ));
         }
@@ -786,7 +794,12 @@ pub fn asked(what: &str) -> Result<String, String> {
         online::set_share_everything(c.share);
         online::go(&path, ask, &c.name, rules(&c))?;
     }
-    Ok(format!("{} | {}", online::status(), online::note()))
+    Ok(format!("{} | {}", online::for_log(), online::note()))
+}
+
+/// What is said of a text that is no invitation.
+fn not_one(text: &str) -> String {
+    t(if online::is_cut(text) { "online.err.invite_short" } else { "online.err.join_text" }).to_owned()
 }
 
 /// The text typed on `row`, taken with Enter.
@@ -813,7 +826,7 @@ fn take(s: &mut State, row: Row, text: &str) {
                 s.menu.look.online.from = Some(row);
                 go(s, Ask::Join(text))
             }
-            None => Some(t("online.err.join_text").to_owned()),
+            None => Some(not_one(text)),
         },
         Row::Say if !text.trim().is_empty() && !online::say(text) => {
             Some(t("online.err.not_said").to_owned())
@@ -1242,7 +1255,7 @@ pub(super) mod tests {
         let status = line(&[
             format("online.status.players", &[&3]),
             now.mode.map_or(String::new(), Mode::text),
-            format("online.status.code", &[&"K7M-9P2"]),
+            format("online.status.code", &[&"K7M-9P2-4HTQ-XB7P"]),
         ]);
         s.menu.look.online.pretended = Some(Pretended {
             now,
@@ -1678,7 +1691,7 @@ pub(super) mod tests {
             status.waiting status.players status.code status.code_dead status.offered relay.gone relay.back err.busy \
             err.sent_away hud.not_given hud.not_got err.off err.already err.broken err.no_game err.build \
             err.hook err.saves no_saves err.no_room err.full err.password err.no_answer err.other err.copy err.join_text \
-            err.not_said";
+            err.not_said err.invite_short err.invite_wrong invite_old";
         words
             .split_whitespace()
             .for_each(|word| has(&format!("online.{word}")));

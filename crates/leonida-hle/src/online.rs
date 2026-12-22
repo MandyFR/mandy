@@ -16,6 +16,9 @@
 //!
 //! What other players cannot do to this one's game: `leonida_coop::guard`.
 //!
+//! Who comes in shows the invitation's secret (`leonida_coop::invite`): what is copied, shown and
+//! taken here is the whole invitation, and none of it goes into a log ([`for_log`]).
+//!
 //! A session is free roam or the host's story ([`Mode`]); a guest says yes to a story twice, by
 //! joining and once told that it is one ([`accept_story`]).
 
@@ -25,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use leonida_coop::invite::{self, Found, Why};
 use leonida_coop::menu::BRIDGE;
 use leonida_coop::{config, coop, hook, trainer::RvaTable};
 use leonida_core::i18n::{format, text as t};
@@ -380,11 +384,16 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
     let host = !matches!(ask, Ask::Join(_));
     together::forget();
     coop::leonida_begin(host.then(|| rules.for_engine()), story_open());
+    coop::leonida_older_players_are_told(&words_for_older());
+    coop::leonida_carry(None);
     let started = match ask {
         Ask::HostDirect(port) => {
-            return coop::host_lobby(port, name)
-                .map(|_| ())
-                .map_err(|e| plain(&e));
+            coop::host_lobby(port, name).map_err(|e| plain(&e))?;
+            // As a room's is by the engine.
+            if let Some(invitation) = invite() {
+                copy(&invitation);
+            }
+            return Ok(());
         }
         Ask::HostCode => coop::start_host_session_smart_async(name.to_owned()),
         Ask::Join(text) => {
@@ -393,7 +402,13 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
             // plays by the host's rule; else they neither hurt nor are hurt until they say
             // otherwise themselves.
             coop::set_passive_mode(!share::everything());
-            coop::start_join_smart_async(text, name.to_owned())
+            // Without a whole secret it goes as before there were any: the host may know of none.
+            let (to, found) = invite::split(&text);
+            coop::leonida_carry(match found {
+                Found::Whole(secret) => Some(secret),
+                Found::None | Found::Cut => None,
+            });
+            coop::start_join_smart_async(to, name.to_owned())
         }
     };
     if !started {
@@ -406,7 +421,35 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
     if active() {
         return Ok(());
     }
-    Err(plain(&last_error()))
+    // (In, and turned away before this looked.)
+    Err(turned_away().unwrap_or_else(|| plain(&last_error())))
+}
+
+/// Why the host did not let this player in, when it was that.
+fn turned_away() -> Option<String> {
+    let key = match coop::leonida_refused()? {
+        Why::Short => "online.err.invite_short",
+        Why::Wrong => "online.err.invite_wrong",
+        Why::Full => "online.err.full",
+        Why::Over => "online.done.ended",
+    };
+    Some(t(key).to_owned())
+}
+
+/// What is said of a session that ended without the player leaving it.
+pub(crate) fn ended() -> String {
+    turned_away().unwrap_or_else(|| t("online.done.ended").to_owned())
+}
+
+/// For a player whose game knows nothing of invitations, in its chat: in this player's language,
+/// which is likely theirs, and in English. The chat takes 120 bytes.
+fn words_for_older() -> String {
+    const ENGLISH: &str = "Copy the whole invite (Mandy 2.2.0+)";
+    in_both(t("online.invite_old"), ENGLISH)
+}
+
+fn in_both(ours: &str, english: &str) -> String {
+    if ours == english { ours.to_owned() } else { format!("{ours} / {english}") }
 }
 
 /// The engine's last word on why there is no session (English, its own).
@@ -573,7 +616,7 @@ fn look_for_an_end() {
     }
     let on = active();
     if WAS_ON.swap(on, Ordering::AcqRel) && !on {
-        tell(t("online.done.ended").to_owned());
+        tell(ended());
     }
 }
 
@@ -651,25 +694,65 @@ pub(crate) fn race_point(to: [f32; 2]) -> bool {
     there
 }
 
-/// The session in one line: "2 players · Free roam · code K7M-9P2 · 24 ms".
+/// Whether the frames shown may be written to files (`LEONIDA_CAPTURE`, or a mod's screenshot in
+/// a build that can take one): the invitation is not on them.
+pub(crate) fn filmed() -> bool {
+    static FILMED: OnceLock<bool> = OnceLock::new();
+    *FILMED.get_or_init(|| std::env::var_os("LEONIDA_CAPTURE").is_some())
+        || leonida_menu::knobs::screenshots_there()
+}
+
+/// What stands for an invitation where it may be kept: in a log, on a frame that is written.
+const HIDDEN: &str = "***";
+
+/// `invitation` as F1 shows it.
+pub(crate) fn on_screen(invitation: &str) -> &str {
+    if filmed() { HIDDEN } else { invitation }
+}
+
+/// The session in one line, as F1 shows it: "2 players · Free roam · code K7M-9P2-4HTQ-XB7P ·
+/// 24 ms". Never for a log: [`for_log`].
 pub fn status() -> String {
+    status_with(|to| on_screen(&coop::leonida_invite_text(&to)).to_owned())
+}
+
+/// [`status`] without the invitation, nor the code or the address it begins with.
+pub fn for_log() -> String {
+    status_with(hide)
+}
+
+fn hide(_: String) -> String {
+    HIDDEN.to_owned()
+}
+
+/// `invitation`: what stands for the one that begins with that code or that address.
+fn status_with(invitation: impl Fn(String) -> String) -> String {
     if connecting() {
         return t("online.status.connecting").to_owned();
     }
     if !active() {
         return t("online.status.off").to_owned();
     }
-    let s = coop::status();
-    line(&Shown {
+    line(&shown(coop::status(), mode(), story_offered(), invitation))
+}
+
+fn shown(
+    s: coop::CoopStatus,
+    mode: Option<Mode>,
+    offered: Option<u8>,
+    invitation: impl Fn(String) -> String,
+) -> Shown {
+    let said = |to: String| if to.is_empty() { to } else { invitation(to) };
+    Shown {
         host: s.mode == coop::COOP_MODE_HOST,
         others: s.peer_count,
-        mode: mode(),
-        offered: story_offered(),
-        code: s.room_code,
+        mode,
+        offered,
+        code: said(s.room_code),
         code_works: !coop::leonida_relay_gone(),
-        address: s.bind_display,
+        address: said(s.bind_display),
         rtt_ms: s.rtt_ms,
-    })
+    }
 }
 
 /// What the status line says of a session.
@@ -710,9 +793,10 @@ fn line(s: &Shown) -> String {
     parts.join(" · ")
 }
 
-/// What friends need to join, for the clipboard: the room code (after the address of the relay
-/// on this PC, when Menyoo's could not be reached), else this PC's address. `None` for a guest
-/// of a direct session, with no session, or once the relay that knows the code is gone.
+/// What friends need to join, for the clipboard, the session's secret behind it: the room code
+/// (after the address of the relay on this PC, when Menyoo's could not be reached), else this PC's
+/// address. `None` for a guest of a direct session, with no session, or once the relay that knows
+/// the code is gone.
 pub fn invite() -> Option<String> {
     if !active() || coop::leonida_relay_gone() {
         return None;
@@ -721,13 +805,13 @@ pub fn invite() -> Option<String> {
     let relay = s
         .embedded_relay_port
         .and_then(|port| Some(format!("{}:{port}", coop::best_shareable_ipv4()?)));
-    match (s.room_code.is_empty(), relay) {
-        (false, Some(relay)) => Some(format!("{relay} {}", s.room_code)),
-        (false, None) => Some(s.room_code),
-        (true, _) => {
-            (s.mode == coop::COOP_MODE_HOST && !s.bind_display.is_empty()).then_some(s.bind_display)
-        }
-    }
+    let to = match (s.room_code.is_empty(), relay) {
+        (false, Some(relay)) => format!("{relay} {}", s.room_code),
+        (false, None) => s.room_code,
+        (true, _) if s.mode == coop::COOP_MODE_HOST && !s.bind_display.is_empty() => s.bind_display,
+        (true, _) => return None,
+    };
+    Some(coop::leonida_invite_text(&to))
 }
 
 /// Another player: the name, and whether they are in a vehicle.
@@ -794,9 +878,27 @@ pub fn port(text: &str) -> Option<u16> {
     text.trim().parse().ok().filter(|p| *p >= 1024)
 }
 
+/// The invitation in `text`, tidied: the room code or the address with its secret behind it, or
+/// without one, for a host that knows of none (Menyoo DX12, an older Mandy). `None` when there is
+/// none, or only a part of one ([`is_cut`]).
+pub fn join_text(text: &str) -> Option<String> {
+    let (to, found) = invite::split(text);
+    let to = join_place(&to)?;
+    match found {
+        Found::Whole(secret) => Some(invite::whole(&to, &secret)),
+        Found::None => Some(to),
+        Found::Cut => None,
+    }
+}
+
+/// Whether `text` has a part of an invitation, not all of it.
+pub fn is_cut(text: &str) -> bool {
+    invite::split(text).1 == Found::Cut
+}
+
 /// The room code, address or invite in `text` as the engine takes it; `None` when there is none.
 /// An address without a port is a direct session's ([`PORT`]).
-pub fn join_text(text: &str) -> Option<String> {
+fn join_place(text: &str) -> Option<String> {
     let text = text.trim();
     if let Ok(ip) = text
         .trim_start_matches('[')
@@ -1145,6 +1247,19 @@ mod tests {
             "Join me! 192.168.1.40:27019 K7M-9P2",
             "192.168.1.40:27019 K7M-9P2",
         );
+        // Whole ones.
+        is("K7M-9P2-4HTQ-XB7P", "K7M-9P2-4HTQ-XB7P");
+        is(" k7m9p24htqxb7p ", "K7M-9P2-4HTQ-XB7P");
+        is("k7m 9p2 4htq xb7p", "K7M-9P2-4HTQ-XB7P");
+        is("Viens ! K7M-9P2-4HTQ-XB7P", "K7M-9P2-4HTQ-XB7P");
+        is("192.168.1.20#4htq-xb7p", "192.168.1.20:7788#4HTQ-XB7P");
+        is("192.168.1.20:9000#4HTQXB7P", "192.168.1.20:9000#4HTQ-XB7P");
+        is("[2001:db8::1]:7788#4HTQ-XB7P", "[2001:db8::1]:7788#4HTQ-XB7P");
+        is("192.168.1.40:27019 K7M-9P2-4HTQ-XB7P", "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P");
+        for cut in ["K7M-9P2-4HTQ", "192.168.1.20:7788#4HTQ", "k7m9p24htqxb7"] {
+            assert!(join_text(cut).is_none() && is_cut(cut), "{cut}");
+        }
+        assert!(!is_cut("K7M-9P2") && !is_cut("192.168.1.20:7788") && !is_cut("hello there"));
         for text in [
             "",
             "   ",
@@ -1227,6 +1342,50 @@ mod tests {
         assert!(!line(&dead).ends_with(&code));
         let story = format("online.mode.story", &[&2]);
         assert!(line(&offered).ends_with(&format("online.status.offered", &[&story])));
+    }
+
+    /// The chat of an older player takes 120 bytes, and cuts the rest.
+    #[test]
+    fn an_older_player_is_told_whole_sentences_in_every_language() {
+        let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut all = 0;
+        for file in std::fs::read_dir(locales).expect("the languages").flatten() {
+            let text = std::fs::read_to_string(file.path()).expect("a catalog");
+            let after = text.split("\"online.invite_old\": \"").nth(1).expect("told in each");
+            let said = in_both(after.split('"').next().unwrap(), "Copy the whole invite (Mandy 2.2.0+)");
+            assert!(said.len() <= 120, "{} bytes: {said}", said.len());
+            all += 1;
+        }
+        assert!(all >= 11);
+        assert!(words_for_older().ends_with("Copy the whole invite (Mandy 2.2.0+)"));
+    }
+
+    /// The code, the address and the secret are for the screen and the clipboard.
+    #[test]
+    fn nothing_of_an_invitation_is_in_what_a_log_is_given() {
+        let session = |code: &str, address: &str| coop::CoopStatus {
+            mode: coop::COOP_MODE_HOST,
+            room_code: code.into(),
+            bind_display: address.into(),
+            relay_addr: "192.168.1.40:27019".into(),
+            remote_addr: "K7M-9P2".into(),
+            ..Default::default()
+        };
+        let whole = |to: String| invite::whole(&to, &invite::Secret::parse("4HTQ-XB7P").unwrap());
+        for (code, address, all) in [
+            ("K7M-9P2", "192.168.1.20:7788", "K7M-9P2-4HTQ-XB7P"),
+            ("", "192.168.1.20:7788", "192.168.1.20:7788#4HTQ-XB7P"),
+        ] {
+            let said = line(&shown(session(code, address), None, None, whole));
+            assert!(said.contains(all), "{said}");
+            let said = line(&shown(session(code, address), None, None, hide));
+            assert!(said.contains(HIDDEN), "{said}");
+            for part in ["K7M", "4HTQ", "XB7P", "192.168"] {
+                assert!(!said.contains(part), "{said}");
+            }
+        }
+        assert_eq!(for_log(), t("online.status.off"));
+        assert_eq!(on_screen("K7M-9P2-4HTQ-XB7P"), if filmed() { HIDDEN } else { "K7M-9P2-4HTQ-XB7P" });
     }
 
     #[test]

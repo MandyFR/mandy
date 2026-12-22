@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use leonida_invite::{Door, News, Way, Why};
 use leonida_mp::*;
 
 use crate::race::Race;
@@ -131,6 +132,9 @@ pub struct Player {
     scenario: Scenario,
     seconds: f32,
     sock: UdpSocket,
+    /// The host's address, and the door it is shown the invitation at; without one, an older game.
+    to: SocketAddr,
+    door: Option<Door>,
     born: Instant,
 
     host_id: Option<u32>,
@@ -193,6 +197,11 @@ impl Player {
             scenario: config.scenario,
             seconds: config.seconds as f32,
             sock,
+            to: config.to,
+            door: config
+                .secret
+                .clone()
+                .and_then(|s| Door::guest(s, &[], id, Way::Straight(config.to), 0)),
             born: now,
             host_id: None,
             host: None,
@@ -280,9 +289,44 @@ impl Player {
                 Err(e) => self.note_error(e.kind()),
             }
         }
+        self.at_the_door(now);
+    }
+
+    /// What is said at the host's door, and how that went.
+    fn at_the_door(&mut self, now: Instant) {
+        let ms = self.clock_ms(now);
+        let Some(door) = self.door.as_mut().filter(|_| self.out.is_none()) else { return };
+        door.step(ms);
+        let (out, news) = (door.take_out(), door.take_news());
+        for (_, bytes) in out {
+            self.send(&bytes);
+        }
+        for said in news {
+            if let News::Refused(why) = said {
+                self.out = Some(match why {
+                    Why::Short | Why::Wrong => "refusé : cette invitation n'est pas celle de la partie",
+                    Why::Full => "refusé : la partie est complète",
+                    Why::Over => "la partie de cette invitation est finie",
+                });
+            }
+        }
+    }
+
+    /// Whether the host may be spoken to: it was shown the invitation, or there is none to show.
+    fn may_speak(&self) -> bool {
+        self.door.as_ref().is_none_or(Door::is_in)
     }
 
     fn take(&mut self, bytes: &[u8], now: Instant) {
+        if leonida_invite::is_ours(bytes) {
+            (self.received, self.port_closed) = (self.received + 1, false);
+            let (ms, way) = (self.clock_ms(now), Way::Straight(self.to));
+            match &mut self.door {
+                Some(door) => door.hear(way, true, bytes, ms),
+                None => self.out = Some("refusé : l'hôte demande l'invitation entière (--invite)"),
+            }
+            return;
+        }
         // As the game does, whoever asks: a direct host lets nobody in who does not answer.
         if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
             self.send(&RelayMessage::Pong { nonce, client_ms }.encode());
@@ -375,7 +419,7 @@ impl Player {
             .as_secs_f32()
             .clamp(0.001, 0.25);
         self.last_tick = now;
-        if self.is_out() {
+        if self.is_out() || !self.may_speak() {
             return;
         }
         let t = self.met_at.map(|m| now.duration_since(m).as_secs_f32());
@@ -625,7 +669,7 @@ impl Player {
     }
 
     pub fn say_goodbye(&mut self) {
-        if !self.is_out() {
+        if !self.is_out() && self.may_speak() {
             let bye = self.blank(PKT_BYE, Instant::now());
             self.send(&bye.encode());
         }
@@ -673,10 +717,15 @@ impl Player {
 
     pub fn verdict(&self) -> String {
         let what = match (self.met_host(), self.host_id.is_some()) {
-            (true, _) => "OK : l'hôte a répondu et envoyé sa position",
-            (false, true) => "ÉCHEC : l'hôte répond mais n'a pas de position (pas encore en jeu ?)",
-            (false, false) if self.port_closed => "ÉCHEC : aucun hôte n'écoute sur ce port",
-            (false, false) => "ÉCHEC : aucune réponse de l'hôte",
+            (true, _) => "OK : l'hôte a répondu et envoyé sa position".to_owned(),
+            (false, true) => {
+                "ÉCHEC : l'hôte répond mais n'a pas de position (pas encore en jeu ?)".to_owned()
+            }
+            (false, false) => match self.out {
+                Some(why) => format!("ÉCHEC : {why}"),
+                None if self.port_closed => "ÉCHEC : aucun hôte n'écoute sur ce port".to_owned(),
+                None => "ÉCHEC : aucune réponse de l'hôte".to_owned(),
+            },
         };
         let seen = match self.scenario {
             Scenario::Far => format!(" ; {}", self.visit.says()),
