@@ -6,6 +6,9 @@
 
 #![no_std]
 
+// Built from another checkout into the same target folder, it is built again (`.cargo/config.toml`).
+const _: Option<&str> = option_env!("MANDY_SOURCE_TREE");
+
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
