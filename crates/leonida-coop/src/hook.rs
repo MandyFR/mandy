@@ -12215,15 +12215,19 @@ static COOP_HELD_WEATHER: AtomicI32 = AtomicI32::new(-1);
 
 /// The weather of the session's host, held until the session ends ([`release_coop_weather`]).
 fn hold_coop_weather(base: u64, rvas: &RvaTable, weather: i32, rain: f32) {
-    COOP_HELD_WEATHER.store(weather, Ordering::Relaxed);
+    if COOP_HELD_WEATHER.swap(weather, Ordering::Relaxed) < 0 {
+        TAKEN.lock().unwrap_or_else(|e| e.into_inner()).weather = weather_to_come(base, rvas);
+    }
     apply_force_weather_with_precip(base, rvas, weather, weather, rain, true);
 }
 
-/// The session is over: the title's own weather goes on from the one the host had.
+/// The session is over: this player's weather is what it was before it, and goes on by itself.
 fn release_coop_weather(base: u64, rvas: &RvaTable) {
     let held = COOP_HELD_WEATHER.swap(-1, Ordering::Relaxed);
+    let own = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).weather.take();
     if held >= 0 && base > 0x10000 {
-        apply_force_weather_with_precip(base, rvas, held, held, 0.0, false);
+        let own = own.unwrap_or(held);
+        apply_force_weather_with_precip(base, rvas, own, own, 0.0, false);
         apply_weather_intensity(base, rvas, 0.0);
     }
 }
@@ -43331,13 +43335,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         let eh = i32::from(env.hour).rem_euclid(24);
         let em = i32::from(env.minute).rem_euclid(60);
         if eh != i32::from(hour) || em != i32::from(minute) {
-            if rvas.fn_clock_set_time != 0 {
-                let f: extern "system" fn(i32, i32, i32) =
-                    unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
-                f(eh, em, 0);
-            } else {
-                let _ = trainer::direct_set_clock_time(base, rvas, eh, em, 0);
-            }
+            hold_coop_clock(base, rvas, eh, em);
         }
         let _ = trainer::direct_set_clock_paused(base, rvas, env.clock_paused);
         let want_snow = if env.snow_active { 1.0 } else { 0.0 };
@@ -43351,13 +43349,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if let Some((h, m)) = actions.sync_clock
             && (h.rem_euclid(24) != i32::from(hour) || m.rem_euclid(60) != i32::from(minute))
         {
-            if rvas.fn_clock_set_time != 0 {
-                let f: extern "system" fn(i32, i32, i32) =
-                    unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
-                f(h.rem_euclid(24), m.rem_euclid(60), 0);
-            } else {
-                let _ = trainer::direct_set_clock_time(base, rvas, h, m, 0);
-            }
+            hold_coop_clock(base, rvas, h, m);
         }
         if let Some(wid) = actions.sync_weather
             && wid != weather_id
@@ -51315,13 +51307,7 @@ fn apply_server_sync_world_cmd(
         hold_coop_weather(base, rvas, w, 0.0);
     }
     if let Some((h, m)) = clk_opt {
-        if rvas.fn_clock_set_time != 0 {
-            let f: extern "system" fn(i32, i32, i32) =
-                unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
-            f(h, m, 0);
-        } else {
-            let _ = trainer::direct_set_clock_time(base, rvas, h, m, 0);
-        }
+        hold_coop_clock(base, rvas, h, m);
     }
 }
 

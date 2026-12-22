@@ -172,7 +172,8 @@ alone does not get them hurt by the others, nor the others by them.
 
 Of what a host, a player or a server sends, only what is named in `crates/leonida-coop/src/guard.rs` reaches the
 game, by the mode **this player** agreed to. In free roam: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather
-(given back to the game when the session ends), what the players make appear and give, and what
+(your own come back when the session ends: your time of day as it would be by then, and the weather you had; a save
+written during it has the host's), what the players make appear and give, and what
 [*Share everything*](#share-everything) opens. Everything else the original engine does is left out: a host or server
 setting your money, placing vehicles by command, fading your screen, opening or locking doors, and its story mode, which
 ends the guests' own missions. Joining still takes you next to the host, once.

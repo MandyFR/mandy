@@ -41,6 +41,8 @@ pub(crate) mod fake_title {
         pools: [Pool; 3],
         /// Pointers of the title's: the three pools, the player's character and vehicle.
         points: [u64; 8],
+        /// The time of day in hours, minutes and seconds; how many weathers there are, and the one that comes.
+        world: [i32; 5],
         calls: [u64; 128],
     }
 
@@ -213,6 +215,19 @@ pub(crate) mod fake_title {
         did(Did::Speed(to));
     }
 
+    fn world(i: usize) -> u64 {
+        // SAFETY: a place in the block that is never freed.
+        unsafe { &raw const (*memory()).world[i] as u64 }
+    }
+
+    extern "system" fn set_clock(hour: i32, minute: i32, second: i32) {
+        [hour, minute, second].into_iter().enumerate().for_each(|(i, v)| put(world(i), 0, v));
+    }
+
+    extern "system" fn set_weather(to: i32, _: u32) {
+        put(world(4), 0, to);
+    }
+
     static STARS: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
 
     extern "system" fn stars_of(_number: u32) -> u64 {
@@ -257,6 +272,14 @@ pub(crate) mod fake_title {
             local_player_ped: points + 24,
             current_vehicle: points + 32,
             g_loading_screen_ctx: points + 40,
+            clock_datetime: world(0) - BASE,
+            clock_hour: 0,
+            clock_minute: 4,
+            clock_second: 8,
+            fn_clock_set_time: of(set_clock as *const ()),
+            weather_struct: world(3) - BASE,
+            weather_next_type: 4,
+            fn_weather_set_now: of(set_weather as *const ()),
             pool_storage: 0,
             pool_elem_size: 8,
             pool_max_count: 16,
@@ -302,6 +325,7 @@ pub(crate) mod fake_title {
             let m = memory();
             std::ptr::write_bytes(m, 0, 1);
             (*m).calls = [move_other as *const () as u64; 128];
+            (*m).world = [12, 0, 0, 10, 0];
             for kind in KINDS {
                 let pool = &raw mut (*m).pools[kind as usize];
                 (*pool).head[0] = &raw const (*pool).entities as u64;
@@ -436,6 +460,22 @@ pub(crate) mod fake_title {
         /// The title's loading screen is on, or gone.
         pub(crate) fn loads(&self, on: bool) {
             put(BASE + self.table.g_loading_screen_ctx, 0, u64::from(on));
+        }
+
+        pub(crate) fn clock(&self, hour: i32, minute: i32) {
+            set_clock(hour, minute, 0);
+        }
+
+        pub(crate) fn time(&self) -> (i32, i32) {
+            (at(world(0), 0), at(world(1), 0))
+        }
+
+        pub(crate) fn weather(&self, to: i32) {
+            set_weather(to, 0);
+        }
+
+        pub(crate) fn weather_now(&self) -> i32 {
+            at(world(4), 0)
         }
 
         /// The stars the title says the player has.

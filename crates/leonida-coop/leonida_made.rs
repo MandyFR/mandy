@@ -223,6 +223,7 @@ fn note_a_world_loaded(base: u64, rvas: &RvaTable) {
     if loaded && before != 0 && before != character {
         tracing::info!("online: another world was loaded during the session; what was kept of the one before goes");
         PENDING_COOP_SESSION_RESET_CLEANUP.store(true, Ordering::Release);
+        forget_own_of_the_world_before();
     }
 }
 

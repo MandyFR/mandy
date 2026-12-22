@@ -1,7 +1,7 @@
 // What a session with everything shared changes of this player's own game, and giving it back: included into `hook.rs`.
 // Written for Leonida. Noted just before it changes ([`remember_own`]), given back when the session ends or the player
 // turns « share everything » off ([`leonida_give_back`]): the stars, the radio, a stopped clock, snow, the effects and a
-// scene of the host's.
+// scene of the host's. The time of day and the weather, which are the host's in any session, come back at its end alone.
 
 struct Taken {
     /// This player's own stars, and those they were given last.
@@ -10,12 +10,26 @@ struct Taken {
     clock_stopped: bool,
     snow: bool,
     scene: bool,
+    /// How far this player's own time of day is ahead of the one shown, in minutes of a day.
+    clock: Option<i32>,
+    weather: Option<i32>,
 }
 
 static TAKEN: Mutex<Taken> = Mutex::new(Taken::NOTHING);
 
 impl Taken {
-    const NOTHING: Taken = Taken { stars: None, radio: None, clock_stopped: false, snow: false, scene: false };
+    const NOTHING: Taken =
+        Taken { stars: None, radio: None, clock_stopped: false, snow: false, scene: false, clock: None, weather: None };
+
+    /// The time shown becomes the host's. This player's own goes on beside it as fast, whatever the host makes of theirs.
+    fn note_clock(&mut self, shown: i32, given: i32) {
+        self.clock = Some((self.clock.unwrap_or(0) + shown - given).rem_euclid(DAY));
+    }
+
+    /// The time to give back when `shown` is: none when it is their own already.
+    fn own_clock(&self, shown: i32) -> Option<i32> {
+        self.clock.filter(|ahead| *ahead != 0).map(|ahead| (shown + ahead).rem_euclid(DAY))
+    }
 
     /// `given` stars, to a player who has `now`: their own are those they had, unless they changed them since.
     fn note_stars(&mut self, now: u8, given: u8) {
@@ -29,6 +43,52 @@ impl Taken {
     fn own_stars(&self, now: u8) -> Option<u8> {
         self.stars.filter(|s| s.1 == now && s.0 != now).map(|s| s.0)
     }
+}
+
+/// The minutes of a day.
+const DAY: i32 = 24 * 60;
+
+/// The title's time of day in minutes.
+fn time_of_day(base: u64, rvas: &RvaTable) -> Option<i32> {
+    let at = base + (rvas.clock_datetime != 0).then_some(rvas.clock_datetime)?;
+    let read = |off: u64| trainer::safe_read::<i32>((at + off) as usize);
+    let (hour, minute) = (read(rvas.clock_hour)?, read(rvas.clock_minute)?);
+    ((0..24).contains(&hour) && (0..60).contains(&minute)).then_some(hour * 60 + minute)
+}
+
+fn set_time_of_day(base: u64, rvas: &RvaTable, minutes: i32) {
+    let (hour, minute) = (minutes.rem_euclid(DAY) / 60, minutes.rem_euclid(60));
+    if rvas.fn_clock_set_time == 0 {
+        let _ = trainer::direct_set_clock_time(base, rvas, hour, minute, 0);
+        return;
+    }
+    // SAFETY: the title's own, as the engine calls it: hour, minute, second.
+    let set: extern "system" fn(i32, i32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_clock_set_time) as usize) };
+    set(hour, minute, 0);
+}
+
+/// The host's time of day, noting this player's own.
+fn hold_coop_clock(base: u64, rvas: &RvaTable, hour: i32, minute: i32) {
+    let given = hour.rem_euclid(24) * 60 + minute.rem_euclid(60);
+    if let Some(shown) = time_of_day(base, rvas) {
+        TAKEN.lock().unwrap_or_else(|e| e.into_inner()).note_clock(shown, given);
+    }
+    set_time_of_day(base, rvas, given);
+}
+
+/// The weather that comes, by the title's number of it.
+fn weather_to_come(base: u64, rvas: &RvaTable) -> Option<i32> {
+    let at = base + (rvas.weather_struct != 0).then_some(rvas.weather_struct + rvas.weather_next_type)?;
+    trainer::safe_read::<i32>(at as usize).filter(|w| *w >= 0)
+}
+
+/// Another world was loaded (a save): its stars, time and weather are its own, and nothing of the one before is given
+/// back to it.
+fn forget_own_of_the_world_before() {
+    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let Taken { clock_stopped, snow, scene, .. } = *taken;
+    *taken = Taken { clock_stopped, snow, scene, ..Taken::NOTHING };
 }
 
 /// The host took this player next to them; told once, with the host's name.
@@ -62,13 +122,16 @@ fn remember_own(base: u64, rvas: &RvaTable, actions: &crate::coop::CoopTickActio
     taken.scene |= matches!(actions.cutscene_cmd, Some(crate::coop::CoopCutsceneCmd::Start { .. }));
 }
 
-/// Gives this player's game back what the session changed of it.
-fn leonida_give_back(base: u64, rvas: &RvaTable) {
+/// Gives this player's game back what the session changed of it. `over`: the session is, not only « share everything ».
+fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
     let taken = {
         let mut all = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-        // The character's own waits for the character ([`give_back_to_character`]).
-        let theirs = Taken { stars: all.stars, radio: all.radio, ..Taken::NOTHING };
-        CHARACTER_WAITS.store(theirs.stars.is_some() || theirs.radio.is_some(), Ordering::Release);
+        // The character's own waits for the character, and the time of day for the title to have loaded
+        // ([`give_back_to_character`]).
+        let theirs = Taken { stars: all.stars, radio: all.radio, clock: all.clock, weather: all.weather, ..Taken::NOTHING };
+        let waits = theirs.stars.is_some() || theirs.radio.is_some() || over && theirs.clock.is_some();
+        CHARACTER_WAITS.store(waits, Ordering::Release);
+        GIVES_CLOCK_BACK.store(over, Ordering::Release);
         std::mem::replace(&mut *all, theirs)
     };
     if TIMED_RAND_WAS_ACTIVE.load(Ordering::Relaxed) {
@@ -91,17 +154,28 @@ fn leonida_give_back(base: u64, rvas: &RvaTable) {
 /// The character's own stars and radio are still to be given back: a session may end while the title loads, with no
 /// character there. Lock-free.
 static CHARACTER_WAITS: AtomicBool = AtomicBool::new(false);
+/// With them the time of day, the session being over.
+static GIVES_CLOCK_BACK: AtomicBool = AtomicBool::new(false);
 
 fn give_back_to_character(base: u64, rvas: &RvaTable) {
-    if !CHARACTER_WAITS.load(Ordering::Acquire) || is_world_transition_or_loading_live(base, rvas) {
+    if !CHARACTER_WAITS.load(Ordering::Acquire) {
+        return;
+    }
+    // (It may be a save that the title loads.)
+    note_a_world_loaded(base, rvas);
+    if is_world_transition_or_loading_live(base, rvas) {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else { return };
     CHARACTER_WAITS.store(false, Ordering::Release);
     let theirs = {
         let mut all = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-        Taken { stars: all.stars.take(), radio: all.radio.take(), ..Taken::NOTHING }
+        let clock = if GIVES_CLOCK_BACK.load(Ordering::Acquire) { all.clock.take() } else { None };
+        Taken { stars: all.stars.take(), radio: all.radio.take(), clock, ..Taken::NOTHING }
     };
+    if let Some(own) = time_of_day(base, rvas).and_then(|shown| theirs.own_clock(shown)) {
+        set_time_of_day(base, rvas, own);
+    }
     if let Some(own) = theirs.own_stars(read_live_wanted_level(base, rvas, ped).clamp(0, 6) as u8) {
         apply_set_wanted_level_6star(base, rvas, i32::from(own));
     }
@@ -140,7 +214,7 @@ fn clean_up(base: u64, rvas: &RvaTable, tick: u64) -> bool {
     };
     part(0, &crate::creation::begin_update);
     if first {
-        part(1, &|| leonida_give_back(base, rvas));
+        part(1, &|| leonida_give_back(base, rvas, true));
     }
     part(1, &|| give_back_to_character(base, rvas));
     if first || crate::coop::has_pending_despawns() || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire) {
@@ -229,13 +303,69 @@ mod leonida_give_back_tests {
         assert_eq!(t.own_stars(2), Some(0));
     }
 
+    /// The host's time and weather for a while, and then this player's own, which went on meanwhile: whatever the host did
+    /// to theirs, and whether the session ended well or the engine failed.
+    #[test]
+    fn a_player_gets_their_own_time_and_weather_back() {
+        for failed in [false, true] {
+            let t = title();
+            t.player([100.0, 100.0, 20.0]);
+            t.clock(23, 50);
+            t.weather(3);
+            hold_coop_clock(BASE, &t.table, 8, 0);
+            hold_coop_weather(BASE, &t.table, 5, 0.0);
+            assert_eq!((t.time(), t.weather_now()), ((8, 0), 5));
+            // Twenty minutes later; the host makes it night; a quarter of an hour more.
+            t.clock(8, 20);
+            hold_coop_clock(BASE, &t.table, 22, 0);
+            hold_coop_weather(BASE, &t.table, 1, 0.0);
+            t.clock(22, 15);
+            if failed {
+                CLEANED.store(0, Ordering::SeqCst);
+                clean_up(BASE, &t.table, 1);
+                CLEANED.store(0, Ordering::SeqCst);
+            } else {
+                // (« Share everything » turned off is not the end.)
+                leonida_give_back(BASE, &t.table, false);
+                assert_eq!((t.time(), t.weather_now()), ((22, 15), 1));
+                leonida_give_back(BASE, &t.table, true);
+                step_after_session(BASE, &t.table);
+            }
+            assert_eq!((t.time(), t.weather_now()), ((0, 25), 3), "failed: {failed}");
+            give_back_to_character(BASE, &t.table);
+            assert_eq!(t.time(), (0, 25), "once");
+        }
+    }
+
+    /// Left while a save loads: the time and the stars in it are its own.
+    #[test]
+    fn a_save_loaded_since_keeps_what_is_its_own() {
+        let t = title();
+        t.player([100.0, 100.0, 20.0]);
+        *WORLD_SEEN.lock().unwrap() = (0, false);
+        note_a_world_loaded(BASE, &t.table);
+        t.clock(12, 0);
+        hold_coop_clock(BASE, &t.table, 20, 0);
+        TAKEN.lock().unwrap().stars = Some((3, 0));
+        t.loads(true);
+        note_a_world_loaded(BASE, &t.table);
+        leonida_give_back(BASE, &t.table, true);
+        t.player([300.0, 100.0, 20.0]);
+        t.clock(6, 30);
+        t.loads(false);
+        t.did();
+        give_back_to_character(BASE, &t.table);
+        assert_eq!((t.time(), t.did()), ((6, 30), vec![]));
+        PENDING_COOP_SESSION_RESET_CLEANUP.store(false, Ordering::SeqCst);
+    }
+
     /// Left while the title loads: there is no character to give anything back to yet.
     #[test]
     fn what_is_the_characters_own_waits_for_the_character() {
         let t = title();
         t.stars(3);
         *TAKEN.lock().unwrap() = Taken { stars: Some((1, 3)), radio: Some(77), ..Taken::NOTHING };
-        leonida_give_back(BASE, &t.table);
+        leonida_give_back(BASE, &t.table, true);
         assert!(leonida_needs_tick(), "asked again until they are there");
         give_back_to_character(BASE, &t.table);
         t.player([100.0, 100.0, 20.0]);

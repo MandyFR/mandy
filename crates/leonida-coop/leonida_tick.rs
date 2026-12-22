@@ -142,11 +142,11 @@ pub fn leonida_tick() {
     // « Share everything » was turned off: what came of it goes at once.
     let all = crate::guard::everything();
     if WAS_ALL.swap(all, Ordering::AcqRel) && !all {
-        leonida_give_back(base, &rvas);
+        leonida_give_back(base, &rvas, false);
     }
     // The engine's own step took the session away: nothing of its mode is left either.
     if crate::coop::leonida_just_ended() {
-        leonida_give_back(base, &rvas);
+        leonida_give_back(base, &rvas, true);
         if was_in_story && crate::guard::left_black() {
             request_cam_fade_safe(base, &rvas, 350, true, false);
         }
