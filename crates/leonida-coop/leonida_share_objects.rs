@@ -219,7 +219,7 @@ fn step_objects(title: &Title<'_>, session: bool, free: bool) {
                 true
             }
             0 => false,
-            uid => crate::share::with(|s| s.theirs.made(uid, entity)),
+            uid => crate::share::with(|s| s.theirs.made(uid, entity, title.number(entity))),
         };
         if !wanted {
             destroy_object(title, entity);

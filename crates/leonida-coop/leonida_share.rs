@@ -65,11 +65,6 @@ impl Title<'_> {
         }
     }
 
-    /// The title's own number of an entity: another one at the same address has another.
-    fn number(&self, entity: u64) -> u32 {
-        trainer::safe_read::<u32>((entity + self.rvas.ped_entity_id) as usize).unwrap_or(0)
-    }
-
     fn read(&self, entity: u64, kind: ThingKind) -> Option<Thing> {
         let (pos, turn) = self.place(entity)?;
         let vel = read_entity_velocity_direct(self.base, self.rvas, entity).unwrap_or([0.0; 3]);
@@ -130,6 +125,10 @@ impl World for Title<'_> {
 
     fn live(&self, kind: ThingKind, entity: u64) -> bool {
         trainer::is_entity_live_in_pool(self.base, self.rvas, self.pool(kind), entity)
+    }
+
+    fn number(&self, entity: u64) -> u32 {
+        entity_number(self.rvas, entity)
     }
 
     fn place(&self, entity: u64) -> Option<([f32; 3], [f32; 3])> {
@@ -223,7 +222,7 @@ fn copy_made(base: u64, rvas: &RvaTable, key: u64, entity: u64) -> bool {
     let uid = coop_spawn_key_id32(key);
     let Some(thing) = crate::share::with(|s| {
         let thing = s.theirs.asked(uid);
-        thing.filter(|_| s.theirs.made(uid, entity))
+        thing.filter(|_| s.theirs.made(uid, entity, entity_number(rvas, entity)))
     }) else {
         return false;
     };

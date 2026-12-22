@@ -177,6 +177,8 @@ pub(crate) trait World {
     /// Whether the title has this model and it is of this kind.
     fn knows(&self, kind: ThingKind, thing: &Thing) -> bool;
     fn live(&self, kind: ThingKind, entity: u64) -> bool;
+    /// The title's own number of what is at this address: another entity there has another.
+    fn number(&self, entity: u64) -> u32;
     /// Where it is and how it is turned (heading, pitch, roll in degrees).
     fn place(&self, entity: u64) -> Option<([f32; 3], [f32; 3])>;
     /// Somebody sits in it, or it is the vehicle of a player.
@@ -216,6 +218,8 @@ struct Held {
     uid: u32,
     stage: Stage,
     entity: u64,
+    /// The title's number of it: while its world changes, another may get the same address.
+    number: u32,
     tries: u8,
     /// When somebody was last seen in it, and since when it is driven elsewhere.
     used: Option<Instant>,
@@ -229,9 +233,20 @@ struct Held {
 #[derive(Default)]
 pub(crate) struct Theirs {
     all: Vec<Held>,
-    /// Copies to take away once nobody uses them.
-    going: Vec<(ThingKind, u64)>,
+    /// Copies to take away once nobody uses them: their address and the title's number of them.
+    going: Vec<(ThingKind, u64, u32)>,
     last_uid: u32,
+}
+
+impl Held {
+    fn is_there(&mut self, entity: u64, number: u32) {
+        (self.entity, self.number, self.stage, self.tries) = (entity, number, Stage::There, 0);
+    }
+}
+
+/// Whether the copy with this address and number is still in the title's world: not another that got its address.
+fn still_there(w: &impl World, kind: ThingKind, entity: u64, number: u32) -> bool {
+    w.live(kind, entity) && w.number(entity) == number
 }
 
 impl Theirs {
@@ -257,6 +272,7 @@ impl Theirs {
                 uid: self.last_uid,
                 stage: Stage::Wanted { from: now, begun: None },
                 entity: 0,
+                number: 0,
                 tries: 0,
                 used: None,
                 elsewhere: None,
@@ -272,7 +288,7 @@ impl Theirs {
         self.all.retain(|h| {
             let goes = which(h);
             if goes && h.entity != 0 {
-                going.push((h.kind, h.entity));
+                going.push((h.kind, h.entity, h.number));
             }
             !goes
         });
@@ -289,11 +305,11 @@ impl Theirs {
         self.let_go(|_| true);
     }
 
-    /// The title made the copy asked for as `uid`. False when nobody wants it any more.
-    pub(crate) fn made(&mut self, uid: u32, entity: u64) -> bool {
+    /// The title made the copy asked for as `uid`, and gave it this number. False when nobody wants it any more.
+    pub(crate) fn made(&mut self, uid: u32, entity: u64, number: u32) -> bool {
         let asked = |h: &&mut Held| h.uid == uid && matches!(h.stage, Stage::Asked { .. });
         let Some(h) = self.all.iter_mut().find(asked) else { return false };
-        (h.entity, h.stage, h.tries) = (entity, Stage::There, 0);
+        h.is_there(entity, number);
         true
     }
 
@@ -340,8 +356,8 @@ impl Theirs {
     /// put back, and at most one copy is asked of the title, if it `may_make` one now.
     pub(crate) fn step(&mut self, w: &mut impl World, me: [f32; 3], now: Instant, may_make: bool) {
         let mut one_gone = false;
-        self.going.retain(|&(kind, entity)| {
-            if !w.live(kind, entity) {
+        self.going.retain(|&(kind, entity, number)| {
+            if !still_there(w, kind, entity, number) {
                 return false;
             }
             if one_gone || w.used(kind, entity) {
@@ -353,8 +369,8 @@ impl Theirs {
         });
         for h in self.all.iter_mut().filter(|h| h.entity != 0) {
             if let Some(from) = step_copy(h, w, me, now) {
-                if w.live(h.kind, h.entity) {
-                    self.going.push((h.kind, h.entity));
+                if still_there(w, h.kind, h.entity, h.number) {
+                    self.going.push((h.kind, h.entity, h.number));
                 }
                 (h.entity, h.elsewhere, h.used) = (0, None, None);
                 h.stage = Stage::Wanted { from, begun: None };
@@ -394,7 +410,9 @@ impl Theirs {
             if h.kind == ThingKind::Vehicle
                 && let Some(entity) = w.left_by(h.owner, &h.thing)
             {
-                (h.entity, h.stage) = (entity, Stage::There);
+                let tries = h.tries;
+                h.is_there(entity, w.number(entity));
+                h.tries = tries;
                 continue;
             }
             if waiting || !may_make || !w.room(h.kind, &h.thing) {
@@ -410,7 +428,7 @@ impl Theirs {
                     }
                 }
                 Make::Asked => h.stage = Stage::Asked { at: now },
-                Make::Made(entity) => (h.entity, h.stage, h.tries) = (entity, Stage::There, 0),
+                Make::Made(entity) => h.is_there(entity, w.number(entity)),
             }
             return;
         }
@@ -425,7 +443,7 @@ fn put_off(h: &mut Held, now: Instant) {
 
 /// One copy at an update. `Some`: it is not to be there any more, and when it may be made again.
 fn step_copy(h: &mut Held, w: &mut impl World, me: [f32; 3], now: Instant) -> Option<Instant> {
-    if !w.live(h.kind, h.entity) {
+    if !still_there(w, h.kind, h.entity, h.number) {
         return Some(now + LEFT_ALONE);
     }
     if w.used(h.kind, h.entity) {
@@ -523,6 +541,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         entities: HashMap<u64, ([f32; 3], [f32; 3])>,
+        /// The numbers of those that have another than their address's own.
+        numbers: HashMap<u64, u32>,
         used: Vec<u64>,
         wrecked: Vec<u64>,
         left: Option<u64>,
@@ -540,6 +560,9 @@ mod tests {
         }
         fn live(&self, _: ThingKind, entity: u64) -> bool {
             self.entities.contains_key(&entity)
+        }
+        fn number(&self, entity: u64) -> u32 {
+            self.numbers.get(&entity).copied().unwrap_or(entity as u32)
         }
         fn place(&self, entity: u64) -> Option<([f32; 3], [f32; 3])> {
             self.entities.get(&entity).copied()
@@ -592,7 +615,7 @@ mod tests {
             let h = t.all.iter().find(|h| h.uid == uid).expect("asked for");
             let entity = 0x1000 + u64::from(uid);
             w.entities.insert(entity, (h.thing.pos, h.thing.turn));
-            assert!(t.made(uid, entity));
+            assert!(t.made(uid, entity, w.number(entity)));
         }
     }
 
@@ -663,7 +686,7 @@ mod tests {
         t.step(&mut w, ME, now + ms(8_000), true);
         assert!(w.entities.is_empty() && t.is_empty());
         // One that arrives for a maker who left is nobody's.
-        assert!(!t.made(3, 0x9999));
+        assert!(!t.made(3, 0x9999, 1));
     }
 
     #[test]
@@ -771,6 +794,39 @@ mod tests {
         assert_eq!(w.asked, [2]);
         t.step(&mut w, ME, now + MODEL_WAIT + AGAIN + ms(10), true);
         assert_eq!(w.asked, [2, 1]);
+    }
+
+    /// The title emptied and filled its tables behind a black picture: something of the player's own world has the
+    /// address of a friend's.
+    #[test]
+    fn what_got_a_copys_address_is_not_moved_nor_taken_away() {
+        for kind in ThingKind::ALL {
+            let (mut t, mut w, now) = (Theirs::default(), Fake::default(), Instant::now());
+            t.hear(5, kind, &[car(1), car(2)], now);
+            for _ in 0..2 {
+                t.step(&mut w, ME, now, true);
+                finish(&mut t, &mut w);
+            }
+            // One the friend still has, and one that was to go when nobody was looking.
+            t.hear(5, kind, &[car(1)], now + ms(4_000));
+            let other = ([103.0, 90.0, 10.0], [45.0; 3]);
+            for entity in [0x1001, 0x1002] {
+                w.entities.insert(entity, other);
+                w.numbers.insert(entity, 77);
+            }
+            for i in 0..100 {
+                t.step(&mut w, ME, now + ms(4_000 + 33 * i), false);
+            }
+            assert!(w.put.is_empty() && w.walked.is_empty() && w.removed.is_empty(), "{kind:?}: {:?}", w.removed);
+            assert_eq!([w.entities[&0x1001], w.entities[&0x1002]], [other; 2]);
+            // The friend's own is made again, elsewhere, and goes with them.
+            t.hear(5, kind, &[car(1)], now + ms(8_000));
+            t.step(&mut w, ME, now + ms(8_000), true);
+            assert_eq!(w.asked, [1]);
+            t.clear();
+            t.step(&mut w, ME, now + ms(8_000), true);
+            assert!(w.removed.is_empty() && t.is_empty());
+        }
     }
 
     #[test]
