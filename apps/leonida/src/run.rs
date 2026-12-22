@@ -32,10 +32,7 @@ pub fn run(
     }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    let title = leonida_hle::runtime::Title::beside(title_dir);
     let settings = settings_path(&cfg, title_dir);
     // The trainer menu's favourites and positions, beside the settings.
     leonida_menu::shelf::open(&settings.with_file_name("trainer.txt"));
@@ -343,11 +340,9 @@ pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<
 
 /// The title's settings file: `settings.ini` in the data folder's folder of
 /// the title's id, from the package's `MicrosoftGame.config` in `title_dir`
-/// (id 0 without one).
+/// (the title's own id without one).
 pub(crate) fn settings_path(cfg: &leonida_core::Config, title_dir: &Path) -> std::path::PathBuf {
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    let title = leonida_hle::runtime::Title::beside(title_dir);
     cfg.data_dir
         .join(format!("{:08X}", title.id))
         .join("settings.ini")
@@ -1110,8 +1105,7 @@ fn only_a_frame_generation_path_chosen_in_the_menu_is_named() {
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = leonida_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    let title = leonida_hle::runtime::Title::beside(title_dir);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| leonida_hle::settings::menu_value(&settings, key);

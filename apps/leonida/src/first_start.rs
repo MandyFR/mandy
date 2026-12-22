@@ -1272,14 +1272,14 @@ mod tests {
     }
 
     /// A folder for the sides ([`side`]): the cache, the data with a choice of the settings menu (no title manifest:
-    /// the title's id is 0), the game's folder, and an empty replacement shaders' folder (`leonida.exe` has one).
+    /// the title's own id stands in), the game's folder, and an empty replacement shaders' folder (`leonida.exe` has one).
     fn sides_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("leonida-identity-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["cache", "data\\00000000", "game d\u{e9}", "shader-replace"] {
+        for dir in ["cache", "data\\7952987A", "game d\u{e9}", "shader-replace"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        std::fs::write(root.join("data").join("00000000").join("menu_style.ini"), "panel_color=petrol\n").unwrap();
+        std::fs::write(root.join("data").join("7952987A").join("menu_style.ini"), "panel_color=petrol\n").unwrap();
         // The game the first start is given: not `LEONIDA_GAME_DIR`'s, with an id and a pipelines folder of its own.
         std::fs::create_dir_all(root.join("title")).unwrap();
         std::fs::create_dir_all(root.join("data").join("1234ABCD")).unwrap();
