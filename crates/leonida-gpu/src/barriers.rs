@@ -623,8 +623,12 @@ impl Global {
     ///
     /// A COMMON barrier never absorbs an entry that names INDIRECT_ARGUMENT or
     /// INDEX_BUFFER: those are the accesses a stricter AMD or Intel driver could
-    /// treat differently from a COMMON barrier, so such an entry is kept.
+    /// treat differently from a COMMON barrier, so such an entry is kept. Half
+    /// of a split barrier is kept too: the other half comes in another call.
     fn subsumes(self, other: Global) -> bool {
+        if other.is_split() {
+            return false;
+        }
         let strict = ACCESS_INDIRECT_ARGUMENT | ACCESS_INDEX_BUFFER;
         if other.access.iter().any(|&a| a & strict != 0) && self.access.contains(&ACCESS_COMMON) {
             return false;
@@ -635,6 +639,11 @@ impl Global {
             && sync_covers(self.sync[1], other.sync[1])
             && access_covers(self.access[0], other.access[0])
             && access_covers(self.access[1], other.access[1])
+    }
+
+    /// Whether it is one half of a barrier in two (`D3D12_BARRIER_SYNC_SPLIT`).
+    fn is_split(self) -> bool {
+        self.sync.contains(&SYNC_SPLIT)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -952,8 +961,10 @@ impl Read {
             return;
         }
         if self.kept.contains(&FULL) {
-            self.kept.clear();
-            self.kept.push(FULL);
+            // (With the halves of split barriers, whose other half is in
+            // another call: alone there, it would be no barrier.)
+            self.kept.retain(|g| g.is_split());
+            self.kept.insert(0, FULL);
             return;
         }
         let mut write = 0usize;
@@ -2521,6 +2532,25 @@ mod tests {
         assert!(is_far_windows("pixel", "a09dcf112c9345a7") && is_far_windows("pixel", "A09DCF112C9345A7"));
         for (stage, hash) in [("vertex", "a09dcf112c9345a7"), ("compute", "a09dcf112c9345a7"), ("pixel", "a09dcf112c9345a6"), ("pixel", "")] {
             assert!(!is_far_windows(stage, hash), "{stage} {hash}");
+        }
+    }
+
+    #[test]
+    fn half_of_a_split_barrier_is_never_dropped() {
+        let whole = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] };
+        let begun = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let ended = Global { sync: [SYNC_SPLIT, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        assert!(FULL.subsumes(whole) && !FULL.subsumes(begun) && !FULL.subsumes(ended));
+        for (group, left) in [
+            (vec![whole, FULL, begun, whole], vec![FULL, begun]),
+            (vec![ended, FULL], vec![FULL, ended]),
+            (vec![whole, FULL, whole], vec![FULL]),
+            (vec![whole, whole, ended], vec![whole, ended]),
+        ] {
+            let mut read = Read::default();
+            group.into_iter().for_each(|g| read.kept.push(g));
+            read.coalesce_globals();
+            assert_eq!(read.kept[..], left[..]);
         }
     }
 
