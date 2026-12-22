@@ -23,7 +23,8 @@
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //!   `menu <menu id> [value]` gives any item of the menu a value as its keys would, `check` logs the items that
 //!   cannot be done. `online <host|host:<port>|join:<code or address>|leave|status>` hosts, joins or leaves a
-//!   session as F1's Online tab would (with its name), and logs the session in one line.
+//!   session as F1's Online tab would (with its name), and logs the session in one line; `online share` logs what the
+//!   players made appear, and `online share:see:<0|1>` hides or shows the others'.
 //! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -755,6 +756,28 @@ struct SpawnedPlaces {
     reference_of: usize,
 }
 
+/// The id the title's spawn keeps and the vehicle that has it, 0 when there is none.
+///
+/// # Safety
+/// On the title's thread, from the deferred call, in the world.
+unsafe fn spawned_entity(at: SpawnedPlaces) -> (u32, usize) {
+    let id = read_u32(at.id).unwrap_or(NO_SPAWNED);
+    // 0 can be a vehicle's id (the first of the pool): it is checked below.
+    if id & NO_SPAWNED == NO_SPAWNED {
+        return (id, 0);
+    }
+    let entity_of: unsafe extern "win64" fn(u32) -> usize =
+        // SAFETY: the function the title's spawn calls with this id, taken from its code.
+        unsafe { std::mem::transmute(at.entity_of) };
+    // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
+    let entity = unsafe { entity_of(id) };
+    // The entity must be the one with this id, or it is not what a reference is made of.
+    match entity.checked_add(places::ENTITY_ID_AT) {
+        Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => (id, entity),
+        _ => (id, 0),
+    }
+}
+
 /// The spawned vehicle as a script sees it: the id it was read for and its reference, while the title has it.
 /// `pending`: spawns a script asked that the title's thread has not taken yet; while there are any, the vehicle
 /// before them is not given any more. Each one taken counts down, done or not; one asked again (nothing made the
@@ -1068,7 +1091,11 @@ fn run_command(command: Command) {
         // Without the code or address asked for: the session's own line says what F1 shows of it.
         Command::Online(what) => {
             let kind = what.split(':').next().unwrap_or_default();
-            return log(&format!("online {kind}: {:?}", leonida_hle::settings::online_asked(&what)));
+            let said = match kind {
+                "share" => leonida_hle::online::share::asked(&what),
+                _ => leonida_hle::settings::online_asked(&what),
+            };
+            return log(&format!("online {kind}: {said:?}"));
         }
     };
     log(&format!("asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
@@ -2093,22 +2120,8 @@ impl Game {
             return;
         }
         let Some(at) = self.spawned_places_once() else { return };
-        let id = read_u32(at.id).unwrap_or(0x1FFFF);
-        let entity_of: unsafe extern "win64" fn(u32) -> usize =
-            // SAFETY: the function the title's spawn calls with this id, taken from its code.
-            unsafe { std::mem::transmute(at.entity_of) };
-        // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
-        // 0x1FFFF is the spawn's "none"; 0 can be a vehicle's id (the first of the pool), it is checked below.
-        let entity = if id & 0x1FFFF == 0x1FFFF {
-            0
-        } else {
-            unsafe { entity_of(id) }
-        };
-        // The entity must be the one with this id, or it is not what the reference is made of.
-        let entity = match entity.checked_add(places::ENTITY_ID_AT) {
-            Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => entity,
-            _ => 0,
-        };
+        // SAFETY: forwarded from this function's contract.
+        let (id, entity) = unsafe { spawned_entity(at) };
         let known = {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
             spawned.id == id && spawned.reference.is_some()
@@ -2336,6 +2349,11 @@ impl Game {
         if called == 0
             || !spawn_settling(called, frame, self.spawned_places_once().and_then(|at| read_u32(at.id)))
         {
+            if leonida_hle::online::share::on() {
+                // SAFETY: forwarded from this function's contract.
+                let made = self.spawned_places_once().map_or(0, |at| unsafe { spawned_entity(at) }.1);
+                leonida_hle::online::share::own_vehicle(made);
+            }
             leonida_hle::online::step();
             // SAFETY: forwarded from this function's contract.
             unsafe { peds::coop_step(self, frame) };

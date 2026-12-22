@@ -18,6 +18,8 @@ use crate::coop::{
     WS_PED_FLAG_DEAD, WorldEnvSyncCmd, WorldNpcCombatStateCmd,
 };
 use crate::hook::MainThreadCmd;
+use crate::share::SharedCmd;
+use menyoo_mp_proto::{ShareMsg, Thing, ThingKind};
 
 static ON: AtomicBool = AtomicBool::new(false);
 
@@ -87,15 +89,26 @@ pub(crate) fn keep(actions: &mut CoopTickActions) {
     }
     let mode = mode();
     *actions = allowed(std::mem::take(actions), mode);
+    let shared = std::mem::take(&mut actions.shared);
+    if !shared.is_empty() {
+        let players: Vec<_> = actions.peers.iter().filter(|p| p.has_valid_pose).map(place_of).collect();
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        actions.shared = made.hold(shared, &players, Instant::now());
+    }
     let mut bounds = BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
     if mode == Mode::StoryGuest {
         let host = actions.peers.iter().find(|p| p.is_host && p.has_valid_pose);
-        let host = host.map(|p| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos });
+        let host = host.map(|p| place_of(p).1);
         bounds.hold(actions, host, crate::coop::is_story_mission_active(), Instant::now());
     } else if bounds.used {
         // (A black picture is left to `hook::leonida_tick`, which gives it back at the end.)
         *bounds = Bounds { black: bounds.black, ..Bounds::NEW };
     }
+}
+
+/// A player, and where they are.
+fn place_of(p: &RemotePeerRenderState) -> (u32, [f32; 3]) {
+    (p.peer_id, if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos })
 }
 
 /// Whether the host's black picture was on this player's screen when the story ended: told once.
@@ -126,6 +139,9 @@ const MAX_TOASTS: usize = 8;
 ///
 /// Beside these, the engine stops the guest's **own mission** (its checkpoint is lost), keeps new
 /// ones from starting and puts the guest's own partner out of the way until the session ends.
+///
+/// `shared` is what the players make appear (`share.rs`), each their own things only and as many,
+/// as near and as often as [`Made`] says.
 ///
 /// Left out in every mode, and why:
 /// - `summon_pos`, `sync_wanted_level`, `party_*`, `chaos_stop`: pulls the player about, gives
@@ -198,6 +214,7 @@ fn allowed(from: CoopTickActions, mode: Mode) -> CoopTickActions {
             snow_active: false,
             ..e
         }),
+        shared: from.shared,
         ..own
     };
     if !guest {
@@ -359,6 +376,125 @@ impl Bounds {
             (self.black, self.rest) = (None, Some(now + BLACK_REST));
             fades.push(ScreenFadeCmd { fade_in: true, duration_ms: 400, hold_faded: false });
         }
+    }
+}
+
+/// The most things of a kind one player may have in this game, and all of them together. The F4 menu
+/// makes one vehicle at a time.
+const fn most(kind: ThingKind) -> (usize, usize) {
+    match kind {
+        ThingKind::Vehicle => (3, 12),
+        ThingKind::Object => (20, 80),
+        ThingKind::Person => (10, 30),
+        ThingKind::Weapon => (6, 24),
+    }
+}
+
+/// How far from the player who makes it a thing may be, in metres.
+const MADE_NEAR_M: f32 = 150.0;
+/// A thing its maker went away from may still roll or fall: this fast, in metres a second, and this
+/// far at once.
+const ROLLS_M_S: f32 = 60.0;
+const ROLLS_M: f32 = 5.0;
+/// New things of one player: so many at once, then one more each so many seconds.
+const NEW_AT_ONCE: f32 = 8.0;
+const NEW_EVERY_S: f32 = 1.5;
+
+/// A thing another player has here.
+#[derive(Clone, Copy, Debug)]
+struct Known {
+    owner: u32,
+    kind: ThingKind,
+    id: u16,
+    model: u64,
+    pos: [f32; 3],
+    at: Instant,
+}
+
+/// What the other players' things in this game are held to, whatever their packets say.
+struct Made {
+    known: Vec<Known>,
+    /// What each player may make now, and since when that counts.
+    new: Vec<(u32, f32, Instant)>,
+}
+
+static MADE: Mutex<Made> = Mutex::new(Made { known: Vec::new(), new: Vec::new() });
+
+impl Made {
+    /// Of what `players` say, by where they are: their own things, no more of them than [`most`],
+    /// made near them and not all at once. One that is said to be where it cannot be stays where it
+    /// was.
+    fn hold(&mut self, said: Vec<SharedCmd>, players: &[(u32, [f32; 3])], now: Instant) -> Vec<SharedCmd> {
+        self.known.retain(|k| players.iter().any(|p| p.0 == k.owner));
+        self.new.retain(|n| players.iter().any(|p| p.0 == n.0));
+        said.into_iter()
+            .filter_map(|cmd| {
+                let maker = players.iter().find(|p| p.0 == cmd.peer_id)?;
+                let msg = match cmd.msg {
+                    ShareMsg::Things { kind, things } => {
+                        ShareMsg::Things { kind, things: self.things(*maker, kind, things, now) }
+                    }
+                    // Nothing of these is known to this version.
+                    ShareMsg::Offer { .. }
+                    | ShareMsg::Answer { .. }
+                    | ShareMsg::Take { .. }
+                    | ShareMsg::Taken { .. } => return None,
+                };
+                Some(SharedCmd { msg, ..cmd })
+            })
+            .collect()
+    }
+
+    fn things(
+        &mut self,
+        (owner, place): (u32, [f32; 3]),
+        kind: ThingKind,
+        said: Vec<Thing>,
+        now: Instant,
+    ) -> Vec<Thing> {
+        let (own, all) = most(kind);
+        let of = |k: &Known| (k.owner, k.kind) == (owner, kind);
+        let others = self.known.iter().filter(|k| k.kind == kind && !of(k)).count();
+        let room = own.min(all.saturating_sub(others));
+        let mut kept: Vec<Known> = Vec::new();
+        let mut out = Vec::new();
+        for mut t in said {
+            let named = t.model != 0 || kind == ThingKind::Weapon;
+            if out.len() >= room || !named || kept.iter().any(|k| k.id == t.id) {
+                continue;
+            }
+            let was = self.known.iter().find(|k| of(k) && (k.id, k.model) == (t.id, t.model)).copied();
+            let near = within(place, t.pos, MADE_NEAR_M);
+            match was {
+                Some(was) if !near => {
+                    let since = now.saturating_duration_since(was.at).as_secs_f32().min(2.0);
+                    if !within(was.pos, t.pos, ROLLS_M + ROLLS_M_S * since) {
+                        (t.pos, t.vel) = (was.pos, [0.0; 3]);
+                    }
+                }
+                None if !near || !self.may_make(owner, now) => continue,
+                _ => {}
+            }
+            kept.push(Known { owner, kind, id: t.id, model: t.model, pos: t.pos, at: now });
+            out.push(t);
+        }
+        self.known.retain(|k| !of(k));
+        self.known.extend(kept);
+        out
+    }
+
+    /// Counts one new thing of `owner`'s; false when they made too many lately.
+    fn may_make(&mut self, owner: u32, now: Instant) -> bool {
+        let i = self.new.iter().position(|n| n.0 == owner).unwrap_or_else(|| {
+            self.new.push((owner, NEW_AT_ONCE, now));
+            self.new.len() - 1
+        });
+        let (_, left, at) = &mut self.new[i];
+        let gained = now.saturating_duration_since(*at).as_secs_f32() / NEW_EVERY_S;
+        (*left, *at) = ((*left + gained).min(NEW_AT_ONCE), now);
+        let may = *left >= 1.0;
+        *left -= if may { 1.0 } else { 0.0 };
+        may
     }
 }
 
@@ -541,7 +677,12 @@ mod tests {
                 rain_level: 0.5,
             }),
             seated_mission_occupants: Some(vec![]),
+            shared: vec![things(7, ThingKind::Vehicle, vec![Thing { model: 1, pos: at, ..Thing::default() }])],
         }
+    }
+
+    fn things(peer_id: u32, kind: ThingKind, things: Vec<Thing>) -> SharedCmd {
+        SharedCmd { peer_id, msg: ShareMsg::Things { kind, things } }
     }
 
     /// What is left of [`hostile`] in `mode`: looked at field by field, each named again, so that
@@ -591,6 +732,7 @@ mod tests {
             script_cam_fallback,
             world_env_sync,
             seated_mission_occupants,
+            shared,
         } = allowed(hostile(), mode);
 
         // In no mode: money, stars, effects, props, being pulled or put somewhere, the camera, a
@@ -628,6 +770,7 @@ mod tests {
         assert_eq!((incoming_veh_damage.len(), incoming_veh_ownership.len()), (there, there));
         assert_eq!(auto_teleport_pos.is_some(), there == 1);
         assert_eq!(toasts.len(), MAX_TOASTS * there);
+        assert_eq!(shared.len(), there);
         let kinds: Vec<_> = events.into_iter().map(|e| e.kind).collect();
         let traffic: Vec<_> = world_sync_entities.iter().flatten().map(|e| e.net_id).collect();
         if mode == Mode::Door {
@@ -717,6 +860,84 @@ mod tests {
         assert_eq!(left(Some(HOST), true), (1, 1, 1, 2, 2));
         assert_eq!(left(Some(HOST), false), (0, 0, 0, 1, 1), "no mission: only taking away");
         assert_eq!(left(None, true), (0, 0, 0, 1, 2), "the host is nowhere");
+    }
+
+    #[test]
+    fn a_player_makes_things_near_them_few_and_not_all_at_once() {
+        const MAKER: [f32; 3] = [500.0, 500.0, 20.0];
+        let there = [(7, MAKER), (8, MAKER)];
+        let start = Instant::now();
+        let thing = |id: u16, x: f32| Thing { id, model: 1, pos: [500.0 + x, 500.0, 20.0], ..Thing::default() };
+        let new = || Made { known: Vec::new(), new: Vec::new() };
+        let ids = |out: &[SharedCmd]| match out {
+            [] => None,
+            [SharedCmd { msg: ShareMsg::Things { things, .. }, .. }] => {
+                Some(things.iter().map(|t| t.id).collect::<Vec<_>>())
+            }
+            other => panic!("{other:?}"),
+        };
+        let vehicle = ThingKind::Vehicle;
+        // Someone who is not in the session, or not seen yet, has nothing.
+        assert_eq!(ids(&new().hold(vec![things(9, vehicle, vec![thing(1, 0.0)])], &there, start)), None);
+        // Too many, too far, no model, the same number twice.
+        let mut m = new();
+        let no_model = Thing { model: 0, ..thing(3, 0.0) };
+        let nowhere = Thing { pos: [f32::NAN; 3], ..thing(9, 0.0) };
+        let said = vec![
+            thing(1, 0.0),
+            thing(1, 5.0),
+            thing(2, 9_000.0),
+            no_model,
+            nowhere,
+            thing(4, 1.0),
+            thing(5, 2.0),
+            thing(6, 3.0),
+        ];
+        assert_eq!(ids(&m.hold(vec![things(7, vehicle, said)], &there, start)), Some(vec![1, 4, 5]));
+        // Said again they stay; an empty list always passes: it takes them away.
+        let again = |m: &mut Made, at| ids(&m.hold(vec![things(7, vehicle, vec![thing(1, 0.0)])], &there, at));
+        assert_eq!(again(&mut m, start), Some(vec![1]));
+        assert_eq!(ids(&m.hold(vec![things(7, vehicle, vec![])], &there, start)), Some(vec![]));
+        // One after the other without an end: a few, then one each while.
+        let mut m = new();
+        let made = (1..=100u16)
+            .filter(|i| {
+                let list = vec![things(7, vehicle, vec![thing(*i, 0.0)])];
+                ids(&m.hold(list, &there, start + Duration::from_millis(u64::from(*i) * 30))) == Some(vec![*i])
+            })
+            .count();
+        assert!((9..=10).contains(&made), "{made} in three seconds");
+        // Everybody's together.
+        let mut m = new();
+        let crowd: Vec<(u32, [f32; 3])> = (1..=9).map(|id| (id, MAKER)).collect();
+        for (id, _) in &crowd {
+            let three = (1..=3).map(|i| thing(i, 0.0)).collect();
+            m.hold(vec![things(*id, vehicle, three)], &crowd, start);
+        }
+        assert_eq!(m.known.len(), most(vehicle).1);
+        // The players who left leave room.
+        m.hold(vec![things(9, vehicle, vec![thing(1, 0.0)])], &crowd[8..], start);
+        assert_eq!(m.known.len(), 1);
+    }
+
+    #[test]
+    fn a_thing_stays_where_it_was_when_its_maker_puts_it_where_it_cannot_be() {
+        let start = Instant::now();
+        let at = |m: &mut Made, place: [f32; 3], x: f32, now| {
+            let thing = Thing { model: 1, pos: [x, 0.0, 0.0], vel: [9.0; 3], ..Thing::default() };
+            let out = m.hold(vec![things(7, ThingKind::Vehicle, vec![thing])], &[(7, place)], now);
+            match &out[0].msg {
+                ShareMsg::Things { things, .. } => things.first().map(|t| t.pos[0]),
+                _ => None,
+            }
+        };
+        let mut m = Made { known: Vec::new(), new: Vec::new() };
+        assert_eq!(at(&mut m, [0.0; 3], 10.0, start), Some(10.0));
+        // Its maker is far away now: it may roll on, not jump to another player.
+        let away = [5_000.0, 0.0, 0.0];
+        assert_eq!(at(&mut m, away, 12.0, start + seconds(1)), Some(12.0));
+        assert_eq!(at(&mut m, away, 4_000.0, start + seconds(2)), Some(12.0));
+        assert_eq!(at(&mut m, away, 5_010.0, start + seconds(3)), Some(5_010.0), "beside its maker again");
     }
 
     #[test]

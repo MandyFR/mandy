@@ -1033,6 +1033,8 @@ pub struct CoopTickActions {
     pub script_cam_fallback: Option<ScriptCamFallbackCmd>,
     pub world_env_sync: Option<WorldEnvSyncCmd>,
     pub seated_mission_occupants: Option<Vec<WorldSyncSeatedOccupant>>,
+    /// Leonida: what the others make appear (`share.rs`).
+    pub shared: Vec<crate::share::SharedCmd>,
 }
 
 /// Alias preserving compatibility with `CoopFrameActions` references.
@@ -1084,6 +1086,7 @@ impl Default for CoopTickActions {
             script_cam_fallback: None,
             world_env_sync: None,
             seated_mission_occupants: None,
+            shared: Vec::new(),
         }
     }
 }
@@ -20268,6 +20271,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     }
                 }
             }
+            MycpPacket::Share(share) => {
+                leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
+            }
             MycpPacket::Chat(chat) => {
                 let is_server_system_chat = chat.sender_peer_id == 0
                     && (chat.flags & CHAT_FLAG_SYSTEM) != 0
@@ -22281,6 +22287,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 include!("../leonida_rx.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");
+include!("../leonida_share_net.rs");
 
 #[cfg(test)]
 mod tests {

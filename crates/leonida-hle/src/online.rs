@@ -745,6 +745,44 @@ pub fn copy(text: &str) -> bool {
     coop::copy_text_to_clipboard(text)
 }
 
+/// What the players make appear with the F4 menu, for the others to see (`leonida_coop::share`).
+pub mod share {
+    use super::attached;
+    use leonida_coop::{coop, hook, share};
+
+    /// Whether a session is on, so that what this player makes appear is to be told. Lock-free.
+    pub fn on() -> bool {
+        attached() && coop::is_active()
+    }
+
+    /// The vehicle the title keeps as its spawn's last one, 0 for none; on the title's thread, before
+    /// [`super::step`].
+    pub fn own_vehicle(entity: usize) {
+        hook::leonida_own_vehicle(entity as u64);
+    }
+
+    /// Whether this player sees what the others make appear.
+    pub fn sees() -> bool {
+        share::sees()
+    }
+
+    /// Takes effect at once, in a session too: turned off, what is there of the others' goes.
+    pub fn set_sees(on: bool) {
+        share::set_sees(on);
+    }
+
+    /// For tests, `share` and what follows it: nothing (what is shared, in one line: how many things the others said,
+    /// how many of them are here, how many wait to go, how many this player says) or `:see:<0 or 1>`.
+    pub fn asked(what: &str) -> Result<String, String> {
+        match what.split(':').collect::<Vec<_>>()[..] {
+            ["share"] => {}
+            ["share", "see", n @ ("0" | "1")] => set_sees(n == "1"),
+            _ => return Err(format!("{what}: not share or share:see:<0 or 1>")),
+        }
+        Ok(hook::leonida_share_line())
+    }
+}
+
 /// The session's characters (the other players', the passers-by) are made one per update by the application, with
 /// the title's own asynchronous creation, from the queue the engine fills (`leonida_coop::creation`). The
 /// application asks for the next one here at each update of the title, after the session's step, and tells how it went.
@@ -840,6 +878,9 @@ mod tests {
         assert!(!hosting() && !shooting() && !untouched() && !racing() && !accept_story());
         assert!(mode().is_none() && story_offered().is_none());
         assert!(!coop::friendly_fire_enabled() && !coop::passive_mode_enabled());
+        assert!(!share::on() && share::sees(), "alone nothing is shared");
+        assert_eq!(share::asked("share").as_deref(), Ok("others: 0 said, 0 here, 0 to go; own: 0"));
+        assert!(share::asked("share:see:2").is_err() && share::asked("share:give").is_err());
         assert!(hook::leonida_race_said().is_none() && !wants_step());
     }
 

@@ -31567,6 +31567,7 @@ fn despawn_coop_entities(
     active_peer_peds: &[u64],
 ) {
     purge_coop_entity_pointer_caches(ptrs);
+    crate::share::taken_away(ptrs);
     if ptrs.is_empty()
         || (rvas.fn_delete_vehicle_helper == 0
             && rvas.fn_destroy_entity == 0
@@ -42600,6 +42601,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
+    take_shared(std::mem::take(&mut actions.shared));
     let tick_dt_s = clamp_coop_tick_dt_s(actions.tick_dt_s);
     // `v4.3.1` (`#1862` / `#1863` Bug #1): Suspend Co-Op entity/vehicle spawning, model streaming
     // pins, hot-upgrades, world-sync spawns, and `StoryPartnerBridge` writes during cross-chapter
@@ -43031,6 +43033,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // `v4.2.6` (`1581658675221897272`): Purge recycled `CVehicle*` addresses from pointer
             // caches immediately on spawn so fresh cars NEVER skip alpha/visibility init!
             purge_coop_entity_pointer_caches(&[veh_ptr]);
+            // Leonida: a copy of what another player made appear (`leonida_share.rs`).
+            if is_copy_key(pid) {
+                release_coop_veh_pin_for_peer(base, rvas, pid);
+                if !copy_made(base, rvas, pid, veh_ptr) {
+                    actions.despawn_entities.push(veh_ptr);
+                }
+                continue;
+            }
             if coop_is_world_sync_spawn_key(pid) {
                 let net_id = coop_spawn_key_id32(pid);
                 let mut bound = false;
@@ -57407,6 +57417,7 @@ fn invalidate_lock_cash_snapshot() {
 
 include!("../leonida_tick.rs");
 include!("../leonida_updates.rs");
+include!("../leonida_share.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");

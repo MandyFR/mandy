@@ -34,6 +34,7 @@ fn packet_speaker(packet: &MycpPacket) -> Option<u32> {
         MycpPacket::StorySync(p) => Some(p.peer_id),
         MycpPacket::PartySync(p) => Some(p.peer_id),
         MycpPacket::Chat(p) => Some(p.sender_peer_id),
+        MycpPacket::Share(p) => Some(p.peer_id),
         MycpPacket::KillNotice(_) => None,
     }
 }
@@ -308,6 +309,8 @@ enum RxClass {
     Blast,
     /// Shots and hits: an automatic weapon's rate, for a carful of players.
     Shot,
+    /// What a player makes appear: four lists, ten times a second at most, and what is asked.
+    Share,
     /// Everything else.
     Any,
 }
@@ -316,6 +319,7 @@ impl RxClass {
     fn of(packet: &MycpPacket) -> Self {
         match packet {
             MycpPacket::Chat(_) | MycpPacket::KillNotice(_) => Self::Talk,
+            MycpPacket::Share(_) => Self::Share,
             MycpPacket::Event(e) => match e.kind {
                 CoopEventKind::QuickChat { .. }
                 | CoopEventKind::TeleportInvite { .. }
@@ -338,6 +342,7 @@ impl RxClass {
             // Four a second: the engine sends each twice, in case one is lost.
             Self::Blast => 8,
             Self::Shot => 160,
+            Self::Share => 50,
             Self::Any => 600,
         }
     }
