@@ -2081,17 +2081,9 @@ fn previews_of_the_speedometer() {
             // Two alike are never painted twice in the game (`publish`), and nothing is kept between them here.
             let alike = if cmds == next { " (alike: the whole of it)" } else { "" };
             println!("{style} {name}: {} commands, {ms:.2} ms{alike}", cmds.len());
-            let l = painter.paint(&cmds, 2.0).unwrap().layers;
             // Straight colours with their opacity, to lay over any picture.
-            let mut out = Vec::new();
-            for row in l.pixels.chunks_exact(l.width as usize * 8) {
-                for p in row[..l.width as usize * 4].chunks_exact(4) {
-                    let a = u32::from(p[3]).max(1);
-                    out.extend(p[..3].iter().map(|&v| (u32::from(v) * 255 / a).min(255) as u8));
-                    out.push(p[3]);
-                }
-            }
-            let png = leonida_menu::png::encode(l.width, l.height, 4, l.width as usize * 4, &out);
+            let p = painter.paint(&cmds, 2.0).unwrap();
+            let png = leonida_menu::png::encode(p.width, p.height, 4, p.width as usize * 4, p.pixels.as_flattened());
             std::fs::write(folder.join(format!("{style:02}-{name}.png")), png).unwrap();
         }
     }

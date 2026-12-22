@@ -10,12 +10,12 @@
 //! draws; the list is painted by the mod's own thread when it changes.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::app::{Frame, height, system_fonts};
+use crate::app::{height, system_fonts};
 use crate::font::{Atlas, Face, FontSource};
 use crate::knobs;
-use crate::paint::{Canvas, Colour, Layers};
+use crate::paint::{Canvas, Colour};
 use crate::style::Type;
 use crate::vector::{Mask, Shape};
 
@@ -139,12 +139,81 @@ pub struct Painter {
     kept: Option<(usize, Vec<u8>, u64)>,
     /// The real picture's width and height: nothing is painted past them.
     within: (i32, i32),
+    /// [`Painted::squeeze`] of what it paints.
+    squeeze: (u32, u32),
 }
 
-/// A painted list: its top-left corner on the picture and its pixels.
+/// A painted list: its top-left corner on the picture, its size, and its pixels as the renderer lays them over the
+/// frame (RGBA, straight colours, rows from the top).
 pub struct Painted {
     pub origin: (i32, i32),
-    pub layers: Layers,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<Vec<[u8; 4]>>,
+    /// How much narrower and lower than asked they are, in 4096ths ([`set_squeeze`]).
+    pub squeeze: (u32, u32),
+}
+
+/// Shown as painted.
+const WHOLE: (u32, u32) = (4096, 4096);
+
+/// The `w` by `h` pixels of `from` made `by.0` as wide and `by.1` as high, each the mean of what it covers; `None` when
+/// that is the size they have.
+pub fn squeezed(from: &[[u8; 4]], (w, h): (u32, u32), by: (f32, f32)) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    let (w, h) = (w as usize, h as usize);
+    let nw = ((w as f32 * by.0).round() as usize).clamp(1, w.max(1));
+    let nh = ((h as f32 * by.1).round() as usize).clamp(1, h.max(1));
+    if nw == w && nh == h {
+        return None;
+    }
+    // Each of `to` taking the mean of the `from` it covers, along one axis.
+    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+        let step = from as f32 / to as f32;
+        (0..to)
+            .map(|i| {
+                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                (a.floor() as usize..(b.ceil() as usize).min(from))
+                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
+                    .filter(|&(_, wt)| wt > 0.0)
+                    .map(|(j, wt)| (j, wt / step))
+                    .collect()
+            })
+            .collect()
+    }
+    // Down first, whole rows at a time, then across.
+    let (across, down) = (weights(w, nw), weights(h, nh));
+    let mut line = vec![[0f32; 4]; w];
+    let mut pixels = Vec::with_capacity(nw * nh);
+    for taps in &down {
+        line.fill([0.0; 4]);
+        for &(j, wt) in taps {
+            for (sum, v) in line.as_flattened_mut().iter_mut().zip(from[j * w..][..w].as_flattened()) {
+                *sum += f32::from(*v) * wt;
+            }
+        }
+        pixels.extend(across.iter().map(|taps| {
+            let mut sum = [0.5f32; 4];
+            for &(j, wt) in taps {
+                (0..4).for_each(|n| sum[n] += line[j][n] * wt);
+            }
+            sum.map(|v| v as u8)
+        }));
+    }
+    Some((nw as u32, nh as u32, pixels))
+}
+
+/// Premultiplied pixels as straight ones, rounded down.
+fn straight(px: &[[u8; 4]]) -> Vec<[u8; 4]> {
+    // `v * 255 / a` as a multiplication, exact for all there is of either (a test tries them).
+    static OVER: OnceLock<[u32; 256]> = OnceLock::new();
+    let over = OVER.get_or_init(|| std::array::from_fn(|a| if a == 0 { 0 } else { (255 << 16) / a as u32 + 1 }));
+    px.iter()
+        .map(|p| {
+            let by = over[usize::from(p[3])];
+            let un = |v: u8| (u32::from(v) * by >> 16).min(255) as u8;
+            [un(p[0]), un(p[1]), un(p[2]), p[3]]
+        })
+        .collect()
 }
 
 impl Painter {
@@ -156,6 +225,7 @@ impl Painter {
             place: None,
             kept: None,
             within: (MAX_W, MAX_H),
+            squeeze: WHOLE,
         }
     }
 
@@ -234,15 +304,11 @@ impl Painter {
         } else {
             0
         };
-        let mut canvas = Canvas::new(w, h);
-        let (start, spent) = match &self.kept {
-            Some((n, px, spent)) if *n <= same => {
-                canvas.px.copy_from_slice(px);
-                (*n, *spent)
-            }
+        let (mut canvas, start, spent) = match &self.kept {
+            Some((n, px, spent)) if *n <= same => (Canvas { w: w as i32, h: h as i32, px: px.clone() }, *n, *spent),
             _ => {
                 self.kept = None;
-                (0, 0)
+                (Canvas::new(w, h), 0, 0)
             }
         };
         self.mask.spent = spent;
@@ -264,41 +330,31 @@ impl Painter {
             }
         }
         (self.last, self.place) = (cmds.to_vec(), place);
-        // Two layers side by side (the renderer's quad reads the second
-        // inside a highlight band; there is none here): both the same.
-        let row = (w * 4) as usize;
-        let mut pixels = Vec::with_capacity(2 * canvas.px.len());
-        for line in canvas.px.chunks_exact(row) {
-            pixels.extend_from_slice(line);
-            pixels.extend_from_slice(line);
-        }
-        Some(Painted {
-            origin: (x0, y0),
-            layers: Layers {
-                width: w,
-                height: h,
-                pixels,
-                scale,
-                ..Layers::default()
-            },
-        })
+        // (Made narrower with their opacity in them: a clear pixel darkens no edge.)
+        let px = canvas.px.as_chunks().0;
+        let by = (self.squeeze.0 as f32 / 4096.0, self.squeeze.1 as f32 / 4096.0);
+        let (width, height, pixels) = match squeezed(px, (w, h), by) {
+            Some((w, h, px)) => (w, h, straight(&px)),
+            None => (w, h, straight(px)),
+        };
+        Some(Painted { origin: (x0, y0), width, height, pixels: Arc::new(pixels), squeeze: self.squeeze })
     }
 }
 
 /// The newest picture of the overlay and its number.
 struct Current {
     version: u64,
-    painted: Option<(Arc<Layers>, (i32, i32))>,
-    /// What it was painted from: an unchanged list is not painted again.
-    from: Option<(Vec<Cmd>, (u32, u32))>,
+    painted: Option<Arc<Painted>>,
 }
 
 static CURRENT: Mutex<Current> = Mutex::new(Current {
     version: 0,
     painted: None,
-    from: None,
 });
 static PAINTER: Mutex<Option<Painter>> = Mutex::new(None);
+/// The list the newest picture was painted from, and for which size: an unchanged one is not painted again. No present
+/// takes it: lists are compared, copied and dropped with [`CURRENT`] free.
+static FROM: Mutex<Option<(Vec<Cmd>, (u32, u32, u32))>> = Mutex::new(None);
 
 /// What the mods drew last ([`publish`]) and the renderer's own notice
 /// ([`notice`]), laid over them: the overlay shows both.
@@ -314,12 +370,22 @@ static LISTS: Mutex<Lists> = Mutex::new(Lists {
 
 /// The width of the picture presented (0: not told yet).
 static WIDTH: AtomicU32 = AtomicU32::new(0);
+/// [`set_squeeze`]'s two, across in the high half.
+static SQUEEZE: AtomicU32 = AtomicU32::new(4096 << 16 | 4096);
 
-/// Told by the presenter at each present, with the height it tells [`crate::set_height`].
+/// Told by the presenter at each present while something is drawn, with the height it tells [`crate::set_height`] at
+/// all of them. (The first picture is painted without, and again at the next frame.)
 pub fn set_width(width: u32) {
     if WIDTH.load(Ordering::Relaxed) != width {
         WIDTH.store(width, Ordering::Relaxed);
     }
+}
+
+/// How much narrower and lower than painted the renderer shows a picture, in 4096ths, 4096 at most: where the window
+/// stretches what is presented, that gives it its shape back. Told while something is drawn, so that the mods' thread
+/// does the work and not the present.
+pub fn set_squeeze((across, down): (u32, u32)) {
+    SQUEEZE.store(across.clamp(1, 4096) << 16 | down.clamp(1, 4096), Ordering::Relaxed);
 }
 
 /// Sets what the overlay shows from the next present on: `cmds` (an empty
@@ -368,22 +434,19 @@ fn show(lists: &Lists, height: u32, source: impl FnOnce() -> Box<dyn FontSource 
 }
 
 fn publish_with(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn FontSource + Send>) {
-    let current = || CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut from = FROM.lock().unwrap_or_else(|e| e.into_inner());
     if cmds.is_empty() {
-        let mut now = current();
-        if now.painted.take().is_some() || now.from.take().is_some() {
-            now.version += 1;
+        if from.take().is_some() {
+            // (The window may take another shape before something is drawn again.)
+            set_squeeze(WHOLE);
+            show_picture(None);
         }
-        knobs::set_work(knobs::LUA_DRAW, false);
         return;
     }
     let cmds = &cmds[..cmds.len().min(MAX_COMMANDS)];
-    let size = (WIDTH.load(Ordering::Relaxed), height);
-    if current()
-        .from
-        .as_ref()
-        .is_some_and(|(c, s)| c == cmds && *s == size)
-    {
+    let squeeze = SQUEEZE.load(Ordering::Relaxed);
+    let size = (WIDTH.load(Ordering::Relaxed), height, squeeze);
+    if from.as_ref().is_some_and(|(c, s)| c == cmds && *s == size) {
         return;
     }
     // Painted with `CURRENT` free: a present ([`frame`]) shows the picture before meanwhile, and never waits for a
@@ -392,28 +455,31 @@ fn publish_with(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn Font
         let mut painter = PAINTER.lock().unwrap_or_else(|e| e.into_inner());
         let painter = painter.get_or_insert_with(|| Painter::new(source()));
         painter.within(size.0, size.1);
-        painter
-            .paint(cmds, height.max(1) as f32 / 1080.0)
-            .map(|p| (Arc::new(p.layers), p.origin))
+        painter.squeeze = (squeeze >> 16, squeeze & 0xFFFF);
+        painter.paint(cmds, height.max(1) as f32 / 1080.0)
     };
-    let mut now = current();
-    now.from = Some((cmds.to_vec(), size));
-    now.version += 1;
-    let seen = painted.is_some();
-    now.painted = painted;
-    knobs::set_work(knobs::LUA_DRAW, seen);
+    *from = Some((cmds.to_vec(), size));
+    show_picture(painted);
 }
 
-/// What a present draws for the mods, while `knobs::work()` says
-/// [`knobs::LUA_DRAW`].
-pub fn frame() -> Option<Frame> {
+/// Puts `painted` (none: nothing) in the place of the newest picture, for the next present.
+fn show_picture(painted: Option<Painted>) {
+    let painted = painted.map(Arc::new);
+    let before = {
+        let mut now = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        now.version += 1;
+        knobs::set_work(knobs::LUA_DRAW, painted.is_some());
+        std::mem::replace(&mut now.painted, painted)
+    };
+    // Some megabytes to give back: not while a present may wait.
+    drop(before);
+}
+
+/// What a present draws for the mods, while `knobs::work()` says [`knobs::LUA_DRAW`]: the newest picture and its
+/// number, another whenever the picture is.
+pub fn frame() -> Option<(u64, Arc<Painted>)> {
     let now = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-    let (layers, origin) = now.painted.clone()?;
-    Some(Frame {
-        version: now.version,
-        layers,
-        origin: Some(origin),
-    })
+    Some((now.version, now.painted.clone()?))
 }
 
 #[cfg(test)]
@@ -431,10 +497,8 @@ mod tests {
         }
     }
 
-    fn pixel(p: &Painted, layer: usize, x: u32, y: u32) -> [u8; 4] {
-        let w = p.layers.width as usize;
-        let at = (y as usize * 2 * w + layer * w + x as usize) * 4;
-        p.layers.pixels[at..at + 4].try_into().unwrap()
+    fn pixel(p: &Painted, x: u32, y: u32) -> [u8; 4] {
+        p.pixels[(y * p.width + x) as usize]
     }
 
     #[test]
@@ -451,7 +515,7 @@ mod tests {
         for _ in 0..2 {
             let p = painter.paint(&text, 1.0).unwrap();
             // Four letters of 20 pixels, not four `?` of 12; a space, F and 1 of the dot font.
-            assert_eq!(p.layers.width, 4 * 20 + 3 * 12);
+            assert_eq!(p.width, 4 * 20 + 3 * 12);
         }
         assert_eq!(*source.0.lock().unwrap(), "Иагр");
     }
@@ -461,14 +525,14 @@ mod tests {
         let mut painter = Painter::new(Box::new(Dots));
         let p = painter.paint(&[rect(10.0, 20.0, 30.0, 8.0)], 1.0).unwrap();
         assert_eq!(
-            (p.origin, p.layers.width, p.layers.height),
+            (p.origin, p.width, p.height),
             ((10, 20), 30, 8)
         );
-        assert_eq!(pixel(&p, 0, 0, 0), [255, 0, 0, 255]);
-        assert_eq!(pixel(&p, 1, 29, 7), [255, 0, 0, 255]);
+        assert_eq!(pixel(&p, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&p, 29, 7), [255, 0, 0, 255]);
         let p = painter.paint(&[rect(10.0, 20.0, 30.0, 8.0)], 2.0).unwrap();
         assert_eq!(
-            (p.origin, p.layers.width, p.layers.height),
+            (p.origin, p.width, p.height),
             ((20, 40), 60, 16)
         );
     }
@@ -486,16 +550,16 @@ mod tests {
         let p = painter.paint(std::slice::from_ref(&text), 1.0).unwrap();
         assert_eq!(p.origin, (100, 50));
         // Two 20-pixel dot letters, 12 wide each.
-        assert_eq!((p.layers.width, p.layers.height), (24, 20));
+        assert_eq!((p.width, p.height), (24, 20));
         assert!(
-            (0..p.layers.height).any(|y| (0..p.layers.width).any(|x| pixel(&p, 0, x, y)[3] != 0)),
+            (0..p.height).any(|y| (0..p.width).any(|x| pixel(&p, x, y)[3] != 0)),
             "some of the letters are drawn"
         );
         let both = painter
             .paint(&[text, rect(0.0, 0.0, 10.0, 10.0)], 1.0)
             .unwrap();
         assert_eq!(both.origin, (0, 0));
-        assert_eq!((both.layers.width, both.layers.height), (124, 70));
+        assert_eq!((both.width, both.height), (124, 70));
     }
 
     fn label(text: &str, align: Align, base: Base, even: bool) -> Cmd {
@@ -522,13 +586,13 @@ mod tests {
             (Align::Right, Base::Middle, (76, 41)),
         ] {
             let p = painter.paint(&[label("AB", align, base, false)], 1.0).unwrap();
-            assert_eq!((p.origin, p.layers.width, p.layers.height), (origin, 24, 20), "{align:?} {base:?}");
+            assert_eq!((p.origin, p.width, p.height), (origin, 24, 20), "{align:?} {base:?}");
         }
         // The same pixels as a plain text's.
         let plain = Cmd::Text { x: 100.0, y: 50.0, text: "A1".into(), size: 20.0, colour: [255; 4] };
-        let plain = painter.paint(&[plain], 1.0).unwrap().layers.pixels;
+        let plain = painter.paint(&[plain], 1.0).unwrap().pixels;
         for even in [false, true] {
-            assert_eq!(painter.paint(&[label("A1", Align::Left, Base::Top, even)], 1.0).unwrap().layers.pixels, plain);
+            assert_eq!(painter.paint(&[label("A1", Align::Left, Base::Top, even)], 1.0).unwrap().pixels, plain);
         }
     }
 
@@ -554,7 +618,7 @@ mod tests {
             let kept = painter.paint(&list(i), 1.0).unwrap();
             let fresh = Painter::new(Box::new(Dots)).paint(&list(i), 1.0).unwrap();
             assert_eq!(kept.origin, fresh.origin);
-            assert!(kept.layers.pixels == fresh.layers.pixels, "{i}");
+            assert!(kept.pixels == fresh.pixels, "{i}");
         }
         assert_eq!(painter.kept.as_ref().map(|(n, ..)| *n), Some(2));
         // Another start, another place or another scale: nothing of what was kept.
@@ -563,8 +627,39 @@ mod tests {
         for (cmds, scale) in [(other, 1.0), (list(4), 1.5), (list(4), 1.0)] {
             let kept = painter.paint(&cmds, scale).unwrap();
             let fresh = Painter::new(Box::new(Dots)).paint(&cmds, scale).unwrap();
-            assert!(kept.layers.pixels == fresh.layers.pixels, "{scale}");
+            assert!(kept.pixels == fresh.pixels, "{scale}");
         }
+    }
+
+    #[test]
+    fn premultiplied_pixels_come_out_straight_as_a_division_says() {
+        for a in 0..=255u8 {
+            for v in 0..=a {
+                let by = u32::from(v) * 255;
+                let expected = by.checked_div(u32::from(a)).unwrap_or(0) as u8;
+                assert_eq!(straight(&[[v, 0, a, a]]), [[expected, 0, if a == 0 { 0 } else { 255 }, a]], "{v} of {a}");
+            }
+        }
+        // A glow whose colour is rounded past its opacity.
+        assert_eq!(straight(&[[4, 0, 0, 3]]), [[255, 0, 0, 3]]);
+    }
+
+    #[test]
+    fn a_picture_is_made_narrower_or_lower_by_the_mean_of_its_pixels() {
+        let row = |v: [u8; 4]| v.map(|v| [v, 0, 255, v]);
+        let from = [row([0, 100, 200, 60]), row([40, 80, 120, 160])].concat();
+        assert_eq!(squeezed(&from, (4, 2), (1.0, 1.0)), None);
+        assert_eq!(squeezed(&from, (4, 2), (0.5, 1.0)), Some((2, 2, [50, 130, 60, 140].map(|v| [v, 0, 255, v]).to_vec())));
+        assert_eq!(squeezed(&from, (4, 2), (1.0, 0.5)), Some((4, 1, row([20, 90, 160, 110]).to_vec())));
+        // A light picture beside nothing keeps its colour, half as solid.
+        let mut painter = Painter::new(Box::new(Dots));
+        painter.squeeze = (2048, 4096);
+        let p = painter.paint(&[rect(0.0, 0.0, 1.0, 1.0), rect(3.0, 0.0, 1.0, 1.0)], 1.0).unwrap();
+        assert_eq!((p.width, p.height, p.squeeze), (2, 1, (2048, 4096)));
+        assert_eq!(*p.pixels, [[255, 0, 0, 128]; 2]);
+        // Never to nothing, and never larger.
+        assert_eq!(squeezed(&from, (4, 2), (0.01, 0.01)).unwrap().2.len(), 1);
+        assert_eq!(squeezed(&from, (4, 2), (3.0, 1.5)), None);
     }
 
     #[test]
@@ -584,7 +679,7 @@ mod tests {
         assert!(painter.paint(&[rect(-20.0, 0.0, 10.0, 5.0)], 1.0).is_none());
         // Partly off: what is on it.
         let p = painter.paint(&[rect(-5.0, -5.0, 10.0, 10.0)], 1.0).unwrap();
-        assert_eq!((p.origin, p.layers.width, p.layers.height), ((0, 0), 5, 5));
+        assert_eq!((p.origin, p.width, p.height), ((0, 0), 5, 5));
     }
 
     #[test]
@@ -599,11 +694,11 @@ mod tests {
         for (width, height) in [(1920, 1080), (3840, 2160), (1280, 720)] {
             painter.within(width, height);
             let p = painter.paint(&cmds, height as f32 / 1080.0).unwrap();
-            let right = p.origin.0 as u32 + p.layers.width;
-            assert_eq!((right, p.origin.1, p.layers.height), (width, 0, height));
+            let right = p.origin.0 as u32 + p.width;
+            assert_eq!((right, p.origin.1, p.height), (width, 0, height));
         }
         painter.within(0, 0);
-        assert!(painter.paint(&cmds, 1.0).unwrap().layers.height > 1080);
+        assert!(painter.paint(&cmds, 1.0).unwrap().height > 1080);
     }
 
     #[test]
@@ -619,9 +714,8 @@ mod tests {
         // The same picture with a start kept from the one before (its last command alone changes) as without.
         for i in 0..3 {
             cmds[200] = rect(0.0, 0.0, 4.0 + i as f32, 4.0);
-            let p = painter.paint(&cmds, 1.0).unwrap().layers;
-            assert_eq!(p.pixels[..4], [255, 0, 0, 255]);
-            assert_eq!(p.pixels[p.pixels.len() - 4..], [0; 4]);
+            let p = painter.paint(&cmds, 1.0).unwrap();
+            assert_eq!((p.pixels[0], *p.pixels.last().unwrap()), ([255, 0, 0, 255], [0; 4]));
             assert!(painter.mask.spent > crate::vector::MOST_WORK);
         }
         assert_eq!(painter.kept.as_ref().map(|(n, ..)| *n), Some(200));
@@ -655,17 +749,58 @@ mod tests {
         let cmds = [rect(4.0, 4.0, 40.0, 10.0)];
         publish_with(&cmds, 1080, || Box::new(Dots));
         assert_eq!(knobs::work() & knobs::LUA_DRAW, knobs::LUA_DRAW);
-        let first = frame().unwrap();
-        assert_eq!(first.origin, Some((4, 4)));
+        let (first, painted) = frame().unwrap();
+        assert_eq!(painted.origin, (4, 4));
         publish_with(&cmds, 1080, || Box::new(Dots));
-        assert_eq!(frame().unwrap().version, first.version);
+        assert_eq!(frame().unwrap().0, first);
         publish_with(&cmds, 540, || Box::new(Dots));
-        let second = frame().unwrap();
-        assert!(second.version > first.version);
-        assert_eq!(second.layers.width, 20);
+        let (second, painted) = frame().unwrap();
+        assert!(second > first);
+        assert_eq!((painted.width, painted.height, painted.squeeze), (20, 5, WHOLE));
+        // The window takes another shape: painted again, for it.
+        set_squeeze((4096, 2458));
+        publish_with(&cmds, 540, || Box::new(Dots));
+        let (_, painted) = frame().unwrap();
+        assert_eq!((painted.width, painted.height, painted.squeeze), (20, 3, (4096, 2458)));
         publish_with(&[], 1080, || Box::new(Dots));
+        assert_eq!(SQUEEZE.load(Ordering::Relaxed), 4096 << 16 | 4096);
         assert_eq!(knobs::work() & knobs::LUA_DRAW, 0);
         assert!(frame().is_none());
+    }
+
+    #[test]
+    fn a_present_is_given_the_picture_before_while_a_painting_is_under_way() {
+        /// A font that says it was asked and waits to be told to go on: a painting that lasts.
+        struct Slow(std::sync::mpsc::Sender<()>, Mutex<std::sync::mpsc::Receiver<()>>);
+        impl FontSource for Slow {
+            fn atlas(&self, face: Face, px: u32) -> Atlas {
+                if px == 40 {
+                    self.0.send(()).unwrap();
+                    self.1.lock().unwrap().recv().unwrap();
+                }
+                Dots.atlas(face, px)
+            }
+        }
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        publish_with(&[], 1080, || Box::new(Dots));
+        let (asked, begun) = std::sync::mpsc::channel();
+        let (go, told) = std::sync::mpsc::channel();
+        *PAINTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Painter::new(Box::new(Slow(asked, Mutex::new(told)))));
+        publish_with(&[rect(0.0, 0.0, 10.0, 10.0)], 1080, || Box::new(Dots));
+        let (before, _) = frame().unwrap();
+        let text = Cmd::Text { x: 0.0, y: 0.0, text: "A".into(), size: 40.0, colour: [255; 4] };
+        std::thread::scope(|all| {
+            let painting = all.spawn(|| publish_with(&[text], 1080, || Box::new(Dots)));
+            begun.recv().unwrap();
+            let (version, shown) = frame().unwrap();
+            assert_eq!((version, shown.width), (before, 10));
+            assert_eq!(knobs::work() & knobs::LUA_DRAW, knobs::LUA_DRAW);
+            go.send(()).unwrap();
+            painting.join().unwrap();
+        });
+        assert_eq!(frame().unwrap().0, before + 1);
+        publish_with(&[], 1080, || Box::new(Dots));
+        *PAINTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[test]
@@ -678,21 +813,18 @@ mod tests {
         let warn = [rect(100.0, 10.0, 50.0, 10.0)];
         notice_with(&warn, 1080, || Box::new(Dots));
         assert_eq!(knobs::work() & knobs::LUA_DRAW, knobs::LUA_DRAW);
-        let alone = frame().unwrap();
-        assert_eq!((alone.origin, alone.layers.width), (Some((100, 10)), 50));
+        let (version, alone) = frame().unwrap();
+        assert_eq!((alone.origin, alone.width), ((100, 10), 50));
         // Set again unchanged: not painted again.
         notice_with(&warn, 1080, || Box::new(Dots));
-        assert_eq!(frame().unwrap().version, alone.version);
+        assert_eq!(frame().unwrap().0, version);
         // A mod draws: both, in one picture.
         publish_lists(&[rect(0.0, 0.0, 10.0, 10.0)], 1080, || Box::new(Dots));
-        let both = frame().unwrap();
-        assert_eq!(
-            (both.origin, both.layers.width, both.layers.height),
-            (Some((0, 0)), 150, 20)
-        );
+        let (_, both) = frame().unwrap();
+        assert_eq!((both.origin, both.width, both.height), ((0, 0), 150, 20));
         // The mod stops drawing: the notice stays.
         publish_lists(&[], 1080, || Box::new(Dots));
-        assert_eq!(frame().unwrap().origin, Some((100, 10)));
+        assert_eq!(frame().unwrap().1.origin, (100, 10));
         // The notice is taken away: nothing, and the work bit is down.
         notice_with(&[], 1080, || Box::new(Dots));
         assert!(frame().is_none());
@@ -705,8 +837,8 @@ mod tests {
         let mods = vec![rect(0.0, 0.0, 1.0, 1.0); MAX_COMMANDS];
         publish_lists(&mods, 1080, || Box::new(Dots));
         notice_with(&[rect(500.0, 500.0, 10.0, 10.0)], 1080, || Box::new(Dots));
-        let f = frame().unwrap();
-        assert_eq!((f.layers.width, f.layers.height), (510, 510));
+        let (_, f) = frame().unwrap();
+        assert_eq!((f.width, f.height), (510, 510));
         publish_lists(&[], 1080, || Box::new(Dots));
         notice_with(&[], 1080, || Box::new(Dots));
         assert!(frame().is_none());
