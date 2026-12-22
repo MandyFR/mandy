@@ -64,7 +64,13 @@ fn remember_own(base: u64, rvas: &RvaTable, actions: &crate::coop::CoopTickActio
 
 /// Gives this player's game back what the session changed of it.
 fn leonida_give_back(base: u64, rvas: &RvaTable) {
-    let taken = std::mem::replace(&mut *TAKEN.lock().unwrap_or_else(|e| e.into_inner()), Taken::NOTHING);
+    let taken = {
+        let mut all = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        // The character's own waits for the character ([`give_back_to_character`]).
+        let theirs = Taken { stars: all.stars, radio: all.radio, ..Taken::NOTHING };
+        CHARACTER_WAITS.store(theirs.stars.is_some() || theirs.radio.is_some(), Ordering::Release);
+        std::mem::replace(&mut *all, theirs)
+    };
     if TIMED_RAND_WAS_ACTIVE.load(Ordering::Relaxed) {
         revert_all_guest_chaos_temp_effects(base, rvas);
     }
@@ -79,17 +85,132 @@ fn leonida_give_back(base: u64, rvas: &RvaTable) {
         // (That is for a session that goes on: nobody is to be put beside a host who is gone.)
         COOP_GUEST_PENDING_POST_CUTSCENE_RESYNC.store(false, Ordering::Release);
     }
+    give_back_to_character(base, rvas);
+}
+
+/// The character's own stars and radio are still to be given back: a session may end while the title loads, with no
+/// character there. Lock-free.
+static CHARACTER_WAITS: AtomicBool = AtomicBool::new(false);
+
+fn give_back_to_character(base: u64, rvas: &RvaTable) {
+    if !CHARACTER_WAITS.load(Ordering::Acquire) || is_world_transition_or_loading_live(base, rvas) {
+        return;
+    }
     let Some(ped) = read_local_ped(base, rvas) else { return };
-    if let Some(own) = taken.own_stars(read_live_wanted_level(base, rvas, ped).clamp(0, 6) as u8) {
+    CHARACTER_WAITS.store(false, Ordering::Release);
+    let theirs = {
+        let mut all = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        Taken { stars: all.stars.take(), radio: all.radio.take(), ..Taken::NOTHING }
+    };
+    if let Some(own) = theirs.own_stars(read_live_wanted_level(base, rvas, ped).clamp(0, 6) as u8) {
         apply_set_wanted_level_6star(base, rvas, i32::from(own));
     }
-    if let Some(station) = taken.radio {
+    if let Some(station) = theirs.radio {
         let _ = apply_local_player_radio_station_hash(base, rvas, station);
     }
 }
 
+/// The engine failed in the middle of an update (a panic): nothing more of it runs, and what the session made of this game
+/// goes all the same. One update's worth of it, each update until this says there is no more. A part that fails in its
+/// turn is left out from then on, and the others go on.
+pub fn leonida_clean_up() -> bool {
+    let Some((base, rvas)) = leonida_attached() else { return false };
+    IN_MAIN_TICK.with(|c| c.set(true));
+    let _reentrancy_guard = MainTickReentrancyGuard;
+    clean_up(base, &rvas, MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
+/// The parts of [`clean_up`] that failed, one bit each; the last bit, whether it has begun.
+static CLEANED: AtomicU8 = AtomicU8::new(0);
+const CLEANING: u8 = 1 << 7;
+
+fn clean_up(base: u64, rvas: &RvaTable, tick: u64) -> bool {
+    let first = CLEANED.fetch_or(CLEANING, Ordering::AcqRel) & CLEANING == 0;
+    if first {
+        // Whatever the failed update held is taken as it is: the engine passes over a lock it finds like that.
+        unpoison();
+        crate::coop::leonida_unpoison();
+    }
+    let part = |bit: u8, work: &dyn Fn()| {
+        let work_or_not = std::panic::AssertUnwindSafe(work);
+        if CLEANED.load(Ordering::Acquire) & 1 << bit == 0 && std::panic::catch_unwind(work_or_not).is_err() {
+            CLEANED.fetch_or(1 << bit, Ordering::AcqRel);
+            tracing::error!("online: part {bit} of the cleaning failed too, and is left out");
+        }
+    };
+    part(0, &crate::creation::begin_update);
+    if first {
+        part(1, &|| leonida_give_back(base, rvas));
+    }
+    part(1, &|| give_back_to_character(base, rvas));
+    if first || crate::coop::has_pending_despawns() || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire) {
+        part(2, &|| step_after_session(base, rvas));
+    }
+    part(3, &|| step_share(base, rvas, tick));
+    part(4, &|| step_settle(base, rvas, hook_monotonic_us()));
+    part(5, &|| step_lent(base, rvas));
+    if first {
+        part(6, &|| {
+            if crate::guard::left_black() {
+                request_cam_fade_safe(base, rvas, 350, true, false);
+            }
+            crate::coop::leonida_over();
+        });
+    }
+    let failed = CLEANED.load(Ordering::Acquire);
+    let waits = [
+        (0, crate::creation::busy()),
+        (1, CHARACTER_WAITS.load(Ordering::Acquire)),
+        (2, crate::coop::has_pending_despawns()),
+        (3, share_waits()),
+        (4, settle_waits()),
+        (5, ANY_LENT.load(Ordering::Acquire)),
+    ];
+    waits.into_iter().any(|(bit, waits)| waits && failed & 1 << bit == 0)
+}
+
+/// Locks a failed update may have held, of what [`clean_up`] goes through.
+fn unpoison() {
+    macro_rules! locks {
+        ($($lock:ident),* $(,)?) => { $($lock.clear_poison();)* };
+    }
+    locks!(
+        BODY_SKEL_CACHED_KEY, CMD_QUEUE, COOP_ACTIVE_PEER_PROXIES, COOP_ADOPTED_VEHS, COOP_APPLIED_PED_BAGS,
+        COOP_APPLIED_PED_BODY, COOP_APPLIED_VEH_BAGS, COOP_DEFERRED_GUNSHOTS, COOP_GUEST_ANIM_SCENE,
+        COOP_GUEST_CLAIMED_WS_VEHS, COOP_GUEST_MISSION_BLIPS, COOP_GUEST_MISSION_OBJECTS,
+        COOP_GUEST_OBJ_BLIP_RES, COOP_GUEST_OBJ_LAST_POS, COOP_GUEST_PINNED_INTERIOR_PROXIES,
+        COOP_GUEST_POST_RETRY_SEAT, COOP_GUEST_SCRIPT_CAM_FALLBACK, COOP_GUEST_SEATED_OCC_PEDS,
+        COOP_GUEST_SUPPRESSED_PARTNER_STATE, COOP_HOST_CLAIMED_WS_VEHS, COOP_HOST_FADE_TRACKER,
+        COOP_HOST_FEED_SYNC, COOP_HOST_LAST_DOOR_STATES, COOP_HOST_LAST_WS_VEH_IDS, COOP_HOST_WS_PED_PREV_POS,
+        COOP_LAST_LOCAL_VEH, COOP_LAST_PED_BAGS, COOP_LAST_PORTAL_POS, COOP_LOCAL_EXT_TIRE_CACHE,
+        COOP_LOCAL_MELEE_STATE, COOP_LOCAL_MELEE_SWING_WINDOW, COOP_LOCAL_NATURAL_BOARD,
+        COOP_LOCAL_PVP_FLAGS_BEFORE, COOP_LOCAL_SEAT_CACHE, COOP_LOCAL_STANCE_DEBOUNCE, COOP_PED_PINS,
+        COOP_PEER_ACTION_STATE, COOP_PEER_APPLIED_RGB, COOP_PEER_BOARDING_SINCE, COOP_PEER_DEAD_STATE,
+        COOP_PEER_DRIVEBY_TICK, COOP_PEER_FF_PROOF, COOP_PEER_JUMP_STATE, COOP_PEER_LAST_ADOPT_TICK,
+        COOP_PEER_LAST_SEAT, COOP_PEER_LOCO_STATE, COOP_PEER_MELEE_CLEAR_TICK, COOP_PEER_METAPED_RETRIES,
+        COOP_PEER_MOVING_AIM, COOP_PEER_PARKED_DOOR_MASK, COOP_PEER_PED_WAIT_SINCE, COOP_PEER_PORTAL_WARP_TICK,
+        COOP_PEER_PREV_HP, COOP_PEER_RAGDOLL_KEEPALIVE, COOP_PEER_STANCE_RAG, COOP_PEER_VEH_DAMAGE,
+        COOP_PEER_VEH_EXT_TIRES, COOP_PEER_VEH_FF_PROOF, COOP_PEER_VEH_FLAGS, COOP_PEER_VEH_WAIT_SINCE,
+        COOP_PEER_WEP_GRANT_SENT, COOP_PEER_WEP_RETRY, COOP_PENDING_PED_APPEARANCE_RETRY,
+        COOP_PENDING_SPOONER_PROPS, COOP_PREV_LOCAL_POS, COOP_PREV_STORY_META, COOP_PREV_VEH_YAW,
+        COOP_RECENT_DEAD_CORPSES, COOP_REMOTE_DONOR_PINS, COOP_REMOTE_PLAYER_NATIVE_BLIPS,
+        COOP_SEEN_EXPLOSION_PTRS, COOP_SPAWNED_VEHS, COOP_STORY_ENEMY_HP, COOP_VEH_BAG_ATTEMPTS,
+        COOP_VEH_FAILED_PEERS, COOP_VEH_INFLIGHT_MAP, COOP_VEH_LAST_SNAP_TICK, COOP_VEH_PINS, COOP_VEH_VIS_INIT,
+        COOP_WORLD_SYNC_ENTS, COOP_WS_DEFERRED_PIN_RELEASES, COOP_WS_DRIVER_HP, COOP_WS_DRIVER_PEDS,
+        COOP_WS_HOSTILE_UNLOCKED, COOP_WS_HOST_NET_MAP, COOP_WS_JITTER_SLOTS, COOP_WS_NPC_LOCO_STATE,
+        COOP_WS_PENDING_NPC_STATES, COOP_WS_SEATING, COOP_WS_VEH_SCAN_SCRATCH, COOP_WS_VEH_SIREN_STATE,
+        CUSTOM_BODY_MORPHS, DECK_PAST, DECK_RIDERS, FP_HEAD_ONLY_CACHED_KEY, GROUND, HEAD_GUARD_CACHED_KEY,
+        HEIGHT_WATCH, HELD_UP, LENT, MADE_HERE, OBJECTS, OBJECT_SAID, OWN_PEOPLE, PENDING_WP_SETTLE,
+        PROTAG_BODY_PROFILES, REFUSED_HOOKS, SCALE_EVER_OVERRIDDEN_HASHES, SET_MISSION_FLAG_HOOK_STATE,
+        SKIN_MTX_HOOK_STATE, SKY_TC_HOOK_STATE, SNOW_CACHED_GPU_BUFS, SNOW_ORIG_STATE,
+        STORY_MISSION_LIFECYCLE_TRACKER, STORY_PARTNER_BRIDGE, TAKEN, TIMED_RAND_SCHEDULER,
+        VANILLA_PROTAG_SCALE_BY_HASH
+    );
+}
+
 #[cfg(test)]
 mod leonida_give_back_tests {
+    use super::fake_title::{BASE, Did, Kind, proofs, title};
     use super::*;
 
     #[test]
@@ -106,5 +227,71 @@ mod leonida_give_back_tests {
         // They lost them all, and are given two.
         t.note_stars(0, 2);
         assert_eq!(t.own_stars(2), Some(0));
+    }
+
+    /// Left while the title loads: there is no character to give anything back to yet.
+    #[test]
+    fn what_is_the_characters_own_waits_for_the_character() {
+        let t = title();
+        t.stars(3);
+        *TAKEN.lock().unwrap() = Taken { stars: Some((1, 3)), radio: Some(77), ..Taken::NOTHING };
+        leonida_give_back(BASE, &t.table);
+        assert!(leonida_needs_tick(), "asked again until they are there");
+        give_back_to_character(BASE, &t.table);
+        t.player([100.0, 100.0, 20.0]);
+        assert_eq!(t.did(), []);
+        give_back_to_character(BASE, &t.table);
+        assert_eq!(t.did(), [Did::Stars(1), Did::Radio(77)]);
+        give_back_to_character(BASE, &t.table);
+        assert!(t.did().is_empty() && !CHARACTER_WAITS.load(Ordering::SeqCst), "once");
+    }
+
+    /// An update that fails with a friend's things here, moon gravity and slow motion: all of it goes, though the failed
+    /// update held what the engine keeps them in.
+    #[test]
+    fn after_the_engine_failed_nothing_of_the_session_stays() {
+        let t = title();
+        let host = [100.0, 100.0, 20.0];
+        let me = t.player(host);
+        let [friend, car, own] = [Kind::Ped, Kind::Vehicle, Kind::Vehicle].map(|k| t.make(k, host));
+        [friend, car].into_iter().for_each(|e| note_made(&t.table, e));
+        crate::coop::queue_pending_despawns(vec![friend, car, own]);
+        for (id, lasts_ms) in [(10, 60_000), (12, 60_000)] {
+            TIMED_RAND_SCHEDULER.lock().unwrap().register_guest_chaos_temp_effect(id, lasts_ms, 1);
+        }
+        TIMED_RAND_WAS_ACTIVE.store(true, Ordering::SeqCst);
+        t.stars(3);
+        *TAKEN.lock().unwrap() = Taken { stars: Some((0, 3)), ..Taken::NOTHING };
+        apply_teleport_safe_ex(BASE, &t.table, [900.0, 100.0, 30.0], false, true);
+        crate::creation::poll(crate::creation::Order {
+            key: 9,
+            model: 1,
+            place: host,
+            heading: 0.0,
+            rank: crate::creation::Rank::Passerby,
+        });
+        assert!(crate::creation::queued(), "the F4 menu waits its turn behind this");
+        let failed = std::panic::catch_unwind(|| {
+            let _held = (TIMED_RAND_SCHEDULER.lock(), COOP_WORLD_SYNC_ENTS.lock(), COOP_VEH_PINS.lock());
+            std::panic::resume_unwind(Box::new("the engine failed"));
+        });
+        assert!(failed.is_err() && COOP_VEH_PINS.lock().is_err());
+        t.did();
+        CLEANED.store(0, Ordering::SeqCst);
+        let from = Instant::now();
+        let mut updates = 0;
+        while clean_up(BASE, &t.table, updates) {
+            updates += 1;
+            assert!(from.elapsed() < Duration::from_secs(12), "it ends");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(CLEANED.load(Ordering::SeqCst), CLEANING, "no part failed");
+        let did = t.did();
+        for one in [Did::Deleted(friend), Did::Deleted(car), Did::Gravity(1.0), Did::Speed(1.0), Did::Stars(0), Did::Freed(me)] {
+            assert!(did.contains(&one), "{one:?} in {did:?}");
+        }
+        assert!(t.live(own) && proofs(me) == 0 && !crate::creation::queued());
+        assert!(COOP_VEH_PINS.lock().is_ok() && COOP_WORLD_SYNC_ENTS.lock().is_ok());
+        CLEANED.store(0, Ordering::SeqCst);
     }
 }

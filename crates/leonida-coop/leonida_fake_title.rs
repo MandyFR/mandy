@@ -53,6 +53,10 @@ pub(crate) mod fake_title {
         Freed(u64),
         Moved(u64, [f32; 3]),
         Ragdoll(u64, bool),
+        Gravity(f32),
+        Speed(f32),
+        Stars(i32),
+        Radio(u32),
     }
 
     pub(crate) struct Title {
@@ -201,6 +205,32 @@ pub(crate) mod fake_title {
         set_place(entity, to);
     }
 
+    extern "system" fn set_gravity(to: f32) {
+        did(Did::Gravity(to));
+    }
+
+    extern "system" fn set_speed(to: f32) {
+        did(Did::Speed(to));
+    }
+
+    static STARS: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
+
+    extern "system" fn stars_of(_number: u32) -> u64 {
+        &raw const STARS as u64
+    }
+
+    extern "system" fn set_stars(_ped: u64, to: i32, _: u8, _: u8, _: u8) {
+        did(Did::Stars(to));
+        STARS[1].store(to, Ordering::SeqCst);
+    }
+
+    extern "system" fn set_radio(to: *const [u32; 16]) -> u8 {
+        // SAFETY: what the engine gives the title.
+        let to = unsafe { *to };
+        did(Did::Radio(to.into_iter().find(|v| *v == 77).unwrap_or(0)));
+        1
+    }
+
     /// A ray hits the ground, if it goes through it.
     extern "system" fn ray(ray: *const WorldProbeRaySegment, hit: *mut WorldProbeRaycastResult, _: *const u8, _: u32, _: u64) -> i32 {
         let Some(z) = *GROUND.lock().unwrap_or_else(|e| e.into_inner()) else { return 0 };
@@ -253,6 +283,12 @@ pub(crate) mod fake_title {
             fn_set_ped_can_ragdoll_direct: of(can_ragdoll as *const ()),
             fn_ped_teleport: of(move_ped as *const ()),
             fn_worldprobe_raycast_sync: of(ray as *const ()),
+            fn_set_world_gravity: of(set_gravity as *const ()),
+            fn_world_set_wind_or_scale: of(set_speed as *const ()),
+            fn_get_wanted_comp_ex: of(stars_of as *const ()),
+            wanted_level_off: 4,
+            fn_set_wanted_level: of(set_stars as *const ()),
+            fn_set_player_radio_station_spec: of(set_radio as *const ()),
             ..RvaTable::default()
         }
     }
@@ -281,6 +317,8 @@ pub(crate) mod fake_title {
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ANY_LENT.store(false, Ordering::SeqCst);
+        *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Taken::NOTHING;
+        CHARACTER_WAITS.store(false, Ordering::SeqCst);
         *PENDING_WP_SETTLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         HAS_PENDING_WP_SETTLE.store(false, Ordering::SeqCst);
         for mark in [&TELEPORT_FALL_SHIELD_UNTIL_US, &TELEPORT_FALL_SHIELD_PED, &WP_SETTLE_FROZEN_ENT, &WP_SETTLE_RAGDOLL_PED] {
@@ -387,6 +425,11 @@ pub(crate) mod fake_title {
 
         pub(crate) fn live(&self, entity: u64) -> bool {
             at::<u32>(flag(entity), 0) != 0
+        }
+
+        /// The stars the title says the player has.
+        pub(crate) fn stars(&self, now: i32) {
+            STARS[1].store(now, Ordering::SeqCst);
         }
 
         /// What was asked of the title since the last look.

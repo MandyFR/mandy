@@ -207,6 +207,13 @@ behind.
   the same network as you.
 - Nothing is encrypted or signed: someone on the path between two players can still read and forge.
 
+## If it fails
+
+An error inside the engine ends the session, and no other can be started until the game is started again. What the session
+had made of your game goes in the updates that follow: the others' characters, cars and things, the effects, the stars,
+the radio, the time and the weather (`leonida_clean_up` in `crates/leonida-coop/leonida_give_back.rs`). The F4 menu works
+again as soon as that is done.
+
 ## The game's code
 
 The engine changes the game's code at a few places while it runs, each only if the bytes there are the expected

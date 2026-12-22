@@ -57,8 +57,10 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 /// The title's update step calls [`step`].
 static HOOKED: AtomicBool = AtomicBool::new(false);
-/// A panic in the engine's work: nothing more of it runs in the title.
+/// A panic in the engine's work: nothing more of it runs in the title but its cleaning.
 static BROKEN: AtomicBool = AtomicBool::new(false);
+/// After one: what the session made of the title is still being taken back ([`hook::leonida_clean_up`]).
+static CLEANS: AtomicBool = AtomicBool::new(false);
 /// A connection is being made; and the player left meanwhile.
 static BUSY: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
@@ -85,7 +87,8 @@ fn attached() -> bool {
 /// Whether the title's update step has something of ours to do ([`step`]). Lock-free, and one
 /// load while no session was ever asked for.
 pub fn wants_step() -> bool {
-    attached() && !BROKEN.load(Ordering::Relaxed) && hook::leonida_needs_tick()
+    let broken = BROKEN.load(Ordering::Relaxed);
+    attached() && if broken { CLEANS.load(Ordering::Acquire) } else { hook::leonida_needs_tick() }
 }
 
 /// The engine's work of one update, on the title's own thread at its point of rest.
@@ -95,13 +98,18 @@ pub fn step() {
     if !wants_step() || IN_STEP.swap(true, Ordering::AcqRel) {
         return;
     }
+    if BROKEN.load(Ordering::Relaxed) {
+        // (Its parts are guarded one by one; what fails around them ends it.)
+        let more = catch_unwind(hook::leonida_clean_up).unwrap_or(false);
+        if !more {
+            tracing::info!("online: what the session had made of the game is gone");
+        }
+        CLEANS.store(more, Ordering::Release);
+        IN_STEP.store(false, Ordering::Release);
+        return;
+    }
     if catch_unwind(AssertUnwindSafe(hook::leonida_tick)).is_err() {
-        BROKEN.store(true, Ordering::Relaxed);
-        tracing::error!(
-            "online: the engine failed; the session is closed and nothing more of it runs"
-        );
-        let _ = catch_unwind(coop::leave_lobby_and_queue_despawns);
-        tell(t("online.err.broken").to_owned());
+        broke();
     }
     if let Some(said) = hook::leonida_race_said() {
         let why = match said {
@@ -116,6 +124,18 @@ pub fn step() {
     }
     together::step();
     IN_STEP.store(false, Ordering::Release);
+}
+
+/// The engine's work ended in a panic: the session is closed at once, the next updates of the title take back what it had
+/// made of the game, and no other session starts until the game is started again.
+fn broke() {
+    BROKEN.store(true, Ordering::Relaxed);
+    CLEANS.store(true, Ordering::Release);
+    tracing::error!("online: the engine failed; the session is closed and nothing more of it runs");
+    let _ = catch_unwind(coop::leave_lobby_and_queue_despawns);
+    // (This is why it ended, and what is said.)
+    WAS_ON.store(false, Ordering::Release);
+    tell(t("online.err.broken").to_owned());
 }
 
 /// The pad as the title last read it (GameInput's buttons, triggers 0 to 1): what the engine

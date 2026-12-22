@@ -102,6 +102,12 @@ pub fn leonida_over() {
     set_story_sync(true);
 }
 
+/// The engine failed while it held some of these: they are taken as they are ([`crate::hook::leonida_clean_up`]).
+pub(crate) fn leonida_unpoison() {
+    COOP_RUNTIME.clear_poison();
+    PENDING_DESPAWN_ENTITIES.clear_poison();
+}
+
 /// A session was on at the last update.
 static WAS_ON: AtomicBool = AtomicBool::new(false);
 
