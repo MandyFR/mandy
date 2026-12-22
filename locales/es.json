@@ -316,6 +316,7 @@
         "online.err.build": "El juego en línea necesita la versión 1.0.2.1 del juego, y la tuya es otra.",
         "online.err.hook": "El juego en línea no pudo empezar. Reinicia el juego e inténtalo de nuevo.",
         "online.err.saves": "No se pudieron copiar tus partidas guardadas, así que no se inició nada: {0}",
+        "online.no_saves": "No se encontró ninguna partida guardada que copiar: no hay copia de antes de esta partida.",
         "online.err.no_room": "Ninguna partida tiene este código. Compruébalo con el anfitrión.",
         "online.err.full": "Esta partida está llena.",
         "online.err.password": "Esta partida tiene contraseña: escribe el código, dos puntos y la contraseña.",

@@ -318,6 +318,7 @@
         "online.err.build": "Das Online-Spiel braucht Version 1.0.2.1 des Spiels, und Ihre ist eine andere.",
         "online.err.hook": "Das Online-Spiel konnte nicht starten. Das Spiel neu starten und noch einmal versuchen.",
         "online.err.saves": "Die Spielstände konnten nicht kopiert werden, darum wurde nichts gestartet: {0}",
+        "online.no_saves": "Es wurde kein Spielstand zum Kopieren gefunden: Es gibt keine Kopie von vor dieser Sitzung.",
         "online.err.no_room": "Keine Sitzung hat diesen Code. Bitte mit dem Host prüfen.",
         "online.err.full": "Diese Sitzung ist voll.",
         "online.err.password": "Diese Sitzung hat ein Passwort: Code, Doppelpunkt und dann das Passwort eintippen.",

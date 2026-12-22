@@ -314,6 +314,7 @@
         "online.err.build": "Gra online wymaga wersji 1.0.2.1 gry, a twoja jest inna.",
         "online.err.hook": "Gra online nie mogła wystartować. Uruchom grę ponownie i spróbuj jeszcze raz.",
         "online.err.saves": "Nie udało się skopiować zapisów, więc niczego nie uruchomiono: {0}",
+        "online.no_saves": "Nie znaleziono żadnego zapisu do skopiowania: nie ma kopii sprzed tej sesji.",
         "online.err.no_room": "Żadna sesja nie ma tego kodu. Sprawdź go z hostem.",
         "online.err.full": "Ta sesja jest pełna.",
         "online.err.password": "Ta sesja ma hasło: wpisz kod, dwukropek, a potem hasło.",

@@ -318,6 +318,7 @@
         "online.err.build": "联机需要游戏版本 1.0.2.1，而你的版本不同。",
         "online.err.hook": "联机功能无法启动。请重新启动游戏再试。",
         "online.err.saves": "无法复制你的存档，因此没有启动任何内容：{0}",
+        "online.no_saves": "没有找到可复制的存档：没有本次会话之前的备份。",
         "online.err.no_room": "没有使用此代码的会话。请与房主核对。",
         "online.err.full": "此会话已满。",
         "online.err.password": "此会话有密码：请输入代码、冒号，然后输入密码。",

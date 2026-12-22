@@ -314,6 +314,7 @@
         "online.err.build": "O jogo online precisa da versão 1.0.2.1 do jogo, e a sua é outra.",
         "online.err.hook": "O jogo online não pôde começar. Reinicie o jogo e tente de novo.",
         "online.err.saves": "Não foi possível copiar seus jogos salvos, então nada foi iniciado: {0}",
+        "online.no_saves": "Nenhum jogo salvo foi encontrado para copiar: não há cópia de antes desta sessão.",
         "online.err.no_room": "Nenhuma sessão tem este código. Confira com o anfitrião.",
         "online.err.full": "Esta sessão está cheia.",
         "online.err.password": "Esta sessão tem senha: digite o código, dois-pontos e a senha.",

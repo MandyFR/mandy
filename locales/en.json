@@ -315,6 +315,7 @@
         "online.err.build": "Online play needs version 1.0.2.1 of the game, and yours is another one.",
         "online.err.hook": "Online play could not start in this game. Restart it and try again.",
         "online.err.saves": "Your saves could not be copied, so nothing was started: {0}",
+        "online.no_saves": "No save was found to copy, so there is no copy of your saves from before this session.",
         "online.err.no_room": "No session has this code. Check it with the host.",
         "online.err.full": "This session is full.",
         "online.err.password": "This session has a password: type the code, a colon, then the password.",

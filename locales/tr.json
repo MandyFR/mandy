@@ -315,6 +315,7 @@
         "online.err.build": "Çevrimiçi oyun için oyunun 1.0.2.1 sürümü gerekir, sizinki farklı.",
         "online.err.hook": "Çevrimiçi oyun başlayamadı. Oyunu yeniden başlatıp tekrar deneyin.",
         "online.err.saves": "Kayıtlarınız kopyalanamadı, bu yüzden hiçbir şey başlatılmadı: {0}",
+        "online.no_saves": "Kopyalanacak kayıt bulunamadı: bu oturumdan öncesine ait bir kopya yok.",
         "online.err.no_room": "Bu koda sahip bir oturum yok. Oturum sahibiyle kontrol edin.",
         "online.err.full": "Bu oturum dolu.",
         "online.err.password": "Bu oturumun parolası var: kodu, iki noktayı, sonra parolayı yazın.",

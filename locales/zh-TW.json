@@ -317,6 +317,7 @@
         "online.err.build": "連線需要遊戲版本 1.0.2.1，而你的版本不同。",
         "online.err.hook": "連線功能無法啟動。請重新啟動遊戲再試。",
         "online.err.saves": "無法複製你的存檔，因此沒有啟動任何內容：{0}",
+        "online.no_saves": "找不到可複製的存檔：沒有這次連線之前的備份。",
         "online.err.no_room": "沒有使用此代碼的連線場次。請與主持人核對。",
         "online.err.full": "此連線場次已滿。",
         "online.err.password": "此連線場次有密碼：請輸入代碼、冒號，然後輸入密碼。",

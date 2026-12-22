@@ -915,7 +915,7 @@ mod tests {
         let words = "hud.joined hud.left hud.you hud.more hud.key hud.write section.screen \
             warning partly tab section.play section.session section.players do.host do.join do.write do.leave do.copy player.vehicle player.foot shows.code shows.direct \
             shows.join save again typing done.copied done.left done.ended status.off status.connecting status.alone \
-            status.waiting status.players status.code err.off err.already err.broken err.no_game err.build err.hook err.saves \
+            status.waiting status.players status.code err.off err.already err.broken err.no_game err.build err.hook err.saves no_saves \
             err.no_room err.full err.password err.no_answer err.other err.copy err.join_text err.not_said";
         words
             .split_whitespace()

@@ -60,8 +60,12 @@ off). No name shows over the pause menu or the map.
 
 Nothing in a session writes a save by itself, but the game goes on saving as usual, and what happened stays: joining
 moves you next to the host, and what you spend, lose or do counts. So before each session the saves are copied to
-`online\saves-<date>` beside `settings.ini` (the five newest copies are kept). To go back: close the game, and put the
-content of that folder in place of the `saves` folder beside `settings.ini`.
+`online\saves-<date>` beside `settings.ini` (the five newest copies are kept). If the copy fails, the session does not
+start; if there is no save to copy yet, it starts and F1 says that there is no copy. To go back: close the game, and
+put the content of that folder in place of the `saves` folder beside `settings.ini`.
+
+A guest joins out of the shooting between players (the engine's passive mode): a host's word alone does not get them
+hurt by the others, nor the others by them.
 
 Of what a host, a player or a server sends, only what is named in `crates/leonida-coop/src/guard.rs` reaches the
 game: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather

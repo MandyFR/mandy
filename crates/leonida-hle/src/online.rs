@@ -224,10 +224,14 @@ const CONNECT_MAX: Duration = Duration::from_secs(60);
 
 fn connect(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
     attach(settings)?;
-    keep_saves(&folder(settings)).map_err(|e| {
+    let kept = keep_saves(&folder(settings)).map_err(|e| {
         tracing::warn!("online: the saves could not be copied: {e}");
         format("online.err.saves", &[&e])
     })?;
+    if kept == 0 {
+        tracing::warn!("online: no save was found to copy; the session goes on without a copy");
+        tell(t("online.no_saves").to_owned());
+    }
     if GIVEN_UP.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -238,7 +242,13 @@ fn connect(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
                 .map_err(|e| plain(&e));
         }
         Ask::HostCode => coop::start_host_session_smart_async(name.to_owned()),
-        Ask::Join(text) => coop::start_join_smart_async(text, name.to_owned()),
+        Ask::Join(text) => {
+            // A host may let the players shoot each other, a changed one at any time, and what
+            // that costs stays in this player's save: a guest neither hurts nor is hurt until they
+            // say otherwise themselves.
+            coop::set_passive_mode(true);
+            coop::start_join_smart_async(text, name.to_owned())
+        }
     };
     if !started {
         return Err(t("online.status.connecting").to_owned());
@@ -280,20 +290,37 @@ fn plain(reason: &str) -> String {
 /// How many copies of the saves are kept, the newest ones.
 const COPIES: usize = 5;
 
-/// Copies the title's saves to `<online>\saves-<date>`, before a session changes anything.
-fn keep_saves(online: &Path) -> std::io::Result<()> {
-    let to = online.join(format!("saves-{}", now_text()));
-    let files = crate::modules::xgamesave::copy_saves(&to)?;
-    if files != 0 {
-        tracing::info!(
-            "online: {files} files of the saves copied to {}",
-            to.display()
-        );
-        for old in to_drop(copies(online), COPIES) {
-            let _ = std::fs::remove_dir_all(online.join(old));
+/// Copies the title's saves to `<online>\saves-<date>`, before a session changes anything, and
+/// gives how many files: 0, no save was found.
+fn keep_saves(online: &Path) -> std::io::Result<usize> {
+    keep_copy(online, &now_text(), crate::modules::xgamesave::copy_saves)
+}
+
+/// [`keep_saves`] with what copies. A copy that failed on its way, or of nothing, is taken away: it
+/// would count as one of the [`COPIES`] and push a good one out.
+fn keep_copy(
+    online: &Path,
+    now: &str,
+    copy: impl FnOnce(&Path) -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    let to = online.join(format!("saves-{now}"));
+    let ours = !to.exists();
+    let copied = copy(&to);
+    if !matches!(copied, Ok(1..)) {
+        if ours && to.exists() {
+            let _ = std::fs::remove_dir_all(&to);
         }
+        return copied;
     }
-    Ok(())
+    let files = copied?;
+    tracing::info!(
+        "online: {files} files of the saves copied to {}",
+        to.display()
+    );
+    for old in to_drop(copies(online), COPIES) {
+        let _ = std::fs::remove_dir_all(online.join(old));
+    }
+    Ok(files)
 }
 
 fn copies(online: &Path) -> Vec<String> {
@@ -750,6 +777,38 @@ mod tests {
         );
         assert_eq!(plain(""), t("online.err.no_answer"));
         assert!(plain("Something new").contains("Something new"));
+    }
+
+    #[test]
+    fn a_copy_that_failed_or_of_nothing_is_not_one_of_those_kept() {
+        let online = std::env::temp_dir().join(format!("leonida-keep-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&online);
+        let write = |to: &Path| {
+            std::fs::create_dir_all(to)?;
+            std::fs::write(to.join("0"), b"save")
+        };
+        let day = |n: usize| format!("2026-12-{n:02}_000000");
+        for n in 1..=COPIES {
+            assert_eq!(keep_copy(&online, &day(n), |to| write(to).map(|()| 1)).unwrap(), 1);
+        }
+        let all = || {
+            let mut all = copies(&online);
+            all.sort_unstable();
+            all
+        };
+        let good = all();
+        assert_eq!(good.len(), COPIES);
+        // The disk is full after the first file; then no save at all, its folder made or not.
+        let full = || std::io::Error::other("the disk is full");
+        assert!(keep_copy(&online, &day(20), |to| write(to).and(Err(full()))).is_err());
+        let empty = |to: &Path| std::fs::create_dir_all(to).map(|()| 0);
+        assert_eq!(keep_copy(&online, &day(21), empty).unwrap(), 0);
+        assert_eq!(keep_copy(&online, &day(22), |_| Ok(0)).unwrap(), 0);
+        assert_eq!(all(), good);
+        // The next good one takes the oldest one's place.
+        assert_eq!(keep_copy(&online, &day(23), |to| write(to).map(|()| 1)).unwrap(), 1);
+        assert_eq!(all()[..COPIES - 1], good[1..]);
+        std::fs::remove_dir_all(&online).unwrap();
     }
 
     #[test]

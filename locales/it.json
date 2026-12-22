@@ -315,6 +315,7 @@
         "online.err.build": "Il gioco online richiede la versione 1.0.2.1 del gioco, e la tua è un'altra.",
         "online.err.hook": "Il gioco online non è potuto partire. Riavvia il gioco e riprova.",
         "online.err.saves": "Non è stato possibile copiare i salvataggi, quindi non è partito nulla: {0}",
+        "online.no_saves": "Nessun salvataggio trovato da copiare: non c’è una copia di prima di questa sessione.",
         "online.err.no_room": "Nessuna sessione ha questo codice. Controllalo con l'host.",
         "online.err.full": "Questa sessione è piena.",
         "online.err.password": "Questa sessione ha una password: scrivi il codice, i due punti, poi la password.",
