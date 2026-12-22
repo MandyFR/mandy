@@ -20,8 +20,11 @@ pub(crate) const COOKIE: usize = 32;
 pub(crate) const SHARE: usize = 32;
 pub(crate) const PROOF: usize = 32;
 pub(crate) const SALT: usize = 16;
-/// The session's key once sealed.
-pub(crate) const SEALED: usize = 32 + 16;
+/// Drawn by each player for a session: what tells their packets' key from the one of another
+/// player, or of the same one who came back with the count at zero again.
+pub(crate) const EPOCH: usize = 16;
+/// The session's key and the host's epoch once sealed.
+pub(crate) const SEALED: usize = 32 + EPOCH + 16;
 
 /// `None` only when the system gives no random numbers.
 pub(crate) fn random<const N: usize>() -> Option<[u8; N]> {
@@ -168,13 +171,15 @@ fn mac(key: &hmac::Key, what: &[u8]) -> [u8; PROOF] {
 }
 
 impl Agreed {
-    pub(crate) fn guest_proof(&self) -> [u8; PROOF] {
-        mac(&self.guest, b"guest")
+    /// The guest knows the secret, and this is its epoch.
+    pub(crate) fn guest_proof(&self, epoch: &[u8; EPOCH]) -> [u8; PROOF] {
+        mac(&self.guest, &[b"guest", epoch.as_slice()].concat())
     }
 
     /// In constant time, as every check here (`ring::hmac::verify`).
-    pub(crate) fn is_guest(&self, proof: &[u8; PROOF]) -> bool {
-        hmac::verify(&self.guest, b"guest", proof).is_ok()
+    pub(crate) fn is_guest(&self, proof: &[u8; PROOF], epoch: &[u8; EPOCH]) -> bool {
+        let said = [b"guest", epoch.as_slice()].concat();
+        hmac::verify(&self.guest, &said, proof).is_ok()
     }
 
     pub(crate) fn host_proof(&self) -> [u8; PROOF] {
@@ -190,10 +195,10 @@ impl Agreed {
         Some(aead::LessSafeKey::new(key))
     }
 
-    /// The session's key for this guest. The sealing key is this exchange's and seals this one
-    /// thing, always the same, so its nonce may be 0.
-    pub(crate) fn seal(&self, room: &RoomKey) -> Option<[u8; SEALED]> {
-        let mut out = room.bytes.to_vec();
+    /// The session's key for this guest, and the host's epoch. The sealing key is this exchange's
+    /// and seals this one thing, always the same, so its nonce may be 0.
+    pub(crate) fn seal(&self, room: &RoomKey, epoch: &[u8; EPOCH]) -> Option<[u8; SEALED]> {
+        let mut out = [room.bytes.as_slice(), epoch].concat();
         let nonce = aead::Nonce::assume_unique_for_key([0; 12]);
         let what = aead::Aad::from(b"room key");
         self.sealing()?
@@ -202,12 +207,13 @@ impl Agreed {
         out.try_into().ok()
     }
 
-    pub(crate) fn open(&self, sealed: &[u8; SEALED]) -> Option<RoomKey> {
+    pub(crate) fn open(&self, sealed: &[u8; SEALED]) -> Option<(RoomKey, [u8; EPOCH])> {
         let mut all = *sealed;
         let nonce = aead::Nonce::assume_unique_for_key([0; 12]);
         let what = aead::Aad::from(b"room key");
-        let room = self.sealing()?.open_in_place(nonce, what, &mut all).ok()?;
-        Some(RoomKey::from(<[u8; 32]>::try_from(&*room).ok()?))
+        let both = self.sealing()?.open_in_place(nonce, what, &mut all).ok()?;
+        let (room, epoch) = both.split_first_chunk::<32>()?;
+        Some((RoomKey::from(*room), (&*epoch).try_into().ok()?))
     }
 }
 
@@ -232,19 +238,27 @@ impl RoomKey {
         random().map(Self::from)
     }
 
-    fn said(from: u32, to: u32, cookie: &[u8; COOKIE]) -> Vec<u8> {
+    fn said(from: u32, to: u32, cookie: &[u8; COOKIE], epoch: &[u8; EPOCH]) -> Vec<u8> {
         [
             b"here".as_slice(),
             &from.to_le_bytes(),
             &to.to_le_bytes(),
             cookie,
+            epoch,
         ]
         .concat()
     }
 
-    /// `from` tells `to` it is in the session, over the number `to` made for its address.
-    pub(crate) fn prove(&self, from: u32, to: u32, cookie: &[u8; COOKIE]) -> [u8; PROOF] {
-        mac(&self.key, &Self::said(from, to, cookie))
+    /// `from` tells `to` it is in the session, over the number `to` made for its address, and
+    /// which epoch is its own.
+    pub(crate) fn prove(
+        &self,
+        from: u32,
+        to: u32,
+        cookie: &[u8; COOKIE],
+        epoch: &[u8; EPOCH],
+    ) -> [u8; PROOF] {
+        mac(&self.key, &Self::said(from, to, cookie, epoch))
     }
 
     pub(crate) fn proves(
@@ -252,9 +266,100 @@ impl RoomKey {
         from: u32,
         to: u32,
         cookie: &[u8; COOKIE],
+        epoch: &[u8; EPOCH],
         proof: &[u8; PROOF],
     ) -> bool {
-        hmac::verify(&self.key, &Self::said(from, to, cookie), proof).is_ok()
+        hmac::verify(&self.key, &Self::said(from, to, cookie, epoch), proof).is_ok()
+    }
+
+    /// The key of the packets that `who` sends in this epoch. Those who have the session's key can
+    /// all work it out: it tells them from strangers, not from each other.
+    pub(crate) fn of(&self, who: u32, epoch: &[u8; EPOCH]) -> Option<Voice> {
+        let keys = hkdf::Salt::new(hkdf::HKDF_SHA256, b"mandy packets v1").extract(&self.bytes);
+        let who = who.to_le_bytes();
+        let info = [who.as_slice(), epoch];
+        let key = keys.expand(&info, &aead::CHACHA20_POLY1305).ok()?;
+        Some(Voice(aead::LessSafeKey::new(key.into())))
+    }
+}
+
+/// What a sealed packet has more than the one inside.
+pub(crate) const TAG: usize = 16;
+
+/// The key of one player's packets.
+pub(crate) struct Voice(aead::LessSafeKey);
+
+impl Voice {
+    /// The number of a packet is its nonce: never twice with one key.
+    fn nonce(number: u64) -> aead::Nonce {
+        let mut out = [0u8; aead::NONCE_LEN];
+        out[4..].copy_from_slice(&number.to_le_bytes());
+        aead::Nonce::assume_unique_for_key(out)
+    }
+
+    /// Seals what follows the first `head` bytes of `packet`, for the player `to`; the head stays
+    /// readable, and none of it can be changed.
+    pub(crate) fn seal(&self, number: u64, to: u32, packet: &mut Vec<u8>, head: usize) -> bool {
+        let about = [&packet[..head], &to.to_le_bytes()].concat();
+        let about = aead::Aad::from(about.as_slice());
+        let (nonce, body) = (Self::nonce(number), &mut packet[head..]);
+        let Ok(tag) = self.0.seal_in_place_separate_tag(nonce, about, body) else {
+            return false;
+        };
+        packet.extend_from_slice(tag.as_ref());
+        true
+    }
+
+    /// What `packet` has in it behind its head, if that player sealed it for `to`.
+    pub(crate) fn open(&self, number: u64, to: u32, packet: &[u8], head: usize) -> Option<Vec<u8>> {
+        let about = [packet.get(..head)?, &to.to_le_bytes()].concat();
+        let mut body = packet[head..].to_vec();
+        let about = aead::Aad::from(about.as_slice());
+        let nonce = Self::nonce(number);
+        let long = self.0.open_in_place(nonce, about, &mut body).ok()?.len();
+        body.truncate(long);
+        Some(body)
+    }
+}
+
+/// How far behind the newest a packet may come: those of one player go two ways, straight and
+/// through the relay, and are on them for up to a second.
+pub(crate) const BEHIND: u64 = 1_024;
+
+/// The numbers of the packets that came from one player: each is taken once.
+pub(crate) struct Came {
+    newest: u64,
+    /// One bit for each of the last [`BEHIND`].
+    seen: [u64; BEHIND as usize / 64],
+}
+
+impl Came {
+    pub(crate) const NEW: Self = Self {
+        newest: 0,
+        seen: [0; BEHIND as usize / 64],
+    };
+
+    fn bit(number: u64) -> (usize, u64) {
+        ((number % BEHIND / 64) as usize, 1 << (number % 64))
+    }
+
+    /// Whether that packet has not come yet, as far as is known; one too old counts as come, and
+    /// so does 0, which no packet has.
+    pub(crate) fn is_new(&self, number: u64) -> bool {
+        let (at, bit) = Self::bit(number);
+        let late = number > 0 && self.newest.saturating_sub(number) < BEHIND;
+        number > self.newest || (late && self.seen[at] & bit == 0)
+    }
+
+    pub(crate) fn note(&mut self, number: u64) {
+        // (Those in between have not come.)
+        for skipped in (self.newest + 1..=number).rev().take(BEHIND as usize) {
+            let (at, bit) = Self::bit(skipped);
+            self.seen[at] &= !bit;
+        }
+        self.newest = self.newest.max(number);
+        let (at, bit) = Self::bit(number);
+        self.seen[at] |= bit;
     }
 }
 
@@ -296,6 +401,8 @@ impl Cookies {
 mod tests {
     use super::*;
 
+    const EP: [u8; EPOCH] = [1; EPOCH];
+
     fn about(cookie: &[u8; COOKIE]) -> About<'_> {
         About {
             guest: 1,
@@ -320,17 +427,22 @@ mod tests {
         let strong = Strong([9; 32]);
         let cookie = [3; COOKIE];
         let (guest, host) = exchange(&strong, &strong, &about(&cookie), &about(&cookie));
-        assert!(host.is_guest(&guest.guest_proof()) && guest.is_host(&host.host_proof()));
-        // One side's proof is not the other's, nor is a proof with one bit changed.
-        assert!(!guest.is_host(&guest.guest_proof()) && !host.is_guest(&host.host_proof()));
+        let (hers, his) = ([1; EPOCH], [2; EPOCH]);
+        let proof = guest.guest_proof(&hers);
+        assert!(host.is_guest(&proof, &hers) && guest.is_host(&host.host_proof()));
+        // One side's proof is not the other's, nor is a proof with one bit changed, or one that
+        // says another epoch.
+        assert!(!guest.is_host(&proof) && !host.is_guest(&host.host_proof(), &hers));
+        assert!(!host.is_guest(&proof, &his));
         for bit in 0..256 {
-            let mut proof = guest.guest_proof();
+            let mut proof = proof;
             proof[bit / 8] ^= 1 << (bit % 8);
-            assert!(!host.is_guest(&proof));
+            assert!(!host.is_guest(&proof, &hers));
         }
         let room = RoomKey::random().unwrap();
-        let sealed = host.seal(&room).unwrap();
-        assert_eq!(guest.open(&sealed).unwrap().bytes, room.bytes);
+        let sealed = host.seal(&room, &his).unwrap();
+        let (key, epoch) = guest.open(&sealed).unwrap();
+        assert_eq!((key.bytes, epoch), (room.bytes, his));
         assert!(
             !sealed
                 .windows(8)
@@ -347,7 +459,7 @@ mod tests {
         let (cookie, elsewhere) = ([3; COOKIE], [4; COOKIE]);
         let is = |strong: &Strong, guest: &About| {
             let (g, h) = exchange(strong, &Strong([9; 32]), guest, &about(&cookie));
-            h.is_guest(&g.guest_proof()) || g.is_host(&h.host_proof())
+            h.is_guest(&g.guest_proof(&EP), &EP) || g.is_host(&h.host_proof())
         };
         assert!(is(&strong, &about(&cookie)));
         assert!(!is(&other, &about(&cookie)));
@@ -383,7 +495,7 @@ mod tests {
         // And two exchanges with the same secret have nothing in common.
         let (a, _) = exchange(&strong, &strong, &about(&cookie), &about(&cookie));
         let (b, _) = exchange(&strong, &strong, &about(&cookie), &about(&cookie));
-        assert_ne!(a.guest_proof(), b.guest_proof());
+        assert_ne!(a.guest_proof(&EP), b.guest_proof(&EP));
         // A half that is no point: an exchange with it would be the same for everybody.
         let half = Half::new().unwrap();
         assert!(
@@ -448,13 +560,105 @@ mod tests {
     fn the_room_key_speaks_for_one_player_to_one_other() {
         let (room, other) = (RoomKey::random().unwrap(), RoomKey::random().unwrap());
         let cookie = [5; COOKIE];
-        let proof = room.prove(1, 2, &cookie);
-        assert!(room.proves(1, 2, &cookie, &proof));
+        let proof = room.prove(1, 2, &cookie, &EP);
+        assert!(room.proves(1, 2, &cookie, &EP, &proof));
         assert!(
-            !room.proves(2, 1, &cookie, &proof),
+            !room.proves(2, 1, &cookie, &EP, &proof),
             "sent back to who asked"
         );
-        assert!(!room.proves(1, 3, &cookie, &proof) && !room.proves(1, 2, &[6; COOKIE], &proof));
-        assert!(!other.proves(1, 2, &cookie, &proof));
+        assert!(!room.proves(1, 3, &cookie, &EP, &proof));
+        assert!(!room.proves(1, 2, &[6; COOKIE], &EP, &proof));
+        assert!(!room.proves(1, 2, &cookie, &[2; EPOCH], &proof));
+        assert!(!other.proves(1, 2, &cookie, &EP, &proof));
+    }
+
+    #[test]
+    fn a_packet_is_one_players_for_one_other_once_sealed() {
+        let room = RoomKey::random().unwrap();
+        let ann = room.of(1, &EP).unwrap();
+        let mut packet = b"headI am at 210, 300".to_vec();
+        assert!(ann.seal(7, 2, &mut packet, 4));
+        assert_eq!(packet.len(), 4 + 16 + TAG);
+        assert_eq!(packet[..4], *b"head");
+        assert!(!packet.windows(4).any(|w| w == b"210,"));
+        let open = |v: &Voice, number, to, p: &[u8]| v.open(number, to, p, 4);
+        assert_eq!(open(&ann, 7, 2, &packet).unwrap(), b"I am at 210, 300");
+        assert!(open(&ann, 8, 2, &packet).is_none(), "another number");
+        assert!(open(&ann, 7, 3, &packet).is_none(), "for somebody else");
+        for of in [
+            room.of(2, &EP),
+            room.of(1, &[2; EPOCH]),
+            RoomKey::random().unwrap().of(1, &EP),
+        ] {
+            assert!(open(&of.unwrap(), 7, 2, &packet).is_none());
+        }
+        for at in 0..packet.len() {
+            let mut torn = packet.clone();
+            torn[at] ^= 1;
+            assert!(open(&ann, 7, 2, &torn).is_none(), "byte {at}, the head too");
+        }
+        for long in 0..packet.len() {
+            assert!(open(&ann, 7, 2, &packet[..long]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_packet_counts_once_in_whatever_order_they_come() {
+        let mut came = Came::NEW;
+        let mut take = |n: u64| {
+            let new = came.is_new(n);
+            if new {
+                came.note(n);
+            }
+            new
+        };
+        assert!(!take(0), "the count begins at 1");
+        for n in [1, 2, 5, 3, 4] {
+            assert!(take(n) && !take(n), "{n}");
+        }
+        // Some lost, some late, and the late ones once.
+        assert!(take(900) && take(6) && !take(6) && !take(5));
+        assert!(take(1_500) && take(700) && !take(700) && !take(900));
+        assert!(!take(1_500 - BEHIND), "too late to be known");
+        assert!(take(1_500 - BEHIND + 1));
+        // Far ahead, nothing of before is taken for new.
+        assert!(take(1 << 40) && !take(1_499) && take((1 << 40) - 1));
+        // As a plain list of what came would have it, over a long shuffled way.
+        let (mut came, mut all) = (Came::NEW, std::collections::HashSet::new());
+        let mut at = 1u64;
+        for i in 0..20_000u64 {
+            at = at.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let n = (i / 2 + 1_100 - (at >> 33) % 1_000).max(1);
+            let new = came.is_new(n);
+            assert_eq!(new, !all.contains(&n), "{n}");
+            came.note(n);
+            all.insert(n);
+        }
+    }
+
+    /// What sealing costs, as `docs/online.md` gives it. Run in release with `--ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_packet_takes() {
+        let voice = RoomKey::random().unwrap().of(1, &EP).unwrap();
+        for long in [160, 1_134] {
+            let plain = vec![7u8; long];
+            let (mut seal, mut open) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+            for number in 1..=200_000 {
+                let mut packet = plain.clone();
+                let from = std::time::Instant::now();
+                assert!(voice.seal(number, 2, &mut packet, 12));
+                seal += from.elapsed();
+                let from = std::time::Instant::now();
+                assert!(voice.open(number, 2, &packet, 12).is_some());
+                open += from.elapsed();
+            }
+            println!(
+                "{long} bytes: sealed in {:?}, opened in {:?}",
+                seal / 200_000,
+                open / 200_000
+            );
+        }
     }
 }

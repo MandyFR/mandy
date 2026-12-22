@@ -7,8 +7,8 @@
 // address a player joined from), so that a stranger who learned an address, or one player of the
 // lobby, cannot speak for another player, for the host or for a server. In a session with a door
 // (`leonida_door.rs`: every one this PC hosts, or joins with a whole invitation) that is the
-// address a player proved to be at; the rest here is for a guest of an older host. A forged source
-// address still passes: only a mark on every packet would stop that.
+// address a player proved to be at, and every packet is sealed besides; the rest here is for a
+// guest of an older host, where a forged source address still passes.
 
 /// Where the engine's sockets listen: everywhere, or in the tests on this PC alone, from where
 /// Windows lets nothing out to the network.
@@ -834,8 +834,8 @@ mod leonida_rx_tests {
         ask.extend([0; 64]);
         // (Answered there; asked in turn.)
         let does = |rt: &CoopRuntime, from: &str| {
-            let mut seen = Vec::new();
-            assert!(!door_lets_in(rt, addr(from), &ask, &mut seen), "for the engine");
+            let (mut seen, mut buf, mut n) = (Vec::new(), ask.clone(), ask.len());
+            assert!(!door_lets_in(rt, addr(from), &mut buf, &mut n, &mut seen), "for the engine");
             (
                 matches!(seen[0], AtDoor::Said { known: true, .. }),
                 matches!(seen[1..], [AtDoor::Stranger { id: HOST, .. }]),
@@ -857,9 +857,10 @@ mod leonida_rx_tests {
             burst_count: 0,
         });
         assert_eq!(all(&rt), [(true, false), NO, NO], "nor in, for a port nobody knows");
-        // Not the address on their network, which anybody at their public one may give for them.
+        // On the network they share, the address the player gave through the relay.
         rt.pending_punch_targets[0].lan_addr = Some(addr("192.168.1.20:7788"));
-        assert_eq!(does(&rt, "192.168.1.20:7788"), NO);
+        assert_eq!(does(&rt, "192.168.1.20:7788"), (true, false));
+        assert_eq!(does(&rt, "192.168.1.66:7788"), NO);
         // In a direct session, the address this player joined.
         rt.door = leonida_invite::Door::guest(secret(), &[], GUEST, Way::Straight(addr(there)), 0);
         (rt.relay_addr, rt.host_addr) = (None, Some(addr(there)));

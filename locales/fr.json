@@ -320,7 +320,7 @@
         "online.err.invite_wrong": "Cette invitation n’est pas celle de cette partie. Demande à ton ami celle qu’il a maintenant.",
         "online.invite_old": "Copie l’invitation entière (Mandy 2.2.0+)",
         "online.err.not_said": "Le message n'a pas été envoyé.",
-        "online.warning": "Rien n’est chiffré et ton adresse IP est visible des autres joueurs, du serveur des codes, de Cloudflare et de Google : joue seulement avec des gens que tu connais.",
+        "online.warning": "Ton adresse IP est visible des autres joueurs, du serveur des codes, de Cloudflare et de Google : joue seulement avec des gens que tu connais.",
         "online.open_port.label": "Ouvrir le port sur ma box (UPnP)",
         "online.open_port.about": "Ta box laisse entrer tes amis, utile si le code ne suffit pas. Le port est refermé quand tu quittes.",
         "online.names.label": "Pseudos au-dessus des joueurs",

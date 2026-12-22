@@ -27,8 +27,9 @@ const MARK: u8 = b'M';
 const VERSION: u8 = 1;
 const HEADER: usize = 14;
 const THING_SIZE: usize = 47;
-/// The most things of a list: what one packet holds, inside a relay's too.
-pub const MAX_THINGS: usize = 24;
+/// The most things of a list: what one packet holds, inside a relay's too and sealed
+/// (`leonida-invite`), which takes 23 bytes.
+pub const MAX_THINGS: usize = 23;
 
 /// Someone is at the wheel in the world of the player who made it.
 pub const THING_DRIVEN: u8 = 1 << 0;
@@ -323,10 +324,11 @@ mod tests {
     }
 
     #[test]
-    fn each_message_is_read_back_as_it_was_and_fits_a_relay() {
+    fn each_message_is_read_back_as_it_was_and_fits_a_relay_sealed() {
         for p in all_messages() {
             let bytes = p.encode();
-            assert!(bytes.len() <= MAX_RELAY_INNER_PAYLOAD, "{} bytes", bytes.len());
+            let sealed = bytes.len() + leonida_invite::SEALING;
+            assert!(sealed <= MAX_RELAY_INNER_PAYLOAD, "{sealed} bytes");
             let read = SharePacket::decode(&bytes).expect("its own bytes");
             assert_eq!(read.encode(), bytes);
             assert_eq!(MycpPacket::decode(&bytes), Some(MycpPacket::Share(read.clone())));

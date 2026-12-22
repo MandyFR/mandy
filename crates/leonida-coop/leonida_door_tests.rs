@@ -241,7 +241,23 @@ impl Pal {
         self.sock.local_addr().unwrap()
     }
 
+    /// As a player's engine does: sealed for who is in.
     fn send(&mut self, way: Way, bytes: &[u8]) {
+        let door = self
+            .door
+            .as_ref()
+            .filter(|_| !leonida_invite::is_ours(bytes));
+        let sealed = door.and_then(|door| {
+            let id = match way {
+                Way::Relay(id) => Some(id),
+                Way::Straight(at) => door.at(at),
+            };
+            door.seals(id?, bytes)
+        });
+        self.sends_as_it_is(way, sealed.as_deref().unwrap_or(bytes));
+    }
+
+    fn sends_as_it_is(&mut self, way: Way, bytes: &[u8]) {
         let (to, bytes) = match way {
             Way::Straight(to) => (to, bytes.to_vec()),
             Way::Relay(id) => {
@@ -307,7 +323,7 @@ impl Pal {
                     let (asks, cookie) = (&payload[9..13], &payload[17..49]);
                     let mut here = [&payload[..8], &[7]].concat();
                     here.extend(self.id.to_le_bytes());
-                    here.extend([asks, cookie, &[7; 32]].concat());
+                    here.extend([asks, cookie, &[7; 32 + 16]].concat());
                     self.send(way, &here);
                 }
                 // (The relay says where the engine is.)
@@ -320,6 +336,8 @@ impl Pal {
             if of_a_pal {
                 continue;
             }
+            let opened = self.door.as_ref().and_then(|d| d.opens(way, payload, now));
+            let payload = opened.as_deref().unwrap_or(payload);
             match RelayMessage::decode(payload) {
                 // As every engine did, whoever asked.
                 Some(RelayMessage::Ping { nonce, client_ms }) => {
@@ -384,6 +402,17 @@ impl Pal {
             })
     }
 
+    /// Nothing that came to them could be read on the way: no name and no place.
+    fn is_read_by_nobody_else(&self) {
+        for b in &self.came {
+            let has = |what: &[u8]| b.windows(what.len()).any(|w| w == what);
+            assert!(
+                !has(OURS.as_bytes()) && !has(&SPOT[0].to_le_bytes()),
+                "{b:?}"
+            );
+        }
+    }
+
     /// Nothing of the session came to them: no name, no place, no packet of the game, but what an
     /// older player is told.
     fn knows_nothing(&self) {
@@ -393,13 +422,7 @@ impl Pal {
                 "{way:?} {b:?}"
             );
         }
-        for b in &self.came {
-            let has = |what: &[u8]| b.windows(what.len()).any(|w| w == what);
-            assert!(
-                !has(OURS.as_bytes()) && !has(&SPOT[0].to_le_bytes()),
-                "{b:?}"
-            );
-        }
+        self.is_read_by_nobody_else();
     }
 
     fn told(&self) -> usize {
@@ -984,18 +1007,15 @@ fn nothing_is_sent_past_the_door() {
         }
         .encode()
     };
-    assert_eq!(door_sends(&rt, &to(EVE), at), Some(false));
-    assert_eq!(door_sends(&rt, &to(FRIEND), at), None);
-    assert_eq!(
-        door_sends(&rt, &state, at),
-        Some(false),
-        "not to the relay itself"
-    );
-    assert_eq!(door_sends(&rt, &state, eve.here()), Some(false));
-    assert_eq!(
-        door_sends(&rt, &state, "198.51.100.9:4000".parse().unwrap()),
-        Some(false)
-    );
+    assert!(!door_sends(&rt, &to(EVE), at));
+    assert!(door_sends(&rt, &to(FRIEND), at));
+    assert!(!door_sends(&rt, &state, at), "not to the relay itself");
+    assert!(!door_sends(&rt, &state, eve.here()));
+    assert!(!door_sends(
+        &rt,
+        &state,
+        "198.51.100.9:4000".parse().unwrap()
+    ));
     drop(rt);
     friend.heard.clear();
     let rt = COOP_RUNTIME.lock().unwrap();
@@ -1007,7 +1027,52 @@ fn nothing_is_sent_past_the_door() {
     friend.step();
     eve.step();
     assert!(friend.states().next().is_some());
+    friend.is_read_by_nobody_else();
     eve.knows_nothing();
+}
+
+/// The longest packets there are go through a relay sealed, whole; and as many bytes more are too
+/// many, which the relay's frame would cut without a word.
+#[test]
+fn the_longest_packets_go_through_a_relay_sealed() {
+    let (_shut, _relay, at, code, secret) = Shut::room();
+    let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
+    assert!(until(&mut [&mut friend], |p| p[0].hears_us()));
+    use menyoo_mp_proto::{WORLD_SYNC_ENTRY_SIZE, WORLD_SYNC_MAX_PER_PACKET};
+    let thing = menyoo_mp_proto::Thing {
+        model: 7,
+        pos: SPOT,
+        ..Default::default()
+    };
+    let things = menyoo_mp_proto::SharePacket {
+        peer_id: 1,
+        seq: 1,
+        msg: menyoo_mp_proto::ShareMsg::Things {
+            kind: menyoo_mp_proto::ThingKind::Object,
+            things: vec![thing; menyoo_mp_proto::MAX_THINGS],
+        },
+    }
+    .encode();
+    let most = menyoo_mp_proto::MAX_RELAY_INNER_PAYLOAD - leonida_invite::SEALING;
+    let world = 12 + WORLD_SYNC_MAX_PER_PACKET * (WORLD_SYNC_ENTRY_SIZE + 1);
+    assert!(
+        things.len() <= most && world <= most,
+        "{} {world}",
+        things.len()
+    );
+    let mut long = things.clone();
+    long.resize(most, 9);
+    friend.heard.clear();
+    let rt = COOP_RUNTIME.lock().unwrap();
+    let door = rt.door.as_ref().unwrap();
+    let out = |b: &[u8]| sealed_out_locked(&rt, door, FRIEND, Way::Relay(FRIEND), b);
+    assert!(out(&things) && out(&long));
+    assert!(!out(&[long.as_slice(), &[9]].concat()));
+    drop(rt);
+    std::thread::sleep(Duration::from_millis(50));
+    friend.step();
+    let came = |b: &Vec<u8>| friend.heard.iter().any(|(_, h)| h == b);
+    assert!(came(&things) && came(&long));
 }
 
 /// The port of the engine on this PC, and its number.
@@ -1072,6 +1137,98 @@ fn room_a_question_passed_on_lets_nobody_in() {
     assert!(until(&mut [&mut host], |p| p[0].hears_us() && there() == [FRIEND]));
     assert!(passes_on(&mut host) > 2);
     assert!(is_active() && there() == [FRIEND]);
+}
+
+/// What comes from a friend's own address, or from the relay in their name, counts only as they
+/// sealed it: an address can be forged, and the relay or somebody at home can speak for them.
+#[test]
+fn only_what_a_friend_sealed_is_theirs() {
+    let far = |seq: u16| {
+        let state = CoopPacket {
+            kind: PKT_STATE,
+            peer_id: FRIEND,
+            name: "Pal".into(),
+            pos: [SPOT[0] + 900.0, SPOT[1], SPOT[2]],
+            seq,
+            tx_stamp_ms: 900_000 + u32::from(seq),
+            ..CoopPacket::default()
+        };
+        state.encode()
+    };
+    let quit = CoopPacket {
+        kind: PKT_BYE,
+        peer_id: FRIEND,
+        ..CoopPacket::default()
+    }
+    .encode();
+    let forges = |friend: &mut Pal, way: Way| {
+        for n in 0..40 {
+            friend.sends_as_it_is(way, &far(20_000 + n));
+            friend.sends_as_it_is(way, &quit);
+            // Sealed, by nobody.
+            let is = |b: &[u8]| {
+                leonida_invite::is_sealed(b)
+                    || (b.len() > 24 && leonida_invite::is_sealed(&b[24..]))
+            };
+            let mut torn = friend.said.iter().rfind(|(_, b)| is(b)).unwrap().1.clone();
+            let last = torn.len() - 1;
+            torn[last] ^= 1;
+            let _ = friend.sock.send_to(&torn, friend.to);
+            go(&mut [&mut *friend], 10);
+        }
+        assert_eq!(there(), [FRIEND]);
+        let x = COOP_RUNTIME.lock().unwrap().peers[0].last_pos[0];
+        assert_eq!(x, SPOT[0] + 3.0);
+        friend.is_read_by_nobody_else();
+    };
+    {
+        let (_shut, host, secret) = Shut::direct();
+        let mut friend = Pal::comes(FRIEND, host, Some(secret));
+        assert!(until(&mut [&mut friend], |p| p[0].hears_us()
+            && there() == [FRIEND]));
+        forges(&mut friend, Way::Straight(host));
+    }
+    let (_shut, _relay, at, code, secret) = Shut::room();
+    let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
+    assert!(until(&mut [&mut friend], |p| p[0].hears_us()
+        && there() == [FRIEND]));
+    let (_, us) = us();
+    forges(&mut friend, Way::Relay(us));
+}
+
+/// Where a player is on their network, only they say: the relay passes on what anybody at their
+/// public address says in their name, and a question is answered at an address so named.
+#[test]
+fn room_nobody_gives_an_address_in_a_friends_name() {
+    let (_shut, _relay, at, code, secret) = Shut::room();
+    let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
+    let mut eve = Pal::enters(EVE, at, code, None);
+    let mut all = [&mut friend, &mut eve];
+    assert!(until(&mut all, |p| p[0].hears_us() && there() == [FRIEND]));
+    let (_, us) = us();
+    let says = |lan: SocketAddr| {
+        RelayMessage::PunchSync {
+            room_code: code,
+            nat_type: NAT_UNKNOWN,
+            punch_epoch: 9,
+            sender_peer_id: FRIEND,
+            target_peer_id: us,
+            local_lan_addr: WireAddr::from_socket_addr(lan),
+            tx_stamp_ms: 0,
+        }
+        .encode()
+    };
+    let named = |a: SocketAddr| is_named_at(&COOP_RUNTIME.lock().unwrap(), FRIEND, a);
+    let there = eve.here();
+    for _ in 0..20 {
+        eve.sock.send_to(&says(there), at).unwrap();
+        eve.sends_as_it_is(Way::Relay(us), &says(there));
+        go(&mut [&mut friend, &mut eve], 10);
+        assert!(!named(there), "by a stranger");
+    }
+    let hers = SocketAddr::from((Ipv4Addr::LOCALHOST, 4_321));
+    friend.send(Way::Relay(us), &says(hers));
+    assert!(until(&mut [&mut friend, &mut eve], |_| named(hers)));
 }
 
 /// The relay makes the one who has been in the room for longest its host. A stranger with the

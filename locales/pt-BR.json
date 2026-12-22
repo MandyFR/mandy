@@ -316,7 +316,7 @@
         "online.err.invite_wrong": "Este convite não é desta sessão. Peça ao seu amigo o que ele tem agora.",
         "online.invite_old": "Copie o convite inteiro (Mandy 2.2.0+)",
         "online.err.not_said": "A mensagem não foi enviada.",
-        "online.warning": "Nada é criptografado, e seu endereço IP é visto pelos outros jogadores, pelo servidor dos códigos, pela Cloudflare e pelo Google: jogue só com pessoas que você conhece.",
+        "online.warning": "Seu endereço IP é visto pelos outros jogadores, pelo servidor dos códigos, pela Cloudflare e pelo Google: jogue só com pessoas que você conhece.",
         "online.open_port.label": "Abrir a porta no meu roteador (UPnP)",
         "online.open_port.about": "Seu roteador deixa seus amigos entrarem, útil se o código não bastar. A porta é fechada quando você sai.",
         "online.names.label": "Nomes sobre os jogadores",

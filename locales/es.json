@@ -318,7 +318,7 @@
         "online.err.invite_wrong": "Esta invitación no es la de esta partida. Pide a tu amigo la que tiene ahora.",
         "online.invite_old": "Copia la invitación entera (Mandy 2.2.0+)",
         "online.err.not_said": "El mensaje no se envió.",
-        "online.warning": "Nada está cifrado, y tu dirección IP la ven los demás jugadores, el servidor de los códigos, Cloudflare y Google: juega solo con gente que conozcas.",
+        "online.warning": "Tu dirección IP la ven los demás jugadores, el servidor de los códigos, Cloudflare y Google: juega solo con gente que conozcas.",
         "online.open_port.label": "Abrir el puerto en mi router (UPnP)",
         "online.open_port.about": "Tu router deja entrar a tus amigos, útil si el código no basta. El puerto se cierra cuando sales.",
         "online.names.label": "Nombres sobre los jugadores",

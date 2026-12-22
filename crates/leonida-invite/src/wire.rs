@@ -1,13 +1,20 @@
 //! The packets of the door, in the protocol's own frame (`MYCP`): of a kind far from the ten the
 //! protocol has, so an engine that does not know them drops them where it drops any unknown kind.
 //! Every length is exact, and no answer is longer than what it answers, but to who proved the
-//! secret.
+//! secret, or is known to be at that address.
+//!
+//! And how a packet of the game is sealed ([`is_sealed`]): in the same frame, its kind, the number of
+//! the packet, what is in it and the tag.
 
-use crate::crypto::{COOKIE, PROOF, SALT, SEALED, SHARE};
+use crate::crypto::{COOKIE, EPOCH, PROOF, SALT, SEALED, SHARE, TAG};
 
 const START: [u8; 5] = *b"MYCP\x03";
 /// The kind of these packets (`leonida-mp`'s `PKT_SHARE` is the one before).
 pub const KIND: u8 = 0xA8;
+/// A sealed packet of the protocol, without the five bytes each of those begins with; and a sealed
+/// one of any other kind, whole.
+const SEALED_KIND: u8 = 0xA9;
+const SEALED_WHOLE: u8 = 0xAA;
 /// Leonida's mark, then the version of these packets; another version is not read.
 const MARK: [u8; 2] = [b'M', 2];
 const HEAD: usize = 17;
@@ -40,6 +47,7 @@ pub(crate) enum Say {
     Proof {
         echo: [u8; ECHO],
         proof: [u8; PROOF],
+        epoch: [u8; EPOCH],
     },
     /// So does the host, and here is the session's key.
     Welcome {
@@ -55,6 +63,7 @@ pub(crate) enum Say {
     Here {
         cookie: [u8; COOKIE],
         proof: [u8; PROOF],
+        epoch: [u8; EPOCH],
     },
 }
 
@@ -83,6 +92,48 @@ pub fn who_asks(bytes: &[u8]) -> Option<u32> {
     }
 }
 
+/// The readable start of a sealed packet: the frame, the kind and the packet's number.
+pub(crate) const SEALED_HEAD: usize = 6 + 6;
+/// What sealing adds to a packet of the protocol.
+pub const SEALING: usize = SEALED_HEAD + TAG - START.len();
+
+/// Whether `bytes` are a sealed packet, whoever sealed it.
+pub fn is_sealed(bytes: &[u8]) -> bool {
+    bytes.len() >= SEALED_HEAD + TAG
+        && bytes[..5] == START
+        && matches!(bytes[5], SEALED_KIND | SEALED_WHOLE)
+}
+
+/// `packet` as it is before it is sealed: the head with its `number`, then what is hidden.
+pub(crate) fn to_seal(number: u64, packet: &[u8]) -> Vec<u8> {
+    let (kind, inside) = match packet.strip_prefix(START.as_slice()) {
+        Some(rest) => (SEALED_KIND, rest),
+        None => (SEALED_WHOLE, packet),
+    };
+    let mut out = Vec::with_capacity(SEALED_HEAD + inside.len() + TAG);
+    out.extend_from_slice(&START);
+    out.push(kind);
+    out.extend_from_slice(&number.to_le_bytes()[..6]);
+    out.extend_from_slice(inside);
+    out
+}
+
+/// The number of a sealed packet, as it says.
+pub(crate) fn number(sealed: &[u8]) -> u64 {
+    let mut out = [0; 8];
+    out[..6].copy_from_slice(&sealed[6..SEALED_HEAD]);
+    u64::from_le_bytes(out)
+}
+
+/// The packet again, from what was hidden in `sealed`.
+pub(crate) fn opened(sealed: &[u8], inside: Vec<u8>) -> Vec<u8> {
+    if sealed[5] == SEALED_KIND {
+        [START.as_slice(), &inside].concat()
+    } else {
+        inside
+    }
+}
+
 impl Packet {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let (what, body): (u8, Vec<u8>) = match &self.say {
@@ -91,7 +142,9 @@ impl Packet {
             }
             Say::Open { cookie, share } => (2, [*cookie, *share].concat()),
             Say::Reply { echo, share } => (3, [echo.as_slice(), share.as_slice()].concat()),
-            Say::Proof { echo, proof } => (4, [echo.as_slice(), proof.as_slice()].concat()),
+            Say::Proof { echo, proof, epoch } => {
+                (4, [echo.as_slice(), proof.as_slice(), epoch].concat())
+            }
             Say::Welcome {
                 echo,
                 proof,
@@ -101,7 +154,11 @@ impl Packet {
                 [echo.as_slice(), proof.as_slice(), sealed.as_slice()].concat(),
             ),
             Say::Refuse { echo, why } => (6, [echo.as_slice(), &[*why]].concat()),
-            Say::Here { cookie, proof } => (7, [*cookie, *proof].concat()),
+            Say::Here {
+                cookie,
+                proof,
+                epoch,
+            } => (7, [cookie.as_slice(), proof.as_slice(), epoch].concat()),
         };
         let mut out = Vec::with_capacity(HEAD + body.len());
         out.extend_from_slice(&START);
@@ -138,6 +195,7 @@ impl Packet {
             4 => Say::Proof {
                 echo: rest.take()?,
                 proof: rest.take()?,
+                epoch: rest.take()?,
             },
             5 => Say::Welcome {
                 echo: rest.take()?,
@@ -151,6 +209,7 @@ impl Packet {
             7 => Say::Here {
                 cookie: rest.take()?,
                 proof: rest.take()?,
+                epoch: rest.take()?,
             },
             _ => return None,
         };
@@ -195,6 +254,7 @@ mod tests {
             of(Say::Proof {
                 echo: [7; ECHO],
                 proof: [8; PROOF],
+                epoch: [16; EPOCH],
             }),
             of(Say::Welcome {
                 echo: [9; ECHO],
@@ -208,8 +268,26 @@ mod tests {
             of(Say::Here {
                 cookie: [13; COOKIE],
                 proof: [14; PROOF],
+                epoch: [17; EPOCH],
             }),
         ]
+    }
+
+    #[test]
+    fn a_sealed_packet_is_told_from_the_others_and_gives_back_what_was_in_it() {
+        let state = [START.as_slice(), &[2, 0, 0, 7, 7, 7, 7]].concat();
+        let ping = b"MYRL\x01\x07 and so on".to_vec();
+        for packet in [state, ping] {
+            let hidden = to_seal(0x0102_0304_0506, &packet);
+            let mut sealed = hidden.clone();
+            sealed.extend([0; TAG]);
+            assert!(is_sealed(&sealed) && !is_ours(&sealed) && Packet::decode(&sealed).is_none());
+            assert_eq!(number(&sealed), 0x0102_0304_0506);
+            let inside = hidden[SEALED_HEAD..].to_vec();
+            assert_eq!(opened(&sealed, inside), packet);
+            assert!(!is_sealed(&packet) && !is_sealed(&sealed[..SEALED_HEAD + TAG - 1]));
+        }
+        assert!(all().iter().all(|p| !is_sealed(&p.encode())));
     }
 
     #[test]
@@ -242,12 +320,13 @@ mod tests {
     }
 
     /// Nobody can have a host send more than was sent to it, to an address that did not answer.
+    /// (Who is known to be at one is told a little more there: sixteen bytes.)
     #[test]
     fn an_answer_is_no_longer_than_the_question() {
         let long = |n: usize| all()[n].encode().len();
         let (ask, open, reply, proof, refuse, here) =
             (long(0), long(1), long(2), long(3), long(5), long(6));
-        assert!(ask <= open && reply <= open && refuse <= proof && here <= ask);
+        assert!(ask <= open && reply <= open && refuse <= proof && here <= ask + EPOCH);
     }
 
     #[test]

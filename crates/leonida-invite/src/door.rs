@@ -7,13 +7,14 @@
 //! address of a direct session). With the session's key it then shows itself to the others, and
 //! they to it: nobody is in for having been seen with somebody who is.
 
+use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{Receiver, channel};
 
-use crate::crypto::{About, Agreed, COOKIE, Cookies, Half, PROOF, RoomKey, SALT, SEALED, SHARE};
-use crate::crypto::{Secret, Strong, random};
+use crate::crypto::{About, Agreed, COOKIE, Came, Cookies, EPOCH, Half, PROOF, RoomKey, SALT};
+use crate::crypto::{SEALED, SHARE, Secret, Strong, Voice, random};
 use crate::limits::{Limits, Source};
-use crate::wire::{BACK, ECHO, Packet, Say};
+use crate::wire::{BACK, ECHO, Packet, SEALED_HEAD, Say, is_sealed, number, opened, to_seal};
 
 /// How a packet came or goes: straight from an address, or through the room's relay, which says
 /// which of its players sent it.
@@ -87,6 +88,17 @@ struct Member {
     leaves_ms: Option<u64>,
 }
 
+/// How a player who showed the invitation is heard: kept when they are gone, so that nothing they
+/// said is taken for new when they are back.
+struct Ear {
+    id: u32,
+    epoch: [u8; EPOCH],
+    voice: Voice,
+    came: Came,
+    /// Where they were last heard, and when.
+    heard: Vec<(Way, u64)>,
+}
+
 /// Somebody seen who has not.
 struct Stranger {
     id: u32,
@@ -145,6 +157,9 @@ const TRIALS_OF_ONE: usize = 4;
 /// Strangers kept, the newest.
 const STRANGERS: usize = 64;
 const STRANGER_MS: u64 = 30_000;
+/// The keys that sealed packets from nowhere known are tried with between two steps
+/// ([`Door::whose`]): a packet may be any player's, and anybody can send such packets.
+const LOOKS: u32 = 64;
 /// Questions sent straight to strangers between two steps. (To the players of the room, who are
 /// few, they are not counted.)
 const ASKS: usize = 256;
@@ -160,6 +175,11 @@ const OVERDUE_MS: u64 = 15_000;
 const GOODBYE_MS: u64 = 1_000;
 /// The slow derivations a guest does for one session: a host has one salt.
 const WORKS: u8 = 4;
+/// Who was heard so lately is there: nobody takes their number or their address meanwhile.
+const THERE_MS: u64 = 2_000;
+/// The players whose voices are known, the newest: a session has eight at a time.
+const EARS: usize = 32;
+
 pub struct Door {
     secret: Secret,
     /// The room's code; nothing for a direct session.
@@ -173,6 +193,12 @@ pub struct Door {
     work: Option<Receiver<([u8; SALT], Strong)>>,
     works: u8,
     room: Option<RoomKey>,
+    /// This player's own, and the number of its last sealed packet.
+    epoch: [u8; EPOCH],
+    voice: Option<Voice>,
+    sealed: Cell<u64>,
+    ears: RefCell<Vec<Ear>>,
+    looks: Cell<u32>,
     /// What a knock says for its answer to give back: a question that has it comes from where the
     /// host is.
     knock: [u8; BACK],
@@ -201,7 +227,7 @@ impl Door {
         let mut door = Self::guest(secret, place, me, Way::Relay(me), me)?;
         door.hosts = true;
         door.strong = Some((salt, strong));
-        door.room = Some(RoomKey::random()?);
+        door.has(RoomKey::random()?);
         Some(door)
     }
 
@@ -218,6 +244,11 @@ impl Door {
             work: None,
             works: 0,
             room: None,
+            epoch: random()?,
+            voice: None,
+            sealed: Cell::new(0),
+            ears: RefCell::new(Vec::new()),
+            looks: Cell::new(0),
             knock: random()?,
             cookies: Cookies::random()?,
             limits: Limits::new(),
@@ -232,6 +263,64 @@ impl Door {
             out: Vec::new(),
             news: Vec::new(),
         })
+    }
+
+    fn has(&mut self, room: RoomKey) {
+        self.voice = room.of(self.me, &self.epoch);
+        self.room = Some(room);
+    }
+
+    /// `packet`, sealed for the player `to`, who showed the invitation; `None` for anybody else.
+    pub fn seals(&self, to: u32, packet: &[u8]) -> Option<Vec<u8>> {
+        let voice = self.voice.as_ref()?;
+        self.members.iter().find(|m| m.id == to)?;
+        let number = self.sealed.get() + 1;
+        self.sealed.set(number);
+        let mut out = to_seal(number, packet);
+        voice.seal(number, to, &mut out, SEALED_HEAD).then_some(out)
+    }
+
+    /// The packet in `bytes`, which came that way, if the player who is there sealed it for this
+    /// one and it did not come before.
+    pub fn opens(&self, way: Way, bytes: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+        let id = match way {
+            Way::Relay(id) => Some(id).filter(|id| self.knows(*id)),
+            Way::Straight(at) => self.at(at),
+        }?;
+        if !is_sealed(bytes) {
+            return None;
+        }
+        let mut ears = self.ears.borrow_mut();
+        let ear = ears.iter_mut().find(|e| e.id == id)?;
+        let number = number(bytes);
+        if !ear.came.is_new(number) {
+            return None;
+        }
+        let inside = ear.voice.open(number, self.me, bytes, SEALED_HEAD)?;
+        ear.came.note(number);
+        ear.heard.retain(|(at, _)| *at != way);
+        ear.heard.push((way, now_ms));
+        if ear.heard.len() > ADDRESSES {
+            ear.heard.remove(0);
+        }
+        Some(opened(bytes, inside))
+    }
+
+    /// Whose sealed packet this is, that came from an address where nobody is known to be: a new
+    /// one of theirs, perhaps, or somebody passed it on. They are to be asked.
+    pub fn whose(&self, bytes: &[u8]) -> Option<u32> {
+        if !is_sealed(bytes) {
+            return None;
+        }
+        let (number, ears) = (number(bytes), self.ears.borrow());
+        let is = |e: &&Ear| {
+            if self.looks.get() >= LOOKS || !e.came.is_new(number) {
+                return false;
+            }
+            self.looks.set(self.looks.get() + 1);
+            e.voice.open(number, self.me, bytes, SEALED_HEAD).is_some()
+        };
+        ears.iter().find(is).map(|e| e.id)
     }
 
     /// The secret of the session's invitation.
@@ -315,6 +404,14 @@ impl Door {
     pub fn gone(&mut self, id: u32) {
         self.members.retain(|m| m.id != id);
         self.strangers.retain(|s| s.id != id);
+        self.not_heard(id);
+    }
+
+    /// `id` is not there any more, whenever they were last heard.
+    fn not_heard(&mut self, id: u32) {
+        if let Some(e) = self.ears.get_mut().iter_mut().find(|e| e.id == id) {
+            e.heard.clear();
+        }
     }
 
     /// `id` says goodbye: what they said before may still be on its way.
@@ -331,6 +428,7 @@ impl Door {
             return;
         };
         let m = self.members.remove(n);
+        self.not_heard(id);
         if m.leaves_ms.is_some() {
             self.strangers.retain(|s| s.id != id);
         } else if m.relay {
@@ -358,16 +456,18 @@ impl Door {
             if self.hosts
                 && let (Some(salt), Some(room)) = (random(), RoomKey::random())
             {
-                self.room = Some(room);
+                self.has(room);
                 self.strengthen(salt);
             }
         }
     }
 
     /// Something else than a packet of the door came from somebody who has not shown the
-    /// invitation: they are asked for it.
+    /// invitation: they are asked for it. (0: a sealed packet of nobody known, at a direct host;
+    /// a guest of the session that was at this address before.)
     pub fn stranger(&mut self, way: Way, id: u32, now_ms: u64) {
-        if !self.is_in() || id == 0 || id == self.me {
+        let nobody = id == 0 && !(self.hosts && self.place.is_empty());
+        if !self.is_in() || nobody || id == self.me {
             return;
         }
         let n = self.see(way, id, None, now_ms);
@@ -460,7 +560,7 @@ impl Door {
         if let Some(s) = self
             .strangers
             .iter_mut()
-            .find(|s| s.way == way && s.id == from)
+            .find(|s| s.way == way && (s.id == from || s.id == 0))
         {
             s.answers = true;
         }
@@ -471,14 +571,20 @@ impl Door {
             }
             Say::Open { cookie, share } => self.opened(way, from, cookie, share, now_ms),
             Say::Reply { echo, share } => self.replied(way, from, echo, share, now_ms),
-            Say::Proof { echo, proof } => self.proved(way, from, echo, proof, now_ms),
+            Say::Proof { echo, proof, epoch } => {
+                self.proved(way, from, echo, proof, epoch, now_ms);
+            }
             Say::Welcome {
                 echo,
                 proof,
                 sealed,
             } => self.welcomed(way, from, echo, proof, sealed),
             Say::Refuse { echo, why } => self.refused(way, from, echo, why),
-            Say::Here { cookie, proof } => self.here(way, from, cookie, proof, now_ms),
+            Say::Here {
+                cookie,
+                proof,
+                epoch,
+            } => self.here(way, known, from, cookie, (proof, epoch), now_ms),
         }
     }
 
@@ -516,8 +622,13 @@ impl Door {
             // Only there: whoever is elsewhere may have got the question from the one it is of,
             // and would give the answer as their own.
             if ours && known {
-                let proof = room.prove(self.me, from, &cookie);
-                let say = Say::Here { cookie, proof };
+                let epoch = self.epoch;
+                let proof = room.prove(self.me, from, &cookie, &epoch);
+                let say = Say::Here {
+                    cookie,
+                    proof,
+                    epoch,
+                };
                 self.send(way, from, say);
             }
             let host = !self.hosts && self.host.0 == way;
@@ -719,7 +830,8 @@ impl Door {
         };
         let say = Say::Proof {
             echo: of,
-            proof: agreed.guest_proof(),
+            proof: agreed.guest_proof(&self.epoch),
+            epoch: self.epoch,
         };
         let said = Packet {
             from: self.me,
@@ -738,7 +850,15 @@ impl Door {
     }
 
     /// The host's side: a guest's proof, looked at once.
-    fn proved(&mut self, way: Way, from: u32, of: [u8; ECHO], proof: [u8; PROOF], now_ms: u64) {
+    fn proved(
+        &mut self,
+        way: Way,
+        from: u32,
+        of: [u8; ECHO],
+        proof: [u8; PROOF],
+        epoch: [u8; EPOCH],
+        now_ms: u64,
+    ) {
         let is = |t: &Trial| t.way == way && t.id == from && echo(&t.share) == of;
         let Some(n) = self.trials.iter().position(is) else {
             return;
@@ -748,7 +868,7 @@ impl Door {
             return;
         }
         let source = self.source(way);
-        if !self.trials[n].agreed.is_guest(&proof) {
+        if !self.trials[n].agreed.is_guest(&proof, &epoch) {
             self.trials.remove(n);
             self.limits.failed(source, now_ms);
             self.send(
@@ -762,6 +882,10 @@ impl Door {
             return;
         }
         self.limits.passed(source);
+        // (They begin again: by then the other one is gone, or it was not theirs to take.)
+        if self.is_somebody_else(way, false, from, &epoch, now_ms) {
+            return;
+        }
         if self.is_full(from) {
             self.trials.remove(n);
             self.send(
@@ -775,7 +899,8 @@ impl Door {
             return;
         }
         let agreed = &self.trials[n].agreed;
-        let Some(sealed) = self.room.as_ref().and_then(|r| agreed.seal(r)) else {
+        let ours = &self.epoch;
+        let Some(sealed) = self.room.as_ref().and_then(|r| agreed.seal(r, ours)) else {
             return;
         };
         let say = Say::Welcome {
@@ -791,7 +916,7 @@ impl Door {
         .encode();
         self.out.push((way, welcome.clone()));
         self.trials[n].welcome = Some(welcome);
-        self.admit(from, way);
+        self.admit(from, way, epoch);
     }
 
     fn is_full(&self, but: u32) -> bool {
@@ -813,13 +938,13 @@ impl Door {
         if !self.is_host(way, from) || *echo != of || !agreed.is_host(&proof) {
             return;
         }
-        let Some(room) = agreed.open(&sealed) else {
+        let Some((room, epoch)) = agreed.open(&sealed) else {
             return;
         };
-        self.room = Some(room);
+        self.has(room);
         self.host.1 = from;
         self.call = Call::Knocks;
-        self.admit(from, way);
+        self.admit(from, way, epoch);
     }
 
     fn refused(&mut self, way: Way, from: u32, of: [u8; ECHO], why: u8) {
@@ -836,17 +961,70 @@ impl Door {
     }
 
     /// Somebody who has the session's key answers what they were asked.
-    fn here(&mut self, way: Way, from: u32, cookie: [u8; COOKIE], proof: [u8; PROOF], now_ms: u64) {
+    fn here(
+        &mut self,
+        way: Way,
+        known: bool,
+        from: u32,
+        cookie: [u8; COOKIE],
+        (proof, epoch): ([u8; PROOF], [u8; EPOCH]),
+        now_ms: u64,
+    ) {
         let Some(room) = &self.room else { return };
         if self.cookies.made(&way.bytes(), from, now_ms, &cookie)
-            && room.proves(from, self.me, &cookie, &proof)
+            && room.proves(from, self.me, &cookie, &epoch, &proof)
+            && !self.is_somebody_else(way, known, from, &epoch, now_ms)
             && !self.is_full(from)
         {
-            self.admit(from, way);
+            self.admit(from, way, epoch);
         }
     }
 
-    fn admit(&mut self, id: u32, way: Way) {
+    /// Whether who says to be `id` on that way is another player, by who was heard just now: `id`
+    /// themselves somewhere else, or somebody else there. All who are in have the session's key,
+    /// so it does not tell one from the other.
+    fn is_somebody_else(
+        &self,
+        way: Way,
+        known: bool,
+        id: u32,
+        epoch: &[u8; EPOCH],
+        now_ms: u64,
+    ) -> bool {
+        let there = |at: u64| now_ms.saturating_sub(at) < THERE_MS;
+        let straight = |way: Way| matches!(way, Way::Straight(_));
+        self.ears.borrow().iter().any(|e| {
+            let mut heard = e.heard.iter().filter(|(_, at)| there(*at));
+            if e.id == id {
+                heard.any(|(w, _)| {
+                    e.epoch != *epoch || (!known && straight(way) && straight(*w) && *w != way)
+                })
+            } else {
+                heard.any(|(w, _)| *w == way)
+            }
+        })
+    }
+
+    fn admit(&mut self, id: u32, way: Way, epoch: [u8; EPOCH]) {
+        let ears = self.ears.get_mut();
+        if ears.iter().all(|e| e.id != id || e.epoch != epoch) {
+            let Some(voice) = self.room.as_ref().and_then(|room| room.of(id, &epoch)) else {
+                return;
+            };
+            ears.retain(|e| e.id != id);
+            if ears.len() >= EARS {
+                let gone = |e: &Ear| self.members.iter().all(|m| m.id != e.id);
+                let n = ears.iter().position(gone).unwrap_or(0);
+                ears.remove(n);
+            }
+            ears.push(Ear {
+                id,
+                epoch,
+                voice,
+                came: Came::NEW,
+                heard: Vec::new(),
+            });
+        }
         self.strangers.retain(|s| s.id != id || s.way != way);
         let n = self.members.iter().position(|m| m.id == id);
         let n = n.unwrap_or_else(|| {
@@ -887,6 +1065,7 @@ impl Door {
     /// What time brings: to be called at each update of the game.
     pub fn step(&mut self, now_ms: u64) {
         self.asks = 0;
+        self.looks.set(0);
         if let Some(work) = &self.work {
             match work.try_recv() {
                 Ok(strong) => {

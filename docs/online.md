@@ -19,7 +19,7 @@ Be in the game's world, open F1 and go to Online. The tab is three short pages; 
   the chat (press Enter, type), the race and the shooting (the host's; a guest sees them while there is one), and
   *Leave the session*.
 
-Until you are in a session the first page says it plainly: nothing is encrypted, the other players, the server for the
+Until you are in a session the first page says it plainly: the other players, the server for the
 codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touches)), so play only with people you know.
 
 **More options**, closed until you open it (Enter, a click or the right arrow), has what is seldom needed:
@@ -244,7 +244,18 @@ nothing of the session goes to them: no name, no place, no chat. The secret itse
    player shows it only at an address already known for the one who asks (the relay named it, it is the one joined, or it
    was shown before), never simply where the question came from: somebody in between could pass the question on, and give
    the answer as their own.
-A proof overheard is worth nothing: it is for one exchange, one address and one session. The parts are those of [`ring`](https://crates.io/crates/ring); none was made here.
+5. Every packet of the game is then **sealed** (ChaCha20-Poly1305), by the player who sends it for the one it is for, with a
+   number that is taken once. Whoever does not have the session's key reads nothing of them, changes nothing in them, and
+   cannot send one again or send one in a player's name - whatever address they have or forge, the relay included. The
+   addresses the players give each other, to talk straight, go the same way.
+
+A proof overheard is worth nothing: it is for one exchange, one address and one session. Finding the secret later does not
+open what was recorded. The parts are those of [`ring`](https://crates.io/crates/ring); none was made here.
+
+Sealing takes 23 bytes a packet, and under a millionth of a second at each end: 0.4 µs for a player's place, 1 µs for the
+longest packet, on the PC this was written on. The longest still fit the relays' frame (1,160 bytes): what is in that frame
+is theirs to carry, not to read, and the frame is as it was. Packets may be lost, or come up to 1,024 behind the newest, by
+two ways at once.
 
 **Guessing it.** The secret has 8 letters out of 32: 2^40, about 1.1 million million.
 
@@ -267,21 +278,18 @@ of the first tries, so that friends take several attempts to get in.
 
 **What it does not protect:**
 
-- **The game's packets are not encrypted or signed** once somebody is in. Someone on the path between two players can read
-  them, and change them.
-- **Who can send with a friend's address** can speak for that friend once they are in: from the same public address in a
-  room (a home, a shared connection: the relay goes by it), or by forging the address in a direct session. They hear
-  nothing in the second case.
-- **A dishonest relay** can cut the session, name another host, see who plays with whom and from which address, and read
-  or change what passes through it. It cannot let somebody in who does not know the secret, but for what it does itself in
-  the name of a player who is in. What it says is held to the same limits as what a player or a host says
-  (`crates/leonida-coop/src/guard.rs`): it gives nobody money, a weapon or a call without their yes, and runs none of the
-  engine's commands. To do without a relay, *Host directly*.
-- **The relay names the host.** The players take for their host only one who has shown the invitation: if the relay names a
-  stranger, they go on together without a host - the time and the weather are no longer shared, and nobody new gets in -
-  until it names one of them.
-- **In a session of an older game**, joined with the short code, everybody with the code is in, as before. When its host
-  leaves and the relay names this PC, it leaves too: this version hosts no session without an invite.
+- **From each other, the players are not protected.** All have the session's key: one of them could speak in another's name.
+  The number and the address of a player who is there are not given to somebody else meanwhile; for the rest, invite only
+  people you trust.
+- **What the relay reads stays readable**: its own frame, who is in the room and from which address, when and how much each
+  one says.
+- **A dishonest relay**, or somebody behind the same public address as a player of the room (a home, a shared connection:
+  the relay goes by it), can cut the session, hold packets back, send a player away, and name another host. The players
+  take for their host only one who has shown the invitation: if the relay names a stranger, they go on together without a
+  host - the time and the weather are no longer shared, and nobody new gets in - until it names one of them. To do without
+  a relay, *Host directly*.
+- **In a session of an older game**, joined with the short code, nothing is encrypted, as before. When its host leaves and
+  the relay names this PC, it leaves too: this version hosts no session without an invite.
 - **Who finds the short code** gets nothing of the game, but the relay tells them how many players are in the room, their
   public addresses and their numbers in the room; every player is called « Player » there. The host sends them out of the
   room after 15 seconds. Until then they take a place in it: several who come back again and again can keep it full.
@@ -295,7 +303,7 @@ of the first tries, so that friends take several attempts to get in.
   seconds after a character jumped further than it could go - on foot, driven, flown, or caught up after a cut - its
   explosions do not count: a player cannot appear beside everyone in turn. Being brought to a friend is such a jump too,
   and changes nothing else.
-  Things made to appear: 3 vehicles, 24 objects, 20 people and 6 weapons a player, within 150 m of their character, a few
+  Things made to appear: 3 vehicles, 23 objects, 20 people and 6 weapons a player, within 150 m of their character, a few
   new ones at a time, each of a model the game has of that kind. Only somebody who is in the session and seen in it is
   heard, and only for themselves.
 - **On your network.** In a session with a code, a private address speaks for a player only when that player is on

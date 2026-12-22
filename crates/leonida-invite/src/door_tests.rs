@@ -198,7 +198,7 @@ fn a_guest_with_the_invitation_is_in_and_the_secret_is_never_said() {
         .room
         .as_ref()
         .unwrap()
-        .prove(1, 2, &[0; COOKIE])
+        .prove(1, 2, &[0; COOKIE], &[0; EPOCH])
         .first_chunk::<8>()
         .unwrap();
     assert_eq!(
@@ -207,7 +207,7 @@ fn a_guest_with_the_invitation_is_in_and_the_secret_is_never_said() {
             .room
             .as_ref()
             .unwrap()
-            .prove(1, 2, &[0; COOKIE])[..8]
+            .prove(1, 2, &[0; COOKIE], &[0; EPOCH])[..8]
     );
     for (.., bytes) in &net.said {
         let plain = |s: &[u8]| bytes.to_ascii_uppercase().windows(s.len()).any(|w| w == s);
@@ -252,8 +252,15 @@ fn a_stranger_who_answers_the_question_is_not_in() {
     };
     for proof in [[0; PROOF], cookie] {
         assert!(
-            net.host_hears(way, &say(Say::Here { cookie, proof }))
-                .is_empty()
+            net.host_hears(
+                way,
+                &say(Say::Here {
+                    cookie,
+                    proof,
+                    epoch: [0; EPOCH]
+                })
+            )
+            .is_empty()
         );
     }
     // An exchange of their own, with a proof of nothing.
@@ -270,6 +277,7 @@ fn a_stranger_who_answers_the_question_is_not_in() {
     let proof = say(Say::Proof {
         echo: echo(&share),
         proof: [7; PROOF],
+        epoch: [0; EPOCH],
     });
     let refusal = net.host_hears(way, &proof);
     assert!(matches!(
@@ -619,6 +627,199 @@ fn to_a_room_one_comes_by_its_relay() {
     assert_eq!(net.host_hears(Way::Relay(ANA), &knock).len(), 1);
 }
 
+/// All who are in have the same key. The number of one who is there stays theirs all the same,
+/// and so does their address.
+#[test]
+fn nobody_takes_the_number_or_the_address_of_a_player_who_is_there() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.calls(BOB, secret());
+    net.run(3_000);
+    let (hers, his) = (Way::Straight(addr(ANA)), Way::Straight(addr(BOB)));
+    let speaks = |net: &mut Net, id: u32| {
+        let sealed = net.door(id).seals(HOST, b"MYCP\x03\x02 here").unwrap();
+        let now = net.now_ms;
+        let way = Way::Straight(addr(id));
+        net.door(HOST).opens(way, &sealed, now).expect("heard");
+    };
+    // He says to be her, with the key they have: from an address of his own, and from hers.
+    let shows = |net: &mut Net, as_id: u32, way: Way| {
+        let now = net.now_ms;
+        let cookie = net.door(HOST).cookies.make(&way.bytes(), as_id, now);
+        let epoch = net.door(if as_id == ANA { ANA } else { BOB }).epoch;
+        let room = net.door(BOB).room.as_ref().unwrap();
+        let proof = room.prove(as_id, HOST, &cookie, &epoch);
+        let say = Say::Here {
+            cookie,
+            proof,
+            epoch,
+        };
+        let here = Packet {
+            from: as_id,
+            to: HOST,
+            say,
+        };
+        net.host_hears(way, &here.encode());
+    };
+    let beside = SocketAddr::new(addr(BOB).ip(), 9_999);
+    for _ in 0..20 {
+        speaks(&mut net, ANA);
+        speaks(&mut net, BOB);
+        shows(&mut net, ANA, his);
+        shows(&mut net, ANA, Way::Straight(beside));
+        shows(&mut net, BOB, hers);
+        net.run(200);
+        assert_eq!(net.door(HOST).at(addr(BOB)), Some(BOB));
+        assert_eq!(net.door(HOST).at(addr(ANA)), Some(ANA));
+        assert_eq!(net.door(HOST).at(beside), None);
+    }
+    // The same with the secret itself, in an exchange of his: her number is taken.
+    let liar = SocketAddr::new(addr(BOB).ip(), 9_998);
+    let host = Way::Straight(addr(HOST));
+    net.pcs.push(Pc {
+        id: ANA,
+        at: liar,
+        door: Door::guest(secret(), &[], ANA, host, 0).unwrap(),
+    });
+    for _ in 0..20 {
+        speaks(&mut net, ANA);
+        net.run(200);
+        assert_eq!(net.door(HOST).at(liar), None);
+    }
+    net.pcs.pop();
+    // Once she is silent the new address is hers: a router gives another port at any time.
+    net.run(THERE_MS);
+    shows(&mut net, ANA, Way::Straight(beside));
+    assert_eq!(net.door(HOST).at(beside), Some(ANA));
+}
+
+/// What the players say to each other: read by the one it is for, once, and by nobody else.
+#[test]
+fn what_is_said_in_a_session_is_sealed_for_the_one_it_is_for() {
+    let mut net = Net::room();
+    net.enters(EVE, wrong());
+    net.enters(ANA, secret());
+    net.enters(BOB, secret());
+    net.run(4_000);
+    let now = net.now_ms;
+    let state = b"MYCP\x03\x02Zorglub at 210, 300".to_vec();
+    let other = b"MYRL\x01\x07 a ping".to_vec();
+    for plain in [&state, &other] {
+        let sealed = net.door(ANA).seals(BOB, plain).expect("he is in");
+        assert!(is_sealed(&sealed) && !crate::is_ours(&sealed));
+        assert!(
+            !sealed
+                .windows(4)
+                .any(|w| plain[5..].windows(4).any(|p| p == w))
+        );
+        let hers = Way::Relay(ANA);
+        assert_eq!(
+            net.door(BOB).opens(hers, &sealed, now).as_ref(),
+            Some(plain)
+        );
+        assert_eq!(net.door(BOB).opens(hers, &sealed, now), None, "once");
+        // For somebody else, or by somebody else.
+        let sealed = net.door(ANA).seals(BOB, plain).unwrap();
+        assert_eq!(net.door(HOST).opens(hers, &sealed, now), None);
+        assert_eq!(net.door(BOB).opens(Way::Relay(HOST), &sealed, now), None);
+        assert_eq!(net.door(BOB).opens(Way::Relay(EVE), &sealed, now), None);
+        assert_eq!(
+            net.door(BOB).opens(Way::Straight(addr(ANA)), &sealed, now),
+            None
+        );
+        for at in 0..sealed.len() {
+            let mut torn = sealed.clone();
+            torn[at] ^= 0x10;
+            assert_eq!(net.door(BOB).opens(hers, &torn, now), None, "byte {at}");
+        }
+        // (None of that counted as the packet's coming.)
+        assert!(net.door(BOB).opens(hers, &sealed, now).is_some());
+        // As it is, it is no packet of a player any more.
+        assert_eq!(net.door(BOB).opens(hers, plain, now), None);
+        assert_eq!(
+            sealed.len(),
+            plain.len() + if plain == &state { crate::SEALING } else { 28 }
+        );
+    }
+    // Nothing is sealed for who is not in, and who is not in seals nothing.
+    assert_eq!(net.door(ANA).seals(EVE, &state), None);
+    assert_eq!(net.door(EVE).seals(HOST, &state), None);
+
+    // Late, lost, the wrong way round, and by both ways: each once.
+    let straight = Way::Straight(addr(ANA));
+    net.door(BOB).stranger(straight, ANA, now);
+    net.run(100);
+    assert_eq!(net.door(BOB).at(addr(ANA)), Some(ANA));
+    let all: Vec<Vec<u8>> = (0..300)
+        .map(|n: u16| {
+            net.door(ANA)
+                .seals(BOB, &[&state[..], &n.to_le_bytes()].concat())
+                .unwrap()
+        })
+        .collect();
+    let mut taken = 0;
+    for n in (0..300).rev().step_by(3).chain((0..300).step_by(2)) {
+        for way in [straight, Way::Relay(ANA)] {
+            taken += usize::from(net.door(BOB).opens(way, &all[n], now).is_some());
+        }
+    }
+    assert_eq!(taken, 100 + 150 - 50);
+}
+
+/// After a cut, from a new port, and with another host: the same keys, and nothing of before is
+/// taken for new.
+#[test]
+fn what_was_sealed_before_a_cut_a_new_port_or_a_new_host_does_not_come_twice() {
+    let mut net = Net::room();
+    net.enters(ANA, secret());
+    net.enters(BOB, secret());
+    net.run(3_000);
+    let hers = Way::Relay(ANA);
+    let mut old = Vec::new();
+    let mut speaks = |net: &mut Net, way: Way| {
+        let now = net.now_ms;
+        let sealed = net.door(ANA).seals(BOB, b"MYCP\x03\x02 one").unwrap();
+        assert!(net.door(BOB).opens(way, &sealed, now).is_some());
+        old.push(sealed);
+        for sealed in &old {
+            assert_eq!(net.door(BOB).opens(way, sealed, now), None);
+            assert_eq!(net.door(BOB).whose(sealed), None);
+        }
+    };
+    speaks(&mut net, hers);
+    // Cut and back.
+    let now = net.now_ms;
+    net.door(BOB).silent(ANA, now);
+    net.door(ANA).silent(BOB, now);
+    assert_eq!(net.door(ANA).seals(BOB, b"MYCP\x03\x02 two"), None);
+    net.run(2_500);
+    speaks(&mut net, hers);
+    // Straight, from a port nobody knows: whose it is is seen, and they are asked.
+    let port = SocketAddr::new(addr(ANA).ip(), 40_001);
+    let sealed = net.door(ANA).seals(BOB, b"MYCP\x03\x02 six").unwrap();
+    assert_eq!(net.door(BOB).whose(&sealed), Some(ANA));
+    assert_eq!(net.door(HOST).whose(&sealed), None, "for him alone");
+    net.pcs.iter_mut().find(|p| p.id == ANA).unwrap().at = port;
+    let now = net.now_ms;
+    net.door(BOB).stranger(Way::Straight(port), ANA, now);
+    net.run(100);
+    speaks(&mut net, Way::Straight(port));
+    // Another host.
+    net.pcs.remove(0);
+    for id in [ANA, BOB] {
+        net.door(id).gone(HOST);
+        net.door(id).host_is(BOB);
+    }
+    net.run(100);
+    speaks(&mut net, hers);
+    // She leaves and comes in anew: another voice, with the count at its beginning.
+    net.pcs.retain(|p| p.id != ANA);
+    net.door(BOB).gone(ANA);
+    net.enters(ANA, secret());
+    net.run(3_000);
+    speaks(&mut net, hers);
+}
+
 /// A question that says another session is there, with the host's address forged on it.
 #[test]
 fn a_forged_question_from_the_hosts_address_ends_nothing() {
@@ -775,6 +976,7 @@ fn a_friend_comes_in_while_somebody_tries_secrets() {
                     let proof = Say::Proof {
                         echo: echo(&share),
                         proof: [1; PROOF],
+                        epoch: [0; EPOCH],
                     };
                     wrong += net.host_hears(*way, &say(proof)).len();
                 }
@@ -903,6 +1105,10 @@ fn hostile_packets_change_nothing() {
         let door = net.door(HOST);
         door.stranger(way, random() as u32, now);
         door.hear(way, n % 2 == 0, &bytes, now);
+        if n % 5 == 0 && bytes.len() > 5 {
+            bytes[5] = 0xA9 + (n % 2) as u8;
+        }
+        assert!(door.opens(way, &bytes, now).is_none() && door.whose(&bytes).is_none());
         if n % 50 == 0 {
             door.step(now);
             door.take_out();
