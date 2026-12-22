@@ -176,7 +176,8 @@ fn of_option(opt: &Opt) -> Choices {
 /// A start option's values, its first one its default.
 fn of_start(s: &State, i: usize) -> Choices {
     let o = &extra::STARTS[i];
-    let now = extra::current(s, i);
+    let by_hand = extra::by_hand(s, i);
+    let now = by_hand.as_ref().map_or_else(|| extra::current(s, i), |own| own.0);
     let mut list: Vec<Choice> =
         o.values.iter().enumerate().map(|(raw, v)| Choice { raw, name: extra::name(v.1).to_owned() }).collect();
     let value = |c: &Choice| o.values[c.raw].0;
@@ -201,7 +202,7 @@ fn of_start(s: &State, i: usize) -> Choices {
         at: Choices::place(&list, now).unwrap_or(0),
         default: Choices::place(&list, 0),
         list,
-        own: extra::own_text(i),
+        own: by_hand.map(|own| own.1),
         control,
     }
 }

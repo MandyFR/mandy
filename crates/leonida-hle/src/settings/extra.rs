@@ -217,17 +217,63 @@ fn index_of(values: &[(&str, &str)], kept: &str) -> usize {
     (0..values.len()).min_by(|&a, &b| far(values[a].0).total_cmp(&far(values[b].0))).unwrap_or(0)
 }
 
-/// The text of a value that is none of a start option's own (a sensitivity
-/// set by hand or with `[` and `]`).
-pub(super) fn own_text(i: usize) -> Option<String> {
+/// The start options in MB: `leonida run` takes any number of them, not only those listed.
+fn in_mb(key: &str) -> bool {
+    matches!(key, "stream_budget" | "card_budget")
+}
+
+/// The value a start option has that is none of its own: a sensitivity set by hand or with `[` and `]`, a budget
+/// written by hand in the menu's file. The place of the nearest of its own, and the value as shown.
+pub(super) fn by_hand(s: &State, i: usize) -> Option<(usize, String)> {
     let o = &STARTS[i];
-    if o.key != "sensitivity" {
-        return None;
-    }
-    let kept = controls_value(o.key)?;
+    let (kept, shown) = if o.key == "sensitivity" {
+        let kept = controls_value(o.key)?;
+        (kept.clone(), kept)
+    } else {
+        // (Text that is no number is not taken at the start either: the option is at its default.)
+        let mb = menu::value(s, o.key).filter(|_| in_mb(o.key))?.parse::<u64>().ok().filter(|&mb| mb > 0)?;
+        (mb.to_string(), format!("{mb} MB"))
+    };
     let now: f32 = kept.parse().ok()?;
     let listed = o.values.iter().any(|(v, _)| v.parse::<f32>().is_ok_and(|v| (v - now).abs() < 0.001));
-    (!listed).then_some(kept)
+    (!listed).then(|| (index_of(o.values, &kept), shown))
+}
+
+/// What the variable or the command line says of a start option it fixes ([`fixed`]), named as that value is, or as
+/// it is written where it is none of those listed. None for `controls.ini`'s, whose value in use is known
+/// ([`controls_value`]).
+pub(super) fn fixed_text(i: usize) -> Option<String> {
+    let o = &STARTS[i];
+    let first = o.first.filter(|_| o.store == Store::Menu && fixed(i))?;
+    let said = if first.starts_with("--") { given(first, std::env::args())? } else { std::env::var(first).ok()? };
+    Some(text_of(o, said.trim()))
+}
+
+/// The value of `option` on a command line (`--option=value` or `--option value`).
+fn given(option: &str, mut args: impl Iterator<Item = String>) -> Option<String> {
+    while let Some(arg) = args.next() {
+        match arg.strip_prefix(option) {
+            Some("") => return args.next(),
+            Some(rest) if rest.starts_with('=') => return Some(rest[1..].to_owned()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The name of the value a variable or the command line gives a start option.
+fn text_of(o: &Start, said: &str) -> String {
+    // (`LEONIDA_NO_ADVISOR=1` turns its option off.)
+    let value = match o.key {
+        "advisor" if said == "1" => "0",
+        "advisor" => "1",
+        key => written_as(key, said),
+    };
+    match o.values.iter().find(|(v, _)| v.eq_ignore_ascii_case(value)) {
+        Some(&(_, text)) => name(text).to_owned(),
+        None if in_mb(o.key) => format!("{value} MB"),
+        None => value.to_owned(),
+    }
 }
 
 /// The index of a start option's value as kept (0, the default, when not kept).
@@ -590,6 +636,56 @@ mod tests {
             live: false,
             applied: false,
         }
+    }
+
+    /// A budget written by hand is what the start takes: it is shown, not the first of the list, which it is not. The
+    /// list opens at the nearest one, and one of the list can still be chosen, the first ("Auto") included.
+    #[test]
+    fn a_budget_written_by_hand_is_shown_as_it_is() {
+        let i = start("card_budget").expect("card_budget");
+        if fixed(i) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leonida-extra-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = scratch_state(&dir);
+        let shown = |s: &State| {
+            let c = super::super::choices::of(s, super::super::look::Item::Start(i)).expect("values");
+            (c.shown().to_owned(), c.list[c.at].name.clone(), c.changed())
+        };
+        let auto = name("menu.choice.auto").to_owned();
+        assert_eq!(shown(&s), (auto.clone(), auto.clone(), false));
+        menu::set_value(&mut s, "card_budget", Some("7000"));
+        assert_eq!(shown(&s), ("7000 MB".to_owned(), "6144 MB".to_owned(), true));
+        super::super::look::set_to(&mut s, super::super::look::Item::Start(i), 2);
+        assert_eq!(shown(&s), ("6144 MB".to_owned(), "6144 MB".to_owned(), true), "one of the list");
+        menu::set_value(&mut s, "card_budget", Some("7000"));
+        super::super::look::set_to(&mut s, super::super::look::Item::Start(i), 0);
+        assert_eq!(menu::value(&s, "card_budget"), None, "Auto again");
+        // What the start does not take either leaves the default.
+        for no in ["a lot", "0", "-3"] {
+            menu::set_value(&mut s, "card_budget", Some(no));
+            assert_eq!(shown(&s).0, auto, "{no}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An option the command line or a variable fixes says what that gives it, not what the menu's file has.
+    #[test]
+    fn a_fixed_option_says_what_fixes_it() {
+        let line = |args: &[&str]| given("--card-budget", args.iter().map(|a| (*a).to_owned()));
+        assert_eq!(line(&["leonida.exe", "run", "--card-budget", "7000"]).as_deref(), Some("7000"));
+        assert_eq!(line(&["leonida.exe", "--card-budget=8192", "x"]).as_deref(), Some("8192"));
+        assert_eq!(line(&["leonida.exe", "--card-budgets", "1"]), None);
+        assert_eq!(line(&["leonida.exe"]), None);
+        let text = |key: &str, said: &str| text_of(&STARTS[start(key).expect("the option")], said);
+        assert_eq!(text("card_budget", "7000"), "7000 MB");
+        assert_eq!(text("card_budget", "8192"), "8192 MB");
+        assert_eq!(text("display_mode", "Windowed"), name("look.display.windowed"));
+        assert_eq!(text("fg_backend", "ngx"), name("look.fg_backend.leonida"));
+        assert_eq!(text("haptics_gain", "9"), "9");
+        assert_eq!(text("advisor", "1"), name("menu.choice.off"));
+        assert_eq!(text("advisor", "0"), name("menu.choice.on"));
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
