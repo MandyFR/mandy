@@ -106,6 +106,7 @@ mod draw;
 mod drivercache;
 pub mod ending;
 mod deferrec;
+mod demoted;
 #[cfg(any(test, pgo_gen))]
 mod pgo_gate;
 mod perf_flags;

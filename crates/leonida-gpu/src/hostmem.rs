@@ -418,6 +418,8 @@ pub(crate) fn second() {
     crate::cardsave::line();
     // What no pool names, and how it grows (`LEONIDA_CARD_UNNAMED`).
     crate::unnamed::second();
+    // What Windows moved to the PC's memory (`LEONIDA_CARD_DEMOTED`).
+    crate::demoted::second();
     let start = *START.get_or_init(Instant::now);
     let now = (start.elapsed().as_millis() as u64).max(1);
     let over = over_budget(crate::cardmem::figures());
