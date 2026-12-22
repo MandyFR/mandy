@@ -145,6 +145,73 @@ fn is_somebodys(base: u64, rvas: &RvaTable, veh: u64) -> bool {
             || is_vehicle_owned_by_local_player(base, rvas, entity_number(rvas, veh)))
 }
 
+/// What stays in a guest's streets while they are the host's: what the players made appear, theirs and the others', and
+/// what the title keeps for this player.
+fn stays_with_the_guest(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    crate::share::with(|s| s.theirs.has(entity))
+        || OWN_PEOPLE.lock().unwrap_or_else(|e| e.into_inner()).contains(&entity)
+        || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity) && is_somebodys(base, rvas, entity)
+        || trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, entity)
+            && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT
+}
+
+/// One of the guest's own streets the title was asked to take away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Asked {
+    entity: u64,
+    number: u32,
+    at: u64,
+    times: u8,
+}
+
+static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
+/// In updates of the title: how long one asked for is waited for before it is asked again, how soon another at its address
+/// is the same one made anew, and for how long one that stays all the same is let be.
+const ASK_AGAIN: u64 = 300;
+const MADE_ANEW: u64 = 120;
+const LET_BE: u64 = 3_600;
+const ASK_TIMES: u8 = 3;
+
+/// Whether to ask the title to take this one away now, at the update `tick`. It takes a character away some updates later,
+/// and some it keeps, or makes again on the spot: those are asked for three times and let be for a while.
+fn may_ask(asked: &mut Vec<Asked>, entity: u64, number: u32, tick: u64) -> bool {
+    asked.retain(|a| tick.saturating_sub(a.at) < LET_BE);
+    let Some(a) = asked.iter_mut().find(|a| a.entity == entity) else {
+        asked.push(Asked { entity, number, at: tick, times: 1 });
+        return true;
+    };
+    let since = tick.saturating_sub(a.at);
+    let anew = a.number != number;
+    if anew && since >= MADE_ANEW && a.times < ASK_TIMES {
+        // Another one altogether.
+        *a = Asked { entity, number, at: tick, times: 1 };
+        return true;
+    }
+    if a.times >= ASK_TIMES || !anew && since < ASK_AGAIN {
+        return false;
+    }
+    a.times += 1;
+    if a.times == ASK_TIMES {
+        let why = if anew { "is made again on the spot" } else { "stays" };
+        tracing::info!(target: "leonida_coop::proxy", "one of this game's own streets {why}: let be for a while");
+    }
+    (a.number, a.at) = (number, tick);
+    true
+}
+
+/// Leaves in `goes` what the title may be asked to take away ([`may_ask`]).
+fn ask_once(base: u64, rvas: &RvaTable, goes: &mut Vec<u64>, tick: u64) {
+    if goes.is_empty() {
+        return;
+    }
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    goes.retain(|e| {
+        let going = trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, *e)
+            && is_ped_destroying_or_missing_ecs_comp(base, rvas, *e);
+        !going && may_ask(&mut asked, *e, entity_number(rvas, *e), tick)
+    });
+}
+
 /// The entities the engine kept from the update before, by address, with the title's number of each.
 static KEPT: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
@@ -396,8 +463,47 @@ mod leonida_made_tests {
         fake_title::set_kind(passing, 5);
         let left = [own, theirs, last, menus, kept, passing].map(|v| is_somebodys(BASE, &t.table, v));
         assert_eq!(left, [true, false, true, true, true, false]);
+        // The host's streets take the place of this player's own: these stay.
+        let [mine, passer] = [(); 2].map(|()| t.make(Kind::Ped, HERE));
+        leonida_own_people(&[mine as usize]);
+        let stay = [own, last, menus, kept, passing, mine, passer].map(|v| stays_with_the_guest(BASE, &t.table, v));
+        assert_eq!(stay, [true, true, true, true, false, true, false]);
+        leonida_own_people(&[]);
         COOP_LAST_LOCAL_VEH.lock().unwrap().0 = 0;
         leonida_own_vehicle(0);
+    }
+
+    /// The guest's streets empty for the host's, forty seconds long: with characters the title takes away late, some it
+    /// keeps and some it makes again on the spot.
+    #[test]
+    fn a_guests_streets_are_not_asked_away_again_and_again() {
+        let t = title();
+        ASKED.lock().unwrap().clear();
+        let me = t.player(HERE);
+        let [slow, kept, anew] = [(); 3].map(|()| t.make(Kind::Ped, [HERE[0] + 20.0, HERE[1], HERE[2]]));
+        t.keeps_all(true);
+        let mut asks = std::collections::HashMap::<u64, u32>::new();
+        for tick in 0..1_200 {
+            let mut goes: Vec<u64> = [slow, kept, anew].into_iter().filter(|e| t.live(*e)).collect();
+            if tick % 8 != 0 {
+                continue;
+            }
+            ask_once(BASE, &t.table, &mut goes, tick);
+            despawn_any_entities(BASE, &t.table, &goes, me, 0, &[]);
+            for e in t.deleted() {
+                *asks.entry(e).or_default() += 1;
+                if e == anew {
+                    fake_title::renumber(e);
+                }
+            }
+            if tick == 16 {
+                fake_title::remove(slow);
+            }
+        }
+        assert_eq!([asks[&slow], asks[&kept], asks[&anew]], [1, 3, 3]);
+        // Another one altogether at an address of before.
+        assert!(may_ask(&mut vec![Asked { entity: 7, number: 1, at: 0, times: 1 }], 7, 2, 200));
+        ASKED.lock().unwrap().clear();
     }
 
     #[test]

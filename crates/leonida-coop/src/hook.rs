@@ -36731,7 +36731,7 @@ fn sync_coop_ambient_world_suppression(
         if veh_culled >= 6 {
             break;
         }
-        if dist < veh_min_cull_dist || is_mission_entity(base, rvas, vp) {
+        if dist < veh_min_cull_dist || is_mission_entity(base, rvas, vp) || stays_with_the_guest(base, rvas, vp) {
             continue;
         }
         let is_cop_veh = (rvas.veh_siren_flags != 0
@@ -36759,7 +36759,7 @@ fn sync_coop_ambient_world_suppression(
     );
     if !culled_vehs.is_empty() {
         for &(_, pp) in &nearby_peds {
-            if is_mission_entity(base, rvas, pp) || to_cull.contains(&pp) {
+            if is_mission_entity(base, rvas, pp) || to_cull.contains(&pp) || stays_with_the_guest(base, rvas, pp) {
                 continue;
             }
             if let Some(pv) = read_ped_vehicle_ptr(base, rvas, pp)
@@ -36774,7 +36774,11 @@ fn sync_coop_ambient_world_suppression(
         if ped_culled >= 8 {
             break;
         }
-        if dist < 3.0 || is_mission_entity(base, rvas, pp) || to_cull.contains(&pp) {
+        if dist < 3.0
+            || is_mission_entity(base, rvas, pp)
+            || to_cull.contains(&pp)
+            || stays_with_the_guest(base, rvas, pp)
+        {
             continue;
         }
         if should_exempt_police_from_ambient_cull(wanted_level, is_law_or_emergency_ped(rvas, pp)) {
@@ -36798,6 +36802,8 @@ fn sync_coop_ambient_world_suppression(
         to_cull.push(pp);
         ped_culled += 1;
     }
+    // Leonida: nobody the title is taking away already, nor again and again one it keeps.
+    ask_once(base, rvas, &mut to_cull, tick);
     if !to_cull.is_empty() {
         despawn_any_entities(base, rvas, &to_cull, local_ped, local_veh, &keep_ptrs);
     }

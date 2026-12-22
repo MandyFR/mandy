@@ -396,6 +396,11 @@ pub(crate) mod fake_title {
         put(entity, PROOFS + 0x10, bits);
     }
 
+    /// Another one at the same address.
+    pub(crate) fn renumber(entity: u64) {
+        put(entity, NUMBER, NEXT_NUMBER.fetch_add(1, Ordering::SeqCst));
+    }
+
     /// What the title takes it for: traffic (5), one it keeps (6), a mission's (7).
     pub(crate) fn set_kind(entity: u64, kind: u32) {
         put(entity, 0xE8, kind << 18);
