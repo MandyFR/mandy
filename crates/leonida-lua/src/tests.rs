@@ -1845,8 +1845,68 @@ fn the_speedometer_mod_loads_with_its_page_and_draws_nothing_on_foot() {
     let pages = fake.pages.borrow().last().unwrap().clone();
     let labels: Vec<_> = pages[0].items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(labels, ["Speedometer", "Unit", "Position", "Size"]);
-    assert_eq!(pages[0].items[0].kind, ModKind::Toggle(true));
+    // Off until the player asks for it.
+    assert_eq!(pages[0].items[0].kind, ModKind::Toggle(false));
     assert_eq!(drawn(&fake), (false, 0));
+}
+
+#[test]
+fn the_executables_own_mods_run_with_no_folder_and_their_texts_are_translated() {
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    let report = rt.load_built_in(None);
+    let running = |name: &str| (name.to_owned(), Status::Running);
+    assert_eq!(report, [running("Autopilot"), running("Speedometer")], "{:?}", fake.logs());
+    pass(&mut rt, 1);
+    let pages = fake.pages.borrow().last().unwrap().clone();
+    assert_eq!(pages.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["Autopilot", "Speedometer"]);
+    let mut texts = Vec::new();
+    for page in pages {
+        texts.push(page.title);
+        for item in page.items {
+            texts.extend([item.label, item.help]);
+            if let ModKind::Choice { options, .. } = item.kind {
+                texts.extend(options);
+            }
+        }
+    }
+    // The words the dash draws.
+    let dash = include_str!("../../../mods/speedometer/main.lua");
+    for word in ["GEAR", "x1000 RPM", "ENGINE ON", "ENGINE OFF"] {
+        assert!(dash.contains(&format!("\"{word}\"")), "{word}");
+        texts.push(word.to_owned());
+    }
+    texts.retain(|t| !t.is_empty() && t != "km/h" && t != "mph" && !leonida_menu::i18n_trainer::has(t));
+    assert!(texts.is_empty(), "not translated: {texts:#?}");
+}
+
+#[test]
+fn a_mod_of_the_players_stands_in_the_place_of_the_executables_own() {
+    let off = r#"{ "name": "Mine", "enabled": false, "script": "main.lua" }"#;
+    let named = r#"{ "name": "SPEEDOMETER", "script": "main.lua" }"#;
+    // By its folder's name, even off; by the name it gives.
+    let dir = folder(&[("Autopilot", off, ""), ("my_dash", named, "")]);
+    let mut rt = Runtime::new(Fake::new(), Config::default());
+    assert_eq!(rt.load_built_in(Some(dir.path())), []);
+    let dir = folder(&[("other", JSON, "")]);
+    assert_eq!(rt.load_built_in(Some(dir.path())).len(), 2);
+}
+
+#[test]
+fn a_mod_of_the_executables_own_reads_its_files_and_writes_none() {
+    let files = crate::files::Files::BuiltIn(&crate::files::BUILT_IN[0]);
+    assert!(files.script("main.lua").is_ok_and(|code| !code.is_empty()));
+    assert!(files.built_in("mod.json").is_some());
+    assert!(files.script("../speedometer/main.lua").is_err());
+    assert!(files.module("driver").is_err());
+    assert_eq!((files.built_in("config.txt"), files.folder()), (None, None));
+}
+
+#[test]
+fn a_text_is_given_in_the_menus_language_or_as_it_is() {
+    let (_d, fake, mut rt) = rig(&[("a", r#"leonida.log(leonida.tr("no such text of the menu"))"#)]);
+    pass(&mut rt, 1);
+    assert!(fake.of("a").iter().any(|l| l.contains("no such text of the menu")), "{:?}", fake.logs());
 }
 
 #[test]

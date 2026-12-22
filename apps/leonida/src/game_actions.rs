@@ -1902,6 +1902,9 @@ impl Game {
             return Err("the dump takes a vehicle's two slots and an offset".into());
         };
         let from = from as usize & 0xff8;
+        if !effects::known_build(self) {
+            return Err("the lights' places are known on 1.0.2.1 only".into());
+        }
         let (lookup, id_at, lights) = self.entity_lookup()?;
         #[repr(C, align(16))]
         struct Reference([u64; 2]);
@@ -1992,10 +1995,11 @@ impl Game {
             out[3] = (out[3] & !0xffff_ffff) | u64::from(idle);
         }
         // The lights component's state word (+20h): 40h the headlights, 8000h and 4000h the indicators (1 and 0 of
-        // SET_VEHICLE_INDICATOR_LIGHTS); found with LIGHTS_DUMP, switching each by its native.
+        // SET_VEHICLE_INDICATOR_LIGHTS); found with LIGHTS_DUMP, switching each by its native. Known on 1.0.2.1 only:
+        // on another build they are not given, and the speedometer has no lamps.
         // SAFETY: the title's own component lookup (IS_VEHICLE_SIREN_ON calls it), null when there is none.
         let lights: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(lights) };
-        let comp = unsafe { lights(id) };
+        let comp = if effects::known_build(self) { unsafe { lights(id) } } else { 0 };
         if comp >= 0x10000
             && let Some(word) = f32_at(comp + 0x20)
         {

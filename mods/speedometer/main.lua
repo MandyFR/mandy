@@ -5,7 +5,7 @@
 -- are ViceHook's, 0x000NULL/vicehook, MIT); on an exe without it, estimated from the speed with a six-speed gearbox.
 -- The engine light: on while the engine turns (its own speed above 200 rpm). Telltales: the indicators (blinking
 -- arrows) and the headlights, read from the vehicle's lights component (VEHICLE_DASH and LIGHTS_DUMP).
---   F4, Vehicles, Speedometer: on / off, km/h or mph, where it sits, its size.
+--   F4, Vehicles, Speedometer: on / off (off at the start), km/h or mph, where it sits, its size.
 --
 -- Natives by their hashes: GTA VI NativeDB from ScriptHook VI by modpapi (CC BY 4.0), build 1.0.2.1.
 
@@ -26,7 +26,7 @@ local IDLE, REDLINE, TOP_RPM = 850, 6800, 8000
 local TOPS = { 40, 70, 105, 145, 190, 260 }
 local DOWN = 10
 
-local settings = { on = true, mph = false, place = 1, scale = 1.0 }
+local settings = { on = false, mph = false, place = 1, scale = 1.0 }
 local PLACES = { "Bottom right", "Bottom centre", "Right, middle" }
 
 local me, vehicle, heading, speed_ms, engine
@@ -197,6 +197,14 @@ local function rpm_colour(r, a)
   return rgba(0x7d, 0xd3, 0xfc, a)
 end
 
+-- The menu's language (a Mandy without `leonida.tr`: English), and about how wide a word is, for a size of 1.
+local tr = leonida.tr or function(text) return text end
+local function word_width(text)
+  local w = 0
+  for _, c in utf8.codes(text) do w = w + (c >= 0x2E80 and 1 or 0.64) end
+  return w
+end
+
 local function dash()
   local s = settings.scale
   local w, h = 320 * s, 148 * s
@@ -224,7 +232,8 @@ local function dash()
   local g = gear == 0 and "R" or ((gear < 0 or (not (real and real.gear) and kmh < 1)) and "N" or tostring(gear))
   local gc = gear == 0 and hex(0xfb, 0xbf, 0x24, 255) or (red and redtext or white)
   leonida.text(gx + gs / 2 - 11 * s, gy + 4 * s, g, { size = 40 * s, color = gc })
-  leonida.text(gx + gs / 2 - 14 * s, gy + gs + 2 * s, "GEAR", { size = 11 * s, color = dim })
+  local word = tr("GEAR")
+  leonida.text(gx + gs / 2 - word_width(word) * 11 * s / 2, gy + gs + 2 * s, word, { size = 11 * s, color = dim })
 
   -- The speed, big, right-aligned; dimmed leading zeros like a digital dash; the unit and the revs beside it.
   local digits = string.format("%d", math.floor(value + 0.5))
@@ -237,10 +246,10 @@ local function dash()
   leonida.text(tx + #pad * digit_w, y + 4 * s, digits, { size = big, color = white })
   leonida.text(x + 226 * s, y + 18 * s, settings.mph and "MPH" or "KM/H", { size = 17 * s, color = muted })
   leonida.text(x + 226 * s, y + 42 * s, string.format("%.1f", rpm / 1000), { size = 15 * s, color = red and redtext or muted })
-  leonida.text(x + 256 * s, y + 45 * s, "x1000 RPM", { size = 10 * s, color = dim })
+  leonida.text(x + 256 * s, y + 45 * s, tr("x1000 RPM"), { size = 10 * s, color = dim })
   if engine ~= nil then
     leonida.text(x + 226 * s, y + 61 * s, "●", { size = 12 * s, color = engine and hex(0x34, 0xd3, 0x99, 255) or redtext })
-    leonida.text(x + 240 * s, y + 63 * s, engine and "ENGINE ON" or "ENGINE OFF", { size = 11 * s, color = muted })
+    leonida.text(x + 240 * s, y + 63 * s, tr(engine and "ENGINE ON" or "ENGINE OFF"), { size = 11 * s, color = muted })
   end
 
   -- Telltales, in one row in the middle of the dash: the left indicator, the three headlight lamps (low beam,
@@ -306,6 +315,7 @@ end
 leonida.on("frame", function()
   local now = leonida.time()
   answers()
+  if not settings.on and alpha <= 0 then return end  -- off: the title is asked nothing
   if now - polled >= POLL then
     polled = now
     ask()

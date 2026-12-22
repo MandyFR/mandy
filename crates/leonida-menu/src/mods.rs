@@ -77,6 +77,8 @@ static STATE: Mutex<State> = Mutex::new(State {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RELOAD: AtomicBool = AtomicBool::new(false);
+/// The player's mods folder has a mod ([`set_folder`]).
+static FOLDER: AtomicBool = AtomicBool::new(false);
 
 /// The Lua mods are running: the trainer menu has a Mods page.
 pub fn enable() {
@@ -175,6 +177,17 @@ pub fn take_reload() -> bool {
     RELOAD.swap(false, Ordering::AcqRel)
 }
 
+/// Whether the player's mods folder has a mod: without one there is nothing to load again, and no item for it.
+pub fn set_folder(has_mods: bool) {
+    if FOLDER.swap(has_mods, Ordering::AcqRel) != has_mods {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub fn folder() -> bool {
+    FOLDER.load(Ordering::Acquire)
+}
+
 /// Asks for a reload as the menu's item does.
 pub fn request_reload() {
     RELOAD.store(true, Ordering::Release);
@@ -231,12 +244,15 @@ pub const RELOAD_ID: Id = "mod.reload";
 /// the menu: the Mods page is page `first`, the mods' pages `first + 1`...
 pub fn pages(first: usize) -> Vec<Page> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = vec![Item::new(
-        RELOAD_ID,
-        "Reload Lua mods",
-        "Stops the Lua mods and loads them again from the mods folder.",
-        Kind::Action,
-    )];
+    let mut list = Vec::new();
+    if folder() {
+        list.push(Item::new(
+            RELOAD_ID,
+            "Reload Lua mods",
+            "Stops the Lua mods and loads them again from the mods folder.",
+            Kind::Action,
+        ));
+    }
     for (n, page) in state.pages.iter().enumerate() {
         list.push(Item::new(
             intern(&format!("go.mod.{n}")),
@@ -379,6 +395,7 @@ mod tests {
         let before = generation();
         set_pages(sample());
         assert!(generation() > before);
+        set_folder(true);
         let pages = pages(13);
         // The Mods page, then one page for each of the mods'.
         assert_eq!(pages.len(), 3);
@@ -394,6 +411,12 @@ mod tests {
         assert_eq!(value("mod.0.2"), Value::None);
         assert_eq!(value("mod.9.9"), Value::None);
         assert_eq!(counts()[&0], 3);
+        // An empty mods folder: nothing to load again.
+        let before = generation();
+        set_folder(false);
+        assert!(generation() > before);
+        let labels: Vec<_> = super::pages(13)[0].items.iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Example", "Second"]);
     }
 
     #[test]

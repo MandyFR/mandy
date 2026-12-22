@@ -29,6 +29,11 @@ pub fn tr(english: &str) -> String {
     tr_in(current_tag(), english)
 }
 
+/// Whether the menu has this text's translations (for the tests of what adds pages to it).
+pub fn has(english: &str) -> bool {
+    TABLE.iter().any(|(en, _)| *en == english)
+}
+
 /// `english` in the language `tag`.
 pub fn tr_in(tag: &str, english: &str) -> String {
     column(tag).and_then(|at| translated(at, english)).unwrap_or_else(|| english.to_owned())

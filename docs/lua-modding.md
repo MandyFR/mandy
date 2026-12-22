@@ -156,6 +156,7 @@ leonida.frame()           -- presents counted so far (as the Lua thread last saw
 leonida.time()            -- seconds since the mods started, a float
 leonida.read_file("data.txt")           -- the contents, or nil and why
 leonida.write_file("sub/data.txt", s)   -- true, or false and why
+leonida.tr("Saved positions")           -- a text of the F4 menu in the language it shows; as given if it has none
 require("helper")         -- helper.lua (or helper/init.lua; dots are folders) of the mod's own folder, run once
 ```
 
@@ -191,8 +192,10 @@ Two hashes of `leonida.natives` are Mandy's own, not the title's; both take a ve
 
 `mods\autopilot` (the title's own driving tasks drive the player's vehicle), `mods\speedometer` (a dash with the speed,
 the gear, the revs, the headlights and the indicators) and `mods\leonida_benchmark` (the same flight for everyone along
-`route.txt`, its frame rate in `report.txt`) are made of these. The first two are enabled and have their pages in F4,
-Vehicles; the benchmark ships disabled.
+`route.txt`, its frame rate in `report.txt`) are made of these. The first two are compiled into `leonida.exe`
+(`crates/leonida-lua/src/files.rs`): with the trainer menu on they need no file, and have their pages in F4, Vehicles.
+A mod of yours with the same name (its folder's, or the `"name"` of its `mod.json`), on or off, stands in the place of
+Mandy's: a copy of `mods\autopilot` is how its `config.txt` is changed. The benchmark ships disabled.
 `mods\gate_driver` takes an unattended run from the menus into the world for in-game tests (its logic is in
 `driver.lua`, tested by `crates/leonida-lua` on a stub with a simulated clock). A route of your own, a saved place
 to start from and a run's screenshots come from the game: keep them on your machine.

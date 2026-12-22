@@ -17,6 +17,7 @@ use mlua::prelude::LuaChunkMode as ChunkMode;
 use mlua::{Function, IntoLua, Lua, LuaString, MultiValue, Result, Table, Value, Variadic};
 
 use crate::input::BUTTONS;
+use crate::files::Files;
 use crate::keys;
 use crate::manifest;
 use crate::memory::{self, Pattern};
@@ -45,21 +46,21 @@ pub fn build_env(
     guard: &Guard,
     shared: &Rc_<Shared>,
     idx: usize,
-    folder: &Path,
+    files: &Files,
 ) -> Result<Table> {
     let log_to = shared.clone();
     let env = sandbox::mod_env(lua, guard, move |line| log_to.borrow().log(idx, line))?.table;
-    env.set("leonida", leonida(lua, shared, idx, folder)?)?;
-    env.set("require", require(lua, &env, folder)?)?;
+    env.set("leonida", leonida(lua, shared, idx, files)?)?;
+    env.set("require", require(lua, &env, files)?)?;
     Ok(env)
 }
 
 /// `require(name)`: a Lua file of the mod's own folder (`name.lua` or
 /// `name/init.lua`, dots as folders), run once in the mod's environment. There
 /// is no `package` and no C module.
-fn require(lua: &Lua, env: &Table, folder: &Path) -> Result<Function> {
+fn require(lua: &Lua, env: &Table, files: &Files) -> Result<Function> {
     let env = env.clone();
-    let folder = folder.to_path_buf();
+    let files = files.clone();
     let loaded = lua.create_table()?;
     let busy: Rc_<HashSet<String>> = Rc::default();
     lua.create_function(move |lua, name: String| {
@@ -81,30 +82,8 @@ fn require(lua: &Lua, env: &Table, folder: &Path) -> Result<Function> {
         if !busy.borrow_mut().insert(name.clone()) {
             return Err(err(format!("loop while requiring `{name}`")));
         }
-        let path = name.replace('.', "/");
-        // A module is a file of the mod's own folder: a link that leads out
-        // of it is refused, like the files the mod reads.
-        let mut refusal = None;
-        let found = [format!("{path}.lua"), format!("{path}/init.lua")]
-            .into_iter()
-            .filter_map(|rel| match manifest::inside(&folder, &rel) {
-                Ok(p) => Some(p),
-                Err(why) => {
-                    refusal.get_or_insert(why);
-                    None
-                }
-            })
-            .find(|p| p.is_file());
         let result = (|| {
-            let file = found.ok_or_else(|| {
-                err(refusal
-                    .unwrap_or_else(|| format!("module `{name}` not found in the mod's folder")))
-            })?;
-            let size = std::fs::metadata(&file).map_err(err)?.len();
-            if size > crate::manifest::MAX_SCRIPT {
-                return Err(err(format!("module `{name}` is too large")));
-            }
-            let code = std::fs::read(&file).map_err(err)?;
+            let code = files.module(&name).map_err(err)?;
             let value: Value = lua
                 .load(code)
                 .set_name(format!("={name}.lua"))
@@ -209,7 +188,7 @@ fn setting_to_lua(lua: &Lua, s: Setting) -> Result<Value> {
     }
 }
 
-fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result<Table> {
+fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, files: &Files) -> Result<Table> {
     let t = lua.create_table()?;
     t.set("api_version", API_VERSION)?;
     t.set("version", option_env!("LEONIDA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))?;
@@ -648,23 +627,39 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
     )?;
 
     // Files, in the mod's own folder.
-    let root = folder.to_path_buf();
+    let own = files.clone();
     t.set(
         "read_file",
-        lua.create_function(move |lua, name: String| match read_file(&root, &name) {
-            Ok(bytes) => one(lua, lua.create_string(bytes)?),
-            Err(why) => refused(lua, Value::Nil, why),
+        lua.create_function(move |lua, name: String| {
+            let read = match own.folder() {
+                Some(root) => read_file(root, &name),
+                None => own.built_in(&name).map(|t| t.as_bytes().to_vec()).ok_or_else(|| format!("{name}: not there")),
+            };
+            match read {
+                Ok(bytes) => one(lua, lua.create_string(bytes)?),
+                Err(why) => refused(lua, Value::Nil, why),
+            }
         })?,
     )?;
-    let root = folder.to_path_buf();
+    let own = files.clone();
     t.set(
         "write_file",
         lua.create_function(move |lua, (name, text): (String, LuaString)| {
-            match write_file(&root, &name, &text.as_bytes()) {
+            let written = match own.folder() {
+                Some(root) => write_file(root, &name, &text.as_bytes()),
+                None => Err("a mod of the executable's own has no folder to write in".to_owned()),
+            };
+            match written {
                 Ok(()) => one(lua, true),
                 Err(why) => refused(lua, Value::Boolean(false), why),
             }
         })?,
+    )?;
+
+    // A text of the trainer menu's in the language shown now; as given where there is none.
+    t.set(
+        "tr",
+        lua.create_function(|_, text: String| Ok(leonida_menu::i18n_trainer::tr(&text)))?,
     )?;
     Ok(t)
 }
