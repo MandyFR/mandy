@@ -15,10 +15,15 @@
 //!
 //! Hysteresis: a stretch begins after [`CALM_FRAMES`] frames in a row with
 //! the card below [`BUSY_PERCENT`]`[0]` busy and presents below
-//! [`PRESENT_US`]`[0]`; it ends at a frame at or above the second values. A
+//! [`PRESENT_US`]`[0]`; it ends at a present at or above the second value, or
+//! once the card was at or above it for [`BUSY_FRAMES`] in a row. The card's
+//! share is the mean of its last [`SHARE_FRAMES`] frames: with the processor
+//! at its limit the frames' lengths jitter so much that the mean of four shows
+//! a busy card every few seconds, and each of those ended a stretch. A
 //! stretch the card ends within [`SHORT_STRETCH`] frames doubles the calm
 //! frames the next one needs, up to [`CALM_MOST`], so a scene at the edge of
-//! both limits does not switch back and forth.
+//! both limits does not switch back and forth; calm frames that outnumber busy
+//! ones by [`EASE_FRAMES`] halve it again.
 //!
 //! Only through NVAPI: Streamline has no such reports, and frame generation
 //! (Streamline's or Intel's) needs the sleep for its own pacing, so it ends a
@@ -93,13 +98,26 @@ const _: () = {
 
 pub(crate) type GetLatency = unsafe extern "C" fn(*mut c_void, *mut LatencyResults) -> i32;
 
-/// The newest reports read for one busy share, and how often they are read.
+/// The newest reports that have to be good, and how often they are read.
 const WINDOW: usize = 4;
+/// The frames the card's busy share is a mean of, as far back as good reports
+/// go on.
+const SHARE_FRAMES: usize = 16;
 /// How many frame numbers the newest report may be behind the present.
 const STALE: u64 = 32;
-/// Calm frames a stretch needs at first, and at most after short ones.
-const CALM_FRAMES: u32 = 16;
-const CALM_MOST: u32 = 512;
+/// Calm frames a stretch needs at first, and at most after short ones. (More
+/// than [`SHARE_FRAMES`]: one long frame with an idle card lowers every share
+/// it is part of, and alone begins no stretch.)
+const CALM_FRAMES: u32 = 32;
+const CALM_MOST: u32 = 128;
+const _: () = assert!(SHARE_FRAMES <= REPORTS && CALM_FRAMES as usize >= SHARE_FRAMES + 2 * WINDOW);
+/// Frames in a row with a busy card that end a stretch: the fourth reading in
+/// a row that shows it.
+const BUSY_FRAMES: u32 = 3 * WINDOW as u32 + 1;
+/// This many more calm frames than busy ones with the sleep halve the calm
+/// frames the next stretch needs: a busy scene that is over does not hold back
+/// the rest of the session.
+const EASE_FRAMES: u32 = 128;
 /// A stretch the card ends before this many frames was too short.
 const SHORT_STRETCH: u32 = 240;
 /// The card's busy share in percent and the mean present in microseconds:
@@ -148,23 +166,34 @@ enum Unread {
     Frozen,
 }
 
-/// The card's busy share of its newest [`WINDOW`] reports, and the newest
-/// report's frame number. `since`: the last number from before the mode was
-/// given; `presented`: the frame being presented.
+/// The card's busy share of its newest reports, up to [`SHARE_FRAMES`] of
+/// them, and the newest report's frame number. The newest [`WINDOW`] have to
+/// be good, those before count as far back as they are. `since`: the last
+/// number from before the mode was given; `presented`: the frame being
+/// presented.
 fn gpu_busy(reports: &[FrameReport], since: u64, presented: u64) -> Result<(u64, u64), Unread> {
-    let newest = &reports[reports.len() - WINDOW..];
+    let timed = |r: &FrameReport| r.gpu_start != 0 && r.gpu_end > r.gpu_start && r.gpu_active_us != 0 && r.gpu_frame_us != 0;
+    let mut from = reports.len() - WINDOW;
+    let newest = &reports[from..];
     if newest.iter().any(|r| r.frame <= since) {
         return Err(Unread::Few);
     }
     if newest.windows(2).any(|w| w[0].frame >= w[1].frame) || newest.iter().any(|r| r.frame > presented) {
         return Err(Unread::Disordered);
     }
-    if newest.iter().any(|r| r.gpu_start == 0 || r.gpu_end <= r.gpu_start || r.gpu_active_us == 0 || r.gpu_frame_us == 0)
-    {
+    if !newest.iter().all(timed) {
         return Err(Unread::Untimed);
     }
-    let active: u64 = newest.iter().map(|r| u64::from(r.gpu_active_us)).sum();
-    let frame: u64 = newest.iter().map(|r| u64::from(r.gpu_frame_us)).sum();
+    while from > 0 && reports.len() - from < SHARE_FRAMES {
+        let before = &reports[from - 1];
+        if before.frame <= since || before.frame >= reports[from].frame || !timed(before) {
+            break;
+        }
+        from -= 1;
+    }
+    let counted = &reports[from..];
+    let active: u64 = counted.iter().map(|r| u64::from(r.gpu_active_us)).sum();
+    let frame: u64 = counted.iter().map(|r| u64::from(r.gpu_frame_us)).sum();
     let last = newest[WINDOW - 1].frame;
     fresh((active * 100 / frame).min(100), last, presented)
 }
@@ -208,13 +237,18 @@ struct Verdict {
     /// Calm frames in a row, and how many a stretch needs.
     calm: u32,
     need: u32,
+    /// Frames in a row with the card at the upper [`BUSY_PERCENT`].
+    busy: u32,
+    /// How many more calm frames than busy ones the sleep had since `need`
+    /// last changed ([`EASE_FRAMES`]).
+    eased: u32,
     /// Frames of the stretch under way; `None`: the ticks sleep.
     stretch: Option<u32>,
 }
 
 impl Verdict {
     const fn new() -> Self {
-        Self { presents: [0; WINDOW], at: 0, calm: 0, need: CALM_FRAMES, stretch: None }
+        Self { presents: [0; WINDOW], at: 0, calm: 0, need: CALM_FRAMES, busy: 0, eased: 0, stretch: None }
     }
 
     fn present_us(&self) -> u64 {
@@ -225,14 +259,16 @@ impl Verdict {
         self.stretch.is_some()
     }
 
-    /// What speaks for the sleep at this frame, at the level of the state.
+    /// What speaks for the sleep at this frame, at the level of the state. In
+    /// a stretch a busy card has to last ([`BUSY_FRAMES`]), a blocked present
+    /// has not.
     fn keeps(&self, busy: Option<u64>, held: bool) -> Option<Keeps> {
         let level = usize::from(self.stretch.is_some());
         if held {
             return Some(Keeps::Held);
         }
         let Some(busy) = busy else { return Some(Keeps::Unread) };
-        if busy >= BUSY_PERCENT[level] {
+        if busy >= BUSY_PERCENT[level] && (level == 0 || self.busy >= BUSY_FRAMES) {
             Some(Keeps::GpuBusy)
         } else if self.present_us() >= PRESENT_US[level] {
             Some(Keeps::Present)
@@ -241,14 +277,30 @@ impl Verdict {
         }
     }
 
+    /// A frame with the sleep, and what spoke for it: `need` goes down again
+    /// where calm frames are the rule.
+    fn ease(&mut self, keeps: Option<Keeps>) {
+        match keeps {
+            None => self.eased += 1,
+            Some(Keeps::GpuBusy) => self.eased = self.eased.saturating_sub(1),
+            Some(_) => {}
+        }
+        if self.eased >= EASE_FRAMES {
+            self.eased = 0;
+            self.need = (self.need / 2).max(CALM_FRAMES);
+        }
+    }
+
     /// A frame presented in `present_us`, with the card's busy share
     /// (`None`: unknown). Whether a stretch began or ended with it.
     fn frame(&mut self, present_us: u64, busy: Option<u64>, held: bool) -> Option<Change> {
         self.presents[self.at] = present_us;
         self.at = (self.at + 1) % WINDOW;
+        self.busy = if busy.is_some_and(|b| b >= BUSY_PERCENT[1]) { self.busy.saturating_add(1) } else { 0 };
         let keeps = self.keeps(busy, held);
         let Some(frames) = self.stretch else {
             self.calm = if keeps.is_none() { self.calm + 1 } else { 0 };
+            self.ease(keeps);
             if self.calm < self.need {
                 return None;
             }
@@ -267,6 +319,7 @@ impl Verdict {
         if why.card() && frames < SHORT_STRETCH {
             self.need = (self.need * 2).min(CALM_MOST);
         }
+        self.eased = 0;
         self.stretch = None;
         Some(Change::Ends(why))
     }
@@ -560,6 +613,14 @@ mod tests {
         assert_eq!(v.frame(500, Some(BUSY_PERCENT[1] - 1), false), None);
         assert_eq!(v.frame(PRESENT_US[1] - 1, Some(90), false), None);
         assert!(v.bound());
+        // A card that is busy for a few frames only does not end it.
+        for _ in 0..BUSY_FRAMES - 1 {
+            assert_eq!(v.frame(500, Some(BUSY_PERCENT[1]), false), None);
+        }
+        assert_eq!(v.frame(500, Some(BUSY_PERCENT[1] - 1), false), None);
+        for _ in 0..BUSY_FRAMES - 1 {
+            assert_eq!(v.frame(500, Some(BUSY_PERCENT[1]), false), None);
+        }
         assert_eq!(v.frame(500, Some(BUSY_PERCENT[1]), false), Some(Change::Ends(Keeps::GpuBusy)));
         // Short: the next stretch needs twice the calm frames.
         assert_eq!(v.need, CALM_FRAMES * 2);
@@ -567,6 +628,43 @@ mod tests {
         for _ in 0..CALM_FRAMES * 4 {
             assert_eq!(v.frame(500, Some(BUSY_PERCENT[0]), false), None);
         }
+    }
+
+    #[test]
+    fn reflex_cpu_bound_share_is_a_mean_of_sixteen_frames_as_far_as_they_are_good() {
+        // Fifteen frames with the card half busy, and one long wait for it.
+        let mut all: Vec<FrameReport> = (1..=REPORTS as u64).map(|n| report(n, 5_000, 10_000)).collect();
+        all[REPORTS - 1] = report(REPORTS as u64, 10_000, 10_000);
+        let newest = REPORTS as u64;
+        assert_eq!(gpu_busy(&all, 0, newest), Ok((53, newest)));
+        // Only those since the mode was given.
+        assert_eq!(gpu_busy(&all, newest - WINDOW as u64, newest), Ok((62, newest)));
+        // Not past one without its times, nor one out of order.
+        all[REPORTS - 6].gpu_active_us = 0;
+        assert_eq!(gpu_busy(&all, 0, newest), Ok((60, newest)));
+        all[REPORTS - 5].frame = newest;
+        assert_eq!(gpu_busy(&all, 0, newest), Ok((62, newest)));
+    }
+
+    #[test]
+    fn reflex_cpu_bound_calm_frames_ease_the_backoff() {
+        let mut v = Verdict::new();
+        v.need = CALM_MOST;
+        // Calm for less than a stretch needs, then a busy frame, again and again.
+        for _ in 0..3 {
+            for _ in 0..CALM_FRAMES + 16 {
+                assert_eq!(v.frame(500, Some(50), false), None);
+            }
+            assert_eq!(v.frame(500, Some(100), false), None);
+        }
+        assert_eq!(v.need, CALM_MOST / 2);
+        // As many busy frames as calm ones ease nothing.
+        let mut v = Verdict::new();
+        v.need = CALM_MOST;
+        for n in 0..CALM_MOST * 4 {
+            v.frame(500, Some(if n % 2 == 0 { 50 } else { 100 }), false);
+        }
+        assert_eq!(v.need, CALM_MOST);
     }
 
     #[test]
