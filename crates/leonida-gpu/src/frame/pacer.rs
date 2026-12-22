@@ -433,6 +433,27 @@ fn parse(value: Option<&str>) -> Mode {
 static ASKED: LazyLock<Mode> =
     LazyLock::new(|| parse(std::env::var("LEONIDA_FRAME_PACER").ok().as_deref()));
 
+/// Whether the variable asks for `steady`, for the whole run: what comes with
+/// that mode ([`comes_along`]) does not follow the menu's on and off.
+pub(super) fn steady_asked() -> bool {
+    *ASKED == Mode::Steady
+}
+
+/// Whether the switch `variable` is on: as it says, or, where it says
+/// nothing, with `LEONIDA_FRAME_PACER=steady`. Read anew at each call.
+pub(super) fn comes_along(variable: &str) -> bool {
+    comes(variable, std::env::var_os(variable).as_deref(), steady_asked())
+}
+
+fn comes(variable: &str, value: Option<&std::ffi::OsStr>, steady: bool) -> bool {
+    match value {
+        Some(v) if !v.to_string_lossy().trim().is_empty() => {
+            leonida_core::switch::value_on(variable, value)
+        }
+        _ => steady,
+    }
+}
+
 /// The variable's until the settings give theirs ([`ask`]).
 static ON: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(*ASKED != Mode::Off));
 

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod asked;
 mod pacer;
 mod steady;
 
@@ -78,8 +79,35 @@ fn paced(asked: Duration, cap: u32) -> Duration {
     }
 }
 
-/// [`paced`] with what is kept; the caller holds the clock's lock.
+/// What the title asks for, followed while the pacer is `steady` ([`asked`]);
+/// locked only with the clock locked.
+static FOLLOWED: Mutex<asked::Asked> = Mutex::new(asked::Asked::new());
+
+fn followed() -> std::sync::MutexGuard<'static, asked::Asked> {
+    FOLLOWED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LEONIDA_FRAME_ASKED_INTERVAL`: on with `LEONIDA_FRAME_PACER=steady` unless
+/// it says otherwise, and only for that pacer's clock.
+fn follows_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| comes_with_steady("LEONIDA_FRAME_ASKED_INTERVAL"))
+}
+
+/// Whether the switch `variable` is on: as it says, or, where it says nothing,
+/// with `LEONIDA_FRAME_PACER=steady`.
+pub fn comes_with_steady(variable: &str) -> bool {
+    pacer::comes_along(variable)
+}
+
+/// The interval to pace by; the caller holds the clock's lock.
 fn current_interval() -> Duration {
+    if pacer::mode() == pacer::Mode::Steady
+        && follows_asked()
+        && let Some(interval) = followed().interval()
+    {
+        return interval;
+    }
     let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
     paced(asked, CAP.load(Ordering::Relaxed))
 }
@@ -90,10 +118,13 @@ pub(crate) fn paced_fps() -> f64 {
     1.0 / current_interval().as_secs_f64().max(1e-6)
 }
 
-/// The title's settings are about to be applied with this cap.
-pub fn set_cap(fps: u32) {
+/// The title's settings are about to be applied with this cap; `ours`: the one
+/// our settings write, where they do.
+pub fn set_cap(fps: u32, ours: Option<u32>) {
     let mut clock = clock();
-    if CAP.swap(fps, Ordering::Relaxed) == fps {
+    let changed = CAP.swap(fps, Ordering::Relaxed) != fps;
+    followed().cap(ours, fps, changed, current());
+    if !changed {
         return;
     }
     if let Some(c) = clock.as_mut() {
@@ -132,6 +163,7 @@ pub(crate) extern "system" fn set_interval(
     tracing::info!(?interval, "frame interval: asked by the title");
     let mut clock = clock();
     ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
+    followed().ask(length, current());
     let interval = current_interval();
     restart(made(&mut clock), interval);
     S_OK
@@ -151,6 +183,13 @@ pub(crate) extern "system" fn schedule(
 /// Turns the frame pacer (`pacer`) on or off while the title runs.
 pub fn ask_pacer(on: bool) {
     pacer::ask(on);
+    // (Its clock may go by another interval.)
+    if let Some(c) = clock().as_mut() {
+        let interval = current_interval();
+        if interval != c.interval {
+            restart(c, interval);
+        }
+    }
 }
 
 /// What the frame pacer does now, a line for the menu; empty while off.
@@ -682,14 +721,14 @@ mod tests {
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
         let interval = || clock().as_ref().map(|c| c.interval);
         // A cap seen before the clock is made by a wait.
-        set_cap(40);
+        set_cap(40, None);
         next_tick(ORIGIN);
         assert_eq!(interval(), Some(Duration::from_millis(25)));
         // The title asking for another interval does not undo it.
         set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
         assert_eq!(interval(), Some(Duration::from_millis(25)));
         // The cap taken away: the title's last interval again.
-        set_cap(0);
+        set_cap(0, None);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
         *clock() = None;
     }

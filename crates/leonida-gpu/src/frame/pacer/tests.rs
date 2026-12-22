@@ -90,6 +90,21 @@ fn the_switch_is_off_unless_asked_for() {
 }
 
 #[test]
+fn what_comes_with_the_steady_mode_can_be_said_by_hand() {
+    use std::ffi::OsStr;
+    for unsaid in [None, Some(""), Some(" ")] {
+        assert!(comes("X", unsaid.map(OsStr::new), true));
+        assert!(!comes("X", unsaid.map(OsStr::new), false));
+    }
+    for steady in [true, false] {
+        assert!(comes("X", Some(OsStr::new("1")), steady));
+        assert!(comes("X", Some(OsStr::new("on")), steady));
+        assert!(!comes("X", Some(OsStr::new("0 ")), steady));
+        assert!(!comes("X", Some(OsStr::new("off")), steady));
+    }
+}
+
+#[test]
 fn even_frames_and_frames_at_the_cap_are_never_held() {
     let mut any = random();
     let even: Vec<Work> = (0..2_000)
