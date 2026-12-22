@@ -117,6 +117,9 @@ pub enum Target {
     /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
     /// Applied once, before the title runs.
     NoVignette,
+    /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
+    /// 1 left out. Applied once, before the title runs.
+    NoLetterbox,
     /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
@@ -163,7 +166,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
-            Target::NoVignette => Some("off"),
+            Target::NoVignette | Target::NoLetterbox => Some("off"),
             Target::Trainer => Some("off"),
         }
     }
@@ -196,6 +199,7 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::NoLetterbox
             | Target::Trainer
             | Target::Language => false,
         }
@@ -841,6 +845,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_VIGNETTE"),
+    },
+    Setting {
+        key: "no_letterbox",
+        page: Page::Picture,
+        label: "Cutscenes without black bars",
+        about: "Leaves out the black bars the game draws above and below its cutscenes. They were framed with the bars: things meant to stay unseen can show at the edges. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::NoLetterbox,
+        choices: SWITCH,
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_NO_LETTERBOX"),
     },
     Setting {
         key: "frame_generation",

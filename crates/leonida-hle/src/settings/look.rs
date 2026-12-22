@@ -131,7 +131,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
-            ("look.section.effects", &["motion_blur", "no_vignette"]),
+            ("look.section.effects", &["motion_blur", "no_vignette", "no_letterbox"]),
         ],
     ),
     (
@@ -1136,7 +1136,7 @@ mod tests {
     /// What each tab of the menu held before its pages were put together (its
     /// tested rows; the untested options are read from the table), and the rows made since.
     const BEFORE: &[&str] = &[
-        "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "sync_interval", "gamma", "exposure", "no_vignette",
+        "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "sync_interval", "gamma", "exposure", "no_vignette", "no_letterbox",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",

@@ -271,6 +271,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::first_person_fov::install(&hash, image.base());
     crate::hooks::no_vignette(&hash, image.base());
+    crate::hooks::no_letterbox(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::hair_sun_shadows(&hash, image.base());
     crate::hooks::gi_probe_latch(&hash, image.base());

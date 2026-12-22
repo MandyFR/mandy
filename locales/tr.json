@@ -558,6 +558,8 @@
         "setting.neural_style.label": "NR: stil",
         "setting.neural_tone.about": "NR'nin ışık ve renkteki gücü.",
         "setting.neural_tone.label": "NR: ışık ve renk",
+        "setting.no_letterbox.about": "Ara sahnelerin üstündeki ve altındaki şeritleri kaldırır. Kenarlarda gizli kalması gereken şeyler görünebilir.",
+        "setting.no_letterbox.label": "Siyah şeritsiz ara sahneler",
         "setting.no_vignette.about": "Görüntünün koyu kenarlarını kaldırır; nişan alırken ve hızlıyken daha belirgindir.",
         "setting.no_vignette.label": "Vinyet yok",
         "setting.nvapi_cvv.about": "İşlemcinin doğrudan kart belleğine yazmasını sağlar. Resizable BAR’lı NVIDIA kartları.",

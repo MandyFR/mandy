@@ -557,6 +557,8 @@
         "setting.neural_style.label": "NR: styl",
         "setting.neural_tone.about": "Siła NR dla światła i koloru.",
         "setting.neural_tone.label": "NR: światło i kolor",
+        "setting.no_letterbox.about": "Usuwa pasy u góry i u dołu przerywników. Przy krawędziach może być widać coś, co miało zostać ukryte.",
+        "setting.no_letterbox.label": "Przerywniki bez czarnych pasów",
         "setting.no_vignette.about": "Usuwa ciemne brzegi obrazu, mocniejsze przy celowaniu i szybkiej jeździe.",
         "setting.no_vignette.label": "Bez winiety",
         "setting.nvapi_cvv.about": "Pozwala procesorowi pisać wprost do pamięci karty. Karty NVIDIA z Resizable BAR.",

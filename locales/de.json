@@ -561,6 +561,8 @@
         "setting.neural_style.label": "NR: Stil",
         "setting.neural_tone.about": "Stärke des NR bei Licht und Farbe.",
         "setting.neural_tone.label": "NR: Licht und Farbe",
+        "setting.no_letterbox.about": "Entfernt die Balken oben und unten. Am Rand kann etwas auftauchen, das verborgen bleiben sollte.",
+        "setting.no_letterbox.label": "Zwischensequenzen ohne schwarze Balken",
         "setting.no_vignette.about": "Entfernt die dunklen Bildränder, die beim Zielen und bei hohem Tempo stärker sind.",
         "setting.no_vignette.label": "Keine Vignette",
         "setting.nvapi_cvv.about": "Lässt den Prozessor direkt in den Kartenspeicher schreiben. NVIDIA-Karten mit Resizable BAR.",

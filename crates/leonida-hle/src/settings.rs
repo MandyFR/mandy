@@ -476,7 +476,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "ps5-pro" => Some(1.0),
             _ => None,
         },
-        Target::NvapiCvv | Target::Trainer | Target::NoVignette => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::Trainer | Target::NoVignette | Target::NoLetterbox => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -572,8 +572,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Taken before the title runs ([`no_vignette`]).
-        Target::NoVignette => {}
+        // Taken before the title runs ([`no_vignette`], [`no_letterbox`]).
+        Target::NoVignette | Target::NoLetterbox => {}
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
         Target::Trainer => leonida_menu::set_trainer(value == Some(1.0)),
         Target::Language => {
@@ -664,6 +664,7 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPerson
         | Target::FirstPersonFov
         | Target::NoVignette
+        | Target::NoLetterbox
         | Target::Trainer
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -812,11 +813,19 @@ mod layer_tests {
 /// reads it once, before the title runs; false before [`load`].
 pub fn no_vignette() -> bool {
     let guard = state();
-    guard.as_ref().is_some_and(|s| no_vignette_in(&s.opts))
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoVignette))
 }
 
-fn no_vignette_in(opts: &[Opt]) -> bool {
-    opts.iter().find(|o| o.def.target == Target::NoVignette).and_then(Opt::written) == Some(1.0)
+/// Whether this run leaves out the black bars of the title's cutscenes (the
+/// `no_letterbox` option, `LEONIDA_NO_LETTERBOX`), as [`no_vignette`].
+pub fn no_letterbox() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoLetterbox))
+}
+
+/// Whether the settings file or the variable has this switch on.
+fn on_in(opts: &[Opt], target: Target) -> bool {
+    opts.iter().find(|o| o.def.target == target).and_then(Opt::written) == Some(1.0)
 }
 
 /// The console chosen in the settings menu for the next start: true for
@@ -1351,6 +1360,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::NoLetterbox
             | Target::Trainer
             | Target::Language => None,
         }
@@ -1409,6 +1419,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::NoLetterbox
             | Target::Trainer
             | Target::Language => {}
         }
@@ -1684,7 +1695,7 @@ mod tests {
     use super::{allows_taa_off, jitter_kept};
     use super::{
         Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        no_vignette_in, parse, put, state, take_preset,
+        on_in, parse, put, state, take_preset,
     };
 
     #[test]
@@ -1922,27 +1933,33 @@ mod tests {
         opts.iter().map(Opt::written).collect()
     }
 
-    /// `no_vignette` is off unless the file or the variable turns it on;
-    /// the game's dark edges are kept by default.
+    /// What the title draws around its picture (its dark edges, the bars of its
+    /// cutscenes) is kept unless the file or the variable has it left out.
     #[test]
-    fn no_vignette_is_off_unless_asked() {
-        assert!(!no_vignette_in(&options()));
-        for text in ["0", "off", "default"] {
-            assert!(!no_vignette_in(&options_with(&[("no_vignette", text)])), "{text}");
+    fn the_picture_s_edges_are_kept_unless_asked() {
+        let switches = [
+            ("no_vignette", Target::NoVignette, "LEONIDA_NO_VIGNETTE"),
+            ("no_letterbox", Target::NoLetterbox, "LEONIDA_NO_LETTERBOX"),
+        ];
+        for (key, target, variable) in switches {
+            assert!(!on_in(&options(), target));
+            for text in ["0", "off", "default"] {
+                assert!(!on_in(&options_with(&[(key, text)]), target), "{key} {text}");
+            }
+            for text in ["1", "on", "ON"] {
+                assert!(on_in(&options_with(&[(key, text)]), target), "{key} {text}");
+            }
+            let mut env = options();
+            let i = at(&env, key);
+            env[i].env = Some(("1".to_owned(), 1.0));
+            assert!(on_in(&env, target), "{variable}=1 over a file without it");
+            let mut env_off = options_with(&[(key, "on")]);
+            env_off[i].env = Some(("0".to_owned(), 0.0));
+            assert!(!on_in(&env_off, target), "{variable}=0 over the file's on");
+            let no = SETTINGS.iter().find(|s| s.key == key).expect("the option");
+            assert_eq!((no.env, no.target.layer_default(), no.target.in_block()), (Some(variable), Some("off"), false));
+            assert!(matches!(no.when, leonida_game::settings::When::Start(_)), "applied before the title runs");
         }
-        for text in ["1", "on", "ON"] {
-            assert!(no_vignette_in(&options_with(&[("no_vignette", text)])), "{text}");
-        }
-        let mut env = options();
-        let i = at(&env, "no_vignette");
-        env[i].env = Some(("1".to_owned(), 1.0));
-        assert!(no_vignette_in(&env), "LEONIDA_NO_VIGNETTE=1 over a file without it");
-        let mut env_off = options_with(&[("no_vignette", "on")]);
-        env_off[i].env = Some(("0".to_owned(), 0.0));
-        assert!(!no_vignette_in(&env_off), "LEONIDA_NO_VIGNETTE=0 over the file's on");
-        let no = SETTINGS.iter().find(|s| s.key == "no_vignette").expect("the option");
-        assert_eq!((no.env, no.target.layer_default(), no.target.in_block()), (Some("LEONIDA_NO_VIGNETTE"), Some("off"), false));
-        assert!(matches!(no.when, leonida_game::settings::When::Start(_)), "applied before the title runs");
     }
 
     /// The preset is beneath the player's values: it gives the options left at

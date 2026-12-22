@@ -3063,6 +3063,31 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Leaves out the black bars above and below the title's cutscenes, in the
+/// image at `base`, when the `no_letterbox` option is on
+/// (`leonida_hle::settings::no_letterbox`) and it is a build we have it for
+/// (`leonida_game::hooks::Hooks::letterbox`): the height the title works out for
+/// them each frame is 0. Off by default: the scenes were framed with the bars,
+/// and what they hide was never meant to be seen. Call before the title runs,
+/// after the settings are loaded.
+///
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+pub fn no_letterbox(blake3_hex: &str, base: usize) {
+    if !leonida_hle::settings::no_letterbox() {
+        return;
+    }
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.letterbox) else {
+        tracing::warn!("hook: none for this build (cutscene bars): the no_letterbox option does nothing");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, no title code runs
+    // yet and the patch compares the code first; one whole instruction becomes another of its length.
+    match unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
+        Ok(()) => tracing::info!("hook: cutscenes without their black bars (no_letterbox, title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: cutscene bars at title+{:#x} kept: {e}", l.rva),
+    }
+}
+
 /// Takes out the title's limit on the camera's turn between two frames, in
 /// the image at `base`, if it is a build we have it for
 /// (`leonida_game::hooks::Hooks::turn_limit`). Above about 330 degrees a second

@@ -560,6 +560,8 @@
     "setting.neural_style.label": "NR: стиль",
     "setting.neural_tone.about": "Сила NR для света и цвета.",
     "setting.neural_tone.label": "NR: свет и цвет",
+    "setting.no_letterbox.about": "Убирает полосы сверху и снизу. По краям может быть видно то, что должно было остаться за кадром.",
+    "setting.no_letterbox.label": "Ролики без чёрных полос",
     "setting.no_vignette.about": "Убирает тёмные края картинки, заметнее при прицеливании и на скорости.",
     "setting.no_vignette.label": "Без виньетки",
     "setting.nvapi_cvv.about": "Позволяет процессору писать прямо в память карты. Карты NVIDIA с Resizable BAR.",

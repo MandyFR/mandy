@@ -561,6 +561,8 @@
         "setting.neural_style.label": "NR：风格",
         "setting.neural_tone.about": "NR 对光照与色彩的强度。",
         "setting.neural_tone.label": "NR：光照与色彩",
+        "setting.no_letterbox.about": "去除过场动画上下的黑边。画面边缘可能会露出本不该看到的内容。",
+        "setting.no_letterbox.label": "过场动画去除黑边",
         "setting.no_vignette.about": "去除画面的暗角（瞄准或高速时更明显）。",
         "setting.no_vignette.label": "关闭暗角",
         "setting.nvapi_cvv.about": "让处理器直接写入显存。适用于支持 Resizable BAR 的 NVIDIA 显卡。",

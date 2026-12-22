@@ -561,6 +561,8 @@
         "setting.neural_style.label": "NR : style",
         "setting.neural_tone.about": "Force du NR sur la lumière et les couleurs.",
         "setting.neural_tone.label": "NR : lumière et couleurs",
+        "setting.no_letterbox.about": "Enlève les bandes en haut et en bas des cinématiques. Des détails censés rester cachés peuvent apparaître au bord.",
+        "setting.no_letterbox.label": "Cinématiques sans bandes noires",
         "setting.no_vignette.about": "Enlève les bords sombres de l’image, plus marqués quand tu vises ou roules vite.",
         "setting.no_vignette.label": "Sans vignette",
         "setting.nvapi_cvv.about": "Laisse le processeur écrire directement dans la mémoire de la carte. Cartes NVIDIA avec Resizable BAR.",

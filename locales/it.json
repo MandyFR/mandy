@@ -558,6 +558,8 @@
         "setting.neural_style.label": "NR: stile",
         "setting.neural_tone.about": "Forza del NR su luce e colore.",
         "setting.neural_tone.label": "NR: luce e colore",
+        "setting.no_letterbox.about": "Toglie le bande sopra e sotto i filmati. Ai bordi può comparire qualcosa che doveva restare nascosto.",
+        "setting.no_letterbox.label": "Filmati senza bande nere",
         "setting.no_vignette.about": "Toglie i bordi scuri dell’immagine, più marcati quando miri o vai veloce.",
         "setting.no_vignette.label": "Senza vignettatura",
         "setting.nvapi_cvv.about": "Lascia che il processore scriva direttamente nella memoria della scheda. Schede NVIDIA con Resizable BAR.",

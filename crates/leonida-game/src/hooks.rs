@@ -1770,6 +1770,10 @@ pub struct Hooks {
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
+    /// Where the title works out the height of the black bars of its cutscenes, once a frame
+    /// (`apps/leonida` `hooks.rs` `no_letterbox`): the last of the instructions, a `vmulps` by how far
+    /// the bars have come in, made a `vxorps` of a register with itself, which is no height.
+    pub letterbox: Option<Load>,
     /// The jump to where the title turns the last frame's camera towards this
     /// one's (`apps/leonida` `hooks.rs` `turn_limit`), taken when the turn
     /// between them is above a rate (about 330 degrees a second) times the
@@ -2766,6 +2770,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
         ],
     }),
+    letterbox: Some(Load {
+        rva: 0x191_493A,
+        // vmulps xmm1, xmm1, xmm3; vandps xmm0, xmm0, xmm1; vmulps xmm0, xmm2, xmm0; vmovlps [the height], xmm0
+        old: Code::new(20, 0x7388_3157_0205_c4dd),
+        at: 10,
+        // vxorps xmm0, xmm2, xmm2, over the third.
+        to: &[0x57, 0xC2],
+        new: Code::new(20, 0xcc30_23dd_0f7b_c62d),
+    }),
     turn_limit: Some(Load {
         rva: 0x87_52D4,
         // ja rel32
@@ -2944,6 +2957,23 @@ mod tests {
         assert_eq!(l.to, [0x41, 0x89, 0xF7, 0x90], "mov r15d, esi; nop");
     }
 
+    /// The cutscenes' bars: two bytes of one instruction, nothing else of the code around it.
+    #[test]
+    fn the_letterbox_is_one_instruction_for_another_of_its_length() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.letterbox)
+            .expect("the build's entry");
+        assert_eq!((l.old.length(), l.new.length(), l.at + l.to.len()), (20, 20, 12));
+        let Some(file) = leonida_core::title_code::player_copy() else {
+            eprintln!("SKIP: no copy of the game (LEONIDA_GAME_DIR)");
+            return;
+        };
+        let mut code = leonida_core::title_code::in_file(&file, l.rva, l.old.length()).expect("in the image").to_vec();
+        assert!(l.old.is(&code));
+        code[l.at..l.at + l.to.len()].copy_from_slice(l.to);
+        assert!(l.new.is(&code));
+    }
+
     /// The camera's turn limit is one jump made nops of its length, with nothing else of the
     /// function moved.
     #[test]
@@ -3021,7 +3051,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 214);
+        assert_eq!(all.len(), 215);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

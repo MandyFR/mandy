@@ -558,6 +558,8 @@
         "setting.neural_style.label": "NR: style",
         "setting.neural_tone.about": "How strongly neural rendering changes light and colour.",
         "setting.neural_tone.label": "NR: light and colour",
+        "setting.no_letterbox.about": "Takes away the bars above and below cutscenes. Things meant to stay hidden can show at the edges.",
+        "setting.no_letterbox.label": "Cutscenes without black bars",
         "setting.no_vignette.about": "Takes away the dark edges of the picture, stronger when you aim or drive fast.",
         "setting.no_vignette.label": "No vignette",
         "setting.nvapi_cvv.about": "Lets the processor write straight into the card’s memory. NVIDIA cards with Resizable BAR.",
