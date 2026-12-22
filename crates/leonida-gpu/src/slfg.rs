@@ -1130,6 +1130,9 @@ struct State {
     /// Presents in a row without tags while frame generation was asked for
     /// ([`grace_hold`]).
     untagged_streak: u32,
+    /// DLSS-G was on since its resources were last freed: it may hold them
+    /// while it is off ([`let_go`]).
+    holds: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1571,6 +1574,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
     if idle(wanted, state) {
         // (A frame's inputs left from when it was on are of no later frame.)
         let _ = crate::dlssfg::for_streamline(false);
+        // Turned off while DLSS-G was off for a frame or a menu already.
+        let_go(functions, state);
         return;
     }
     state.aside = false;
@@ -1618,8 +1623,7 @@ pub(crate) fn stand_aside() {
     if state.native_most != 0
         && let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options)
     {
-        let mut options = options(false, 1);
-        options.flags &= !abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let options = options(false, 1, false);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
@@ -1629,6 +1633,7 @@ pub(crate) fn stand_aside() {
         tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation off, its resources freed; another generator has the presents");
     }
     state.on = false;
+    state.holds = false;
     state.generated = 0;
     state.prepared = None;
     state.previous_sizes = None;
@@ -1715,17 +1720,34 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
 }
 
 /// DLSS-G's options: on with `count` frames generated to each of the
-/// title's, or off, its resources kept while off (it comes back without a
-/// stall); the back buffers, sizes and formats left to DLSS-G, the
-/// presenting queue blocked while it works (no parallel queue), no error
-/// callback. Adapted from skuza-oss/vodka (`streamline::dlssg`),
+/// title's, or off, its resources kept while off where `keep` says so (it
+/// comes back without a stall); the back buffers, sizes and formats left to
+/// DLSS-G, the presenting queue blocked while it works (no parallel queue), no
+/// error callback. Adapted from skuza-oss/vodka (`streamline::dlssg`),
 /// GPL-3.0-or-later.
-fn options(on: bool, count: u32) -> abi::DlssgOptions {
+fn options(on: bool, count: u32, keep: bool) -> abi::DlssgOptions {
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
     options.num_frames_to_generate = count.max(1);
-    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    options.flags = if keep { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
     options
 }
+
+/// Frees what DLSS-G holds while it is off, once frame generation is no longer
+/// asked for: some 490 MB of the card's memory at 1440p and 725 at 4K by
+/// NVIDIA's guide. A menu, a load or a frame without tags keeps it, so that it
+/// comes back without a stall. As a GPL-3.0-or-later port does
+/// (docs/credits.md).
+fn let_go(functions: &Functions, state: &mut State) {
+    if !std::mem::take(&mut state.holds) {
+        return;
+    }
+    let Some(set_options) = functions.dlssg_set_options else { return };
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // SAFETY: filled options for viewport 0, on the presenting thread.
+    let code = unsafe { set_options(&viewport, &options(false, 1, false)) };
+    tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation is no longer asked for, its resources freed");
+}
+
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     let Some(set_options) = functions.dlssg_set_options else { return };
@@ -1733,7 +1755,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     let on = on && wanted != 0;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
-        let options = options(true, 1);
+        let options = options(true, 1, true);
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
@@ -1757,14 +1779,16 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
+    // No longer asked for: off for good, nothing kept.
+    let keep = wanted != 0;
     let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let options = options(enable, gen_count);
+        let options = options(enable, gen_count, keep);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(on, times = if on { generated + 1 } else { 1 }, kept = on || keep, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on != was_on {
             if on { &SWITCHED_ON } else { &SWITCHED_OFF }.fetch_add(1, Relaxed);
@@ -1774,6 +1798,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         }
         state.on = on;
         state.generated = generated;
+        state.holds = on || (state.holds && keep);
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = most_taken(state.native_most.max(1));
@@ -1813,6 +1838,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
                     SWITCHED_ON.fetch_add(1, Relaxed);
                 }
                 state.on = true;
+                state.holds = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
                 MOST.store(state.most, Relaxed);
@@ -2203,7 +2229,7 @@ pub(crate) fn resizing() {
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = options(false, 1);
+        let options = options(false, 1, true);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
@@ -2537,6 +2563,50 @@ mod tests {
         present_step(&functions, &mut state, true, None, 1, true);
         present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(*ASKED.lock().unwrap(), [on, off, on, off, on]);
+    }
+
+    /// `slDLSSGSetOptions` as the next test sees it: the mode and the flags
+    /// asked, in order.
+    static FLAGS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_flags(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+        // SAFETY: the options of the call.
+        let options = unsafe { &*options };
+        FLAGS.lock().unwrap().push((options.mode, options.flags));
+        abi::RESULT_OK
+    }
+
+    /// Off for a menu, a load or a cycle DLSS-G keeps its resources; turned off
+    /// by the player it frees them, once, though it was off already.
+    #[test]
+    fn its_resources_go_only_when_frame_generation_is_no_longer_asked_for() {
+        let functions = Functions { dlssg_set_options: Some(record_flags), ..Default::default() };
+        let new = || State { native_most: 1, most: 1, stepped_down: true, ..Default::default() };
+        let kept = (abi::DLSSG_OFF, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
+        let (freed, on) = ((abi::DLSSG_OFF, 0), (abi::DLSSG_ON, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF));
+        let taken = || std::mem::take(&mut *FLAGS.lock().unwrap());
+        // Never on: nothing to free.
+        let mut state = new();
+        let_go(&functions, &mut state);
+        assert_eq!(taken(), []);
+        // On, then turned off.
+        present_step(&functions, &mut state, true, None, 1, true);
+        assert!(state.holds);
+        present_step(&functions, &mut state, false, None, 0, true);
+        let_go(&functions, &mut state);
+        assert_eq!(taken(), [on, freed]);
+        assert!(!state.holds && !state.on);
+        // On, a menu (no tags), turned off in it: freed at the next present.
+        present_step(&functions, &mut state, true, None, 1, true);
+        present_step(&functions, &mut state, false, None, 1, true);
+        assert!(state.holds && !state.on);
+        let_go(&functions, &mut state);
+        let_go(&functions, &mut state);
+        assert_eq!(taken(), [on, kept, freed]);
+        // And on again.
+        present_step(&functions, &mut state, true, None, 1, true);
+        assert_eq!(taken(), [on]);
+        assert!(state.holds);
     }
 
     #[test]
