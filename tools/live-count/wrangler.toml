@@ -11,10 +11,12 @@ enabled = false
 # Where a day begins and ends.
 TIME_ZONE = "Europe/Paris"
 # The Discord channels whose names say the counts (Copy channel ID); an empty one is left out.
-CHANNEL_PLAYING = ""
-CHANNEL_TODAY = ""
+CHANNEL_PLAYING = "1584801723053252648"
+CHANNEL_TODAY = "1584801795849592862"
 CHANNEL_VERSION = ""
 CHANNEL_OTHERS = ""
+# The text channel bug reports go to, one message a bug; empty: none are taken.
+CHANNEL_REPORTS = "1584799428567502950"
 
 [[durable_objects.bindings]]
 name = "COUNTS"

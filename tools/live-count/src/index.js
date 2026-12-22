@@ -7,7 +7,10 @@
 //
 // A sender's address is held in memory for at most ten minutes, to refuse floods, and is never written or logged.
 
-const PATH = '/v1/play'
+import { MAX_REPORT, Reports, readReport } from './reports.js'
+
+const PLAY = '/v1/play'
+const REPORT = '/v1/report'
 const MAX_BODY = 128
 /** The launcher's own interval, in minutes: what "now" covers. */
 export const EVERY = 10
@@ -49,15 +52,17 @@ export function readPlay(text) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url)
-    if (url.pathname !== PATH) return answer(404)
+    const report = url.pathname === REPORT
+    if (!report && url.pathname !== PLAY) return answer(404)
     if (request.method !== 'POST') return answer(405)
-    if (Number(request.headers.get('content-length') ?? 0) > MAX_BODY) return answer(413)
-    const play = readPlay(await request.text())
-    if (!play) return answer(400)
+    if (Number(request.headers.get('content-length') ?? 0) > (report ? 2 * MAX_REPORT : MAX_BODY)) return answer(413)
+    const text = await request.text()
+    const read = report ? readReport(text) : readPlay(text)
+    if (!read) return answer(400)
     const counts = env.COUNTS.get(env.COUNTS.idFromName('all'))
-    return counts.fetch('https://counts/', {
+    return counts.fetch(report ? 'https://counts/report' : 'https://counts/', {
       method: 'POST',
-      body: JSON.stringify({ ...play, from: request.headers.get('cf-connecting-ip') ?? '' }),
+      body: JSON.stringify({ ...read, from: request.headers.get('cf-connecting-ip') ?? '' }),
     })
   },
 }
@@ -82,6 +87,12 @@ export class Counts {
       'CREATE TABLE IF NOT EXISTS days (day TEXT, version TEXT, players INTEGER NOT NULL, PRIMARY KEY (day, version)) WITHOUT ROWID',
     )
     this.sql.exec('CREATE TABLE IF NOT EXISTS kept (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID')
+    this.reports = new Reports(
+      this.sql,
+      env,
+      () => this.now(),
+      (url, init) => this.send(url, init),
+    )
   }
 
   kept(key) {
@@ -103,6 +114,16 @@ export class Counts {
   }
 
   async fetch(request) {
+    if (new URL(request.url).pathname === '/report') {
+      const { from, ...report } = await request.json()
+      try {
+        const { status, number } = await this.reports.take(report, from)
+        return answer(status, number && { number })
+      } catch (error) {
+        console.error(`report: ${error?.name ?? 'error'}`)
+        return answer(503)
+      }
+    }
     const { version, last, from } = await request.json()
     const at = this.now()
     if (!this.allowed(from, at)) return answer(429)

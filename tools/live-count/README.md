@@ -1,4 +1,4 @@
-# Live count
+# Live count and bug reports
 
 A small relay (a Cloudflare Worker) that counts how many people play Mandy, by version, and writes it in the names of
 four locked voice channels of a Discord server:
@@ -32,13 +32,38 @@ refuse floods, writes it nowhere and has request logs off. A launcher whose play
 
 Somebody who wants to can send made-up counts: these are figures to look at, not proof of anything.
 
+## Bug reports
+
+`POST /v1/report`, when a player presses *Send* in the launcher and never otherwise:
+
+```json
+{
+  "v": "2.2.0",
+  "bug": "crash:nvwgf2umx.dll+1a2b",
+  "title": "Crash in nvwgf2umx.dll",
+  "pc": "RTX 4060, driver 591.10, 16 GB, Windows 11",
+  "said": "what the player was doing, if they wrote it",
+  "reply": "a Discord name, if they want an answer",
+  "log": "the end of the game's log"
+}
+```
+
+`bug` tells one bug from another: the reports of one make one message of the channel, with their number and versions, and
+each of them goes in its thread with its log as a text file. All of it is text, bounded (200 000 characters), shown in
+code blocks and mentioning nobody. The launcher takes the user's name and folders out and shows what it sends first. An
+address may send four in an hour, everybody together 400 in a day. The answer is `{ "number": 3 }`, or 503 when Discord
+did not take it.
+
+The relay keeps, for a bug, its title, versions and number, and nothing of the reports.
+
 ## Setting it up
 
 1. In the Discord server, a category with four voice channels that nobody may join.
 2. A bot of our own (discord.com/developers, New application, Bot), invited without any permission on the server. In the
    permissions of that category alone, give it View channel, Manage channel and Connect: a token that leaks can then
    touch these four names and nothing else.
-3. The channels' ids in `wrangler.toml`.
+3. The channels' ids in `wrangler.toml`. For bug reports, a private text channel where the bot has View channel, Send
+   messages, Create public threads, Send messages in threads and Attach files.
 4. In this folder: `npx wrangler login`, then `npx wrangler deploy`. The address it prints, plus `/v1/play`, is what the
    launcher is built with.
 5. `npx wrangler secret put DISCORD_BOT_TOKEN`, and paste the bot's token. It is a secret: it goes there and nowhere
@@ -49,4 +74,4 @@ hours, about 7 000 players a day. Past it the launcher's messages are refused an
 
 ## Tests
 
-`node --test tools/live-count/test/index.test.mjs`, with Node 22.13 or later. No account and no network.
+`node --test tools/live-count/test/index.test.mjs tools/live-count/test/reports.test.mjs`, with Node 22.13 or later. No account and no network.
