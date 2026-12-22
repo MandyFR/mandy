@@ -211,7 +211,7 @@ pub(super) fn rules(c: &Container) -> Rules {
 }
 
 /// The programs whose legacy multiplies are translated soundly
-/// ([`super::passes::with_sound_legacy_muls`]) where `LEONIDA_FLM3` is on: they multiply zero
+/// ([`super::passes::with_sound_legacy_muls`]) where `LEONIDA_FAST_MATH` is not `0`: they multiply zero
 /// factors read from memory with HDR values that can be infinite (bloom, spatial and temporal
 /// filters, screen probes, shadow masks and their denoising, the final gathers of global
 /// illumination, two decal programs), and went wrong in another port without the zero test.

@@ -121,6 +121,7 @@ fn build() -> &'static [u8; 32] {
         // host's own regions, `descriptor/host.rs`): a translation cached
         // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
+        note_rx_9000();
         hash.update(&leonida_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&leonida_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
@@ -136,8 +137,17 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         // (`LEONIDA_HALF_PAIRS` by the level it gives on this host: its default follows the host's card
-        // and whether it runs under Wine, known once the host is made)
+        // and whether it runs under Wine, known once the host is made; `LEONIDA_FAST_MATH` and
+        // `LEONIDA_FLM3` by the mode they give on it, below)
         hash.update(&switches(|name| std::env::var_os(name), leonida_shader::emit::hpairs::default_on()));
+        // And what the translations suppose of the console's floats: its default follows the card.
+        let mode = leonida_shader::emit::fast_math();
+        tracing::info!(
+            ?mode,
+            card = leonida_shader::emit::fast_math_card(),
+            "fast maths of the translated shaders (LEONIDA_FAST_MATH)"
+        );
+        hash.update(&fast_math_key(mode));
         // And whether a table list's words hold the shifts of raw views.
         hash.update(&[u8::from(leonida_shader::emit::packed_shifts())]);
         // And whether compute programs have them, and their constants, in their root.
@@ -162,6 +172,23 @@ fn switches(var: impl Fn(&str) -> Option<std::ffi::OsString>, half_pairs_on: boo
         out.push(0);
     }
     out
+}
+
+/// What the key takes of the translations' float mode.
+fn fast_math_key(mode: leonida_shader::emit::FastMath) -> Vec<u8> {
+    format!("fast math {mode:?}").into_bytes()
+}
+
+/// Tells the translation, once and with the host made, whether the card is a Radeon RX 9000, which
+/// takes fast maths (`leonida_shader::emit::fast_math_card`). Before the first translation and
+/// before the cache's key ([`build`]).
+fn note_rx_9000() {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+        let host = crate::host::host().filter(|h| h.is_amd());
+        let rx_9000 = host.and_then(|h| h.device_id()).is_some_and(leonida_shader::emit::rx_9000_device);
+        leonida_shader::emit::set_host_rx_9000(rx_9000);
+    });
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -199,7 +226,10 @@ pub(crate) fn host_shader_as(form: Form, container: &[u8]) -> Result<HostShader,
     let (id, translate) = converter(form);
     match cache() {
         Some(cache) => in_cache(cache, build(), id, translate, container),
-        None => translate(container).map_err(|e| e.to_string()),
+        None => {
+            note_rx_9000();
+            translate(container).map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -784,12 +814,26 @@ fn the_half_pairs_switch_keys_translations_by_its_level() {
     let not_utf8 = || Some(OsString::from_wide(&[0xD800]));
     assert_eq!(with("LEONIDA_HALF_PAIRS", not_utf8(), true), on, "no UTF-8, default on");
     assert_eq!(with("LEONIDA_HALF_PAIRS", not_utf8(), false), off, "no UTF-8, default off");
+    // The fast maths' switches are keyed by the mode they give (`fast_math_key`), not as they are set.
+    let modes = ["LEONIDA_FAST_MATH", "LEONIDA_FLM3"];
+    for name in modes {
+        assert_eq!(with(name, None, true), with(name, Some("1".into()), true), "{name}");
+    }
     // Every other switch as it is set (unset and `1` apart), whatever the default.
-    for name in leonida_shader::SWITCHES.iter().filter(|n| **n != "LEONIDA_HALF_PAIRS") {
+    let others = |n: &&&str| **n != "LEONIDA_HALF_PAIRS" && !modes.contains(*n);
+    for name in leonida_shader::SWITCHES.iter().filter(others) {
         for default_on in [true, false] {
             assert_ne!(with(name, None, default_on), with(name, Some("1".into()), default_on), "{name}");
         }
     }
+}
+
+/// Each float mode of the translations has a key of its own ([`build`]).
+#[cfg(test)]
+#[test]
+fn each_fast_math_mode_has_its_key() {
+    use leonida_shader::emit::FastMath;
+    assert_ne!(fast_math_key(FastMath::Exact), fast_math_key(FastMath::Flm3));
 }
 
 

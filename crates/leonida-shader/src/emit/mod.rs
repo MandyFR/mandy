@@ -138,11 +138,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 // amd-only: begin
-pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
+pub use amd::{
+    host_amd, host_rdna2, host_rx_9000, rdna2_device, rx_9000_device, set_host_amd, set_host_rdna2, set_host_rx_9000,
+};
 pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
 pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
-pub use passes::{host_native_16bit, set_host_native_16bit};
+pub use passes::{FastMath, fast_math, fast_math_card, host_native_16bit, set_host_native_16bit, with_fast_math};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use rect::rect_list_gs;
 pub use shader::{

@@ -7467,7 +7467,7 @@ impl<'a> Lower<'a> {
         legacy_product_in(&mut self.s, c, a, b)
     }
 
-    /// [`Self::legacy_mul`] with `LEONIDA_FLM3` ([`super::passes::flm3_enabled`]), for a lane
+    /// [`Self::legacy_mul`] with `LEONIDA_FAST_MATH=flm3` ([`super::passes::flm3_enabled`]), for a lane
     /// that runs under `guard`: the zero test is left out where no infinity or NaN is seen to
     /// reach it, and asked of one factor where the other is seen finite. Not exact: inputs,
     /// constants, textures and buffers are supposed finite, and a zero product may be -0. What

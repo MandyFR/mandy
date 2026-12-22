@@ -184,6 +184,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_PINGPONG_EXCHANGE",
     "LEONIDA_HALF_PAIRS",
     "LEONIDA_BOUNDED_LOOPS",
+    "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
     "LEONIDA_FLM_FMAD",
     "LEONIDA_LEGACY_MUL_ZERO_SIGN",
@@ -208,12 +209,16 @@ pub const SWITCHES: &[&str] = &[
 /// What a kept translation's key takes of switch `name` (one of [`SWITCHES`]) set to `value`, on a
 /// host where the 16-bit pairs are on by default or not (`half_pairs_on`: `emit::hpairs::default_on`):
 /// the value as it is set, but for `LEONIDA_HALF_PAIRS` the level it gives there (`emit::hpairs`),
-/// so the values that give one level share their translations.
+/// so the values that give one level share their translations; and nothing for `LEONIDA_FAST_MATH`
+/// and `LEONIDA_FLM3`, whose mode on the host ([`emit::fast_math`]) the key takes by itself.
 pub fn switch_key(name: &str, value: Option<&std::ffi::OsStr>, half_pairs_on: bool) -> Option<Vec<u8>> {
     if name == "LEONIDA_HALF_PAIRS" {
         // (a value that is no UTF-8 reads as unset, as `std::env::var` gives a run none)
         let level = emit::hpairs::level_of(value.and_then(|v| v.to_str()), half_pairs_on);
         return Some(format!("{level:?}").into_bytes());
+    }
+    if matches!(name, "LEONIDA_FAST_MATH" | "LEONIDA_FLM3") {
+        return None;
     }
     value.map(|v| v.as_encoded_bytes().to_vec())
 }

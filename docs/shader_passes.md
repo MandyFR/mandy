@@ -46,9 +46,9 @@ Each can change a picture, and says what it supposes.
 | Switch | Supposes | At worst |
 | --- | --- | --- |
 | `LEONIDA_HOST_FLOAT` (NVIDIA) | The order of -0 and +0 in a maximum or minimum does not matter, nor does a NaN bound of a clamp | The sign of a zero |
-| `LEONIDA_FLM3` | Inputs, constants, textures and buffers hold no infinity and no NaN, and a zero product may be -0. The console's legacy product gives 0 for `0 x infinity`; the zero test that says so is left out where the program itself makes no infinity | `0 x infinity` is a NaN: black or white points that temporal filters spread |
+| `LEONIDA_FAST_MATH=flm3` (the default, but on Radeons before the RX 9000) | Inputs, constants, textures and buffers hold no infinity and no NaN, and a zero product may be -0. The console's legacy product gives 0 for `0 x infinity`; the zero test that says so is left out where the program itself makes no infinity | `0 x infinity` is a NaN: black or white points that temporal filters spread |
 | `LEONIDA_NATIVE_F16`, `_EXT` | The card's 16-bit operations keep denormals and round to nearest even, as D3D asks of them; a reciprocal or a root has the card's last bit; the payload of a NaN does not matter | The last bit of a 16-bit value |
 
-`by_hash::SOUND_LEGACY_MULS` lists the programs `LEONIDA_FLM3` does not suppose anything for: they read zero factors from
+`by_hash::SOUND_LEGACY_MULS` lists the programs `flm3` does not suppose anything for: they read zero factors from
 memory beside HDR values that can be infinite. There a zero test goes only where bounds prove it needless, and a zero
 product keeps its sign. A program found to show such points goes into that list.
