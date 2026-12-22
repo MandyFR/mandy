@@ -10,6 +10,7 @@ pub mod creation;
 pub mod guard;
 pub mod hook;
 pub mod names;
+pub mod seating;
 pub mod trainer;
 mod shim;
 pub use shim::*;
