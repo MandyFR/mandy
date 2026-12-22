@@ -35790,11 +35790,12 @@ pub(crate) fn compute_pvp_hit_knockback_vel(
 }
 
 /// Pure remote jump-arc predicate (`GH #101`): stays active across the entire airborne jump arc
-/// (`ACT_JUMP` or upward vertical velocity `> 1.2 m/s`) so `task_go_straight_to_coord` never
-/// cancels mid-air leap frames.
+/// (`ACT_JUMP`) so `task_go_straight_to_coord` never cancels mid-air leap frames.
+/// Leonida: the flag alone. A climb above 1.2 m/s counted too, which is a run up a 14 degree street:
+/// the character leapt all the way up.
 #[inline]
-pub(crate) fn is_coop_remote_jumping(action_flags: u16, vel_z: f32) -> bool {
-    (action_flags & crate::coop::ACT_JUMP) != 0 || (vel_z.is_finite() && vel_z > 1.2)
+pub(crate) fn is_coop_remote_jumping(action_flags: u16, _vel_z: f32) -> bool {
+    (action_flags & crate::coop::ACT_JUMP) != 0
 }
 
 /// Pure `IS_PED_JUMPING` / vault detector from `slot25_comp` config (`+0xe40`) & reset (`+0xe58`)
@@ -35872,21 +35873,16 @@ pub(crate) fn compute_coop_swim_catchup_vel(
 
 /// Reads `slot25_comp` jump/vault flags (`+0xe40` & `+0xe58`) cleanly for local `ACT_JUMP` sync.
 fn read_ped_jump_or_vault_active(base: u64, rvas: &RvaTable, ped_ptr: u64, vel_z: f32) -> bool {
-    if ped_ptr > 0x10000
-        && rvas.fn_get_ped_slot25_comp != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((ped_ptr + rvas.ped_entity_id) as usize)
-        && ent_id != 0
-    {
-        let get_s25: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_slot25_comp) as usize) };
-        let s25 = get_s25(ent_id);
-        if s25 > 0x10000 {
-            let cfg_w0 = trainer::safe_read::<u64>((s25 + 0xe40) as usize).unwrap_or(0);
-            let rst_w0 = trainer::safe_read::<u64>((s25 + 0xe58) as usize).unwrap_or(0);
-            return is_local_ped_jumping_from_slot25_words(cfg_w0, rst_w0, vel_z);
-        }
+    says_jump(read_ped_slot25_words(base, rvas, ped_ptr), vel_z)
+}
+
+/// Leonida: the title's own flags when they can be read; how fast the character rises only when they
+/// cannot. Asked together, whoever ran up a stair or stood in a lift was sent as jumping.
+fn says_jump(title_flags: Option<(u64, u64)>, vel_z: f32) -> bool {
+    match title_flags {
+        Some((config, reset)) => is_local_ped_jumping_from_slot25_words(config, reset, 0.0),
+        None => is_local_ped_jumping_from_slot25_words(0, 0, vel_z),
     }
-    vel_z.is_finite() && vel_z > 1.6
 }
 
 /// Pure quantized move-blend classifier aligned with the engine's exact discrete gait thresholds
@@ -39248,8 +39244,13 @@ fn drive_coop_peer_ped_locomotion(
             );
         }
     }
+    // Leonida: where the last jump began says nothing once it is over. Kept for good, it called a
+    // character in the air at every height above that place.
+    let jumping_air = jumping_air && jump_is_real(ticks_since_jump, vel[2]);
     let proxy_airborne = read_ped_jump_or_vault_active(base, rvas, ped_ptr, live_vel[2])
-        || (jump_ground_z.is_finite() && (cur_pos[2] - jump_ground_z) > 0.15);
+        || (ticks_since_jump < JUMP_STEPS
+            && jump_ground_z.is_finite()
+            && (cur_pos[2] - jump_ground_z) > 0.15);
     if rvas.fn_task_jump != 0
         && should_hold_native_jump_window(
             jumping_air,
@@ -39270,7 +39271,7 @@ fn drive_coop_peer_ped_locomotion(
         let air_vel = [
             vel[0].clamp(-12.0, 12.0),
             vel[1].clamp(-12.0, 12.0),
-            vel[2].max(3.5).min(12.0),
+            jump_arc_speed(vel[2], target_pos[2] - cur_pos[2]),
         ];
         let _ = move_coop_entity_smooth_3d(
             base,
@@ -56971,3 +56972,4 @@ fn invalidate_lock_cash_snapshot() {
 include!("../leonida_tick.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
+include!("../leonida_height.rs");
