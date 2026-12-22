@@ -2007,7 +2007,10 @@ fn the_sets_are_bounded_by_what_they_take() {
 enum Next {
     /// Nothing waits: until told.
     Idle,
+    /// A picture is due then.
     Wait(Duration),
+    /// The card has not made them yet: look again then.
+    Look(Duration),
     /// Something was shown: look again.
     Again,
 }
@@ -2370,7 +2373,7 @@ impl Presenting {
         }
         let made = made_batches(side.batches.iter().map(|b| b.made), finished);
         if made == 0 {
-            return Next::Wait(Duration::from_micros(500));
+            return Next::Look(Duration::from_micros(500));
         }
         if made > 2 {
             // Too far behind: this frame's generated pictures are let go.
@@ -3943,7 +3946,7 @@ pub(crate) fn present(
         if p.show.is_some() {
             p.to_show(VecDeque::from([Shown::Kept]));
             drop(presenting);
-            WAITING.notify_one();
+            crate::fgclock::wake(&WAITING);
             return true;
         }
         p.show(host, Shown::Kept);
@@ -3960,7 +3963,7 @@ pub(crate) fn present(
         // Each at its step behind the last one shown ([`Presenting::show_next`]).
         p.to_show((0..each as usize).map(Shown::Generated).chain([Shown::Kept]).collect());
         drop(presenting);
-        WAITING.notify_one();
+        crate::fgclock::wake(&WAITING);
         return true;
     }
     // The first generated frame now; the others and the title's own at
@@ -3974,7 +3977,7 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
-    WAITING.notify_one();
+    crate::fgclock::wake(&WAITING);
     true
 }
 
@@ -4030,8 +4033,10 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+/// The thread that shows the pictures that wait, each at its time
+/// ([`crate::fgclock`]).
 fn pacer() {
+    use crate::fgclock::End;
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
@@ -4045,7 +4050,8 @@ fn pacer() {
             presenting = match p.show_next(host) {
                 Next::Again => presenting,
                 Next::Idle => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-                Next::Wait(time) => WAITING.wait_timeout(presenting, time).unwrap_or_else(|e| e.into_inner()).0,
+                Next::Wait(time) => crate::fgclock::wait(&PRESENTING, presenting, &WAITING, time, End::Sharp),
+                Next::Look(time) => crate::fgclock::wait(&PRESENTING, presenting, &WAITING, time, End::Loose),
             };
             continue;
         }
@@ -4071,10 +4077,8 @@ fn pacer() {
                     *at += shift;
                 }
             } else {
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                presenting =
+                    crate::fgclock::wait(&PRESENTING, presenting, &WAITING, Duration::from_micros(500), End::Loose);
                 continue;
             }
         }
@@ -4084,7 +4088,7 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    crate::fgclock::wait(&PRESENTING, presenting, &WAITING, at - now, End::Sharp)
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
