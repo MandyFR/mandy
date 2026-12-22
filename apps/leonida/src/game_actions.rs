@@ -992,7 +992,7 @@ fn parse_command(text: &str) -> Result<Command, String> {
 /// What the menu gives item `id` for `value`: by the item's kind, as the menu itself would.
 fn menu_value(id: &str, value: Option<f64>) -> Result<Value, String> {
     use leonida_menu::model::Kind;
-    let kind = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
+    let kind = leonida_menu::tree::pages_with_mods().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
     let given = || value.ok_or_else(|| format!("menu: {id} takes a value"));
     Ok(match kind.ok_or_else(|| format!("menu: {id} is not an item"))? {
         Kind::Toggle => Value::Bool(given()? != 0.0),
@@ -1017,6 +1017,11 @@ fn run_command(command: Command) {
             let can = available(&id);
             let done = match can {
                 Some(Err(why)) => format!("cannot be done: {why}"),
+                // An item of a Lua mod's page.
+                None if id.starts_with("mod.") => match menu_value(&id, value) {
+                    Ok(value) => format!("{:?}", leonida_menu::mods::apply(&id, value)),
+                    Err(why) => why,
+                },
                 // As the menu does: the player's own teleports.
                 None => {
                     use leonida_menu::actions::GameActions;
