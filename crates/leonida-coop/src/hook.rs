@@ -24395,11 +24395,8 @@ fn apply_weather_intensity(base: u64, rvas: &RvaTable, val: f32) {
         if clamped > 0.001 { clamped.to_bits() } else { 0 },
         Ordering::Relaxed,
     );
-    if rvas.fn_weather_set_intensity != 0 {
-        let f: extern "system" fn(f32) =
-            unsafe { std::mem::transmute((base + rvas.fn_weather_set_intensity) as usize) };
-        f(clamped);
-    }
+    // `weather_set_intensity` is not called: what it writes is the weather schedule's offset, a share of a day, not an
+    // amount. Each weather of the host moved the schedule of the players who had joined.
     apply_rain_override_globals(base, rvas, clamped);
 }
 
