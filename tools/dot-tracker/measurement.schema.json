@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mandy:dot-tracker:measurement-file:draft-1",
+  "title": "DOT tracker measurement file",
+  "description": "A non-empty JSON array of measurements. Every record identifies the port, version, machine, settings, scene, run length, source and date of one run. Extra properties are allowed and are not validated.",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "$ref": "#/$defs/measurement"
+  },
+  "$defs": {
+    "measurement": {
+      "title": "Measurement",
+      "description": "One measurement of one run. All eight properties are required so that two records can be compared and a reader can find and check the run.",
+      "type": "object",
+      "required": [
+        "port",
+        "version",
+        "machine",
+        "setting",
+        "scene",
+        "run_length",
+        "source",
+        "date"
+      ],
+      "properties": {
+        "port": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Port",
+          "description": "The port or target build that was measured, named by the tracker (for example a platform, runtime or backend). Required because the same version string on two ports does not describe the same software."
+        },
+        "version": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Version",
+          "description": "The version or build identifier of the port, as a string (for example 2.1.4 or a commit tag). Required because results only compare meaningfully between known builds."
+        },
+        "machine": {
+          "$ref": "#/$defs/machine"
+        },
+        "setting": {
+          "$ref": "#/$defs/setting"
+        },
+        "scene": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Scene",
+          "description": "The scene, area, route or workload label that was run, specific enough to repeat it. Required because performance belongs to a workload, not to a build in general."
+        },
+        "run_length": {
+          "title": "Run length",
+          "description": "Duration of the measured run in seconds, as a positive JSON number. Fractions are allowed; the upper bound is 86400 seconds (24 hours). Required because short and long runs capture different warm-up and steady-state behaviour, and a rate without a duration cannot be reproduced or checked.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 86400
+        },
+        "source": {
+          "title": "Source",
+          "description": "Where the run can be checked: either an absolute public http(s) link, or a reference to the tracker's chat bridge message such as bridge:123456. Required because a number nobody else can trace cannot be reviewed.",
+          "type": "string",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/publicLink"
+            },
+            {
+              "$ref": "#/$defs/bridgeReference"
+            }
+          ]
+        },
+        "date": {
+          "title": "Date",
+          "description": "The calendar date on which the measurement was taken, in ISO 8601 YYYY-MM-DD form. Required because builds, drivers and settings change over time; a measurement without its date cannot be placed in that history.",
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "format": "date"
+        }
+      }
+    },
+    "machine": {
+      "title": "Machine",
+      "description": "The hardware and graphics driver that produced the run. All four parts are required: changing any one of them can change the result.",
+      "type": "object",
+      "required": [
+        "gpu",
+        "cpu",
+        "ram",
+        "driver"
+      ],
+      "properties": {
+        "gpu": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "GPU",
+          "description": "The graphics card model that rendered the run. Name the model, not only the vendor, so the result is attributable to a card."
+        },
+        "cpu": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "CPU",
+          "description": "The processor model, specific enough to tell revisions or classes of CPU apart."
+        },
+        "ram": {
+          "title": "RAM",
+          "description": "Installed system memory in gigabytes (GB), as a JSON number. Fractions are allowed for reported capacities; the accepted sanity range is 1 to 4096 GB. Required because memory capacity and the memory system are part of the tested machine.",
+          "type": "number",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "driver": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Driver",
+          "description": "The graphics driver used, including its version (and branch or vendor name when there is one). Driver releases change rendering performance and correctness."
+        }
+      }
+    },
+    "setting": {
+      "title": "Setting",
+      "description": "The rendering settings in force for the run. All five properties are required because each changes what was measured; the values are free text so that each port can use its own labels.",
+      "type": "object",
+      "required": [
+        "output",
+        "upscaler",
+        "upscaler_mode",
+        "rt",
+        "frame_generation"
+      ],
+      "properties": {
+        "output": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Output",
+          "description": "What the frames were output at, for example 1920x1080 or the port's own output label. This sets the rendering load and what a viewer of the result would see."
+        },
+        "upscaler": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Upscaler",
+          "description": "The upscaling implementation or setting in use. Record none or the port's explicit disabled value when nothing is upscaling."
+        },
+        "upscaler_mode": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Upscaler mode",
+          "description": "The mode or quality preset selected for the upscaler (for example quality, balanced or performance). Required even when the upscaler is off: record the explicit not-applicable value used for that case."
+        },
+        "rt": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "RT",
+          "description": "The ray tracing setting as configured (for example off, on, or a named mode). Ray tracing changes both image and frame cost."
+        },
+        "frame_generation": {
+          "$ref": "#/$defs/nonBlankText",
+          "title": "Frame generation",
+          "description": "The frame generation setting as configured (for example off, on, 2x or a named mode). Generated frames change the meaning of a frame rate, so this cannot be left implicit."
+        }
+      }
+    },
+    "nonBlankText": {
+      "title": "non-blank text",
+      "description": "A non-empty string containing at least one non-whitespace character, up to 160 characters.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "\\S"
+    },
+    "publicLink": {
+      "title": "public http(s) link",
+      "description": "An absolute http:// or https:// link of at most 2048 characters. Host and path must be written with ASCII URI characters; percent-encode anything else. User information (user:password@) is not accepted. This is a syntax check only: the validator does not visit the link or decide whether it is publicly readable.",
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[A-Za-z0-9._~%:\\[\\]-]+(?:[/?#][A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]*)?$"
+    },
+    "bridgeReference": {
+      "title": "bridge message reference",
+      "description": "A reference to a message in the tracker's chat bridge: the lowercase literal bridge:, a colon, then the positive decimal message number without sign, spaces or leading zeros, at most 30 digits.",
+      "type": "string",
+      "pattern": "^bridge:[1-9][0-9]{0,29}$"
+    }
+  }
+}
