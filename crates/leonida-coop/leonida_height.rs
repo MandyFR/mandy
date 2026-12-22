@@ -46,11 +46,27 @@ fn late_on_foot(cur: [f32; 3], held: [f32; 3], action_flags: u16) -> ([f32; 3], 
     )
 }
 
-/// Whether another player's vehicle keeps the height this PC gives it, instead of theirs: on wheels
-/// when their packets stopped, or one cut off over a jump would hang there. `veh_type` is the
-/// model's (`read_vehicle_type`).
-fn vehicle_keeps_own_height(veh_type: Option<u8>, _above_m: f32, extrapolated_ms: u32) -> bool {
+/// Each PC moves its own water, so what floats at another player's height floats over this one's
+/// waves, or under them. Up to this far apart a boat or a swimmer is left to the water here.
+const OWN_WATER_M: f32 = 1.5;
+
+/// A boat, a jet ski, a canoe or a rowing boat, by its model's type.
+fn is_boat(veh_type: Option<u8>) -> bool {
+    matches!(veh_type, Some(9..=11))
+}
+
+/// Whether a swimming character `below_m` under its player's height is left to this PC's water: not
+/// when the player dives or comes up.
+fn floats_on_own_water(below_m: f32, player_vz: f32) -> bool {
+    below_m.abs() <= OWN_WATER_M && player_vz.abs() < 1.0
+}
+
+/// Whether another player's vehicle keeps the height this PC gives it, instead of theirs: a boat,
+/// on its water; on wheels when their packets stopped, or one cut off over a jump would hang there.
+/// `veh_type` is the model's (`read_vehicle_type`).
+fn vehicle_keeps_own_height(veh_type: Option<u8>, above_m: f32, extrapolated_ms: u32) -> bool {
     match veh_type {
+        boat if is_boat(boat) => above_m.abs() <= OWN_WATER_M,
         Some(0 | 2 | 3 | 4 | 7 | 8) => packets_are_late(extrapolated_ms),
         _ => false,
     }
@@ -117,5 +133,23 @@ mod leonida_height_tests {
             assert!(!vehicle_keeps_own_height(Some(up), 0.8, 180), "type {up}");
         }
         assert!(!vehicle_keeps_own_height(None, 0.8, 180));
+    }
+
+    #[test]
+    fn a_boat_and_a_swimmer_float_on_the_water_of_this_pc() {
+        for boat in [9, 10, 11] {
+            // The waves differ by that much; a boat on its trailer or up a slipway by more.
+            assert!(vehicle_keeps_own_height(Some(boat), 1.2, 0));
+            assert!(vehicle_keeps_own_height(Some(boat), -1.2, 0));
+            assert!(!vehicle_keeps_own_height(Some(boat), 4.0, 0));
+        }
+        assert!(!vehicle_keeps_own_height(Some(0), 0.4, 0), "a car on a slope");
+        assert!(!vehicle_keeps_own_height(Some(9), f32::NAN, 0));
+        assert!(floats_on_own_water(0.9, 0.3) && floats_on_own_water(-0.9, -0.3));
+        assert!(!floats_on_own_water(-1.0, -2.0), "dives");
+        assert!(!floats_on_own_water(-4.0, 0.0), "well under");
+        // On a pontoon a metre over the character that fell in: raised, whatever the water.
+        assert!(should_elevate_coop_ped_to_ledge_ex(0.5, 0.0, 1.0, false, false));
+        assert!(!should_elevate_coop_ped_to_ledge_ex(0.5, 0.0, 0.4, false, false), "a wave");
     }
 }

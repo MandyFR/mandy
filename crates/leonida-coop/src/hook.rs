@@ -39332,13 +39332,16 @@ fn drive_coop_peer_ped_locomotion(
     // pool coping (`0.35 m` when exiting water). Clear any stuck walk task and elevate cleanly!
     let is_swimming_now = read_ped_swimming_active(base, rvas, ped_ptr)
         || (ext_action_flags & crate::coop::EXT_ACT_SWIM) != 0;
-    if !is_swimming_now
+    // Leonida: also out of the water when only the character swims. It stayed in it, under a player
+    // who stood on the pontoon or the boat, as long as it was less than 2.2 m away.
+    let out_of_water = is_swimming_now && (ext_action_flags & crate::coop::EXT_ACT_SWIM) == 0;
+    if (!is_swimming_now || out_of_water)
         && should_elevate_coop_ped_to_ledge_ex(
             horiz_dist,
             cur_pos[2],
             target_pos[2],
             jumping_air,
-            was_swimming,
+            was_swimming && !out_of_water,
         )
     {
         let mut was_walk_active = false;
@@ -39447,7 +39450,10 @@ fn drive_coop_peer_ped_locomotion(
         }
         let mut swim_vel = compute_coop_swim_catchup_vel(cur_pos, target_pos, vel);
         let swim_horiz = swim_vel[0].hypot(swim_vel[1]);
-        if swim_vel[2] == 0.0 && live_vel[2].is_finite() {
+        // Leonida: at the surface the character floats on this PC's water.
+        if (swim_vel[2] == 0.0 || floats_on_own_water(target_pos[2] - cur_pos[2], vel[2]))
+            && live_vel[2].is_finite()
+        {
             swim_vel[2] = live_vel[2].clamp(-3.5, 3.5);
         }
         if dist > 0.35 || swim_horiz > 0.20 || (target_pos[2] - cur_pos[2]).abs() > 0.35 {
@@ -46095,7 +46101,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let is_airborne_aircraft = proxy_is_flying(v_ptr, rvas, peer.vel);
                 report_proxy_moves(peer.peer_id, v_ptr, seated, peer_dist, tick);
                 if !seated && !is_airborne_aircraft {
-                    set_entity_velocity_native(base, rvas, v_ptr, [0.0, 0.0, 0.0]);
+                    // Leonida: a boat still goes up and down with the water it is on.
+                    let rise = if is_boat(read_vehicle_type(v_ptr, rvas)) {
+                        read_entity_velocity_direct(base, rvas, v_ptr).map_or(0.0, |v| v[2])
+                    } else {
+                        0.0
+                    };
+                    set_entity_velocity_native(base, rvas, v_ptr, [0.0, 0.0, rise]);
                     if tick % 10 == 0
                         && let Some((_, _, _, cur_vpos)) =
                             trainer::read_entity_basis_and_pos(v_ptr, rvas)
