@@ -11,6 +11,7 @@ pub mod gifts;
 pub mod guard;
 pub mod hook;
 pub mod names;
+mod receive;
 pub mod seating;
 pub mod share;
 pub mod trainer;
