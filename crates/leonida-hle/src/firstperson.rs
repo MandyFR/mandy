@@ -8,6 +8,9 @@
 //! which runs on the title's camera thread; switched off, the value found
 //! there is put back. A short black cut, as when the title changes view.
 //! The hook: `apps/leonida` `hooks.rs` `first_person`.
+//!
+//! How wide it sees is another option, `first_person_fov` ([`fov`]), whose
+//! hook is `apps/leonida` `first_person_fov.rs`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -25,6 +28,19 @@ pub fn set(on: bool) {
 
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// The field of view asked for, a float's bits; 0 for the title's own.
+static FOV: AtomicU32 = AtomicU32::new(0);
+
+/// The `first_person_fov` option's value: degrees, or none for the title's own.
+pub fn set_fov(degrees: Option<f64>) {
+    FOV.store(degrees.map_or(0, |d| (d as f32).to_bits()), Ordering::Release);
+}
+
+/// How many degrees across a 16:9 picture the first-person view is to see.
+pub fn fov() -> Option<f32> {
+    Some(FOV.load(Ordering::Acquire)).filter(|&bits| bits != 0).map(f32::from_bits)
 }
 
 /// At the entry of the title's camera selector: the view mode at `mode`
@@ -54,6 +70,15 @@ pub unsafe fn selecting(mode: *mut u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_field_of_view_is_the_title_s_until_one_is_asked_for() {
+        assert_eq!(fov(), None);
+        set_fov(Some(95.0));
+        assert_eq!(fov(), Some(95.0));
+        set_fov(None);
+        assert_eq!(fov(), None);
+    }
 
     #[test]
     fn holds_first_person_and_gives_the_titles_mode_back() {

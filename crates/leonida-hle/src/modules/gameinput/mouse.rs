@@ -11,6 +11,10 @@
 //!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
 //!   Raw Input look does not stall at the window edges (#1063)
+//! - Windows gives a process's raw mouse motion to one window, the last that asked: an overlay
+//!   in the game's process that asks for it takes the look away, and one that lets it go leaves
+//!   nobody with it. While the mouse is captured the registration is looked at once a second and
+//!   taken back ([`keep_raw_mouse`]), and again each time the window comes to the front
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LEONIDA_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
@@ -85,6 +89,8 @@ pub(super) fn activity() -> (u32, u32) {
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
+/// The looks at who gets the raw mouse motion ([`keep_raw_mouse`]).
+static RAW_WATCH: RawWatch = RawWatch::new();
 #[cfg(windows)]
 static CAPTURE_STATE_LOCK: Mutex<()> = Mutex::new(());
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
@@ -2183,6 +2189,102 @@ fn needs_raw_input_registration(current_target: usize, hwnd: usize, force_retarg
     force_retarget || current_target == 0
 }
 
+/// Where Windows sends the mouse's raw motion: one place for the whole process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawTarget {
+    /// Windows did not say.
+    Unknown,
+    /// Nobody in this process has asked for it, or who had has let it go.
+    Nobody,
+    /// Whichever window has the keyboard.
+    Focused,
+    Window(usize),
+}
+
+impl RawTarget {
+    /// Whether `hwnd`, in front, gets the motion. (What is not known is left as it is.)
+    fn reaches(self, hwnd: usize) -> bool {
+        match self {
+            Self::Unknown | Self::Focused => true,
+            Self::Nobody => false,
+            Self::Window(target) => target == hwnd,
+        }
+    }
+}
+
+/// How often the raw mouse motion's window is looked at while the mouse is captured.
+const RAW_LOOK_US: u64 = 1_000_000;
+/// How many looks in a row take it back before whoever keeps asking for it is left with it.
+const RAW_TAKES: u8 = 3;
+
+/// The looks at who gets the raw mouse motion, and how many in a row took it back.
+struct RawWatch {
+    last_us: AtomicU64,
+    takes: AtomicU8,
+    /// The last look found it ours.
+    settled: AtomicBool,
+}
+
+impl RawWatch {
+    const fn new() -> Self {
+        Self { last_us: AtomicU64::new(0), takes: AtomicU8::new(0), settled: AtomicBool::new(false) }
+    }
+
+    /// Whether a look is due at `now_us`; the next is then [`RAW_LOOK_US`] away.
+    fn due(&self, now_us: u64) -> bool {
+        let last = self.last_us.load(Ordering::Relaxed);
+        now_us.saturating_sub(last) >= RAW_LOOK_US
+            && self.last_us.compare_exchange(last, now_us, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+
+    /// Whether to take the motion back after a look. Two looks in a row that find it ours forget
+    /// the takes before them.
+    fn takes_back(&self, ours: bool) -> bool {
+        let settled = self.settled.swap(ours, Ordering::Relaxed);
+        if ours {
+            if settled {
+                self.takes.store(0, Ordering::Relaxed);
+            }
+            return false;
+        }
+        self.takes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < RAW_TAKES).then_some(n + 1)).is_ok()
+    }
+
+    /// The player is back in the window, or takes the mouse: it may be taken back again.
+    fn forget(&self) {
+        self.takes.store(0, Ordering::Relaxed);
+    }
+}
+
+/// While the mouse turns the camera, once a second: the raw mouse motion taken back for the
+/// captured window from an overlay of this process that took it or let it go, at most
+/// [`RAW_TAKES`] looks in a row. Without it the look stays dead until the game is started again.
+///
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+#[cfg(windows)]
+fn keep_raw_mouse(now_us: u64) {
+    let hwnd = capture_hwnd();
+    if hwnd == 0 || raw_input_hwnd() != hwnd || !RAW_WATCH.due(now_us) {
+        return;
+    }
+    let target = os_raw_mouse_target();
+    if RAW_WATCH.takes_back(target.reaches(hwnd)) {
+        take_raw_mouse_back(hwnd, target);
+    }
+}
+
+/// Asks Windows for the raw mouse motion again, for `hwnd`; `lost_to` has it now.
+#[cfg(windows)]
+fn take_raw_mouse_back(hwnd: usize, lost_to: RawTarget) -> bool {
+    let back = os_register_raw_mouse(hwnd as windows_sys::Win32::Foundation::HWND);
+    if back {
+        tracing::info!(?lost_to, "mouse: the raw motion was not the game's window's any more (an overlay?), taken back");
+    } else {
+        tracing::warn!(?lost_to, "mouse: the raw motion is not the game's window's any more and cannot be taken back");
+    }
+    back
+}
+
 #[cfg(any(windows, test))]
 fn active_capture_matches(captured: bool, capture_hwnd: usize, hwnd: usize) -> bool {
     captured && hwnd != 0 && capture_hwnd == hwnd
@@ -2282,6 +2384,7 @@ type RegisterHook = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 #[cfg(all(windows, test))]
 struct MockOsState {
     register_result: bool,
+    raw_target: RawTarget,
     register_hook: Option<RegisterHook>,
     raw_mouse_delta: Option<(i32, i32)>,
     ops: Vec<MockOsOp>,
@@ -2315,6 +2418,38 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
         hwndTarget: hwnd,
     };
     unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+/// Where Windows sends the mouse's raw motion now.
+#[cfg(windows)]
+fn os_raw_mouse_target() -> RawTarget {
+    #[cfg(test)]
+    if let Some(target) = with_mock_os(|mock| mock.raw_target) {
+        return target;
+    }
+    use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
+    let none = RAWINPUTDEVICE { usUsagePage: 0, usUsage: 0, dwFlags: 0, hwndTarget: std::ptr::null_mut() };
+    let mut devices = [none; 32];
+    let mut count = devices.len() as u32;
+    // SAFETY: a buffer of `count` entries of the size given.
+    let got = unsafe {
+        GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+    };
+    // (More than there is room for is `u32::MAX`: what is not known is left alone.)
+    match devices.get(..got as usize) {
+        Some(devices) => raw_target_in(devices.iter().map(|d| (d.usUsagePage, d.usUsage, d.hwndTarget as usize))),
+        None => RawTarget::Unknown,
+    }
+}
+
+/// The mouse's target among a process's raw input registrations: usage page, usage, window.
+#[cfg(windows)]
+fn raw_target_in(mut devices: impl Iterator<Item = (u16, u16, usize)>) -> RawTarget {
+    match devices.find(|&(page, usage, _)| (page, usage) == (0x01, 0x02)) {
+        None => RawTarget::Nobody,
+        Some((.., 0)) => RawTarget::Focused,
+        Some((.., hwnd)) => RawTarget::Window(hwnd),
+    }
 }
 
 #[cfg(windows)]
@@ -2483,6 +2618,14 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
         let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
         let current = *guard;
         if current == hwnd {
+            // Ours by our own count. Where the window comes to the front or takes the mouse, Windows is asked.
+            if force_retarget {
+                RAW_WATCH.forget();
+                let target = os_raw_mouse_target();
+                if !target.reaches(hwnd) {
+                    return take_raw_mouse_back(hwnd, target);
+                }
+            }
             return true;
         }
         if !needs_raw_input_registration(current, hwnd, force_retarget) {
@@ -3525,7 +3668,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
-    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    let now_us = super::now();
+    LAST_MAP_POLL_US.store(now_us, Ordering::Release);
+    #[cfg(windows)]
+    if captured {
+        keep_raw_mouse(now_us);
+    }
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
@@ -4788,6 +4936,7 @@ pub(crate) mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(MockOsState {
                 register_result: true,
+                raw_target: RawTarget::Unknown,
                 register_hook: None,
                 raw_mouse_delta: None,
                 ops: Vec::new(),
@@ -4808,6 +4957,13 @@ pub(crate) mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mock) = guard.as_mut() {
                 mock.register_hook = hook;
+            }
+        }
+
+        fn set_raw_target(target: RawTarget) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.raw_target = target;
             }
         }
 
@@ -5793,6 +5949,90 @@ pub(crate) mod tests {
         assert_eq!(capture_hwnd(), 0);
         assert_eq!(thread_hidden_by_hwnd(), 0);
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(HWND_B)]);
+    }
+
+    #[test]
+    fn raw_motion_another_component_keeps_asking_for_is_left_with_it() {
+        let watch = RawWatch::new();
+        assert!(watch.due(RAW_LOOK_US));
+        assert!(!watch.due(RAW_LOOK_US + 1), "one look a second");
+        assert!(watch.due(2 * RAW_LOOK_US));
+
+        // Ours: nothing to take.
+        assert!(!watch.takes_back(true) && !watch.takes_back(true));
+        // Lost now and then: taken back each time, two looks that find it ours forget the last.
+        for _ in 0..5 {
+            assert!(watch.takes_back(false));
+            assert!(!watch.takes_back(true) && !watch.takes_back(true));
+        }
+        // Lost again at every look: the third take is the last, until the window comes to the front.
+        for round in 0..2 {
+            for _ in 0..RAW_TAKES {
+                assert!(watch.takes_back(false), "round {round}");
+            }
+            assert!(!watch.takes_back(false) && !watch.takes_back(false));
+            // One look that finds it ours is not enough to begin again.
+            assert!(!watch.takes_back(true) && !watch.takes_back(false));
+            watch.forget();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_mouse_is_found_among_a_process_s_raw_registrations() {
+        let pad = (0x01, 0x05, 0x900);
+        assert_eq!(raw_target_in([].into_iter()), RawTarget::Nobody);
+        assert_eq!(raw_target_in([pad].into_iter()), RawTarget::Nobody);
+        assert_eq!(raw_target_in([pad, (0x01, 0x02, 0x700)].into_iter()), RawTarget::Window(0x700));
+        assert_eq!(raw_target_in([(0x01, 0x02, 0)].into_iter()), RawTarget::Focused);
+        assert!(RawTarget::Window(0x700).reaches(0x700) && !RawTarget::Window(0x700).reaches(0x800));
+        assert!(RawTarget::Unknown.reaches(0x800) && RawTarget::Focused.reaches(0x800));
+        assert!(!RawTarget::Nobody.reaches(0x800));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_overlay_that_takes_the_raw_mouse_gives_the_look_back() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const GAME: usize = 0x7101;
+        const OVERLAY: usize = 0x7202;
+        let game = GAME as windows_sys::Win32::Foundation::HWND;
+        let taken = |ops: Vec<MockOsOp>| ops.into_iter().filter(|op| matches!(op, MockOsOp::RegisterRaw(_))).count();
+        // Looks far enough apart, after any another test made.
+        let mut now = RAW_WATCH.last_us.load(Ordering::Relaxed);
+        let mut look = || {
+            now += RAW_LOOK_US;
+            keep_raw_mouse(now);
+            taken(MockOsGuard::take_ops())
+        };
+
+        assert!(handle_window_message(game, wm::WM_LBUTTONDOWN, 1, 0));
+        MockOsGuard::set_raw_target(RawTarget::Window(GAME));
+        let _ = MockOsGuard::take_ops();
+        assert_eq!(look(), 0, "ours: nothing asked of Windows");
+
+        // The overlay takes it, then lets it go: both times it is taken back while in play.
+        for lost_to in [RawTarget::Window(OVERLAY), RawTarget::Nobody] {
+            MockOsGuard::set_raw_target(lost_to);
+            assert_eq!(look(), 1, "{lost_to:?}");
+            MockOsGuard::set_raw_target(RawTarget::Window(GAME));
+            assert_eq!((look(), look()), (0, 0));
+        }
+
+        // Lost while the window was behind: taken back as it comes to the front, not at the next start.
+        assert!(!handle_window_message(game, wm::WM_KILLFOCUS, 0, 0));
+        MockOsGuard::set_raw_target(RawTarget::Nobody);
+        let _ = MockOsGuard::take_ops();
+        assert_eq!(look(), 0, "the mouse is not captured: nothing to look at");
+        assert!(!handle_window_message(game, wm::WM_SETFOCUS, 0, 0));
+        assert_eq!(taken(MockOsGuard::take_ops()), 1);
     }
 
     #[cfg(windows)]

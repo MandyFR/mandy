@@ -12,6 +12,7 @@ mod draw_records;
 mod fgtools;
 #[cfg(windows)]
 mod first_start;
+mod first_person_fov;
 mod game_actions;
 mod gi_levels;
 mod header;
@@ -45,6 +46,7 @@ mod virage;
 #[cfg(windows)]
 mod warm;
 mod water_order;
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;

@@ -1522,6 +1522,148 @@ pub struct WaterOrder {
     pub turn: Function,
 }
 
+/// The title's weather (`apps/leonida` `weather.rs`): its update and what it keeps.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// Once a frame, on the title's own thread: the weather type there was, the one that comes and
+    /// how far it has, from the season's schedule. No argument and no result.
+    pub update: Function,
+    pub state: WeatherState,
+    pub rain: RainPlaces,
+    pub schedule: WeatherSchedule,
+}
+
+/// The title's schedule of its weather, and what scripts put in its place (`apps/leonida`
+/// `weather/schedule.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherSchedule {
+    /// One step of a change of weather over time: `(may it end: u8) -> whether it is at its end: u8`.
+    pub timed_step: Function,
+    /// What lets a held weather go: no argument.
+    pub let_go: Function,
+    /// Where a weather is in the season's days: `(type, *days away, *part of a day away) -> found: u8`.
+    pub look_up: Function,
+    /// The schedule goes on from a weather: `(type, whether another may come if it is not found: u8)`.
+    pub hand_over: Function,
+    /// What the weather is in some hours: `(hours: f32, *what)`.
+    pub ahead: Function,
+    /// The day before one: `(*[set, season, day]) -> the day's record`.
+    pub day_before: Function,
+    /// Reads the clock and the season from a save: `(*save) -> u64`.
+    pub loaded: Function,
+    /// Where a script's change over time is started: held whatever the script said (`mov r8b, 1`),
+    /// for what it said (`mov r8b, bl`).
+    pub timed: Load,
+    pub calls: WeatherCalls,
+    /// The type a change over time goes to (i32, -1 for none), how long it is and what is left of it
+    /// (f32, ms), and whether it is held at its end (u8).
+    pub over: usize,
+    pub over_length: usize,
+    pub over_left: usize,
+    pub over_held: usize,
+    /// The way back to the schedule is under way (u8), the weather is stopped as it is (u8), and the
+    /// two types a script mixes itself (i32, -1 for none).
+    pub returning: usize,
+    pub stopped: usize,
+    pub mixed: [usize; 2],
+    /// Until when the schedule waits (i32, seconds since 1970; 0 for no wait), and what it was moved
+    /// by: days (i32) and a part of one (f32).
+    pub wait_until: usize,
+    pub moved_days: usize,
+    pub moved_time: usize,
+    /// The clock's date (eight i32) and the last frame's length (f32, s).
+    pub clock: usize,
+    pub frame_time: usize,
+    /// The sets of seasons and the days: pointer and count (u16).
+    pub sets: usize,
+    pub sets_count: usize,
+    pub days: usize,
+    pub days_count: usize,
+    /// The season there is: its set and its place in it (u32 each).
+    pub set: usize,
+    pub season: usize,
+    /// The title's locks of its scripts and of its weather.
+    pub script_lock: usize,
+    pub weather_lock: usize,
+    /// The table of what the story has reached: its size (u32) and its pointer.
+    pub story_slots: usize,
+    pub story_table: usize,
+    /// What the story has reached by its name's hash, and the set and the season that go with it, the
+    /// last one first.
+    pub story: [(u32, u32, u32); 5],
+}
+
+/// Functions of the title's the schedule's hooks call, as offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    /// Takes and gives back a lock: `(*lock)`.
+    pub lock: usize,
+    pub unlock: usize,
+    /// Whether the story has reached a point: `(hash) -> u8`.
+    pub story_has: usize,
+    /// `(hash of the set's name, hash of the season's)`, under the weather's lock.
+    pub set_season: usize,
+    /// Lets the held weather go at once: no argument.
+    pub clear: usize,
+    /// `(*date, 1970) -> i32`.
+    pub seconds_since: usize,
+    pub days_since: usize,
+    /// `(*date, how many)`.
+    pub add_days: usize,
+    pub add_seconds: usize,
+}
+
+/// Offsets in the image of what the title keeps of its weather.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherState {
+    /// How many weather types there are (u32) and the pointer to their records.
+    pub types_count: usize,
+    pub types: usize,
+    /// The type there was and the one that comes (i32: -1 for none), and how far it has (f32, 0 to 1).
+    pub before: usize,
+    pub coming: usize,
+    pub blend: usize,
+    /// The type held until it is let go (i32, -1 for none).
+    pub held: usize,
+    /// The type put in the place of both once the schedule has been looked at (i32, -1 for none).
+    pub instead: usize,
+    /// 1 during a mission (u8).
+    pub on_mission: usize,
+    /// Pointer to what keeps the atmospheres missions and cutscenes ask for. How many are in force
+    /// is a u32 at +4.
+    pub atmospheres: usize,
+}
+
+/// Offsets in the image of what the title's rain effect works from, once a frame
+/// (title+0xE5F880).
+#[derive(Debug, Clone, Copy)]
+pub struct RainPlaces {
+    /// Three floats for the title's scripts: the drops, the mist, the snow. One that is 0 or more
+    /// goes before what the title works out; negative for none. And the first two as they were, kept
+    /// while the title shows a still scene (title+0x336E6D0) and put back after it.
+    pub asked: usize,
+    pub asked_kept: usize,
+    /// In the time cycle's values of the moment (f32): the rain; what is not 0 where the rain is
+    /// the clouds' ([`Self::clouds`]) instead; two that stop the rain when above 0.
+    pub cycle: usize,
+    pub from_clouds: usize,
+    pub stops: [usize; 2],
+    /// Two grids of [`Self::CELLS`] cells of 8 bytes around the camera, one read while the other is
+    /// written: the card works them out with the clouds and the title reads them back each frame.
+    /// A cell's rain is its byte [`Self::CELL_RAIN`].
+    pub clouds: usize,
+    /// How hard the effect makes it rain at the camera (f32): what wets the ground.
+    pub level: usize,
+    /// Pointer to the camera's state (u32), and the state the title makes no rain of its own in.
+    pub camera: usize,
+    pub camera_dry: u32,
+}
+
+impl RainPlaces {
+    pub const CELLS: usize = 1024;
+    pub const CELL_RAIN: usize = 2;
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1568,6 +1710,7 @@ pub struct Hooks {
     pub child_guard: Option<ChildGuard>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
+    pub weather: Option<Weather>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1623,9 +1766,14 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub first_person_lens: Option<FirstPersonLens>,
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
+    /// Where the title works out the height of the black bars of its cutscenes, once a frame
+    /// (`apps/leonida` `hooks.rs` `no_letterbox`): the last of the instructions, a `vmulps` by how far
+    /// the bars have come in, made a `vxorps` of a register with itself, which is no height.
+    pub letterbox: Option<Load>,
     /// The jump to where the title turns the last frame's camera towards this
     /// one's (`apps/leonida` `hooks.rs` `turn_limit`), taken when the turn
     /// between them is above a rate (about 330 degrees a second) times the
@@ -2081,6 +2229,96 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi; sub rsp, 28h.
         turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
     }),
+    weather: Some(Weather {
+        // push rsi; sub rsp, 50h.
+        update: Function { rva: 0x237_0F50, entry: Code::new(5, 0xfd28_6b75_7895_92cc), rip_relative: &[] },
+        state: WeatherState {
+            types_count: 0xAB4_5E80,
+            types: 0xAB4_5EB8,
+            before: 0xAB4_6190,
+            coming: 0xAB4_6194,
+            blend: 0xAB4_6198,
+            held: 0xAB4_61CC,
+            instead: 0xAB4_6418,
+            on_mission: 0x9E4_0E38,
+            atmospheres: 0x856_E340,
+        },
+        rain: RainPlaces {
+            asked: 0x9E6_FFD0,
+            asked_kept: 0x9E6_FFE0,
+            cycle: 0xAB4_A03C,
+            from_clouds: 0xAB4_A050,
+            stops: [0xAB4_A01C, 0xAB4_A020],
+            clouds: 0x848_E070,
+            level: 0xAB4_6204,
+            camera: 0xA02_D000,
+            camera_dry: 2,
+        },
+        schedule: WeatherSchedule {
+            // push r14; push rsi; push rdi; push rbx.
+            timed_step: Function { rva: 0x237_1B40, entry: Code::new(5, 0x46f5_a6ae_9142_c3da), rip_relative: &[] },
+            // mov ecx, [the held type].
+            let_go: Function { rva: 0x3EB_8510, entry: Code::new(6, 0x1164_aa11_deeb_93f9), rip_relative: &[2] },
+            // push r15; push r14; push r13.
+            look_up: Function { rva: 0x237_0A60, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
+            // push rsi; push rdi; push rbx; sub rsp, 40h.
+            hand_over: Function { rva: 0x237_0C10, entry: Code::new(7, 0xe38b_d9e4_3fe7_9752), rip_relative: &[] },
+            // sub rsp, 38h; mov r8, rdx.
+            ahead: Function { rva: 0x237_0E40, entry: Code::new(7, 0xc0f6_a314_7206_096a), rip_relative: &[] },
+            // mov edx, [rcx]; mov rax, [the sets].
+            day_before: Function { rva: 0x237_0F00, entry: Code::new(9, 0x9c8d_cd4c_f3ff_166f), rip_relative: &[5] },
+            // push rsi; sub rsp, 20h.
+            loaded: Function { rva: 0x288_0D50, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
+            // mov ecx, eax; mov r8b, 1; call.
+            timed: Load {
+                rva: 0x3E9_513F,
+                old: Code::new(10, 0x2be4_9258_626e_4308),
+                at: 2,
+                to: &[0x41, 0x88, 0xD8],
+                new: Code::new(10, 0xe29e_d42f_7fda_9701),
+            },
+            calls: WeatherCalls {
+                lock: 0x000_4B40,
+                unlock: 0x4D9_DAB0,
+                story_has: 0x00F_CE80,
+                set_season: 0x237_0890,
+                clear: 0x237_0E70,
+                seconds_since: 0x535_1DC0,
+                days_since: 0x535_1DF0,
+                add_days: 0x51A_D0A0,
+                add_seconds: 0x51A_CFB0,
+            },
+            over: 0xAB4_61B0,
+            over_length: 0xAB4_61B4,
+            over_left: 0xAB4_61B8,
+            over_held: 0xAB4_61C5,
+            returning: 0xAB4_61C6,
+            stopped: 0xAB4_61D0,
+            mixed: [0xAB4_61E8, 0xAB4_61EC],
+            wait_until: 0xAB4_61C8,
+            moved_days: 0xAB4_6140,
+            moved_time: 0xAB4_6144,
+            clock: 0xAB5_CDC0,
+            frame_time: 0xABB_EF4C,
+            sets: 0xAB4_6538,
+            sets_count: 0xAB4_6540,
+            days: 0xAB4_6528,
+            days_count: 0xAB4_6530,
+            set: 0xAB4_6548,
+            season: 0xAB4_654C,
+            script_lock: 0xAAD_44E0,
+            weather_lock: 0xAB4_5E60,
+            story_slots: 0x9DF_7A28,
+            story_table: 0x9DF_7A30,
+            story: [
+                (0x9817_5B29, 3, 0),
+                (0x47B0_3A5C, 2, 0),
+                (0x35C1_167E, 1, 1),
+                (0x63F7_F2EB, 1, 0),
+                (0x0161_2DBB, 0, 1),
+            ],
+        },
+    }),
     // `cmp byte [flag], 0; je; mov cl, [flag]; ...; jmp +5`, 35 bytes to where its other way begins.
     hair_sun_shadows: Some(Load {
         rva: 0x3B_10A5,
@@ -2497,6 +2735,32 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    first_person_lens: Some(FirstPersonLens {
+        hand_over: crate::mips::CallSite { rva: 0x0C6_CB20, target: 0x0F5_1CB0 },
+        frame_at: 0x1D0,
+        lens_at: 0x50,
+        code: [
+            (0x0C6_CB18, Code::new(13, 0x3d30_6556_4b0a_11b5)),
+            (0x0F5_202A, Code::new(5, 0x397d_d5dd_60f1_0e8f)),
+            (0x53A_FAC5, Code::new(5, 0xfc55_4a9b_6e28_fa5c)),
+            (0x507_3C20, Code::new(9, 0x9b42_42d3_9980_1857)),
+        ],
+        gameplay: 0x99F_ECE8,
+        director: 0x98C_14E8,
+        directors: 0x98C_14F4,
+        camera: 0x98C_1580,
+        cameras: 0x98C_15B4,
+        class: 0x98C_1590,
+        classes: [0x1F13_C983, 0xA2E9_2989],
+        director_table: 0x65B_6020,
+        state_at: 0x258,
+        blends_at: 0x25E,
+        camera_at: [0x238, 0x910],
+        frame_in_director: 0x180,
+        view_state: 0x507_3C20,
+        view_table: 0x65B_7D70,
+        view_mode_at: 0x98,
+    }),
     no_vignette: Some(NoVignette {
         skips: [
             // cmp byte [rip+...], 1; jne +27h; lea rcx, [profiles]; mov edx, joaat("spotmeter_aiming").
@@ -2505,6 +2769,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             // mov edx, joaat("spotmeter_fast").
             ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
         ],
+    }),
+    letterbox: Some(Load {
+        rva: 0x191_493A,
+        // vmulps xmm1, xmm1, xmm3; vandps xmm0, xmm0, xmm1; vmulps xmm0, xmm2, xmm0; vmovlps [the height], xmm0
+        old: Code::new(20, 0x7388_3157_0205_c4dd),
+        at: 10,
+        // vxorps xmm0, xmm2, xmm2, over the third.
+        to: &[0x57, 0xC2],
+        new: Code::new(20, 0xcc30_23dd_0f7b_c62d),
     }),
     turn_limit: Some(Load {
         rva: 0x87_52D4,
@@ -2627,6 +2900,43 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+/// Where the title's camera thread hands the frame's camera on, and what it picked before
+/// (`apps/leonida` `first_person_fov.rs`). Offsets in the image, but for the `_at` and `_in` ones.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonLens {
+    /// The one call of the function that takes the frame's camera, its argument on the caller's
+    /// stack at `frame_at`. The lens (f32, vertical degrees) is at `lens_at` in it.
+    pub hand_over: crate::mips::CallSite,
+    pub frame_at: usize,
+    pub lens_at: usize,
+    /// Code that must be there: the argument's making, the frame's copy, the lens' in it and the
+    /// accessor of the view object.
+    pub code: [(usize, Code); 4],
+    /// Pointers to the player's own director of cameras and to the one picked, and how many were
+    /// (u32); the camera picked (pointer), how many (u32) and its class (u32).
+    pub gameplay: usize,
+    pub director: usize,
+    pub directors: usize,
+    pub camera: usize,
+    pub cameras: usize,
+    pub class: usize,
+    /// The classes of the player's own cameras.
+    pub classes: [u32; 2],
+    /// The method table of the player's director; in it, its state (u32, 1 with one camera), whether
+    /// it goes from one to another (u8), the camera it shows and the one it runs, and its own copy of
+    /// the frame.
+    pub director_table: usize,
+    pub state_at: usize,
+    pub blends_at: usize,
+    pub camera_at: [usize; 2],
+    pub frame_in_director: usize,
+    /// The accessor of the object that holds the view mode (as [`FirstPerson::view_state`]), its
+    /// method table and the mode the title is in (u32).
+    pub view_state: usize,
+    pub view_table: usize,
+    pub view_mode_at: usize,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2645,6 +2955,23 @@ mod tests {
         assert_eq!((l.old.length(), l.new.length()), (7, 7));
         assert_eq!(l.at, 3, "the cmp is kept");
         assert_eq!(l.to, [0x41, 0x89, 0xF7, 0x90], "mov r15d, esi; nop");
+    }
+
+    /// The cutscenes' bars: two bytes of one instruction, nothing else of the code around it.
+    #[test]
+    fn the_letterbox_is_one_instruction_for_another_of_its_length() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.letterbox)
+            .expect("the build's entry");
+        assert_eq!((l.old.length(), l.new.length(), l.at + l.to.len()), (20, 20, 12));
+        let Some(file) = leonida_core::title_code::player_copy() else {
+            eprintln!("SKIP: no copy of the game (LEONIDA_GAME_DIR)");
+            return;
+        };
+        let mut code = leonida_core::title_code::in_file(&file, l.rva, l.old.length()).expect("in the image").to_vec();
+        assert!(l.old.is(&code));
+        code[l.at..l.at + l.to.len()].copy_from_slice(l.to);
+        assert!(l.new.is(&code));
     }
 
     /// The camera's turn limit is one jump made nops of its length, with nothing else of the
@@ -2724,7 +3051,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 204);
+        assert_eq!(all.len(), 215);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

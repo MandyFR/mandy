@@ -110,10 +110,16 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// How wide the first-person view sees (`apps/leonida` `first_person_fov.rs`): degrees across a
+    /// 16:9 picture; at default the title's own.
+    FirstPersonFov,
     /// The dark corners the title adds while aiming and at speed
     /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
     /// Applied once, before the title runs.
     NoVignette,
+    /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
+    /// 1 left out. Applied once, before the title runs.
+    NoLetterbox,
     /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
@@ -159,7 +165,8 @@ impl Target {
             Target::NvapiCvv | Target::PicturePreset => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::NoVignette => Some("off"),
+            Target::FirstPersonFov => Some("the game's own"),
+            Target::NoVignette | Target::NoLetterbox => Some("off"),
             Target::Trainer => Some("off"),
         }
     }
@@ -190,7 +197,9 @@ impl Target {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::NoLetterbox
             | Target::Trainer
             | Target::Language => false,
         }
@@ -838,6 +847,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LEONIDA_NO_VIGNETTE"),
     },
     Setting {
+        key: "no_letterbox",
+        page: Page::Picture,
+        label: "Cutscenes without black bars",
+        about: "Leaves out the black bars the game draws above and below its cutscenes. They were framed with the bars: things meant to stay unseen can show at the edges. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::NoLetterbox,
+        choices: SWITCH,
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_NO_LETTERBOX"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -906,6 +925,28 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person field of view",
+        about: "How wide the first-person view sees, in degrees across a 16:9 picture (a wider screen sees more at the sides). Aiming keeps its zoom. At default the game's own, about 84. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LEONIDA_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "trainer",
