@@ -207,6 +207,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_F16_INTRINSIC",
     "LEONIDA_JOINED_SCANS",
     "LEONIDA_WORK_GATES",
+    "LEONIDA_WAVE_SCANS",
     "LEONIDA_LICM_CBUF",
     // `emit::sites::host_ray_queries`: listed walks stay software walks.
     "LEONIDA_SOFTWARE_RT",

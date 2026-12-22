@@ -2951,7 +2951,12 @@ mod gpu {
 
     /// The program of `words` over the table [`fixed_reads_cs`] says, translated with
     /// `LEONIDA_CONSTANTS_CBV=bits`.
-    fn constants_program(bits: u32, mut words: Vec<u32>) -> HostShader {
+    fn constants_program(bits: u32, words: Vec<u32>) -> HostShader {
+        constants_program_lds(bits, words, 0)
+    }
+
+    /// [`constants_program`] with `lds` times 512 bytes of group memory.
+    fn constants_program_lds(bits: u32, mut words: Vec<u32>, lds: u32) -> HostShader {
         words.push(S_ENDPGM);
         let used = |kind, at: u32| UsedResource {
             kind,
@@ -2972,7 +2977,7 @@ mod gpu {
                 RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
             ],
             used: vec![used(ResourceType::Cbv, 0), used(ResourceType::Uav, 8)],
-            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | lds << 15, threads: [32, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -3064,6 +3069,76 @@ mod gpu {
         let [a, b] = buffer_store_dword(3, 16, 0);
         words.extend([a | 1 << 12, b | 5]);
         super::super::passes::with_work_gates(gated, || constants_program(super::super::CONSTANTS_CBV_DEFAULT, words))
+    }
+
+    /// Lanes that leave a loop one by one, then meet at a barrier and take the sum of `v1` over the
+    /// wave (the compiler's whole-wave code); each stores the sum and its own `v1`, added.
+    fn sum_after_a_loop_cs(joined: bool, wave: bool) -> HostShader {
+        const fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+            op << 25 | dst << 17 | src1 << 9 | src0
+        }
+        const VGPR: u32 = 256;
+        const EXEC: u32 = 126;
+        const VCC: u32 = 106;
+        const DPP: u32 = 250;
+        let mut words = vec![s_mov_b32(5, 0x80), s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20];
+        // v1 = v0; v2 = 0; s11 = exec
+        words.extend([vop1(0x001, 1, 256), vop1(0x001, 2, 128), s_mov_b32(11, EXEC as u8)]);
+        // the loop: v2 += 1; v1 += v0; vcc = v2 < v0; exec &= vcc; again while a lane is left
+        words.extend([vop2(0x25, 2, 129, 2), vop2(0x25, 1, VGPR, 1), 0x7C00_0000 | 0xC1 << 17 | VGPR + 2]);
+        words.extend([0x8000_0000 | 0x0E << 23 | EXEC << 16 | VCC << 8 | EXEC, 0xBF89_0000 | 0xFFFB]);
+        words.extend([s_mov_b32(EXEC as u8, 11), 0xBF8A_0000]);
+        // s_or_saveexec_b32 s10, -1; v3 = s10 ? v1 : 0; four sums of rows by dpp row_xmask, one of the halves
+        words.extend([0xBE80_0000 | 10 << 16 | 0x3D << 8 | 193, 0xD501_0003, 128 | (VGPR + 1) << 9 | 10 << 18]);
+        for x in [1, 2, 4, 8] {
+            words.extend([vop2(0x25, 3, DPP, 3), 0xFF00_0000 | (0x160 + x) << 8 | 3]);
+        }
+        words.extend([0xD778_0004, VGPR + 3 | 128 << 9 | 128 << 18, vop2(0x25, 3, VGPR + 3, 4), s_mov_b32(EXEC as u8, 10)]);
+        // v3 += v1; v5 = 4 * v0; buffer_store_dword v3, v5, s[16:19], 0 offen
+        words.extend([vop2(0x25, 3, VGPR + 3, 1), vop2(0x1A, 5, 130, 0)]);
+        let [a, b] = buffer_store_dword(3, 16, 0);
+        words.extend([a | 1 << 12, b | 5]);
+        super::super::passes::with_joined_scans(joined, || {
+            super::super::passes::with_wave_scans(wave, || constants_program_lds(super::super::CONSTANTS_CBV_DEFAULT, words, 1))
+        })
+    }
+
+    /// The sum of a wave behind a loop each lane leaves on its own is the same through group memory
+    /// and by the wave's own operation behind a wait of the group (`LEONIDA_WAVE_SCANS`), which reads
+    /// no thread's value; on the hardware and on WARP.
+    #[test]
+    fn a_wave_sum_behind_a_loop_is_the_same_by_the_waves_own_operation() {
+        let count = |joined, wave| {
+            let (_, ops) = super::super::shader::recording(|| sum_after_a_loop_cs(joined, wave));
+            ["waveActiveOp.i32", "barrier"].map(|name| ops.iter().filter(|o| *o == name).count())
+        };
+        let [plain, memory, wave] = [(false, false), (true, false), (true, true)].map(|(j, w)| count(j, w));
+        assert_eq!((plain[0], memory[0], wave[0]), (1, 0, 1), "a wave operation");
+        assert_eq!((memory[1], wave[1]), (plain[1] + 2, plain[1] + 1), "waits of the group");
+        let forms = [(true, false), (true, true)].map(|(j, w)| sum_after_a_loop_cs(j, w));
+        let own = |n: u32| n + n.max(1) * n;
+        let sum: u32 = (0..32).map(own).sum();
+        let want: Vec<u32> = (0..32).map(|n| sum + own(n)).collect();
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            for (form, what) in forms.iter().zip(["group memory", "the wave's own"]) {
+                for _ in 0..8 {
+                    match run_constants_n(&host, form, PAIR, [0, 0], 32) {
+                        Ok(got) => assert_eq!(got, want, "{backend}, {what}"),
+                        // (WARP runs waves of 4: it refuses a program that asks for 32 lanes)
+                        Err(e) if warp => eprintln!("{backend}, {what}: {e}"),
+                        Err(e) => panic!("{backend}, {what}: {e}"),
+                    }
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
     }
 
     /// Work for one side of a choice behind a branch (`LEONIDA_WORK_GATES`) gives every lane what it

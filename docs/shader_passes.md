@@ -36,6 +36,7 @@ Others have a switch of their own (on unless said):
 | `LEONIDA_MESH_EXACT` | Mesh programs give the host their own counts instead of the maxima (`emit/meshexact.rs`) |
 | `LEONIDA_MESH_FOLD`, `_V2`, `_DYN` | On a host of 32-lane waves, a mesh program of 64 to 128 threads whose lanes never meet runs as one wave that loops |
 | `LEONIDA_JOINED_SCANS` | Wave sums and prefixes after a loop each lane leaves on its own go through group memory, and the loop keeps one exit |
+| `LEONIDA_WAVE_SCANS` (on on NVIDIA, off elsewhere) | The sums `LEONIDA_JOINED_SCANS` sends through group memory, 64 reads a lane each, are the wave's own operations behind a wait of the whole group |
 | `LEONIDA_WORK_GATES` (off) | In a compute program, work that only one side of a select reads runs behind a branch: on the condition where it is alike in the wave, else where some lane of the wave takes that side (`emit/bitcode/opt/gates.rs`) |
 
 `emit/tune.rs` lists the programs where one of these choices made a program slower on a card that measured it.

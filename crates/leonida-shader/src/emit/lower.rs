@@ -4782,10 +4782,11 @@ impl<'a> Lower<'a> {
                 && !LOCAL_WAVES.get()
                 && let Some(every) = every
                 && let Some(blocks) = scan_blocks(p, x.st, &every, exchange.is_none())
-                && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= host_lds_dwords()
+                && let dwords = if super::passes::wave_scans() { 0 } else { group.next_multiple_of(width) }
+                && s.lds_dwords.saturating_add(dwords) <= host_lds_dwords()
             {
                 scan = Some((s.lds_dwords, width, blocks));
-                s.lds_dwords += group.next_multiple_of(width);
+                s.lds_dwords += dwords;
             }
             if sized {
                 s.wave_size = Some(wave);
@@ -5315,6 +5316,13 @@ impl<'a> Lower<'a> {
         {
             return Err("a wave reduction in a mesh shader");
         }
+        let scans = self.scans(self.cur_ir) && op != Op::AddH && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF));
+        if scans && super::passes::wave_scans() {
+            // Behind a loop each lane left on its own: the lanes of a wave go on together once every
+            // thread of the group has come here.
+            self.close_span();
+            self.group_sync(self.cur);
+        }
         let c = self.cur;
         let &m = self
             .x
@@ -5333,7 +5341,7 @@ impl<'a> Lower<'a> {
                 None => self.half_sum(x),
             };
         }
-        if self.scans(self.cur_ir) && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF)) {
+        if scans && !super::passes::wave_scans() {
             return Ok(self.lds_reduction(op, x, prefix, ident));
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);

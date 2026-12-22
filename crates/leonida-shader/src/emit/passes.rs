@@ -49,7 +49,7 @@ mod switches {
         bounded_loops_enabled flm_fmad_enabled legacy_mul_zero_sign_enabled sink_lca shader_d2
         mesh_workgroup_fold_enabled mesh_workgroup_fold_v2_enabled mesh_fold_dyn_enabled native_f16_asked
         native_f16_ext_enabled demand_sink_enabled uniform_viewid_enabled pressure_hoist_enabled
-        pressure_v2_enabled f16_intrinsic joined_scans work_gates
+        pressure_v2_enabled f16_intrinsic joined_scans work_gates wave_scans
     }
 }
 
@@ -128,6 +128,12 @@ switch!(
 switch!(
     /// `LEONIDA_WORK_GATES`: work for one side of a select goes behind a branch the wave takes together.
     work_gates, with_work_gates, "LEONIDA_WORK_GATES", false
+);
+switch!(
+    /// `LEONIDA_WAVE_SCANS`: the sums [`joined_scans`] sends through group memory are the wave's own
+    /// operations behind a wait of the whole group, which brings a wave's lanes together again.
+    /// Unset: on NVIDIA's cards, where that was measured and checked.
+    wave_scans, with_wave_scans, "LEONIDA_WAVE_SCANS", super::host_nvidia()
 );
 
 /// What the translation supposes of the console's 32-bit floats: `LEONIDA_FAST_MATH`, and
@@ -224,7 +230,7 @@ pub(crate) fn full_fast_math() -> bool {
 
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 19] = [
+pub(crate) const NAMES: [&str; 20] = [
     "LEONIDA_BOUNDED_LOOPS",
     "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
@@ -244,6 +250,7 @@ pub(crate) const NAMES: [&str; 19] = [
     "LEONIDA_F16_INTRINSIC",
     "LEONIDA_JOINED_SCANS",
     "LEONIDA_WORK_GATES",
+    "LEONIDA_WAVE_SCANS",
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over
