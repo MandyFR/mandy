@@ -313,7 +313,7 @@
         "online.err.copy": "No se pudo usar el portapapeles.",
         "online.err.join_text": "No es un código ni una dirección. Ejemplo: K7M-9P2.",
         "online.err.not_said": "El mensaje no se envió.",
-        "online.warning": "Nada está cifrado, y los demás jugadores y los servidores usados ven tu dirección IP: juega solo con gente que conozcas.",
+        "online.warning": "Nada está cifrado, y tu dirección IP la ven los demás jugadores, el servidor de los códigos, Cloudflare y Google: juega solo con gente que conozcas.",
         "online.open_port.label": "Abrir el puerto en mi router (UPnP)",
         "online.open_port.about": "Tu router deja entrar a tus amigos, útil si el código no basta. El puerto se cierra cuando sales.",
         "online.names.label": "Nombres sobre los jugadores",

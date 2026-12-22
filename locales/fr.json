@@ -315,7 +315,7 @@
         "online.err.copy": "Le presse-papiers n'a pas pu être utilisé.",
         "online.err.join_text": "Ce n’est ni un code ni une adresse. Exemple : K7M-9P2.",
         "online.err.not_said": "Le message n'a pas été envoyé.",
-        "online.warning": "Rien n’est chiffré et ton adresse IP est visible des autres joueurs et des serveurs utilisés : joue seulement avec des gens que tu connais.",
+        "online.warning": "Rien n’est chiffré et ton adresse IP est visible des autres joueurs, du serveur des codes, de Cloudflare et de Google : joue seulement avec des gens que tu connais.",
         "online.open_port.label": "Ouvrir le port sur ma box (UPnP)",
         "online.open_port.about": "Ta box laisse entrer tes amis, utile si le code ne suffit pas. Le port est refermé quand tu quittes.",
         "online.names.label": "Pseudos au-dessus des joueurs",

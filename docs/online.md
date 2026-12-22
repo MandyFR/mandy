@@ -19,8 +19,8 @@ Be in the game's world, open F1 and go to Online. The tab is three short pages; 
   the chat (press Enter, type), the race and the shooting (the host's; a guest sees them while there is one), and
   *Leave the session*.
 
-Until you are in a session the first page says it plainly: nothing is encrypted, the other players and the servers used
-see your IP address, so play only with people you know.
+Until you are in a session the first page says it plainly: nothing is encrypted, the other players, the server for the
+codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touches)), so play only with people you know.
 
 **More options**, closed until you open it (Enter, a click or the right arrow), has what is seldom needed:
 

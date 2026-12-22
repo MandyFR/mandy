@@ -312,7 +312,7 @@
         "online.err.copy": "Non è stato possibile usare gli appunti.",
         "online.err.join_text": "Non è un codice né un indirizzo. Esempio: K7M-9P2.",
         "online.err.not_said": "Il messaggio non è stato inviato.",
-        "online.warning": "Niente è cifrato, e gli altri giocatori e i server usati vedono il tuo indirizzo IP: gioca solo con persone che conosci.",
+        "online.warning": "Niente è cifrato, e il tuo indirizzo IP lo vedono gli altri giocatori, il server dei codici, Cloudflare e Google: gioca solo con persone che conosci.",
         "online.open_port.label": "Apri la porta sul mio router (UPnP)",
         "online.open_port.about": "Il router lascia entrare i tuoi amici, utile se il codice non basta. La porta si chiude quando esci.",
         "online.names.label": "Nomi sopra i giocatori",

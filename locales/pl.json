@@ -311,7 +311,7 @@
         "online.err.copy": "Nie udało się użyć schowka.",
         "online.err.join_text": "To nie jest kod ani adres. Przykład: K7M-9P2.",
         "online.err.not_said": "Wiadomość nie została wysłana.",
-        "online.warning": "Nic nie jest szyfrowane, a inni gracze i używane serwery widzą twój adres IP: graj tylko z ludźmi, których znasz.",
+        "online.warning": "Nic nie jest szyfrowane, a twój adres IP widzą inni gracze, serwer kodów, Cloudflare i Google: graj tylko z ludźmi, których znasz.",
         "online.open_port.label": "Otwórz port na moim routerze (UPnP)",
         "online.open_port.about": "Router wpuszcza znajomych, gdy sam kod nie wystarcza. Port zamyka się, gdy wychodzisz.",
         "online.names.label": "Nazwy nad graczami",

@@ -312,7 +312,7 @@
         "online.err.copy": "The clipboard could not be used.",
         "online.err.join_text": "This is not a code or an address. Example: K7M-9P2.",
         "online.err.not_said": "The message was not sent.",
-        "online.warning": "Nothing is encrypted, and your IP address is seen by the other players and the servers used: only play with people you know.",
+        "online.warning": "Nothing is encrypted, and your IP address is seen by the other players, the server for the codes, Cloudflare and Google: only play with people you know.",
         "online.open_port.label": "Open the port on my router (UPnP)",
         "online.open_port.about": "Your router lets your friends in, for when the code is not enough. The port is closed when you leave.",
         "online.names.label": "Names over players",

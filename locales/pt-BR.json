@@ -311,7 +311,7 @@
         "online.err.copy": "Não foi possível usar a área de transferência.",
         "online.err.join_text": "Isto não é um código nem um endereço. Exemplo: K7M-9P2.",
         "online.err.not_said": "A mensagem não foi enviada.",
-        "online.warning": "Nada é criptografado, e os outros jogadores e os servidores usados veem seu endereço IP: jogue só com pessoas que você conhece.",
+        "online.warning": "Nada é criptografado, e seu endereço IP é visto pelos outros jogadores, pelo servidor dos códigos, pela Cloudflare e pelo Google: jogue só com pessoas que você conhece.",
         "online.open_port.label": "Abrir a porta no meu roteador (UPnP)",
         "online.open_port.about": "Seu roteador deixa seus amigos entrarem, útil se o código não bastar. A porta é fechada quando você sai.",
         "online.names.label": "Nomes sobre os jogadores",
