@@ -17,7 +17,9 @@ Be in the game's world, open F1 and go to Online. The tab is three short pages; 
   invite (`K7M-9P2-4HTQ-XB7P`) is made and copied; friends choose *Join a friend* and paste or type it.
 - **In the session**: over the page, how many you are, the mode, the invite and who is there. Below, *Copy the invite*,
   the chat (press Enter, type), the race and the shooting (the host's; a guest sees them while there is one), and
-  *Leave the session*.
+  *Leave the session*. On the right, *In this session* says what is on for everybody, host or guest: the mode, the
+  shooting (off for who chose *Do not get hit*), the host's traffic and passers-by (for a guest, whether they do come),
+  the time and the weather, the wanted stars, *Share everything*, and a race or a game of tag while there is one.
 
 Until you are in a session the first page says it plainly: the other players, the server for the
 codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touches)), so play only with people you know.

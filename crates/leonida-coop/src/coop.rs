@@ -2302,6 +2302,12 @@ pub(crate) fn leonida_host_traffic_comes() -> bool {
     let heard = LEONIDA_HOST_TRAFFIC_MS.load(Ordering::Relaxed);
     heard != 0 && coop_now_ms().saturating_sub(heard) < HOST_TRAFFIC_FOR_MS
 }
+
+/// Leonida: whether the streets are the same for this player and the others: for a host, that theirs are sent; for a
+/// guest, that they do come.
+pub fn leonida_traffic_shared(hosting: bool) -> bool {
+    if hosting { proximity_traffic_sync_enabled() } else { leonida_host_traffic_comes() }
+}
 /// Wave 4 Personal Autonomy Invariant: Wanted Level / Police Stars stay strictly independent per player
 /// unless the user explicitly enables Story Mission Wanted Sync (`false` by default).
 static COOP_STORY_SYNC_WANTED: AtomicBool = AtomicBool::new(false);
