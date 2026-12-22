@@ -540,17 +540,18 @@ fn splice_inserts(body: Vec<u32>, mut inserts: Vec<(usize, u32)>) -> Vec<u32> {
     new_body
 }
 
-/// Narrow `dx.op.rawBufferLoad.f32` masks to cover only extracted lanes:
-/// trailing dead lanes shrink unconditionally for all SRV/UAV raw and structured
-/// views; leading dead lanes advance the byte/element offset and remap extracts
-/// only when non-wrapping is proven.
+/// Narrow `dx.op.rawBufferLoad` masks to the last extracted lane, for all SRV/UAV raw and
+/// structured views.
+///
+/// Unused leading lanes stay: a load is never moved to its first used lane. The auto-exposure's
+/// start (`5e436c09d90ed218`) reads its luminance floor as the third float of a load of three;
+/// read as one float 8 bytes further the floor came back wrong on RTX 50 cards (drivers 610.x),
+/// and the exposure ran to white in cutscenes with black bars. (Source: docs/credits.md.)
 fn narrow_raw_loads(m: &mut Module) {
     let components = raw_load_components(m);
-    let mut shift_extract = HashMap::<u32, u32>::default();
     for b in 0..m.blocks.len() {
-        let mut inserts = Vec::new();
-        let body = std::mem::take(&mut m.blocks[b].body);
-        for (pos, &i) in body.iter().enumerate() {
+        for pos in 0..m.blocks[b].body.len() {
+            let i = m.blocks[b].body[pos];
             let Op::Call(f, args) = &m.insts[i as usize].op else {
                 continue;
             };
@@ -560,7 +561,7 @@ fn narrow_raw_loads(m: &mut Module) {
             ) {
                 continue;
             }
-            let [_, _, offset, element, mask, alignment] = args[..] else {
+            let [_, _, _, _, mask, _] = args[..] else {
                 continue;
             };
             let Some((8, old_mask)) = m.int_k(mask) else {
@@ -575,94 +576,14 @@ fn narrow_raw_loads(m: &mut Module) {
             if used == 0 || (u64::from(used) & !old_mask) != 0 {
                 continue;
             }
-            let lo = used.trailing_zeros();
-            let hi = 31 - used.leading_zeros();
-            if lo > 0 {
-                let shift_bytes = lo * 4;
-                let new_count = hi - lo + 1;
-                let new_mask = (1u8 << new_count) - 1;
-                let is_raw = matches!(
-                    element,
-                    V::Const(c) if matches!(m.consts[c as usize].1, Const::Undef)
-                );
-                if is_raw {
-                    if m.int_k(alignment) == Some((32, 4))
-                        && let Some((base, delta)) = decompose_raw_offset(m, offset)
-                    {
-                        let new_width = u64::from(new_count) * 4;
-                        let bound = raw_base_bound(m, base);
-                        if delta.saturating_add(u64::from(shift_bytes) + new_width) <= bound {
-                            let new_offset = match base {
-                                RawBase::Const => m.i32((delta + u64::from(shift_bytes)) as u32),
-                                RawBase::Value(_) => {
-                                    let ty = m.type_of(offset);
-                                    let op = if let Some((inner, k)) = add_const_parts(m, offset)
-                                        && let Ok(k32) = u32::try_from(k)
-                                        && let Some(sum) = k32.checked_add(shift_bytes)
-                                    {
-                                        let k_val = m.i32(sum);
-                                        Op::Bin(Bin::Add, inner, k_val, 0)
-                                    } else {
-                                        let k_val = m.i32(shift_bytes);
-                                        Op::Bin(Bin::Add, offset, k_val, 0)
-                                    };
-                                    let new_id = m.insts.len() as u32;
-                                    m.insts.push(super::Inst { ty, op });
-                                    inserts.push((pos, new_id));
-                                    V::Inst(new_id)
-                                }
-                            };
-                            let new_mask_v = m.i8(new_mask);
-                            let Op::Call(_, args) = &mut m.insts[i as usize].op else {
-                                unreachable!()
-                            };
-                            args[2] = new_offset;
-                            args[4] = new_mask_v;
-                            shift_extract.insert(i, lo);
-                            continue;
-                        }
-                    }
-                } else if let Some((32, e)) = m.int_k(element)
-                    && let Ok(e32) = u32::try_from(e)
-                    && let Some(new_e) = e32.checked_add(shift_bytes)
-                {
-                    let new_align = m.int_k(alignment).and_then(|(bits, al)| {
-                        (bits == 32 && al > 4 && !u64::from(shift_bytes).is_multiple_of(al)).then_some(4u32)
-                    });
-                    let new_elem_v = m.i32(new_e);
-                    let new_mask_v = m.i8(new_mask);
-                    let new_align_v = new_align.map(|a| m.i32(a));
-                    let Op::Call(_, args) = &mut m.insts[i as usize].op else {
-                        unreachable!()
-                    };
-                    args[3] = new_elem_v;
-                    args[4] = new_mask_v;
-                    if let Some(a) = new_align_v {
-                        args[5] = a;
-                    }
-                    shift_extract.insert(i, lo);
-                    continue;
-                }
-            }
-            let trailing_mask = (1u8 << (hi + 1)) - 1;
-            if u64::from(trailing_mask) < old_mask {
-                let new_mask_v = m.i8(trailing_mask);
+            let last = 31 - used.leading_zeros();
+            let new_mask = (1u8 << (last + 1)) - 1;
+            if u64::from(new_mask) < old_mask {
+                let new_mask = m.i8(new_mask);
                 let Op::Call(_, args) = &mut m.insts[i as usize].op else {
                     unreachable!()
                 };
-                args[4] = new_mask_v;
-            }
-        }
-        m.blocks[b].body = splice_inserts(body, inserts);
-    }
-    if !shift_extract.is_empty() {
-        for blk in &m.blocks {
-            for &i in &blk.body {
-                if let Op::Extract(V::Inst(load), component) = &mut m.insts[i as usize].op
-                    && let Some(&shift) = shift_extract.get(load)
-                {
-                    *component -= shift;
-                }
+                args[4] = new_mask;
             }
         }
     }
@@ -1055,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_and_structured_loads_narrow_dead_lanes_and_refuse_wraps() {
+    fn raw_and_structured_loads_lose_trailing_dead_lanes_and_keep_leading_ones() {
         let mut m = Module::default();
         let i32t = m.int(32);
         let i8t = m.int(8);
@@ -1077,10 +998,8 @@ mod tests {
         let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
 
         let b = m.new_block();
-        let (k0, k4, k8, k12, k16, k24, k216) = (
-            m.i32(0), m.i32(4), m.i32(8), m.i32(12), m.i32(16), m.i32(24), m.i32(216),
-        );
-        let k_wrap = m.i32(u32::MAX - 7); // 0xFFFF_FFF8
+        let (k0, k4, k8, k12, k16, k216) = (m.i32(0), m.i32(4), m.i32(8), m.i32(12), m.i32(16), m.i32(216));
+        let k_far = m.i32(64);
         let (mask15, align, u) = (m.i8(15), m.i32(4), m.undef(i32t));
 
         let k_srv = m.i32(11);
@@ -1105,47 +1024,36 @@ mod tests {
         let t1 = m.extract(b, l_trail, 1);
         m.call(b, sink_f, vec![t0, t1]);
 
-        // 2. Leading dead lanes (used = 0b1100 -> mask 3) on constant non-wrapping raw SRV.
+        // 2. Leading dead lanes (used = 0b1100) stay on a constant raw SRV read.
         let l_const = m.call(b, raw, vec![k0, h_srv, k16, u, mask15, align]);
         let c2 = m.extract(b, l_const, 2);
         let c3 = m.extract(b, l_const, 3);
         m.call(b, sink_f, vec![c2, c3]);
 
-        // 3. Leading dead lanes (used = 0b1100 -> mask 3) on 16-byte aligned dynamic raw UAV.
+        // 3. And on a 16-byte aligned dynamic raw UAV read.
         let l_dyn = m.call(b, raw, vec![k0, h_uav, aligned, u, mask15, align]);
         let d2 = m.extract(b, l_dyn, 2);
         let d3 = m.extract(b, l_dyn, 3);
         m.call(b, sink_f, vec![d2, d3]);
 
-        // 4. Leading dead lanes (used = 0b1100 -> mask 3) on structured view (elemOffset 16 -> 24).
+        // 4. And on a structured view's.
         let l_st = m.call(b, raw, vec![k0, h_struct, idx, k16, mask15, align]);
         let s2 = m.extract(b, l_st, 2);
         let s3 = m.extract(b, l_st, 3);
         m.call(b, sink_f, vec![s2, s3]);
 
-        // 5. Safety refusal on wrapping constant raw offset (0xFFFF_FFF8 + 8 wraps u32).
-        let l_wrap = m.call(b, raw, vec![k0, h_srv, k_wrap, u, mask15, align]);
-        let w2 = m.extract(b, l_wrap, 2);
-        let w3 = m.extract(b, l_wrap, 3);
-        m.call(b, sink_f, vec![w2, w3]);
+        // 5. The third lane alone (the exposure's floor): the read keeps its start and that
+        // lane, and loses the fourth (15 -> 7).
+        let l_third = m.call(b, raw, vec![k0, h_srv, k_far, u, mask15, align]);
+        let third = m.extract(b, l_third, 2);
+        m.call(b, sink_f, vec![third, third]);
 
-        // 6. Wrapping leading refused, but trailing dead lane still narrows (15 -> 7).
-        let l_wrap_trail = m.call(b, raw, vec![k0, h_srv, k_wrap, u, mask15, align]);
-        let wt2 = m.extract(b, l_wrap_trail, 2);
-        m.call(b, sink_f, vec![wt2, wt2]);
-
-        // 7. Unaligned dynamic offset refuses leading advance (stays mask 15).
-        let l_unaligned = m.call(b, raw, vec![k0, h_srv, idx, u, mask15, align]);
-        let u2 = m.extract(b, l_unaligned, 2);
-        let u3 = m.extract(b, l_unaligned, 3);
-        m.call(b, sink_f, vec![u2, u3]);
-
-        // 8. Biased base (aligned + bias <= 12) refuses leading advance (+4 may wrap) -> trailing (15 -> 3).
+        // 6. A biased base (aligned + bias <= 12): trailing only (15 -> 3).
         let l_biased = m.call(b, raw, vec![k0, h_srv, biased, u, mask15, align]);
         let b1 = m.extract(b, l_biased, 1);
         m.call(b, sink_f, vec![b1, b1]);
 
-        // 9. Status lane 4 present -> untouched (mask stays 15).
+        // 7. Status lane 4 present -> untouched (mask stays 15).
         let l_status = m.call(b, raw, vec![k0, h_srv, k8, u, mask15, align]);
         let st0 = m.extract(b, l_status, 0);
         let st4 = m.extract(b, l_status, 4);
@@ -1166,34 +1074,17 @@ mod tests {
         }
 
         assert_eq!(m.int_k(args_of(&m, l_trail)[4]), Some((8, 3)));
-        assert_eq!(args_of(&m, l_const)[2], k24);
-        assert_eq!(m.int_k(args_of(&m, l_const)[4]), Some((8, 3)));
-        assert_eq!(ext_comp(&m, c2), (l_const, 0));
-        assert_eq!(ext_comp(&m, c3), (l_const, 1));
+        assert_eq!(args_of(&m, l_const)[2], k16);
+        assert_eq!(args_of(&m, l_dyn)[2], aligned);
+        assert_eq!(args_of(&m, l_st)[2..4], [idx, k16]);
+        for (load, last) in [(l_const, [c2, c3]), (l_dyn, [d2, d3]), (l_st, [s2, s3])] {
+            assert_eq!(m.int_k(args_of(&m, load)[4]), Some((8, 15)));
+            assert_eq!(last.map(|v| ext_comp(&m, v)), [(load, 2), (load, 3)]);
+        }
 
-        let V::Inst(dyn_off_id) = args_of(&m, l_dyn)[2] else { panic!() };
-        assert!(matches!(m.insts[dyn_off_id as usize].op, Op::Bin(Bin::Add, base, k, _) if base == aligned && k == k8));
-        assert_eq!(m.int_k(args_of(&m, l_dyn)[4]), Some((8, 3)));
-        assert_eq!(ext_comp(&m, d2), (l_dyn, 0));
-        assert_eq!(ext_comp(&m, d3), (l_dyn, 1));
-
-        assert_eq!(args_of(&m, l_st)[3], k24);
-        assert_eq!(m.int_k(args_of(&m, l_st)[4]), Some((8, 3)));
-        assert_eq!(ext_comp(&m, s2), (l_st, 0));
-        assert_eq!(ext_comp(&m, s3), (l_st, 1));
-
-        assert_eq!(args_of(&m, l_wrap)[2], k_wrap);
-        assert_eq!(m.int_k(args_of(&m, l_wrap)[4]), Some((8, 15)));
-        assert_eq!(ext_comp(&m, w2), (l_wrap, 2));
-        assert_eq!(ext_comp(&m, w3), (l_wrap, 3));
-
-        assert_eq!(args_of(&m, l_wrap_trail)[2], k_wrap);
-        assert_eq!(m.int_k(args_of(&m, l_wrap_trail)[4]), Some((8, 7)));
-        assert_eq!(ext_comp(&m, wt2), (l_wrap_trail, 2));
-
-        assert_eq!(args_of(&m, l_unaligned)[2], idx);
-        assert_eq!(m.int_k(args_of(&m, l_unaligned)[4]), Some((8, 15)));
-        assert_eq!(ext_comp(&m, u2), (l_unaligned, 2));
+        assert_eq!(args_of(&m, l_third)[2], k_far);
+        assert_eq!(m.int_k(args_of(&m, l_third)[4]), Some((8, 7)));
+        assert_eq!(ext_comp(&m, third), (l_third, 2));
 
         assert_eq!(args_of(&m, l_biased)[2], biased);
         assert_eq!(m.int_k(args_of(&m, l_biased)[4]), Some((8, 3)));
