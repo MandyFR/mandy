@@ -57418,6 +57418,7 @@ fn invalidate_lock_cash_snapshot() {
 include!("../leonida_tick.rs");
 include!("../leonida_updates.rs");
 include!("../leonida_share.rs");
+include!("../leonida_share_objects.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");

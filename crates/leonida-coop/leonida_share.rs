@@ -38,7 +38,7 @@ const WRECK_EVERY: u64 = 30;
 
 /// Whether the copies have something to do still, in a session or after it. Lock-free.
 fn share_waits() -> bool {
-    SHARE_ON.load(Ordering::Acquire) || crate::share::busy()
+    SHARE_ON.load(Ordering::Acquire) || crate::share::busy() || OBJECTS_ON.load(Ordering::Acquire)
 }
 
 struct Title<'a> {
@@ -61,6 +61,11 @@ impl Title<'_> {
             ThingKind::Person => self.rvas.ped_pool,
             ThingKind::Object | ThingKind::Weapon => self.rvas.object_pool,
         }
+    }
+
+    /// The title's own number of an entity: another one at the same address has another.
+    fn number(&self, entity: u64) -> u32 {
+        trainer::safe_read::<u32>((entity + self.rvas.ped_entity_id) as usize).unwrap_or(0)
     }
 
     fn read(&self, entity: u64, kind: ThingKind) -> Option<Thing> {
@@ -114,8 +119,9 @@ impl World for Title<'_> {
         let id = resolve_model_id_any(self.base, self.rvas, thing.model);
         match kind {
             ThingKind::Vehicle => is_vehicle_model(self.base, self.rvas, id),
+            ThingKind::Object => is_object_model(self.base, self.rvas, id),
             // Not made yet by this version.
-            ThingKind::Object | ThingKind::Person | ThingKind::Weapon => false,
+            ThingKind::Person | ThingKind::Weapon => false,
         }
     }
 
@@ -160,7 +166,9 @@ impl World for Title<'_> {
 
     fn make(&mut self, uid: u32, kind: ThingKind, thing: &Thing) -> Make {
         if kind != ThingKind::Vehicle {
-            return Make::NotYet;
+            let made = make_object(self, &mut objects(), uid, thing);
+            OBJECTS_ON.store(true, Ordering::Release);
+            return made;
         }
         let [heading, pitch, roll] = thing.turn;
         let key = COPY_KEY | u64::from(uid);
@@ -183,8 +191,12 @@ impl World for Title<'_> {
         }
     }
 
-    fn remove(&mut self, _kind: ThingKind, entity: u64) {
-        self.gone.push(entity);
+    fn remove(&mut self, kind: ThingKind, entity: u64) {
+        if kind == ThingKind::Vehicle {
+            self.gone.push(entity);
+        } else {
+            destroy_object(self, entity);
+        }
     }
 }
 
@@ -220,7 +232,7 @@ fn copy_made(base: u64, rvas: &RvaTable, key: u64, entity: u64) -> bool {
 /// ([`crate::share::SharedCmd`]). Runs after a session too, until every copy is gone.
 fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     let session = crate::coop::is_active() && crate::guard::mode() != crate::guard::Mode::Door;
-    if !session && !crate::share::busy() && !SHARE_ON.swap(session, Ordering::AcqRel) {
+    if !session && !share_waits() {
         return;
     }
     let Some(local_ped) = read_local_ped(base, rvas) else { return };
@@ -243,18 +255,22 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     } else {
         me
     };
-    let own = (session && tick % LOOK_EVERY == 0).then(|| own_vehicle(&title));
     let settled = !is_world_transition_or_loading_live(base, rvas)
         && (!session || COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed) == 0);
     // One entity asked of the title in an update, the players' own before the copies.
     let free = settled && !crate::creation::queued() && no_vehicle_asked();
+    if settled {
+        step_objects(&title, session, free);
+    }
+    let own = (session && tick % LOOK_EVERY == 0)
+        .then(|| [(ThingKind::Vehicle, own_vehicle(&title)), (ThingKind::Object, own_objects(&title))]);
     let say = crate::share::with(|s| {
         if !session {
             s.mine = Default::default();
             s.theirs.clear();
         } else {
-            if let Some(own) = own {
-                s.mine.look(ThingKind::Vehicle, own);
+            for (kind, own) in own.into_iter().flatten() {
+                s.mine.look(kind, own);
             }
             if crate::share::sees() {
                 let there: Vec<u32> = title.players.iter().map(|p| p.id).collect();
@@ -297,9 +313,8 @@ fn own_vehicle(title: &Title<'_>) -> Vec<Seen> {
     if entity < 0x10000 || !title.live(ThingKind::Vehicle, entity) || crate::share::with(|s| s.theirs.has(entity)) {
         return Vec::new();
     }
-    let mark = trainer::safe_read::<u32>((entity + title.rvas.ped_entity_id) as usize).unwrap_or(0);
-    let thing = title.read(entity, ThingKind::Vehicle);
-    thing.map(|thing| Seen { entity, mark: u64::from(mark), thing }).into_iter().collect()
+    let mark = u64::from(title.number(entity));
+    title.read(entity, ThingKind::Vehicle).map(|thing| Seen { entity, mark, thing }).into_iter().collect()
 }
 
 /// What the others said this step, as `crate::guard` left it.

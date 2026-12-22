@@ -771,13 +771,34 @@ pub mod share {
         share::set_sees(on);
     }
 
+    /// Another of the closest object in front of the player, for all to see; [`object_said`] tells how that went.
+    pub fn copy_object() {
+        hook::leonida_ask_object(hook::ObjectAsk::Copy);
+    }
+
+    /// Takes away the last object placed, or all of them. They go with the session anyway.
+    pub fn take_objects(all: bool) {
+        hook::leonida_ask_object(if all { hook::ObjectAsk::Clear } else { hook::ObjectAsk::TakeBack });
+    }
+
+    pub fn object_said() -> Option<hook::ObjectSaid> {
+        hook::leonida_object_said()
+    }
+
     /// For tests, `share` and what follows it: nothing (what is shared, in one line: how many things the others said,
-    /// how many of them are here, how many wait to go, how many this player says) or `:see:<0 or 1>`.
+    /// how many of them are here, how many wait to go, how many this player says), `:see:<0 or 1>`, or in a session
+    /// `:object:<copy, undo or clear>`.
     pub fn asked(what: &str) -> Result<String, String> {
         match what.split(':').collect::<Vec<_>>()[..] {
             ["share"] => {}
             ["share", "see", n @ ("0" | "1")] => set_sees(n == "1"),
-            _ => return Err(format!("{what}: not share or share:see:<0 or 1>")),
+            ["share", "object", "copy"] if on() => copy_object(),
+            ["share", "object", n @ ("undo" | "clear")] if on() => take_objects(n == "clear"),
+            _ => {
+                return Err(format!(
+                    "{what}: not share, share:see:<0 or 1> or, in a session, share:object:<copy, undo or clear>"
+                ));
+            }
         }
         Ok(hook::leonida_share_line())
     }
