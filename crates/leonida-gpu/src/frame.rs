@@ -94,6 +94,11 @@ fn follows_asked() -> bool {
     *ON.get_or_init(|| comes_with_steady("LEONIDA_FRAME_ASKED_INTERVAL"))
 }
 
+/// Whether `LEONIDA_FRAME_PACER=steady` is asked for, for the whole run.
+pub(crate) fn steady_asked() -> bool {
+    pacer::steady_asked()
+}
+
 /// Whether the switch `variable` is on: as it says, or, where it says nothing,
 /// with `LEONIDA_FRAME_PACER=steady`.
 pub fn comes_with_steady(variable: &str) -> bool {
