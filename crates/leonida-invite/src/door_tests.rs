@@ -667,6 +667,20 @@ fn an_older_player_is_told_in_words() {
         assert!(news.len() <= 1);
     }
     assert!((4..=6).contains(&told), "{told} times in 20 s");
+    // Three packets from an address, which may be somebody else's: no more than that is sent back.
+    let mut net = Net::direct();
+    let (mut asked, mut told) = (0, 0);
+    for n in 0..600 {
+        let now = net.now_ms;
+        if n % 20 == 0 && n < 60 {
+            net.door(HOST).stranger(old, EVE, now);
+        }
+        net.door(HOST).step(now);
+        asked += net.door(HOST).take_out().len();
+        told += net.door(HOST).take_news().len();
+        net.now_ms += 33;
+    }
+    assert_eq!((asked, told), (3, 1));
     let mut net = Net::room();
     net.enters(ANA, wrong());
     for _ in 0..100 {

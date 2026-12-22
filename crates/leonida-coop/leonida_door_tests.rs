@@ -22,7 +22,9 @@ struct Shut {
 
 impl Shut {
     fn new() -> Self {
-        let alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let alone = crate::TEST_INPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = leave_lobby();
         DOORS.store(true, Relaxed);
         leonida_carry(None);
@@ -34,7 +36,11 @@ impl Shut {
     fn direct() -> (Self, SocketAddr, Secret) {
         let shut = Self::new();
         let (_, port) = host_lobby_ephemeral(OURS).expect("host");
-        (shut, SocketAddr::from((Ipv4Addr::LOCALHOST, port)), secret())
+        (
+            shut,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            secret(),
+        )
     }
 
     /// A room here, at a relay of this PC.
@@ -71,12 +77,21 @@ fn wrong() -> Secret {
 }
 
 fn update() -> CoopTickActions {
-    tick_network_and_peers(&LocalPlayerSnapshot { pos: SPOT, ..Default::default() })
+    tick_network_and_peers(&LocalPlayerSnapshot {
+        pos: SPOT,
+        ..Default::default()
+    })
 }
 
 /// The players the engine has.
 fn there() -> Vec<u32> {
-    COOP_RUNTIME.lock().unwrap().peers.iter().map(|p| p.peer_id).collect()
+    COOP_RUNTIME
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .map(|p| p.peer_id)
+        .collect()
 }
 
 /// Another player's PC: a socket, and a door when they were invited or host.
@@ -122,7 +137,11 @@ impl Pal {
 
     /// Who comes to a direct session, with this secret or none.
     fn comes(id: u32, to: SocketAddr, secret: Option<Secret>) -> Self {
-        let from = if to.is_ipv6() { Ipv6Addr::LOCALHOST.into() } else { Ipv4Addr::LOCALHOST.into() };
+        let from = if to.is_ipv6() {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        };
         let mut pal = Self::at(from, id, to, None);
         pal.door = secret.map(|s| Door::guest(s, &[], id, Way::Straight(to), 0).unwrap());
         pal
@@ -143,9 +162,14 @@ impl Pal {
         let mut buf = [0u8; 1500];
         for _ in 0..400 {
             std::thread::sleep(Duration::from_millis(5));
-            let Ok(n) = pal.sock.recv(&mut buf) else { continue };
-            if let Some(RelayMessage::RoomJoined { host_peer_id: host, peers, .. }) =
-                RelayMessage::decode(&buf[..n])
+            let Ok(n) = pal.sock.recv(&mut buf) else {
+                continue;
+            };
+            if let Some(RelayMessage::RoomJoined {
+                host_peer_id: host,
+                peers,
+                ..
+            }) = RelayMessage::decode(&buf[..n])
             {
                 let there = |s: Secret| {
                     let mut door = Door::guest(s, &code.0, id, Way::Relay(host), host).unwrap();
@@ -192,7 +216,11 @@ impl Pal {
 
     /// To everybody they can say it to.
     fn says(&mut self, bytes: &[u8]) {
-        let way = if self.room.is_some() { Way::Relay(0) } else { Way::Straight(self.to) };
+        let way = if self.room.is_some() {
+            Way::Relay(0)
+        } else {
+            Way::Straight(self.to)
+        };
         self.send(way, bytes);
     }
 
@@ -250,12 +278,17 @@ impl Pal {
                         door.gone(peer_id);
                     }
                 }
-                Some(RelayMessage::HostMigrated { new_host_peer_id, .. }) => {
+                Some(RelayMessage::HostMigrated {
+                    new_host_peer_id, ..
+                }) => {
                     if let Some(door) = &mut self.door {
                         door.host_is(new_host_peer_id);
                     }
                 }
-                Some(RelayMessage::RoomError { code: RoomErrorCode::Kicked, .. }) => {
+                Some(RelayMessage::RoomError {
+                    code: RoomErrorCode::Kicked,
+                    ..
+                }) => {
                     self.kicked = true;
                 }
                 Some(_) => {}
@@ -269,7 +302,11 @@ impl Pal {
                 self.send(way, &bytes);
             }
         }
-        if self.talks && self.last.is_none_or(|t| t.elapsed() >= Duration::from_millis(33)) {
+        if self.talks
+            && self
+                .last
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
+        {
             self.last = Some(Instant::now());
             let state = self.state();
             self.says(&state);
@@ -282,21 +319,29 @@ impl Pal {
     }
 
     fn states(&self) -> impl Iterator<Item = CoopPacket> + '_ {
-        self.heard.iter().filter_map(|(_, b)| match MycpPacket::decode(b) {
-            Some(MycpPacket::State(s)) => Some(s),
-            _ => None,
-        })
+        self.heard
+            .iter()
+            .filter_map(|(_, b)| match MycpPacket::decode(b) {
+                Some(MycpPacket::State(s)) => Some(s),
+                _ => None,
+            })
     }
 
     /// Nothing of the session came to them: no name, no place, no packet of the game, but what an
     /// older player is told.
     fn knows_nothing(&self) {
         for (way, b) in &self.heard {
-            assert!(matches!(MycpPacket::decode(b), Some(MycpPacket::Chat(_))), "{way:?} {b:?}");
+            assert!(
+                matches!(MycpPacket::decode(b), Some(MycpPacket::Chat(_))),
+                "{way:?} {b:?}"
+            );
         }
         for b in &self.came {
             let has = |what: &[u8]| b.windows(what.len()).any(|w| w == what);
-            assert!(!has(OURS.as_bytes()) && !has(&SPOT[0].to_le_bytes()), "{b:?}");
+            assert!(
+                !has(OURS.as_bytes()) && !has(&SPOT[0].to_le_bytes()),
+                "{b:?}"
+            );
         }
     }
 
@@ -352,7 +397,10 @@ fn direct_a_friend_is_in_and_a_stranger_who_answers_is_not() {
     assert!((1..=2).contains(&old.told()), "{} times", old.told());
     let size = |all: &[Vec<u8>]| all.iter().map(Vec::len).sum::<usize>();
     let said: Vec<Vec<u8>> = old.said.iter().map(|(_, b)| b.clone()).collect();
-    assert!(size(&old.came) <= size(&said), "no more than they sent themselves");
+    assert!(
+        size(&old.came) <= size(&said),
+        "no more than they sent themselves"
+    );
 }
 
 #[test]
@@ -378,9 +426,18 @@ fn direct_what_was_overheard_opens_nothing() {
     let mut friend = Pal::comes(FRIEND, host, Some(secret));
     assert!(until(&mut [&mut friend], |p| p[0].hears_us()));
     let caught = friend.said.clone();
-    assert!(caught.iter().any(|(_, b)| b.len() > 8 && b[5] == leonida_invite::KIND && b[8] == 4));
+    assert!(
+        caught
+            .iter()
+            .any(|(_, b)| b.len() > 8 && b[5] == leonida_invite::KIND && b[8] == 4)
+    );
     let mut thief = Pal::comes(FRIEND, host, None);
-    let quit = CoopPacket { kind: PKT_BYE, peer_id: FRIEND, ..CoopPacket::default() }.encode();
+    let quit = CoopPacket {
+        kind: PKT_BYE,
+        peer_id: FRIEND,
+        ..CoopPacket::default()
+    }
+    .encode();
     for (_, bytes) in &caught {
         thief.says(bytes);
         thief.says(&quit);
@@ -431,7 +488,9 @@ fn direct_after_a_cut_a_friend_is_back_by_themselves() {
     let mut friend = Pal::comes(FRIEND, host, Some(secret));
     assert!(until(&mut [&mut friend], |p| p[0].hears_us()));
     // (As if nothing had come for a minute.)
-    let ago = Instant::now().checked_sub(Duration::from_secs(60)).expect("a PC on for a minute");
+    let ago = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("a PC on for a minute");
     {
         let mut rt = COOP_RUNTIME.lock().unwrap();
         (rt.peers[0].last_rx, rt.peers[0].joined_at) = (ago, ago);
@@ -445,7 +504,9 @@ fn direct_after_a_cut_a_friend_is_back_by_themselves() {
     friend.heard.clear();
     assert!(until(&mut [&mut friend], |p| p[0].hears_us()));
     assert_eq!(there(), [FRIEND]);
-    let again = friend.said[before..].iter().any(|(_, b)| b[5] == leonida_invite::KIND && b[8] == 4);
+    let again = friend.said[before..]
+        .iter()
+        .any(|(_, b)| b[5] == leonida_invite::KIND && b[8] == 4);
     assert!(!again, "no second exchange");
     eve.knows_nothing();
 }
@@ -457,7 +518,11 @@ fn direct_an_invitation_is_for_one_session() {
     assert!(until(&mut [&mut friend], |p| p[0].hears_us()));
     // The host leaves, and opens another at the same address.
     let _ = leave_lobby();
-    assert_eq!(leonida_invite_text("K7M-9P2"), "K7M-9P2", "no session, no secret");
+    assert_eq!(
+        leonida_invite_text("K7M-9P2"),
+        "K7M-9P2",
+        "no session, no secret"
+    );
     host_lobby_inner(host.port(), OURS).expect("host again");
     assert_ne!(secret(), first);
     // (What the first one had sent is still on its way.)
@@ -500,11 +565,18 @@ fn direct_a_friend_comes_in_and_stays_while_somebody_tries_secrets() {
     all.push(&mut friend);
     let from = Instant::now();
     assert!(until(&mut all, |p| p[10].hears_us()));
-    assert!(from.elapsed() < Duration::from_secs(3), "{:?}", from.elapsed());
+    assert!(
+        from.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        from.elapsed()
+    );
     go(&mut all, 2_000);
     assert_eq!(there(), [FRIEND]);
     let refused: usize = eves.iter().map(|e| e.news.len()).sum();
-    assert!((10..80).contains(&refused), "{refused} tries by ten addresses in 5 s");
+    assert!(
+        (10..80).contains(&refused),
+        "{refused} tries by ten addresses in 5 s"
+    );
     eves.iter().for_each(Pal::knows_nothing);
 }
 
@@ -522,7 +594,10 @@ fn a_guest_with_the_address_alone_is_told_to_copy_the_whole_invitation() {
         if let Some((Way::Straight(at), b)) = host.heard.pop()
             && let Some(MycpPacket::State(s)) = MycpPacket::decode(&b)
         {
-            host.door.as_mut().unwrap().stranger(Way::Straight(at), s.peer_id, coop_now_ms());
+            host.door
+                .as_mut()
+                .unwrap()
+                .stranger(Way::Straight(at), s.peer_id, coop_now_ms());
         }
         update();
         std::thread::sleep(Duration::from_millis(3));
@@ -585,13 +660,27 @@ fn room_a_stranger_with_the_code_hears_nothing_and_is_sent_away() {
     assert!(until(&mut all, |p| p[2].hears_us()));
     // The host does things that go to everybody, and a stranger asks for some.
     assert!(send_chat("hello there"));
-    let boom = CoopEventKind::ExplosionEx { pos: SPOT, explosion_tag: 0, dmg_scale: 1.0 };
+    let boom = CoopEventKind::ExplosionEx {
+        pos: SPOT,
+        explosion_tag: 0,
+        dmg_scale: 1.0,
+    };
     for p in &mut all[..2] {
-        p.says(&CoopEvent { peer_id: p.id, kind: boom.clone() }.encode());
+        p.says(
+            &CoopEvent {
+                peer_id: p.id,
+                kind: boom.clone(),
+            }
+            .encode(),
+        );
         // And in the friend's name, straight at the host's own port.
         let port = COOP_RUNTIME.lock().unwrap().bind_port;
         let host = Way::Straight(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-        let state = CoopPacket { peer_id: FRIEND, ..CoopPacket::default() }.encode();
+        let state = CoopPacket {
+            peer_id: FRIEND,
+            ..CoopPacket::default()
+        }
+        .encode();
         p.send(host, &state);
     }
     let did = go(&mut all, 2_000);
@@ -601,7 +690,11 @@ fn room_a_stranger_with_the_code_hears_nothing_and_is_sent_away() {
     old.knows_nothing();
     eve.knows_nothing();
     assert!(old.told() >= 1 && eve.news.contains(&News::Refused(Why::Wrong)));
-    let chat = |p: &Pal| p.heard.iter().any(|(_, b)| b.windows(11).any(|w| w == b"hello there"));
+    let chat = |p: &Pal| {
+        p.heard
+            .iter()
+            .any(|(_, b)| b.windows(11).any(|w| w == b"hello there"))
+    };
     assert!(chat(friend) && !chat(eve) && !chat(old));
     // After a quarter of a minute they are sent out of the room; the friend is not.
     assert!(!old.kicked && !eve.kicked);
@@ -621,13 +714,19 @@ fn room_the_way_straight_is_shown_too() {
     let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
     let straight = |id: u32| {
         let rt = COOP_RUNTIME.lock().unwrap();
-        rt.peers.iter().find(|p| p.peer_id == id).filter(|p| p.direct_verified).map(|p| p.addr)
+        rt.peers
+            .iter()
+            .find(|p| p.peer_id == id)
+            .filter(|p| p.direct_verified)
+            .map(|p| p.addr)
     };
-    assert!(until(&mut [&mut friend], |p| straight(FRIEND) == Some(p[0].here())));
+    assert!(until(&mut [&mut friend], |p| straight(FRIEND)
+        == Some(p[0].here())));
     friend.heard.clear();
     assert!(until(&mut [&mut friend], |p| {
         let from = |(way, b): &(Way, Vec<u8>)| {
-            matches!(way, Way::Straight(_)) && matches!(MycpPacket::decode(b), Some(MycpPacket::State(_)))
+            matches!(way, Way::Straight(_))
+                && matches!(MycpPacket::decode(b), Some(MycpPacket::State(_)))
         };
         p[0].heard.iter().any(from)
     }));
@@ -673,18 +772,31 @@ fn room_the_next_host_lets_in_with_the_same_invitation() {
     let mut friend = Pal::enters(OTHER, at, code, Some(wrong()));
     let mut all = [&mut host, &mut eve, &mut friend];
     let both = |p: &[&mut Pal]| p[0].hears_us() && p[2].hears_us() && there().len() == 2;
-    assert!(until(&mut all, both), "each other's, not the host's word alone");
+    assert!(
+        until(&mut all, both),
+        "each other's, not the host's word alone"
+    );
     let mut now = there();
     now.sort_unstable();
     assert_eq!(now, [FRIEND, OTHER]);
     all[1].knows_nothing();
 
     // The host leaves.
-    let bye = CoopPacket { kind: PKT_BYE, peer_id: FRIEND, ..CoopPacket::default() }.encode();
+    let bye = CoopPacket {
+        kind: PKT_BYE,
+        peer_id: FRIEND,
+        ..CoopPacket::default()
+    }
+    .encode();
     host.says(&bye);
-    let leave = RelayMessage::LeaveRoom { room_code: code, peer_id: FRIEND }.encode();
+    let leave = RelayMessage::LeaveRoom {
+        room_code: code,
+        peer_id: FRIEND,
+    }
+    .encode();
     host.sock.send_to(&leave, at).unwrap();
-    assert!(until(&mut [&mut eve, &mut friend], |_| current_mode() == COOP_MODE_HOST));
+    assert!(until(&mut [&mut eve, &mut friend], |_| current_mode()
+        == COOP_MODE_HOST));
     assert_eq!(leonida_invite_text(&code.format_string()), whole);
     friend.heard.clear();
     let mut late = Pal::enters(FRIEND + 7, at, code, Some(wrong()));
@@ -716,7 +828,9 @@ fn room_a_guest_with_the_short_code_is_told_to_copy_the_whole_invitation() {
     std::thread::sleep(Duration::from_millis(100));
     let mut buf = [0u8; 1500];
     let n = host.sock.recv(&mut buf).expect("an answer");
-    let Some(RelayMessage::RoomCreated { room_code: code, .. }) = RelayMessage::decode(&buf[..n])
+    let Some(RelayMessage::RoomCreated {
+        room_code: code, ..
+    }) = RelayMessage::decode(&buf[..n])
     else {
         panic!("no room");
     };
@@ -779,17 +893,35 @@ fn nothing_is_sent_past_the_door() {
     let mut friend = Pal::enters(FRIEND, at, code, Some(secret));
     assert!(until(&mut [&mut eve, &mut friend], |p| p[1].hears_us()));
     let rt = COOP_RUNTIME.lock().unwrap();
-    let state = CoopPacket { kind: PKT_STATE, name: OURS.into(), ..CoopPacket::default() }.encode();
+    let state = CoopPacket {
+        kind: PKT_STATE,
+        name: OURS.into(),
+        ..CoopPacket::default()
+    }
+    .encode();
     let to = |target_peer_id| {
         let (room_code, payload) = (rt.room_code, state.to_vec());
         let sender_peer_id = rt.local_peer_id;
-        RelayMessage::RelayForward { room_code, sender_peer_id, target_peer_id, payload }.encode()
+        RelayMessage::RelayForward {
+            room_code,
+            sender_peer_id,
+            target_peer_id,
+            payload,
+        }
+        .encode()
     };
     assert_eq!(door_sends(&rt, &to(EVE), at), Some(false));
     assert_eq!(door_sends(&rt, &to(FRIEND), at), None);
-    assert_eq!(door_sends(&rt, &state, at), Some(false), "not to the relay itself");
+    assert_eq!(
+        door_sends(&rt, &state, at),
+        Some(false),
+        "not to the relay itself"
+    );
     assert_eq!(door_sends(&rt, &state, eve.here()), Some(false));
-    assert_eq!(door_sends(&rt, &state, "198.51.100.9:4000".parse().unwrap()), Some(false));
+    assert_eq!(
+        door_sends(&rt, &state, "198.51.100.9:4000".parse().unwrap()),
+        Some(false)
+    );
     drop(rt);
     friend.heard.clear();
     let rt = COOP_RUNTIME.lock().unwrap();

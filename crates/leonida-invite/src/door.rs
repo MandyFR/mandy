@@ -929,6 +929,8 @@ impl Door {
                 && (s.told == 0 || now_ms.saturating_sub(s.told_ms) >= TELL_EVERY_MS)
             {
                 (s.told, s.told_ms) = (s.told + 1, now_ms);
+                // Again only if they still speak: the address may be somebody else's.
+                s.talks = false;
                 self.news.push(News::Old {
                     id: s.id,
                     way: s.way,

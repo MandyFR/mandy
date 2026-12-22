@@ -424,9 +424,9 @@ mod tests {
             assert_eq!((c.to.port(), &c.secret), (7788, &secret), "{line}");
             assert!(!format!("{c:?}").contains("4HTQ"));
         }
-        for no in ["8.8.8.8:7788#4HTQ-XB7P", "K7M-9P2-4HTQ-XB7P", "127.0.0.1:7788#4HTQ", "4HTQ"] {
+        for no in ["8.8.8.8:7788#ZZ99-ZZ99", "K7M-9P2-ZZ99-ZZ99", "127.0.0.1:7788#ZZ99", "ZZ99"] {
             let why = parse(&format!("--invite {no}")).expect_err(no);
-            assert!(!why.contains(no), "{why}");
+            assert!(!why.contains("ZZ99"), "{why}");
         }
         for no in [
             "",
