@@ -522,7 +522,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     for (name, value) in dlss_nr_env(root, &paths.game_dir) {
         child.env(name, value);
     }
-    child.env("LEONIDA_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    // Nothing is passed at the default, the most there are: the game then takes as many as the processor has room for.
+    if launch.subrender_workers != config::LaunchOptions::default().subrender_workers {
+        child.env("LEONIDA_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    }
     // Nothing is passed for the game's own textures.
     if launch.texture_sharpness != DEFAULT {
         child.env("LEONIDA_MIP_BIAS", &launch.texture_sharpness);
@@ -3209,6 +3212,25 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(bias(&config).as_deref(), Some("auto"));
         config.launch.advanced = "LEONIDA_MIP_BIAS=-0.5".into();
         assert_eq!(bias(&config).as_deref(), Some("-0.5"));
+    }
+
+    /// At their default the game is told nothing of its recording threads, and takes what the processor has room for.
+    #[test]
+    fn play_passes_the_recording_threads_only_when_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        let workers = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            let said = child.get_envs().find(|(key, _)| key.to_str() == Some("LEONIDA_SUBRENDER_WORKERS"));
+            said.and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(workers(&config), None);
+        config.launch.subrender_workers = 6;
+        assert_eq!(workers(&config).as_deref(), Some("6"));
+        config.launch.subrender_workers = 8;
+        assert_eq!(workers(&config), None);
+        config.launch.advanced = "LEONIDA_SUBRENDER_WORKERS=8".into();
+        assert_eq!(workers(&config).as_deref(), Some("8"), "typed in the advanced options, it is passed");
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.

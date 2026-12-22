@@ -1077,7 +1077,7 @@
   "settings.advanced.textureSharpness.option.default": "D’origine",
   "settings.advanced.vramBudget.hint": "La mémoire vidéo sur laquelle le jeu compte. Vide : choisi pour ta carte",
   "settings.advanced.vramBudget.label": "Budget de mémoire vidéo",
-  "settings.advanced.workers.hint": "Les threads du jeu qui préparent chaque image. 5 est le nombre de la console",
+  "settings.advanced.workers.hint": "Les threads du jeu qui préparent chaque image. 5 est le nombre de la console, 8 s’adapte à ton processeur (6 sur un six cœurs)",
   "settings.advanced.workers.label": "Threads de sous-rendu",
   "settings.apply": "Appliquer",
   "settings.clear_cache.button": "Vider",
