@@ -65,6 +65,16 @@
 //!   so a piece finds at its start what the whole phase has at the cut. While
 //!   the phase is whole the two are compared ([`state_of`]) and the 30 s line
 //!   says where they differ; nothing is decided by it.
+//! - *The viewport.* The phase keeps one viewport object, at `this + 0x780`, and
+//!   its passes write matrices into it and upload it. Each piece has a copy of
+//!   its own ([`on_light_vp`]).
+//! - *The lock on the render targets*, a state of the title's: A1 lets go of it
+//!   (`title+0x15b511b`) and C takes it at its start, so C begins once A1 has
+//!   left the title too ([`Turns::A1_DONE`]).
+//! - *The scene's colour in phase 11.* The sky writes it in the second piece,
+//!   and the title says so before the cut, on A's list: said again on B's
+//!   ([`track_scene_colour`]), or the change to a render target behind it
+//!   is stated ahead of the sky.
 //! - *The shared tables.* The first to bind one of the title's global blocks in
 //!   a frame runs the block's function, which binds a set of names into that
 //!   context, and fills the table all use. If a later piece was first, the
@@ -131,6 +141,7 @@ const FREE_PHASE_CHECKS: [ByteCheck; 2] = [
     },
 ];
 
+const SITE_LIGHT_VP: CallSitePatch = CallSitePatch { name: "light_vp", rva: 0x15B_4B3A, target: 0x500_3EE0 };
 const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x15B_4B71, target: 0x36_9A50 };
 const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x15B_5120, target: 0x50C_CB70 };
 const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0x15B_58AE, target: 0x36_9A50 };
@@ -167,7 +178,9 @@ const CALLED_CHECKS: [ByteCheck; 9] = [
         expected: Code::new(32, 0xcc65_cdaa_0207_f9bb),
     },
 ];
-const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 9] = [
+const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 10] = [
+    // `lea rcx, [rbx + 0x780]; mov [rsp + 0x98], rcx`, ahead of `SITE_LIGHT_VP`.
+    ByteCheck { name: "lighting viewport", rva: 0x15B_4B2B, expected: Code::new(15, 0xe843_552c_9a51_0be1) },
     ByteCheck { name: "lighting entry", rva: LIGHT_FN, expected: Code::new(5, 0x0a97_e4ec_9849_6a1f) },
     ByteCheck { name: "lighting body", rva: LIGHT_BODY, expected: Code::new(8, 0x1d8c_6e68_bc55_19d1) },
     ByteCheck { name: "lighting epilog", rva: LIGHT_EPILOG, expected: Code::new(10, 0x8662_0d7d_47ba_9796) },
@@ -221,7 +234,16 @@ const P11_B: usize = 0x125_90B2;
 /// pass the second `0x369a80` at `0x125904f` began on this thread. Part A goes
 /// there and not behind it, or its thread's next phase would find that pass open.
 const P11_END: usize = 0x125_9370;
-const P11_TARGET_CHECKS: [ByteCheck; 6] = [
+/// The scene colour's write view; what notes a use of a texture; and how many
+/// textures the title has.
+const SCENE_COLOUR_VIEW: usize = 0x542_5710;
+const TRACK_USE: usize = 0x4DB_CE00;
+const TEXTURES: usize = 0xA94_3AB8;
+const P11_TARGET_CHECKS: [ByteCheck; 9] = [
+    ByteCheck { name: "p11 scene colour's write view", rva: SCENE_COLOUR_VIEW, expected: Code::new(8, 0xdf08_1754_fbab_5b7d) },
+    ByteCheck { name: "p11 note a use", rva: TRACK_USE, expected: Code::new(12, 0x045a_a609_d2bd_b0de) },
+    // The title's own statement in B, whose arguments `track_scene_colour` gives.
+    ByteCheck { name: "p11 scene colour's use", rva: 0x125_9248, expected: Code::new(77, 0xec36_8cc1_92a8_2395) },
     ByteCheck { name: "p11 entry", rva: P11_FN, expected: Code::new(5, 0x0a97_e4ec_9849_6a1f) },
     ByteCheck { name: "p11 body", rva: P11_BODY, expected: Code::new(8, 0x25e7_4468_c0f9_decc) },
     ByteCheck { name: "p11 0x6d target", rva: P11_B, expected: Code::new(8, 0x4cee_661e_b56e_3919) },
@@ -600,6 +622,7 @@ static PLACED: AtomicBool = AtomicBool::new(false);
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
+static LIGHT_SET_VP_TARGET: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_5120_TARGET: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_63B4_TARGET: AtomicUsize = AtomicUsize::new(0);
 // Where each jumped-to split stub resumes the title after it has made the
@@ -661,7 +684,9 @@ impl Turns {
     const PASSED: u32 = 2;
     const A_DONE: u32 = 4;
     const B_DONE: u32 = 8;
-    const ALL: u32 = 15;
+    /// The first of four pieces has left the title.
+    const A1_DONE: u32 = 16;
+    const ALL: u32 = 31;
 
     const fn new() -> Self {
         Self { now: Mutex::new((0, Self::ALL)), changed: Condvar::new(), epoch: AtomicU64::new(0), flags: AtomicU32::new(Self::ALL) }
@@ -1168,6 +1193,8 @@ impl Drop for Part {
                 LIGHT_SYNC.a_done();
             } else if self.kind.light == 2 {
                 LIGHT_SYNC.signal(Turns::B_DONE);
+            } else if self.kind.light == 1 {
+                LIGHT_SYNC.signal(Turns::A1_DONE);
             }
             TLS_LIGHT_ROLE.set(0);
             TLS_LIGHT_TIER.set(0);
@@ -1475,7 +1502,10 @@ extern "C" fn on_light_at_63b4() -> usize {
             BASE.load(Ordering::Relaxed) + LIGHT_EPILOG
         }
         3 => {
-            LIGHT_SYNC.wait(TLS_EPOCH.get(), Turns::PASSED);
+            // (Begun already: C is behind A1 in the title's list, and is not
+            // started ahead of it, [`behind`].)
+            let a1 = if TLS_LIGHT_TIER.get() == 4 { Turns::A1_DONE } else { 0 };
+            LIGHT_SYNC.wait(TLS_EPOCH.get(), Turns::PASSED | a1);
             0
         }
         _ => 0,
@@ -1497,10 +1527,71 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
         let set_vp: extern "system" fn(usize) = std::mem::transmute(base + 0x500_3EE0);
         let bind_g0: extern "system" fn(u32) = std::mem::transmute(base + 0x50C_C3C0);
         bind_common(base, context(), false);
-        set_vp(this_ptr + 0x7C0 + index * 0x730);
+        set_vp(this_ptr + 0x7C0 + index * VIEWPORT_SIZE);
         bind_g0(0);
+        let gctx = context();
+        if gctx != 0 {
+            let view: extern "system" fn() -> usize = std::mem::transmute(base + SCENE_COLOUR_VIEW);
+            let track: TrackUse = std::mem::transmute(base + TRACK_USE);
+            track_scene_colour(gctx, view(), ((base + TEXTURES) as *const u16).read(), track);
+        }
     }
     base + P11_B
+}
+
+/// The title's note of a use of a texture on a context's list: the context,
+/// whether it is written, the texture, the view's range and the use.
+type TrackUse = extern "system" fn(usize, u8, usize, *const u8, u16);
+
+/// States on Part B's list that the scene's colour, whose write view is
+/// `view`, is written, as `title+0x1259248..0x1259295` does. The sky's dispatch
+/// (`title+0x1185f13`) writes it, and what the title says of that
+/// (`title+0x93d998`) is on Part A's list.
+///
+/// # Safety
+/// `gctx` is Part B's live context with its list begun, `view` 0 or a live
+/// view, `track` the title's function (or a test's own of each).
+unsafe fn track_scene_colour(gctx: usize, view: usize, textures: u16, track: TrackUse) {
+    if view == 0 {
+        return;
+    }
+    // SAFETY: by contract; the fields the title reads there.
+    unsafe {
+        let texture = ((view + 8) as *const usize).read();
+        if texture == 0 || ((texture + 0x12) as *const u16).read().wrapping_sub(1) >= textures {
+            return;
+        }
+        let mut range = [0u8; 8];
+        std::ptr::copy_nonoverlapping((view + 0x12) as *const u8, range.as_mut_ptr(), 6);
+        ((gctx + 0x1_21A4) as *mut u8).write(1);
+        track(gctx, 1, texture, range.as_ptr(), 0x105);
+    }
+}
+
+/// A viewport object's bytes.
+const VIEWPORT_SIZE: usize = 0x730;
+
+#[repr(align(64))]
+struct Viewport(UnsafeCell<[u8; VIEWPORT_SIZE]>);
+
+// SAFETY: each is one piece's of the frame's set, and a set begins only once
+// the one before it has drained ([`claim_split_set`]).
+unsafe impl Sync for Viewport {}
+static VIEWPORTS: [Viewport; 4] = [const { Viewport(UnsafeCell::new([0; VIEWPORT_SIZE])) }; 4];
+
+/// Where the lighting phase makes its viewport `original` the thread's: a
+/// piece's own copy of it, which its passes then write matrices into; 0 for a
+/// whole phase, which has the title's.
+extern "C" fn on_light_vp(original: usize) -> usize {
+    let role = TLS_LIGHT_ROLE.get();
+    if original == 0 || !(1..=4).contains(&role) {
+        return 0;
+    }
+    let copy = VIEWPORTS[usize::from(role) - 1].0.get().cast::<u8>();
+    // SAFETY: the title's object, which no piece writes, as each has its copy;
+    // this piece's own.
+    unsafe { std::ptr::copy_nonoverlapping(original as *const u8, copy, VIEWPORT_SIZE) };
+    copy as usize
 }
 
 /// At mark 6D: Part A of phase 11 closes its render targets and goes to the
@@ -1786,7 +1877,29 @@ split_stub!("leonida_light_at_63b4", "rbx", on_light_at_63b4, LIGHT_63B4_TARGET,
 split_stub!("leonida_p11_at_58", "rdi", on_p11_at_58, LIGHT_MARKER_TARGET, P11_58_RESUME, "");
 split_stub!("leonida_p11_at_6d", "rdi", on_p11_at_6d, LIGHT_MARKER_TARGET, P11_6D_RESUME, "");
 
+// Called in place of `0x15b4b3a: call 0x5003ee0`. The title has the viewport
+// at `[rsp + 0x98]` too, for later (`+ 0xa0` behind the call's return address):
+// a piece's copy goes there and to the function it called, which returns to it.
+std::arch::global_asm!(
+    ".globl leonida_light_vp",
+    "leonida_light_vp:",
+    "push rcx",
+    "sub rsp, 0x20",
+    "call {on}",
+    "add rsp, 0x20",
+    "pop rcx",
+    "test rax, rax",
+    "jz 2f",
+    "mov rcx, rax",
+    "mov [rsp + 0xa0], rax",
+    "2:",
+    "jmp qword ptr [rip + {target}]",
+    on = sym on_light_vp,
+    target = sym LIGHT_SET_VP_TARGET,
+);
+
 unsafe extern "C" {
+    fn leonida_light_vp();
     fn leonida_light_at_3f();
     fn leonida_light_at_5120();
     fn leonida_light_at_49();
@@ -1912,7 +2025,12 @@ fn prepare(s: &Subrender, base: usize, exec: bool) -> Result<(), String> {
     TITLE_TLS_INDEX.store(index as usize, Ordering::Release);
     BASE.store(base, Ordering::Release);
     PLACED.store(true, Ordering::Release);
-    for (target, rva) in [(&LIGHT_MARKER_TARGET, 0x36_9A50), (&LIGHT_5120_TARGET, 0x50C_CB70), (&LIGHT_63B4_TARGET, 0x52D_22E0)] {
+    for (target, rva) in [
+        (&LIGHT_MARKER_TARGET, 0x36_9A50),
+        (&LIGHT_SET_VP_TARGET, SITE_LIGHT_VP.target),
+        (&LIGHT_5120_TARGET, 0x50C_CB70),
+        (&LIGHT_63B4_TARGET, 0x52D_22E0),
+    ] {
         target.store(base + rva, Ordering::Release);
     }
     for (resume, site) in [
@@ -1942,6 +2060,7 @@ fn place_lighting(base: usize, tier: u8) -> Result<u8, String> {
         install_sites(
             base,
             &[
+                (SITE_LIGHT_VP, call(leonida_light_vp as *const ())),
                 (SITE_LIGHT_3F, jump(leonida_light_at_3f)),
                 (SITE_LIGHT_47, call(light_at_47 as *const ())),
                 (SITE_LIGHT_49, jump(leonida_light_at_49)),
