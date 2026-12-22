@@ -31246,6 +31246,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     if let Ok(mut jp) = COOP_PEER_JUMP_STATE.lock() {
         jp.clear();
     }
+    clear_height_state();
     if let Ok(mut sd) = COOP_LOCAL_STANCE_DEBOUNCE.lock() {
         *sd = (0, 0, 0);
     }
@@ -39327,6 +39328,13 @@ fn drive_coop_peer_ped_locomotion(
         return false;
     }
 
+    // Leonida: on a ladder, or where this PC has nothing under them.
+    let climbs = (ext_action_flags & crate::coop::EXT_ACT_CLIMB) != 0 && !jumping_air;
+    if climbs || (!jumping_air && is_held_up(peer_id, tick)) {
+        hold_at_height(base, rvas, peer_id, ped_ptr, cur_pos, target_pos, target_heading, vel, dt_s);
+        return false;
+    }
+
     // `v4.2.6` + `v4.2.8` (`P2-1`) Car-Roof, Ledge & Pool-Exit Vertical Climb Sync:
     // `TASK_GO_STRAIGHT_TO_COORD` cannot step vertically onto a vehicle roof, elevated ledge, or
     // pool coping (`0.35 m` when exiting water). Clear any stuck walk task and elevate cleanly!
@@ -39344,6 +39352,10 @@ fn drive_coop_peer_ped_locomotion(
             was_swimming && !out_of_water,
         )
     {
+        // Leonida: raised onto nothing it falls and is raised again, two or three times a second.
+        if !has_floor(base, rvas, ped_ptr, target_pos) {
+            hold_up(peer_id, tick);
+        }
         let mut was_walk_active = false;
         if let Ok(mut loco) = COOP_PEER_LOCO_STATE.try_lock()
             && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == peer_id)
@@ -44212,6 +44224,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 pb.retain(|(id, _, _)| *id != peer.peer_id);
             }
             continue;
+        }
+
+        if p_live && !cutscene_paused {
+            report_height(base, rvas, &peer, p_ptr, v_live.then_some(v_ptr), peer_dist, tick);
         }
 
         let parked_live = peer.parked_veh_ptr > 0x10000

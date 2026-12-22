@@ -108,6 +108,211 @@ fn keep_beside_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, dt_s: f32
     );
 }
 
+/// Who is held at their player's height, and until which step.
+static HELD_UP: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// Held this long before the floor is looked for again.
+const HOLD_TICKS: u64 = 60;
+
+fn hold_up(peer_id: u32, tick: u64) {
+    if let Ok(mut held) = HELD_UP.try_lock() {
+        held.retain(|&(id, until)| id != peer_id && until > tick);
+        held.push((peer_id, tick + HOLD_TICKS));
+    }
+}
+
+fn is_held_up(peer_id: u32, tick: u64) -> bool {
+    HELD_UP
+        .try_lock()
+        .is_ok_and(|held| held.iter().any(|&(id, until)| id == peer_id && tick < until))
+}
+
+/// Whether this PC has ground or a floor under a player who is at `at`, their middle a metre up: a
+/// lift that is on another floor here, or a place not loaded, has none. Yes when it cannot be asked.
+fn has_floor(base: u64, rvas: &RvaTable, ped: u64, at: [f32; 3]) -> bool {
+    rvas.fn_worldprobe_raycast_sync == 0
+        || worldprobe_raycast_ground(base, rvas, ped, at, [0.0, 0.0, -1.0], 1.8).is_some()
+}
+
+/// Keeps a character at its player's height, going as they go, its own fall undone at every step.
+#[allow(clippy::too_many_arguments)]
+fn hold_at_height(
+    base: u64,
+    rvas: &RvaTable,
+    peer_id: u32,
+    ped: u64,
+    cur: [f32; 3],
+    to: [f32; 3],
+    heading: f32,
+    vel: [f32; 3],
+    dt_s: f32,
+) {
+    let walked = COOP_PEER_LOCO_STATE.try_lock().is_ok_and(|mut loco| {
+        loco.iter_mut()
+            .find(|e| e.peer_id == peer_id)
+            .is_some_and(|e| std::mem::take(&mut e.was_moving))
+    });
+    if walked && rvas.fn_clear_ped_tasks != 0 {
+        // SAFETY: the title's own task clear, called on the game's thread as everywhere above.
+        let clear: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clear(ped);
+    }
+    let off = (to[0] - cur[0]).hypot(to[1] - cur[1]).hypot(to[2] - cur[2]);
+    if off > 0.05 {
+        let _ = move_coop_entity_smooth_3d(
+            base, rvas, ped, rvas.ped_pool, to, heading, 0.0, 0.0, vel, dt_s,
+        );
+    }
+    set_entity_velocity_native(base, rvas, ped, vel.map(|v| v.clamp(-6.0, 6.0)));
+}
+
+// The log of heights: `LEONIDA_LOG=info,leonida_coop::proxy=debug`, as for the vehicles.
+
+/// How far off its player's height a character may be, and for how long, before it is said.
+const HEIGHT_OFF_M: f32 = 1.5;
+const HEIGHT_OFF_MS: u64 = 500;
+const HEIGHT_SAID_EVERY_MS: u64 = 3_000;
+
+/// Since when a character is off its player's height, and when that was last said.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HeightWatch {
+    since_ms: Option<u64>,
+    said_ms: Option<u64>,
+}
+
+impl HeightWatch {
+    /// One step: whether to say it now.
+    fn step(&mut self, above_m: f32, now_ms: u64) -> bool {
+        if !(above_m.abs() > HEIGHT_OFF_M) {
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.since_ms.get_or_insert(now_ms);
+        let due = now_ms.saturating_sub(since) > HEIGHT_OFF_MS
+            && self.said_ms.is_none_or(|said| now_ms.saturating_sub(said) >= HEIGHT_SAID_EVERY_MS);
+        if due {
+            self.said_ms = Some(now_ms);
+        }
+        due
+    }
+}
+
+static HEIGHT_WATCH: Mutex<Vec<(u32, HeightWatch)>> = Mutex::new(Vec::new());
+
+/// What is known of a player whose character is at the wrong height, the likeliest first.
+struct HeightFacts {
+    in_vehicle: bool,
+    /// Their vehicle here, and the one their character sits in.
+    vehicle: Option<u64>,
+    seated_in: Option<u64>,
+    seated_live: bool,
+    late: bool,
+    on_deck: bool,
+    held: bool,
+    action_flags: u16,
+    ext_action_flags: u8,
+    /// How fast they go up or down.
+    vz: f32,
+}
+
+fn height_reason(f: &HeightFacts) -> &'static str {
+    use crate::coop::{ACT_DEAD, ACT_JUMP, ACT_RAGDOLL, EXT_ACT_CLIMB, EXT_ACT_SWIM};
+    match f.seated_in {
+        Some(_) if !f.seated_live => return "it sits in a vehicle that is gone",
+        Some(_) if !f.in_vehicle => return "it still sits in the vehicle its player left",
+        Some(v) if f.vehicle.is_some_and(|own| own != v) => return "it sits in another vehicle",
+        None if f.in_vehicle && f.vehicle.is_none() => return "their vehicle is not here",
+        None if f.in_vehicle => return "it is not in its seat",
+        _ => {}
+    }
+    let does = |flag| f.action_flags & flag != 0;
+    let also = |flag| f.ext_action_flags & flag != 0;
+    match () {
+        () if f.late => "no packet for a while",
+        () if does(ACT_DEAD) => "they are dead",
+        () if does(ACT_RAGDOLL) => "they tumble",
+        () if f.on_deck => "they stand on a boat",
+        () if also(EXT_ACT_SWIM) => "they swim",
+        () if also(EXT_ACT_CLIMB) => "they climb",
+        () if does(ACT_JUMP) => "they jump",
+        () if f.held => "no floor here",
+        () if f.vz.abs() > 3.0 => "they fall or fly",
+        () if f.in_vehicle => "their vehicle is off its height",
+        () => "not known",
+    }
+}
+
+/// Says when another player's character stays off the height its player is at: how far, and why as
+/// far as is known. Looks at what the step before left.
+fn report_height(
+    base: u64,
+    rvas: &RvaTable,
+    peer: &crate::coop::RemotePeerRenderState,
+    ped: u64,
+    vehicle: Option<u64>,
+    dist_m: f32,
+    tick: u64,
+) {
+    if !proxy_log_on() {
+        return;
+    }
+    let seated_in = read_ped_vehicle_ptr(base, rvas, ped);
+    let seated_live = seated_in
+        .is_some_and(|v| trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v));
+    // A seated character is where its vehicle is: compared with the vehicle's own place.
+    let measured = if seated_live { seated_in.unwrap_or(ped) } else { ped };
+    let Some((_, _, _, at)) = trainer::read_entity_basis_and_pos(measured, rvas) else {
+        return;
+    };
+    let want = if peer.in_vehicle { peer.interp_veh_pos } else { peer.interp_pos };
+    let above = at[2] - want[2];
+    let due = HEIGHT_WATCH.try_lock().is_ok_and(|mut all| {
+        let i = all.iter().position(|(id, _)| *id == peer.peer_id).unwrap_or_else(|| {
+            if all.len() >= 32 {
+                all.remove(0);
+            }
+            all.push((peer.peer_id, HeightWatch::default()));
+            all.len() - 1
+        });
+        all[i].1.step(above, hook_monotonic_ms())
+    });
+    if !due {
+        return;
+    }
+    let late = if peer.in_vehicle { &peer.evaluated_veh_pose } else { &peer.evaluated_ped_pose };
+    let why = height_reason(&HeightFacts {
+        in_vehicle: peer.in_vehicle,
+        vehicle,
+        seated_in,
+        seated_live,
+        late: late.as_ref().is_some_and(|p| packets_are_late(p.extrapolated_ms)),
+        on_deck: is_on_deck(peer.peer_id),
+        held: is_held_up(peer.peer_id, tick),
+        action_flags: peer.action_flags,
+        ext_action_flags: peer.ext_action_flags,
+        vz: peer.vel[2],
+    });
+    let kind = vehicle.or(seated_in.filter(|_| seated_live)).and_then(|v| read_vehicle_type(v, rvas));
+    tracing::debug!(
+        target: PROXY_LOG,
+        "player {:08x}: character {above:+.1} m off their height ({why}), vehicle type {kind:?}, \
+         actions {:#06x} {:#04x}, up at {:.1} m/s, {dist_m:.0} m away",
+        peer.peer_id, peer.action_flags, peer.ext_action_flags, peer.vel[2]
+    );
+}
+
+/// Forgets every player, with the session.
+fn clear_height_state() {
+    if let Ok(mut held) = HELD_UP.lock() {
+        held.clear();
+    }
+    if let Ok(mut all) = HEIGHT_WATCH.lock() {
+        all.clear();
+    }
+    clear_deck_state();
+}
+
 #[cfg(test)]
 mod leonida_height_tests {
     use super::*;
@@ -183,6 +388,56 @@ mod leonida_height_tests {
             let to = place_beside(boat, right, at);
             assert!((0..3).map(|i| (to[i] - at[i]).powi(2)).sum::<f32>().sqrt() < 4.0);
         }
+    }
+
+    #[test]
+    fn a_wrong_height_is_said_after_half_a_second_and_not_at_every_step() {
+        let mut watch = HeightWatch::default();
+        assert!(!watch.step(2.0, 1_000) && !watch.step(2.0, 1_400));
+        assert!(!watch.step(0.2, 1_450), "back: a jump");
+        assert!(!watch.step(-2.0, 1_500) && !watch.step(-2.0, 2_000));
+        let said = (2_001..8_000).filter(|&ms| watch.step(-2.0, ms)).count();
+        assert_eq!(said, 2);
+        assert!(!watch.step(f32::NAN, 9_000));
+    }
+
+    #[test]
+    fn the_reason_said_is_the_likeliest() {
+        let facts = |change: fn(&mut HeightFacts)| {
+            let mut f = HeightFacts {
+                in_vehicle: false,
+                vehicle: None,
+                seated_in: None,
+                seated_live: false,
+                late: false,
+                on_deck: false,
+                held: false,
+                action_flags: 0,
+                ext_action_flags: 0,
+                vz: 0.0,
+            };
+            change(&mut f);
+            height_reason(&f)
+        };
+        assert_eq!(facts(|_| ()), "not known");
+        assert_eq!(facts(|f| f.in_vehicle = true), "their vehicle is not here");
+        assert_eq!(facts(|f| (f.in_vehicle, f.vehicle) = (true, Some(7))), "it is not in its seat");
+        assert_eq!(facts(|f| f.seated_in = Some(7)), "it sits in a vehicle that is gone");
+        assert_eq!(
+            facts(|f| (f.seated_in, f.seated_live) = (Some(7), true)),
+            "it still sits in the vehicle its player left"
+        );
+        assert_eq!(facts(|f| (f.late, f.action_flags) = (true, ACT_JUMP)), "no packet for a while");
+        assert_eq!(facts(|f| f.held = true), "no floor here");
+    }
+
+    #[test]
+    fn a_player_with_no_floor_here_is_held_a_second_at_a_time() {
+        const PEER: u32 = 0xFFFF_0001;
+        assert!(!is_held_up(PEER, 100));
+        hold_up(PEER, 100);
+        assert!(is_held_up(PEER, 100) && is_held_up(PEER, 159));
+        assert!(!is_held_up(PEER, 160) && !is_held_up(PEER + 1, 100));
     }
 
     #[test]
