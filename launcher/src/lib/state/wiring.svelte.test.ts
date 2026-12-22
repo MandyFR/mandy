@@ -312,7 +312,7 @@ describe('bootStores', () => {
     })
     await bootStores(stores)
     expect(stores.prepare.state).toBe('prepared')
-    expect(stores.settings.values).toEqual({ upscaler: 'Quality', shadow_quality: 'High' })
+    expect(stores.settings.values).toEqual({ upscaler: 'dlss', upscaler_mode: 'quality' })
   })
 
   test('a refresh that rejects is handled: boot neither rejects nor leaves an unhandled rejection', async () => {

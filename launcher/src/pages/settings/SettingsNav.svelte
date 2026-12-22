@@ -7,7 +7,12 @@
     tab,
     counts,
     onselect,
-  }: { tab: SettingsTabId; counts: Record<SettingsTabId, number>; onselect: (tab: SettingsTabId) => void } = $props()
+  }: {
+    /** None while a search shows rows of every tab. */
+    tab: SettingsTabId | null
+    counts: Record<SettingsTabId, number>
+    onselect: (tab: SettingsTabId) => void
+  } = $props()
 </script>
 
 <nav aria-label={t('settings.nav.label')}>
@@ -15,12 +20,13 @@
     <button
       type="button"
       aria-current={tab === item.id ? 'page' : undefined}
-      title={t(item.label)}
+      title={counts[item.id] > 0 ? tn('settings.tab.changed', counts[item.id]) : undefined}
       onclick={() => onselect(item.id)}
     >
-      <span class="l">{t(item.short ?? item.label)}</span>
+      <span class="l">{t(item.label)}</span>
       {#if counts[item.id] > 0}
-        <span class="c" title={tn('settings.tab.changed', counts[item.id])}>{counts[item.id]}</span>
+        <span class="dot" data-testid="changed-{item.id}"></span>
+        <span class="sr">{tn('settings.tab.changed', counts[item.id])}</span>
       {/if}
     </button>
   {/each}
@@ -28,21 +34,19 @@
 
 <style>
   nav {
-    position: absolute;
-    left: var(--page-margin);
-    top: var(--page-content-top);
-    width: var(--snav-w);
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
   }
   button {
     position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
+    min-height: 37px;
+    padding: 6px 12px 6px 14px;
     text-align: left;
-    padding: 10px 12px 10px 14px;
     border-radius: var(--r-control);
     font-weight: var(--fw-semi);
     font-size: var(--fs-row);
@@ -51,10 +55,7 @@
       color var(--dur-button) ease,
       background-color var(--dur-button) ease;
   }
-  button:hover {
-    color: var(--fg);
-    background: var(--ui-hover);
-  }
+  button:hover,
   button[aria-current] {
     color: var(--fg);
     background: var(--ui-hover);
@@ -69,27 +70,23 @@
     border-radius: 2px;
     background: var(--cream);
   }
-  /* One line per tab: a label too long for the column is cut with an ellipsis (its full text in the title). */
   .l {
     min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.25;
   }
-  button {
-    gap: 8px;
-  }
-  .c {
+  .dot {
     flex: none;
-    min-width: 18px;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: var(--r-badge);
-    font-size: var(--fs-tiny);
-    font-weight: var(--fw-bold);
-    display: grid;
-    place-items: center;
-    background: var(--count-bg);
-    color: var(--count-ink);
+    width: 6px;
+    height: 6px;
+    border-radius: var(--r-round);
+    background: var(--pink);
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 </style>

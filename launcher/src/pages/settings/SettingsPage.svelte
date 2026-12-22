@@ -1,10 +1,14 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte'
-  import { t, tn } from '../../lib/i18n/index.svelte'
-  import { SETTINGS_LAYOUT, unplacedDefinitions, type SettingsTabId } from '../../lib/settings/layout'
+  import { t, tn, type MessageId } from '../../lib/i18n/index.svelte'
+  import { SETTINGS_LAYOUT, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../../lib/settings/layout'
+  import type { ProfileId } from '../../lib/settings/profiles'
+  import { cardName } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
+  import { recommendedProfile } from '../../lib/state/recommended'
   import {
     definitionRow,
+    matches,
     rowHint,
     rowLabel,
     searchRows,
@@ -12,31 +16,37 @@
     untestedDefinitions,
     type RowContext,
   } from '../../lib/state/settingsView'
-  import Button from '../../lib/ui/Button.svelte'
+  import { PROFILE_LABEL, shortCard } from '../../lib/state/upscalingLabel'
   import PageTitle from '../PageTitle.svelte'
-  import SettingRow from './SettingRow.svelte'
-  import SettingsNav from './SettingsNav.svelte'
-  import UntestedFold from './UntestedFold.svelte'
-  import RecommendedBlock from './RecommendedBlock.svelte'
-  import UpscalingCallout from './UpscalingCallout.svelte'
   import DlssNrSection from './DlssNrSection.svelte'
   import FrameWarpSection from './FrameWarpSection.svelte'
+  import { HelpTopic, provideHelp } from './help.svelte'
+  import HelpCard from './HelpCard.svelte'
+  import Profiles from './Profiles.svelte'
   import { provideTouch } from './saveContext'
+  import SettingRow from './SettingRow.svelte'
+  import SettingsNav from './SettingsNav.svelte'
   import { SETTINGS_TABS, TAB_LABEL } from './tabs'
+  import UntestedFold from './UntestedFold.svelte'
+  import UpscalingCallout from './UpscalingCallout.svelte'
+  import VideoMemoryCard from './VideoMemoryCard.svelte'
 
   /** The tab to open on (another page's link); the first one otherwise. */
   let { tab: opening }: { tab?: SettingsTabId } = $props()
 
   const stores = useStores()
-  const { settings, uiScale, motion } = stores
+  const { settings, hardware, uiScale, motion } = stores
 
   /** How long "Saved" stays on. */
   const SAVED_MS = 2200
 
   // svelte-ignore state_referenced_locally
-  let tab = $state<SettingsTabId>(opening ?? 'graphics')
+  let tab = $state<SettingsTabId>(opening ?? 'image')
   let query = $state('')
   let panel: HTMLDivElement | undefined = $state()
+
+  const topic = new HelpTopic()
+  provideHelp(topic)
 
   const ctx: RowContext = $derived({
     config: settings.config,
@@ -48,6 +58,7 @@
       theme: settings.theme,
       uiSize: uiScale.setting,
       minimizeWhilePlaying: stores.playWindow.on,
+      countPlays: settings.config.countPlays,
     },
   })
 
@@ -57,12 +68,14 @@
       number
     >,
   )
-  const total = $derived(Object.values(counts).reduce((sum, n) => sum + n, 0))
 
   // The definitions no row places: the others on Advanced after its rows, the untested ones in the fold.
   const unplaced = $derived(unplacedDefinitions(settings.definitions))
   const otherRows = $derived(unplaced.filter((d) => !d.advanced && !d.launchOnly).map(definitionRow))
   const untested = $derived(untestedDefinitions(settings.definitions))
+
+  /** The switch of a launcher that has nobody to tell is not there. */
+  const offered = (row: LayoutRow): boolean => row.id !== 'countPlays' || stores.liveCount
 
   const searching = $derived(query.trim() !== '')
   // What search shows: the rows of each tab that hold the query.
@@ -74,7 +87,15 @@
           (row) => searchText(rowHint(row, settings.definitions), row.hint),
           { advanced: unplaced.filter((d) => !d.launchOnly).map(definitionRow) },
         )
+          .map((section) => ({ ...section, rows: section.rows.filter(offered) }))
+          .filter((section) => section.rows.length > 0)
       : [],
+  )
+  // The two sections that are no rows of the layout are found by their names and what they say.
+  const holds = (...ids: MessageId[]): boolean => ids.some((id) => matches(query, t(id)))
+  const foundDlssNr = $derived(searching && holds('settings.upscaling.dlssNr.label', 'settings.upscaling.dlssNr.hint'))
+  const foundFrameWarp = $derived(
+    searching && holds('settings.upscaling.section.frame_warp', 'settings.upscaling.frameWarp.hint'),
   )
 
   // "Saved": a write the player's change caused has gone through without an error. A write nobody here asked for (the
@@ -119,15 +140,37 @@
     void settings.loadValues()
   })
 
-  // A new tab starts at the top.
-  $effect(() => {
-    void tab
+  // A new tab, or a search, starts at the top, with the help of its first row.
+  $effect.pre(() => {
+    void [tab, query]
+    untrack(() => topic.clear())
     if (panel) panel.scrollTop = 0
   })
 
   async function reset(): Promise<void> {
     touched = true
     await settings.resetTab(tab)
+  }
+
+  // Under the title: what was just applied, with the way back, else the profile that suits this card.
+  const profile = $derived(settings.profile(hardware.current))
+  const applied = $derived(settings.undoable === 'profile')
+  const summary = $derived.by((): string => {
+    if (applied) {
+      return profile
+        ? t('settings.summary.applied', { profile: t(PROFILE_LABEL[profile]) })
+        : t('settings.summary.own_back')
+    }
+    const advised: ProfileId | null = recommendedProfile(hardware.current)
+    const card = cardName(hardware.current)
+    return advised && card
+      ? t('settings.summary.advised', { profile: t(PROFILE_LABEL[advised]), card: shortCard(card) })
+      : t('settings.summary.choose')
+  })
+
+  function undo(): void {
+    settings.undoChange()
+    touched = true
   }
 </script>
 
@@ -136,7 +179,13 @@
     <div class="titles">
       <PageTitle text={t('settings.title')} animate={motion.animate} />
       <p class="sum">
-        {total > 0 ? tn('settings.summary.changed', total) : t('settings.summary.none')}
+        <span role="status">{summary}</span>
+        {#if applied}
+          <button type="button" class="undo" onclick={undo}>{t('settings.profile.undo')}</button>
+        {/if}
+        {#if stores.run.active}
+          <span class="later">{t('settings.summary.next_start')}</span>
+        {/if}
       </p>
     </div>
     <div class="act">
@@ -145,7 +194,6 @@
           <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.5l2.5 2.5L10 3" /></svg>{t('settings.saved')}
         </span>
       {/if}
-      <Button variant="ghost" onclick={() => void reset()}>{t('settings.reset_tab')}</Button>
       <label class="search">
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="5" /><path d="M11 11l4 4" /></svg>
         <input
@@ -157,48 +205,61 @@
       </label>
     </div>
   </div>
-  {#if error}
-    <p class="error" role="alert">{t('settings.error.save', { message: error })}</p>
-  {/if}
 
-  <SettingsNav {tab} {counts} onselect={(next) => (tab = next)} />
+  <div class="profiles">
+    <Profiles />
+  </div>
 
-  <div class="panel spanel" bind:this={panel}>
+  <div class="nav">
+    <SettingsNav
+      tab={searching ? null : tab}
+      {counts}
+      onselect={(next) => {
+        query = ''
+        tab = next
+      }}
+    />
+    {#if !searching && counts[tab] > 0}
+      <button type="button" class="reset" title={tn('settings.tab.changed', counts[tab])} onclick={() => void reset()}>
+        {t('settings.reset_tab')}
+      </button>
+    {/if}
+  </div>
+
+  <div class="panel" bind:this={panel} data-testid="settings-panel">
+    {#if error}
+      <p class="error" role="alert">{t('settings.error.save', { message: error })}</p>
+    {/if}
     {#if searching}
-      {#if sections.length === 0}
+      {#if sections.length === 0 && !foundDlssNr && !foundFrameWarp}
         <p class="empty">{t('settings.search.empty', { query: query.trim() })}</p>
-      {:else}
-        {#each sections as section (section.tab)}
-          <div class="sec">
-            <h3>{t(TAB_LABEL[section.tab])}</h3>
-            {#each section.rows as row (row.id)}
-              <SettingRow {row} {ctx} />
-            {/each}
-          </div>
-        {/each}
       {/if}
+      {#each sections as section (section.tab)}
+        <div class="sec">
+          <h3>{t(TAB_LABEL[section.tab])}</h3>
+          {#each section.rows as row (row.id)}
+            <SettingRow {row} {ctx} />
+          {/each}
+        </div>
+      {/each}
+      {#if foundDlssNr}<div class="sec"><DlssNrSection /></div>{/if}
+      {#if foundFrameWarp}<div class="sec"><FrameWarpSection /></div>{/if}
     {:else}
       {#key tab}
-        <!-- The launcher's advice for this PC, first: on the two tabs whose rows it sets. -->
-        {#if tab === 'graphics' || tab === 'upscaling'}
-          <div class="sec reco-sec">
-            <RecommendedBlock />
-          </div>
-        {/if}
         {#each SETTINGS_LAYOUT[tab] as section, i (section.id)}
           <div class="sec" class:stagger={motion.animate} style:--i={i}>
-            {#if tab === 'upscaling' && i === 0}
+            {#if tab === 'image' && i === 0}
               <UpscalingCallout />
             {/if}
             <h3>{t(section.title)}</h3>
-            {#each section.rows as row (row.id)}
+            {#each section.rows.filter(offered) as row (row.id)}
               <SettingRow {row} {ctx} />
             {/each}
-            {#if tab === 'upscaling' && section.id === 'upscaling'}
+            {#if section.id === 'quality'}
               <!-- DLSS 5 (Neural Rendering) works over DLSS upscaling: right after it, RTX cards only. -->
               <DlssNrSection />
             {/if}
-            {#if tab === 'upscaling' && section.id === 'frame_generation'}
+            {#if section.id === 'smoothness'}
               <!-- Frame Warp's DLL (Reflex 2): right after NVIDIA Reflex, RTX cards only. -->
               <FrameWarpSection />
             {/if}
@@ -220,6 +281,11 @@
       {/key}
     {/if}
   </div>
+
+  <div class="side">
+    <VideoMemoryCard />
+    <HelpCard {topic} />
+  </div>
 </section>
 
 <style>
@@ -231,9 +297,9 @@
     position: absolute;
     left: var(--page-margin);
     right: var(--page-margin);
-    top: var(--page-head-top);
+    top: var(--settings-head-top);
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     gap: 20px;
   }
   .titles {
@@ -241,14 +307,28 @@
     min-width: 0;
   }
   .sum {
-    color: var(--mute);
-    margin-top: 9px;
+    margin-top: 7px;
     font-size: var(--fs-row);
-    font-variant-numeric: tabular-nums;
+    line-height: 20px;
+    color: var(--mute);
+  }
+  .undo {
+    margin-left: 6px;
+    font-weight: var(--fw-bold);
+    color: var(--fg);
+    text-decoration: underline;
+    text-decoration-color: var(--ui-ghost-line);
+    text-underline-offset: 3px;
+  }
+  .undo:hover {
+    text-decoration-color: currentColor;
+  }
+  .later::before {
+    content: '· ';
   }
   .act {
     display: flex;
-    gap: 8px;
+    gap: 12px;
     align-items: center;
   }
   .saved {
@@ -257,7 +337,6 @@
     gap: 6px;
     font-size: var(--fs-hint);
     color: var(--ok);
-    margin-right: 4px;
   }
   .saved svg {
     width: 12px;
@@ -270,7 +349,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    width: var(--search-w);
+    width: calc(var(--search-w) + 18px);
     height: var(--search-h);
     padding: 0 12px;
     border-radius: var(--r-control);
@@ -295,53 +374,88 @@
     stroke-width: 1.8;
     flex: none;
   }
-  .error {
+  .profiles {
     position: absolute;
-    left: var(--spanel-left);
+    left: var(--page-margin);
     right: var(--page-margin);
-    top: calc(var(--page-content-top) - 26px);
+    top: var(--profiles-top);
+  }
+  .nav {
+    position: absolute;
+    left: var(--page-margin);
+    top: var(--settings-top);
+    width: var(--snav-w);
+  }
+  .reset {
+    margin: 12px 0 0 14px;
+    padding: 0;
+    text-align: left;
     font-size: var(--fs-hint);
-    color: var(--bad);
+    line-height: 1.35;
+    color: var(--mute);
+    text-decoration: underline;
+    text-decoration-color: var(--ui-ghost-line);
+    text-underline-offset: 3px;
+  }
+  .reset:hover {
+    color: var(--fg);
+  }
+  .panel,
+  .side {
+    position: absolute;
+    top: var(--settings-top);
+    bottom: var(--playbar-h);
+    overflow-y: auto;
+    scrollbar-gutter: stable;
   }
   .panel {
-    position: absolute;
-    left: var(--spanel-left);
-    right: var(--page-margin);
-    top: var(--page-content-top);
-    bottom: var(--page-content-bottom);
-    padding: var(--spanel-pad);
-    overflow: auto;
+    left: calc(var(--page-margin) + var(--snav-w) + var(--settings-gap));
+    right: calc(var(--page-margin) + var(--help-w) + var(--settings-gap));
+    padding: 6px 4px 16px 10px;
     background: var(--panel);
     backdrop-filter: var(--blur-panel);
-    border-radius: var(--r-panel);
+    border-radius: var(--r-panel) var(--r-panel) 0 0;
     box-shadow: var(--shadow-panel);
   }
-  .panel::-webkit-scrollbar {
-    width: 8px;
+  .side {
+    right: var(--page-margin);
+    width: var(--help-w);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-bottom: 14px;
+    scrollbar-gutter: auto;
   }
-  .panel::-webkit-scrollbar-thumb {
+  .side > :global(*) {
+    flex: none;
+  }
+  .panel::-webkit-scrollbar,
+  .side::-webkit-scrollbar {
+    width: 6px;
+  }
+  .panel::-webkit-scrollbar-thumb,
+  .side::-webkit-scrollbar-thumb {
     background: var(--ui-scroll-thumb);
     border-radius: var(--r-bar);
   }
+  .error {
+    margin: 8px 14px 0;
+    font-size: var(--fs-hint);
+    color: var(--bad);
+  }
   .empty {
-    padding: 24px 0;
+    padding: 24px 14px;
     color: var(--mute);
     font-size: var(--fs-row);
   }
   .panel :global(.sec) {
-    padding-top: 16px;
+    padding-top: 10px;
   }
   .panel :global(.sec h3) {
-    margin-bottom: 2px;
-    font-size: var(--fs-section);
-    font-weight: var(--fw-label);
-    font-stretch: var(--stretch-mid);
-    letter-spacing: var(--tracking-section);
-    text-transform: uppercase;
+    margin: 0 14px 4px;
+    font-size: var(--fs-hint);
+    font-weight: var(--fw-semi);
     color: var(--sub);
-  }
-  .panel :global(.sec > h3 + .row) {
-    border-top: 0;
   }
   .panel :global(.stagger) {
     animation: sec-in 380ms var(--ease-out) backwards;

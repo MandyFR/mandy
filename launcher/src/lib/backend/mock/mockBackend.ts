@@ -42,7 +42,14 @@ export function gpuFromSearch(search: string): string | null {
   return Object.hasOwn(GPU_ALIASES, alias) ? GPU_ALIASES[alias]! : raw
 }
 
+/** The window's language named by `?lang=`, for a preview; null when absent. */
+export function langFromSearch(search: string): string | null {
+  return new URLSearchParams(search).get('lang')
+}
+
 export interface MockOptions {
+  /** Replaces the scenario's saved language. */
+  lang?: string | null
   /** Replaces the scenario's `hardware.gpu` (and the prepared-for card); the prepare state stays the scenario's. */
   gpu?: string | null
 }
@@ -141,7 +148,11 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     startBenchmark: () => Promise.reject(new Error('VIrage is available in the desktop launcher.')),
     stopBenchmark: () => Promise.resolve(),
     saveBenchmarkReport: () => Promise.resolve(false),
-    bootstrap: () => Promise.resolve(scenario.bootstrap),
+    bootstrap: () => {
+      const boot = scenario.bootstrap
+      const { lang } = options
+      return Promise.resolve(lang ? { ...boot, config: { ...boot.config, language: lang } } : boot)
+    },
     startProcess: (_config, kind, diagnostic) => {
       loaded = true
       const script = scenario.statusScript.map((s) =>
@@ -186,12 +197,19 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     pcFix: (_config, id) => Promise.resolve(`Fixed ${id} (sample).`),
     loadSettings: () => Promise.resolve(settings),
     saveSettings: (_dataDir, changes) => {
-      settings = { ...settings, ...changes }
+      // As the file: a setting at its default is not in it.
+      settings = Object.fromEntries(
+        Object.entries({ ...settings, ...changes }).filter(
+          ([key, value]) => value !== 'default' || key === 'resolution',
+        ),
+      )
       return Promise.resolve(settings)
     },
     saveConfig: () => Promise.resolve(),
     checkPath: () => Promise.resolve(),
     checkUpdate: () => Promise.resolve(scenario.update),
+    teamMessage: () => Promise.resolve(scenario.message),
+    openMessageLink: () => Promise.resolve(),
     installUpdate: () => {
       updateBus.emit({ stage: 'downloading', message: 'Downloading (sample)', bytes: 1_048_576, total: 12_582_912 })
       return Promise.resolve({

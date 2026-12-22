@@ -16,6 +16,19 @@ results and the adapter reported by the runtime. Only completed, measured runs o
 selected together in the comparison. VIrage captures presentation intervals, so the launcher turns off frame
 generation during benchmarks. The history and notes are stored locally.
 
+## What the launcher says by itself
+
+- **The news of a version.** One file, `src/lib/news/releases/<version>.json`: a title, a line under it and up to six
+  lines, in the launcher's six languages. That is all there is to do: the launcher of that version shows them once after
+  an update (never after a first install), and _What's new_ in the top bar opens them again. `news.test.ts` refuses a
+  file that lacks a language or whose text does not fit. An item with `"needs": "liveCount"` shows only in a launcher
+  that counts its games. `"draft": true` marks a text that still has to be read over: take it out once it was.
+- **A message to every player**, without a release: [docs/launcher-message.md](../docs/launcher-message.md).
+- **How many people play.** While a game runs the launcher tells the team's relay its version, every ten minutes, unless
+  the player turned _Count my games_ off (SETTINGS › Launcher). `src-tauri/src/live_count.rs` has what is sent,
+  [tools/live-count](../tools/live-count/README.md) the relay. A launcher that runs from where cargo built it, the
+  preview (`pnpm dev:mock`) and the tests send nothing.
+
 ## Releases
 
 GitHub (`MandyFR/mandy`, the `GITHUB_REPO` constant of `src-tauri/src/updater.rs`) is the one source for versions and

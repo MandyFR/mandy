@@ -105,7 +105,7 @@ function showRunErrors(stores: Stores): () => void {
  * loading state:
  * the PC checks (after the settings values, which they send: texture detail decides the VRAM check on a small card),
  * the runtime packages (the top bar badge counts a missing one), the stats, frame generation tools, the game's recommendation (when shown: gameRecommendation.ts), the hardware (then the MFG default for the card) and the
- * launcher update check (network). Once both the packages and the card are known, the missing packages install
+ * launcher update check and the team's message (network). Once both the packages and the card are known, the missing packages install
  * themselves (legacy `autoInstallRuntimes`). A rejection of any of them is handled here.
  */
 export async function bootStores(stores: Stores): Promise<void> {
@@ -121,7 +121,10 @@ export async function bootStores(stores: Stores): Promise<void> {
   // While the first start's install box is up (`selfInstall.shown`), nothing is written beside this exe (the runtime
   // packages) and no update is looked for: the launcher is about to move to its own folder, which installs them.
   const installing = stores.selfInstall.shown
-  if (!installing) quiet(stores.update.check())
+  if (!installing) {
+    quiet(stores.update.check())
+    quiet(stores.message.start())
+  }
   const runtimes = stores.runtimes.refresh()
   if (!installing) {
     quiet(Promise.allSettled([runtimes, hardware]).then(() => stores.runtimes.autoInstall(stores.hardware.current)))

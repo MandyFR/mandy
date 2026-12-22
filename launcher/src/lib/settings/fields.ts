@@ -14,11 +14,17 @@ export interface PathField {
 }
 
 export const PATH_FIELDS: readonly PathField[] = [
-  { key: 'gameDir', label: 'settings.paths.gameDir.label' },
+  { key: 'gameDir', label: 'settings.paths.gameDir.label', hint: 'settings.paths.gameDir.hint' },
   { key: 'leonidaExe', label: 'settings.paths.coreDir.label', hint: 'settings.paths.coreDir.hint', ext: 'exe' },
-  { key: 'dataDir', label: 'settings.paths.dataDir.label' },
-  { key: 'cacheDir', label: 'settings.paths.cacheDir.label' },
-  { key: 'shaderReplace', label: 'settings.advanced.replDir.label', optional: true, advanced: true },
+  { key: 'dataDir', label: 'settings.paths.dataDir.label', hint: 'settings.paths.dataDir.hint' },
+  { key: 'cacheDir', label: 'settings.paths.cacheDir.label', hint: 'settings.paths.cacheDir.hint' },
+  {
+    key: 'shaderReplace',
+    label: 'settings.advanced.replDir.label',
+    hint: 'settings.advanced.replDir.hint',
+    optional: true,
+    advanced: true,
+  },
 ]
 
 export type LaunchControl = 'segmented' | 'select' | 'toggle' | 'integer' | 'dll' | 'text'
@@ -62,18 +68,35 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     control: 'segmented',
     choices: ['off', 'on'],
   },
-  { key: 'resolution', label: 'settings.graphics.resolution.label', control: 'select' },
+  {
+    key: 'resolution',
+    label: 'settings.graphics.resolution.label',
+    hint: 'settings.graphics.resolution.hint',
+    control: 'select',
+  },
   {
     key: 'useMfgUnlocker',
     label: 'settings.upscaling.useMfgUnlocker.label',
     hint: 'settings.upscaling.useMfgUnlocker.hint',
     control: 'toggle',
   },
-  { key: 'skipIntro', label: 'settings.paths.skipIntro.label', control: 'toggle' },
-  { key: 'subrenderWorkers', label: 'settings.advanced.workers.label', control: 'select', choices: WORKERS },
+  {
+    key: 'skipIntro',
+    label: 'settings.paths.skipIntro.label',
+    hint: 'settings.paths.skipIntro.hint',
+    control: 'toggle',
+  },
+  {
+    key: 'subrenderWorkers',
+    label: 'settings.advanced.workers.label',
+    hint: 'settings.advanced.workers.hint',
+    control: 'select',
+    choices: WORKERS,
+  },
   {
     key: 'dlssPreset',
     label: 'settings.upscaling.dlssPreset.label',
+    hint: 'settings.upscaling.dlssPreset.hint',
     control: 'select',
     choices: ['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'],
   },
@@ -84,17 +107,37 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     control: 'segmented',
     choices: ['default', 'auto-soft', 'auto'],
   },
-  { key: 'streamBudget', label: 'settings.advanced.streamBudget.label', control: 'integer', min: 1, unit: 'MB' },
-  { key: 'cardBudget', label: 'settings.advanced.vramBudget.label', control: 'integer', min: 1, unit: 'MB' },
+  {
+    key: 'streamBudget',
+    label: 'settings.advanced.streamBudget.label',
+    hint: 'settings.advanced.streamBudget.hint',
+    control: 'integer',
+    min: 1,
+    unit: 'MB',
+  },
+  {
+    key: 'cardBudget',
+    label: 'settings.advanced.vramBudget.label',
+    hint: 'settings.advanced.vramBudget.hint',
+    control: 'integer',
+    min: 1,
+    unit: 'MB',
+  },
   {
     key: 'dstorageCacheGb',
     label: 'settings.advanced.dsCache.label',
+    hint: 'settings.advanced.dsCache.hint',
     control: 'integer',
     min: 0,
     placeholder: '256',
     unit: 'GB',
   },
-  { key: 'mfgUnlocker', label: 'settings.advanced.mfgDll.label', control: 'dll' },
+  {
+    key: 'mfgUnlocker',
+    label: 'settings.advanced.mfgDll.label',
+    hint: 'settings.advanced.mfgDll.hint',
+    control: 'dll',
+  },
   {
     key: 'advanced',
     label: 'settings.advanced.raw.label',

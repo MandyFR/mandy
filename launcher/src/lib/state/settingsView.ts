@@ -17,7 +17,13 @@ export interface RowContext {
   definitions: readonly Definition[]
   /** The launch options the launcher starts with: a row differs from them when it is "changed". */
   defaultLaunch: LaunchOptions
-  app: { language: string; theme: ThemeId; uiSize: number | 'auto'; minimizeWhilePlaying?: boolean }
+  app: {
+    language: string
+    theme: ThemeId
+    uiSize: number | 'auto'
+    minimizeWhilePlaying?: boolean
+    countPlays?: boolean
+  }
 }
 
 export interface RowState {
@@ -46,13 +52,28 @@ function shownSetting(key: string, ctx: RowContext): string {
   return shownUnder(holdOf(key, ctx.config.launch.advanced), ctx.values[key] ?? 'default')
 }
 
+/**
+ * The choice a setting has while it is not in the file, when the layer says which (`defaultDetail`: "off", "full",
+ * "performance"); null when it is the title's own, which is not known here ("Auto").
+ */
+export function knownDefault(definition: Definition | undefined): string | null {
+  const detail = definition?.defaultDetail ?? null
+  return detail !== null && definition?.choices.includes(detail) ? detail : null
+}
+
+/** A setting's value as its control shows it: the known default instead of `default` (`knownDefault`). */
+export function shownChoice(value: string, definition: Definition | undefined): string {
+  return value === 'default' ? (knownDefault(definition) ?? value) : value
+}
+
 /** The value of a row and whether it is the default (paths, buttons and unreadable sources are never "changed"). */
 function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; isDefault: boolean } {
   const { source } = row
   switch (source.kind) {
     case 'setting': {
       const value = shownSetting(source.key, ctx)
-      return { value, isDefault: value === 'default' }
+      const known = knownDefault(ctx.definitions.find((d) => d.key === source.key))
+      return { value, isDefault: value === 'default' || value === known }
     }
     case 'launch': {
       if (source.key === 'console') {
@@ -70,6 +91,10 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
       if (source.key === 'minimizeWhilePlaying') {
         const on = ctx.app.minimizeWhilePlaying === true
         return { value: on, isDefault: !on }
+      }
+      if (source.key === 'countPlays') {
+        const on = ctx.app.countPlays !== false
+        return { value: on, isDefault: on }
       }
       return { value: uiSizeOption(ctx.app.uiSize), isDefault: ctx.app.uiSize === 'auto' }
     }
@@ -118,9 +143,10 @@ export function tabModifiedCount(tab: SettingsTabId, ctx: RowContext): number {
     }
   }
   if (tab === 'advanced') {
-    count += unplacedDefinitions([...ctx.definitions]).filter(
-      (definition) => !definition.launchOnly && shownSetting(definition.key, ctx) !== 'default',
-    ).length
+    count += unplacedDefinitions([...ctx.definitions]).filter((definition) => {
+      const value = shownSetting(definition.key, ctx)
+      return !definition.launchOnly && value !== 'default' && value !== knownDefault(definition)
+    }).length
   }
   return count
 }
@@ -128,6 +154,12 @@ export function tabModifiedCount(tab: SettingsTabId, ctx: RowContext): number {
 /** Lowercase, accents and other combining marks removed: "Détail" and "detail" compare equal. */
 export function fold(text: string): string {
   return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+}
+
+/** Whether a text holds the query (case and accents ignored); a blank one is held by none. */
+export function matches(query: string, text: string): boolean {
+  const needle = fold(query.trim())
+  return needle !== '' && fold(text).includes(needle)
 }
 
 /**
@@ -141,12 +173,10 @@ export function searchRows(
   /** Rows the layout does not hold (the definitions no row places), after the tab's own. */
   extra: Partial<Record<SettingsTabId, LayoutRow[]>> = {},
 ): { tab: SettingsTabId; rows: LayoutRow[] }[] {
-  const needle = fold(query.trim())
-  if (needle === '') return []
   const hits: { tab: SettingsTabId; rows: LayoutRow[] }[] = []
   for (const tab of TABS) {
     const rows = [...SETTINGS_LAYOUT[tab].flatMap((section) => section.rows), ...(extra[tab] ?? [])].filter(
-      (row) => fold(label(row)).includes(needle) || fold(hint(row)).includes(needle),
+      (row) => matches(query, label(row)) || matches(query, hint(row)),
     )
     if (rows.length > 0) hits.push({ tab, rows })
   }
@@ -185,14 +215,38 @@ export function searchText(shown: string, id: string | undefined): string {
   return shown === id ? '' : shown
 }
 
-/** A definition no row places, as a row: Off / On definitions are segmented, any other a select. */
+/** The words the title's own settings go up by, in order. */
+const LADDER = ['off', 'very low', 'low', 'medium', 'high', 'very high', 'ultra']
+
+/** Whether a definition's choices go one way, from the least to the most: numbers that grow, or the words of LADDER. */
+function isLadder({ choices }: Definition): boolean {
+  if (choices.length < 3 || choices.length > 13) return false
+  const words = choices.map((choice) => LADDER.indexOf(choice))
+  // "off" is the bottom of a scale of numbers too.
+  const numbers = choices.map((choice, i) =>
+    choice === 'off' && i === 0 ? -Infinity : /^[-+]?\d+(\.\d+)?[%x]?$/.test(choice) ? parseFloat(choice) : NaN,
+  )
+  const grows = (steps: number[]): boolean => steps.every((step, i) => i === 0 || step > (steps[i - 1] ?? Infinity))
+  return (words.every((at) => at >= 0) && grows(words)) || (!numbers.some(Number.isNaN) && grows(numbers))
+}
+
+/**
+ * A definition no row places, as a row: a switch for Off / On (three segments when the title's own default is not
+ * known, as neither would be true), a stepper for choices that go one way, a list for any other.
+ */
 export function definitionRow(definition: Definition): LayoutRow {
   const stem = `setting.${definition.key}`
   const switchLike = definition.choices.length > 0 && definition.choices.every((c) => c === 'off' || c === 'on')
   return {
     id: definition.key,
     source: { kind: 'setting', key: definition.key },
-    control: switchLike ? 'segmented' : 'select',
+    control: switchLike
+      ? knownDefault(definition)
+        ? 'switch'
+        : 'segmented'
+      : isLadder(definition)
+        ? 'stepper'
+        : 'select',
     label: `${stem}.label` as MessageId,
     hint: `${stem}.hint` as MessageId,
   }
@@ -294,10 +348,37 @@ export interface Choice {
   title?: string
 }
 
-/** The choices of a `setting` row: Auto (the default), then the definition's, each with its translated text. */
+/** The settings whose choices the game lists from the most to the least. */
+const FINEST_FIRST: ReadonlySet<string> = new Set(['upscaler_mode', 'texture_detail'])
+
+/**
+ * The choices of a `stepper` row, from the least to the most: "Auto" first when the default is the title's own and not
+ * known here.
+ */
+export function stepChoices(key: string, definitions: readonly Definition[], current?: string): Choice[] {
+  const choices = settingChoices(key, definitions, current)
+  if (!FINEST_FIRST.has(key)) return choices
+  const auto = choices.filter((choice) => choice.value === 'default')
+  return [...auto, ...choices.filter((choice) => choice.value !== 'default').reverse()]
+}
+
+/**
+ * Where "Auto" stands among a stepper's choices, for its first step: the title's default when its description gives it
+ * and it is one of them, else the first after "Auto".
+ */
+export function stepFromAuto(choices: readonly Choice[], definition: Definition | undefined): string | undefined {
+  const known = definitionDefault(definition)
+  const same = known === null ? undefined : choices.find(({ value }) => Number(value) === known)
+  return (same ?? choices.find(({ value }) => value !== 'default'))?.value
+}
+
+/**
+ * The choices of a `setting` row, each with its translated text: the definition's, after "Auto" when the default is the
+ * title's own (a default that is known is one of the choices: `shownChoice`).
+ */
 export function settingChoices(key: string, definitions: readonly Definition[], current?: string): Choice[] {
   const definition = definitions.find((d) => d.key === key)
-  const values = ['default', ...(definition?.choices ?? [])]
+  const values = [...(knownDefault(definition) ? [] : ['default']), ...(definition?.choices ?? [])]
   if (current !== undefined && !values.includes(current)) values.push(current)
   return values.map((value) => ({
     value,

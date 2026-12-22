@@ -78,6 +78,13 @@ const rows: Row[] = [
     args: { key: 'gameDir', path: 'x' },
   },
   { method: 'checkUpdate', run: (c) => c.checkUpdate(), command: 'check_update', args: undefined },
+  { method: 'teamMessage', run: (c) => c.teamMessage(), command: 'team_message', args: undefined },
+  {
+    method: 'openMessageLink',
+    run: (c) => c.openMessageLink('sample-link'),
+    command: 'open_message_link',
+    args: { url: 'sample-link' },
+  },
   {
     method: 'installUpdate',
     run: (c) => c.installUpdate('exe'),
@@ -226,7 +233,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(43)
+    expect(COMMAND_NAMES).toHaveLength(45)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

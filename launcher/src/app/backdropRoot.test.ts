@@ -327,5 +327,7 @@ describe('every page', () => {
       for (const page of PAGES) expect(seen[page], `blurred elements on ${page}`).toBeGreaterThan(0)
       expect(trapped).toEqual([])
     },
+    // Every rule of the app against every element of six pages: slow beside the other files.
+    20_000,
   )
 })

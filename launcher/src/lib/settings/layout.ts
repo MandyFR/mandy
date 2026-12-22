@@ -2,11 +2,11 @@ import type { Definition, LaunchOptions, Paths } from '../backend/types'
 import type { MessageId } from '../i18n/index.svelte'
 import { WORKERS } from './fields'
 
-/**
- * The tabs of the mockup's SETTINGS page, in nav order. The mockup's Keybinds tab is gone: the keys are set in the game's
- * own menu (F1), which keeps them in controls.ini.
- */
-export type SettingsTabId = 'graphics' | 'upscaling' | 'paths' | 'advanced'
+/** The tabs of the SETTINGS page, in nav order. No keys: they are set in the game's own menu (F1). */
+export type SettingsTabId = 'image' | 'display' | 'paths' | 'launcher' | 'advanced'
+
+/** The window's own settings: they apply at once. */
+export type AppKey = 'language' | 'theme' | 'uiSize' | 'minimizeWhilePlaying' | 'countPlays'
 
 /** Where a row's value lives. */
 export type FieldSource =
@@ -14,7 +14,7 @@ export type FieldSource =
   | { kind: 'path'; key: keyof Paths }
   /** A settings.rs definition key (settings.ini). */
   | { kind: 'setting'; key: string }
-  | { kind: 'app'; key: 'language' | 'theme' | 'uiSize' | 'minimizeWhilePlaying' }
+  | { kind: 'app'; key: AppKey }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
   | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' }
 
@@ -34,10 +34,11 @@ export interface LayoutOption {
 }
 
 export interface LayoutRow {
-  /** The mockup's id, unique inside the tab. */
+  /** Its id, unique inside the tab. */
   id: string
   source: FieldSource
-  control: 'segmented' | 'select' | 'switch' | 'slider' | 'number' | 'path' | 'text' | 'themes' | 'button'
+  /** A `stepper` goes one way: its choices are ordered, from the least to the most. */
+  control: 'segmented' | 'stepper' | 'select' | 'switch' | 'slider' | 'number' | 'path' | 'text' | 'themes' | 'button'
   label: MessageId
   hint?: MessageId
   /** Dimmed when any of the conditions holds. */
@@ -58,6 +59,8 @@ export interface LayoutSection {
 
 interface RowExtras {
   dimWhen?: DimCondition | readonly DimCondition[]
+  /** The text beside the control, when the setting's own ("Mode") says too little on this page. */
+  label?: MessageId
   range?: LayoutRow['range']
   options?: LayoutOption[]
 }
@@ -74,7 +77,7 @@ function row(
     id,
     source,
     control,
-    label: `${stem}.label` as MessageId,
+    label: extras.label ?? (`${stem}.label` as MessageId),
     hint: `${stem}.hint` as MessageId,
   }
   if (extras.dimWhen) {
@@ -91,7 +94,7 @@ function own(
   source: OwnSource,
   control: LayoutRow['control'],
   texts: { label: MessageId; hint?: MessageId; off?: MessageId },
-  extras: RowExtras = {},
+  extras: Omit<RowExtras, 'label'> = {},
 ): LayoutRow {
   const result: LayoutRow = { id, source, control, label: texts.label }
   if (texts.hint) result.hint = texts.hint
@@ -113,7 +116,7 @@ const opt = (value: string, label?: MessageId): LayoutOption => (label ? { value
 const launch = (key: keyof LaunchOptions): OwnSource => ({ kind: 'launch', key })
 const path = (key: keyof Paths): OwnSource => ({ kind: 'path', key })
 const setting = (key: string): Extract<FieldSource, { kind: 'setting' }> => ({ kind: 'setting', key })
-const app = (key: 'language' | 'theme' | 'uiSize' | 'minimizeWhilePlaying'): OwnSource => ({ kind: 'app', key })
+const app = (key: AppKey): OwnSource => ({ kind: 'app', key })
 const action = (key: 'nvProfile' | 'clearCache' | 'shortcuts'): OwnSource => ({ kind: 'action', key })
 
 /** Frame generation reads Off for `default` (the setting's default) and for an explicit `off`. */
@@ -123,12 +126,12 @@ const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr'] }
 const MOTION_BLUR_OFF: DimCondition = { id: 'motion_blur', is: 'off' }
 
 /**
- * The mockup's SETTINGS tabs, sections and rows (INVENTORY 3.3). The two buttons of "Driver and cache" are rows of the
- * `action` kind: they hold no value, so nothing counts them as changed.
+ * The SETTINGS tabs, sections and rows. The two buttons of "Driver and cache" are rows of the `action` kind: they hold no
+ * value, so nothing counts them as changed.
  */
 export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
-  graphics: [
-    section('display', 'settings.graphics.section.display', [
+  image: [
+    section('quality', 'settings.section.quality', [
       own(
         'console',
         launch('console'),
@@ -143,6 +146,49 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           ],
         },
       ),
+      row('upscaler', setting('upscaler'), 'segmented'),
+      row('upscaler_mode', setting('upscaler_mode'), 'stepper', {
+        label: 'settings.image.mode',
+        dimWhen: UPSCALER_OFF,
+      }),
+      row('texture_detail', setting('texture_detail'), 'stepper'),
+      row('upscaler_sharpening', setting('upscaler_sharpening'), 'stepper', { dimWhen: UPSCALER_OFF }),
+      row('dlss_rr', setting('dlss_rr'), 'switch', { dimWhen: NOT_DLSS }),
+      own(
+        'dlssPreset',
+        launch('dlssPreset'),
+        'select',
+        {
+          label: 'settings.upscaling.dlssPreset.label',
+          hint: 'settings.upscaling.dlssPreset.hint',
+          off: 'settings.upscaling.dlssPreset.off',
+        },
+        {
+          dimWhen: NOT_DLSS,
+          options: [
+            opt('default', 'settings.upscaling.dlssPreset.option.default'),
+            ...['M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'].map((letter) => opt(letter)),
+          ],
+        },
+      ),
+    ]),
+    section('smoothness', 'settings.section.smoothness', [
+      row('frame_generation', setting('frame_generation'), 'segmented'),
+      row('frame_generator', setting('frame_generator'), 'segmented', { dimWhen: FRAME_GENERATION_OFF }),
+      own('useMfgUnlocker', launch('useMfgUnlocker'), 'switch', {
+        label: 'settings.upscaling.useMfgUnlocker.label',
+        hint: 'settings.upscaling.useMfgUnlocker.hint',
+      }),
+      row('reflex', setting('reflex'), 'segmented'),
+    ]),
+    section('post_processing', 'settings.graphics.section.post_processing', [
+      row('motion_blur', setting('motion_blur'), 'segmented'),
+      row('motion_blur_limit', setting('motion_blur_limit'), 'stepper', { dimWhen: MOTION_BLUR_OFF }),
+      row('motion_blur_scale', setting('motion_blur_scale'), 'stepper', { dimWhen: MOTION_BLUR_OFF }),
+    ]),
+  ],
+  display: [
+    section('screen', 'settings.section.screen', [
       // Game default passes nothing, so the choice made in the game (F1, Alt+Enter) is kept; the other two win over it.
       own(
         'displayMode',
@@ -158,19 +204,10 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       own(
-        'hdr',
-        launch('hdr'),
-        'segmented',
-        { label: 'settings.graphics.hdr.label', hint: 'settings.graphics.hdr.hint' },
-        {
-          options: [opt('off', 'settings.graphics.hdr.option.off'), opt('on', 'settings.graphics.hdr.option.on')],
-        },
-      ),
-      own(
         'resolution',
         launch('resolution'),
         'select',
-        { label: 'settings.graphics.resolution.label' },
+        { label: 'settings.graphics.resolution.label', hint: 'settings.graphics.resolution.hint' },
         {
           options: [
             opt('default', 'settings.graphics.resolution.option.default'),
@@ -185,62 +222,58 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
-    ]),
-    section('image', 'settings.graphics.section.image', [
-      row('texture_detail', setting('texture_detail'), 'segmented'),
+      own('hdr', launch('hdr'), 'switch', {
+        label: 'settings.graphics.hdr.label',
+        hint: 'settings.graphics.hdr.hint',
+      }),
       row('gamma', setting('gamma'), 'slider', { range: { min: 0, max: 30, step: 1 } }),
-    ]),
-    section('post_processing', 'settings.graphics.section.post_processing', [
-      row('motion_blur', setting('motion_blur'), 'segmented'),
-      row('motion_blur_limit', setting('motion_blur_limit'), 'slider', {
-        dimWhen: MOTION_BLUR_OFF,
-        range: { min: 4, max: 32, step: 1 },
-      }),
-      row('motion_blur_scale', setting('motion_blur_scale'), 'slider', {
-        dimWhen: MOTION_BLUR_OFF,
-        range: { min: 0.25, max: 2, step: 0.25 },
-      }),
-    ]),
-  ],
-  upscaling: [
-    section('upscaling', 'settings.upscaling.section.upscaling', [
-      row('upscaler', setting('upscaler'), 'segmented'),
-      row('upscaler_mode', setting('upscaler_mode'), 'select', { dimWhen: UPSCALER_OFF }),
-      row('upscaler_sharpening', setting('upscaler_sharpening'), 'slider', {
-        dimWhen: UPSCALER_OFF,
-        range: { min: 0, max: 1, step: 0.1 },
-      }),
-      own(
-        'dlssPreset',
-        launch('dlssPreset'),
-        'select',
-        { label: 'settings.upscaling.dlssPreset.label', off: 'settings.upscaling.dlssPreset.off' },
-        {
-          dimWhen: NOT_DLSS,
-          options: [
-            opt('default', 'settings.upscaling.dlssPreset.option.default'),
-            ...['M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'].map((letter) => opt(letter)),
-          ],
-        },
-      ),
-    ]),
-    section('frame_generation', 'settings.upscaling.section.frame_generation', [
-      row('frame_generation', setting('frame_generation'), 'segmented'),
-      row('frame_generator', setting('frame_generator'), 'segmented', { dimWhen: FRAME_GENERATION_OFF }),
-      own('useMfgUnlocker', launch('useMfgUnlocker'), 'switch', {
-        label: 'settings.upscaling.useMfgUnlocker.label',
-        hint: 'settings.upscaling.useMfgUnlocker.hint',
-      }),
-      row('reflex', setting('reflex'), 'segmented'),
     ]),
   ],
   paths: [
-    section('language', 'settings.paths.section.language', [
+    section('folders', 'settings.paths.section.folders', [
+      own('gameDir', path('gameDir'), 'path', {
+        label: 'settings.paths.gameDir.label',
+        hint: 'settings.paths.gameDir.hint',
+      }),
+      own('coreDir', path('leonidaExe'), 'path', {
+        label: 'settings.paths.coreDir.label',
+        hint: 'settings.paths.coreDir.hint',
+      }),
+      own('dataDir', path('dataDir'), 'path', {
+        label: 'settings.paths.dataDir.label',
+        hint: 'settings.paths.dataDir.hint',
+      }),
+      own('cacheDir', path('cacheDir'), 'path', {
+        label: 'settings.paths.cacheDir.label',
+        hint: 'settings.paths.cacheDir.hint',
+      }),
+    ]),
+    // The trainer menu (F4), off by default: the game's F1 menu shows the same option, changed while the game runs.
+    section('in_game', 'settings.paths.section.in_game', [
+      own('skipIntro', launch('skipIntro'), 'switch', {
+        label: 'settings.paths.skipIntro.label',
+        hint: 'settings.paths.skipIntro.hint',
+      }),
+      row('trainer', setting('trainer'), 'switch'),
+    ]),
+    section('driver', 'settings.paths.section.driver', [
+      own('nvProfile', action('nvProfile'), 'button', {
+        label: 'settings.paths.nvProfile.label',
+        hint: 'settings.paths.nvProfile.hint',
+      }),
+      own('clearCache', action('clearCache'), 'button', {
+        label: 'settings.paths.clearCache.label',
+        hint: 'settings.paths.clearCache.hint',
+      }),
+    ]),
+  ],
+  launcher: [
+    section('appearance', 'settings.paths.section.appearance', [
       own(
         'language',
         app('language'),
         'select',
-        { label: 'settings.paths.language.label' },
+        { label: 'settings.paths.language.label', hint: 'settings.paths.language.hint' },
         {
           options: [
             opt('', 'settings.paths.language.option.auto'),
@@ -253,20 +286,11 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           ],
         },
       ),
-      own('skipIntro', launch('skipIntro'), 'switch', { label: 'settings.paths.skipIntro.label' }),
-      own('minimizeWhilePlaying', app('minimizeWhilePlaying'), 'switch', {
-        label: 'settings.paths.minimizeWhilePlaying.label',
-        hint: 'settings.paths.minimizeWhilePlaying.hint',
-      }),
-    ]),
-    // The trainer menu (F4), off by default: the game's F1 menu shows the same option, changed while the game runs.
-    section('in_game', 'settings.paths.section.in_game', [row('trainer', setting('trainer'), 'segmented')]),
-    section('appearance', 'settings.paths.section.appearance', [
       own(
         'uiSize',
         app('uiSize'),
         'segmented',
-        { label: 'settings.paths.uiSize.label' },
+        { label: 'settings.paths.uiSize.label', hint: 'settings.paths.uiSize.hint' },
         {
           options: [
             opt('auto', 'settings.paths.uiSize.option.auto'),
@@ -282,27 +306,19 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         hint: 'settings.paths.theme.hint',
       }),
     ]),
-    section('folders', 'settings.paths.section.folders', [
-      own('gameDir', path('gameDir'), 'path', { label: 'settings.paths.gameDir.label' }),
-      own('coreDir', path('leonidaExe'), 'path', {
-        label: 'settings.paths.coreDir.label',
-        hint: 'settings.paths.coreDir.hint',
+    section('behaviour', 'settings.section.behaviour', [
+      own('minimizeWhilePlaying', app('minimizeWhilePlaying'), 'switch', {
+        label: 'settings.paths.minimizeWhilePlaying.label',
+        hint: 'settings.paths.minimizeWhilePlaying.hint',
       }),
-      own('dataDir', path('dataDir'), 'path', { label: 'settings.paths.dataDir.label' }),
-      own('cacheDir', path('cacheDir'), 'path', { label: 'settings.paths.cacheDir.label' }),
       own('shortcuts', action('shortcuts'), 'button', {
         label: 'settings.paths.shortcuts.label',
         hint: 'settings.paths.shortcuts.hint',
       }),
-    ]),
-    section('driver', 'settings.paths.section.driver', [
-      own('nvProfile', action('nvProfile'), 'button', {
-        label: 'settings.paths.nvProfile.label',
-        hint: 'settings.paths.nvProfile.hint',
-      }),
-      own('clearCache', action('clearCache'), 'button', {
-        label: 'settings.paths.clearCache.label',
-        hint: 'settings.paths.clearCache.hint',
+      // Shown only by a launcher that has a relay to tell (`Bootstrap.liveCount`).
+      own('countPlays', app('countPlays'), 'switch', {
+        label: 'settings.launcher.countPlays.label',
+        hint: 'settings.launcher.countPlays.hint',
       }),
     ]),
   ],
@@ -311,8 +327,8 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       own(
         'workers',
         launch('subrenderWorkers'),
-        'select',
-        { label: 'settings.advanced.workers.label' },
+        'segmented',
+        { label: 'settings.advanced.workers.label', hint: 'settings.advanced.workers.hint' },
         { options: WORKERS.map((count) => opt(count)) },
       ),
       row('taa', setting('taa'), 'segmented'),
@@ -332,13 +348,28 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           ],
         },
       ),
-      own('streamBudget', launch('streamBudget'), 'number', { label: 'settings.advanced.streamBudget.label' }),
-      own('vramBudget', launch('cardBudget'), 'number', { label: 'settings.advanced.vramBudget.label' }),
-      own('dsCache', launch('dstorageCacheGb'), 'number', { label: 'settings.advanced.dsCache.label' }),
+      own('streamBudget', launch('streamBudget'), 'number', {
+        label: 'settings.advanced.streamBudget.label',
+        hint: 'settings.advanced.streamBudget.hint',
+      }),
+      own('vramBudget', launch('cardBudget'), 'number', {
+        label: 'settings.advanced.vramBudget.label',
+        hint: 'settings.advanced.vramBudget.hint',
+      }),
+      own('dsCache', launch('dstorageCacheGb'), 'number', {
+        label: 'settings.advanced.dsCache.label',
+        hint: 'settings.advanced.dsCache.hint',
+      }),
     ]),
     section('overrides', 'settings.advanced.section.overrides', [
-      own('mfgDll', launch('mfgUnlocker'), 'path', { label: 'settings.advanced.mfgDll.label' }),
-      own('replDir', path('shaderReplace'), 'path', { label: 'settings.advanced.replDir.label' }),
+      own('mfgDll', launch('mfgUnlocker'), 'path', {
+        label: 'settings.advanced.mfgDll.label',
+        hint: 'settings.advanced.mfgDll.hint',
+      }),
+      own('replDir', path('shaderReplace'), 'path', {
+        label: 'settings.advanced.replDir.label',
+        hint: 'settings.advanced.replDir.hint',
+      }),
     ]),
     section('launch_options', 'settings.advanced.section.launch_options', [
       own('raw', launch('advanced'), 'text', {
@@ -361,7 +392,7 @@ export function isDimmed(row: LayoutRow, read: (id: string) => string | boolean)
 
 /**
  * The settings.rs keys no row shows and the tab Advanced leaves out too: DLSS 5's switch (`neural_rendering`) has its own
- * section in Upscaling (DlssNrSection), and its strengths, style and level keep the game's defaults (changed in F1 only); the
+ * section in Image (DlssNrSection), and its strengths, style and level keep the game's defaults (changed in F1 only); the
  * picture preset is a choice of the row "Graphics preset" (`graphicsPreset`).
  */
 export const NOT_LISTED: ReadonlySet<string> = new Set([

@@ -3,6 +3,7 @@ import type { Bootstrap, Hardware, LauncherStats } from '../backend/types'
 import type { WindowControls } from '../backend/window'
 import { ConsoleStore } from './console.svelte'
 import { FgToolsStore } from './fgtools.svelte'
+import { MessageStore } from './message.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
 import { Flag, Loaded } from './loaded.svelte'
 import { ModsStore } from './mods.svelte'
@@ -37,6 +38,10 @@ export interface Stores {
   selfInstall: SelfInstallStore
   prepare: PrepareStore
   update: UpdateStore
+  /** The team's message to every player. */
+  message: MessageStore
+  /** This launcher can count its games by version: the switch is shown (`Bootstrap.liveCount`). */
+  liveCount: boolean
   fgTools: FgToolsStore
   recommend: RecommendStore
   console: ConsoleStore
@@ -137,6 +142,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     runtimesBusy: () => runtimes.busy,
     notify,
   })
+  const message = new MessageStore({ commands, settings, processActive })
   const update = new UpdateStore({ commands, events, config, processActive, runtimeBusy: () => runtimes.busy, notify })
 
   const motion = new Motion(
@@ -167,10 +173,11 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
         dialogs,
         events,
         notify,
-        // After "Later", the launcher goes on where it is: the update check and the runtime packages the start put
-        // off while the box was up (wiring.svelte.ts `bootStores`).
+        // After "Later", the launcher goes on where it is: the update check, the team's message and the runtime
+        // packages the start put off while the box was up (wiring.svelte.ts `bootStores`).
         resume: () => {
           void update.check().catch(() => {})
+          void message.start()
           void runtimes
             .refresh()
             .then(() => runtimes.autoInstall(hardware.current))
@@ -181,6 +188,8 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     ),
     prepare,
     update,
+    message,
+    liveCount: boot.liveCount === true,
     fgTools: new FgToolsStore({ commands, config }),
     recommend,
     console: new ConsoleStore(),
@@ -208,6 +217,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     dispose() {
       motion.destroy()
       session.destroy()
+      message.destroy()
       notices.destroy()
     },
   }

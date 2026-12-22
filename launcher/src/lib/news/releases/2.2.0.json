@@ -1,0 +1,192 @@
+{
+  "version": "2.2.0",
+  "draft": true,
+  "texts": {
+    "en": {
+      "title": "Play with your friends",
+      "lead": "Start a game in F1, send the code, and you are all in the same city.",
+      "items": [
+        {
+          "name": "Online (beta)",
+          "text": "Up to 8 players. Nothing is encrypted and the others see your IP address: only play with people you know"
+        },
+        {
+          "name": "F1 menu",
+          "text": "Six clear tabs, and what limits your frame rate"
+        },
+        {
+          "name": "F4 menu",
+          "text": "An autopilot and a speedometer"
+        },
+        {
+          "name": "Picture",
+          "text": "Shadows, lighting and roads as before 2.1.0, and less flicker on hair"
+        },
+        {
+          "name": "First start",
+          "text": "Shaders are prepared again, once. Let it finish: the next starts are fast"
+        },
+        {
+          "name": "Player count",
+          "text": "Mandy counts how many people play each version. No name, nothing about your PC: turn it off in Settings › Launcher",
+          "needs": "liveCount"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Joue avec tes potes",
+      "lead": "Crée une partie dans F1, envoie le code, et vous êtes dans la même ville.",
+      "items": [
+        {
+          "name": "En ligne (bêta)",
+          "text": "Jusqu’à 8 joueurs. Rien n’est chiffré et les autres voient ton adresse IP : ne joue qu’avec des gens que tu connais"
+        },
+        {
+          "name": "Menu F1",
+          "text": "Six onglets clairs, et ce qui limite tes images par seconde"
+        },
+        {
+          "name": "Menu F4",
+          "text": "Un autopilote et un compteur de vitesse"
+        },
+        {
+          "name": "Image",
+          "text": "Ombres, éclairage et routes comme avant la 2.1.0, et des cheveux qui scintillent moins"
+        },
+        {
+          "name": "Premier démarrage",
+          "text": "Les shaders sont préparés à nouveau, une fois. Laisse finir : les suivants sont rapides"
+        },
+        {
+          "name": "Compteur de joueurs",
+          "text": "Mandy compte combien de gens jouent à chaque version. Aucun nom, aucune info sur ton PC : ça se coupe dans Réglages › Launcher",
+          "needs": "liveCount"
+        }
+      ]
+    },
+    "de": {
+      "title": "Mit Freunden spielen",
+      "lead": "Partie in F1 starten, Code schicken, und alle sind in derselben Stadt.",
+      "items": [
+        {
+          "name": "Online (Beta)",
+          "text": "Bis zu 8 Spieler. Nichts ist verschlüsselt und die anderen sehen Ihre IP-Adresse: nur mit Leuten spielen, die man kennt"
+        },
+        {
+          "name": "F1-Menü",
+          "text": "Sechs klare Reiter, und was die Bildrate begrenzt"
+        },
+        {
+          "name": "F4-Menü",
+          "text": "Ein Autopilot und ein Tachometer"
+        },
+        {
+          "name": "Bild",
+          "text": "Schatten, Licht und Straßen wie vor 2.1.0, und weniger Flimmern bei Haaren"
+        },
+        {
+          "name": "Erster Start",
+          "text": "Die Shader werden einmal neu vorbereitet. Einmal durchlaufen lassen: Danach startet es schnell"
+        },
+        {
+          "name": "Spielerzähler",
+          "text": "Mandy zählt, wie viele Leute welche Version spielen. Kein Name, nichts über den PC: abschaltbar unter Einstellungen › Launcher",
+          "needs": "liveCount"
+        }
+      ]
+    },
+    "es": {
+      "title": "Juega con tus amigos",
+      "lead": "Crea una partida en F1, envía el código y estaréis en la misma ciudad.",
+      "items": [
+        {
+          "name": "En línea (beta)",
+          "text": "Hasta 8 jugadores. Nada va cifrado y los demás ven tu dirección IP: juega solo con gente que conozcas"
+        },
+        {
+          "name": "Menú F1",
+          "text": "Seis pestañas claras, y lo que limita tus imágenes por segundo"
+        },
+        {
+          "name": "Menú F4",
+          "text": "Un piloto automático y un velocímetro"
+        },
+        {
+          "name": "Imagen",
+          "text": "Sombras, luz y carreteras como antes de la 2.1.0, y menos parpadeo en el pelo"
+        },
+        {
+          "name": "Primer inicio",
+          "text": "Los shaders se preparan de nuevo, una vez. Déjalo terminar: los siguientes son rápidos"
+        },
+        {
+          "name": "Contador de jugadores",
+          "text": "Mandy cuenta cuánta gente juega a cada versión. Sin nombre ni datos de tu PC: se apaga en Ajustes › Launcher",
+          "needs": "liveCount"
+        }
+      ]
+    },
+    "pt": {
+      "title": "Jogue com seus amigos",
+      "lead": "Crie uma partida no F1, envie o código e vocês estarão na mesma cidade.",
+      "items": [
+        {
+          "name": "Online (beta)",
+          "text": "Até 8 jogadores. Nada é criptografado e os outros veem seu endereço IP: jogue só com quem você conhece"
+        },
+        {
+          "name": "Menu F1",
+          "text": "Seis abas claras, e o que limita seus quadros por segundo"
+        },
+        {
+          "name": "Menu F4",
+          "text": "Um piloto automático e um velocímetro"
+        },
+        {
+          "name": "Imagem",
+          "text": "Sombras, luz e ruas como antes da 2.1.0, e menos cintilação nos cabelos"
+        },
+        {
+          "name": "Primeiro início",
+          "text": "Os shaders são preparados de novo, uma vez. Deixe terminar: os próximos são rápidos"
+        },
+        {
+          "name": "Contagem de jogadores",
+          "text": "O Mandy conta quantas pessoas jogam cada versão. Sem nome nem dados do seu PC: desligue em Configurações › Launcher",
+          "needs": "liveCount"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Играйте с друзьями",
+      "lead": "Создайте игру в F1, отправьте код, и вы окажетесь в одном городе.",
+      "items": [
+        {
+          "name": "По сети (бета)",
+          "text": "До 8 игроков. Ничего не шифруется, и другие видят ваш IP-адрес: играйте только с теми, кого знаете"
+        },
+        {
+          "name": "Меню F1",
+          "text": "Шесть понятных вкладок и то, что ограничивает FPS"
+        },
+        {
+          "name": "Меню F4",
+          "text": "Автопилот и спидометр"
+        },
+        {
+          "name": "Картинка",
+          "text": "Тени, свет и дороги как до 2.1.0, а волосы мерцают меньше"
+        },
+        {
+          "name": "Первый запуск",
+          "text": "Шейдеры готовятся заново, один раз. Дождитесь конца: дальше запуск быстрый"
+        },
+        {
+          "name": "Счётчик игроков",
+          "text": "Mandy считает, сколько людей играет в каждую версию. Без имени и данных о ПК: выключается в Настройки › Лаунчер",
+          "needs": "liveCount"
+        }
+      ]
+    }
+  }
+}

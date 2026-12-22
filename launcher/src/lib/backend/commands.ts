@@ -19,6 +19,7 @@ import type {
   SelfInstallTarget,
   SavedLogs,
   SetupCheck,
+  TeamMessage,
   UpdateInfo,
   Values,
 } from './types'
@@ -67,6 +68,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'remove_mod',
   'open_mod_page',
   'check_update',
+  'team_message',
+  'open_message_link',
   'install_update',
   'open_logs',
   'open_link',
@@ -99,6 +102,10 @@ export interface Commands {
   saveConfig(config: Config): Promise<void>
   checkPath(key: string, path: string): Promise<void>
   checkUpdate(): Promise<UpdateInfo>
+  /** The team's message to show now, or null: none, not for this version, or a file that is not as it should be. */
+  teamMessage(): Promise<TeamMessage | null>
+  /** Opens a message's page: only Mandy's Discord and GitHub, checked again by the backend. */
+  openMessageLink(url: string): Promise<void>
   installUpdate(leonidaExe: string): Promise<UpdateInfo>
   checkGameFiles(config: Config): Promise<GameFilesCheck>
   cancelGameFilesCheck(): Promise<void>
@@ -173,6 +180,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     saveConfig: (config) => call('save_config', { config }),
     checkPath: (key, path) => call('check_path', { key, path }),
     checkUpdate: () => call('check_update'),
+    teamMessage: () => call('team_message'),
+    openMessageLink: (url) => call('open_message_link', { url }),
     installUpdate: (leonidaExe) => call('install_update', { leonidaExe }),
     checkGameFiles: (config) => call('check_game_files', { config }),
     cancelGameFilesCheck: () => call('cancel_game_files_check'),

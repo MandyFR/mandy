@@ -36,7 +36,7 @@ const def = (key: string, choices: string[] = [], advanced = false, more: Partia
 const QUALITY = ['low', 'medium', 'high', 'ultra']
 const definitions: Definition[] = [
   def('frame_rate', ['30', '40', '60']),
-  def('texture_detail', ['full', '1 level down', '2 levels down']),
+  def('texture_detail', ['full', '1 level down', '2 levels down'], false, { defaultDetail: 'full' }),
   def(
     'gamma',
     Array.from({ length: 31 }, (_, i) => String(i)),
@@ -44,16 +44,18 @@ const definitions: Definition[] = [
     { description: 'The picture’s gamma, 2.4 at the title’s default of 15 (gamma x 0.0533 + 1.6).' },
   ),
   def('motion_blur', ['off', 'on']),
-  def('motion_blur_limit', ['4', '8', '12', '16', '24', '32']),
+  def('motion_blur_limit', ['4', '8', '12', '16', '24', '32'], false, { description: 'The title’s default is 16.' }),
   def('motion_blur_scale', ['0.25', '0.5', '0.75', '1', '1.5', '2']),
   def('upscaler', ['off', 'dlss', 'fsr', 'dittosr']),
-  def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance']),
+  def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], false, {
+    defaultDetail: 'performance',
+  }),
   def('upscaler_sharpening', ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1'], false, {
     defaultDetail: 'off',
   }),
-  def('frame_generation', ['off', '2x', '3x', '4x']),
+  def('frame_generation', ['off', '2x', '3x', '4x'], false, { defaultDetail: 'off' }),
   def('frame_generator', ['dlss', 'fsr', 'mvfg', 'ditto']),
-  def('reflex', ['off', 'on', 'boost']),
+  def('reflex', ['off', 'on', 'boost'], false, { defaultDetail: 'on' }),
   def('taa', ['0', '1', '2']),
   def('sync_interval', ['1', '2', '3', '4']),
   def('scaling_mode', ['1/1', '2/3']),
@@ -133,41 +135,40 @@ describe('the tabs', () => {
     expect([...heading.querySelectorAll('.w > span')].map((w) => w.textContent)).toEqual(['Settings'])
   })
 
-  test('are four, each with the number of its values changed from default; no Keybinds (keys are set in the game)', async () => {
-    await open({ values: { upscaler: 'dlss', frame_generation: '2x', frame_rate: '60', first_person: 'on' } })
-    const names = within(nav())
-      .getAllByRole('button')
-      .map((b) => b.textContent?.replace(/\d+$/, '').trim())
-    expect(names).toEqual(['Graphics', 'Upscaling & FG', 'Game & Paths', 'Advanced'])
-    // The short label fits one line beside the count; the whole title is the tooltip.
-    expect(within(nav()).getByRole('button', { name: /^Upscaling/ })).toHaveAttribute('title', 'Upscaling & Frame Gen')
-    const count = (name: RegExp) =>
-      within(within(nav()).getByRole('button', { name })).queryByText(/^\d+$/)?.textContent ?? null
-    expect(count(/^Graphics/)).toBe('1')
-    expect(count(/^Upscaling/)).toBe('2')
-    expect(count(/^Game/)).toBeNull()
-    expect(count(/^Advanced/)).toBe('1')
-    expect(within(nav()).getByRole('button', { name: /^Graphics/ })).toHaveAttribute('aria-current', 'page')
+  test('are five, a dot on those with values changed from default; no controls (keys are set in the game)', async () => {
+    await open({ values: { upscaler: 'dlss', frame_generation: '2x', first_person: 'on' } })
+    const buttons = within(nav()).getAllByRole('button')
+    expect(buttons.slice(0, 5).map((b) => b.querySelector('.l')?.textContent)).toEqual([
+      'Image',
+      'Display',
+      'Game & Paths',
+      'Launcher',
+      'Advanced',
+    ])
+    // The number is said to a screen reader, and on hover.
+    const image = within(nav()).getByRole('button', { name: /^Image/ })
+    expect(image).toHaveAccessibleName(/2 changed from default$/)
+    expect(image).toHaveAttribute('title', '2 changed from default')
+    expect(image).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByTestId('changed-advanced')).toBeInTheDocument()
+    for (const id of ['display', 'paths', 'launcher']) {
+      expect(screen.queryByTestId(`changed-${id}`)).not.toBeInTheDocument()
+    }
   })
 
-  test('the summary counts every change, or says only that it applies at the next start', async () => {
-    await open({ values: { upscaler: 'dlss', frame_generation: '2x', frame_rate: '60' } })
-    expect(screen.getByText('3 changed from default · applies at next start')).toBeInTheDocument()
-    stores.settings.setValue('frame_rate', 'default')
-    stores.settings.setValue('upscaler', 'default')
-    stores.settings.setValue('frame_generation', 'default')
-    expect(await screen.findByText('Applies at next start')).toBeInTheDocument()
-    stores.settings.setValue('frame_rate', '30')
-    expect(await screen.findByText('1 changed from default · applies at next start')).toBeInTheDocument()
+  test('a value put at the default the game has anyway is not a change', async () => {
+    await open({ values: { frame_generation: 'off', reflex: 'on', texture_detail: 'full' } })
+    expect(screen.queryByTestId('changed-image')).not.toBeInTheDocument()
+    expect(within(rowOf('Frame generation')).getByRole('radio', { name: 'Off' })).toBeChecked()
   })
 
   test('a tab shows its own sections; the others are gone', async () => {
     await open()
-    expect(screen.getByRole('heading', { name: 'Display' })).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Language' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Smoothness' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Folders' })).not.toBeInTheDocument()
     await goTab(/^Game/)
-    expect(screen.getByRole('heading', { name: 'Language' })).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Display' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Folders' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Smoothness' })).not.toBeInTheDocument()
     expect(within(nav()).getByRole('button', { name: /^Game/ })).toHaveAttribute('aria-current', 'page')
   })
 })
@@ -198,6 +199,7 @@ describe('a change goes to the store of its source', () => {
     await user.click(row().getByRole('radio', { name: 'PS5 Pro' }))
     expect(row().getByRole('radio', { name: 'PS5 Pro' })).toBeChecked()
     expect(rowOf('Graphics preset')).toHaveTextContent('PS5 Pro also sets DLSS Quality and 2× frame generation.')
+    expect(screen.getByTestId('help-card')).toHaveTextContent('PS5 Pro also sets DLSS Quality')
     expect(rowOf('Graphics preset')).not.toHaveTextContent('less than 12 GB')
     expect(stores.settings.config.launch.console).toBe('series-x')
     expect(stores.settings.values).toEqual({
@@ -234,30 +236,30 @@ describe('a change goes to the store of its source', () => {
     })
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: /Untested/ }))
-    const box = within(rowOf('Global illumination quality')).getByRole('combobox')
+    const slider = within(rowOf('Global illumination quality')).getByRole('slider')
     // Saved above the limit by an earlier version: it shows as what the game runs.
-    expect(box).toHaveTextContent('High')
-    await user.click(box)
-    const options = screen.getAllByRole('option')
-    expect(options.map((o) => o.textContent?.trim())).toEqual(['Auto', 'Low', 'Medium', 'High'])
-    expect(options.some((o) => o.hasAttribute('aria-disabled'))).toBe(false)
+    expect(slider).toHaveAttribute('aria-valuetext', 'High')
+    // Auto, Low, Medium and High: Ultra is no step of it.
+    expect(slider).toHaveAttribute('aria-valuemax', '3')
+    slider.focus()
+    await user.keyboard('{ArrowRight}')
+    expect(slider).toHaveAttribute('aria-valuetext', 'High')
   })
 
   test('launch: a select (resolution, through the top-layer list) and the worker count as a number', async () => {
-    await open()
+    await open({ tab: /^Display/ })
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
     const user = userEvent.setup()
     await user.click(within(rowOf('Resolution')).getByRole('combobox'))
     await user.click(screen.getByRole('option', { name: '2560 × 1440' }))
     expect(setLaunch).toHaveBeenLastCalledWith('resolution', '2560x1440')
     await goTab(/^Advanced/)
-    await user.click(within(rowOf('Subrender workers')).getByRole('combobox'))
-    await user.click(screen.getByRole('option', { name: '7' }))
+    await user.click(within(rowOf('Subrender workers')).getByRole('radio', { name: '7' }))
     expect(setLaunch).toHaveBeenLastCalledWith('subrenderWorkers', 7)
   })
 
   test('setting: a segmented control writes the definition value, Auto writes default', async () => {
-    await open({ values: { frame_rate: '60' } })
+    await open({ tab: /^Display/, values: { frame_rate: '60' } })
     const setValue = vi.spyOn(stores.settings, 'setValue')
     const user = userEvent.setup()
     const group = within(rowOf('Frame-rate cap'))
@@ -268,37 +270,69 @@ describe('a change goes to the store of its source', () => {
     expect(setValue).toHaveBeenLastCalledWith('frame_rate', 'default')
   })
 
-  test('setting: a slider writes on release, the step it snapped to, and its readout follows the setting', async () => {
-    await open({ values: { motion_blur_scale: '1.5' } })
+  test('setting: a slider writes on release, not while it moves', async () => {
+    await open({ tab: /^Display/, values: { gamma: '20' } })
     const setValue = vi.spyOn(stores.settings, 'setValue')
-    const strength = within(rowOf('Motion blur strength'))
-    expect(strength.getByRole('slider')).toHaveValue('1.5')
-    expect(strength.getByText('1.50×')).toBeInTheDocument()
-    fireEvent.input(strength.getByRole('slider'), { target: { value: '1.25' } })
+    const slider = within(rowOf('Gamma')).getByRole('slider')
+    expect(slider).toHaveValue('20')
+    fireEvent.input(slider, { target: { value: '22' } })
     expect(setValue).not.toHaveBeenCalled()
-    fireEvent.change(strength.getByRole('slider'), { target: { value: '1.25' } })
-    expect(setValue.mock.calls).toEqual([['motion_blur_scale', '1']])
-    fireEvent.change(strength.getByRole('slider'), { target: { value: '1' } })
-    expect(setValue).toHaveBeenLastCalledWith('motion_blur_scale', '1')
+    fireEvent.change(slider, { target: { value: '22' } })
+    expect(setValue.mock.calls).toEqual([['gamma', '22']])
   })
 
-  test('sharpening: an absent key reads off and writes nothing; a step to 0.2 writes 0.2 (never default)', async () => {
-    await open({ tab: /^Upscaling/ })
+  test('steps: the arrows of the keyboard and of the pointer; the known default is one of them', async () => {
+    await open()
     const setValue = vi.spyOn(stores.settings, 'setValue')
-    const sharpening = within(rowOf('Sharpening'))
-    expect(sharpening.getByRole('slider')).toHaveValue('0')
-    expect(sharpening.getByText('Off')).toBeInTheDocument()
-    expect(setValue).not.toHaveBeenCalled()
-    fireEvent.change(sharpening.getByRole('slider'), { target: { value: '0.2' } })
-    expect(setValue.mock.calls).toEqual([['upscaler_sharpening', '0.2']])
-    await waitFor(() => expect(sharpening.getByText('0.2')).toBeInTheDocument())
+    const user = userEvent.setup()
+    const slider = within(rowOf('Sharpening')).getByRole('slider', { name: 'Sharpening' })
+    expect(slider).toHaveAttribute('aria-valuetext', 'Off')
+    expect(rowOf('Sharpening')).not.toHaveAttribute('data-changed')
+    slider.focus()
+    await user.keyboard('{ArrowRight}{ArrowRight}')
+    expect(setValue.mock.calls).toEqual([
+      ['upscaler_sharpening', '0.1'],
+      ['upscaler_sharpening', '0.2'],
+    ])
     expect(rowOf('Sharpening')).toHaveAttribute('data-changed', 'true')
-    fireEvent.change(sharpening.getByRole('slider'), { target: { value: '0' } })
+    await user.click(rowOf('Sharpening').querySelectorAll('button.go')[0]!)
+    expect(setValue).toHaveBeenLastCalledWith('upscaler_sharpening', '0.1')
+    expect(slider).toHaveFocus()
+    await user.keyboard('{Home}')
+    // The choice itself, never "default": only a reset takes the line out of the file.
     expect(setValue).toHaveBeenLastCalledWith('upscaler_sharpening', 'off')
+    expect(rowOf('Sharpening')).not.toHaveAttribute('data-changed')
+  })
+
+  test('steps: the upscaler’s mode goes from the fastest to the sharpest, under the upscaler’s name', async () => {
+    await open({ values: { upscaler: 'dlss' } })
+    const user = userEvent.setup()
+    const slider = within(rowOf('Upscaling mode')).getByRole('slider')
+    expect(slider).toHaveAttribute('aria-valuetext', 'DLSS Performance')
+    slider.focus()
+    await user.keyboard('{ArrowRight}')
+    expect(stores.settings.values.upscaler_mode).toBe('balanced')
+    await user.keyboard('{End}')
+    expect(stores.settings.values.upscaler_mode).toBe('native')
+    expect(slider).toHaveAttribute('aria-valuetext', 'DLAA')
+    await user.keyboard('{Home}')
+    expect(stores.settings.values.upscaler_mode).toBe('ultra performance')
+    await user.click(within(rowOf('Upscaler')).getByRole('radio', { name: 'FSR' }))
+    expect(slider).toHaveAttribute('aria-valuetext', 'FSR Ultra performance')
+  })
+
+  test('steps: from "Auto" the first one goes to what the game does by itself', async () => {
+    await open()
+    const user = userEvent.setup()
+    const slider = within(rowOf('Motion blur limit')).getByRole('slider')
+    expect(slider).toHaveAttribute('aria-valuetext', 'Auto')
+    slider.focus()
+    await user.keyboard('{ArrowRight}')
+    expect(stores.settings.values.motion_blur_limit).toBe('16')
   })
 
   test('gamma: an absent key sits at the title’s 15 (2.40); 0 can be chosen (1.60); the readouts are the title’s formula', async () => {
-    await open()
+    await open({ tab: /^Display/ })
     const setValue = vi.spyOn(stores.settings, 'setValue')
     const gamma = within(rowOf('Gamma'))
     expect(gamma.getByRole('slider')).toHaveValue('15')
@@ -397,7 +431,7 @@ describe('a change goes to the store of its source', () => {
   })
 
   test('app: the language goes to setLanguage, the theme to setTheme and data-theme, the size to localStorage', async () => {
-    await open({ tab: /^Game/ })
+    await open({ tab: /^Launcher/ })
     const setLanguage = vi.spyOn(stores.settings, 'setLanguage')
     const user = userEvent.setup()
     await user.click(within(rowOf('Language')).getByRole('combobox'))
@@ -427,7 +461,7 @@ describe('Interface size and the window', () => {
 
   test('a size the window cannot give says what it is limited to, and the hint goes when the window grows', async () => {
     size(1040, 700)
-    await open({ tab: /^Game/ })
+    await open({ tab: /^Launcher/ })
     const user = userEvent.setup()
     await user.click(within(rowOf('Interface size')).getByRole('radio', { name: '115%' }))
     expect(rowOf('Interface size')).toHaveTextContent('Limited to 100% by the window size')
@@ -443,7 +477,7 @@ describe('Interface size and the window', () => {
 
   test('a size the window gives in full, and Auto, have no such hint', async () => {
     size(1040, 700)
-    await open({ tab: /^Game/ })
+    await open({ tab: /^Launcher/ })
     const user = userEvent.setup()
     await user.click(within(rowOf('Interface size')).getByRole('radio', { name: '90%' }))
     expect(rowOf('Interface size')).not.toHaveTextContent('Limited to')
@@ -629,7 +663,7 @@ describe('a row that depends on another', () => {
   })
 
   test('a changed row carries its marker', async () => {
-    await open({ values: { frame_rate: '60' } })
+    await open({ tab: /^Display/, values: { frame_rate: '60' } })
     expect(rowOf('Frame-rate cap')).toHaveAttribute('data-changed', 'true')
     expect(rowOf('Gamma')).not.toHaveAttribute('data-changed')
   })
@@ -637,39 +671,43 @@ describe('a row that depends on another', () => {
 
 describe('Saved and errors', () => {
   test('the Saved mark shows after a change that was written, not before', async () => {
-    await open()
+    await open({ tab: /^Display/ })
     expect(screen.queryByText('Saved')).not.toBeInTheDocument()
-    await userEvent.setup().click(within(rowOf('HDR')).getByRole('radio', { name: 'On' }))
+    await userEvent.setup().click(within(rowOf('HDR')).getByRole('switch'))
     expect(await screen.findByText('Saved')).toBeInTheDocument()
   })
 
   test('a failed write shows its message and no Saved', async () => {
     await open({
+      tab: /^Display/,
       commands: {
         saveConfig: async () => {
           throw new Error('Disk full')
         },
       },
     })
-    await userEvent.setup().click(within(rowOf('HDR')).getByRole('radio', { name: 'On' }))
+    await userEvent.setup().click(within(rowOf('HDR')).getByRole('switch'))
     expect(await screen.findByRole('alert')).toHaveTextContent('Not saved: Disk full')
     expect(screen.queryByText('Saved')).not.toBeInTheDocument()
   })
 })
 
 describe('Reset tab', () => {
-  test('on Graphics resets that tab through the settings store', async () => {
-    await open({ values: { frame_rate: '60' } })
+  const button = () => screen.queryByRole('button', { name: 'Reset tab' })
+
+  test('resets the tab through the settings store, and is there only when it has something to reset', async () => {
+    await open({ tab: /^Display/, values: { frame_rate: '60' } })
     const resetTab = vi.spyOn(stores.settings, 'resetTab')
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Reset tab' }))
-    expect(resetTab).toHaveBeenCalledWith('graphics')
+    await userEvent.setup().click(button()!)
+    expect(resetTab).toHaveBeenCalledWith('display')
     await waitFor(() => expect(rowOf('Frame-rate cap')).not.toHaveAttribute('data-changed'))
+    expect(button()).not.toBeInTheDocument()
   })
 })
 
 describe('names a screen reader can tell apart', () => {
   test('the theme swatches are a group named after the row', async () => {
-    await open({ tab: /^Game/ })
+    await open({ tab: /^Launcher/ })
     expect(within(rowOf('Theme')).getByRole('group', { name: 'Theme' })).toBeInTheDocument()
   })
 
@@ -705,47 +743,41 @@ describe('the NVIDIA driver profile on other cards', () => {
     )
   })
 
-  test('an AMD card gets a greyed button and the reason instead of the hint', async () => {
+  test('an AMD card gets a greyed button and the reason, seen without asking', async () => {
     await open({ tab: /^Game/, gpu: 'AMD Radeon RX 7900 XTX' })
     const profile = rowOf('NVIDIA driver profile')
     await waitFor(() => expect(within(profile).getByRole('button', { name: /^Apply/ })).toBeDisabled())
-    expect(profile).toHaveTextContent('Only for NVIDIA graphics cards')
-    expect(profile).not.toHaveTextContent('Shader cache size and threading')
+    expect(within(profile).getByText('Only for NVIDIA graphics cards')).toBeInTheDocument()
   })
 })
 
 describe('Display mode and HDR', () => {
   const lastSaved = () => (handle.calls.saveConfig ?? []).at(-1)?.[0] as Config | undefined
 
-  test('sit in Graphics › Display at Game default, unchanged, with their hints', async () => {
-    await open()
-    for (const [label, value] of [
-      ['Display mode', 'Game default'],
-      ['HDR', 'Off'],
-    ] as const) {
-      const row = rowOf(label)
-      expect(within(row).getByRole('radio', { name: value })).toBeChecked()
-      expect(row).not.toHaveAttribute('data-changed')
-    }
+  test('sit on Display at Game default, unchanged, with their help', async () => {
+    await open({ tab: /^Display/ })
+    expect(within(rowOf('Display mode')).getByRole('radio', { name: 'Game default' })).toBeChecked()
+    expect(within(rowOf('HDR')).getByRole('switch')).not.toBeChecked()
+    for (const label of ['Display mode', 'HDR']) expect(rowOf(label)).not.toHaveAttribute('data-changed')
+    // The first row is the topic of the help card.
     expect(
-      within(rowOf('Display mode')).getByText(
+      within(screen.getByTestId('help-card')).getByText(
         '“Game default” keeps the choice you make in the game (F1 or Alt+Enter). “Borderless” or “Windowed” here always wins over it. Applies at the next start.',
       ),
     ).toBeInTheDocument()
-    expect(within(rowOf('HDR')).getByRole('radio', { name: 'On' })).not.toBeChecked()
   })
 
   test('a choice is written to the launch options of config.json: Windowed and On, then Borderless, and HDR back to Off is no longer marked', async () => {
-    await open()
+    await open({ tab: /^Display/ })
     const user = userEvent.setup()
     await user.click(within(rowOf('Display mode')).getByRole('radio', { name: 'Windowed' }))
-    await user.click(within(rowOf('HDR')).getByRole('radio', { name: 'On' }))
+    await user.click(within(rowOf('HDR')).getByRole('switch'))
     await stores.settings.flush()
     expect(lastSaved()?.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
     expect(rowOf('Display mode')).toHaveAttribute('data-changed', 'true')
     expect(rowOf('HDR')).toHaveAttribute('data-changed', 'true')
     await user.click(within(rowOf('Display mode')).getByRole('radio', { name: 'Borderless' }))
-    await user.click(within(rowOf('HDR')).getByRole('radio', { name: 'Off' }))
+    await user.click(within(rowOf('HDR')).getByRole('switch'))
     await stores.settings.flush()
     expect(lastSaved()?.launch).toMatchObject({ displayMode: 'borderless', hdr: 'off' })
     expect(rowOf('HDR')).not.toHaveAttribute('data-changed')
@@ -754,7 +786,7 @@ describe('Display mode and HDR', () => {
 
 describe('the MFG Unlocker row', () => {
   test('turning it on selects DLSS frame generation (2x when it was off); it is usable with frame generation off', async () => {
-    await open({ tab: /^Upscaling/, values: { frame_generation: 'off', frame_generator: 'fsr' } })
+    await open({ tab: /^Image/, values: { frame_generation: 'off', frame_generator: 'fsr' } })
     const toggle = within(rowOf('MFG Unlocker')).getByRole('switch')
     expect(toggle).not.toBeChecked()
     const setValue = vi.spyOn(stores.settings, 'setValue')
@@ -769,7 +801,7 @@ describe('the MFG Unlocker row', () => {
   })
 
   test('turning it off turns DLSS frame generation off', async () => {
-    await open({ tab: /^Upscaling/, values: { frame_generation: '3x', frame_generator: 'dlss' } })
+    await open({ tab: /^Image/, values: { frame_generation: '3x', frame_generator: 'dlss' } })
     stores.settings.setLaunch('useMfgUnlocker', true)
     const setValue = vi.spyOn(stores.settings, 'setValue')
     await userEvent.setup().click(within(rowOf('MFG Unlocker')).getByRole('switch'))
@@ -779,7 +811,7 @@ describe('the MFG Unlocker row', () => {
   })
 
   test('turning it off leaves FSR frame generation alone', async () => {
-    await open({ tab: /^Upscaling/, values: { frame_generation: '3x', frame_generator: 'fsr' } })
+    await open({ tab: /^Image/, values: { frame_generation: '3x', frame_generator: 'fsr' } })
     stores.settings.setLaunch('useMfgUnlocker', true)
     const setValue = vi.spyOn(stores.settings, 'setValue')
     await userEvent.setup().click(within(rowOf('MFG Unlocker')).getByRole('switch'))
@@ -790,7 +822,7 @@ describe('the MFG Unlocker row', () => {
 
 describe('the frame generation stack', () => {
   test('the Upscaler and Generator rows offer every choice settings.rs defines: DittoSR, MVFG and Auto stay', async () => {
-    await open({ tab: /^Upscaling/, values: { frame_generation: '2x' } })
+    await open({ tab: /^Image/, values: { frame_generation: '2x' } })
     const choices = (label: string) =>
       within(rowOf(label))
         .getAllByRole('radio')
@@ -802,129 +834,282 @@ describe('the frame generation stack', () => {
   })
 })
 
-describe('the recommended block', () => {
-  const block = () => screen.getByTestId('recommended-block')
-  const ALL_DLSS = {
-    upscaler: 'dlss',
-    upscaler_mode: 'quality',
-    frame_generation: '2x',
-    frame_generator: 'dlss',
-    reflex: 'on',
-  }
+describe('the profiles', () => {
+  const profile = (id: string) => document.querySelector<HTMLButtonElement>(`[data-profile='${id}']`)!
+  const pressed = () =>
+    [...document.querySelectorAll('[data-profile][aria-pressed="true"]')].map((b) => b.getAttribute('data-profile'))
+  const RTX_4070_LAPTOP = { gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU', vramGb: 8 }
 
-  test('8 GB NVIDIA: the card, then Series S with the DLSS setup; Apply sets it all at once, never the MFG Unlocker', async () => {
-    await open({ gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU', vramGb: 8 })
-    expect(within(block()).getByText('Recommended for your PC')).toBeInTheDocument()
-    expect(within(block()).getByText('NVIDIA GeForce RTX 4070 Laptop GPU · 8 GB')).toBeInTheDocument()
-    expect(
-      within(block()).getByText('Series S · DLSS Quality (K by default) · FG DLSS 2× · Reflex'),
-    ).toBeInTheDocument()
-    const setValue = vi.spyOn(stores.settings, 'setValue')
-    const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
-    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
-    expect(setLaunch.mock.calls).toEqual([['console', 'series-s']])
-    expect(setValue.mock.calls).toEqual([
-      ['upscaler', 'dlss'],
-      ['upscaler_mode', 'quality'],
-      ['frame_generation', '2x'],
-      ['frame_generator', 'dlss'],
-      ['reflex', 'on'],
-    ])
-    expect(await within(block()).findByText('Applied')).toBeInTheDocument()
-    expect(within(block()).queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument()
-    expect(within(rowOf('Graphics preset')).getByRole('radio', { name: 'Series S' })).toBeChecked()
+  test('each says what it sets on this card: DLSS and lower textures on an 8 GB RTX', async () => {
+    await open(RTX_4070_LAPTOP)
+    const says = (id: string) => [...profile(id).querySelectorAll('.name, .line')].map((e) => e.textContent?.trim())
+    expect(says('performance')).toEqual(['Performance', 'Series S · textures −1', 'DLSS Balanced'])
+    expect(says('balanced')).toEqual(['Balanced', 'Series X · textures −1', 'DLSS Quality'])
+    expect(says('quality')).toEqual(['Quality', 'PS5 Pro · textures −1', 'DLSS Quality'])
+    expect(says('ultra')).toEqual(['Ultra', 'PS5 Pro · textures −1', 'DLAA'])
   })
 
-  test('16 GB NVIDIA: Series X, and nothing to change on the profile', async () => {
-    await open({ gpu: 'NVIDIA GeForce RTX 4080', vramGb: 16 })
-    expect(within(block()).getByText('NVIDIA GeForce RTX 4080 · 16 GB')).toBeInTheDocument()
-    expect(
-      within(block()).getByText('Series X · DLSS Quality (K by default) · FG DLSS 2× · Reflex'),
-    ).toBeInTheDocument()
-    const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
-    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
-    expect(setLaunch).not.toHaveBeenCalled()
-    expect(stores.settings.values).toMatchObject(ALL_DLSS)
-  })
-
-  test('under 7 GB the textures go two levels down, and Apply sets them too', async () => {
-    await open({ gpu: 'NVIDIA GeForce RTX 3050', vramGb: 6 })
-    expect(
-      within(block()).getByText('Series S · Textures −2 levels · DLSS Quality (K by default) · FG DLSS 2× · Reflex'),
-    ).toBeInTheDocument()
-    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
-    expect(stores.settings.values.texture_detail).toBe('2 levels down')
-  })
-
-  test('a card that is not NVIDIA gets the FSR setup and no Reflex', async () => {
+  test('FSR and full textures on a 24 GB Radeon', async () => {
     await open({ gpu: 'AMD Radeon RX 7900 XTX', vramGb: 24 })
-    expect(within(block()).getByText('Series X · FSR Quality · FG FSR 2×')).toBeInTheDocument()
-    const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
-    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
-    expect(setLaunch).not.toHaveBeenCalled()
-    expect(stores.settings.values.frame_generator).toBe('fsr')
-    expect(stores.settings.values.reflex).toBeUndefined()
+    expect(profile('balanced')).toHaveTextContent('Series X')
+    expect(profile('balanced')).toHaveTextContent('FSR Quality')
+    expect(profile('balanced')).not.toHaveTextContent('textures')
+    expect(profile('ultra')).toHaveTextContent('FSR Native')
   })
 
-  test('a card whose name is not known: FSR, no profile, no card line', async () => {
+  test.each([
+    ['NVIDIA GeForce RTX 3050', 6, 'performance', 'RTX 3050'],
+    ['NVIDIA GeForce RTX 4070 Laptop GPU', 8, 'performance', 'RTX 4070 Laptop'],
+    ['NVIDIA GeForce RTX 3080', 10, 'performance', 'RTX 3080'],
+    ['NVIDIA GeForce GTX 1080 Ti', 11, 'balanced', 'GTX 1080 Ti'],
+    ['AMD Radeon RX 7900 XTX', 24, 'balanced', 'RX 7900 XTX'],
+  ])('%s with %s GB: %s is recommended, and said under the title', async (gpu, vramGb, id, card) => {
+    await open({ gpu, vramGb })
+    const marked = [...document.querySelectorAll('[data-profile] .advised')].map((e) =>
+      e.closest('[data-profile]')?.getAttribute('data-profile'),
+    )
+    expect(marked).toEqual([id])
+    const name = id === 'performance' ? 'Performance' : 'Balanced'
+    expect(screen.getByText(`${name} suits your ${card}`)).toBeInTheDocument()
+  })
+
+  test('nothing is recommended for a card that is not known', async () => {
     await open({
       commands: { hardwareInfo: async () => ({ gpu: null, vramBytes: null, logicalCores: 16, os: 'Windows 11' }) },
     })
-    expect(within(block()).getByText('FSR Quality · FG FSR 2×')).toBeInTheDocument()
+    expect(screen.queryByText('Recommended')).not.toBeInTheDocument()
+    expect(screen.getByText('Choose a profile, then change what you like')).toBeInTheDocument()
+    expect(screen.queryByText(/suits your/)).not.toBeInTheDocument()
   })
 
-  test('everything already as advised: "Applied", in the ok colour, and no Apply', async () => {
-    await open({ gpu: 'NVIDIA GeForce RTX 4080', vramGb: 16, values: ALL_DLSS })
-    expect(within(block()).getByText('Applied')).toBeInTheDocument()
-    expect(within(block()).queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument()
+  test('a click applies it and nothing else, Undo takes it back, and Custom keeps the player’s own', async () => {
+    const own = {
+      upscaler: 'fsr',
+      upscaler_mode: 'performance',
+      frame_generation: '3x',
+      frame_generator: 'fsr',
+      frame_rate: '40',
+      gamma: '18',
+    }
+    await open({ ...RTX_4070_LAPTOP, values: own })
+    stores.settings.setLaunch('resolution', '1920x1080')
+    const user = userEvent.setup()
+    expect(pressed()).toEqual(['custom'])
+
+    await user.click(profile('quality'))
+    expect(pressed()).toEqual(['quality'])
+    expect(stores.settings.values).toMatchObject({
+      ...own,
+      picture_preset: 'ps5-pro',
+      upscaler: 'dlss',
+      upscaler_mode: 'quality',
+      texture_detail: '1 level down',
+    })
+    expect(stores.settings.config.launch).toMatchObject({ console: 'series-x', resolution: '1920x1080' })
+    expect(screen.getByText('Quality profile applied.')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
+    expect(pressed()).toEqual(['custom'])
+    expect(stores.settings.values).toMatchObject(own)
+    expect(stores.settings.values.picture_preset ?? 'default').toBe('default')
+    expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
+
+    // From one profile to another, the player's own stay aside; Custom puts them back as they were.
+    await user.click(profile('ultra'))
+    await user.click(profile('performance'))
+    expect(stores.settings.values.upscaler_mode).toBe('balanced')
+    await user.click(profile('custom'))
+    expect(pressed()).toEqual(['custom'])
+    expect(stores.settings.values).toMatchObject(own)
+    expect(screen.getByText('Your own choices are back.')).toBeInTheDocument()
+    await stores.settings.flush()
+    expect((handle.calls.saveConfig!.at(-1)![0] as Config).ownSettings).toMatchObject({ upscaler: 'fsr' })
   })
 
-  test('on Graphics and Upscaling, not on the other tabs', async () => {
-    await open()
-    expect(block()).toBeInTheDocument()
-    await goTab(/^Upscaling/)
-    expect(block()).toBeInTheDocument()
-    await goTab(/^Game/)
-    expect(screen.queryByTestId('recommended-block')).not.toBeInTheDocument()
-    await goTab(/^Advanced/)
-    expect(screen.queryByTestId('recommended-block')).not.toBeInTheDocument()
+  test('a setting of the profile changed by hand makes it Custom; one it does not set leaves it', async () => {
+    await open(RTX_4070_LAPTOP)
+    const user = userEvent.setup()
+    await user.click(profile('performance'))
+    await user.click(within(rowOf('Frame generation')).getByRole('radio', { name: '2×' }))
+    expect(pressed()).toEqual(['performance'])
+    await user.click(within(rowOf('Upscaler')).getByRole('radio', { name: 'FSR' }))
+    expect(pressed()).toEqual(['custom'])
+  })
+
+  test('Custom has nothing to put back before a change of the player’s', async () => {
+    await open({
+      ...RTX_4070_LAPTOP,
+      values: { upscaler: 'dlss', upscaler_mode: 'balanced', texture_detail: '1 level down' },
+      bootstrap: (boot) => ({
+        ...boot,
+        definitions,
+        config: { ...boot.config, launch: { ...boot.config.launch, console: 'series-s' } },
+      }),
+    })
+    expect(pressed()).toEqual(['performance'])
+    expect(profile('custom')).toBeDisabled()
+    expect(profile('custom')).toHaveTextContent('Your own choices will go here')
   })
 })
 
-describe('the "recommended" marks', () => {
-  const mark = (id: string) => screen.queryByTestId(`advised-${id}`)?.textContent?.trim() ?? null
+describe('the help card', () => {
+  const card = () => screen.getByTestId('help-card')
 
-  test('only on the rows that differ from the advice, with the advised value', async () => {
+  test('says what the row under the focus does, its default, and puts it back', async () => {
+    await open({
+      gpu: 'NVIDIA GeForce RTX 4070',
+      vramGb: 12,
+      values: { upscaler: 'dlss', upscaler_mode: 'quality' },
+    })
+    // The first row until another is chosen.
+    expect(within(card()).getByRole('heading')).toHaveTextContent('Graphics preset')
+    stores.settings.setLaunch('resolution', '2560x1440')
+    const user = userEvent.setup()
+    within(rowOf('Upscaling mode')).getByRole('slider').focus()
+    flushSync()
+    expect(within(card()).getByRole('heading')).toHaveTextContent('Upscaling mode')
+    expect(card()).toHaveTextContent('To the right, sharper; to the left, faster')
+    const fact = (name: string) => within(card()).getByText(name, { selector: 'dt' }).nextElementSibling?.textContent
+    expect(fact('Rendered at')).toBe('1712 × 960')
+    expect(fact('Default')).toBe('DLSS Performance')
+    await user.click(within(card()).getByRole('button', { name: 'Back to default' }))
+    expect(stores.settings.values.upscaler_mode ?? 'default').toBe('default')
+    expect(within(card()).queryByRole('button', { name: 'Back to default' })).not.toBeInTheDocument()
+  })
+
+  test('a row the pointer rests on is the topic, one it only passes over is not', async () => {
+    await open()
+    vi.useFakeTimers()
+    fireEvent.pointerEnter(rowOf('Upscaler'))
+    fireEvent.pointerLeave(rowOf('Upscaler'))
+    fireEvent.pointerEnter(rowOf('Texture detail'))
+    flushSync()
+    expect(within(card()).getByRole('heading')).toHaveTextContent('Graphics preset')
+    vi.advanceTimersByTime(500)
+    flushSync()
+    expect(within(card()).getByRole('heading')).toHaveTextContent('Texture detail')
+  })
+
+  test('a screen reader has each row’s help on the row, and the keyboard its way back to the default', async () => {
+    await open({ values: { reflex: 'boost' } })
+    const row = rowOf('NVIDIA Reflex')
+    expect(row).toHaveAccessibleDescription('Less input delay, most useful with frame generation')
+    await userEvent.setup().click(within(row).getByRole('button', { name: 'Back to default NVIDIA Reflex' }))
+    expect(stores.settings.values.reflex ?? 'default').toBe('default')
+    expect(within(rowOf('NVIDIA Reflex')).queryByRole('button', { name: /Back to default/ })).not.toBeInTheDocument()
+  })
+
+  const advised = (label: string): string | null => {
+    fireEvent.pointerDown(rowOf(label))
+    flushSync()
+    const term = within(card()).queryByText('Recommended', { selector: 'dt' })
+    return term?.nextElementSibling?.textContent ?? null
+  }
+
+  test('says what is recommended for this card, only where something else is set', async () => {
     await open({
       gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
       vramGb: 8,
-      values: { upscaler: 'dlss', upscaler_mode: 'performance', frame_generation: '2x', frame_generator: 'dlss' },
+      values: { upscaler: 'dlss', upscaler_mode: 'performance' },
     })
-    expect(mark('console')).toBe('recommended: Series S')
-    expect(mark('texture_detail')).toBeNull()
-    expect(mark('frame_rate')).toBeNull()
-    await goTab(/^Upscaling/)
-    expect(mark('upscaler')).toBeNull()
-    expect(mark('upscaler_mode')).toBe('recommended: Quality')
-    expect(mark('frame_generation')).toBeNull()
-    expect(mark('frame_generator')).toBeNull()
-    expect(mark('reflex')).toBe('recommended: On')
+    expect(advised('Graphics preset')).toBe('Series S')
+    expect(advised('Upscaling mode')).toBe('DLSS Balanced')
+    expect(advised('Texture detail')).toBe('−1 level')
+    // As advised already, or by itself; frame generation is advised from 10 GB on.
+    expect(advised('Upscaler')).toBeNull()
+    expect(advised('NVIDIA Reflex')).toBeNull()
+    expect(advised('Frame generation')).toBeNull()
+    await goTab(/^Display/)
+    expect(advised('Resolution')).toBeNull()
+    stores.settings.setLaunch('resolution', '3840x2160')
+    expect(advised('Resolution')).toBe('1920 × 1080')
   })
 
-  test('the textures row is marked when the advice lowers them; none left after Apply', async () => {
-    await open({ gpu: 'NVIDIA GeForce RTX 3050', vramGb: 6 })
-    expect(mark('texture_detail')).toBe('recommended: −2 levels')
-    await userEvent
-      .setup()
-      .click(within(screen.getByTestId('recommended-block')).getByRole('button', { name: 'Apply' }))
-    await waitFor(() => expect(screen.queryAllByTestId(/^advised-/)).toHaveLength(0))
+  test('frame generation 2× is recommended on an RTX 40 with 12 GB', async () => {
+    await open({ gpu: 'NVIDIA GeForce RTX 4070', vramGb: 12 })
+    expect(advised('Frame generation')).toBe('2×')
+  })
+})
+
+describe('the video memory card', () => {
+  const card = () => screen.getByTestId('memory-card')
+  const measured = {
+    gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+    driver: '1',
+    usedMb: 7609,
+    budgetMb: 6848,
+    samples: 200,
+    over: 60,
+    at: 1,
+    settings: { console: 'series-x', resolution: 'default', upscaler: 'dlss', upscaler_mode: 'quality' },
+  }
+  const openWith = (videoMemory: object | null) =>
+    open({
+      gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+      vramGb: 8,
+      values: { upscaler: 'dlss', upscaler_mode: 'quality' },
+      commands: { launcherStats: async () => ({ videoMemory, preparedFor: null }) as never },
+      bootstrap: (boot) => ({
+        ...boot,
+        definitions,
+        config: { ...boot.config, launch: { ...boot.config.launch, console: 'series-x', resolution: 'default' } },
+      }),
+    })
+
+  test('without a game, no number', async () => {
+    await openWith(null)
+    await waitFor(() => expect(card()).toHaveTextContent('Play once and it is measured here'))
+    expect(card().textContent).not.toMatch(/\d/)
   })
 
-  test('no Reflex mark off NVIDIA, and no mark on a row the advice does not cover', async () => {
-    await open({ gpu: 'AMD Radeon RX 7900 XTX', vramGb: 24, tab: /^Upscaling/ })
-    expect(mark('reflex')).toBeNull()
-    expect(mark('upscaler')).toBe('recommended: FSR')
-    expect(mark('upscaler_sharpening')).toBeNull()
+  test('the last game’s figures, for this card and these settings only', async () => {
+    await openWith({ ...measured, usedMb: 5600, over: 0 })
+    await waitFor(() => expect(card()).toHaveTextContent('5.5 / 6.7 GB'))
+    expect(card()).toHaveTextContent('Measured in your last game')
+    expect(within(card()).queryByRole('button')).not.toBeInTheDocument()
+    await userEvent.setup().click(within(rowOf('Graphics preset')).getByRole('radio', { name: 'Series S' }))
+    expect(card()).toHaveTextContent('Your settings have changed since')
+    expect(card().textContent).not.toMatch(/\d/)
+  })
+
+  test('over: one setting to lower, at a click only, with a way back', async () => {
+    await openWith(measured)
+    const lower = await screen.findByRole('button', { name: 'Lower textures (−1 level)' })
+    expect(card()).toHaveTextContent('Your last game asked for more than there is.')
+    expect(stores.settings.values.texture_detail).toBeUndefined()
+    const user = userEvent.setup()
+    await user.click(lower)
+    expect(stores.settings.values).toEqual({
+      upscaler: 'dlss',
+      upscaler_mode: 'quality',
+      texture_detail: '1 level down',
+    })
+    expect(card()).toHaveTextContent('Your next game will show if it is enough.')
+    await user.click(within(card()).getByRole('button', { name: 'Undo' }))
+    expect(stores.settings.values.texture_detail ?? 'default').toBe('default')
+    expect(within(card()).getByRole('button', { name: 'Lower textures (−1 level)' })).toBeInTheDocument()
+  })
+})
+
+describe('the count of the games', () => {
+  test('is shown by a launcher that has a relay, on, and saved when turned off', async () => {
+    await open({ tab: /^Launcher/, bootstrap: (boot) => ({ ...boot, definitions, liveCount: true }) })
+    const toggle = within(rowOf('Count my games')).getByRole('switch')
+    expect(toggle).toBeChecked()
+    fireEvent.pointerDown(rowOf('Count my games'))
+    flushSync()
+    expect(screen.getByTestId('help-card')).toHaveTextContent('No name, nothing about your PC')
+    await userEvent.setup().click(toggle)
+    expect(toggle).not.toBeChecked()
+    await stores.settings.flush()
+    expect((handle.calls.saveConfig!.at(-1)![0] as Config).countPlays).toBe(false)
+  })
+
+  test('is not there without one, nor found by a search', async () => {
+    await open({ tab: /^Launcher/ })
+    expect(screen.queryByText('Count my games')).not.toBeInTheDocument()
+    await userEvent.setup().type(screen.getByRole('searchbox', { name: 'Search settings' }), 'count my')
+    expect(screen.queryByText('Count my games')).not.toBeInTheDocument()
   })
 })
 
@@ -943,7 +1128,7 @@ describe('XeFG (Intel XeSS frame generation)', () => {
   }
   const openXefg = (values: Record<string, string>, gpu = 'NVIDIA GeForce RTX 4070 Laptop GPU') =>
     open({
-      tab: /^Upscaling/,
+      tab: /^Image/,
       gpu,
       values,
       commands: {
@@ -1010,7 +1195,7 @@ describe('NVIDIA Streamline for DLSS frame generation', () => {
   })
   const openWith = (values: Record<string, string>, gpu: string) =>
     open({
-      tab: /^Upscaling/,
+      tab: /^Image/,
       gpu,
       values,
       commands: {
@@ -1049,7 +1234,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
   })
   const openNr = (gpu: string, status: 'Missing' | 'Installed' | 'Verified' = 'Missing', values = {}) =>
     open({
-      tab: /^Upscaling/,
+      tab: /^Image/,
       gpu,
       values,
       commands: {
@@ -1064,7 +1249,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
     async (gpu) => {
       await openNr(gpu)
       await waitFor(() => expect(stores.runtimes.checked).toBe(true))
-      expect(screen.getByRole('heading', { name: 'Upscaling' })).toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: 'Smoothness' })).toBeInTheDocument()
       expect(screen.queryByTestId('dlss-nr-section')).not.toBeInTheDocument()
       expect(screen.queryByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeInTheDocument()
     },
@@ -1078,7 +1263,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
   })
   const openCompat = (gpu: string, status: 'Missing' | 'Installed' | 'Verified' = 'Missing') =>
     open({
-      tab: /^Upscaling/,
+      tab: /^Image/,
       gpu,
       values: {},
       commands: {
@@ -1121,7 +1306,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
     const section = await screen.findByTestId('dlss-nr-section')
     expect(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeChecked()
     expect(stores.settings.values.neural_rendering).toBeUndefined()
-    expect(within(section).getByText('Can also be switched in game, in the F1 menu.')).toBeInTheDocument()
+    expect(within(section).getByText(/Can also be switched in game, in the F1 menu\.$/)).toBeInTheDocument()
     expect(within(section).getByText(/About 3\.4 ms per frame on an RTX 5090 in 4K/)).toBeInTheDocument()
     expect(
       within(section).getByText(/about −10 fps there \(55\.4 → 45\.8\) and −9\.5 fps on an RTX 5070 Ti/),
@@ -1192,7 +1377,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
   test('the switch follows settings.ini as F1 left it: at each read, and when a game ends', async () => {
     let file: Record<string, string> = { neural_rendering: 'on' }
     await open({
-      tab: /^Upscaling/,
+      tab: /^Image/,
       gpu: 'NVIDIA GeForce RTX 5080',
       commands: {
         loadSettings: async () => ({ ...file }),
@@ -1252,7 +1437,7 @@ describe('Frame Warp (Reflex 2)', () => {
   })
   const openWarp = (gpu: string, status: 'Missing' | 'Installed' | 'Verified' = 'Missing') =>
     open({
-      tab: /^Upscaling/,
+      tab: /^Image/,
       gpu,
       commands: {
         runtimeStatus: async () => [warp(status)],
@@ -1300,8 +1485,8 @@ describe('Frame Warp (Reflex 2)', () => {
 })
 
 describe('Shortcuts', () => {
-  test('Create shortcuts in Game & Paths › Folders calls the command and says it was done', async () => {
-    await open({ tab: /^Game/ })
+  test('Create shortcuts, on Launcher, calls the command and says it was done', async () => {
+    await open({ tab: /^Launcher/ })
     await userEvent.setup().click(within(rowOf('Shortcuts')).getByRole('button', { name: 'Create shortcuts' }))
     await waitFor(() => expect(handle.calls.createShortcuts).toHaveLength(1))
     expect(await screen.findByText('Shortcuts created on the Desktop and in the Start menu')).toBeInTheDocument()
@@ -1446,8 +1631,10 @@ describe('Advanced', () => {
     expect(screen.getByRole('heading', { name: 'Shadows and ray tracing' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Other' })).toBeInTheDocument()
     const setValue = vi.spyOn(stores.settings, 'setValue')
-    await user.click(within(rowOf('Water quality')).getByRole('combobox'))
-    await user.click(screen.getByRole('option', { name: 'High' }))
+    const water = within(rowOf('Water quality')).getByRole('slider')
+    expect(water).toHaveAttribute('aria-valuetext', 'Auto')
+    water.focus()
+    await user.keyboard('{End}{ArrowLeft}')
     expect(setValue).toHaveBeenLastCalledWith('water_quality', 'high')
     await user.click(within(rowOf('Ray-traced moving shadows')).getByRole('radio', { name: 'On' }))
     expect(setValue).toHaveBeenLastCalledWith('rt_dynamic_shadows', 'on')
@@ -1468,14 +1655,27 @@ describe('search', () => {
     await open()
     const user = userEvent.setup()
     await user.type(screen.getByRole('searchbox', { name: 'Search settings' }), 'frame')
-    expect(screen.getByRole('heading', { name: 'Graphics' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Upscaling & Frame Gen' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Image' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Display' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Advanced' })).toBeInTheDocument()
     expect(screen.getByText('Frame-rate cap', { selector: 'b' })).toBeInTheDocument()
     expect(screen.getByText('Frame generation', { selector: 'b' })).toBeInTheDocument()
-    expect(screen.queryByText('HDR', { selector: 'b' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Texture detail', { selector: 'b' })).not.toBeInTheDocument()
+    // No tab is the current one meanwhile; a press on one ends the search there.
+    expect(nav().querySelector('[aria-current]')).toBeNull()
     await user.clear(screen.getByRole('searchbox', { name: 'Search settings' }))
-    expect(screen.getByText('HDR', { selector: 'b' })).toBeInTheDocument()
+    expect(screen.getByText('Texture detail', { selector: 'b' })).toBeInTheDocument()
+    await user.type(screen.getByRole('searchbox', { name: 'Search settings' }), 'frame')
+    await goTab(/^Launcher/)
+    expect(screen.getByRole('searchbox', { name: 'Search settings' })).toHaveValue('')
+    expect(screen.getByText('Theme', { selector: 'b' })).toBeInTheDocument()
+  })
+
+  test('finds DLSS 5, which is no row of the layout', async () => {
+    await open({ gpu: 'NVIDIA GeForce RTX 5080' })
+    await userEvent.setup().type(screen.getByRole('searchbox', { name: 'Search settings' }), 'neural')
+    expect(screen.getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).toBeInTheDocument()
+    expect(screen.queryByText(/No setting matches/)).not.toBeInTheDocument()
   })
 
   test('finds a setting the locale files do not know by the English name and description the row shows, never by its id', async () => {
@@ -1533,7 +1733,7 @@ describe("the F1 menu file under the launcher's defaults", () => {
   }
 
   test('the display mode at its default says what F1 keeps, and a choice made here wins as before', async () => {
-    await open({ values })
+    await open({ tab: /^Display/, values })
     const row = rowOf('Display mode')
     const kept = within(row).getByRole('radio', { name: 'Game default (F1: Windowed)' })
     expect(kept).toBeChecked()
@@ -1549,7 +1749,7 @@ describe("the F1 menu file under the launcher's defaults", () => {
     expect(field).toHaveValue('')
     expect(field).toHaveAttribute('placeholder', '4000 (F1)')
     expect(within(rowOf('Video memory budget')).getByRole('textbox')).toHaveAttribute('placeholder', 'Auto')
-    await goTab(/^Upscaling/)
+    await goTab(/^Image/)
     expect(within(rowOf('MFG Unlocker')).getByRole('switch')).toBeChecked()
     expect(stores.settings.config.launch.useMfgUnlocker).toBe(false)
   })

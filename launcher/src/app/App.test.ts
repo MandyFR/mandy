@@ -945,7 +945,7 @@ describe('the notice column, through the styles', () => {
     const host = getComputedStyle(screen.getByTestId('notice-host'))
     const side = getComputedStyle(document.querySelector('.setup .side') as HTMLElement)
     expect([host.top, host.right, host.width]).toEqual([side.top, side.right, side.width])
-    expect([host.top, host.right, host.width]).toEqual(['196px', '50px', '262px'])
+    expect([host.top, host.right, host.width]).toEqual(['178px', '50px', '262px'])
   })
 
   // In that 262 px column the gave-up warning alone was 211 px tall in English and 286 px in German, and two stacked
@@ -1039,7 +1039,8 @@ describe('runtimes that install themselves', () => {
     })
     await waitFor(() => expect(t.calls.installRuntimes?.map(([, id]) => id)).toEqual(['sample_b']))
     await userEvent.setup().click(screen.getByRole('tab', { name: /PC Setup/ }))
-    expect(await screen.findByText('Installing sample_b…')).toBeInTheDocument()
+    // On the package's row, and beside PLAY, which waits for it.
+    expect(await screen.findAllByText('Installing sample_b…')).toHaveLength(2)
     finish()
     expect(await screen.findByText('Runtimes installed and verified.')).toBeInTheDocument()
     expect(await screen.findByText('All installed')).toBeInTheDocument()
@@ -1056,7 +1057,7 @@ describe('runtimes that install themselves', () => {
     })
     await waitFor(() => expect(t.calls.installRuntimes?.map(([, id]) => id)).toEqual(['sample_b']))
     await userEvent.setup().click(screen.getByRole('tab', { name: /PC Setup/ }))
-    await screen.findByText('Installing sample_b…')
+    await screen.findAllByText('Installing sample_b…')
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     finish()
     await vi.advanceTimersByTimeAsync(0)

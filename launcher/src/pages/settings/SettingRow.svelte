@@ -1,10 +1,11 @@
 <script lang="ts">
   import type { Config } from '../../lib/backend/types'
-  import { i18n, pickLanguage, t } from '../../lib/i18n/index.svelte'
+  import { i18n, pickLanguage, t, type MessageId } from '../../lib/i18n/index.svelte'
   import { LAUNCH_FIELDS } from '../../lib/settings/fields'
   import type { LayoutOption, LayoutRow } from '../../lib/settings/layout'
   import { holdOf, offeredUnder } from '../../lib/settings/holds'
   import { PS5_PRO, hasDlss, ps5ProTooHeavy } from '../../lib/settings/profile'
+  import { renderSize } from '../../lib/settings/renderSize'
   import {
     advancedWrongParts,
     isNvidiaOrUnknown,
@@ -15,27 +16,36 @@
   } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
   import { zoomCap } from '../../lib/state/zoom'
-  import { advisedLabel, recommendedMisses, recommendedSetup } from '../../lib/state/recommended'
+  import { advisedLabel, recommendedSetup, rowAdvice } from '../../lib/state/recommended'
   import { commitRow, type RowInput } from '../../lib/state/settingsActions'
   import {
     definitionOfRow,
+    knownDefault,
     rowHint,
     rowF1Choice,
     rowLabel,
     rowState,
+    searchText,
     settingChoices,
     settingSliderText,
     settingSliderValue,
+    shownChoice,
     sliderText,
+    stepChoices,
+    stepFromAuto,
     type Choice,
     type RowContext,
   } from '../../lib/state/settingsView'
+  import { currentName, modeLabel } from '../../lib/state/upscalingLabel'
   import Button from '../../lib/ui/Button.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
   import Select from '../../lib/ui/Select.svelte'
+  import Stepper from '../../lib/ui/Stepper.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
   import ClearCacheButton from './ClearCacheButton.svelte'
+  import type { Help } from './help.svelte'
   import PathRow from './PathRow.svelte'
+  import Row from './Row.svelte'
   import ShortcutsButton from './ShortcutsButton.svelte'
   import { useTouch } from './saveContext'
   import ThemeSwatches from './ThemeSwatches.svelte'
@@ -46,11 +56,10 @@
   const stores = useStores()
   const touch = useTouch()
 
-  const definitionOf = (r: LayoutRow) => definitionOfRow(r, ctx.definitions)
-
+  const definition = $derived(definitionOfRow(row, ctx.definitions))
   const current = $derived(rowState(row, ctx))
   // A setting the locale files do not know yet (a newer game's) shows the backend's English, not its ids (the search
-  // and the recommended-settings card read the same text: `rowLabel`, `rowHint`).
+  // reads the same text: `rowLabel`, `rowHint`).
   const label = $derived(rowLabel(row, ctx.definitions))
 
   // The driver profile is NVIDIA's: a card whose name is not known yet is taken for NVIDIA (`isNvidiaOrUnknown`).
@@ -83,33 +92,31 @@
   // A setting the game holds because the picture breaks above: the choices above are not shown.
   const hold = $derived(row.source.kind === 'setting' ? holdOf(row.source.key, ctx.config.launch.advanced) : null)
 
-  // PS5 Pro chosen: what it is, and on a card under 12 GB that it may be too heavy (it is offered all the same).
-  const ps5Pro = $derived(
-    row.id === 'console' && current.value === PS5_PRO
-      ? [
-          t('settings.graphics.console.ps5_pro.hint', { upscaler: hasDlss(stores.hardware.current) ? 'DLSS' : 'FSR' }),
-          ...(ps5ProTooHeavy(stores.hardware.current) ? [t('settings.graphics.console.ps5_pro.memory')] : []),
-        ].join(' ')
-      : null,
-  )
+  const ps5Pro = $derived(row.id === 'console' && current.value === PS5_PRO)
 
-  // A greyed row says why instead of what it does.
-  const hint = $derived(
+  /** What must be seen without asking for help: why the setting cannot be used, or what stands in its way. */
+  const note = $derived(
     current.dimmed && row.off
       ? t(row.off)
       : xefgNote
         ? t('settings.upscaling.xefg.two_times')
         : noProfile
           ? t('settings.paths.nvProfile.not_nvidia')
-          : ps5Pro !== null
-            ? ps5Pro
-            : row.hint
-              ? rowHint(row, ctx.definitions)
-              : capped !== null
-                ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
-                : '',
+          : ps5Pro && ps5ProTooHeavy(stores.hardware.current)
+            ? t('settings.graphics.console.ps5_pro.memory')
+            : capped !== null
+              ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
+              : '',
   )
-  const text = $derived(String(current.value))
+  /** What the setting does. PS5 Pro says what it is, and what else it sets. */
+  const hint = $derived(
+    ps5Pro
+      ? t('settings.graphics.console.ps5_pro.hint', { upscaler: hasDlss(stores.hardware.current) ? 'DLSS' : 'FSR' })
+      : searchText(rowHint(row, ctx.definitions), row.hint),
+  )
+
+  /** The value as the control has it: the known default instead of "default". */
+  const text = $derived(shownChoice(String(current.value), definition))
   // The game's F1 menu choice of a launch option the launcher leaves at its default (display mode, budgets, MFG
   // Unlocker): PLAY passes nothing over it, so the row shows it (`rowF1Choice`).
   const f1 = $derived(rowF1Choice(row, ctx))
@@ -124,20 +131,29 @@
     }
   }
 
+  const named = (option: LayoutOption): string =>
+    option.label
+      ? option.label === 'settings.paths.language.option.auto'
+        ? t(option.label, { language: systemLanguageName() })
+        : t(option.label)
+      : option.value
+
+  const upscaler = $derived(currentName(ctx.values, stores.hardware.current))
+  /** The modes carry the upscaler's name: "DLSS Quality", "DLAA". */
+  const withName = (choice: Choice): Choice =>
+    row.id === 'upscaler_mode' && choice.value !== 'default'
+      ? { ...choice, label: modeLabel(upscaler, choice.value) }
+      : choice
+
   const choices = $derived.by((): Choice[] => {
     if (row.source.kind === 'setting') {
-      const list = settingChoices(row.source.key, ctx.definitions, text)
+      const of = row.control === 'stepper' ? stepChoices : settingChoices
+      const list = of(row.source.key, ctx.definitions, text).map(withName)
       if (hold) return list.filter((choice) => offeredUnder(hold, choice.value))
       if (!xefgTwoTimes) return list
       const why = t('settings.upscaling.xefg.two_times')
       return list.map((choice) => (pastTwoTimes(choice.value) ? { ...choice, disabled: true, title: why } : choice))
     }
-    const named = (option: LayoutOption): string =>
-      option.label
-        ? option.label === 'settings.paths.language.option.auto'
-          ? t(option.label, { language: systemLanguageName() })
-          : t(option.label)
-        : option.value
     return (row.options ?? []).map((option) => {
       // "Game default" says which mode the game's F1 menu keeps.
       const kept = f1 !== null && option.value === 'default' ? row.options?.find((o) => o.value === f1) : undefined
@@ -150,15 +166,23 @@
 
   function commit(input: RowInput): void {
     commitRow(stores, row, input)
-    touch(row.source.kind === 'app' && row.source.key === 'uiSize')
+    touch(row.source.kind === 'app' && (row.source.key === 'uiSize' || row.source.key === 'minimizeWhilePlaying'))
   }
+
+  const checked = $derived(
+    row.source.kind === 'launch' && row.source.key === 'useMfgUnlocker'
+      ? mfgUnlockerShown(ctx.config.launch, ctx.values)
+      : typeof current.value === 'boolean'
+        ? current.value
+        : text === 'on',
+  )
 
   // Sliders: the number shown while the thumb moves, and the one written when it is let go.
   let live = $state<number | null>(null)
   const range = $derived(row.range ?? { min: 0, max: 1, step: 1 })
   const sliderNow = $derived.by(() => {
     if (live !== null) return live
-    return row.source.kind === 'setting' ? settingSliderValue(row, text, definitionOf(row)) : Number(current.value)
+    return row.source.kind === 'setting' ? settingSliderValue(row, text, definition) : Number(current.value)
   })
   const fill = $derived(((sliderNow - range.min) / (range.max - range.min)) * 100)
 
@@ -166,7 +190,7 @@
     const value = Number((event.currentTarget as HTMLInputElement).value)
     live = null
     if (row.source.kind === 'setting') {
-      commit(settingSliderText(value, definitionOf(row)))
+      commit(settingSliderText(value, definition))
     } else {
       commit(value)
     }
@@ -220,169 +244,175 @@
     }
   }
 
-  const wide = $derived(row.control === 'text')
+  // The help card: what the setting does, what is advised for this PC, the default and the way back to it.
 
-  // The launcher's advice for this PC (the block at the top of Graphics and Upscaling): a row it covers that differs
-  // from it says what it advises, next to the value. Nothing on a row that is already as advised.
+  const yesNo = (on: boolean): string => t(on ? 'settings.on' : 'settings.off')
+  const THEME_DEFAULT: MessageId = 'settings.theme.sunset'
+
+  /** The default in words; null for what has none (a folder, a button, the free text). */
+  const byDefault = $derived.by((): string | null => {
+    const { source } = row
+    switch (source.kind) {
+      case 'setting': {
+        const known = knownDefault(definition)
+        if (row.control === 'switch') return yesNo(known === 'on')
+        if (row.control === 'slider')
+          return `${t('settings.option.auto')} (${sliderText(row, settingSliderValue(row, 'default', definition))})`
+        const choice = settingChoices(source.key, ctx.definitions).find((c) => c.value === (known ?? 'default'))
+        return choice ? withName(choice).label : t('settings.option.auto')
+      }
+      case 'launch': {
+        const value = ctx.defaultLaunch[source.key]
+        if (row.control === 'path' || row.control === 'text') return null
+        if (typeof value === 'boolean') return yesNo(value)
+        if (row.control === 'switch') return yesNo(value === 'on')
+        if (value === null)
+          return field?.placeholder ? `${field.placeholder} ${unit}` : t('settings.number.placeholder')
+        const option = row.options?.find((o) => o.value === String(value))
+        return option ? named(option) : String(value)
+      }
+      case 'app':
+        if (source.key === 'theme') return t(THEME_DEFAULT)
+        if (source.key === 'minimizeWhilePlaying') return yesNo(false)
+        if (source.key === 'countPlays') return yesNo(true)
+        return named(row.options?.[0] ?? { value: '' })
+      default:
+        return null
+    }
+  })
+
+  function reset(): void {
+    const { source } = row
+    if (source.kind === 'setting') commit('default')
+    else if (source.kind === 'launch') commit(ctx.defaultLaunch[source.key])
+    else if (source.kind === 'app') {
+      const values: Record<typeof source.key, RowInput> = {
+        language: '',
+        theme: 'sunset',
+        uiSize: 'auto',
+        minimizeWhilePlaying: false,
+        countPlays: true,
+      }
+      commit(values[source.key])
+    }
+  }
+
   const advised = $derived(
-    recommendedMisses(recommendedSetup(stores.hardware.current), stores.settings.config, stores.settings.values)[
-      row.id
-    ] ?? null,
+    rowAdvice(row.id, recommendedSetup(stores.hardware.current), stores.settings.config, stores.settings.values),
   )
+  const computed = $derived(
+    row.id === 'upscaler_mode' && !current.dimmed ? renderSize(ctx.config.launch.resolution, text) : null,
+  )
+
+  const help = (): Help => ({
+    title: label,
+    text: hint,
+    facts: [
+      ...(computed ? [{ label: t('settings.help.render_size'), value: `${computed[0]} × ${computed[1]}` }] : []),
+      ...(advised !== null
+        ? [
+            {
+              label: t('settings.help.advised'),
+              value: row.id === 'upscaler_mode' ? modeLabel(upscaler, advised) : advisedLabel(row.id, advised),
+            },
+          ]
+        : []),
+    ],
+    byDefault,
+    reset: current.isDefault || byDefault === null ? null : reset,
+  })
 </script>
 
-<div
-  class="row"
-  class:mod={!current.isDefault}
-  class:dim={current.dimmed}
-  class:wide
-  data-row={row.id}
-  data-changed={current.isDefault ? undefined : 'true'}
-  data-dimmed={current.dimmed ? 'true' : undefined}
+<Row
+  id={row.id}
+  {label}
+  {help}
+  {note}
+  changed={!current.isDefault}
+  dimmed={current.dimmed}
+  wide={row.control === 'text' || row.control === 'path'}
 >
-  <div class="l">
-    <b>{label}</b>
-    {#if hint}<span id="hint-{row.id}">{hint}</span>{/if}
-  </div>
-  <div class="ctl" class:marked={advised !== null} inert={current.dimmed}>
-    {#if advised !== null}
-      <span class="advised" data-testid="advised-{row.id}">
-        {t('settings.reco.mark', { value: advisedLabel(row.id, advised) })}
-      </span>
-    {/if}
-    {#if row.control === 'segmented'}
-      <Segmented {label} options={choices} value={text} onchange={(value) => commit(value)} />
-    {:else if row.control === 'select'}
-      <Select {label} options={choices} value={text} onchange={(value) => commit(value)} />
-    {:else if row.control === 'switch'}
-      <Switch
-        {label}
-        checked={row.source.kind === 'launch' && row.source.key === 'useMfgUnlocker'
-          ? mfgUnlockerShown(ctx.config.launch, ctx.values)
-          : Boolean(current.value)}
-        onchange={(value) => commit(value)}
-      />
-    {:else if row.control === 'slider'}
-      <span class="rng">
-        <input
-          type="range"
-          aria-label={label}
-          min={range.min}
-          max={range.max}
-          step={range.step}
-          value={sliderNow}
-          style:--v="{fill}%"
-          oninput={(event) => (live = Number(event.currentTarget.value))}
-          onchange={release}
-        />
-        <output>{sliderText(row, sliderNow)}</output>
-      </span>
-    {:else if row.control === 'number'}
-      <span class="num">
-        <input
-          type="text"
-          inputmode="decimal"
-          aria-label={label}
-          {placeholder}
-          value={String(current.value)}
-          onchange={commitNumber}
-        />
-        {#if unit}<span>{unit}</span>{/if}
-      </span>
-    {:else if row.control === 'text'}
+  {#if row.control === 'segmented'}
+    <Segmented {label} options={choices} value={text} onchange={(value) => commit(value)} />
+  {:else if row.control === 'stepper'}
+    <Stepper
+      {label}
+      options={choices}
+      value={text}
+      fromAuto={stepFromAuto(choices, definition)}
+      onchange={(value) => commit(value)}
+    />
+  {:else if row.control === 'select'}
+    <Select {label} options={choices} value={text} onchange={(value) => commit(value)} />
+  {:else if row.control === 'switch'}
+    <Switch {label} {checked} onchange={(value) => commit(value)} />
+  {:else if row.control === 'slider'}
+    <span class="rng">
       <input
-        class="txt"
-        type="text"
+        type="range"
         aria-label={label}
-        placeholder="LEONIDA_NAME=value; …"
-        value={String(current.value)}
-        spellcheck="false"
-        onchange={(event) => commit(event.currentTarget.value)}
+        min={range.min}
+        max={range.max}
+        step={range.step}
+        value={sliderNow}
+        style:--v="{fill}%"
+        oninput={(event) => (live = Number(event.currentTarget.value))}
+        onchange={release}
       />
-    {:else if row.control === 'path'}
-      <PathRow {row} />
-    {:else if row.control === 'themes'}
-      <ThemeSwatches {label} />
-    {:else if row.control === 'button'}
-      {#if row.source.kind === 'action' && row.source.key === 'clearCache'}
-        <ClearCacheButton />
-      {:else if row.source.kind === 'action' && row.source.key === 'shortcuts'}
-        <ShortcutsButton />
-      {:else}
-        <Button
-          variant="ghost"
-          small
-          disabled={noProfile}
-          describedby={noProfile ? `hint-${row.id}` : undefined}
-          onclick={() => void applyProfile()}
-        >
-          <span aria-hidden="true">{t('settings.apply')}</span>
-          <span class="sr">{t('settings.apply')} {label}</span>
-        </Button>
-      {/if}
+      <output>{sliderText(row, sliderNow)}</output>
+    </span>
+  {:else if row.control === 'number'}
+    <span class="num">
+      <input
+        type="text"
+        inputmode="decimal"
+        aria-label={label}
+        {placeholder}
+        value={String(current.value)}
+        onchange={commitNumber}
+      />
+      {#if unit}<span>{unit}</span>{/if}
+    </span>
+  {:else if row.control === 'text'}
+    <input
+      class="txt"
+      type="text"
+      aria-label={label}
+      placeholder="LEONIDA_NAME=value; …"
+      value={String(current.value)}
+      spellcheck="false"
+      onchange={(event) => commit(event.currentTarget.value)}
+    />
+  {:else if row.control === 'path'}
+    <PathRow {row} />
+  {:else if row.control === 'themes'}
+    <ThemeSwatches {label} />
+  {:else if row.control === 'button'}
+    {#if row.source.kind === 'action' && row.source.key === 'clearCache'}
+      <ClearCacheButton />
+    {:else if row.source.kind === 'action' && row.source.key === 'shortcuts'}
+      <ShortcutsButton />
+    {:else}
+      <Button
+        variant="ghost"
+        small
+        disabled={noProfile}
+        describedby={noProfile ? `note-${row.id}` : undefined}
+        onclick={() => void applyProfile()}
+      >
+        <span aria-hidden="true">{t('settings.apply')}</span>
+        <span class="sr">{t('settings.apply')} {label}</span>
+      </Button>
     {/if}
-  </div>
-  {#if wrongParts.length > 0}
-    <p class="wrong">{t('settings.advanced.raw.wrong', { parts: wrongParts.join('; ') })}</p>
   {/if}
-</div>
+  {#snippet foot()}
+    {#if wrongParts.length > 0}
+      <p class="wrong">{t('settings.advanced.raw.wrong', { parts: wrongParts.join('; ') })}</p>
+    {/if}
+  {/snippet}
+</Row>
 
 <style>
-  .row {
-    position: relative;
-    display: grid;
-    grid-template-columns: 1fr auto;
-    align-items: center;
-    gap: 18px;
-    min-height: var(--row-min-h);
-    border-top: 1px solid var(--line);
-    padding: 8px 0;
-  }
-  .row.wide {
-    grid-template-columns: 1fr;
-    gap: 8px;
-  }
-  .l {
-    min-width: 0;
-  }
-  .l b {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--fs-row);
-    font-weight: var(--fw-label);
-  }
-  .l span {
-    display: block;
-    font-size: var(--fs-hint);
-    color: var(--mute);
-    margin-top: 1px;
-  }
-  .row.mod .l b::after {
-    content: '';
-    width: 6px;
-    height: 6px;
-    border-radius: var(--r-round);
-    background: var(--pink);
-  }
-  .ctl.marked {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .advised {
-    white-space: nowrap;
-    font-size: var(--fs-hint);
-    color: var(--sub);
-  }
-  .row.dim .l,
-  .row.dim .ctl {
-    opacity: var(--dim-opacity);
-    pointer-events: none;
-  }
-  .row.dim .l span {
-    color: var(--fg);
-  }
   /* Read by screen readers only: the button's name says which profile it applies. */
   .sr {
     position: absolute;

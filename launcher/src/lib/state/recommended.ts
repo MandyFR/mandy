@@ -1,7 +1,9 @@
 import type { Config, Hardware, LaunchOptions, Values } from '../backend/types'
 import { t, tId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
-import { isNvidiaOrUnknown, settingValue } from '../settings/rules'
+import { graphicsPreset } from '../settings/profile'
+import { profileSettings, type ProfileId } from '../settings/profiles'
+import { cardName, isNvidiaOrUnknown, isRtx40or50, settingValue } from '../settings/rules'
 import type { SettingsStore } from './settings.svelte'
 import { recommendedPreset } from './setup.svelte'
 
@@ -13,47 +15,64 @@ export interface Advised {
   value: string
 }
 
-/** The whole advice for this PC: the card, then what it advises in the order the line reads. */
+/** The whole advice for this PC. */
 export interface Recommended {
-  gpu: string | null
-  /** Video memory in whole GB, or null when the backend did not read it. */
-  vramGb: number | null
+  profile: ProfileId
   advised: Advised[]
+  /** An output size to come down to, only while the one of `over` is chosen: said on its row, never applied with the rest. */
+  resolution: { over: string; value: string } | null
 }
 
 /**
- * The launcher's advice for this PC, in one place: PC Setup's preset by video memory (`recommendedPreset`: the console
- * profile, and the textures only when it lowers them, as "Apply recommended" does) and the Upscaling advice (DLSS
- * Quality, DLSS frame generation 2× and Reflex on NVIDIA; FSR Quality and FSR frame generation 2× elsewhere). The MFG
- * Unlocker is never part of it: it serves RTX 20 and 30 cards only and keeps its own row. Null while the hardware is not
- * read yet. A card whose name is not known gets the FSR setup (as the legacy `isNvidiaGpu`).
+ * The profile advised for a card, by its memory (`recommendedPreset`, PC Setup's and `leonida recommend`'s bound: Series S
+ * under 11 GB, Series X from it). Null for a card whose name or memory is not known: nothing is advised then.
  */
-export function recommendedSetup(hardware: Hardware | null): Recommended | null {
-  if (!hardware) return null
-  const gpu = hardware.gpu ?? null
-  const nvidia = gpu !== null && gpu !== '' && isNvidiaOrUnknown(hardware)
-  const advised: Advised[] = []
+export function recommendedProfile(hardware: Hardware | null): ProfileId | null {
+  if (!cardName(hardware)) return null
   const preset = recommendedPreset(hardware)
-  if (preset) {
-    advised.push({ key: 'console', kind: 'launch', value: preset.console })
-    if (preset.texture !== 'default') advised.push({ key: 'texture_detail', kind: 'setting', value: preset.texture })
-  }
-  const generator = nvidia ? 'dlss' : 'fsr'
-  advised.push(
-    { key: 'upscaler', kind: 'setting', value: generator },
-    { key: 'upscaler_mode', kind: 'setting', value: 'quality' },
-    { key: 'frame_generation', kind: 'setting', value: '2x' },
-    { key: 'frame_generator', kind: 'setting', value: generator },
-  )
-  if (nvidia) advised.push({ key: 'reflex', kind: 'setting', value: 'on' })
-  const gb = (hardware.vramBytes ?? 0) / 2 ** 30
-  return { gpu: gpu || null, vramGb: gb > 0 ? Math.round(gb) : null, advised }
+  if (!preset) return null
+  return preset.console === 'series-x' ? 'balanced' : 'performance'
 }
 
+/** The line `frame_generation` of the game's table (crates/leonida-hle/src/settings/recommend.rs `propose`): from 10 GB. */
+function advisesFrameGeneration(hardware: Hardware): boolean {
+  const mb = (hardware.vramBytes ?? 0) / 2 ** 20
+  return mb >= 9000 && (isRtx40or50(hardware) || /\bRX\s*[679]\d{3}\b/i.test(hardware.gpu ?? ''))
+}
+
+/**
+ * The launcher's advice for this PC, in one place, from the game's own table (docs/recommended-settings.md): the profile
+ * by video memory, with what it sets, frame generation 2× where the card carries it, Reflex on NVIDIA. The MFG Unlocker
+ * is never part of it: it serves RTX 20 and 30 cards only and keeps its own row. Null while the card is not known.
+ */
+export function recommendedSetup(hardware: Hardware | null): Recommended | null {
+  const profile = recommendedProfile(hardware)
+  if (!hardware || !profile) return null
+  const { preset, upscaler, mode, texture } = profileSettings(profile, hardware)
+  const advised: Advised[] = [{ key: 'console', kind: 'launch', value: preset }]
+  if (texture && texture !== 'default') advised.push({ key: 'texture_detail', kind: 'setting', value: texture })
+  if (upscaler) advised.push({ key: 'upscaler', kind: 'setting', value: upscaler })
+  advised.push({ key: 'upscaler_mode', kind: 'setting', value: mode })
+  if (advisesFrameGeneration(hardware)) {
+    advised.push(
+      { key: 'frame_generation', kind: 'setting', value: '2x' },
+      { key: 'frame_generator', kind: 'setting', value: isNvidiaOrUnknown(hardware) ? 'dlss' : 'fsr' },
+    )
+  }
+  if (isNvidiaOrUnknown(hardware)) advised.push({ key: 'reflex', kind: 'setting', value: 'on' })
+  const small = (hardware.vramBytes ?? 0) / 2 ** 20 < 9000
+  return { profile, advised, resolution: small ? { over: '3840x2160', value: '1920x1080' } : null }
+}
+
+/** The settings the game sets as advised by itself while they are at their default. */
+const SAME_BY_DEFAULT: ReadonlySet<string> = new Set(['upscaler', 'frame_generator', 'reflex'])
+
 function currentOf(item: Advised, config: Config, values: Values): string {
-  return item.kind === 'launch'
-    ? String(config.launch[item.key as keyof LaunchOptions] ?? '')
-    : settingValue(values, item.key)
+  // PS5 Pro is the Series X with the picture preset: not the Series X that is advised.
+  if (item.key === 'console') return graphicsPreset(config.launch, values)
+  if (item.kind === 'launch') return String(config.launch[item.key as keyof LaunchOptions] ?? '')
+  const value = settingValue(values, item.key)
+  return value === 'default' && SAME_BY_DEFAULT.has(item.key) ? item.value : value
 }
 
 /** The advised value of every row that differs from it, by row id (empty: everything is as advised). */
@@ -75,16 +94,17 @@ export function isRecommendedApplied(reco: Recommended | null, config: Config, v
 }
 
 /**
- * Sets every part of the advice that differs, at once: the console profile as a launch option, the rest as game
- * settings; then waits for the writes (as PC Setup's "Apply recommended").
+ * Sets every part of the advice that differs, at once, then waits for the writes: the profile as SETTINGS does it (the
+ * player's own settings are kept aside, and "Custom" puts them back), then what goes beside it.
  */
 export async function applyRecommended(
-  settings: Pick<SettingsStore, 'config' | 'values' | 'setLaunch' | 'setValue' | 'flush'>,
+  settings: Pick<SettingsStore, 'config' | 'values' | 'applyProfile' | 'setLaunch' | 'setValue' | 'flush'>,
   reco: Recommended | null,
+  hardware: Hardware | null,
 ): Promise<void> {
   if (!reco) return
+  settings.applyProfile(reco.profile, hardware)
   for (const item of reco.advised) {
-    // Asked at each one: the console, the first, may have put back what PS5 Pro had replaced.
     if (currentOf(item, settings.config, settings.values) === item.value) continue
     if (item.kind === 'launch') settings.setLaunch(item.key as 'console', item.value)
     else settings.setValue(item.key, item.value)
@@ -94,36 +114,21 @@ export async function applyRecommended(
 
 const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR' }
 
+/** What is advised for one row, when it is something else than what is set; null otherwise. */
+export function rowAdvice(id: string, reco: Recommended | null, config: Config, values: Values): string | null {
+  if (id === 'resolution') {
+    return reco?.resolution?.over === config.launch.resolution ? reco.resolution.value : null
+  }
+  return recommendedMisses(reco, config, values)[id] ?? null
+}
+
 /** An advised value as the Settings rows show it ("Series S", "−2 levels", "Quality"). */
 export function advisedLabel(key: string, value: string): string {
+  if (key === 'resolution') return value.replace('x', ' × ')
   if (key === 'console') {
     return value === 'series-x'
       ? t('settings.graphics.console.option.series_x')
       : t('settings.graphics.console.option.series_s')
   }
   return tId(choiceId(key, value), UPSCALERS[value] ?? value)
-}
-
-/** The advice in one line: "Series S · Textures −2 levels · DLSS Quality (K by default) · FG DLSS 2× · Reflex". */
-export function recommendedLine(reco: Recommended): string {
-  const of = (key: string): string | undefined => reco.advised.find((item) => item.key === key)?.value
-  const parts: string[] = []
-  const profile = of('console')
-  if (profile) parts.push(advisedLabel('console', profile))
-  const texture = of('texture_detail')
-  if (texture) parts.push(t('settings.reco.textures', { value: advisedLabel('texture_detail', texture) }))
-  const upscaler = of('upscaler')
-  const mode = of('upscaler_mode')
-  if (upscaler && mode) {
-    const name = `${advisedLabel('upscaler', upscaler)} ${advisedLabel('upscaler_mode', mode)}`
-    // The render preset is not part of the advice: the game's default, K, unless the player picked another.
-    parts.push(upscaler === 'dlss' ? t('settings.reco.dlss', { value: name }) : name)
-  }
-  const generation = of('frame_generation')
-  const generator = of('frame_generator')
-  if (generation && generator) {
-    parts.push(`FG ${advisedLabel('frame_generator', generator)} ${generation.replace(/x$/i, '×')}`)
-  }
-  if (of('reflex') === 'on') parts.push('Reflex')
-  return parts.join(' · ')
 }
