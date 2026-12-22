@@ -1604,6 +1604,14 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            // Its texture, made here on the storage worker with no lock held and before its
+            // upload is queued: the submission that copies into it finds it made, where making
+            // it held the frame's submissions up. The same texture, made once by whoever comes
+            // first (`Hosted::texture`); one the host has no memory for is settled as it would
+            // be there. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+            if d.upload.is_some() && crate::perf_flags::mips_texture_ahead() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
