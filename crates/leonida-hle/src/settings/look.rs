@@ -121,7 +121,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
             (
                 "look.section.detail",
-                &["texture_detail", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
+                &["texture_detail", "texture_sharpness", "anisotropic_16", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
             ),
             (
                 "look.section.light",
@@ -1136,7 +1136,7 @@ mod tests {
     /// What each tab of the menu held before its pages were put together (its
     /// tested rows; the untested options are read from the table), and the rows made since.
     const BEFORE: &[&str] = &[
-        "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "sync_interval", "gamma", "exposure", "no_vignette", "no_letterbox",
+        "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "sync_interval", "gamma", "exposure", "no_vignette", "no_letterbox", "texture_sharpness", "anisotropic_16",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",

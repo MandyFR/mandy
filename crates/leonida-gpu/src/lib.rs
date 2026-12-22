@@ -162,6 +162,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+pub use sampler::{ask_aniso_16, ask_texture_sharpness, parse_texture_sharpness};
 pub mod shader_cache;
 pub(crate) mod raw_shadows;
 pub mod shader_replace;

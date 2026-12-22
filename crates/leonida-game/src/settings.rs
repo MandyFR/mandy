@@ -120,6 +120,12 @@ pub enum Target {
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
     /// 1 left out. Applied once, before the title runs.
     NoLetterbox,
+    /// The title's bias for its upscaler, which makes its textures as fine as the picture calls for
+    /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Read with the title's first sampler.
+    TextureSharpness,
+    /// The title's anisotropic samplers at 16 to 1 (`leonida_gpu::ask_aniso_16`): 0 its own ratio, 1 16. Read as
+    /// [`Target::TextureSharpness`].
+    Anisotropic16,
     /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
@@ -167,6 +173,8 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::NoLetterbox => Some("off"),
+            Target::TextureSharpness => Some("soft"),
+            Target::Anisotropic16 => Some("on"),
             Target::Trainer => Some("off"),
         }
     }
@@ -200,6 +208,8 @@ impl Target {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::TextureSharpness
+            | Target::Anisotropic16
             | Target::Trainer
             | Target::Language => false,
         }
@@ -324,6 +334,7 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const TEXTURE_SHARPNESS: &[Choice] = &[c("off", 0.0), c("soft", 1.0), c("full", 2.0)];
 /// The colour filters' saturation and contrast.
 const COLOR_SCALE: &[Choice] = &[
     c("0.5", 0.5),
@@ -855,6 +866,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_LETTERBOX"),
+    },
+    Setting {
+        key: "texture_sharpness",
+        page: Page::Picture,
+        label: "Texture sharpness",
+        about: "How fine the game's textures are drawn while DLSS or FSR scales the picture up. Soft, the default: as fine as the output calls for. Full: one level finer still, as the game asks its own upscaler, which can make lit roads sparkle at night. Off: as fine as the smaller picture. Taken into account at the next start.",
+        target: Target::TextureSharpness,
+        choices: TEXTURE_SHARPNESS,
+        when: When::Start("the game's samplers are made once, at its start"),
+        env: Some("LEONIDA_SECONDARY_MIP_BIAS"),
+    },
+    Setting {
+        key: "anisotropic_16",
+        page: Page::Picture,
+        label: "16x anisotropic filtering",
+        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default. Taken into account at the next start.",
+        target: Target::Anisotropic16,
+        choices: SWITCH,
+        when: When::Start("the game's samplers are made once, at its start"),
+        env: Some("LEONIDA_ANISO_16"),
     },
     Setting {
         key: "frame_generation",

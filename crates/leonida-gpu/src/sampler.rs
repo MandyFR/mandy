@@ -3,6 +3,7 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -89,23 +90,50 @@ impl Fields {
 /// reads then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpscalerBias {
-    /// Left out (the default).
+    /// Left out.
     Off,
     /// One level less, never above 0: `log2(render / output)`, the level the picture's own size
     /// calls for. What shimmers at one level finer (woven cloth, gratings, wet tar under
-    /// headlights) shimmers less.
+    /// headlights) shimmers less. The default.
     Soft,
     /// As the title gives it.
     Title,
 }
 
+/// What the `texture_sharpness` option asks for ([`ask_texture_sharpness`]).
+static ASKED_BIAS: AtomicU32 = AtomicU32::new(SOFT);
+const SOFT: u32 = 1;
+
+/// The `texture_sharpness` option: 0 the title's bias for its upscaler left out, 1 softened, 2 whole. Given as
+/// the settings are loaded, ahead of the title's first sampler, which reads it once; the variable goes ahead of it.
+pub fn ask_texture_sharpness(mode: u32) {
+    ASKED_BIAS.store(mode, Relaxed);
+}
+
+/// The number of [`ask_texture_sharpness`] for a word of `LEONIDA_SECONDARY_MIP_BIAS`.
+pub fn parse_texture_sharpness(word: &str) -> Option<u32> {
+    match UpscalerBias::parse(word)? {
+        UpscalerBias::Off => Some(0),
+        UpscalerBias::Soft => Some(SOFT),
+        UpscalerBias::Title => Some(2),
+    }
+}
+
 impl UpscalerBias {
+    fn asked() -> Self {
+        match ASKED_BIAS.load(Relaxed) {
+            0 => Self::Off,
+            2 => Self::Title,
+            _ => Self::Soft,
+        }
+    }
+
     /// The word of `LEONIDA_SECONDARY_MIP_BIAS`; `None` for one it does not know.
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "off" | "false" | "no" => Some(Self::Off),
+            "0" | "off" | "false" | "no" => Some(Self::Off),
             "soft" => Some(Self::Soft),
-            "title" | "1" | "on" | "true" | "yes" => Some(Self::Title),
+            "title" | "full" | "1" | "on" | "true" | "yes" => Some(Self::Title),
             _ => None,
         }
     }
@@ -131,16 +159,21 @@ impl UpscalerBias {
     }
 }
 
-/// `LEONIDA_SECONDARY_MIP_BIAS`, read and said once.
+/// `LEONIDA_SECONDARY_MIP_BIAS`, else the option, read and said once.
 pub(crate) fn upscaler_bias() -> UpscalerBias {
     static MODE: OnceLock<UpscalerBias> = OnceLock::new();
     *MODE.get_or_init(|| {
         let value = std::env::var("LEONIDA_SECONDARY_MIP_BIAS").unwrap_or_default();
         let mode = UpscalerBias::parse(&value).unwrap_or_else(|| {
-            tracing::warn!("LEONIDA_SECONDARY_MIP_BIAS={value:?} is none of off, soft and title: off");
-            UpscalerBias::Off
+            if !value.trim().is_empty() {
+                tracing::warn!("LEONIDA_SECONDARY_MIP_BIAS={value:?} is none of off, soft and title: as the option says");
+            }
+            UpscalerBias::asked()
         });
-        tracing::info!(?mode, "samplers: the level bias the title sets for its upscaler (LEONIDA_SECONDARY_MIP_BIAS)");
+        tracing::info!(
+            ?mode,
+            "samplers: the level bias the title sets for its upscaler (texture_sharpness, LEONIDA_SECONDARY_MIP_BIAS)"
+        );
         mode
     })
 }
@@ -182,16 +215,23 @@ fn level_bias(primary: f32, secondary: f32, mode: UpscalerBias) -> f32 {
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
-/// `LEONIDA_ANISO_16`: the samplers the title makes that filter anisotropically do it at 16 to 1,
-/// not at its own ratio (2 to 8). Off unless asked. Not the ones in the shaders (static samplers):
+/// What the `anisotropic_16` option asks for ([`ask_aniso_16`]).
+static ASKED_ANISO: AtomicBool = AtomicBool::new(true);
+
+/// The `anisotropic_16` option, given as [`ask_texture_sharpness`]; the variable goes ahead of it.
+pub fn ask_aniso_16(on: bool) {
+    ASKED_ANISO.store(on, Relaxed);
+}
+
+/// `LEONIDA_ANISO_16`, else the option: the samplers the title makes that filter anisotropically do it at 16 to 1,
+/// not at its own ratio (2 to 8). On unless turned off. Not the ones in the shaders (static samplers):
 /// they are part of the pipelines, which would be made again.
 fn aniso_16() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_ANISO_16");
-        if on {
-            tracing::info!("samplers: the title's anisotropic ones filter at 16 to 1 (LEONIDA_ANISO_16)");
-        }
+        let said = std::env::var("LEONIDA_ANISO_16").is_ok_and(|v| !v.trim().is_empty());
+        let on = if said { leonida_core::switch::on("LEONIDA_ANISO_16") } else { ASKED_ANISO.load(Relaxed) };
+        tracing::info!(on, "samplers: the title's anisotropic ones filter at 16 to 1 (anisotropic_16, LEONIDA_ANISO_16)");
         on
     })
 }
@@ -305,10 +345,10 @@ mod tests {
     #[test]
     fn the_switch_takes_its_words_and_those_it_had() {
         for (words, mode) in [
-            (&["title", "1", "on", "true", "yes", " Title ", "1 "][..], Some(UpscalerBias::Title)),
+            (&["title", "full", "1", "on", "true", "yes", " Title ", "1 "][..], Some(UpscalerBias::Title)),
             (&["soft", "SOFT", " soft\t"][..], Some(UpscalerBias::Soft)),
-            (&["", " ", "off", "0", "false", "no", "OFF"][..], Some(UpscalerBias::Off)),
-            (&["2", "-0.5", "auto", "softer"][..], None),
+            (&["off", "0", "false", "no", "OFF"][..], Some(UpscalerBias::Off)),
+            (&["", " ", "2", "-0.5", "auto", "softer"][..], None),
         ] {
             for word in words {
                 assert_eq!(UpscalerBias::parse(word), mode, "{word:?}");
@@ -387,10 +427,10 @@ mod tests {
         }
     }
 
-    /// Without `LEONIDA_SECONDARY_MIP_BIAS`, the secondary bias word is left
-    /// out (the default since 2.1.1, as before 2.1.0).
+    /// Without `LEONIDA_SECONDARY_MIP_BIAS` and with the option at its default, the title's bias for its upscaler is
+    /// softened: a level less than it gives, for the picture's own size.
     #[test]
-    fn console_leaves_the_secondary_bias_out_by_default() {
+    fn console_softens_the_secondary_bias_by_default() {
         if std::env::var_os("LEONIDA_SECONDARY_MIP_BIAS").is_some() {
             return;
         }
@@ -399,6 +439,14 @@ mod tests {
         words[10] = 8.0f32.to_bits();
         words[11] = 0.5f32.to_bits();
         words[12] = (-1.5f32).to_bits();
-        assert_eq!(console(&words).MipLODBias.to_bits(), 0.5f32.to_bits());
+        assert_eq!(console(&words).MipLODBias, 0.5 - 0.5);
+    }
+
+    #[test]
+    fn the_option_s_numbers_are_the_words_modes() {
+        for (word, number) in [("off", Some(0)), ("soft", Some(1)), ("full", Some(2)), ("title", Some(2)), ("sharp", None)] {
+            assert_eq!(parse_texture_sharpness(word), number, "{word}");
+        }
+        assert_eq!(UpscalerBias::asked(), UpscalerBias::Soft, "unless another is asked for");
     }
 }
