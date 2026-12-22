@@ -438,7 +438,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   Its `2475487` is the source of the plain zlib reads kept across runs in the storage layer's store
   (`LEONIDA_DSTORAGE_STORE_ZLIB`, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`, `crates/leonida-hle/src/modules/dstorage/store.rs`):
   their own budget, the key's place, the smallest size kept and the tests. The drive's free space kept (10 GiB) is this
-  tree's.
+  tree's. That it is off by default comes from its `fd610c0`, after players' freezes there.
   Its `9ae1b88`, `7fc23cf` and `658fe2e` are the source of the unused staging slots of ended threads given back
   (`LEONIDA_STAGE_EXITED_THREADS`, `sweep_mines` in `descriptor/stage.rs`), of the bounds on the spatial audio
   fallback's passes (`LEONIDA_AUDIO_FALLBACK_GUARD`, `crates/leonida-hle/src/spatial_fallback.rs`) and of the reports
