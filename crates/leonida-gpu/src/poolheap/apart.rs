@@ -53,8 +53,9 @@ pub(super) struct Item<'a> {
     pub(super) heap: usize,
     /// In tiles: placed whole, not reserved.
     pub(super) whole: bool,
-    /// The title's pages under it, in address order, each once.
-    pub(super) pages: &'a [[usize; 2]],
+    /// The title's page under each of its tiles (`super::page_slots`).
+    pub(super) pages: &'a [Option<[usize; 2]>],
+    /// Its title bytes on each page mapped under it, in address order.
     pub(super) spans: &'a [Span],
 }
 
@@ -79,7 +80,9 @@ pub(super) fn lay_out(items: &[Item], shares: &mut [Vec<bool>], rules: Rules, ti
     let n = items.len();
     let descs: Vec<D3D12_RESOURCE_DESC> = items.iter().map(|o| o.desc).collect();
     let sizes: Vec<u64> = items.iter().map(|o| o.size).collect();
-    let pages_of: Vec<Vec<[usize; 2]>> = items.iter().map(|o| o.pages.to_vec()).collect();
+    // (A place without a page is covered by nobody: its tile is its own.)
+    let pages_of: Vec<Vec<[usize; 2]>> =
+        items.iter().map(|o| o.pages.iter().map(|p| p.unwrap_or_default()).collect()).collect();
     let covered: Vec<Vec<bool>> = items.iter().map(|o| covered_pages(o.pages, o.spans)).collect();
     let mut isolated = if rules.hdr { isolate(&descs, &sizes, &pages_of, &covered, shares) } else { 0 };
     let max_overlap: Option<Vec<Vec<u64>>> = rules.limit.then(|| {
@@ -211,8 +214,15 @@ fn partly_placed((heap_a, at_a, size_a): (usize, u64, u64), (heap_b, at_b, size_
     heap_a == heap_b && (at_a, size_a) != (at_b, size_b) && at_a < at_b + size_b && at_b < at_a + size_a
 }
 
-fn covered_pages(pages: &[[usize; 2]], spans: &[Span]) -> Vec<bool> {
-    pages.iter().map(|&page| spans.iter().any(|&(p, lo, hi)| p == page && lo == 0 && hi == PAGE)).collect()
+/// Which of a member's places it covers whole: only there may another member
+/// go on its tile. Of a page mapped twice, the first place is the one asked
+/// (`spans` in address order): the page whole at the second does not make
+/// the first one's tile whole.
+fn covered_pages(pages: &[Option<[usize; 2]>], spans: &[Span]) -> Vec<bool> {
+    pages
+        .iter()
+        .map(|&page| page.and_then(|page| spans.iter().find(|s| s.0 == page)).is_some_and(|&(_, lo, hi)| lo == 0 && hi == PAGE))
+        .collect()
 }
 
 fn common_bytes(spans: &[&[Span]]) -> Vec<Vec<u64>> {
@@ -623,6 +633,11 @@ mod tests {
         (0..n).map(|i| (0..n).map(|j| i != j && pages_of[i].iter().any(|p| pages_of[j].contains(p))).collect()).collect()
     }
 
+    /// A member's places, each with its page.
+    fn mapped(pages: &[[usize; 2]]) -> Vec<Option<[usize; 2]>> {
+        pages.iter().copied().map(Some).collect()
+    }
+
     fn covered_all(pages_of: &[Vec<[usize; 2]>]) -> Vec<Vec<bool>> {
         pages_of.iter().map(|pages| vec![true; pages.len()]).collect()
     }
@@ -757,7 +772,7 @@ mod tests {
         let pages_of = vec![vec![p], vec![p]];
         let shares = shares_of(&pages_of);
         assert!(shares[0][1], "both lie on one page");
-        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&spans).map(|(pages, its)| covered_pages(pages, its)).collect();
+        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&spans).map(|(pages, its)| covered_pages(&mapped(pages), its)).collect();
         assert_eq!(covered, [[false], [false]]);
         let common = common_bytes(&[&spans[0], &spans[1]]);
         assert_eq!(common[0][1], 0);
@@ -771,7 +786,7 @@ mod tests {
             assert_eq!(top, 2);
         }
         let full: [Vec<Span>; 2] = [vec![(p, 0, PAGE)], vec![(p, 0, PAGE)]];
-        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&full).map(|(pages, its)| covered_pages(pages, its)).collect();
+        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&full).map(|(pages, its)| covered_pages(&mapped(pages), its)).collect();
         let common = common_bytes(&[&full[0], &full[1]]);
         let both = (allowed_overlap(common[0][1], T, T, T, T) / T) as u32;
         let budget = vec![vec![0, both], vec![both, 0]];
@@ -834,7 +849,7 @@ mod tests {
         let (p0, p1) = ([5, 0], [5, 1]);
         let spans: [Vec<Span>; 2] = [vec![(p0, 0, PAGE), (p1, 0, half)], vec![(p1, half, PAGE), (p0, 0, PAGE)]];
         let pages_of = vec![vec![p0, p1], vec![p1, p0]];
-        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&spans).map(|(pages, its)| covered_pages(pages, its)).collect();
+        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&spans).map(|(pages, its)| covered_pages(&mapped(pages), its)).collect();
         assert_eq!(covered, vec![vec![true, false], vec![false, true]]);
         let sizes = vec![2 * T, 2 * T];
         let mut shares = shares_of(&pages_of);
@@ -1045,6 +1060,7 @@ mod tests {
         let target = texture(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         let (p0, p1) = ([1, 0], [1, 1]);
         let pages = [vec![p0], vec![p0, p1]];
+        let places = pages.each_ref().map(|its| mapped(its));
         let spans: [Vec<Span>; 2] = [vec![(p0, 0, PAGE)], vec![(p0, 0, PAGE), (p1, 0, PAGE)]];
         let item = |i: usize| Item {
             address: i << 20,
@@ -1054,7 +1070,7 @@ mod tests {
             alignment: T,
             heap: 0,
             whole: false,
-            pages: &pages[i],
+            pages: &places[i],
             spans: &spans[i],
         };
         let items = [item(0), item(1)];
@@ -1071,9 +1087,43 @@ mod tests {
         }
         let shares = shares_of(&pages);
         let input: Vec<super::super::tiles::Member> = (0..2)
-            .map(|i| super::super::tiles::Member { tiles: 2, align: 1, whole: false, pages: pages[i].clone() })
+            .map(|i| super::super::tiles::Member { tiles: 2, align: 1, whole: false, pages: places[i].clone() })
             .collect();
         assert_eq!(super::super::tiles::lay_out(&input, &shares).top, 2, "the layout before overlapped them whole");
+    }
+
+    /// A hole or a page mapped twice in a member moves none of the tiles
+    /// behind it, whichever member is placed whole.
+    #[test]
+    fn a_hole_or_a_page_mapped_twice_moves_no_other_tile() {
+        let target = texture(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let (a, b) = ([3, 0], [3, 1]);
+        for spans in [vec![(a, 0, PAGE), (b, 0, PAGE)], vec![(a, 0, PAGE), (a, 0, PAGE), (b, 0, PAGE)]] {
+            let places = [vec![Some(a), None, Some(b)], vec![Some(b)]];
+            let spans: [Vec<Span>; 2] = [spans, vec![(b, 0, PAGE)]];
+            assert_eq!(covered_pages(&places[0], &spans[0]), [true, false, true]);
+            for whole in [false, true] {
+                let item = |i: usize| Item {
+                    address: i << 20,
+                    desc: target,
+                    bytes: spans[i].len() as u64 * T,
+                    size: places[i].len() as u64 * T,
+                    alignment: T,
+                    heap: 0,
+                    whole: whole && i == 0,
+                    pages: &places[i],
+                    spans: &spans[i],
+                };
+                let mut shares = shares_of(&[vec![a, b], vec![b]]);
+                let laid = lay_out(&[item(0), item(1)], &mut shares, Rules { limit: true, hdr: false }, true, 1);
+                assert_eq!(laid.tops[0].0, 3 * T);
+                assert_eq!(laid.maps[1].as_deref(), Some(&[2][..]), "whole {whole}");
+                assert_eq!(laid.maps[0].as_deref(), (!whole).then_some(&[0, 1, 2][..]));
+            }
+        }
+        // The page whole at its second place only: its tile, at the first one, is not.
+        let spans: Vec<Span> = vec![(a, PAGE / 2, PAGE), (a, 0, PAGE)];
+        assert_eq!(covered_pages(&[Some(a), None], &spans), [false, false]);
     }
 
     /// The layout with the HDR rule, both ways, is sound and marks the pairs
@@ -1082,6 +1132,7 @@ mod tests {
     fn hdr_members_on_the_same_pages_share_and_must_keep_their_tiles() {
         let descs = [rw_texture(DXGI_FORMAT_R16G16B16A16_FLOAT), rw_texture(DXGI_FORMAT_R11G11B10_FLOAT)];
         let pages = vec![[3, 0], [3, 1]];
+        let places = mapped(&pages);
         let spans: Vec<Span> = pages.iter().map(|&p| (p, 0, PAGE)).collect();
         for (second, isolated, top) in [(2 * T, 0, 2 * T), (3 * T, 1, 5 * T)] {
             let item = |i: usize, size: u64| Item {
@@ -1092,7 +1143,7 @@ mod tests {
                 alignment: T,
                 heap: 0,
                 whole: false,
-                pages: &pages,
+                pages: &places,
                 spans: &spans,
             };
             let items = [item(0, 2 * T), item(1, second)];

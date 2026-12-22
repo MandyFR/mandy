@@ -57,9 +57,13 @@
 //! second tier, an NVIDIA card, not under Wine), a member's copy is a
 //! reserved resource instead and each of its 64 KiB tiles is mapped to a
 //! tile of the heap ([`tiles::lay_out`]): one heap tile for each of the
-//! title's pages, its `k`th tile on the tile of its `k`th page (address
-//! order), so that members share heap tiles exactly where the title has
-//! them share pages. A heap tile holds only members that share a page with
+//! title's pages, its tile at an offset on the tile of the page the title
+//! mapped at that offset ([`page_slots`]), so that members share heap tiles
+//! exactly where the title has them share pages. An offset with no page
+//! under it, or with one the member has at a lower offset already, gets a
+//! heap tile of its own: counting only the distinct pages put every tile
+//! behind it on another page's, so that a write of what shares that page
+//! went over other texels. A heap tile holds only members that share a page with
 //! each other, the restriction above tile by tile, in every build
 //! ([`tiles::lay_out`] splits the members over a page into groups that do;
 //! a layout that broke it would be dropped for the placed one). What the
@@ -1380,11 +1384,6 @@ fn lay_out_with(
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
-    // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
@@ -1395,8 +1394,8 @@ fn lay_out_with(
         heap: usize,
         /// In the tiled layout: placed whole, not reserved.
         whole: bool,
-        /// The title's pages under it, in address order, each once.
-        pages: Vec<[usize; 2]>,
+        /// The title's page under each of its tiles ([`page_slots`]).
+        pages: Vec<Option<[usize; 2]>>,
         /// Its title bytes on each page under it.
         spans: Vec<Span>,
     }
@@ -1417,12 +1416,7 @@ fn lay_out_with(
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut its: Vec<[usize; 2]> = Vec::new();
-        for page in under(address, m.end) {
-            if !its.contains(&page) {
-                its.push(page);
-            }
-        }
+        let its = page_slots(&pages, address, m.end);
         if its.is_empty() {
             continue;
         }
@@ -1455,8 +1449,8 @@ fn lay_out_with(
             };
             largest(&[placed, castable, in_tiles, castable_in_tiles])
         };
-        for &page in &its {
-            by_page.entry(page).or_default().push(ones.len());
+        for page in its.iter().flatten() {
+            by_page.entry(*page).or_default().push(ones.len());
         }
         let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
         let spans = pages[first..]
@@ -1756,9 +1750,16 @@ fn lay_out_with(
             cost as f64 / f64::from(1 << 20),
         ));
     }
+    // Tiles that stand for no page ([`page_slots`]), and the members with one.
+    let skips: Vec<usize> = ones.iter().map(|o| o.pages.iter().filter(|p| p.is_none()).count()).collect();
+    let skipped_text = match skips.iter().sum::<usize>() {
+        0 => String::new(),
+        n => format!("; {n} offsets of {} members over a hole or a page mapped twice", skips.iter().filter(|&&n| n > 0).count()),
+    };
     let text = format!(
         "alias pool: {:#x}+{:#x} laid out on the host in {}: {}; {} members of {} with pages under them ({} placed \
-         whole), in {} heap(s), members overlapping only where the title has them share a page{apart_text}{by_format_text}",
+         whole), in {} heap(s), members overlapping only where the title has them share a \
+         page{skipped_text}{apart_text}{by_format_text}",
         range.0,
         range.1 - range.0,
         if tiled { "64 KiB tiles" } else { "placed resources" },
@@ -1784,6 +1785,25 @@ fn lay_out_with(
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Relaxed);
     Ok(Layout { id, range, placement, heaps, held, places, uses, released: HashSet::new() })
+}
+
+/// The title's page under each 64 KiB of the member at `[address, end)`, by
+/// its offset from the member's first page, out of what is `mapped` in the
+/// pool (address, page; in address order). `None` where nothing is mapped,
+/// and where the page is one the member has at a lower offset: neither
+/// stands for a page, but both keep their place, so that the tiles behind
+/// them stay on their own pages'. Empty for a member with no page at all.
+/// (Source: docs/credits.md.)
+fn page_slots(mapped: &[(usize, [usize; 2])], address: usize, end: usize) -> Vec<Option<[usize; 2]>> {
+    let base = address & !(PAGE - 1);
+    let first = mapped.partition_point(|p| p.0 < base);
+    let mut slots: Vec<Option<[usize; 2]>> = Vec::new();
+    for &(at, page) in mapped[first..].iter().take_while(|p| p.0 < end) {
+        slots.resize((at - base) / PAGE, None);
+        let again = slots.contains(&Some(page));
+        slots.push((!again).then_some(page));
+    }
+    slots
 }
 
 /// A member as the placed layout sees it.
@@ -1980,8 +2000,9 @@ pub(crate) mod tiles {
         pub(crate) align: u32,
         /// Placed whole (one range of the heap), not reserved.
         pub(crate) whole: bool,
-        /// The title's pages under it, in address order, each once.
-        pub(crate) pages: Vec<[usize; 2]>,
+        /// The title's page under each of its tiles (`super::page_slots`):
+        /// each page once, `None` for a tile that stands for none.
+        pub(crate) pages: Vec<Option<[usize; 2]>>,
     }
 
     /// A layout: each whole member's first tile (0 for the others), each
@@ -2030,7 +2051,8 @@ pub(crate) mod tiles {
     /// may share a heap tile (the title has them share a page, and they are
     /// not kept apart).
     ///
-    /// A member's `k`th tile stands for its `k`th page. The reserved members
+    /// A member's `k`th tile stands for the page at its `k`th place, if there
+    /// is one there. The reserved members
     /// over a page go in groups that all share with each other, in member
     /// order: one group where `shares` says so of all of them (as the
     /// title's pages alone do), more where a pair of them is kept apart.
@@ -2041,9 +2063,11 @@ pub(crate) mod tiles {
     /// yet goes on the tile that stands for that page in its range, where
     /// that tile takes the whole group. Then every other group, in the
     /// order of the pages' names, on the first tile of the whole ones' that
-    /// takes all of it, else on a new tile. Last, a reserved member's tiles
+    /// takes all of it, else on a new tile. Then a reserved member's tiles
     /// past its pages (a host copy larger than the title's), each on the
-    /// first tile that takes it, else on a new one. Every member goes on a
+    /// first tile that takes it, else on a new one. Last, its tiles that
+    /// stand for no page among its pages, each on a new tile nothing else
+    /// goes on. Every member goes on a
     /// tile only where it shares with every member there, so every tile
     /// holds only members that share with each other, and none twice
     /// ([`sound`]), whatever `shares` says.
@@ -2054,8 +2078,8 @@ pub(crate) mod tiles {
         // for it (a page past a member's tiles is not one of its tiles).
         let mut over: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
         for (i, m) in members.iter().enumerate().filter(|(_, m)| !m.whole) {
-            for &page in m.pages.iter().take(m.tiles as usize) {
-                over.entry(page).or_default().push(i);
+            for page in m.pages.iter().take(m.tiles as usize).flatten() {
+                over.entry(*page).or_default().push(i);
             }
         }
         // Each page's groups, in the pages' order (index into `groups`).
@@ -2092,6 +2116,7 @@ pub(crate) mod tiles {
             }
             whole[i] = at as u32;
             for (k, page) in m.pages.iter().take(count).enumerate() {
+                let Some(page) = page else { continue };
                 for &g in groups_of.get(page).map_or(&[][..], Vec::as_slice) {
                     let them = &groups[g].1;
                     if tile_of[g].is_none() && them.iter().all(|&j| heap.takes(at + k, j)) {
@@ -2124,9 +2149,17 @@ pub(crate) mod tiles {
             }
         }
         let mut maps: Vec<Option<Vec<u32>>> = vec![None; n];
+        // The tiles that stand for no page among a member's pages.
+        let mut own: Vec<(usize, usize)> = Vec::new();
         for (i, m) in members.iter().enumerate().filter(|(_, m)| !m.whole) {
-            let mut map: Vec<u32> =
-                m.pages.iter().take(m.tiles as usize).filter_map(|p| tile_for.get(&(i, *p)).copied()).collect();
+            let mut map: Vec<u32> = Vec::with_capacity(m.tiles as usize);
+            for page in m.pages.iter().take(m.tiles as usize) {
+                let tile = page.and_then(|p| tile_for.get(&(i, p)).copied());
+                if tile.is_none() {
+                    own.push((i, map.len()));
+                }
+                map.push(tile.unwrap_or(u32::MAX));
+            }
             // Its tiles past its pages. (A tile that does not take it now
             // never will while only its own tiles are added: one cursor.)
             let mut t = 0;
@@ -2138,6 +2171,14 @@ pub(crate) mod tiles {
                 t += 1;
             }
             maps[i] = Some(map);
+        }
+        // Behind every other tile, so that nothing went on them.
+        for (i, k) in own {
+            let t = heap.on.len();
+            heap.put(t, i);
+            if let Some(map) = &mut maps[i] {
+                map[k] = t as u32;
+            }
         }
         Laid { whole, maps, top: heap.on.len() as u32, work: heap.work.get() }
     }
@@ -2371,7 +2412,7 @@ mod tile_tests {
     use super::tiles::{Member, Uses, heap_byte, lay_out, runs, sound};
     use super::{
         Block, D3D12_RESOURCE_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, Pending, Span, buffer_desc, common_bytes,
-        heap_bytes, in_part, kept_apart, largest, pack_placed, reserved_desc, tiles_for, whole_in_tiles,
+        heap_bytes, in_part, kept_apart, largest, pack_placed, page_slots, reserved_desc, tiles_for, whole_in_tiles,
     };
 
     const T: u64 = 64 << 10;
@@ -2412,7 +2453,12 @@ mod tile_tests {
             let tiles = (pages.len() as u64 + rnd.below(5)).saturating_sub(2).max(1) as u32;
             let whole = rnd.below(5) == 0;
             let align = if whole { 1 << rnd.below(3) } else { 1 };
-            members.push(Member { tiles, align, whole, pages: pages.into_iter().map(page).collect() });
+            // (A few with an offset over no page of its own.)
+            let mut pages: Vec<_> = pages.into_iter().map(|n| Some(page(n))).collect();
+            if rnd.below(4) == 0 {
+                pages.insert(rnd.below(pages.len() as u64) as usize, None);
+            }
+            members.push(Member { tiles, align, whole, pages });
         }
         members
     }
@@ -2427,7 +2473,7 @@ mod tile_tests {
     }
 
     fn reserved(tiles: u32, pages: &[usize]) -> Member {
-        Member { tiles, align: 1, whole: false, pages: pages.iter().map(|&n| page(n)).collect() }
+        Member { tiles, align: 1, whole: false, pages: pages.iter().map(|&n| Some(page(n))).collect() }
     }
 
     /// Who shares a page with whom, from the members' pages (as the pool
@@ -2437,7 +2483,7 @@ mod tile_tests {
         let mut s = vec![vec![false; n]; n];
         for i in 0..n {
             for j in 0..n {
-                s[i][j] = i != j && members[i].pages.iter().any(|p| members[j].pages.contains(p));
+                s[i][j] = i != j && members[i].pages.iter().any(|p| p.is_some() && members[j].pages.contains(p));
             }
         }
         s
@@ -2483,6 +2529,51 @@ mod tile_tests {
     }
 
     #[test]
+    fn the_places_of_a_member_are_its_offsets_with_holes_and_pages_mapped_twice() {
+        let [a, b, c] = [1, 2, 3].map(page);
+        // Another member before and one behind; a hole at the third place.
+        let mapped = [(0, c), (2 * P, a), (3 * P, b), (5 * P, c), (6 * P, a)];
+        assert_eq!(page_slots(&mapped, 2 * P, 6 * P), [Some(a), Some(b), None, Some(c)]);
+        // From the middle of a page, and to the middle of one: the same places.
+        assert_eq!(page_slots(&mapped, 2 * P + 100, 5 * P + 1), [Some(a), Some(b), None, Some(c)]);
+        // A page mapped twice stands for its first place alone.
+        assert_eq!(page_slots(&mapped, 2 * P, 7 * P), [Some(a), Some(b), None, Some(c), None]);
+        // A hole at the start, and a member with no page.
+        assert_eq!(page_slots(&mapped, P, 3 * P), [None, Some(a)]);
+        assert!(page_slots(&mapped, 4 * P, 5 * P).is_empty());
+        assert!(page_slots(&mapped, 7 * P, 9 * P).is_empty());
+    }
+
+    #[test]
+    fn a_hole_or_a_page_mapped_twice_moves_no_other_tile() {
+        // A over page 1, nothing, page 2; B over page 2: B's tile is A's
+        // third, not its second.
+        for whole in [false, true] {
+            let a = Member { tiles: 3, align: 1, whole, pages: vec![Some(page(1)), None, Some(page(2))] };
+            let members = [a, reserved(1, &[2])];
+            let shares = shares_of(&members);
+            let laid = lay_out(&members, &shares);
+            assert!(sound(&members, &shares, &laid));
+            assert_eq!(laid.top, 3);
+            let b = laid.maps[1].as_ref().unwrap()[0];
+            match &laid.maps[0] {
+                Some(a) => assert_eq!(a[2], b),
+                None => assert_eq!(laid.whole[0] + 2, b),
+            }
+        }
+        // The tile of the empty place is nobody else's, a copy with tiles
+        // past its pages included.
+        let a = Member { tiles: 3, align: 1, whole: false, pages: vec![Some(page(1)), None, Some(page(2))] };
+        let members = [a, reserved(4, &[2])];
+        let shares = shares_of(&members);
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        let (a, b) = (laid.maps[0].as_ref().unwrap(), laid.maps[1].as_ref().unwrap());
+        assert_eq!(a[2], b[0]);
+        assert!(!b.contains(&a[1]), "{a:?} {b:?}");
+    }
+
+    #[test]
     fn a_copy_larger_than_its_pages_takes_tiles_only_where_everything_shares_with_it() {
         // A: 4 tiles over 2 pages (1 2); B over page 2; C over page 9.
         let members = [reserved(4, &[1, 2]), reserved(1, &[2]), reserved(1, &[9])];
@@ -2502,7 +2593,7 @@ mod tile_tests {
         // D: depth, placed whole, 2 tiles aligned on 2, over pages 1 2. A
         // over page 2 (shares with D); E over 3 (shares with nobody).
         let members = [
-            Member { tiles: 2, align: 2, whole: true, pages: vec![page(1), page(2)] },
+            Member { tiles: 2, align: 2, whole: true, pages: vec![Some(page(1)), Some(page(2))] },
             reserved(1, &[2]),
             reserved(2, &[3, 4]),
         ];
@@ -2571,7 +2662,7 @@ mod tile_tests {
             let tiles = count as u32 + u32::from(i % 5 == 0) * 2;
             members.push(reserved(tiles, &pages));
         }
-        members.push(Member { tiles: 64, align: 64, whole: true, pages: (0..64).map(page).collect() });
+        members.push(Member { tiles: 64, align: 64, whole: true, pages: (0..64).map(|n| Some(page(n))).collect() });
         let mut shares = shares_of(&members);
         let laid = lay_out(&members, &shares);
         assert!(sound(&members, &shares, &laid));
@@ -2602,7 +2693,7 @@ mod tile_tests {
         // own, then new ones): 541 here, not a scan from the first tile for
         // each (about 9,900).
         let members = [
-            Member { tiles: 100, align: 1, whole: true, pages: (0..100).map(page).collect() },
+            Member { tiles: 100, align: 1, whole: true, pages: (0..100).map(|n| Some(page(n))).collect() },
             reserved(40, &[200]),
         ];
         let shares = shares_of(&members);
@@ -2692,7 +2783,7 @@ mod tile_tests {
         assert_eq!(laid.top, 2);
         // Over a page of a whole one it is kept apart from: not on its
         // tiles.
-        let members = [Member { tiles: 2, align: 1, whole: true, pages: vec![page(1), page(2)] }, reserved(1, &[2])];
+        let members = [Member { tiles: 2, align: 1, whole: true, pages: vec![Some(page(1)), Some(page(2))] }, reserved(1, &[2])];
         let apart = vec![vec![false; 2]; 2];
         let laid = lay_out(&members, &apart);
         assert!(sound(&members, &apart, &laid));
@@ -3011,8 +3102,8 @@ mod format_tests {
             assert!(!shares[0][1] && !shares[1][0]);
             if tiled {
                 let input = [
-                    Member { tiles: 4, align: 1, whole: false, pages: [1, 2, 3, 4].map(page).to_vec() },
-                    Member { tiles: 2, align: 1, whole: false, pages: [3, 4].map(page).to_vec() },
+                    Member { tiles: 4, align: 1, whole: false, pages: [1, 2, 3, 4].map(|n| Some(page(n))).to_vec() },
+                    Member { tiles: 2, align: 1, whole: false, pages: [3, 4].map(|n| Some(page(n))).to_vec() },
                 ];
                 let laid = lay_out(&input, &shares);
                 assert!(sound(&input, &shares, &laid));
