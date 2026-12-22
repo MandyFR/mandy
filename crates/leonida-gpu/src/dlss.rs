@@ -2349,7 +2349,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 ctx.flags & FFX_DEPTH_INVERTED != 0,
             );
             match crate::rr::record(list, targets, albedo_srgb, render, &camera, hit) {
-                Ok(outputs) => Some((feature, outputs, camera)),
+                Ok(outputs) => {
+                    // With `LEONIDA_RR_WATER`, the water of this frame over what the G-buffer has.
+                    crate::rr::water::overlay(list, &outputs, depth_view, ctx.flags & FFX_DEPTH_INVERTED != 0, &camera);
+                    Some((feature, outputs, camera))
+                }
                 Err(why) => {
                     crate::rr::broke(why, "");
                     None

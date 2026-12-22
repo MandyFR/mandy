@@ -21,11 +21,13 @@
 //! With `LEONIDA_RR_HIT_DISTANCE` ([`hit`], off by default) the distance the
 //! reflections' rays went, which the title's reflection resolve holds for a
 //! moment, is copied, filtered by the decode pass and given to NGX
-//! (`DLSSD.SpecularHitDistance`).
+//! (`DLSSD.SpecularHitDistance`). With `LEONIDA_RR_WATER` ([`water`], off by default) the title's
+//! water, drawn after its G-buffer, has its own surface in the guides.
 
 mod decode;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+pub(crate) mod water;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -69,6 +71,7 @@ pub fn ask(on: bool) {
 fn changed(on: bool) {
     gbuffer::watch(on);
     hit::arm(on);
+    water::arm(on);
     if on {
         decode::prepare();
     } else {
@@ -105,6 +108,7 @@ pub(crate) fn broke(why: &str, detail: impl std::fmt::Display) {
         gbuffer::watch(false);
         gbuffer::clear();
         hit::arm(false);
+        water::arm(false);
         tracing::warn!("DLSS Ray Reconstruction failed ({why}{detail}); DLSS Super Resolution for the rest of the run");
     }
 }
@@ -129,11 +133,12 @@ pub(crate) fn fell_back(why: Option<&'static str>) {
 }
 
 /// Ray reconstruction does not answer any more (another upscaler, turned off, broken): the
-/// textures of its guides and of its hit distance go, to be made again by the next frame it has.
+/// textures of its guides, of its hit distance and of the water go, to be made again by the next frame it has.
 /// Costs two free locks where nothing is held.
 pub(crate) fn idle() {
     decode::release();
     hit::idle();
+    water::idle();
 }
 
 pub(crate) fn evaluated() {

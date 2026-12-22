@@ -4262,22 +4262,46 @@ impl State {
     /// whose records lie in a bound heap are read; a view of memory the title placed is not
     /// followed.
     fn rr_hit_views(&self) -> Option<(usize, Option<[f32; 2]>)> {
-        let view = |(slot, dwords): (usize, u64)| {
-            let &Root::Table(base) = self.compute.get(slot)? else { return None };
-            let heap = self.heap_of(base)?;
-            let handle = crate::rr::hit::checked_handle(base, dwords, heap.start, heap.end())?;
-            // Heaps of placed memory can have unreadable backing: probed before the record is read.
-            if !crate::host::read_title(handle as *const u8, &mut [0; 16]) {
-                return None;
-            }
-            crate::descriptor::view(handle)
-        };
-        let View::Shader(source, _) = view(crate::rr::hit::VIEW)? else { return None };
-        let size = match view(crate::rr::hit::REFL_CBV) {
+        let View::Shader(source, _) = self.rr_view(crate::rr::hit::VIEW)? else { return None };
+        let size = match self.rr_view(crate::rr::hit::REFL_CBV) {
             Some(View::Constant(address, bytes)) => crate::rr::hit::read_cbv_size(address, bytes),
             _ => None,
         };
         Some((source, size))
+    }
+
+    /// With `LEONIDA_RR_WATER` (`crate::rr::water::armed`), the title's ray pass for water is bound
+    /// for a dispatch: the two textures it reads are copied for DLSS Ray Reconstruction's guides,
+    /// ahead of the dispatch on `list`.
+    fn observe_rr_water(&self, list: &HostList, p: &HostPipeline) {
+        if !p.stages.iter().any(|s| crate::rr::water::PREPASSES.contains(&s.shader.hash.as_str())) {
+            return;
+        }
+        // The first level and plane of a whole texture; not a view of memory the title placed.
+        let texture = |at| match self.rr_view(at)? {
+            View::Shader(resource, None) => Some(resource),
+            View::Shader(resource, Some(d))
+                if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 =>
+            {
+                Some(resource)
+            }
+            _ => None,
+        };
+        let bound = texture(crate::rr::water::SURFACE).zip(texture(crate::rr::water::DEPTH));
+        crate::rr::water::keep(list, bound.map(|(surface, depth)| [surface, depth]));
+    }
+
+    /// The view `dwords` dwords into the title's compute root table `slot`, for ray
+    /// reconstruction's guides: only of a record that lies in a bound heap.
+    fn rr_view(&self, (slot, dwords): (usize, u64)) -> Option<View> {
+        let &Root::Table(base) = self.compute.get(slot)? else { return None };
+        let heap = self.heap_of(base)?;
+        let handle = crate::rr::hit::checked_handle(base, dwords, heap.start, heap.end())?;
+        // Heaps of placed memory can have unreadable backing: probed before the record is read.
+        if !crate::host::read_title(handle as *const u8, &mut [0; 16]) {
+            return None;
+        }
+        crate::descriptor::view(handle)
     }
 
     /// The host pipeline of the bound pipeline for a draw: in play, one of depth-tested geometry not made yet is
@@ -5890,6 +5914,9 @@ impl State {
         // One relaxed load without `LEONIDA_RR_HIT_DISTANCE` and ray reconstruction.
         if crate::rr::hit::armed() {
             self.observe_rr_hit(list, p);
+        }
+        if crate::rr::water::armed() {
+            self.observe_rr_water(list, p);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -9050,6 +9077,9 @@ impl State {
         }
         if kind == DISPATCH && crate::rr::hit::armed() {
             self.observe_rr_hit(list, p);
+        }
+        if kind == DISPATCH && crate::rr::water::armed() {
+            self.observe_rr_water(list, p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

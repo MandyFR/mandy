@@ -42,7 +42,7 @@ pub(crate) const REFL_CBV: (usize, u64) = (0, 1032);
 /// The bytes of one view descriptor record of the title's heaps.
 const RECORD_BYTES: u64 = 32;
 /// Snapshots in turn: none is written while a list that names it has not run.
-const RING: usize = 4;
+pub(super) const RING: usize = 4;
 /// The snapshots' state between their copies: a shader's read outside the pixel stage (legal on
 /// every queue).
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -225,14 +225,14 @@ struct Newest {
     format: i32,
 }
 
-struct Ring<T> {
+pub(super) struct Ring<T> {
     size: [u32; 2],
     slots: Vec<Arc<T>>,
     next: usize,
     newest: Option<Newest>,
 }
 
-struct State<T> {
+pub(super) struct State<T> {
     ring: Option<Ring<T>>,
     /// Bumped by whatever invalidates what is published or recorded: a capture that began before
     /// it never publishes.
@@ -244,14 +244,14 @@ struct State<T> {
 
 /// A slot taken for a capture. The ring holds one share of every slot, and a list that names it
 /// another until it is reset: a slot with the ring's alone is read and written by nothing.
-struct Taken<T> {
+pub(super) struct Taken<T> {
     generation: u64,
     seq: u64,
     index: usize,
-    slot: Arc<T>,
+    pub(super) slot: Arc<T>,
 }
 
-enum Step<T> {
+pub(super) enum Step<T> {
     Taken(Taken<T>),
     /// There is no ring of this size: the caller makes slots (outside the lock) and installs them.
     Alloc {
@@ -262,7 +262,7 @@ enum Step<T> {
 }
 
 impl<T> State<T> {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         State {
             ring: None,
             generation: 0,
@@ -271,9 +271,17 @@ impl<T> State<T> {
         }
     }
 
+    /// Takes the ring out, for the caller to drop outside the lock: what began before cannot
+    /// publish into one made later.
+    pub(super) fn clear(&mut self) -> Option<Ring<T>> {
+        self.generation = self.generation.wrapping_add(1);
+        self.latest_frame = 0;
+        self.ring.take()
+    }
+
     /// Nothing published stands for `frame` or before it, and no capture begun before this can
     /// publish (ignored for a frame older than one seen).
-    fn invalidate(&mut self, frame: u64) {
+    pub(super) fn invalidate(&mut self, frame: u64) {
         if frame < self.latest_frame {
             return;
         }
@@ -284,7 +292,7 @@ impl<T> State<T> {
         }
     }
 
-    fn begin(&mut self, size: [u32; 2], frame: u64) -> Step<T> {
+    pub(super) fn begin(&mut self, size: [u32; 2], frame: u64) -> Step<T> {
         if frame < self.latest_frame || size.contains(&0) {
             return Step::Busy;
         }
@@ -325,7 +333,7 @@ impl<T> State<T> {
 
     /// Puts the slots made for `size` in place of the ring's, if nothing invalidated since `generation`;
     /// the slot taken, and the old and unused slots (dropped outside the lock by the caller).
-    fn install(
+    pub(super) fn install(
         &mut self,
         size: [u32; 2],
         frame: u64,
@@ -350,7 +358,7 @@ impl<T> State<T> {
 
     /// Whether the capture `taken` for `frame` is now the newest, unless something invalidated or
     /// a newer capture is published.
-    fn publish(&mut self, taken: &Taken<T>, frame: u64, format: i32) -> bool {
+    pub(super) fn publish(&mut self, taken: &Taken<T>, frame: u64, format: i32) -> bool {
         if self.generation != taken.generation || frame < self.latest_frame {
             return false;
         }
@@ -375,7 +383,7 @@ impl<T> State<T> {
 
     /// The newest snapshot, if it was taken for `frame` (never one of another frame), with a share
     /// of its slot for the list that reads it.
-    fn newest_for_frame(&self, frame: u64) -> Option<(Arc<T>, [u32; 2], i32)> {
+    pub(super) fn newest_for_frame(&self, frame: u64) -> Option<(Arc<T>, [u32; 2], i32)> {
         let ring = self.ring.as_ref()?;
         let newest = ring.newest.as_ref().filter(|w| w.frame == frame)?;
         Some((
@@ -805,13 +813,7 @@ pub(crate) fn idle() {
 /// Lets go of the ring, the distance texture and what was said. A list that names one holds its
 /// own share, so a texture goes once the lists that name it have run.
 pub(super) fn release() {
-    let old = {
-        let mut state = rings();
-        // (What began before cannot publish into a ring made later.)
-        state.generation = state.generation.wrapping_add(1);
-        state.latest_frame = 0;
-        state.ring.take()
-    };
+    let old = rings().clear();
     drop(old);
     drop(OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take());
     HOLDING.store(false, Relaxed);
