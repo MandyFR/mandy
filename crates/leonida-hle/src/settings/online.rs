@@ -1673,8 +1673,8 @@ pub(super) mod tests {
             hud.race hud.race.go hud.race.finish hud.race.won hud.shoot.on hud.shoot.off \
             err.no_point err.no_race err.no_story hud.joined hud.left hud.you hud.more hud.key hud.write \
             warning partly typing done.copied done.left done.ended status.off status.connecting status.alone \
-            status.waiting status.players status.code status.code_dead status.offered relay.gone relay.back \
-            hud.not_given hud.not_got err.off err.already err.broken err.no_game err.build \
+            status.waiting status.players status.code status.code_dead status.offered relay.gone relay.back err.busy \
+            err.sent_away hud.not_given hud.not_got err.off err.already err.broken err.no_game err.build \
             err.hook err.saves no_saves err.no_room err.full err.password err.no_answer err.other err.copy err.join_text \
             err.not_said";
         words

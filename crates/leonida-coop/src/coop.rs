@@ -2766,6 +2766,13 @@ fn set_banner_locked(rt: &mut CoopRuntime, text: String, ttl_ms: u64, now_ms: u6
     COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
 }
 
+/// Leonida: a line of the engine's own, in English, that it puts among what the players say. Ours tells the same thing in
+/// the player's language (`online_hud`, `online::together`), so that it is only logged. The players' own lines are
+/// [`push_chat_locked`]'s.
+fn engine_says_locked(_rt: &mut CoopRuntime, about: String, text: String) {
+    tracing::info!("[COOP] {about}: {text}");
+}
+
 fn push_chat_locked(rt: &mut CoopRuntime, sender: String, text: String) {
     let clean_text: String = text.trim().chars().take(120).collect();
     if clean_text.is_empty() {
@@ -5771,7 +5778,7 @@ pub fn kick_or_ban_peer(target_peer_id: u32, ban: bool) -> bool {
         COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
         let verb = if ban { "Banned" } else { "Kicked" };
         let body = format!("{verb} {} from lobby.", dead.name);
-        push_chat_locked(&mut rt, "Moderation".to_owned(), body.clone());
+        engine_says_locked(&mut rt, "Moderation".to_owned(), body.clone());
         rt.pending_toasts.push(("Lobby Moderation".to_owned(), body));
         refresh_status_cache_from_rt(&rt);
     }
@@ -7585,7 +7592,7 @@ pub fn send_teleport_invite(pos: [f32; 3]) -> bool {
         kind: CoopEventKind::TeleportInvite { pos },
     };
     let ok = send_raw_to_all_locked(&rt, &evt.encode());
-    push_chat_locked(&mut rt, sender, "Sent Teleport Invite!".to_owned());
+    engine_says_locked(&mut rt, sender, "Sent Teleport Invite!".to_owned());
     ok
 }
 
@@ -7643,7 +7650,7 @@ pub fn send_summon_all(pos: [f32; 3]) -> bool {
     };
     let ok = send_raw_to_all_locked(&rt, &evt.encode());
     tracing::info!("[COOP] SummonAll broadcast at ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]);
-    push_chat_locked(&mut rt, sender, "Summoned all friends here!".to_owned());
+    engine_says_locked(&mut rt, sender, "Summoned all friends here!".to_owned());
     ok
 }
 
@@ -9152,7 +9159,7 @@ pub fn send_cutscene_skip_vote() -> bool {
         },
     };
     let ok = send_raw_to_all_locked(&rt, &pkt.encode());
-    push_chat_locked(
+    engine_says_locked(
         &mut rt,
         "Story".to_owned(),
         format!("Cutscene Skip Vote ({votes_yes}/{votes_needed})"),
@@ -9342,7 +9349,7 @@ pub fn start_street_race(start_pos: [f32; 3], finish_pos: [f32; 3]) -> bool {
     );
     if !crate::guard::on() {
         // Leonida's own display says it (`leonida_hud.rs`).
-        push_chat_locked(
+        engine_says_locked(
             &mut rt,
             "Race".to_owned(),
             "Street Race started! 3... 2... 1... GO!".to_owned(),
@@ -9419,7 +9426,7 @@ pub fn start_infected_tag(duration_secs: u32, mode_flags: u32) -> bool {
     update_party_hud_flag_locked(&rt);
     let _ = send_raw_to_all_locked(&rt, &pkt.encode());
     tracing::info!("[COOP] Party Tag started it={it_id:#x} dur={}s", duration_secs);
-    push_chat_locked(
+    engine_says_locked(
         &mut rt,
         "Tag".to_owned(),
         format!("Car Sumo / Infected Tag started ({duration_secs}s)!"),
@@ -9482,7 +9489,7 @@ pub fn broadcast_spooner_props(clear_existing: bool, props: &[SpoonerPropEntry])
             },
         };
         let ok = send_raw_to_all_locked(&rt, &pkt.encode());
-        push_chat_locked(
+        engine_says_locked(
             &mut rt,
             "Spooner".to_owned(),
             "Cleared shared stunt map props for friends!".to_owned(),
@@ -9510,7 +9517,7 @@ pub fn broadcast_spooner_props(clear_existing: bool, props: &[SpoonerPropEntry])
         }
     }
     tracing::info!("[COOP] Party SpoonerPropBatch streamed {} props", props.len());
-    push_chat_locked(
+    engine_says_locked(
         &mut rt,
         "Spooner".to_owned(),
         format!("Synced {} stunt map props to friends!", props.len()),
@@ -16770,7 +16777,7 @@ fn teardown_runtime_for_disconnect_locked(
     rt.ipv6_display.clear();
     rt.remote_display.clear();
     reset_runtime_session_fields(rt);
-    push_chat_locked(rt, "Online Co-Op".to_owned(), toast_body.to_owned());
+    engine_says_locked(rt, "Online Co-Op".to_owned(), toast_body.to_owned());
     actions
         .toasts
         .push(("Online Co-Op".to_owned(), toast_body.to_owned()));
@@ -17536,7 +17543,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 CoopFeedKind::PeerKicked,
                 msg.clone(),
             );
-            push_chat_locked(&mut rt, "Online Co-Op".to_owned(), msg.clone());
+            engine_says_locked(&mut rt, "Online Co-Op".to_owned(), msg.clone());
             actions.toasts.push(("Online Co-Op".to_owned(), msg));
         }
     }
@@ -17646,7 +17653,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     rt.last_relay_err_code = Some(other_code);
                     rt.last_relay_err_ms = now_ms;
                     tracing::warn!("[COOP] Relay error ({other_code:?}): {msg}");
-                    push_chat_locked(&mut rt, "Relay".to_owned(), msg);
+                    engine_says_locked(&mut rt, "Relay".to_owned(), msg);
                 }
             }
         }
@@ -18728,7 +18735,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             .find(|p| p.peer_id == evt.peer_id)
                             .map_or_else(|| "Friend".to_owned(), |p| p.name.clone());
                         rt.last_teleport_invite = Some((sname.clone(), *pos));
-                        push_chat_locked(&mut rt, sname, "Invited you to Teleport!".to_owned());
+                        engine_says_locked(&mut rt, sname, "Invited you to Teleport!".to_owned());
                         // Leonida: held out to this player as an invitation of ours.
                         actions.shared.push(leonida_invitation(evt.peer_id, rt.local_peer_id));
                     }
@@ -18767,7 +18774,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         ) {
                             rt.last_summon_rx_ms = now_ms;
                             rt.last_teleport_invite = Some((sname.clone(), *pos));
-                            push_chat_locked(
+                            engine_says_locked(
                                 &mut rt,
                                 "System".to_owned(),
                                 format!("Blocked summon from {sname} (Accept Host Summons is OFF)"),
@@ -30353,12 +30360,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         let act_off = tick_network_and_peers(&frame);
         assert!(act_off.summon_pos.is_none(), "blocked SummonAll must not set summon_pos");
-        assert!(
-            recent_chat_history()
-                .iter()
-                .any(|c| c.text.contains("Blocked summon from") && c.text.contains("OFF")),
-            "blocked SummonAll must inform player in chat"
-        );
+        // Leonida: not told in the chat (`engine_says_locked`).
+        assert!(!recent_chat_history().iter().any(|c| c.text.contains("Blocked summon from")));
         {
             let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
             assert!(rt.last_teleport_invite.is_some(), "blocked summon must remain available as passive invite");

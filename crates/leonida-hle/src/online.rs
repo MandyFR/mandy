@@ -412,21 +412,27 @@ fn last_error() -> String {
     coop::last_connection_error().or(said).unwrap_or_default()
 }
 
-/// The engine's reason in the player's words: the usual ones said plainly, another as it is.
+/// The engine's reason in the player's words: the usual ones said plainly, another only in the log.
 fn plain(reason: &str) -> String {
     let low = reason.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-    if has(&["not found", "expired"]) {
+    if has(&["kicked", "banned"]) {
+        t("online.err.sent_away").to_owned()
+    } else if has(&["rate limit", "limit reached"]) {
+        t("online.err.busy").to_owned()
+    } else if has(&["not found", "expired"]) {
         t("online.err.no_room").to_owned()
     } else if has(&["is full"]) {
         t("online.err.full").to_owned()
     } else if has(&["password"]) {
         t("online.err.password").to_owned()
-    } else if has(&["timed out", "timeout", "no reply", "unreachable", "resolve"]) || low.is_empty()
+    } else if has(&["timed out", "timeout", "no reply", "no local relay", "did not respond", "unreachable", "resolve"]) || low.is_empty()
     {
         t("online.err.no_answer").to_owned()
     } else {
-        format("online.err.other", &[&reason])
+        // (English, and for who reads a report.)
+        tracing::warn!("online: no session: {reason}");
+        t("online.err.other").to_owned()
     }
 }
 
@@ -1229,7 +1235,9 @@ mod tests {
             t("online.err.no_answer")
         );
         assert_eq!(plain(""), t("online.err.no_answer"));
-        assert!(plain("Something new").contains("Something new"));
+        assert_eq!(plain("You were kicked by the lobby host"), t("online.err.sent_away"));
+        assert_eq!(plain("Relay room limit reached"), t("online.err.busy"));
+        assert_eq!(plain("Something new"), t("online.err.other"), "its English is for the log");
     }
 
     #[test]
