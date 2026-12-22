@@ -47,8 +47,35 @@ Each can change a picture, and says what it supposes.
 | --- | --- | --- |
 | `LEONIDA_HOST_FLOAT` (NVIDIA) | The order of -0 and +0 in a maximum or minimum does not matter, nor does a NaN bound of a clamp | The sign of a zero |
 | `LEONIDA_FAST_MATH=flm3` (the default, but on Radeons before the RX 9000) | Inputs, constants, textures and buffers hold no infinity and no NaN, and a zero product may be -0. The console's legacy product gives 0 for `0 x infinity`; the zero test that says so is left out where the program itself makes no infinity | `0 x infinity` is a NaN: black or white points that temporal filters spread |
+| `LEONIDA_FAST_MATH=full` (off by default) | What `flm3` supposes, and that an infinity or a NaN comes only from a quotient, a logarithm, a power of two or the reciprocal of a square root, seen within a few steps; that a last bit of a sum or a product does not matter outside the position, the depth and what is tested for an infinity or a NaN; and what the card makes of a rounding to 16 bits | `0 x infinity` as above, a last bit where a value is compared with another for equality, a last bit of a 16-bit value |
 | `LEONIDA_NATIVE_F16`, `_EXT` | The card's 16-bit operations keep denormals and round to nearest even, as D3D asks of them; a reciprocal or a root has the card's last bit; the payload of a NaN does not matter | The last bit of a 16-bit value |
 
 `by_hash::SOUND_LEGACY_MULS` lists the programs `flm3` does not suppose anything for: they read zero factors from
 memory beside HDR values that can be infinite. There a zero test goes only where bounds prove it needless, and a zero
-product keeps its sign. A program found to show such points goes into that list.
+product keeps its sign. A program found to show such points goes into that list. `by_hash::OWN_ROUNDING` lists the
+programs `full` translates as `flm3` does because a rule of ours decides a tile or a cell by a last bit.
+
+### What `LEONIDA_FAST_MATH=full` does
+
+In `emit/bitcode/opt/fast_math.rs`, and in `emit/lower.rs` where it says so:
+
+- **Legacy products**: the host's product where neither factor comes, within three steps (selections, joins, bit casts,
+  negations, absolute values), from an operation that makes an infinity and that no bound proves finite. Where one factor
+  does, the zero test asks the other alone. Where both do, both are asked (`Lower::legacy_mul_of_host`).
+- **Class tests**: a program with a float class test (`v_cmp_class`) keeps the exact product where a test for an infinity
+  or a NaN reads it, through every step before it, and takes the host's elsewhere (`relax_class_products`).
+- **After the clean-up**, the zero tests that later proofs make useless go too, and a normalised null vector gets its zero
+  from `1 / sqrt(max(dot, least normal))` where every reader multiplies it by the vector (`simplify_fast_products`).
+- **Sums, differences and products** of 32-bit floats carry DXIL's `fast` flag: the host's compiler may fuse and reorder
+  them (`mark_fast_ops`); a product that one sum alone reads in its block becomes a multiply-add
+  (`contract_multiply_adds`).
+- **Maxima, minima, medians, sines and cosines** and the conversion to 16 bits are the card's own instructions; a fraction
+  keeps its bound below 1.
+- **Constants and identities** fold as numbers do (`x + 0`, `x * 1`, `x * 0`, clamps, a quotient by a constant).
+
+What keeps the console's arithmetic, whatever the mode (`Module::strict_floats`): everything the position, the depth, the
+clip and cull distances, the target slice and the viewport are computed from (a depth pass and the pass drawn over it
+compare those bit for bit); everything a test for an infinity or a NaN reads; every quotient; the operation right after one
+that makes an infinity; the translation's own ray tests and hit normals (`Module::keep_exact_from`).
+
+`crates/leonida-shader/tests/fast_math_book.rs` counts what each mode changes over a book of the title's programs.
