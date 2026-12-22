@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use leonida_mp::*;
 
+use crate::race::Race;
 use crate::{Config, Scenario};
 
 /// The two protagonists' models (`protag_model_hash_0` and `_1` of `leonida-coop`'s address table).
@@ -108,6 +109,7 @@ pub struct Player {
     seq: u16,
     shots: u32,
     chat_sent: bool,
+    race: Race,
 
     sent: u64,
     received: u64,
@@ -160,6 +162,7 @@ impl Player {
             seq: 0,
             shots: 0,
             chat_sent: false,
+            race: Race::default(),
             sent: 0,
             received: 0,
             ping_ms: None,
@@ -281,6 +284,10 @@ impl Player {
                     "renvoyé par l'hôte"
                 });
             }
+            // Only the host starts and stops a race.
+            MycpPacket::PartySync(p) if self.host_id == Some(p.peer_id) => {
+                self.race.told(&p.msg, now);
+            }
             _ => {}
         }
     }
@@ -348,7 +355,20 @@ impl Player {
             Scenario::Fly => flight(t, self.seconds),
             _ => (RADIUS_ON_FOOT, 0.0),
         };
-        self.step(host_pos, doing, dt);
+        let mut doing = doing;
+        if self.scenario == Scenario::Race
+            && let Some(at) = self.race.step(self.pos, host_pos[2], now)
+        {
+            // The path instead of the circle, and beside the finish once there.
+            (self.center, self.radius) = (at, 0.0);
+            doing = Doing::Drive;
+        } else {
+            self.step(host_pos, doing, dt);
+        }
+        if let Some(msg) = self.race.progress(self.pos, now) {
+            let seq = self.seq;
+            self.send(&PartySyncPacket { peer_id: self.id, seq, flags: 0, msg }.encode());
+        }
         let state = self.state(doing, host_model, t, dt, now);
         self.pos = Some(state.pos);
         self.send(&state.encode());
@@ -477,7 +497,7 @@ impl Player {
                 s.veh_model = CAR;
                 s.veh_pos = [pos[0], pos[1], pos[2] - CAR_ORIGIN_DROP];
                 s.veh_heading_deg = self.heading;
-                s.veh_yaw_rate_deg_s = (CAR_SPEED / r).to_degrees();
+                s.veh_yaw_rate_deg_s = if r > 0.0 { (CAR_SPEED / r).to_degrees() } else { 0.0 };
                 s.veh_rgb = [255, 64, 160];
                 s.has_veh_rgb = true;
                 s.veh_steer_rad = 0.24;
