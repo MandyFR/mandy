@@ -194,6 +194,12 @@ impl Types {
         }
     }
 
+    /// Whether type `index` is of a wet kind, whatever it says falls.
+    fn is_wet(&self, index: i32) -> bool {
+        let kind = usize::try_from(index).ok().and_then(|i| self.kind(i));
+        kind.is_some_and(|kind| WET.iter().any(|w| w.0 == kind))
+    }
+
     /// The title's own type of this name.
     fn named(&self, name: u32) -> Option<usize> {
         (0..self.count).find(|&i| self.word(i, 0).is_some_and(|w| w.load(Ordering::Relaxed) == name))
@@ -441,7 +447,7 @@ struct Title {
 }
 
 static TITLE: OnceLock<Title> = OnceLock::new();
-static RAIN_NOW: Mutex<(Rain, Said)> = Mutex::new((Rain::new(), Said { what: None, at: None }));
+static RAIN_NOW: Mutex<(Rain, Said)> = Mutex::new((Rain::new(), Said { what: What::Dry, at: None }));
 
 /// Where the image at `base` keeps its weather. Before the hook that calls [`after_update`].
 pub fn prepare(table: &Weather, base: usize) {
@@ -470,32 +476,42 @@ impl Title {
         unsafe { ((self.base + at) as *const usize).read_volatile() }
     }
 
-    /// The weather of free roam: `None` while a mission, or an atmosphere a mission or a cutscene asks for, has it.
+    /// Who has the weather, where it is not free roam's: a mission, or an atmosphere a mission or a cutscene asks for.
     ///
     /// # Safety
     /// The table's places are this image's.
-    unsafe fn free_roam(&self) -> Option<Blend> {
+    unsafe fn taken(&self) -> Option<&'static str> {
         let s = &self.state;
         // SAFETY: the places of this image, by the caller.
         unsafe {
             if ((self.base + s.on_mission) as *const u8).read_volatile() != 0 {
-                return None;
+                return Some("a mission has the weather");
             }
             let atmospheres = self.pointer(s.atmospheres);
-            if atmospheres != 0 && read_word(atmospheres.wrapping_add(4)) != Some(0) {
-                return None;
-            }
+            let asked = atmospheres != 0 && read_word(atmospheres.wrapping_add(4)) != Some(0);
+            asked.then_some("an atmosphere of a mission or a cutscene is asked for")
+        }
+    }
+
+    /// The weather there is.
+    ///
+    /// # Safety
+    /// The table's places are this image's.
+    unsafe fn blend(&self) -> Blend {
+        let s = &self.state;
+        // SAFETY: the places of this image, by the caller.
+        unsafe {
             // What is put in the place of the schedule's, by a script or by the player's menu.
             for only in [self.word(s.instead) as i32, self.word(s.held) as i32] {
                 if only >= 0 {
-                    return Some(Blend::only(only));
+                    return Blend::only(only);
                 }
             }
-            Some(Blend {
+            Blend {
                 before: self.word(s.before) as i32,
                 coming: self.word(s.coming) as i32,
                 part: self.float(s.blend),
-            })
+            }
         }
     }
 
@@ -532,8 +548,33 @@ impl Title {
 
 /// What the log says: at each change, and once more when the rain has settled.
 struct Said {
-    what: Option<(i32, i32, usize)>,
+    what: What,
     at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    Dry,
+    /// Asked for: under these two types, so many of them lent the look of rain.
+    Falls(i32, i32, usize),
+    /// A weather of a wet kind, and nothing asked for: why.
+    Not(&'static str),
+}
+
+impl What {
+    fn now(falls: bool, blend: Blend, types: &Types, lent: usize, taken: Option<&'static str>, theirs: bool) -> Self {
+        if falls {
+            Self::Falls(blend.before, blend.coming, lent)
+        } else if !types.is_wet(blend.before) && !types.is_wet(blend.coming) {
+            Self::Dry
+        } else if let Some(who) = taken {
+            Self::Not(who)
+        } else if theirs {
+            Self::Not("a script or a host asks for an amount of its own")
+        } else {
+            Self::Not("the type says nothing falls, or its data does not read")
+        }
+    }
 }
 
 /// How long after a change what the title shows is said again.
@@ -548,53 +589,48 @@ pub unsafe fn after_update() {
     let mut now = RAIN_NOW.lock().unwrap_or_else(|e| e.into_inner());
     let (rain, said) = &mut *now;
     // SAFETY: the places of this exact image, mapped and its thread's (the caller).
-    let (blend, types, drops, asked) = unsafe {
+    let (taken, blend, types, drops, asked) = unsafe {
         let at = title.pointer(title.state.types);
         let types = Types::new(at, title.word(title.state.types_count) as usize, &mut rain.seen);
         let camera = title.pointer(title.rain.camera);
         let drops = camera == 0 || read_word(camera) != Some(title.rain.camera_dry);
         let place = |at: usize| AtomicU32::from_ptr((title.base + at) as *mut u32);
         let asked = Place { asked: place(title.rain.asked), kept: place(title.rain.asked_kept) };
-        (title.free_roam(), types, drops, asked)
+        (title.taken(), title.blend(), types, drops, asked)
     };
-    let amount = rain.step(types, blend, drops, asked);
-    if !drops {
-        return;
-    }
-    let what = blend.filter(|_| amount.is_some()).map(|b| (b.before, b.coming, rain.lent.len()));
+    let amount = rain.step(types, Some(blend).filter(|_| taken.is_none()), drops, asked);
+    let (Some(types), true) = (types, drops) else { return };
+    let theirs = f32::from_bits(asked.asked.load(Ordering::Relaxed)) >= 0.0;
+    let what = What::now(amount.is_some(), blend, &types, rain.lent.len(), taken, theirs);
     let settled = said.at.is_some_and(|at| at.elapsed() >= SETTLED);
     if what == said.what && !settled {
         return;
     }
     let changed = what != said.what;
     said.what = what;
-    said.at = (changed && what.is_some()).then(Instant::now);
-    match (amount, blend) {
-        (Some(amount), Some(b)) => {
-            let names = |index: i32| match types.and_then(|t| t.kind(usize::try_from(index).ok()?)) {
-                Some(kind) => crate::game_actions::WEATHER_NAMES
-                    .iter()
-                    .find(|n| hash(n) == kind)
-                    .map_or_else(|| format!("{index} ({kind:08x})"), |n| format!("{index} ({n})")),
-                None => "none".to_owned(),
-            };
+    said.at = (changed && amount.is_some()).then(Instant::now);
+    let name = |index: i32| match usize::try_from(index).ok().and_then(|i| types.kind(i)) {
+        Some(kind) => crate::game_actions::WEATHER_NAMES
+            .iter()
+            .find(|n| hash(n) == kind)
+            .map_or_else(|| format!("{index} ({kind:08x})"), |n| format!("{index} ({n})")),
+        None => "none".to_owned(),
+    };
+    let weather = format!("weather {} -> {} at {:.2}", name(blend.before), name(blend.coming), blend.part);
+    match what {
+        What::Falls(..) => {
             // SAFETY: as above.
             let found = unsafe { title.found() };
             tracing::info!(
-                "rain: falls at {amount:.2} under weather {} -> {} at {:.2}{}, {} lent the look of rain; by itself the \
-                 title found: {found} (LEONIDA_RAIN_FIX)",
-                names(b.before),
-                names(b.coming),
-                b.part,
+                "rain: falls at {:.2} under {weather}{}, {} lent the look of rain; by itself the title found: {found} \
+                 (LEONIDA_RAIN_FIX)",
+                amount.unwrap_or(0.0),
                 if changed { "" } else { ", settled" },
                 rain.lent.len(),
             );
         }
-        _ if changed => tracing::info!(
-            "rain: given back ({})",
-            if blend.is_none() { "a mission or a cutscene has the weather" } else { "a dry weather, or another asks for the rain" }
-        ),
-        _ => {}
+        What::Not(why) => tracing::info!("rain: none asked for under {weather}: {why} (LEONIDA_RAIN_FIX)"),
+        What::Dry => tracing::info!("rain: given back, a dry weather ({weather})"),
     }
 }
 
@@ -842,6 +878,20 @@ mod tests {
         w.asked.store(0.6f32.to_bits(), Ordering::Relaxed);
         assert_eq!(w.step(None), None);
         assert_eq!(w.asked(), 0.6);
+    }
+
+    #[test]
+    fn the_log_says_why_nothing_falls_under_a_wet_weather() {
+        let w = World::new();
+        let (types, wet, dry) = (w.types(), Blend::only(8), Blend::only(FAIR));
+        let mission = Some("a mission");
+        assert_eq!(What::now(true, wet, &types, 1, None, true), What::Falls(8, -1, 1));
+        assert_eq!(What::now(false, dry, &types, 0, None, false), What::Dry);
+        assert_eq!(What::now(false, dry, &types, 0, mission, true), What::Dry, "nothing to say of a dry weather");
+        assert_eq!(What::now(false, wet, &types, 0, mission, true), What::Not("a mission"));
+        let why = |theirs| What::now(false, Blend { before: FAIR, coming: FIRST, part: 0.5 }, &types, 0, None, theirs);
+        assert!(matches!((why(true), why(false)), (What::Not(a), What::Not(b)) if a != b));
+        assert!(!types.is_wet(-1) && !types.is_wet(TYPES as i32));
     }
 
     /// The title keeps what was asked for while it shows a still scene, and would put ours back for good.
