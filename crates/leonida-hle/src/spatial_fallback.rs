@@ -68,7 +68,7 @@ pub unsafe fn install(
     unsafe {
         leonida_loader::detour(
             base + spec.init.rva,
-            spec.init.entry,
+            &spec.init.entry,
             spec.init.rip_relative,
             hook_spatial_init as *const () as usize,
             &ORIGINAL,

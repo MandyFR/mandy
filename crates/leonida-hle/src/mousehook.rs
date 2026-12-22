@@ -16,20 +16,21 @@
 //! smoothing, no acceleration. While the weapon / radio wheel is open, or
 //! the title has not asked for the camera lately (menus, the map), the mouse
 //! goes to the right stick as before. Nothing is hooked unless the hook's
-//! prologue matches that build's bytes.
+//! prologue is that build's.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
+use leonida_core::title_code::Code;
 use leonida_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
-const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+const LOOK_PULL_PROLOGUE: Code = Code::new(8, 0x98a9_81f6_60ac_e64d);
 
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
@@ -406,10 +407,8 @@ pub unsafe fn install(base: usize) {
     if !*WANTED {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
-    if found != LOOK_PULL_PROLOGUE {
+    if !LOOK_PULL_PROLOGUE.is(&bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.length())) {
         tracing::warn!(
-            ?found,
             "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
         );
         return;
