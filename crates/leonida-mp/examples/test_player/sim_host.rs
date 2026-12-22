@@ -161,7 +161,7 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
             // invitation.
             let way = Way::Straight(src);
             if leonida_invite::is_ours(bytes) {
-                door.hear(way, true, bytes, ms);
+                door.hear(way, false, bytes, ms);
                 continue;
             }
             if door.at(src).is_none() {

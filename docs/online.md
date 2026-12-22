@@ -240,10 +240,11 @@ nothing of the session goes to them: no name, no place, no chat. The secret itse
 3. The host looks at the proof once, compares it in constant time, proves the same in turn, and gives the session's own key
    (256 bits), sealed for this guest (ChaCha20-Poly1305).
 4. With that key the players show themselves to each other: each to each other one, at each address they speak from, when
-   their router gives them another port, when they come back after a cut, and when another player has become the host.
-
-A proof overheard is worth nothing: it is for one exchange, one address and one session. The parts are those of
-[`ring`](https://crates.io/crates/ring); none was made here.
+   their router gives them another port, when they come back after a cut, and when another player has become the host. A
+   player shows it only at an address already known for the one who asks (the relay named it, it is the one joined, or it
+   was shown before), never simply where the question came from: somebody in between could pass the question on, and give
+   the answer as their own.
+A proof overheard is worth nothing: it is for one exchange, one address and one session. The parts are those of [`ring`](https://crates.io/crates/ring); none was made here.
 
 **Guessing it.** The secret has 8 letters out of 32: 2^40, about 1.1 million million.
 
@@ -252,10 +253,11 @@ A proof overheard is worth nothing: it is for one exchange, one address and one 
 | One address, for 8 hours (3 tries, then a wait of 1 s to 30 s) | about 960 | 1 in 1,100 million |
 | All addresses together, for 8 hours (15 tries a second at most) | about 432,000 | 1 in 2.5 million |
 | Somebody who only listens on the way | none: nothing sent can be tried | - |
-| Somebody who **answers in the host's place** (the relay itself, or who can change what passes), at home, with one RTX 4090 | about 5,900 a second (estimate from published speeds, not measured here) | 5.9 years for all of them, 1 in 4,300 in 12 hours |
+| Somebody who **answers in the host's place** (the relay itself, or who can change what passes), at home, with one RTX 4090 | about 5,900 a second (estimate from published speeds, not measured here) | 5.9 years for all of them, 1 in 4,300 in 12 hours. With 1,000 such cards: about 2 days for all of them |
 
 The last one is why the derivation is slow: 0.22 s on the PC this was written on, once for each session. The secret is
-worth nothing once the session is over, so that is the time there is to find it. A password exchange of the PAKE kind
+worth nothing once the session is over, so that is the time there is to find it: enough among friends, for an evening;
+not against somebody with a data centre who wants in to this very session. A password exchange of the PAKE kind
 would leave nothing to try there either, with a shorter secret; it needs one more library.
 
 Somebody who fails is made to wait, never shut out, and who is in is never counted: while secrets are tried from other
@@ -275,6 +277,11 @@ of the first tries, so that friends take several attempts to get in.
   the name of a player who is in. What it says is held to the same limits as what a player or a host says
   (`crates/leonida-coop/src/guard.rs`): it gives nobody money, a weapon or a call without their yes, and runs none of the
   engine's commands. To do without a relay, *Host directly*.
+- **The relay names the host.** The players take for their host only one who has shown the invitation: if the relay names a
+  stranger, they go on together without a host - the time and the weather are no longer shared, and nobody new gets in -
+  until it names one of them.
+- **In a session of an older game**, joined with the short code, everybody with the code is in, as before. When its host
+  leaves and the relay names this PC, it leaves too: this version hosts no session without an invite.
 - **Who finds the short code** gets nothing of the game, but the relay tells them how many players are in the room, their
   public addresses and their numbers in the room; every player is called « Player » there. The host sends them out of the
   room after 15 seconds. Until then they take a place in it: several who come back again and again can keep it full.

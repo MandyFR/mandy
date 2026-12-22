@@ -1,7 +1,7 @@
 //! The packets of the door, in the protocol's own frame (`MYCP`): of a kind far from the ten the
 //! protocol has, so an engine that does not know them drops them where it drops any unknown kind.
-//! Every length is exact, and no answer is longer than what it answers, but the last one, to who
-//! proved the secret.
+//! Every length is exact, and no answer is longer than what it answers, but to who proved the
+//! secret.
 
 use crate::crypto::{COOKIE, PROOF, SALT, SEALED, SHARE};
 
@@ -9,12 +9,13 @@ const START: [u8; 5] = *b"MYCP\x03";
 /// The kind of these packets (`leonida-mp`'s `PKT_SHARE` is the one before).
 pub const KIND: u8 = 0xA8;
 /// Leonida's mark, then the version of these packets; another version is not read.
-const MARK: [u8; 2] = [b'M', 1];
+const MARK: [u8; 2] = [b'M', 2];
 const HEAD: usize = 17;
 /// The start of the guest's half: which exchange an answer is for.
 pub(crate) const ECHO: usize = 8;
-/// An `Ask` is as long as the `Open` or the `Here` that answers it.
-const PAD: usize = SHARE - SALT;
+/// What an `Ask` gives back of the `Open` it answers (zeros when it answers none). An `Ask` is as
+/// long as an `Open`.
+pub(crate) const BACK: usize = SHARE - SALT;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Say {
@@ -22,8 +23,10 @@ pub(crate) enum Say {
     Ask {
         cookie: [u8; COOKIE],
         salt: [u8; SALT],
+        back: [u8; BACK],
     },
-    /// The guest's half of an exchange; zeros before it was asked: a knock.
+    /// The guest's half of an exchange; before it was asked, a knock: no cookie, and a number of
+    /// the guest's, for it to know the answer by.
     Open {
         cookie: [u8; COOKIE],
         share: [u8; SHARE],
@@ -68,11 +71,23 @@ pub fn is_ours(bytes: &[u8]) -> bool {
     bytes.len() >= HEAD && bytes[..5] == START && bytes[5] == KIND
 }
 
+/// Of one of these packets: the player it says it is from, when it asks who this one is.
+pub fn who_asks(bytes: &[u8]) -> Option<u32> {
+    match Packet::decode(bytes)? {
+        Packet {
+            from,
+            say: Say::Ask { .. },
+            ..
+        } => Some(from),
+        _ => None,
+    }
+}
+
 impl Packet {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let (what, body): (u8, Vec<u8>) = match &self.say {
-            Say::Ask { cookie, salt } => {
-                (1, [cookie.as_slice(), salt.as_slice(), &[0; PAD]].concat())
+            Say::Ask { cookie, salt, back } => {
+                (1, [cookie.as_slice(), salt.as_slice(), back].concat())
             }
             Say::Open { cookie, share } => (2, [*cookie, *share].concat()),
             Say::Reply { echo, share } => (3, [echo.as_slice(), share.as_slice()].concat()),
@@ -107,11 +122,11 @@ impl Packet {
         let (from, to) = (number(9)?, number(13)?);
         let mut rest = Rest(&bytes[HEAD..]);
         let say = match bytes[8] {
-            1 => {
-                let (cookie, salt) = (rest.take()?, rest.take()?);
-                rest.take::<PAD>()?;
-                Say::Ask { cookie, salt }
-            }
+            1 => Say::Ask {
+                cookie: rest.take()?,
+                salt: rest.take()?,
+                back: rest.take()?,
+            },
             2 => Say::Open {
                 cookie: rest.take()?,
                 share: rest.take()?,
@@ -167,6 +182,7 @@ mod tests {
             of(Say::Ask {
                 cookie: [1; COOKIE],
                 salt: [2; SALT],
+                back: [15; BACK],
             }),
             of(Say::Open {
                 cookie: [3; COOKIE],
@@ -231,6 +247,14 @@ mod tests {
         let long = |n: usize| all()[n].encode().len();
         let (ask, open, reply, proof, refuse, here) =
             (long(0), long(1), long(2), long(3), long(5), long(6));
-        assert!(ask <= open && here <= ask && reply <= open && refuse <= proof);
+        assert!(ask <= open && reply <= open && refuse <= proof && here <= ask);
+    }
+
+    #[test]
+    fn who_asks_is_said_of_a_question_only() {
+        for (n, p) in all().iter().enumerate() {
+            assert_eq!(who_asks(&p.encode()), (n == 0).then_some(7));
+        }
+        assert_eq!(who_asks(b"MYCP"), None);
     }
 }

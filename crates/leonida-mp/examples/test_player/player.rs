@@ -322,7 +322,7 @@ impl Player {
             (self.received, self.port_closed) = (self.received + 1, false);
             let (ms, way) = (self.clock_ms(now), Way::Straight(self.to));
             match &mut self.door {
-                Some(door) => door.hear(way, true, bytes, ms),
+                Some(door) => door.hear(way, false, bytes, ms),
                 None => self.out = Some("refusé : l'hôte demande l'invitation entière (--invite)"),
             }
             return;

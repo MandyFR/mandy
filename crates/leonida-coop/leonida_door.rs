@@ -10,7 +10,8 @@
 // A session this PC hosts always has a door. A guest has one when they came with a whole
 // invitation; with the short code or the address alone they join as before, for the hosts that
 // know nothing of invitations (Menyoo DX12, an older Mandy), and one that does turns them away
-// with a word on why ([`leonida_refused`]).
+// with a word on why ([`leonida_refused`]). If the relay then makes such a guest the host, they
+// leave: this version hosts no session without a door.
 
 use leonida_invite::{Door, News, Secret, Way, Why};
 
@@ -64,6 +65,7 @@ fn set_door(rt: &mut CoopRuntime, door: Option<Door>) {
     *held(&INVITATION) = door.as_ref().map(|d| d.secret().clone());
     rt.door = door;
     rt.door_peers.clear();
+    rt.door_host = None;
 }
 
 /// Whether the sessions this PC hosts have a door: always, but in the engine's own tests.
@@ -110,7 +112,7 @@ enum AtDoor {
     /// A packet of the door.
     Said {
         way: Way,
-        likely: bool,
+        known: bool,
         bytes: Vec<u8>,
     },
     /// Something else, of somebody who has not shown the invitation.
@@ -146,7 +148,7 @@ fn door_lets_in(rt: &CoopRuntime, src: SocketAddr, bytes: &[u8], seen: &mut Vec<
             if leonida_invite::is_ours(payload) {
                 seen.push(AtDoor::Said {
                     way,
-                    likely: true,
+                    known: true,
                     bytes: payload.to_vec(),
                 });
                 return false;
@@ -196,16 +198,24 @@ fn door_lets_in(rt: &CoopRuntime, src: SocketAddr, bytes: &[u8], seen: &mut Vec<
     if leonida_invite::is_ours(bytes) {
         if (rt.door.is_some() || same(rt.host_addr)) && !rt.direct_banned_ips.contains(&src.ip()) {
             let from = bytes[9..13].try_into().map_or(0, u32::from_le_bytes);
-            let (way, likely) = (Way::Straight(src), may_be_at(rt, from, src));
+            let (way, known) = (Way::Straight(src), is_named_at(rt, from, src));
             seen.push(AtDoor::Said {
                 way,
-                likely,
+                known,
                 bytes: bytes.to_vec(),
             });
+            // Nothing is shown to who asks from a port nobody knows, but they may be a player
+            // whose router gave them another: asked in turn, they show it to where this one is
+            // known to be, and this one then to them.
+            let asks = leonida_invite::who_asks(bytes).is_some();
+            if asks && !known && is_a_players(rt, from, src) {
+                seen.push(AtDoor::Stranger { way, id: from });
+            }
         }
         return false;
     }
     let Some(door) = &rt.door else { return true };
+    let way = Way::Straight(src);
     if let Some(id) = door.at(src) {
         if is_state(bytes, &[PKT_BYE]) {
             seen.push(AtDoor::Goodbye(id));
@@ -214,25 +224,47 @@ fn door_lets_in(rt: &CoopRuntime, src: SocketAddr, bytes: &[u8], seen: &mut Vec<
     }
     // Asked for the invitation: whoever knocks at a host's port, and the others only from where
     // the player they speak for may be.
-    if is_state(bytes, &[PKT_STATE, PKT_HELLO])
+    if rt.direct_banned_ips.contains(&src.ip()) {
+        return false;
+    }
+    let id = if is_state(bytes, &[PKT_STATE, PKT_HELLO])
         && let Some(MycpPacket::State(p)) = MycpPacket::decode(bytes)
-        && !rt.direct_banned_ips.contains(&src.ip())
     {
-        let guest = rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT;
-        // (All that a guest of a direct session hears comes from its host.)
-        let id = if guest { rt.host_peer_id } else { p.peer_id };
-        if is_direct_host(rt) || (may_be_at(rt, id, src) && (guest || door.knows(id))) {
-            seen.push(AtDoor::Stranger {
-                way: Way::Straight(src),
-                id,
-            });
-        }
+        p.peer_id
+    } else {
+        return false;
+    };
+    // (All that a guest of a direct session hears comes from its host.)
+    let guest = rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT;
+    let id = if guest { rt.host_peer_id } else { id };
+    if is_direct_host(rt) || is_a_players(rt, id, src) {
+        seen.push(AtDoor::Stranger { way, id });
     }
     false
 }
 
-/// Whether player `id` may be at `src`, by what the session knows of them: only there is anything
-/// shown to them.
+/// Whether `src` may be a new port of player `id`, who is in.
+fn is_a_players(rt: &CoopRuntime, id: u32, src: SocketAddr) -> bool {
+    let guest = rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT;
+    let knows = rt.door.as_ref().is_some_and(|d| d.knows(id));
+    id != 0 && (guest || knows) && may_be_at(rt, id, src)
+}
+
+/// Whether player `id` is at that very address by something else than what comes from it: the relay
+/// says it sees them there, or it is the one this player joined. (Not the one they have on their
+/// network: anybody at their public address can say it for them, by the relay.)
+fn is_named_at(rt: &CoopRuntime, id: u32, src: SocketAddr) -> bool {
+    let is = |a: Option<SocketAddr>| a.map(canonicalize_socket_addr) == Some(src);
+    if rt.relay_addr.is_none() {
+        return rt.mode == COOP_MODE_CLIENT && is(rt.host_addr);
+    }
+    let peer = rt.peers.iter().find(|p| p.peer_id == id);
+    let named = rt.pending_punch_targets.iter().find(|m| m.peer_id == id);
+    peer.is_some_and(|p| is(p.punch_public_addr)) || named.is_some_and(|m| is(Some(m.public_addr)))
+}
+
+/// Whether player `id` may be at `src`, by what the session knows of them: only there are they
+/// asked who they are.
 fn may_be_at(rt: &CoopRuntime, id: u32, src: SocketAddr) -> bool {
     if rt.relay_addr.is_some() {
         return introduced_at(rt, id, src.ip());
@@ -352,6 +384,40 @@ fn door_goodbye(rt: &CoopRuntime, bye: &[u8]) {
     }
 }
 
+/// The place in the room goes back to those who are invited.
+fn leave_room_locked(rt: &CoopRuntime) {
+    if let Some(relay) = rt.relay_addr {
+        let (room_code, peer_id) = (rt.room_code, rt.local_peer_id);
+        let leave = RelayMessage::LeaveRoom { room_code, peer_id };
+        udp_out_locked(rt, &leave.encode(), relay);
+    }
+}
+
+/// The host the relay names, in an update: by a change of host, or as this player came in again.
+#[derive(Default)]
+struct NamedHost {
+    /// The room, the new host and the one before.
+    moved: Option<(RoomCode, u32, u32)>,
+    rejoined: Option<u32>,
+}
+
+/// The relay makes the player who has been in the room for longest its host, whoever they are: one
+/// with the short code alone too. They are the host here only once they have shown the invitation;
+/// until then the session goes on among those who are in, without one.
+fn believe_the_relay(rt: &mut CoopRuntime, named: &mut NamedHost) {
+    let Some(door) = &rt.door else { return };
+    let is_in = |id: u32| id == rt.local_peer_id || door.knows(id);
+    if named.moved.is_some() {
+        rt.door_host = named.moved;
+    }
+    if let Some(id) = named.rejoined.filter(|id| *id != 0 && !is_in(*id)) {
+        rt.door_host = Some((rt.room_code, id, rt.host_peer_id));
+        named.rejoined = Some(rt.host_peer_id);
+    }
+    let now = rt.door_host.is_some_and(|(_, id, _)| is_in(id));
+    named.moved = if now { rt.door_host.take() } else { None };
+}
+
 /// What the door did in an update, for the engine.
 #[derive(Default)]
 struct DoorDid {
@@ -362,19 +428,39 @@ struct DoorDid {
 }
 
 /// The door's share of an update, once the sockets are read.
-fn door_step(rt: &mut CoopRuntime, seen: Vec<AtDoor>, now_ms: u64) -> DoorDid {
+fn door_step(
+    rt: &mut CoopRuntime,
+    seen: Vec<AtDoor>,
+    named: &mut NamedHost,
+    now_ms: u64,
+) -> DoorDid {
     let mut did = DoorDid::default();
     let Some(mut door) = rt.door.take() else {
         // A guest with the short code or the address alone: a host that knows of invitations asks
-        // for one.
+        // for one. (Not once the host is there, or in a direct session anybody, who came through
+        // it: it knew of none.)
         let host = |way: &Way| match way {
             Way::Relay(id) => *id == rt.host_peer_id,
             Way::Straight(_) => rt.relay_addr.is_none(),
         };
+        let direct = rt.relay_addr.is_none();
+        let met = rt
+            .peers
+            .iter()
+            .any(|p| direct || p.peer_id == rt.host_peer_id);
         let asked = seen
             .iter()
             .any(|s| matches!(s, AtDoor::Said { way, .. } if host(way)));
-        did.refused = (asked && rt.mode == COOP_MODE_CLIENT).then_some(Why::Short);
+        if asked && !met && rt.mode == COOP_MODE_CLIENT {
+            did.refused = Some(Why::Short);
+        }
+        // Made the host of a session that never had a door: the players in it have nothing to
+        // show at one. The relay asks the next.
+        let hosts = |id: u32| id != 0 && id == rt.local_peer_id && rt.mode != COOP_MODE_HOST;
+        if host_has_door() && named.moved.is_some_and(|(_, id, _)| hosts(id)) {
+            leave_room_locked(rt);
+            did.refused = Some(Why::Over);
+        }
         return did;
     };
     // Who the engine took away since the last update: they left, or were silent for too long.
@@ -391,7 +477,7 @@ fn door_step(rt: &mut CoopRuntime, seen: Vec<AtDoor>, now_ms: u64) -> DoorDid {
     );
     for s in seen {
         match s {
-            AtDoor::Said { way, likely, bytes } => door.hear(way, likely, &bytes, now_ms),
+            AtDoor::Said { way, known, bytes } => door.hear(way, known, &bytes, now_ms),
             AtDoor::Stranger { way, id } => door.stranger(way, id, now_ms),
             AtDoor::Comes { id, ip } if id != rt.local_peer_id => door.introduced(id, ip, now_ms),
             AtDoor::IsThere { id, ip } => door.is_there(id, ip, now_ms),
@@ -465,17 +551,10 @@ fn door_step(rt: &mut CoopRuntime, seen: Vec<AtDoor>, now_ms: u64) -> DoorDid {
         }
     }
     if did.refused.is_some() {
-        // The place in the room goes back to those who are invited.
-        if let Some(relay) = rt.relay_addr {
-            let (room_code, peer_id) = (rt.room_code, rt.local_peer_id);
-            udp_out_locked(
-                rt,
-                &RelayMessage::LeaveRoom { room_code, peer_id }.encode(),
-                relay,
-            );
-        }
+        leave_room_locked(rt);
     }
     rt.door = Some(door);
+    believe_the_relay(rt, named);
     did
 }
 
