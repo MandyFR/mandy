@@ -53,14 +53,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Condvar;
 use std::sync::Mutex;
 
-/// The mixer's per-group output step (title offset) and its first 17 bytes
-/// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
-/// position independent).
+use leonida_core::title_code::{Code, Expected};
+
+/// The mixer's per-group output step (title offset) and its first 17 bytes'
+/// code (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`,
+/// all position independent).
 const OUTPUT_STEP: usize = 0x4e5_9960;
-const OUTPUT_PROLOGUE: [u8; 17] = [
-    0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb1, 0xb0, 0x07, 0x00,
-    0x00,
-];
+const OUTPUT_PROLOGUE: Code = Code::new(17, 0xf921_d925_1ef9_e0e1);
 /// The mix group manager (a pointer, title offset) and the `PadHaptics`
 /// group's index (u16, a field of the audio engine object at 0x14aa31d00).
 const MANAGER: usize = 0xa92_4088;
@@ -80,45 +79,44 @@ const REGISTERED: usize = 0x1240;
 const REGISTERED_COUNT: usize = 0x12d0;
 const REGISTERED_MAX: i32 = ((REGISTERED_COUNT - REGISTERED) / 8) as i32;
 
+/// The jump to [`REGISTER_GROUP`] that ends the group's making.
 const PAD_HAPTICS_TAIL: usize = 0x5cb_302b;
-const PAD_HAPTICS_TAIL_BYTES: [u8; 5] = [0xe9, 0x70, 0x8a, 0xc4, 0xff];
+const PAD_HAPTICS_TAIL_JUMP: [u8; 5] = jump_near(PAD_HAPTICS_TAIL, REGISTER_GROUP);
 const REGISTER_GROUP: usize = 0x58f_baa0;
-const REGISTER_GROUP_PROLOGUE: [u8; 7] = [0x48, 0x63, 0x81, 0xd0, 0x12, 0x00, 0x00];
+const REGISTER_GROUP_PROLOGUE: Code = Code::new(7, 0x30bf_851c_1555_1d0d);
 const CREATE_GROUP: usize = 0x180_e380;
-const CREATE_GROUP_PROLOGUE: [u8; 12] = [
-    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38,
-];
+const CREATE_GROUP_PROLOGUE: Code = Code::new(12, 0xc8b2_bfc7_6f04_1890);
 const ROUTE_TABLE: usize = 0x674_f470;
 const ROUTE_FIRST: usize = 2;
 const ROUTE_SPEAKER: usize = 6;
 const ROUTE_HAPTICS: usize = 7;
 const ROUTE_NONE_TARGET: usize = 0x4de_7317;
 const ROUTE_HAPTICS_TARGET: usize = 0x4de_7344;
+/// `mov edi, 2`, then a jump to [`ROUTE_REWRITE_NEXT`].
 const ROUTE_REWRITE: usize = 0x4de_69cf;
-const ROUTE_REWRITE_BYTES: [u8; 10] = [0xbf, 0x02, 0x00, 0x00, 0x00, 0xe9, 0xdf, 0xfd, 0xff, 0xff];
+const ROUTE_REWRITE_CODE: Code = Code::new(10, 0x76ab_cb90_48fe_c455);
 const ROUTE_REWRITE_NEXT: usize = 0x4de_67b8;
+/// `je` to [`ROUTE6_CASE`].
 const ROUTE6_BRANCH: usize = 0x4de_6bc0;
-const ROUTE6_BRANCH_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
+const ROUTE6_BRANCH_LEN: usize = 6;
 const ROUTE6_CASE: usize = 0x4de_6fbc;
 const SEND: usize = 0x4de_7800;
-const SEND_PROLOGUE: [u8; 9] = [0x48, 0x83, 0xec, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x43];
+const SEND_PROLOGUE: Code = Code::new(9, 0xd028_52ff_cd5f_0b00);
 const NO_GROUP: u32 = u32::MAX;
 const PAD_CHANNELS: u32 = 2;
 
 const RADIO_GROUP_STORE: usize = 0xb9_a3bd;
-const RADIO_GROUP_STORE_BYTES: [u8; 9] = [0x66, 0x41, 0x89, 0x84, 0x24, 0x82, 0x03, 0x00, 0x00];
-const RADIO_GROUP_STORE_NEXT: usize = RADIO_GROUP_STORE + RADIO_GROUP_STORE_BYTES.len();
+const RADIO_GROUP_STORE_CODE: Code = Code::new(9, 0x9a12_1665_becd_1ff0);
+const RADIO_GROUP_STORE_NEXT: usize = RADIO_GROUP_STORE + RADIO_GROUP_STORE_CODE.length();
+/// Ours: `mov byte [r12+394h], 6`.
 const RADIO_ROUTE_STORE: [u8; 9] = [0x41, 0xc6, 0x84, 0x24, 0x94, 0x03, 0x00, 0x00, 0x06];
 const RADIO_UPDATE: usize = 0xb9_9f80;
-const RADIO_UPDATE_PROLOGUE: [u8; 19] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x08,
-    0x04, 0x00, 0x00,
-];
+const RADIO_UPDATE_PROLOGUE: Code = Code::new(19, 0xf127_7fb8_70e8_bb2b);
 const RADIO_SOUND_B: usize = 0x18;
 const SOUND_OF_HANDLE: usize = 0x4da_31b0;
-const SOUND_OF_HANDLE_PROLOGUE: [u8; 5] = [0x44, 0x0f, 0xb6, 0x41, 0x06];
+const SOUND_OF_HANDLE_PROLOGUE: Code = Code::new(5, 0xa2ed_b817_5d18_bb79);
 const SOUND_STOP: usize = 0x95_19a0;
-const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+const SOUND_STOP_PROLOGUE: Code = Code::new(6, 0xd61a_03a0_d462_0581);
 const SOUND_STOP_HASH: u32 = 0x7585_d45d;
 const RADIO_SEEN_MAX: usize = 64;
 
@@ -655,10 +653,17 @@ extern "system" fn radio_update(emitter: usize, a: usize, b: usize, c: usize) ->
     original(emitter, a, b, c)
 }
 
-fn radio_stub(at: usize, flag: usize, back: usize) -> Option<[u8; 44]> {
+/// The bytes of a five-byte jump at `at` to `to` (offsets of the same image).
+const fn jump_near(at: usize, to: usize) -> [u8; 5] {
+    let [a, b, c, d] = (to.wrapping_sub(at + 5) as u32).to_le_bytes();
+    [0xe9, a, b, c, d]
+}
+
+/// `store`: the title's [`RADIO_GROUP_STORE`], as read there.
+fn radio_stub(at: usize, flag: usize, back: usize, store: &[u8; 9]) -> Option<[u8; 44]> {
     let disp = i32::try_from(flag as i64 - (at + 19) as i64).ok()?;
     let mut c = [0u8; 44];
-    c[0..9].copy_from_slice(&RADIO_GROUP_STORE_BYTES);
+    c[0..9].copy_from_slice(store);
     c[9..11].copy_from_slice(&[0xf7, 0x05]);
     c[11..15].copy_from_slice(&disp.to_le_bytes());
     c[15..19].copy_from_slice(&1u32.to_le_bytes());
@@ -696,7 +701,7 @@ fn selector_six(route: usize, send: usize, case: usize) -> [u8; SELECTOR_SIX_LEN
 }
 
 fn branch_to(at: usize, target: usize) -> Option<[u8; 6]> {
-    let rel = i32::try_from(target as i64 - (at + ROUTE6_BRANCH_BYTES.len()) as i64).ok()?;
+    let rel = i32::try_from(target as i64 - (at + ROUTE6_BRANCH_LEN) as i64).ok()?;
     let mut je = [0x0f, 0x84, 0, 0, 0, 0];
     je[2..].copy_from_slice(&rel.to_le_bytes());
     Some(je)
@@ -878,18 +883,17 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         HapticsSetting::Auto | HapticsSetting::ForceOn => {}
     }
     LOG.store(super::playstation::env_flag("LEONIDA_HAPTICS_LOG"), Ordering::Relaxed);
-    if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
+    if OUTPUT_STEP + OUTPUT_PROLOGUE.length() > size {
         return;
     }
     let at = base + OUTPUT_STEP;
     // SAFETY: inside the mapped image (checked above); nothing runs yet.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, OUTPUT_PROLOGUE.len()) };
-    if found != OUTPUT_PROLOGUE {
+    let Some(prologue) = (unsafe { OUTPUT_PROLOGUE.read(at) }) else {
         tracing::warn!(
             "haptics: not hooked, the mixer's output step is not the expected code (another build?)"
         );
         return;
-    }
+    };
     let jump = |to: usize| -> [u8; 14] {
         let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         j[6..].copy_from_slice(&(to as u64).to_le_bytes());
@@ -910,11 +914,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     }
     // SAFETY: our page: the displaced prologue, then a jump back after it.
     unsafe {
-        std::ptr::copy_nonoverlapping(OUTPUT_PROLOGUE.as_ptr(), trampoline, OUTPUT_PROLOGUE.len());
-        let back = jump(at + OUTPUT_PROLOGUE.len());
+        std::ptr::copy_nonoverlapping(prologue.as_ptr(), trampoline, prologue.len());
+        let back = jump(at + prologue.len());
         std::ptr::copy_nonoverlapping(
             back.as_ptr(),
-            trampoline.add(OUTPUT_PROLOGUE.len()),
+            trampoline.add(prologue.len()),
             back.len(),
         );
     }
@@ -928,7 +932,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     LIMITER.store(super::playstation::env_flag("LEONIDA_HAPTICS_LIMITER"), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
-    let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
+    let mut patch = [0x90u8; OUTPUT_PROLOGUE.length()];
     patch[..14].copy_from_slice(&jump(
         output_step as unsafe extern "system" fn(usize) -> usize as usize,
     ));
@@ -1023,42 +1027,43 @@ fn absolute_jump(to: usize) -> [u8; 14] {
 unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
     let entry = |route: usize| ROUTE_TABLE + (route - ROUTE_FIRST) * 4;
     let in_image = |at: usize, len: usize| at + len <= size;
-    if !in_image(PAD_HAPTICS_TAIL, PAD_HAPTICS_TAIL_BYTES.len())
-        || !in_image(ROUTE_REWRITE, ROUTE_REWRITE_BYTES.len())
-        || !in_image(ROUTE6_BRANCH, ROUTE6_BRANCH_BYTES.len())
-        || !in_image(SEND, SEND_PROLOGUE.len())
-        || !in_image(RADIO_GROUP_STORE, RADIO_GROUP_STORE_BYTES.len())
-        || !in_image(RADIO_UPDATE, RADIO_UPDATE_PROLOGUE.len())
-        || !in_image(SOUND_OF_HANDLE, SOUND_OF_HANDLE_PROLOGUE.len())
-        || !in_image(SOUND_STOP, SOUND_STOP_PROLOGUE.len())
-        || !in_image(REGISTER_GROUP, REGISTER_GROUP_PROLOGUE.len())
-        || !in_image(CREATE_GROUP, CREATE_GROUP_PROLOGUE.len())
+    let same = [
+        (ROUTE_REWRITE, ROUTE_REWRITE_CODE),
+        (SEND, SEND_PROLOGUE),
+        (SOUND_OF_HANDLE, SOUND_OF_HANDLE_PROLOGUE),
+        (SOUND_STOP, SOUND_STOP_PROLOGUE),
+        (REGISTER_GROUP, REGISTER_GROUP_PROLOGUE),
+        (CREATE_GROUP, CREATE_GROUP_PROLOGUE),
+    ];
+    if !same.iter().all(|&(at, code)| in_image(at, code.length()))
+        || !in_image(PAD_HAPTICS_TAIL, PAD_HAPTICS_TAIL_JUMP.len())
+        || !in_image(ROUTE6_BRANCH, ROUTE6_BRANCH_LEN)
+        || !in_image(RADIO_GROUP_STORE, RADIO_GROUP_STORE_CODE.length())
+        || !in_image(RADIO_UPDATE, RADIO_UPDATE_PROLOGUE.length())
         || !in_image(entry(ROUTE_HAPTICS), 4)
     {
         return false;
     }
-    let bytes =
-        |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) };
+    let read = |at: usize, code: Code| unsafe { code.read(base + at) };
     let table =
         |route: usize| unsafe { std::ptr::read_unaligned((base + entry(route)) as *const i32) };
     let points_at = |route: usize, target: usize| {
         (ROUTE_TABLE as i64 + i64::from(table(route))) == target as i64
     };
-    if bytes(PAD_HAPTICS_TAIL, PAD_HAPTICS_TAIL_BYTES.len()) != PAD_HAPTICS_TAIL_BYTES
-        || bytes(ROUTE_REWRITE, ROUTE_REWRITE_BYTES.len()) != ROUTE_REWRITE_BYTES
-        || bytes(ROUTE6_BRANCH, ROUTE6_BRANCH_BYTES.len()) != ROUTE6_BRANCH_BYTES
-        || bytes(SEND, SEND_PROLOGUE.len()) != SEND_PROLOGUE
-        || bytes(RADIO_GROUP_STORE, RADIO_GROUP_STORE_BYTES.len()) != RADIO_GROUP_STORE_BYTES
-        || bytes(RADIO_UPDATE, RADIO_UPDATE_PROLOGUE.len()) != RADIO_UPDATE_PROLOGUE
-        || bytes(SOUND_OF_HANDLE, SOUND_OF_HANDLE_PROLOGUE.len()) != SOUND_OF_HANDLE_PROLOGUE
-        || bytes(SOUND_STOP, SOUND_STOP_PROLOGUE.len()) != SOUND_STOP_PROLOGUE
-        || bytes(REGISTER_GROUP, REGISTER_GROUP_PROLOGUE.len()) != REGISTER_GROUP_PROLOGUE
-        || bytes(CREATE_GROUP, CREATE_GROUP_PROLOGUE.len()) != CREATE_GROUP_PROLOGUE
+    let branch = branch_to(ROUTE6_BRANCH, ROUTE6_CASE);
+    if !same.iter().all(|&(at, code)| read(at, code).is_some())
+        || unsafe { PAD_HAPTICS_TAIL_JUMP.read(base + PAD_HAPTICS_TAIL) }.is_none()
+        || !branch.is_some_and(|branch| unsafe { branch.read(base + ROUTE6_BRANCH) }.is_some())
         || !points_at(ROUTE_SPEAKER, ROUTE_NONE_TARGET)
         || !points_at(ROUTE_HAPTICS, ROUTE_HAPTICS_TARGET)
     {
         return false;
     }
+    // The two whose instructions run from our page.
+    let store = read(RADIO_GROUP_STORE, RADIO_GROUP_STORE_CODE).and_then(|store| store.try_into().ok());
+    let (Some(store), Some(prologue)) = (store, read(RADIO_UPDATE, RADIO_UPDATE_PROLOGUE)) else {
+        return false;
+    };
     let page = unsafe { alloc_near(base) };
     if page.is_null() {
         return false;
@@ -1075,7 +1080,7 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
     let selector_stub = page + 240;
     let rel = |from: usize, to: usize| i32::try_from(to as i64 - from as i64).ok();
     let (Some(tail_rel), Some(route_rel), Some(rewrite_rel), Some(slot_rel)) = (
-        rel(base + PAD_HAPTICS_TAIL + PAD_HAPTICS_TAIL_BYTES.len(), tail_stub),
+        rel(base + PAD_HAPTICS_TAIL + PAD_HAPTICS_TAIL_JUMP.len(), tail_stub),
         rel(base + ROUTE_TABLE, route_stub),
         rel(base + ROUTE_REWRITE + 5, rewrite_stub),
         rel(rewrite_stub + 6, slot),
@@ -1086,7 +1091,7 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
         return false;
     };
     let (Some(radio), Some(radio_rel)) = (
-        radio_stub(radio_at, radio_flag, base + RADIO_GROUP_STORE_NEXT),
+        radio_stub(radio_at, radio_flag, base + RADIO_GROUP_STORE_NEXT, &store),
         rel(base + RADIO_GROUP_STORE + 5, radio_at),
     ) else {
         return false;
@@ -1114,7 +1119,6 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
         (*(slot as *const AtomicU32)).store(2, Ordering::Relaxed);
         std::ptr::copy_nonoverlapping(radio.as_ptr(), radio_at as *mut u8, radio.len());
         (*(radio_flag as *const AtomicU32)).store(0, Ordering::Relaxed);
-        let prologue = RADIO_UPDATE_PROLOGUE;
         std::ptr::copy_nonoverlapping(
             prologue.as_ptr(),
             update_trampoline as *mut u8,
@@ -1899,7 +1903,7 @@ mod tests {
             branch_to(at, 0x1_44de_6fbc),
             Some([0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00])
         );
-        assert_eq!(&ROUTE6_BRANCH_BYTES, &branch_to(0x4de_6bc0, ROUTE6_CASE).unwrap());
+        assert_eq!(branch_to(ROUTE6_BRANCH, ROUTE6_CASE).unwrap().len(), ROUTE6_BRANCH_LEN);
         let below = at - 0x4000_0000;
         let je = branch_to(at, below).unwrap();
         assert_eq!(je[..2], [0x0f, 0x84]);
@@ -1912,8 +1916,10 @@ mod tests {
     #[test]
     fn radio_stub_is_laid_out_as_written() {
         let (at, flag, back) = (0x1_0000_0060usize, 0x1_0000_0048usize, 0x1_40b9_a3c6usize);
-        let c = radio_stub(at, flag, back).unwrap();
-        assert_eq!(c[..9], RADIO_GROUP_STORE_BYTES);
+        // Nine bytes of ours in the place of the title's store.
+        let store = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let c = radio_stub(at, flag, back, &store).unwrap();
+        assert_eq!(c[..9], store);
         let disp = i32::from_le_bytes(c[11..15].try_into().unwrap()) as i64;
         assert_eq!(at as i64 + 19 + disp, flag as i64);
         assert_eq!((c[19], 21 + c[20] as usize), (0x74, 30));
@@ -1923,8 +1929,8 @@ mod tests {
             u64::from_le_bytes(c[36..44].try_into().unwrap()),
             back as u64
         );
-        assert_eq!(RADIO_GROUP_STORE_NEXT, RADIO_GROUP_STORE + RADIO_GROUP_STORE_BYTES.len());
-        assert!(radio_stub(0x1_0000_0000, 0x4_0000_0000, back).is_none());
+        assert_eq!(RADIO_GROUP_STORE_NEXT, RADIO_GROUP_STORE + store.len());
+        assert!(radio_stub(0x1_0000_0000, 0x4_0000_0000, back, &store).is_none());
     }
 
     #[test]
@@ -1942,13 +1948,36 @@ mod tests {
         assert_eq!(seen.len(), RADIO_SEEN_MAX);
     }
 
+    /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable); skipped without.
+    #[test]
+    fn every_place_is_the_builds() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let there = |rva: usize, len: usize| leonida_core::title_code::in_file(&file, rva, len);
+        for (at, code) in [
+            (OUTPUT_STEP, OUTPUT_PROLOGUE),
+            (REGISTER_GROUP, REGISTER_GROUP_PROLOGUE),
+            (CREATE_GROUP, CREATE_GROUP_PROLOGUE),
+            (ROUTE_REWRITE, ROUTE_REWRITE_CODE),
+            (SEND, SEND_PROLOGUE),
+            (RADIO_GROUP_STORE, RADIO_GROUP_STORE_CODE),
+            (RADIO_UPDATE, RADIO_UPDATE_PROLOGUE),
+            (SOUND_OF_HANDLE, SOUND_OF_HANDLE_PROLOGUE),
+            (SOUND_STOP, SOUND_STOP_PROLOGUE),
+        ] {
+            assert!(there(at, code.length()).is_some_and(|found| code.is(found)), "title+{at:#x}");
+        }
+        assert_eq!(there(PAD_HAPTICS_TAIL, 5), Some(&PAD_HAPTICS_TAIL_JUMP[..]));
+        let branch = branch_to(ROUTE6_BRANCH, ROUTE6_CASE).unwrap();
+        assert_eq!(there(ROUTE6_BRANCH, ROUTE6_BRANCH_LEN), Some(&branch[..]));
+    }
+
     #[test]
     fn route_rewrite_and_jump_table_are_the_build_s() {
-        assert_eq!(ROUTE_REWRITE_BYTES[0], 0xbf);
-        assert_eq!(u32::from_le_bytes(ROUTE_REWRITE_BYTES[1..5].try_into().unwrap()), 2);
-        let rel = i32::from_le_bytes(ROUTE_REWRITE_BYTES[6..].try_into().unwrap());
-        assert_eq!(ROUTE_REWRITE as i64 + 10 + i64::from(rel), ROUTE_REWRITE_NEXT as i64);
-        let rel = i32::from_le_bytes(PAD_HAPTICS_TAIL_BYTES[1..].try_into().unwrap());
+        // `mov edi, 2`, then the jump to what follows.
+        let mut rewrite = [0xbf, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+        rewrite[5..].copy_from_slice(&jump_near(ROUTE_REWRITE + 5, ROUTE_REWRITE_NEXT));
+        assert!(ROUTE_REWRITE_CODE.is(&rewrite));
+        let rel = i32::from_le_bytes(PAD_HAPTICS_TAIL_JUMP[1..].try_into().unwrap());
         assert_eq!(PAD_HAPTICS_TAIL as i64 + 5 + i64::from(rel), REGISTER_GROUP as i64);
         assert_eq!((ROUTE_SPEAKER, ROUTE_HAPTICS), (6, 7));
     }

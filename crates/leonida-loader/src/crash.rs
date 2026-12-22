@@ -16,6 +16,8 @@
 //! `heap_report`).
 
 use std::ptr::null_mut;
+
+use leonida_core::title_code::Code;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
@@ -377,13 +379,13 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 /// The `int3` a frame pool allocation stops on when its pool has no room
-/// (title+0x31f50 in 1.0.2.1), with the bytes found there.
+/// (title+0x31f50 in 1.0.2.1), with the instruction after it.
 const FRAME_POOL_STOP: usize = 0x31f50;
-const FRAME_POOL_STOP_BYTES: [u8; 5] = [0xcc, 0x48, 0x89, 0xe9, 0xe8];
+const FRAME_POOL_STOP_CODE: Code = Code::new(5, 0xfad4_3506_37e4_cc29);
 /// Where the same function loads its pool's word (title+0x31ee0):
 /// `lea rax, [rip + ...]` then `mov r14, [rax + r12*8]`.
 const FRAME_POOL_LOAD: usize = 0x31ee0;
-const FRAME_POOL_LOAD_BYTES: [u8; 11] = [0x48, 0x8d, 0x05, 0x59, 0xc4, 0x77, 0x07, 0x4e, 0x8b, 0x34, 0xe0];
+const FRAME_POOL_LOAD_CODE: Code = Code::new(11, 0xae8d_a1e7_12c0_db69);
 /// The instruction after the load and its flag test (title+0x31ef4): from
 /// there the function works with the word in `r14`.
 const FRAME_POOL_RESUME: usize = 0x31ef4;
@@ -421,13 +423,15 @@ enum FramePoolStop {
 /// fatal as before.
 ///
 /// `at` is the breakpoint's address, `pool` and `loaded` the title's `r12`
-/// and `r14`; `module` names `at` as `module+rva`, `read` reads memory.
+/// and `r14`; `module` names `at` as `module+rva`, `read` reads memory;
+/// `code` is the stop's and the load's.
 fn frame_pool_written(
     at: usize,
     pool: u64,
     loaded: u64,
     module: impl FnOnce() -> Option<String>,
     read: impl Fn(usize, &mut [u8]) -> bool,
+    [stop, load]: &[Code; 2],
     wait: std::time::Duration,
 ) -> FramePoolStop {
     if loaded != 0 || pool >= FRAME_POOLS {
@@ -440,14 +444,11 @@ fn frame_pool_written(
         m.starts_with(&format!("leonida-image-{}", crate::hooks::BUILD_1_0_2_1))
             && m.ends_with(&format!("+{FRAME_POOL_STOP:#x}"))
     });
-    let mut stop = [0u8; FRAME_POOL_STOP_BYTES.len()];
-    let mut load = [0u8; FRAME_POOL_LOAD_BYTES.len()];
-    if !ours
-        || !read(at, &mut stop)
-        || stop != FRAME_POOL_STOP_BYTES
-        || !read(base + FRAME_POOL_LOAD, &mut load)
-        || load != FRAME_POOL_LOAD_BYTES
-    {
+    let stands = |at: usize, code: &Code| {
+        let mut found = vec![0u8; code.length()];
+        read(at, &mut found) && code.is(&found)
+    };
+    if !ours || !stands(at, stop) || !stands(base + FRAME_POOL_LOAD, load) {
         return FramePoolStop::NotThis;
     }
     let address = base + FRAME_POOL_WORDS + pool as usize * 8;
@@ -481,7 +482,8 @@ unsafe fn resume_frame_pool(info: *mut EXCEPTION_POINTERS) -> bool {
     }
     let at = record.ExceptionAddress as usize;
     let started = std::time::Instant::now();
-    match frame_pool_written(at, context.R12, context.R14, || module_of(at), diagnostic_read, FRAME_POOL_WAIT) {
+    let code = [FRAME_POOL_STOP_CODE, FRAME_POOL_LOAD_CODE];
+    match frame_pool_written(at, context.R12, context.R14, || module_of(at), diagnostic_read, &code, FRAME_POOL_WAIT) {
         FramePoolStop::NotThis => false,
         FramePoolStop::NeverWritten => {
             tracing::warn!(pool = context.R12, "frame pool stop: the pool's word is still 0 after the wait; the stop is fatal");
@@ -2086,9 +2088,9 @@ mod heap_tests {
 #[cfg(test)]
 mod frame_pool_tests {
     use super::{
-        FRAME_POOL_LOAD, FRAME_POOL_LOAD_BYTES, FRAME_POOL_RESUME, FRAME_POOL_STOP, FRAME_POOL_STOP_BYTES,
-        FRAME_POOL_WORDS, FramePoolStop, frame_pool_written,
+        FRAME_POOL_LOAD, FRAME_POOL_LOAD_CODE, FRAME_POOL_RESUME, FRAME_POOL_STOP, FRAME_POOL_WORDS, FramePoolStop,
     };
+    use leonida_core::title_code::Code;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
@@ -2097,15 +2099,30 @@ mod frame_pool_tests {
     const STOP: usize = BASE + FRAME_POOL_STOP;
     const WORD: u64 = 0x0040_0000_0000_0000;
     const SHORT: Duration = Duration::from_millis(5);
+    /// Code of ours in the place of the stop's and the load's.
+    const STOP_BYTES: [u8; 5] = [0xcc, 1, 2, 3, 4];
+    const LOAD_BYTES: [u8; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+    /// [`super::frame_pool_written`] of an image that holds our code.
+    fn frame_pool_written(
+        at: usize,
+        pool: u64,
+        loaded: u64,
+        module: impl FnOnce() -> Option<String>,
+        read: impl Fn(usize, &mut [u8]) -> bool,
+        wait: Duration,
+    ) -> FramePoolStop {
+        super::frame_pool_written(at, pool, loaded, module, read, &[Code::of(&STOP_BYTES), Code::of(&LOAD_BYTES)], wait)
+    }
 
     /// A fake image at `BASE`: the stop's and the load's bytes, and pool 1's
     /// word as `word` holds it. Nothing else is readable.
     fn image(word: Arc<AtomicU64>) -> impl Fn(usize, &mut [u8]) -> bool {
         move |at, out: &mut [u8]| {
             let bytes = if at == STOP {
-                FRAME_POOL_STOP_BYTES.to_vec()
+                STOP_BYTES.to_vec()
             } else if at == BASE + FRAME_POOL_LOAD {
-                FRAME_POOL_LOAD_BYTES.to_vec()
+                LOAD_BYTES.to_vec()
             } else if at == BASE + FRAME_POOL_WORDS + 8 {
                 word.load(Ordering::Acquire).to_le_bytes().to_vec()
             } else {
@@ -2178,7 +2195,7 @@ mod frame_pool_tests {
         assert_eq!(frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), nothing, SHORT), FramePoolStop::NotThis);
         let other_load = |at: usize, out: &mut [u8]| {
             if at == STOP {
-                out.copy_from_slice(&FRAME_POOL_STOP_BYTES);
+                out.copy_from_slice(&STOP_BYTES);
             } else {
                 out.fill(0x90);
             }
@@ -2193,9 +2210,8 @@ mod frame_pool_tests {
     /// other, a short way before the stop.
     #[test]
     fn the_resume_point_follows_the_load_in_the_same_function() {
-        assert_eq!(FRAME_POOL_LOAD + FRAME_POOL_LOAD_BYTES.len() + 9, FRAME_POOL_RESUME);
+        assert_eq!(FRAME_POOL_LOAD + FRAME_POOL_LOAD_CODE.length() + 9, FRAME_POOL_RESUME);
         const { assert!(FRAME_POOL_RESUME < FRAME_POOL_STOP && FRAME_POOL_STOP - FRAME_POOL_RESUME < 0x80) };
-        assert_eq!(FRAME_POOL_STOP_BYTES[0], 0xcc);
     }
 }
 

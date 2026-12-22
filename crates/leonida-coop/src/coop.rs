@@ -5385,7 +5385,7 @@ fn sync_room_meta_if_host() {
 /// Returns the actual bound UDP port and updates `embedded_relay_port()`.
 pub fn start_embedded_relay(port: u16) -> Result<u16, String> {
     stop_embedded_relay();
-    let handle = RelayServerHandle::spawn_local(port)
+    let handle = own_relay(port)
         .map_err(|e| format!("Failed to start built-in local relay on port {port}: {e}"))?;
     let actual_port = handle.local_addr().port();
     {
@@ -11289,7 +11289,7 @@ fn broadcast_lan_beacon_v2(
         }
         sent_pairs.push((adapter.ip, bcast));
         let nic_beacon = encode_lan_beacon_v2(beacon, Some(adapter.ip));
-        if let Ok(nic_sock) = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(adapter.ip, 0))) {
+        if let Ok(nic_sock) = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(on_adapter(adapter.ip), 0))) {
             let _ = nic_sock.set_nonblocking(true);
             let _ = nic_sock.set_broadcast(true);
             let _ = nic_sock.send_to(
@@ -11360,7 +11360,7 @@ pub fn poll_lan_hosts() -> Vec<LanHostInfo> {
     };
     if disc.rx_socket.is_none()
         && let Ok(sock) = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::UNSPECIFIED,
+            ANY_V4,
             LAN_BEACON_PORT,
         )))
     {
@@ -11370,7 +11370,7 @@ pub fn poll_lan_hosts() -> Vec<LanHostInfo> {
     }
     if disc.rx_v6_socket.is_none()
         && let Ok(sock6) = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::UNSPECIFIED,
+            ANY_V6,
             LAN_BEACON_PORT,
             0,
             0,
@@ -11977,7 +11977,7 @@ fn spawn_background_nat_waterfall_assist(bind_port: u16) {
                             internal_port,
                         } => {
                             let req = encode_natpmp_udp_map_req(internal_port, 0, 0);
-                            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                            if let Ok(sock) = UdpSocket::bind((ANY_V4, 0)) {
                                 let _ = sock.send_to(&req, SocketAddrV4::new(gateway, 5351));
                             }
                         }
@@ -12340,7 +12340,7 @@ pub fn write_invite_file(stuff_dir: &Path, lan_v4: &str, ipv6: &str) -> Option<P
 /// Detects local routable non-link-local IPv6 address via OS UDP routing lookup (zero packets sent).
 pub fn detect_local_ipv6() -> Option<Ipv6Addr> {
     let sock = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::UNSPECIFIED,
+        ANY_V6,
         0,
         0,
         0,
@@ -13396,8 +13396,8 @@ pub fn start_local_relay_and_create_room(player_name: &str) -> Result<(String, S
     stop_embedded_relay();
     queue_despawns(leave_lobby());
     let preferred_port = DEFAULT_CONFIG_RELAY_PORT;
-    let handle = RelayServerHandle::spawn_local(preferred_port)
-        .or_else(|_| RelayServerHandle::spawn_local(0))
+    let handle = own_relay(preferred_port)
+        .or_else(|_| own_relay(0))
         .map_err(|e| format!("Embedded relay start failed: {e}"))?;
     let relay_port = handle.local_addr().port();
     let connect_addr = format!("127.0.0.1:{relay_port}");
@@ -13606,8 +13606,8 @@ fn create_room_with_embedded(
             tracing::info!(
                 "[COOP] No local relay on {primary_sa} — auto-starting built-in embedded relay on 0.0.0.0:{target_port}"
             );
-            let handle = RelayServerHandle::spawn_local(target_port)
-                .or_else(|_| RelayServerHandle::spawn_local(0))
+            let handle = own_relay(target_port)
+                .or_else(|_| own_relay(0))
                 .map_err(|e| {
                     let msg = format!("Embedded relay start failed: {e}");
                     set_conn_status(msg.clone());
@@ -24275,7 +24275,7 @@ mod tests {
         stop_embedded_relay();
         stop_lan_discovery();
 
-        let srv = RelayServerHandle::spawn_local(0).expect("spawn relay for lobby-name test");
+        let srv = own_relay(0).expect("spawn relay for lobby-name test");
         let srv_addr = SocketAddr::from(([127, 0, 0, 1], srv.local_addr().port()));
         let relay_str = srv_addr.to_string();
 
@@ -25846,7 +25846,7 @@ mod tests {
 
         // 2. Host -> Guest Custom Lobby Name propagation via Relay AND 1-Paste `localhost:<port> <CODE>` join
         //    even when caller passes stale default `relay_addr = "127.0.0.1:27019"`!
-        let srv = RelayServerHandle::spawn_local(0).expect("spawn test relay");
+        let srv = own_relay(0).expect("spawn test relay");
         let rport = srv.local_addr().port();
         let relay_sa = SocketAddr::from(([127, 0, 0, 1], rport));
 
@@ -26574,7 +26574,7 @@ mod tests {
         // 1. Relay Room: Client has local `sync_world = false, empty_world = false`, joins Host with
         //    authoritative `sync_world = true, empty_world = false` -> auto-adopts immediately via SetRoomMeta + PKT_STATE,
         //    tracks live Host toggle to `Empty World ON` & back OFF, and restores local prefs on disconnect!
-        let srv = RelayServerHandle::spawn_local(0).expect("spawn Wave 8 relay");
+        let srv = own_relay(0).expect("spawn Wave 8 relay");
         let relay_sa = SocketAddr::from(([127, 0, 0, 1], srv.local_addr().port()));
         let relay_str = relay_sa.to_string();
 
@@ -29430,7 +29430,7 @@ mod tests {
 
         // 2. Host creates password-protected room via local relay -> relay allocates a unique random
         //    room code while enforcing `pass_hash64` (prevents global DuplicatePeer collisions!).
-        let relay = RelayServerHandle::spawn_local(0).expect("spawn test relay");
+        let relay = own_relay(0).expect("spawn test relay");
         let relay_sa: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             relay.local_addr().port(),
@@ -29728,7 +29728,7 @@ mod tests {
 
         // 2. End-to-end relay flow: Host creates password lobby; Guest joins via `join_room_by_password`
         //    AND via `CODE:PASSWORD` without needing to configure `Session Options -> Room Password`!
-        let relay = RelayServerHandle::spawn_local(0).expect("spawn local relay");
+        let relay = own_relay(0).expect("spawn local relay");
         let relay_sa = SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             relay.local_addr().port(),
@@ -29803,7 +29803,7 @@ mod tests {
 
         // 1. Live RelayServerHandle Host Migration end-to-end into `tick_network_and_peers`:
         //    External Host creates room; local Client joins; external Host leaves -> local Client auto-promotes to Host!
-        let relay = RelayServerHandle::spawn_local(0).expect("spawn local relay");
+        let relay = own_relay(0).expect("spawn local relay");
         let relay_sa = SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             relay.local_addr().port(),
@@ -29939,7 +29939,7 @@ mod tests {
         assert!(consume_auto_join_file(&aj_path).expect("second read").is_none());
 
         // 2. Public lobby browser fetches dedicated servers with is_dedicated / has_lua / tags / direct_addr!
-        let relay = RelayServerHandle::spawn_local(0).expect("spawn relay");
+        let relay = own_relay(0).expect("spawn relay");
         let relay_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relay.local_addr().port());
         let reg_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         reg_sock
@@ -30155,7 +30155,7 @@ mod tests {
 
         // 2. Password lobby uniqueness (no DuplicatePeer collision for two hosts sharing "1234")
         //    + take_unauthorized_join_code() triggers cleanly on RoomErrorCode::Unauthorized!
-        let relay = RelayServerHandle::spawn_local(0).expect("spawn relay");
+        let relay = own_relay(0).expect("spawn relay");
         let relay_sa = SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             relay.local_addr().port(),
@@ -30845,7 +30845,7 @@ mod tests {
         assert!(kick_act.toasts.iter().any(|(_, b)| b.contains("Kicked by server admin")));
 
         // 5. Private passworded room derives static code (Join by Password works bare) & CODE:PASSWORD works!
-        let relay = RelayServerHandle::spawn_local(0).expect("spawn relay");
+        let relay = own_relay(0).expect("spawn relay");
         let r_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, relay.local_addr().port())).to_string();
         set_lobby_public(false);
         set_room_password("PrivSecret42");

@@ -2326,6 +2326,17 @@ impl RelayServerHandle {
         }
     }
 
+    /// [`Self::spawn_local`] for a test: heard on this PC alone, so that Windows' firewall has
+    /// nothing to ask the person at it.
+    pub fn spawn_loopback(port: u16) -> io::Result<Self> {
+        Self::spawn(RelayConfig {
+            bind_addr: format!("127.0.0.1:{port}"),
+            bind_v6_addr: None,
+            max_peers_per_room: usize::from(MAX_LOBBY_PLAYERS),
+            ..RelayConfig::default()
+        })
+    }
+
     /// Returns the actual bound primary UDP address (useful when binding port `0` in tests).
     #[inline]
     pub fn local_addr(&self) -> SocketAddr {
@@ -2753,6 +2764,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "listens on every network of this PC: Windows' firewall asks about each new test program"]
     fn dual_stack_same_port_v4_and_v6_bind_and_forward() {
         // Skip only on environments where IPv6 loopback is completely disabled.
         if UdpSocket::bind("[::1]:0").is_err() {

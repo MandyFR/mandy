@@ -3198,43 +3198,45 @@ mod spawn_tests {
         assert_eq!(model_key("SANCHEZ"), model_key("sanchez"));
     }
 
+    /// Aims the `rel32` at `code[field..]`, of an instruction that ends at `code[end]`, at `to`; `code` is at `at`.
+    fn aim(code: &mut [u8], at: usize, field: usize, end: usize, to: usize) {
+        let rel = to as i64 - (at + end) as i64;
+        code[field..field + 4].copy_from_slice(&i32::try_from(rel).unwrap().to_le_bytes());
+    }
+
     #[test]
-    fn the_spawned_vehicle_is_read_through_the_titles_own_code() {
-        // The title's bytes (build 1.0.2.1), each with the place it was at.
-        let spawn = [
-            0xE8, 0x35, 0xFC, 0xFF, 0xFF, 0x8B, 0x0D, 0xBF, 0x14, 0xA8, 0x03, 0xE8, 0x5A, 0xEE,
-            0xDB, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x14, 0x48, 0x89, 0xC1, 0x31, 0xD2, 0xE8, 0x5B,
-            0x8A, 0x9D, 0xFD, 0x81, 0x0D, 0xA1, 0x14, 0xA8, 0x03, 0xFF, 0xFF, 0x01, 0x00,
-        ];
-        assert_eq!(
-            spawned_id_and_entity_of(&spawn, 0x1_4301_1D66),
-            Some((0x1_46A9_3230, 0x1_44DD_0BD0))
-        );
+    fn the_spawned_vehicle_is_read_through_the_code_that_makes_it() {
+        // Code of ours in the three shapes looked for, between no-ops.
+        const AT: usize = 0x1_0010_0000;
+        let (id, entity_of) = (AT + 0x20_0000, AT - 0x3000);
+        let mut spawn = vec![0x90; 3];
+        spawn.extend([0x8B, 0x0D, 0, 0, 0, 0]); // mov ecx, [rip+id]
+        spawn.extend([0xE8, 0, 0, 0, 0]); // call entity_of
+        spawn.extend([0x48, 0x85, 0xC0]); // test rax, rax
+        spawn.extend([0x90; 6]);
+        spawn.extend([0x81, 0x0D, 0, 0, 0, 0, 0xFF, 0xFF, 0x01, 0x00]); // or dword [rip+id], 1FFFFh
+        aim(&mut spawn, AT, 5, 9, id);
+        aim(&mut spawn, AT, 10, 14, entity_of);
+        aim(&mut spawn, AT, 25, 33, id);
+        assert_eq!(spawned_id_and_entity_of(&spawn, AT), Some((id, entity_of)));
         // The two must name the same place.
         let mut other = spawn;
-        other[33] ^= 1;
-        assert_eq!(spawned_id_and_entity_of(&other, 0x1_4301_1D66), None);
-        let handler = [
-            0xC5, 0xF8, 0x29, 0x02, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0xD9, 0xE8, 0x74, 0x12,
-            0x03, 0x00, 0xC5, 0xF8, 0x10, 0x03, 0x48, 0x8B, 0x46, 0x08,
-        ];
-        assert_eq!(
-            closest_vehicle_search(&handler, 0x1_44A8_24FC),
-            Some(0x1_44AB_3780)
-        );
-        let search = [
-            0x84, 0xC0, 0x74, 0x15, 0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0x41, 0xB8, 0x02, 0x00,
-            0x00, 0x00, 0xE8, 0x43, 0x82, 0x50, 0xFD, 0xC5, 0xF8, 0x28, 0xF7,
-        ];
-        assert_eq!(
-            reference_of_entity(&search, 0x1_44AB_3868),
-            Some(0x1_41FB_BAC0)
-        );
+        other[25] ^= 1;
+        assert_eq!(spawned_id_and_entity_of(&other, AT), None);
+
+        let mut handler = vec![0x90; 4];
+        handler.extend([0x48, 0x89, 0xD9, 0xE8, 0, 0, 0, 0]); // mov rcx, rbx; call search
+        handler.extend([0xC5, 0xF8, 0x10, 0x03, 0x90]); // vmovups xmm0, [rbx]
+        aim(&mut handler, AT, 8, 12, AT + 0x4000);
+        assert_eq!(closest_vehicle_search(&handler, AT), Some(AT + 0x4000));
+
+        let mut search = vec![0x90; 2];
+        search.extend([0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA]); // mov rcx, r14; mov rdx, rbx
+        search.extend([0x41, 0xB8, 2, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0x90]); // mov r8d, 2; call reference_of
+        aim(&mut search, AT, 15, 19, AT - 0x5000);
+        assert_eq!(reference_of_entity(&search, AT), Some(AT - 0x5000));
         // Twice in the code is not the one place it was taken for.
-        assert_eq!(
-            reference_of_entity(&[search, search].concat(), 0x1_44AB_3868),
-            None
-        );
+        assert_eq!(reference_of_entity(&[&search[..], &search[..]].concat(), AT), None);
     }
 
     #[test]
