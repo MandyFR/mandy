@@ -1766,6 +1766,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub first_person_lens: Option<FirstPersonLens>,
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
@@ -2730,6 +2731,32 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    first_person_lens: Some(FirstPersonLens {
+        hand_over: crate::mips::CallSite { rva: 0x0C6_CB20, target: 0x0F5_1CB0 },
+        frame_at: 0x1D0,
+        lens_at: 0x50,
+        code: [
+            (0x0C6_CB18, Code::new(13, 0x3d30_6556_4b0a_11b5)),
+            (0x0F5_202A, Code::new(5, 0x397d_d5dd_60f1_0e8f)),
+            (0x53A_FAC5, Code::new(5, 0xfc55_4a9b_6e28_fa5c)),
+            (0x507_3C20, Code::new(9, 0x9b42_42d3_9980_1857)),
+        ],
+        gameplay: 0x99F_ECE8,
+        director: 0x98C_14E8,
+        directors: 0x98C_14F4,
+        camera: 0x98C_1580,
+        cameras: 0x98C_15B4,
+        class: 0x98C_1590,
+        classes: [0x1F13_C983, 0xA2E9_2989],
+        director_table: 0x65B_6020,
+        state_at: 0x258,
+        blends_at: 0x25E,
+        camera_at: [0x238, 0x910],
+        frame_in_director: 0x180,
+        view_state: 0x507_3C20,
+        view_table: 0x65B_7D70,
+        view_mode_at: 0x98,
+    }),
     no_vignette: Some(NoVignette {
         skips: [
             // cmp byte [rip+...], 1; jne +27h; lea rcx, [profiles]; mov edx, joaat("spotmeter_aiming").
@@ -2860,6 +2887,43 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+/// Where the title's camera thread hands the frame's camera on, and what it picked before
+/// (`apps/leonida` `first_person_fov.rs`). Offsets in the image, but for the `_at` and `_in` ones.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonLens {
+    /// The one call of the function that takes the frame's camera, its argument on the caller's
+    /// stack at `frame_at`. The lens (f32, vertical degrees) is at `lens_at` in it.
+    pub hand_over: crate::mips::CallSite,
+    pub frame_at: usize,
+    pub lens_at: usize,
+    /// Code that must be there: the argument's making, the frame's copy, the lens' in it and the
+    /// accessor of the view object.
+    pub code: [(usize, Code); 4],
+    /// Pointers to the player's own director of cameras and to the one picked, and how many were
+    /// (u32); the camera picked (pointer), how many (u32) and its class (u32).
+    pub gameplay: usize,
+    pub director: usize,
+    pub directors: usize,
+    pub camera: usize,
+    pub cameras: usize,
+    pub class: usize,
+    /// The classes of the player's own cameras.
+    pub classes: [u32; 2],
+    /// The method table of the player's director; in it, its state (u32, 1 with one camera), whether
+    /// it goes from one to another (u8), the camera it shows and the one it runs, and its own copy of
+    /// the frame.
+    pub director_table: usize,
+    pub state_at: usize,
+    pub blends_at: usize,
+    pub camera_at: [usize; 2],
+    pub frame_in_director: usize,
+    /// The accessor of the object that holds the view mode (as [`FirstPerson::view_state`]), its
+    /// method table and the mode the title is in (u32).
+    pub view_state: usize,
+    pub view_table: usize,
+    pub view_mode_at: usize,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2957,7 +3021,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 213);
+        assert_eq!(all.len(), 214);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

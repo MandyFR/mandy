@@ -466,6 +466,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // Any number of degrees between the least and the most of the option's.
+        Target::FirstPersonFov => {
+            let (least, most) = (s.choices.first()?.value, s.choices.last()?.value);
+            text.trim().parse::<f64>().ok().filter(|v| (least..=most).contains(v))
+        }
         Target::PicturePreset => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "default" => Some(0.0),
             "1" | "ps5-pro" => Some(1.0),
@@ -566,6 +571,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => leonida_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonFov => crate::firstperson::set_fov(value),
         // Taken before the title runs ([`no_vignette`]).
         Target::NoVignette => {}
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
@@ -656,6 +662,7 @@ fn ours_status(target: Target) -> String {
         Target::PicturePreset
         | Target::Language
         | Target::FirstPerson
+        | Target::FirstPersonFov
         | Target::NoVignette
         | Target::Trainer
         | Target::Field { .. }
@@ -1342,6 +1349,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::NoVignette
             | Target::Trainer
             | Target::Language => None,
@@ -1399,6 +1407,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::NoVignette
             | Target::Trainer
             | Target::Language => {}

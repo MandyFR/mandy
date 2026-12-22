@@ -490,6 +490,8 @@
         "setting.exposure.label": "Brightness",
         "setting.first_person.about": "See through your character’s eyes, on foot and driving. F7 switches too.",
         "setting.first_person.label": "First-person view",
+        "setting.first_person_fov.about": "How wide you see in first person. Aiming keeps its zoom.",
+        "setting.first_person_fov.label": "First-person field of view",
         "setting.frame_generation.about": "Adds computed frames between the real ones: smoother to watch, but no quicker to respond.",
         "setting.frame_generation.label": "Frame generation",
         "setting.frame_generator.about": "What makes the extra frames. DLSS gives the best picture on NVIDIA RTX cards, FSR works on all cards.",

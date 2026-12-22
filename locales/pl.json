@@ -489,6 +489,8 @@
         "setting.exposure.label": "Jasność",
         "setting.first_person.about": "Patrz oczami postaci, pieszo i za kierownicą. F7 też przełącza.",
         "setting.first_person.label": "Widok z pierwszej osoby",
+        "setting.first_person_fov.about": "Jak szeroko widzisz z pierwszej osoby. Przybliżenie przy celowaniu się nie zmienia.",
+        "setting.first_person_fov.label": "Pole widzenia z pierwszej osoby",
         "setting.frame_generation.about": "Dodaje obliczone klatki między prawdziwymi: płynniej dla oka, ale nie szybciej w reakcji.",
         "setting.frame_generation.label": "Generowanie klatek",
         "setting.frame_generator.about": "Co tworzy dodatkowe klatki. DLSS daje najlepszy obraz na NVIDIA RTX, FSR działa na wszystkich.",

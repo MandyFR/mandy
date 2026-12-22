@@ -492,6 +492,8 @@
         "setting.exposure.label": "亮度",
         "setting.first_person.about": "從角色視角觀看，步行和駕駛時均可。F7 也可切換。",
         "setting.first_person.label": "第一人稱視角",
+        "setting.first_person_fov.about": "第一人稱下能看到的範圍。瞄準時的放大倍率不變。",
+        "setting.first_person_fov.label": "第一人稱視野",
         "setting.frame_generation.about": "在真實影格之間加入計算出的影格：看起來更流暢，但回應不會更快。",
         "setting.frame_generation.label": "幀生成",
         "setting.frame_generator.about": "由誰生成額外的影格。DLSS 在 NVIDIA RTX 上畫質最好，FSR 適用於所有顯示卡。",

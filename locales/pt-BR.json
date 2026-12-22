@@ -489,6 +489,8 @@
         "setting.exposure.label": "Brilho",
         "setting.first_person.about": "Veja pelos olhos do personagem, a pé e dirigindo. F7 também alterna.",
         "setting.first_person.label": "Visão em primeira pessoa",
+        "setting.first_person_fov.about": "O quanto você vê em primeira pessoa. O zoom da mira não muda.",
+        "setting.first_person_fov.label": "Campo de visão em primeira pessoa",
         "setting.frame_generation.about": "Adiciona quadros calculados entre os reais: mais fluido de ver, mas não responde mais rápido.",
         "setting.frame_generation.label": "Geração de quadros",
         "setting.frame_generator.about": "O que cria os quadros extras. DLSS dá a melhor imagem em NVIDIA RTX, FSR funciona em todas.",

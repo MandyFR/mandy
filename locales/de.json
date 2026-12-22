@@ -493,6 +493,8 @@
         "setting.exposure.label": "Helligkeit",
         "setting.first_person.about": "Sieh durch die Augen deiner Figur, zu Fuß und am Steuer. F7 schaltet auch um.",
         "setting.first_person.label": "Ego-Perspektive",
+        "setting.first_person_fov.about": "Wie weit du in der Ego-Perspektive siehst. Der Zoom beim Zielen bleibt gleich.",
+        "setting.first_person_fov.label": "Sichtfeld der Ego-Perspektive",
         "setting.frame_generation.about": "Fügt berechnete Bilder zwischen den echten ein: flüssiger fürs Auge, aber nicht reaktionsschneller.",
         "setting.frame_generation.label": "Frame-Generierung",
         "setting.frame_generator.about": "Was die zusätzlichen Bilder erzeugt. DLSS sieht auf NVIDIA RTX am besten aus, FSR läuft auf allen Karten.",

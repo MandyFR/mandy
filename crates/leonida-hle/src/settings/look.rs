@@ -146,7 +146,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["first_person", "first_person_fov", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts"]),
             (
@@ -1134,12 +1134,12 @@ mod tests {
     }
 
     /// What each tab of the menu held before its pages were put together (its
-    /// tested rows; the untested options are read from the table).
+    /// tested rows; the untested options are read from the table), and the rows made since.
     const BEFORE: &[&str] = &[
         "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "sync_interval", "gamma", "exposure", "no_vignette",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
-        "+invert_y", "+wheel_invert", "first_person", "+vehicle_auto_center", "*keyboard_driving", "+controls",
+        "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",
         "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
         "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr",

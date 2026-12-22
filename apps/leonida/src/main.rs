@@ -12,6 +12,7 @@ mod draw_records;
 mod fgtools;
 #[cfg(windows)]
 mod first_start;
+mod first_person_fov;
 mod game_actions;
 mod gi_levels;
 mod header;

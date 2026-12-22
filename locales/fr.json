@@ -493,6 +493,8 @@
         "setting.exposure.label": "Luminosité",
         "setting.first_person.about": "Vois par les yeux de ton personnage, à pied et au volant. F7 bascule aussi.",
         "setting.first_person.label": "Vue à la première personne",
+        "setting.first_person_fov.about": "L’étendue de ce que tu vois à la première personne. Le zoom de la visée ne change pas.",
+        "setting.first_person_fov.label": "Champ de vision à la première personne",
         "setting.frame_generation.about": "Ajoute des images calculées entre les vraies : plus fluide à l’œil, mais pas plus réactif.",
         "setting.frame_generation.label": "Génération d’images",
         "setting.frame_generator.about": "Ce qui fabrique les images en plus. DLSS donne la meilleure image sur les cartes NVIDIA RTX, FSR marche sur toutes.",

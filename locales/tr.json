@@ -490,6 +490,8 @@
         "setting.exposure.label": "Parlaklık",
         "setting.first_person.about": "Karakterinin gözünden gör, yaya ve araçta. F7 de değiştirir.",
         "setting.first_person.label": "Birinci şahıs görünümü",
+        "setting.first_person_fov.about": "Birinci şahısta ne kadar geniş gördüğün. Nişan alma yakınlaştırması değişmez.",
+        "setting.first_person_fov.label": "Birinci şahıs görüş alanı",
         "setting.frame_generation.about": "Gerçek karelerin arasına hesaplanmış kareler ekler: göze daha akıcı, ama daha çabuk tepki vermez.",
         "setting.frame_generation.label": "Kare üretimi",
         "setting.frame_generator.about": "Ek kareleri üreten. DLSS, NVIDIA RTX’te en iyi görüntüyü verir; FSR tüm kartlarda çalışır.",

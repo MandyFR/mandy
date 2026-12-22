@@ -492,6 +492,8 @@
     "setting.exposure.label": "Яркость",
     "setting.first_person.about": "Смотри глазами персонажа, пешком и за рулём. F7 тоже переключает.",
     "setting.first_person.label": "Вид от первого лица",
+    "setting.first_person_fov.about": "Насколько широко видно от первого лица. Приближение при прицеливании не меняется.",
+    "setting.first_person_fov.label": "Угол обзора от первого лица",
     "setting.frame_generation.about": "Добавляет рассчитанные кадры между настоящими: плавнее на вид, но не отзывчивее.",
     "setting.frame_generation.label": "Генерация кадров",
     "setting.frame_generator.about": "Что создаёт лишние кадры. DLSS даёт лучшую картинку на NVIDIA RTX, FSR работает на всех картах.",

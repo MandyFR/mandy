@@ -110,6 +110,9 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// How wide the first-person view sees (`apps/leonida` `first_person_fov.rs`): degrees across a
+    /// 16:9 picture; at default the title's own.
+    FirstPersonFov,
     /// The dark corners the title adds while aiming and at speed
     /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
     /// Applied once, before the title runs.
@@ -159,6 +162,7 @@ impl Target {
             Target::NvapiCvv | Target::PicturePreset => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette => Some("off"),
             Target::Trainer => Some("off"),
         }
@@ -190,6 +194,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::NoVignette
             | Target::Trainer
             | Target::Language => false,
@@ -906,6 +911,28 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person field of view",
+        about: "How wide the first-person view sees, in degrees across a 16:9 picture (a wider screen sees more at the sides). Aiming keeps its zoom. At default the game's own, about 84. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LEONIDA_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "trainer",

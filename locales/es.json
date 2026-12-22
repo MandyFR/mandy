@@ -491,6 +491,8 @@
         "setting.exposure.label": "Brillo",
         "setting.first_person.about": "Mira por los ojos de tu personaje, a pie y al volante. F7 también cambia.",
         "setting.first_person.label": "Vista en primera persona",
+        "setting.first_person_fov.about": "Cuánto ves en primera persona. El zoom al apuntar no cambia.",
+        "setting.first_person_fov.label": "Campo de visión en primera persona",
         "setting.frame_generation.about": "Añade imágenes calculadas entre las reales: se ve más fluido, pero no responde más rápido.",
         "setting.frame_generation.label": "Generación de fotogramas",
         "setting.frame_generator.about": "Lo que crea las imágenes extra. DLSS da la mejor imagen en NVIDIA RTX, FSR funciona en todas.",
