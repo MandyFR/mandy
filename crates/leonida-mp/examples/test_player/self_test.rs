@@ -4,7 +4,7 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use crate::player::{
-    CAR, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
+    CAR, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
     RADIUS_WITH_HELICOPTER,
 };
 use crate::sim_host::{Guest, SILENCE, SimHost};
@@ -51,6 +51,14 @@ const CASES: &[Case] = &[
         players: 1,
         check: fly,
     },
+    // One round, whole: it starts when the host is met, a second into the run.
+    Case {
+        title: "hauteur",
+        scenario: Scenario::Heights,
+        seconds: 19,
+        players: 1,
+        check: heights,
+    },
     Case {
         title: "chat",
         scenario: Scenario::Chat,
@@ -83,7 +91,7 @@ const CASES: &[Case] = &[
 
 /// Runs every case and says how each went. True if all passed.
 pub fn run_all() -> bool {
-    println!("Auto-test avec un hôte simulé (sans le jeu), une douzaine de secondes...");
+    println!("Auto-test avec un hôte simulé (sans le jeu), une vingtaine de secondes...");
     let results = std::thread::scope(|scope| {
         let mut running: Vec<_> = CASES
             .iter()
@@ -130,7 +138,7 @@ fn run_case(case: &Case) -> Result<String, String> {
         std::thread::sleep(SILENCE + Duration::from_millis(500));
         let guests = host.finish();
         ensure(met, "l'hôte n'a pas répondu")?;
-        common(&guests, case.players)?;
+        common(&guests, case)?;
         (case.check)(&[], &guests)?;
         guests
     } else {
@@ -141,7 +149,7 @@ fn run_case(case: &Case) -> Result<String, String> {
             players.iter().all(Player::has_ping),
             "pas de réponse au ping",
         )?;
-        common(&guests, case.players)?;
+        common(&guests, case)?;
         (case.check)(&players, &guests)?;
         guests
     };
@@ -161,7 +169,14 @@ fn ensure(ok: bool, why: &str) -> Result<(), String> {
 }
 
 /// True of every scenario.
-fn common(guests: &[Guest], players: usize) -> Result<(), String> {
+fn common(guests: &[Guest], case: &Case) -> Result<(), String> {
+    let players = case.players;
+    // Only the round of heights goes up at once, and runs on for the second it is not heard.
+    let step = if case.scenario == Scenario::Heights {
+        HEIGHTS_STEP + 2.0
+    } else {
+        2.0
+    };
     ensure(
         guests.len() == players,
         &format!("{} joueurs vus sur {players}", guests.len()),
@@ -178,7 +193,7 @@ fn common(guests: &[Guest], players: usize) -> Result<(), String> {
             "modèle de personnage inconnu",
         )?;
         ensure(
-            g.biggest_step < 2.0,
+            g.biggest_step < step,
             &format!("saut de {:.1} m", g.biggest_step),
         )?;
     }
@@ -248,6 +263,29 @@ fn fly(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     )?;
     ensure(g.cars == [HELICOPTER], "appareil inattendu")?;
     ensure(g.high > 10.0, &format!("monté à {:.1} m seulement", g.high))?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn heights(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    stays_at(g, RADIUS_WITH_CAR)?;
+    ensure(g.running > 90, "il doit courir sur la pente")?;
+    ensure(
+        (25..=50).contains(&g.jumping),
+        &format!("{} états en saut", g.jumping),
+    )?;
+    ensure(
+        (70..=110).contains(&g.driving),
+        &format!("{} états en voiture", g.driving),
+    )?;
+    ensure(
+        g.biggest_step >= HEIGHTS_STEP && (g.high - HEIGHTS_STEP).abs() < 0.1,
+        &format!("monté à {:.1} m", g.high),
+    )?;
+    ensure(
+        (0.9..=1.3).contains(&g.longest_wait),
+        &format!("silence de {:.1} s", g.longest_wait),
+    )?;
     ensure(g.said_bye, "départ non annoncé")
 }
 
