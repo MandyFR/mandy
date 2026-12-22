@@ -34,6 +34,7 @@ mod pieces;
 #[cfg(windows)]
 mod recipes;
 mod recommend;
+mod record_sets;
 mod run;
 mod shader;
 mod subrender;

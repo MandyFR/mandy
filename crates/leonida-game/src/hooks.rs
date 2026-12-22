@@ -1444,6 +1444,32 @@ pub struct ChildGuard {
     pub ask_next: usize,
 }
 
+/// The title's sets of state records, whose sizes are 16-bit
+/// (`apps/leonida` `record_sets.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSets {
+    /// Adds a record of kind 0x1A (0x30 bytes) to the set in `rcx`: the only
+    /// function that makes that kind, which a new record never replaces.
+    pub push: Function,
+    /// The same function's code up to the call that takes the record's room
+    /// (its kind and size are in it); compared, not changed, like the rest.
+    pub push_code: Function,
+    /// Drops the record in `rcx`: gives back what it holds and makes its
+    /// kind 0.
+    pub drop_record: Function,
+    /// Takes the dropped records out of the set in `rcx`.
+    pub close_gaps: Function,
+    /// Where a set's new capacity, worked out in 32 bits, is stored in 16.
+    pub capacity_store: Function,
+}
+
+impl RecordSets {
+    /// The code relied on, beside the entry that is hooked.
+    pub fn code(&self) -> [Function; 4] {
+        [self.push_code, self.drop_record, self.close_gaps, self.capacity_store]
+    }
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1488,6 +1514,7 @@ pub struct Hooks {
     pub job_pool: Option<JobPool>,
     pub pool_take: Option<PoolTake>,
     pub child_guard: Option<ChildGuard>,
+    pub record_sets: Option<RecordSets>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1976,6 +2003,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         hand_on_next: 0xDA_B11F,
         ask: Function { rva: 0xDA_B157, entry: Code::new(5, 0x2f95_67cb_c4a6_d4a9), rip_relative: &[] },
         ask_next: 0xDA_B196,
+    }),
+    record_sets: Some(RecordSets {
+        // push r14, rsi, rdi, rbx; sub rsp, 28h.
+        push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
+        push_code: Function { rva: 0x4E4_E010, entry: Code::new(29, 0x9fcd_9a71_6d93_8fb7), rip_relative: &[] },
+        drop_record: Function { rva: 0x4E4_E790, entry: Code::new(36, 0x71b3_6451_034a_dd64), rip_relative: &[] },
+        close_gaps: Function { rva: 0x529_6600, entry: Code::new(48, 0x3c18_5f2e_a2e7_da21), rip_relative: &[] },
+        capacity_store: Function { rva: 0x4DA_2EAC, entry: Code::new(9, 0x6fd6_9534_947c_3379), rip_relative: &[] },
     }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
@@ -2605,7 +2640,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 196);
+        assert_eq!(all.len(), 201);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
