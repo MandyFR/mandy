@@ -1835,6 +1835,44 @@ fn the_autopilot_mod_loads_with_its_page_and_shows_its_indicator_only_when_asked
     assert!(commands < most, "{commands} commands drawn, {most} allowed");
 }
 
+/// F7 is the runtime's first-person view: the built-in autopilot takes no key as shipped and names none, or one press
+/// did both. A player's own copy of its folder takes the one its config.txt names.
+#[test]
+fn the_autopilot_takes_no_key_but_the_one_its_config_names() {
+    // VK_F1 to VK_F12, one after the other, up again in between.
+    let press_all = |fake: &Fake, rt: &mut Runtime| {
+        for vk in 0x70..=0x7Bu8 {
+            fake.keys.borrow_mut().insert(vk);
+            pass(rt, u64::from(vk) * 2);
+            fake.keys.borrow_mut().remove(&vk);
+            pass(rt, u64::from(vk) * 2 + 1);
+        }
+    };
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_built_in(None);
+    pass(&mut rt, 1);
+    press_all(&fake, &mut rt);
+    assert!(fake.values.borrow().is_empty(), "a function key turned on: {:?}", fake.values.borrow());
+    for page in fake.pages.borrow().last().unwrap() {
+        for item in &page.items {
+            assert!(!item.help.contains("F7"), "{}: {}", item.label, item.help);
+        }
+    }
+    assert!(!fake.logs().iter().any(|l| l.contains("F7")), "{:?}", fake.logs());
+
+    let code = include_str!("../../../mods/autopilot/main.lua");
+    let dir = folder(&[("autopilot_with_a_key", JSON, code)]);
+    std::fs::write(dir.path().join("autopilot_with_a_key").join("config.txt"), "key = F9   # mine\n").unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    pass(&mut rt, 1);
+    press_all(&fake, &mut rt);
+    let values: Vec<_> = fake.values.borrow().iter().map(|(_, item, value)| (*item, value.clone())).collect();
+    assert_eq!(values, [(0, MenuValue::Bool(true))], "{:?}", fake.logs());
+}
+
 #[test]
 fn the_speedometer_mod_loads_with_its_page_and_draws_nothing_on_foot() {
     let code = include_str!("../../../mods/speedometer/main.lua");

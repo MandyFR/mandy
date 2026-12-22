@@ -778,8 +778,24 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
-    /// variant of the graphics one (`super::quad_pipeline`).
+    /// variant of the graphics one (`super::quad_pipeline`). Where the driver refuses it with a
+    /// replacement program, it is made once more as translated (`super::refused`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        super::refused::with_translations(
+            shaders,
+            |shaders, refused| HostPipeline::attempt(shaders, g, quad, refused),
+            super::library::naming,
+        )
+    }
+
+    /// [`HostPipeline::new`] with the programs as given, the driver's error in `refused` where it
+    /// refuses the root signature or the pipeline.
+    fn attempt(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        refused: &mut Option<windows::core::Error>,
+    ) -> Option<HostPipeline> {
         let _zone = leonida_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -1028,6 +1044,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                *refused = Some(e);
                 return None;
             }
         };
@@ -1072,6 +1089,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
+                    *refused = Some(e);
                     return None;
                 }
             };
@@ -1130,6 +1148,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
+                    *refused = Some(e);
                     return None;
                 }
             };
@@ -1248,6 +1267,7 @@ impl HostPipeline {
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
+                *refused = Some(e);
                 return None;
             }
         };

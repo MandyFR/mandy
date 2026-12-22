@@ -4,9 +4,9 @@
 -- roads) that follow the title's road nodes, with a driving style and a cruise speed. This mod gives those
 -- tasks to the player's own ped, so the car drives itself the way the title's drivers do.
 --
---   F7   autopilot on / off (braking, S or the left trigger, hands the car back too)
 --   F4   Vehicles, Autopilot: on / off, the destination, the driving style and the top speed
---        (no key for the destination: F8 is the runtime's vehicle camera key)
+--        (braking, S or the left trigger, hands the car back too)
+-- No key of its own: the runtime's are F1 and F3 to F8 (F7 is the first-person view). `key` in config.txt gives it one.
 --
 -- config.txt sets what a run starts with, for runs with no person at the keys: skip the title's menus, spawn
 -- a vehicle with the player at its wheel and its engine running, turn the autopilot on.
@@ -132,6 +132,7 @@ local VEHICLES = {
 -- config.txt: `name = value` lines, `#` for comments. What is not there keeps the value here.
 local config = {
   show_hud = false,            -- draw the indicator at the top of the picture (off: the F4 page only)
+  key = "none",                -- a key that turns it on and off (F9, K, Num5: the names of leonida.key_down)
   skip_menus = false,          -- press Enter every 10 s until the player is in the world
   spawn_vehicle = false,       -- at the start: spawn `vehicle` on the nearest road, the player at its wheel, engine on
   vehicle = "sultan",          -- sultan | buffalo | dominator | sanchez
@@ -1436,7 +1437,7 @@ local function indicator(now)
     tiles[1] = { status, "Autopilot" }
     tiles[2] = { STYLES[style].name, "Driving style" }
   else
-    tiles[1] = { "F7", "To turn on" }
+    tiles[1] = { config.key ~= "none" and config.key:upper() or "F4", "To turn on" }
   end
   local title, sub = "Autopilot", bench and "BENCHMARK" or (on and "ON" or "OFF")
   local head = 44 + math.max(text_width(title, 24), text_width(sub, 13)) + 18
@@ -1533,7 +1534,7 @@ local page = leonida.menu.page("Autopilot")
 toggle_on = page:toggle("Autopilot", on, function(value)
   if bench and not value then bench_stop("Benchmark stopped") else set_on(value) end
 end,
-  "The game's own driving AI drives your vehicle (F7 too). Braking hands the car back to you.")
+  "The game's own driving AI drives your vehicle. Braking hands the car back to you.")
 if page.choice then
   choice_destination = page:choice("Destination", names(DESTINATIONS), destination, function(i)
     set_destination(i)
@@ -1555,11 +1556,12 @@ if page.number then
     end)
 end
 
-leonida.on("key", function(key, down)
-  if not down then return end
-  if key == "F7" then
+-- The player's own key, if config.txt names one.
+if config.key ~= "none" then
+  leonida.on("key", function(key, down)
+    if not down or key:lower() ~= config.key then return end
     if bench then bench_stop("Benchmark stopped") else set_on(not on) end
-  end
-end)
+  end)
+end
 
-say("loaded: F7 on/off; F4, Vehicles, Autopilot")
+say("loaded: F4, Vehicles, Autopilot" .. (config.key ~= "none" and "; " .. config.key:upper() .. " on/off" or ""))

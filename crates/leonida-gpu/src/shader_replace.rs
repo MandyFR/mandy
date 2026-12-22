@@ -720,10 +720,13 @@ pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             let Some(dir) = folder() else {
-                tracing::info!(
-                    "shader replacements: none (LEONIDA_SHADER_REPLACE=0, or no shader-replace folder beside the \
-                     executable), every shader is the translation's"
-                );
+                match missing() {
+                    Some(dir) => tracing::warn!("shader replacements: {}", missing_said(&dir)),
+                    None => tracing::info!(
+                        "shader replacements: none (LEONIDA_SHADER_REPLACE switches them off), every shader is the \
+                         translation's"
+                    ),
+                }
                 return Ok(HashMap::new());
             };
             tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
@@ -852,6 +855,32 @@ fn folder() -> Option<PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     candidates(exe.parent()?).into_iter().find(|dir| dir.is_dir())
+}
+
+/// Where the replacements' folder should be when there is none although nothing switched it off
+/// (`LEONIDA_SHADER_REPLACE` unset or blank, none of [`candidates`] exists): a package extracted in part or
+/// copied without it. No error, the game runs as translated; but it is not the picture the package is made for.
+pub fn missing() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    missing_beside(std::env::var_os("LEONIDA_SHADER_REPLACE").as_deref(), exe.parent()?)
+}
+
+/// [`missing`] for the variable's `value` and an executable in the folder `at`.
+fn missing_beside(value: Option<&std::ffi::OsStr>, at: &Path) -> Option<PathBuf> {
+    let dirs = candidates(at);
+    if asked(value).is_some() || dirs.iter().any(|dir| dir.is_dir()) {
+        return None;
+    }
+    dirs.into_iter().next()
+}
+
+/// What a start says of the folder [`missing`] from `dir`: what is lost without it, and how to have it back.
+pub fn missing_said(dir: &Path) -> String {
+    format!(
+        "the shader-replace folder is missing ({}): every shader runs as translated, without ray traced shadows and \
+         reflections. Extract the whole package again, so that the folder is beside leonida.exe",
+        dir.display()
+    )
 }
 
 /// Where the replacements' folder is looked for when no variable names one,
@@ -2156,6 +2185,30 @@ mod tests {
         assert_eq!(super::candidates(&deps), vec![deps.join("shader-replace")]);
         let install = Path::new("D:\\Mandy");
         assert_eq!(super::candidates(install), vec![install.join("shader-replace")]);
+    }
+
+    /// The folder is missing only where nothing says to go without it: not with the variable off or naming another, nor
+    /// with the folder there, beside the executable or in the build tree.
+    #[test]
+    fn a_folder_that_is_not_there_is_missing_unless_it_was_switched_off() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let at = temp.path().join("target").join("release");
+        std::fs::create_dir_all(&at).unwrap();
+        let beside = at.join("shader-replace");
+        assert_eq!(super::missing_beside(None, &at), Some(beside.clone()));
+        assert_eq!(super::missing_beside(Some(OsStr::new(" ")), &at), Some(beside.clone()));
+        for value in ["0", "off", "none", "D:\\mine"] {
+            assert_eq!(super::missing_beside(Some(OsStr::new(value)), &at), None, "{value}");
+        }
+        let said = super::missing_said(&beside);
+        assert!(said.contains(&beside.display().to_string()) && said.contains("without ray traced shadows"), "{said}");
+        let tree = temp.path().join("target").join("shader-replace");
+        std::fs::create_dir(&tree).unwrap();
+        assert_eq!(super::missing_beside(None, &at), None, "the build tree's");
+        std::fs::remove_dir(&tree).unwrap();
+        std::fs::create_dir(&beside).unwrap();
+        assert_eq!(super::missing_beside(None, &at), None);
     }
 
     /// The variable: unset or blank looks for the default folders, an off value reads none, any other value names the

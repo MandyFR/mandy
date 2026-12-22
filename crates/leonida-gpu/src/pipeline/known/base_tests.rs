@@ -28,6 +28,8 @@ fn alone(test: &str, body: fn()) {
     let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{test} in a process of its own: {said}");
     assert!(said.contains("1 passed"), "{test} ran: {said}");
+    // (Shown with --nocapture: the device's name, where a test says it.)
+    eprintln!("{said}");
 }
 
 /// A graphics state of one target, as the title's.
@@ -416,7 +418,7 @@ fn creation_into_book() {
 
 /// A console compute container of `code` with one root-constants parameter (s[0:3]): Leonida's synthetic container
 /// of the page-boundary tests (`crates/leonida-shader/tests/page_boundaries/page_boundary_input.rs`), as it is.
-fn compute_container(code: &[u32], vgprs: u16, rsrc2: u32, threads: [u32; 3]) -> Vec<u8> {
+pub(in crate::pipeline) fn compute_container(code: &[u32], vgprs: u16, rsrc2: u32, threads: [u32; 3]) -> Vec<u8> {
     fn write_word(bytes: &mut [u8], at: usize, value: u32) {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -521,7 +523,73 @@ fn precompile_translates() {
     std::fs::write(dir.path().join(PIPELINES), &new[1]).unwrap();
     let mut came = Vec::new();
     make(dir.path(), &[0, 1], |n, c| came.extend(c.map(|(_, made)| (n, made))));
-    assert_eq!(came, [(0, true), (1, false)], "the plain record made, its variant refused");
+    assert_eq!(came, [(0, 1), (1, 0)], "the plain record made, its variant refused");
     let named = names(dir.path(), &[0, 1], 1);
     assert!(named[0].is_some() && named[1].is_none(), "{named:?}");
+}
+
+/// A replacement whose container reads, and whose program the driver cannot take (a DXIL part with no bitcode): the
+/// pipeline is made as translated, its root signature without the constant view only the replacement declares, and its
+/// blob kept under the translation's name. The precompile tells it apart, and finds the blob the next time.
+#[test]
+#[ignore = "needs a D3D12 device"]
+fn a_replacement_the_driver_refuses_gives_the_pipeline_its_translation() {
+    alone("a_replacement_the_driver_refuses_gives_the_pipeline_its_translation", refused_replacement);
+}
+
+fn refused_replacement() {
+    let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let dxil = words(&[0x5_0066, 7, u32::from_le_bytes(*b"DXIL"), 0x106, 16, 4, u32::from_le_bytes(*b"BC\xC0\xDE")]);
+    let psv = words(&[0, 0]);
+    let (first, second) = (40, 40 + 8 + dxil.len() as u32);
+    let mut bad = b"DXBC".to_vec();
+    bad.extend([0; 16]);
+    bad.extend(words(&[1, second + 8 + psv.len() as u32, 2, first, second]));
+    for (name, part) in [(b"DXIL", &dxil), (b"PSV0", &psv)] {
+        bad.extend(name);
+        bad.extend((part.len() as u32).to_le_bytes());
+        bad.extend(part);
+    }
+
+    let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm
+    let temp = tempfile::tempdir().unwrap();
+    let (folder, book) = (temp.path().join("replace"), temp.path().join("pipelines"));
+    std::fs::create_dir_all(folder.join("heap-2097152")).unwrap();
+    std::fs::create_dir_all(&book).unwrap();
+    let file = format!("{}.compute", compute.hash);
+    for at in [folder.clone(), folder.join("heap-2097152")] {
+        std::fs::write(at.join(format!("{file}.dxil")), &bad).unwrap();
+    }
+    std::fs::write(folder.join(format!("{file}.cbvs")), "128 0 3\n").unwrap();
+    // SAFETY: on Windows the standard library sets the variable under its own lock.
+    unsafe { std::env::set_var("LEONIDA_SHADER_REPLACE", &folder) };
+    use_library(book.clone());
+    use_translations(temp.path().join("shaders"));
+    let host = crate::host::host().expect("a D3D12 device");
+    eprintln!("GPU: {:?}", host.adapter_name().map(|(name, _)| name));
+
+    let translated = compute.translated().expect("translates");
+    assert!(translated.replaced && translated.host.dxil.len() == bad.len(), "the replacement is in use");
+    let programs = [compute.clone()];
+    let replacements = HostPipeline::name_of(&programs, None, false).expect("named");
+    let translations = HostPipeline::name_of(&[compute.own().expect("translates")], None, false).expect("named");
+    assert_ne!(replacements, translations);
+
+    let (mut known, mut new) = (HashSet::new(), [Vec::new(), Vec::new()]);
+    encode([1; 16], std::slice::from_ref(&compute), None, &mut known, &mut new, false);
+    std::fs::write(book.join(SHADERS), &new[0]).unwrap();
+    std::fs::write(book.join(PIPELINES), &new[1]).unwrap();
+    let mut came = Vec::new();
+    make(&book, &[0], |n, c| came.extend(c.map(|(_, made)| (n, made))));
+    assert_eq!(came, [(0, 2)], "made as translated, and told so");
+    flush_blobs();
+    let mut kept = Vec::new();
+    store(&book, &[0], 1, |n, c| kept.extend(c.map(|(_, there)| (n, there))));
+    assert_eq!(kept, [(0, true)], "the translation's blob is there: passed over");
+
+    let made = HostPipeline::new(&programs, None, false).expect("made as translated");
+    let stage = &made.stages[0];
+    assert!(!stage.translated().replaced && stage.promoted.is_none(), "nothing of the replacement's is bound");
+    assert_eq!(stage.shader.hash, compute.hash, "still known by the title's program");
+    assert_eq!(HostPipeline::name_of(&programs, None, false), Some(translations), "not asked for again");
 }
