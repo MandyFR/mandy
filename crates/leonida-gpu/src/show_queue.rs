@@ -1,5 +1,5 @@
 //! A queue of their own for the presents of leonida's frame generation (`LEONIDA_FG_SHOW_QUEUE`, on with an
-//! NVIDIA card on Windows, off elsewhere, where it has not been tried).
+//! NVIDIA card or a Radeon of RDNA 2 or later on Windows, off elsewhere, where it has not been tried).
 //!
 //! A swap chain's presents run in order on the queue it is made on. On the graphics queue a picture that is ready waits
 //! there behind every list sent before its present: where the card is the limit that is most of the title's next
@@ -69,7 +69,8 @@ pub(crate) enum On {
 
 static SWAP_CHAIN: AtomicU8 = AtomicU8::new(On::Another as u8);
 
-/// Whether the host's card is one it was measured on (an NVIDIA card, not under Wine or Proton): the default.
+/// Whether the host's card is one it was measured on here (an NVIDIA card, not under Wine or Proton): the default
+/// there. For an AMD card see [`by_default`].
 static TRIED: AtomicBool = AtomicBool::new(false);
 
 /// The host's card, said as the host is made, before its first present.
@@ -80,7 +81,21 @@ pub(crate) fn card(nvidia: bool) {
 /// `LEONIDA_FG_SHOW_QUEUE`, else whether the card is one it was measured on. Read at the first present.
 pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| says(std::env::var("LEONIDA_FG_SHOW_QUEUE").ok().as_deref(), TRIED.load(Relaxed)))
+    *ON.get_or_init(|| {
+        let default = by_default(TRIED.load(Relaxed), crate::radeon::on_windows());
+        says(std::env::var("LEONIDA_FG_SHOW_QUEUE").ok().as_deref(), default)
+    })
+}
+
+/// The default: on with an NVIDIA card on Windows (`nvidia`, [`TRIED`]), and with an AMD card on Windows (`radeon`)
+/// of RDNA 2 or later. It was not run on a Radeon here: two other ports show their frame generation's pictures from a
+/// high-priority direct queue as this module does, the frame that is not generated to drawn aside and copied there
+/// too, and gave their figures with FSR at 2x: on an RX 7600, 58 to 61 pictures a second reached the screen where 22
+/// to 43 of 54 did, the title no slower; on an RX 9070 XT, the slowest hundredth of the frames went from 20 to 28 to
+/// 33 a second. Off with an Intel card, an older AMD one or one of no known generation, and under Wine or Proton.
+// Adapted: see docs/credits.md.
+fn by_default(nvidia: bool, radeon: Option<crate::radeon::Card>) -> bool {
+    nvidia || radeon.is_some_and(|card| card.traces())
 }
 
 fn says(value: Option<&str>, default: bool) -> bool {
@@ -590,6 +605,22 @@ mod tests {
         let body = &text[at..at + text[at..].find("\n}\n").expect("its end")];
         let check = body.find("on == On::Streamline as u8").expect("Streamline's swap chain left where it is");
         assert!(check < body.find("return;").expect("the return"));
+    }
+
+    /// An NVIDIA card keeps the answer it had; an Intel card, a Radeon under Wine (none of [`crate::radeon::on_windows`])
+    /// and one of no known generation stay on the graphics queue.
+    #[test]
+    fn a_radeon_that_traces_rays_shows_from_here_and_no_other_cards_default_moves() {
+        let radeon = |id| crate::radeon::of_ids(0x1002, id);
+        assert!(by_default(true, None), "an NVIDIA card on Windows, as before");
+        assert!(!by_default(false, None), "an Intel card, or any card under Wine or Proton, as before");
+        assert!(!by_default(false, crate::radeon::of_ids(0x8086, 0xE20B)));
+        for id in [0x73BF, 0x7480, 0x744C, 0x7550, 0x1586] {
+            assert!(by_default(false, radeon(id)), "{id:#06x}");
+        }
+        for id in [0x731F, 0x67DF, 0x1234] {
+            assert!(!by_default(false, radeon(id)), "{id:#06x}");
+        }
     }
 
     #[test]
