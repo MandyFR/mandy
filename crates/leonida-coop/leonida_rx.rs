@@ -995,4 +995,109 @@ mod leonida_rx_tests {
         assert!(!log_addr("192.168.1.20:7788").contains("192"));
         assert_eq!(log_addr(OFFICIAL_PUBLIC_RELAY_ADDR), OFFICIAL_PUBLIC_RELAY_ADDR);
     }
+    /// One of each packet by which `id` would do something to the host's game.
+    fn all_a_player_may_ask(id: u32, seq: u16) -> Vec<Vec<u8>> {
+        use menyoo_mp_proto::{Offer, OfferKind, ShareMsg, SharePacket, Thing, ThingKind};
+        let share = |msg| SharePacket { peer_id: id, seq, msg }.encode();
+        let event = |kind| CoopEvent { peer_id: id, kind }.encode().to_vec();
+        let party = |msg| PartySyncPacket { peer_id: id, seq, flags: 0, msg }.encode();
+        let car = Thing { id: 1, model: 7, pos: SPOT, ..Thing::default() };
+        let offer = Offer { kind: OfferKind::Money, item: 0, amount: 5 };
+        let host = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).local_peer_id;
+        let damage = 10.0 + f32::from(seq);
+        vec![
+            share(ShareMsg::Things { kind: ThingKind::Vehicle, things: vec![car] }),
+            share(ShareMsg::Offer { to: host, id: seq, offer }),
+            event(CoopEventKind::WorldNpcDamage { net_ent_id: 5, damage, weapon_hash: 1, lethal: false }),
+            event(CoopEventKind::WorldVehDamage { ws_net_id: 5, hp_delta: damage, flags: 0 }),
+            event(CoopEventKind::SummonAll { pos: SPOT }),
+            event(CoopEventKind::CutsceneStart {
+                scene_hash: 9,
+                playback_list_hash: 0,
+                time_ms: 0,
+                origin: SPOT,
+                yaw_deg: 0.0,
+            }),
+            party(PartySyncMsg::ChaosEventBroadcast { event_id: 10, seed: 1, duration_ms: 5_000, interval_ms: 0 }),
+            party(PartySyncMsg::SpoonerPropBatch {
+                batch_id: 1,
+                chunk_index: 0,
+                clear_existing: false,
+                props: vec![SpoonerPropEntry { model_hash: 3, pos: SPOT, rot_deg: [0.0; 3] }],
+            }),
+        ]
+    }
+
+    /// How many of those did something.
+    fn done(a: &CoopTickActions) -> usize {
+        a.shared.len()
+            + a.world_npc_damage.len()
+            + a.world_veh_damage_from_guest.len()
+            + a.party_chaos_events.len()
+            + a.party_spooner_batches.len()
+            + a.partner_control.len()
+            + usize::from(a.summon_pos.is_some())
+            + usize::from(a.sync_wanted_level.is_some())
+            + usize::from(a.synced_radio_station.is_some())
+            + usize::from(a.cutscene_cmd.is_some() || a.cutscene_paused || a.script_cam_fallback.is_some())
+    }
+
+    /// In a process of its own ([`with_everything_shared_only_the_players_there_are_heard`]):
+    /// Leonida's limits are on or off for all of one.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_only_the_players_there_are_heard() {
+        crate::guard::set(true);
+        assert!(crate::guard::everything(), "as it is by itself");
+        let hosted = Hosted::start();
+        let hear = |from: &UdpSocket, bytes: &[u8]| {
+            let mut a = hosted.hear(from, bytes);
+            crate::guard::keep(&mut a);
+            a
+        };
+        let mut seq = 0;
+        let mut ask = |from: &UdpSocket, id: u32| {
+            seq += 1;
+            all_a_player_may_ask(id, seq).iter().map(|p| done(&hear(from, p))).sum::<usize>()
+        };
+
+        // Somebody who only knocked: their address has not answered, whatever name they say.
+        PROVE_LOOPBACK.store(true, Ordering::Relaxed);
+        let stranger = guest_socket();
+        let a = hear(&stranger, &guest_at(PKT_STATE, 1, 2.0).encode());
+        assert!(a.peers.is_empty() && ask(&stranger, GUEST) == 0 && ask(&stranger, STRANGER) == 0);
+        PROVE_LOOPBACK.store(false, Ordering::Relaxed);
+
+        // A player who came in: what a guest may do is done, and nothing of what is a host's.
+        let guest = guest_socket();
+        assert_eq!(hear(&guest, &guest_at(PKT_STATE, 2, 2.0).encode()).peers.len(), 1);
+        assert_eq!(ask(&guest, GUEST), 3, "a car, and two hits on what is the host's");
+
+        // In the name of somebody else: from another address, and the player who is in as another
+        // one, as the host, as nobody.
+        let host = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).local_peer_id;
+        // (All the addresses here are this PC's: that one has not answered.)
+        PROVE_LOOPBACK.store(true, Ordering::Relaxed);
+        assert_eq!(ask(&stranger, GUEST), 0);
+        PROVE_LOOPBACK.store(false, Ordering::Relaxed);
+        for id in [STRANGER, host, 0] {
+            assert_eq!(ask(&guest, id), 0, "{id:#x}");
+        }
+        assert_eq!(ask(&guest, GUEST), 3, "still in");
+
+        // Gone: what still arrives of them does nothing.
+        assert!(hear(&guest, &guest_at(PKT_BYE, 3, 2.0).encode()).peers.is_empty());
+        assert_eq!(ask(&guest, GUEST), 0);
+    }
+
+    #[test]
+    fn with_everything_shared_only_the_players_there_are_heard() {
+        let run = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--ignored", "coop::leonida_rx_tests::alone_only_the_players_there_are_heard"])
+            .output()
+            .expect("run");
+        let said = String::from_utf8_lossy(&run.stdout);
+        let why = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
 }

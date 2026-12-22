@@ -339,9 +339,10 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
         Ask::HostCode => coop::start_host_session_smart_async(name.to_owned()),
         Ask::Join(text) => {
             // A host may let the players shoot each other, a changed one at any time, and what
-            // that costs stays in this player's save: a guest neither hurts nor is hurt until they
-            // say otherwise themselves.
-            coop::set_passive_mode(true);
+            // that costs stays in this player's save. Among friends (everything shared) a guest
+            // plays by the host's rule; else they neither hurt nor are hurt until they say
+            // otherwise themselves.
+            coop::set_passive_mode(!share::everything());
             coop::start_join_smart_async(text, name.to_owned())
         }
     };
@@ -748,7 +749,7 @@ pub fn copy(text: &str) -> bool {
 /// What the players make appear with the F4 menu, for the others to see (`leonida_coop::share`).
 pub mod share {
     use super::attached;
-    use leonida_coop::{coop, hook, share};
+    use leonida_coop::{coop, guard, hook, share};
 
     /// Whether a session is on, so that what this player makes appear is to be told. Lock-free.
     pub fn on() -> bool {
@@ -771,6 +772,21 @@ pub mod share {
         share::set_sees(on);
     }
 
+    /// Whether this player shares everything (`leonida_coop::guard`): the host's scenes and camera in a story, the
+    /// radio of the car they ride in, shared stars, being taken to the host, effects, hits on what is in their world.
+    pub fn everything() -> bool {
+        guard::everything()
+    }
+
+    /// Takes effect at once, in a session too: turned off, what came of it is given back, and a guest is out of the
+    /// shooting between players again.
+    pub fn set_everything(on: bool) {
+        guard::set_everything(on);
+        if !on && self::on() && !coop::is_world_sync_authority() {
+            coop::set_passive_mode(true);
+        }
+    }
+
     /// Another of the closest object in front of the player, for all to see; [`object_said`] tells how that went.
     pub fn copy_object() {
         hook::leonida_ask_object(hook::ObjectAsk::Copy);
@@ -786,17 +802,18 @@ pub mod share {
     }
 
     /// For tests, `share` and what follows it: nothing (what is shared, in one line: how many things the others said,
-    /// how many of them are here, how many wait to go, how many this player says), `:see:<0 or 1>`, or in a session
+    /// how many of them are here, how many wait to go, how many this player says), `:see:<0 or 1>`, `:all:<0 or 1>`, or in a session
     /// `:object:<copy, undo or clear>`.
     pub fn asked(what: &str) -> Result<String, String> {
         match what.split(':').collect::<Vec<_>>()[..] {
             ["share"] => {}
             ["share", "see", n @ ("0" | "1")] => set_sees(n == "1"),
+            ["share", "all", n @ ("0" | "1")] => set_everything(n == "1"),
             ["share", "object", "copy"] if on() => copy_object(),
             ["share", "object", n @ ("undo" | "clear")] if on() => take_objects(n == "clear"),
             _ => {
                 return Err(format!(
-                    "{what}: not share, share:see:<0 or 1> or, in a session, share:object:<copy, undo or clear>"
+                    "{what}: not share, share:see:<0 or 1>, share:all:<0 or 1> or, in a session, share:object:<copy, undo or clear>"
                 ));
             }
         }

@@ -21,7 +21,24 @@ use crate::hook::MainThreadCmd;
 use crate::share::SharedCmd;
 use menyoo_mp_proto::{ShareMsg, Thing, ThingKind};
 
+mod open;
+pub use open::EFFECTS;
+use open::Open;
+
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// « Share everything » ([`open`]): what friends may do to this game.
+static EVERYTHING: AtomicBool = AtomicBool::new(true);
+
+pub fn everything() -> bool {
+    EVERYTHING.load(Ordering::Acquire)
+}
+
+/// On, all the engine can share passes, within its limits; off, only what [`allowed`] names. At
+/// once, in a session too: what was changed is given back at the title's next update.
+pub fn set_everything(on: bool) {
+    EVERYTHING.store(on, Ordering::Release);
+}
 
 pub(crate) fn set(on: bool) {
     ON.store(on, Ordering::Release);
@@ -87,28 +104,48 @@ pub(crate) fn keep(actions: &mut CoopTickActions) {
     if !on() {
         return;
     }
-    let mode = mode();
-    *actions = allowed(std::mem::take(actions), mode);
+    let (mode, all, now) = (mode(), everything(), Instant::now());
+    *actions = allowed(std::mem::take(actions), mode, all);
+    // Whoever is not here speaks for nobody: a player is somebody who came in and whose game says
+    // where they are.
+    let there: Vec<Player> = actions.peers.iter().filter(|p| p.has_valid_pose).map(player_of).collect();
+    if all && mode != Mode::Door {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.hold(actions, &there, (mode, crate::hook::leonida_stars()), now);
+    }
     let shared = std::mem::take(&mut actions.shared);
     if !shared.is_empty() {
-        let players: Vec<_> = actions.peers.iter().filter(|p| p.has_valid_pose).map(place_of).collect();
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        actions.shared = made.hold(shared, &players, Instant::now());
+        actions.shared = made.hold(shared, &there, now);
     }
     let mut bounds = BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
     if mode == Mode::StoryGuest {
-        let host = actions.peers.iter().find(|p| p.is_host && p.has_valid_pose);
-        let host = host.map(|p| place_of(p).1);
-        bounds.hold(actions, host, crate::coop::is_story_mission_active(), Instant::now());
+        let host = there.iter().find(|p| p.host).map(|p| p.at);
+        bounds.hold(actions, host, crate::coop::is_story_mission_active(), now);
     } else if bounds.used {
         // (A black picture is left to `hook::leonida_tick`, which gives it back at the end.)
         *bounds = Bounds { black: bounds.black, ..Bounds::NEW };
     }
 }
 
-/// A player, and where they are.
-fn place_of(p: &RemotePeerRenderState) -> (u32, [f32; 3]) {
-    (p.peer_id, if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos })
+/// Another player of the session, where they are, and whether they are its host.
+#[derive(Clone, Copy, Debug)]
+struct Player {
+    id: u32,
+    at: [f32; 3],
+    host: bool,
+}
+
+fn player_of(p: &RemotePeerRenderState) -> Player {
+    let at = if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
+    Player { id: p.peer_id, at, host: p.is_host }
+}
+
+static OPEN: Mutex<Open> = Mutex::new(Open::NEW);
+
+/// A session is over: nothing of its players is left for the next one.
+pub(crate) fn forget() {
+    *OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Open::NEW;
 }
 
 /// Whether the host's black picture was on this player's screen when the story ended: told once.
@@ -143,19 +180,27 @@ const MAX_TOASTS: usize = 8;
 /// `shared` is what the players make appear (`share.rs`), each their own things only and as many,
 /// as near and as often as [`Made`] says.
 ///
-/// Left out in every mode, and why:
+/// Only with `all` shared ([`open`], which holds each to its limits), and why it does not go by
+/// itself:
 /// - `summon_pos`, `sync_wanted_level`, `party_*`, `chaos_stop`: pulls the player about, gives
 ///   wanted stars, effects and props;
-/// - `partner_control`: puts the player anywhere and changes their character at the host's word;
+/// - `partner_control`: puts the player anywhere at the host's word;
 /// - `cutscene_*`, `script_cam_fallback`: a host could hold the camera;
 /// - `story_enemy_hits`, `mission_veh_claims`: a guest's word about the host's missions;
 /// - `world_npc_damage`, `world_veh_damage_from_guest`: a guest names any character or car of the
 ///   host's, a mission's too, and the host's player is blamed (stars, statistics). A guest's
 ///   shots are fired in the host's world anyway (`incoming_gunshots`);
-/// - `synced_radio_station`: sets this player's own station.
+/// - `synced_radio_station`: sets this player's own station;
+/// - a clock that stands still and snow, of `world_env_sync`; and of `world_npc_combat_states`,
+///   that a passer-by fights this player.
 ///
-/// At the door ([`Mode::Door`]) only the engine's own work passes.
-fn allowed(from: CoopTickActions, mode: Mode) -> CoopTickActions {
+/// At the door ([`Mode::Door`]) only the engine's own work passes, whatever is shared.
+fn allowed(mut from: CoopTickActions, mode: Mode, all: bool) -> CoopTickActions {
+    if all {
+        let more = open::opened(&mut from, mode);
+        let kept = allowed(from, mode, false);
+        return if mode == Mode::Door { kept } else { open::with(kept, more) };
+    }
     // The engine's own step and its own characters to take away.
     let own = CoopTickActions {
         tick_dt_s: from.tick_dt_s,
@@ -380,11 +425,12 @@ impl Bounds {
 }
 
 /// The most things of a kind one player may have in this game, and all of them together. The F4 menu
-/// makes one vehicle at a time.
+/// makes one vehicle at a time and places 20 objects; a map a host of the original engine sends has
+/// more.
 const fn most(kind: ThingKind) -> (usize, usize) {
     match kind {
         ThingKind::Vehicle => (3, 12),
-        ThingKind::Object => (20, 80),
+        ThingKind::Object => (80, 160),
         ThingKind::Person => (10, 30),
         ThingKind::Weapon => (6, 24),
     }
@@ -424,12 +470,12 @@ impl Made {
     /// Of what `players` say, by where they are: their own things, no more of them than [`most`],
     /// made near them and not all at once. One that is said to be where it cannot be stays where it
     /// was.
-    fn hold(&mut self, said: Vec<SharedCmd>, players: &[(u32, [f32; 3])], now: Instant) -> Vec<SharedCmd> {
-        self.known.retain(|k| players.iter().any(|p| p.0 == k.owner));
-        self.new.retain(|n| players.iter().any(|p| p.0 == n.0));
+    fn hold(&mut self, said: Vec<SharedCmd>, players: &[Player], now: Instant) -> Vec<SharedCmd> {
+        self.known.retain(|k| players.iter().any(|p| p.id == k.owner));
+        self.new.retain(|n| players.iter().any(|p| p.id == n.0));
         said.into_iter()
             .filter_map(|cmd| {
-                let maker = players.iter().find(|p| p.0 == cmd.peer_id)?;
+                let maker = players.iter().find(|p| p.id == cmd.peer_id)?;
                 let msg = match cmd.msg {
                     ShareMsg::Things { kind, things } => {
                         ShareMsg::Things { kind, things: self.things(*maker, kind, things, now) }
@@ -447,7 +493,7 @@ impl Made {
 
     fn things(
         &mut self,
-        (owner, place): (u32, [f32; 3]),
+        Player { id: owner, at: place, .. }: Player,
         kind: ThingKind,
         said: Vec<Thing>,
         now: Instant,
@@ -688,6 +734,8 @@ mod tests {
     /// What is left of [`hostile`] in `mode`: looked at field by field, each named again, so that
     /// what a new one becomes in every mode has to be written down here.
     fn check(mode: Mode) {
+        // At the door it is the same with everything shared: this player has not come in yet.
+        let all = mode == Mode::Door;
         let CoopTickActions {
             peers,
             despawn_entities,
@@ -733,9 +781,9 @@ mod tests {
             world_env_sync,
             seated_mission_occupants,
             shared,
-        } = allowed(hostile(), mode);
+        } = allowed(hostile(), mode, all);
 
-        // In no mode: money, stars, effects, props, being pulled or put somewhere, the camera, a
+        // In no mode, not everything being shared: money, stars, effects, props, being pulled or put somewhere, the camera, a
         // guest's word on the host's people and cars, the radio.
         assert!(summon_pos.is_none() && sync_wanted_level.is_none() && partner_control.is_empty());
         assert!(story_enemy_hits.is_empty() && mission_veh_claims.is_empty());
@@ -787,6 +835,27 @@ mod tests {
         let env = world_env_sync.expect("the time and the weather");
         assert_eq!((env.weather_id, env.hour, env.minute), (3, 5, 6));
         assert!(!env.clock_paused && !env.snow_active, "these would stay");
+    }
+
+    /// With everything shared the rest comes too, what is the story's in the story only; [`open`]
+    /// holds it to its limits. Money and what a server says never do.
+    #[test]
+    fn with_everything_shared_the_rest_passes_where_it_belongs() {
+        for mode in [Mode::Free, Mode::StoryHost, Mode::StoryGuest] {
+            let a = allowed(hostile(), mode, true);
+            assert!(a.summon_pos.is_some() && a.sync_wanted_level.is_some() && a.chaos_stop);
+            assert!(a.party_chaos_events.len() == 1 && a.party_spooner_batches.len() == 1);
+            assert!(a.synced_radio_station.is_some() && a.world_env_sync.is_some_and(|e| e.snow_active));
+            assert!(a.world_npc_damage.len() == 1 && a.world_veh_damage_from_guest.len() == 1);
+            let (guest, host) = (mode == Mode::StoryGuest, mode == Mode::StoryHost);
+            assert_eq!((a.cutscene_cmd.is_some(), a.script_cam_fallback.is_some()), (guest, guest));
+            assert_eq!((a.partner_control.len() == 1, a.mission_lifecycle.is_some()), (guest, guest));
+            assert_eq!((a.story_enemy_hits.len() == 1, a.mission_veh_claims.len() == 1), (host, host));
+            assert_eq!(a.cutscene_paused, guest || host);
+            assert!(a.events.iter().all(|e| player_event(&e.kind)), "{mode:?}");
+            // What passes anyway passes as before.
+            assert!(a.sync_clock.is_some() && a.shared.len() == 1 && a.toasts.len() == MAX_TOASTS);
+        }
     }
 
     #[test]
@@ -865,7 +934,8 @@ mod tests {
     #[test]
     fn a_player_makes_things_near_them_few_and_not_all_at_once() {
         const MAKER: [f32; 3] = [500.0, 500.0, 20.0];
-        let there = [(7, MAKER), (8, MAKER)];
+        let player = |id| Player { id, at: MAKER, host: false };
+        let there = [player(7), player(8)];
         let start = Instant::now();
         let thing = |id: u16, x: f32| Thing { id, model: 1, pos: [500.0 + x, 500.0, 20.0], ..Thing::default() };
         let new = || Made { known: Vec::new(), new: Vec::new() };
@@ -909,8 +979,8 @@ mod tests {
         assert!((9..=10).contains(&made), "{made} in three seconds");
         // Everybody's together.
         let mut m = new();
-        let crowd: Vec<(u32, [f32; 3])> = (1..=9).map(|id| (id, MAKER)).collect();
-        for (id, _) in &crowd {
+        let crowd: Vec<Player> = (1..=9).map(player).collect();
+        for Player { id, .. } in &crowd {
             let three = (1..=3).map(|i| thing(i, 0.0)).collect();
             m.hold(vec![things(*id, vehicle, three)], &crowd, start);
         }
@@ -925,7 +995,8 @@ mod tests {
         let start = Instant::now();
         let at = |m: &mut Made, place: [f32; 3], x: f32, now| {
             let thing = Thing { model: 1, pos: [x, 0.0, 0.0], vel: [9.0; 3], ..Thing::default() };
-            let out = m.hold(vec![things(7, ThingKind::Vehicle, vec![thing])], &[(7, place)], now);
+            let there = [Player { id: 7, at: place, host: false }];
+            let out = m.hold(vec![things(7, ThingKind::Vehicle, vec![thing])], &there, now);
             match &out[0].msg {
                 ShareMsg::Things { things, .. } => things.first().map(|t| t.pos[0]),
                 _ => None,

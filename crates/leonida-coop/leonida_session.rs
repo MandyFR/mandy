@@ -91,6 +91,7 @@ pub fn leonida_begin(host: Option<HostRules>, story_open: bool) {
 /// After a session, and before one: nothing of its mode and rules is left.
 pub fn leonida_over() {
     guard::enter(guard::Mode::Free);
+    guard::forget();
     *agreed() = Agreed::NEW;
     COOP_STORY_COOP_ACTIVE_MODE.store(false, Ordering::Release);
     COOP_STORY_MISSION_ACTIVE.store(false, Ordering::Release);

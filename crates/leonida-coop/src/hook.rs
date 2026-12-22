@@ -42602,6 +42602,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
     take_shared(std::mem::take(&mut actions.shared));
+    remember_own(base, rvas, &actions);
     let tick_dt_s = clamp_coop_tick_dt_s(actions.tick_dt_s);
     // `v4.3.1` (`#1862` / `#1863` Bug #1): Suspend Co-Op entity/vehicle spawning, model streaming
     // pins, hot-upgrades, world-sync spawns, and `StoryPartnerBridge` writes during cross-chapter
@@ -57418,6 +57419,7 @@ fn invalidate_lock_cash_snapshot() {
 include!("../leonida_tick.rs");
 include!("../leonida_updates.rs");
 include!("../leonida_share.rs");
+include!("../leonida_give_back.rs");
 include!("../leonida_share_objects.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
