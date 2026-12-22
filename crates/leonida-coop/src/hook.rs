@@ -48753,7 +48753,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, slot.ent_ptr);
                         with_ws_seating(|s| {
                             s.step(ws_seat_key, tick, veh_live, |p| {
-                                p > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p)
+                                p > 0x10000
+                                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p)
+                                    && made_here(rvas, p) // Leonida: still the one that was made for it.
                             })
                         })
                     } else {

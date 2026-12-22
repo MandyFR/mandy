@@ -253,6 +253,17 @@ fn forget_what_another_has<'p>(rvas: &RvaTable, peers: impl Iterator<Item = (u32
             }
         }
     }
+    // The story's partners: the guest's own, kept out of sight, and the host's, whom a guest plays.
+    let hidden = COOP_GUEST_SUPPRESSED_PARTNER_PED.load(Ordering::Acquire);
+    if look.another_has(hidden, || true) {
+        COOP_GUEST_SUPPRESSED_PARTNER_PED.store(0, Ordering::Release);
+        *COOP_GUEST_SUPPRESSED_PARTNER_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    let played = COOP_STORY_PARTNER_BOUND_PED.load(Ordering::Acquire);
+    if look.another_has(played, || true) {
+        COOP_STORY_PARTNER_BOUND_PED.store(0, Ordering::Release);
+        *STORY_PARTNER_BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = StoryPartnerBridgeState::default();
+    }
     if let Ok(mut traffic) = COOP_WORLD_SYNC_ENTS.try_lock() {
         for one in traffic.iter_mut() {
             if look.another_has(one.ent_ptr, || true) {
@@ -391,6 +402,31 @@ mod leonida_made_tests {
         let there: Vec<u64> = COOP_WORLD_SYNC_ENTS.lock().unwrap().drain(..).map(|s| s.ent_ptr).collect();
         assert_eq!(there, [kept, 0]);
         KEPT.lock().unwrap().clear();
+    }
+
+    /// A guest's partner was out of sight, a host's was played by a friend, and a save was loaded: whoever has their
+    /// addresses since is neither hidden, nor moved, nor brought back beside the player.
+    #[test]
+    fn who_got_a_partners_address_is_left_alone() {
+        let t = title();
+        let me = t.player(HERE);
+        let [hidden, played] = [(); 2].map(|()| t.make(Kind::Ped, [150.0, 100.0, 20.0]));
+        COOP_GUEST_SUPPRESSED_PARTNER_PED.store(hidden, Ordering::SeqCst);
+        *COOP_GUEST_SUPPRESSED_PARTNER_STATE.lock().unwrap() =
+            Some(GuestSuppressedPartnerState { ped: hidden, saved_pcfs: SavedPartnerPcfs::default(), last_park_tick: 0 });
+        COOP_STORY_PARTNER_BOUND_PED.store(played, Ordering::SeqCst);
+        let look = || forget_what_another_has(&t.table, std::iter::empty());
+        (0..3).for_each(|_| look());
+        assert_eq!(COOP_GUEST_SUPPRESSED_PARTNER_PED.load(Ordering::SeqCst), hidden, "still them");
+        assert_eq!(COOP_STORY_PARTNER_BOUND_PED.load(Ordering::SeqCst), played);
+        [hidden, played].into_iter().for_each(fake_title::renumber);
+        look();
+        t.did();
+        restore_guest_suppressed_partner_ped(BASE, &t.table, me);
+        release_story_partner_ped_control(BASE, &t.table);
+        assert_eq!(t.did(), []);
+        assert_eq!(fake_title::place(hidden)[0].round(), 150.0);
+        assert!(COOP_GUEST_SUPPRESSED_PARTNER_STATE.lock().unwrap().is_none());
     }
 
     #[test]
