@@ -125,6 +125,7 @@ pub fn leonida_tick() {
         CMDS_EXECUTED.fetch_add(1, Ordering::Relaxed);
     }
     if has_coop {
+        note_a_world_loaded(base, &rvas);
         ensure_update_entity_now_hook(base, &rvas);
         step_updates_left_out(tick);
         step_coop_main_tick(base, &rvas, tick);

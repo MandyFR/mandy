@@ -193,6 +193,28 @@ fn forget_what_another_has<'p>(rvas: &RvaTable, peers: impl Iterator<Item = (u32
     *kept = look.now;
 }
 
+/// The player's character by number, and whether the title's loading screen was on, at the last look.
+static WORLD_SEEN: Mutex<(u32, bool)> = Mutex::new((0, false));
+
+/// Tells when the title has loaded another world under the session: its loading screen came and went, and the player's
+/// character is another one. What the engine kept of the host's traffic is of the world before, and goes at the next
+/// update ([`PENDING_COOP_SESSION_RESET_CLEANUP`]).
+fn note_a_world_loaded(base: u64, rvas: &RvaTable) {
+    let word = |at: u64| if at == 0 { 0 } else { trainer::safe_read::<u32>((base + at) as usize).unwrap_or(0) };
+    let loads = word(rvas.g_loading_screen_ctx) != 0 || word(rvas.g_loading_screen_active) & 1 != 0;
+    let character = read_local_ped(base, rvas).map_or(0, |ped| entity_number(rvas, ped));
+    let mut seen = WORLD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if loads || character == 0 {
+        seen.1 |= loads;
+        return;
+    }
+    let (before, loaded) = std::mem::replace(&mut *seen, (character, false));
+    if loaded && before != 0 && before != character {
+        tracing::info!("online: another world was loaded during the session; what was kept of the one before goes");
+        PENDING_COOP_SESSION_RESET_CLEANUP.store(true, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod leonida_made_tests {
     use super::fake_title::{BASE, Kind, proofs, set_proofs, sits_in, title};
@@ -290,6 +312,34 @@ mod leonida_made_tests {
         let there: Vec<u64> = COOP_WORLD_SYNC_ENTS.lock().unwrap().drain(..).map(|s| s.ent_ptr).collect();
         assert_eq!(there, [kept, 0]);
         KEPT.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn a_save_loaded_during_a_session_lets_go_of_the_world_before() {
+        let t = title();
+        t.player(HERE);
+        let look = |t: &fake_title::Title| {
+            note_a_world_loaded(BASE, &t.table);
+            PENDING_COOP_SESSION_RESET_CLEANUP.swap(false, Ordering::SeqCst)
+        };
+        *WORLD_SEEN.lock().unwrap() = (0, false);
+        assert!(!look(&t) && !look(&t));
+        // A loading screen that leads back to the same world: a mission begins.
+        t.loads(true);
+        assert!(!look(&t));
+        t.loads(false);
+        assert!(!look(&t));
+        // Another character without one: they changed who they play.
+        t.player(HERE);
+        assert!(!look(&t) && !look(&t));
+        // A save.
+        t.loads(true);
+        assert!(!look(&t));
+        t.player(HERE);
+        assert!(!look(&t), "not before it is over");
+        t.loads(false);
+        assert!(look(&t));
+        assert!(!look(&t), "once");
     }
 
     fn traffic_slot() -> CoopWorldSyncSlot {

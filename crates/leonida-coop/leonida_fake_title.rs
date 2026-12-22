@@ -256,6 +256,7 @@ pub(crate) mod fake_title {
             object_pool: points + 16,
             local_player_ped: points + 24,
             current_vehicle: points + 32,
+            g_loading_screen_ctx: points + 40,
             pool_storage: 0,
             pool_elem_size: 8,
             pool_max_count: 16,
@@ -425,6 +426,11 @@ pub(crate) mod fake_title {
 
         pub(crate) fn live(&self, entity: u64) -> bool {
             at::<u32>(flag(entity), 0) != 0
+        }
+
+        /// The title's loading screen is on, or gone.
+        pub(crate) fn loads(&self, on: bool) {
+            put(BASE + self.table.g_loading_screen_ctx, 0, u64::from(on));
         }
 
         /// The stars the title says the player has.

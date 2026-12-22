@@ -41769,9 +41769,12 @@ fn step_after_session(base: u64, rvas: &RvaTable) {
 fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     COOP_LAST_MAIN_TICK.store(tick, Ordering::Relaxed);
 
-    // Process deferred main-thread session-reset cleanup armed by `appearance_session_reset_detour` (`v4.2.6`).
+    // Process deferred main-thread session-reset cleanup (`v4.2.6`). Leonida: armed by `note_a_world_loaded`, once the
+    // title has loaded another world under a session (a save); the original engine's hook that armed it is not here.
     if PENDING_COOP_SESSION_RESET_CLEANUP.swap(false, Ordering::AcqRel) {
-        let _ = drain_all_coop_world_sync_ptrs();
+        // (Those still there after all go, the title's own that have their addresses since stay.)
+        let kept = drain_all_coop_world_sync_ptrs();
+        despawn_coop_entities(base, rvas, &kept, read_local_ped(base, rvas).unwrap_or(0), read_current_vehicle(base, rvas).unwrap_or(0), &[]);
         if let Ok(mut se) = COOP_STORY_ENEMY_HP.try_lock() {
             se.clear();
         }
