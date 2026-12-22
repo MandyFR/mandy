@@ -1193,6 +1193,15 @@ pub(crate) fn stand_prefetch() -> bool {
     env_default_on(&ON, "LEONIDA_STAND_PREFETCH", "the staged views of a table's next entries are fetched ahead")
 }
 
+/// Whether eight view slots in a row share a sequence counter
+/// (`crate::descriptor` `COARSE_SHIFT`; with `LEONIDA_DESCRIPTOR_READ_PARK`; on
+/// by default, `0` turns it off).
+#[inline]
+pub(crate) fn coarse_stripes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_DESCRIPTOR_COARSE_STRIPES", "eight view slots in a row share a sequence counter")
+}
+
 /// Whether a list keeps the staged slots its tables' records named, by record
 /// (`crate::draw::stagedmemo`; on by default, `0` turns it off), not looked up
 /// at every entry. Ported from a GPL-3.0 port (see docs/credits.md).
@@ -1423,7 +1432,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 54] = [
+        let flags: [(&str, fn() -> bool); 55] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1471,6 +1480,7 @@ mod tests {
             ("LEONIDA_STAGED_MEMO", super::staged_memo),
             ("LEONIDA_TABLES_KEPT_STREAMING", super::tables_kept_streaming),
             ("LEONIDA_STAND_PREFETCH", super::stand_prefetch),
+            ("LEONIDA_DESCRIPTOR_COARSE_STRIPES", super::coarse_stripes),
             ("LEONIDA_TABLE_RAW_CACHE", super::table_raw_cache),
             ("LEONIDA_RAW_VIEW_HOLD", super::raw_view_hold),
             ("LEONIDA_ENTRY_BUSY_DIRECT", super::entry_busy_direct),
