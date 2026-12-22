@@ -181,11 +181,12 @@ pub(crate) fn hide_mods() {
     take_away(Place::Mods);
 }
 
-/// Where F3's picture `(w, h)` goes in an output `(width, height)`: under the
-/// title's own bars at the upper left of the title's picture
-/// (`leonida_menu::hud::corner`), which stands in the middle of the output,
-/// `squeezed` across and down ([`squeeze_of`]); moved in where it would pass
-/// an edge.
+/// Where F3's picture `(w, h)` goes in an output `(width, height)`: at the
+/// upper left of the title's picture, over the title's own bars where it is
+/// low enough for the room there (the pill), else under them (the panel:
+/// `leonida_menu::hud::corner`). The title's picture stands in the middle of
+/// the output, `squeezed` across and down ([`squeeze_of`]); F3's is moved in
+/// where it would pass an edge.
 fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), squeezed: (u32, u32)) -> (u32, u32) {
     let (x, y) = leonida_menu::hud::corner((width, height));
     let inside = |at: f32, long: u32, by: u32, taken: u32| {
@@ -193,7 +194,9 @@ fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), squeezed: (u32, u3
         let at = long as f32 * (1.0 - by) / 2.0 + at * by;
         (at.round() as u32).min(long.saturating_sub(taken))
     };
-    (inside(x, width, squeezed.0, w), inside(y, height, squeezed.1, h))
+    let bars = inside(leonida_menu::hud::bars_top(height), height, squeezed.1, 0);
+    let y = bars.checked_sub(h + 1).unwrap_or_else(|| inside(y, height, squeezed.1, h));
+    (inside(x, width, squeezed.0, w), y)
 }
 
 /// Whether a panel is to be drawn.
@@ -883,6 +886,13 @@ mod tests {
         // The title's picture between bars at the sides (an ultrawide window), then over and under it (a 16:10 one).
         assert_eq!(super::corner_at((300, 100), (2560, 1440), (3048, 4096)), (327 + 33, 156));
         assert_eq!(super::corner_at((300, 100), (1920, 1080), (4096, 3686)), (33, 54 + 105));
+        // The pill is low enough to stand over the bars: 22 lines in 1080, 29 in 1440, 44 in 2160.
+        assert_eq!(super::corner_at((148, 22), (1920, 1080), whole), (33, 0));
+        assert_eq!(super::corner_at((200, 29), (2560, 1440), whole), (44, 1));
+        assert_eq!(super::corner_at((300, 44), (3840, 2160), whole), (66, 2));
+        assert_eq!(super::corner_at((148, 24), (1920, 1200), (4096, 3686)), (33, 58));
+        // Too tall for the room there (a small window, where its letters stay legible): under them.
+        assert_eq!(super::corner_at((118, 18), (1280, 720), whole), (22, 78));
         // At the edge where it does not fit.
         assert_eq!(super::corner_at((1900, 1070), (1920, 1080), whole), (20, 10));
         assert_eq!(super::corner_at((2000, 1200), (1920, 1080), whole), (0, 0));
