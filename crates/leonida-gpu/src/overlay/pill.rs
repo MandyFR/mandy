@@ -1,8 +1,7 @@
-//! F3's first size: the one-line fps pill in the launcher's look
-//! (`leonida_menu::hud`): the frame rate (shown, and rendered with frame
-//! generation), the upscaler and frame generation by the versions really
-//! loaded, or why frame generation asked for does not run, and the
-//! pipelines the driver is compiling.
+//! F3's first size: the one-line pill in the F1 menu's look
+//! (`leonida_menu::hud`): the frames shown a second, the upscaler and frame
+//! generation by the versions really loaded, or that frame generation asked
+//! for does not run, and the pipelines the driver is compiling.
 //!
 //! Twice a second a present gathers the numbers ([`frame`]) and hands them
 //! to a thread of its own that paints the pill; the overlay lays it over the
@@ -14,9 +13,12 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use leonida_menu::hud::{self, Chip, Fg, FgRun, PillData, Tech, Up};
-use leonida_menu::i18n::{Lang, tr_in};
+use leonida_menu::embedded::Embedded;
+use leonida_menu::gdi::GdiSmooth;
+use leonida_menu::hud::{self, Fg, FgOff, FgRun, Making, PillData, Tech, Up};
 use leonida_menu::style::Type;
+
+pub use leonida_menu::hud::Limit;
 
 use super::facts;
 use super::perf::Size;
@@ -44,19 +46,8 @@ pub(crate) fn rate(fps: f64) {
     held.second(Instant::now(), idle, fps, crate::frame::paced_fps());
 }
 
-/// Leonida: what holds the frame rate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Limit {
-    /// The card is busy nearly all the time.
-    Card,
-    /// The card waits for work, and no cap of the title's is reached.
-    Processor,
-    /// The title's own frame-rate cap.
-    Cap,
-}
-
-/// Leonida: what the last seconds say of the frame rate. The card's idle time is the clock the frame line and F3's
-/// "GPU busy" read (`crate::host::CARD_IDLE_TOTAL_US`); it stays 0 where the clock does not watch both queues, which is
+/// Leonida: what the last seconds say of the frame rate. The card's idle time is the clock the frame line reads
+/// (`crate::host::CARD_IDLE_TOTAL_US`); it stays 0 where the clock does not watch both queues, which is
 /// no measure.
 struct Holds {
     before: Option<(Instant, u64)>,
@@ -104,15 +95,14 @@ pub(super) fn limit() -> Option<Limit> {
     HOLDS.lock().unwrap_or_else(|e| e.into_inner()).now
 }
 
+/// The card's busy share that says so, 0 to 1; none where it is not measured.
+pub(super) fn card_busy() -> Option<f64> {
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).busy
+}
+
 /// The output's size the pill was last asked for, as `width << 32 | height`
 /// (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
-
-/// The pill's distance from the output's edges on an output `height` lines
-/// high: where the pill stands in the launcher's look.
-pub(super) fn margin(height: u32) -> u32 {
-    hud::pill_origin(height).0.max(0) as u32
-}
 
 /// While the pill shows: when its numbers next change, and its painter.
 struct Shown {
@@ -145,17 +135,12 @@ pub(super) fn frame() {
     if fps <= 0.0 {
         return;
     }
-    let lang = leonida_menu::i18n::current();
     let generating = Generating::now();
-    let up = upscaler();
-    let mut badges = hud::badges(Some(&up), &frame_generation(&generating), lang);
-    with_neural(&mut badges, &up, neural(&up), lang);
     let data = PillData {
         fps,
         per: generating.per.max(1),
-        badges,
+        making: making(&generating),
         shaders_left: crate::pipeline::compiling(),
-        lang,
     };
     if let Err(lost) = shown.to_paint.send((data, output().1)) {
         // The painting thread is gone (it could not start, or a paint
@@ -178,7 +163,7 @@ pub(super) fn sized(size: Size) {
 /// The upscaler that answers the title as it was last told: DLSS with its
 /// model, AMD's FSR with the version its runtime runs, DittoSR, else the
 /// title's own.
-pub(super) fn upscaler() -> Up {
+fn upscaler() -> Up {
     let which = if crate::dlss::wanted() {
         crate::dlss::upscaler()
     } else {
@@ -208,33 +193,43 @@ fn upscaler_of(
     }
 }
 
-/// How DLSS Neural Rendering stands, over the upscaler `up`.
-pub(super) fn neural(up: &Up) -> Neural {
-    crate::dlssnr::now(matches!(up, Up::Dlss(..)))
-}
-
-/// Neural Rendering in the pill's badges: while it runs, the upscaler's own
-/// (`DLSS 4`, `DLSS 4.5 · FG 2x`) says `DLSS 5`, the name players know it by;
-/// otherwise [`neural_badge`] after the others.
-pub(super) fn with_neural(badges: &mut Vec<(String, Chip)>, up: &Up, now: Neural, lang: Lang) {
-    if now == Neural::Running
-        && let Some((text, chip)) = badges.first_mut()
-        && let Some(rest) = text.strip_prefix(up.name(true, lang).as_str())
-    {
-        *text = format!("DLSS 5{rest}");
-        *chip = Chip::Fg;
-        return;
-    }
-    badges.extend(neural_badge(now, lang));
-}
-
-/// Its badge: `NR` while it runs, that it is off where it was asked for and
-/// does not run, none where it is not asked for.
-pub(super) fn neural_badge(now: Neural, lang: Lang) -> Option<(String, Chip)> {
+/// Neural Rendering as it stands: none where it is not asked for, else whether
+/// it runs.
+fn neural(now: Neural) -> Option<bool> {
     match now {
         Neural::Off => None,
-        Neural::Running => Some(("NR".to_owned(), Chip::Fg)),
-        Neural::Waiting | Neural::Failed => Some((tr_in(lang, "NR off").to_owned(), Chip::Warn)),
+        Neural::Running => Some(true),
+        Neural::Waiting | Neural::Failed => Some(false),
+    }
+}
+
+/// The F1 menu's name of DLSS's mode by its perf-quality value
+/// (`crate::dlss`'s feature).
+fn mode_key(quality: i32) -> &'static str {
+    match quality {
+        5 => "menu.choice.native",
+        2 => "menu.choice.quality",
+        1 => "menu.choice.balanced",
+        0 => "menu.choice.performance",
+        _ => "menu.choice.ultra_performance",
+    }
+}
+
+/// The feature DLSS made last, while it is the upscaler that answers.
+pub(super) fn dlss_feature() -> Option<crate::dlss::Made> {
+    (crate::dlss::wanted() && crate::dlss::upscaler() == crate::dlss::DLSS)
+        .then(crate::dlss::last_feature)
+        .flatten()
+}
+
+/// What makes the picture now, for both sizes.
+pub(super) fn making(generating: &Generating) -> Making {
+    let up = upscaler();
+    Making {
+        mode: dlss_feature().map(|f| mode_key(f.quality)),
+        neural: neural(crate::dlssnr::now(matches!(up, Up::Dlss(..)))),
+        fg: frame_generation(generating),
+        up,
     }
 }
 
@@ -270,7 +265,7 @@ impl Generating {
 }
 
 /// Frame generation as it runs, and why not when it was asked for.
-pub(super) fn frame_generation(g: &Generating) -> Fg {
+fn frame_generation(g: &Generating) -> Fg {
     frame_generation_of(g, facts::dlss_g, facts::fsr_fg)
 }
 
@@ -290,22 +285,18 @@ fn frame_generation_of(
             Some(other) => FgRun::Other(other.name(), g.per),
             None => FgRun::Off,
         };
-        return Fg {
-            running,
-            off_reason: None,
-        };
+        return Fg { running, off: None };
     }
-    let off_reason = match g.asked {
+    let off = match g.asked {
         0 => None,
-        _ if !g.upscaler => Some("needs DLSS or FSR".to_owned()),
-        _ if g.out_of_focus => Some("click the game".to_owned()),
-        // A generator runs and shows no made frames (between loads, or paused).
-        _ if g.streamline || g.xefg || g.generator.is_some() => Some("idle".to_owned()),
-        _ => Some("not started".to_owned()),
+        _ if !g.upscaler => Some(FgOff::NeedsUpscaler),
+        _ if g.out_of_focus => Some(FgOff::NoFocus),
+        _ if g.streamline || g.xefg || g.generator.is_some() => Some(FgOff::Paused),
+        _ => Some(FgOff::NotStarted),
     };
     Fg {
         running: FgRun::Off,
-        off_reason,
+        off,
     }
 }
 
@@ -320,6 +311,11 @@ pub(super) fn output() -> (u32, u32) {
 /// A painted picture: its size and straight-alpha pixels.
 pub(super) type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
 
+/// The F1 menu's letters, for a painting thread.
+pub(super) fn letters() -> Type {
+    Type::new(Box::new(Embedded::new(GdiSmooth)))
+}
+
 /// Starts the painting thread; it ends when the pill (the sender) goes.
 fn painter() -> Sender<(PillData, u32)> {
     let (to, from) = std::sync::mpsc::channel();
@@ -330,14 +326,14 @@ fn painter() -> Sender<(PillData, u32)> {
 }
 
 fn paint_loop(from: Receiver<(PillData, u32)>) {
-    let mut fonts = Type::new(Box::new(leonida_menu::gdi::GdiSmooth));
+    let mut fonts = letters();
     while let Ok(mut job) = from.recv() {
         // Only the newest.
         while let Ok(newer) = from.try_recv() {
             job = newer;
         }
         let (data, height) = job;
-        let canvas = hud::paint_pill(&data, height, &mut fonts);
+        let canvas = hud::paint_pill(&data, height, leonida_core::i18n::text, &mut fonts);
         let strip = Arc::new((
             canvas.w.max(0) as u32,
             canvas.h.max(0) as u32,
@@ -473,45 +469,22 @@ mod tests {
     }
 
     #[test]
-    fn the_pill_says_dlss_5_while_neural_rendering_runs() {
-        let up = Up::Dlss(tech("DLSS", [310, 9, 16, 0]), false);
-        let name = up.name(true, Lang::En);
-        let shown = |now, first: &str| {
-            let mut badges = vec![(first.to_owned(), Chip::Plain)];
-            with_neural(&mut badges, &up, now, Lang::En);
-            badges
-        };
-        assert_eq!(shown(Neural::Running, &name), [("DLSS 5".to_owned(), Chip::Fg)]);
-        assert_eq!(
-            shown(Neural::Running, &format!("{name} \u{b7} FG 2x")),
-            [("DLSS 5 \u{b7} FG 2x".to_owned(), Chip::Fg)]
-        );
-        assert_eq!(shown(Neural::Off, &name), [(name.clone(), Chip::Plain)]);
-        // DLSS 4.5's model leaves nothing of its number behind.
-        let newer = Up::Dlss(tech("DLSS", [310, 9, 16, 0]), true);
-        let mut badges = vec![("DLSS 4.5 \u{b7} FG 2x".to_owned(), Chip::Fg)];
-        with_neural(&mut badges, &newer, Neural::Running, Lang::En);
-        assert_eq!(badges, [("DLSS 5 \u{b7} FG 2x".to_owned(), Chip::Fg)]);
-        assert_eq!(
-            shown(Neural::Failed, &name),
-            [(name.clone(), Chip::Plain), ("NR off".to_owned(), Chip::Warn)]
-        );
+    fn neural_rendering_is_told_only_where_asked_for() {
+        assert_eq!(neural(Neural::Off), None);
+        assert_eq!(neural(Neural::Running), Some(true));
+        for now in [Neural::Waiting, Neural::Failed] {
+            assert_eq!(neural(now), Some(false));
+        }
     }
 
     #[test]
-    fn neural_rendering_has_a_badge_only_where_asked_for() {
-        assert_eq!(neural_badge(Neural::Off, Lang::En), None);
-        assert_eq!(
-            neural_badge(Neural::Running, Lang::Fr),
-            Some(("NR".to_owned(), Chip::Fg))
-        );
-        for now in [Neural::Waiting, Neural::Failed] {
-            assert_eq!(
-                neural_badge(now, Lang::En),
-                Some(("NR off".to_owned(), Chip::Warn))
-            );
+    fn dlss_modes_are_named_as_in_the_f1_menu() {
+        let keys = [5, 2, 1, 0, 3].map(mode_key);
+        assert_eq!(keys[1], "menu.choice.quality");
+        for (i, key) in keys.iter().enumerate() {
+            assert!(leonida_core::i18n::lookup(key).is_some(), "{key}");
+            assert!(!keys[..i].contains(key), "{key} twice");
         }
-        assert_ne!(tr_in(Lang::Fr, "NR off"), "NR off");
     }
 
     #[test]
@@ -532,7 +505,7 @@ mod tests {
             fg(2, false, Some(Generator::Ditto), 1).running,
             FgRun::Other("DittoSR", 2)
         );
-        assert_eq!(fg(2, false, None, 1).off_reason, None);
+        assert_eq!(fg(2, false, None, 1).off, None);
     }
 
     /// Intel's XeSS swap chain presents: the badge names it while it
@@ -540,11 +513,11 @@ mod tests {
     #[test]
     fn xefg_is_named_while_its_swap_chain_presents() {
         assert_eq!(fg_with(2, false, true, None, 1).running, FgRun::Other("XeFG", 2));
-        assert_eq!(fg_with(2, false, true, None, 1).off_reason, None);
+        assert_eq!(fg_with(2, false, true, None, 1).off, None);
         assert_eq!(fg_with(0, false, true, None, 1).running, FgRun::Off);
-        assert_eq!(fg_with(0, false, true, None, 1).off_reason.as_deref(), Some("idle"));
+        assert_eq!(fg_with(0, false, true, None, 1).off, Some(FgOff::Paused));
         // Frame generation off in the menu: nothing to say.
-        assert_eq!(fg_with(0, false, true, None, 0).off_reason, None);
+        assert_eq!(fg_with(0, false, true, None, 0).off, None);
     }
 
     #[test]
@@ -553,18 +526,12 @@ mod tests {
             fg(0, false, None, 0),
             Fg {
                 running: FgRun::Off,
-                off_reason: None
+                off: None
             }
         );
-        assert_eq!(
-            fg(0, false, None, 1).off_reason.as_deref(),
-            Some("not started")
-        );
-        assert_eq!(fg(1, true, None, 1).off_reason.as_deref(), Some("idle"));
-        assert_eq!(
-            fg(1, false, Some(Generator::Fsr), 1).off_reason.as_deref(),
-            Some("idle")
-        );
+        assert_eq!(fg(0, false, None, 1).off, Some(FgOff::NotStarted));
+        assert_eq!(fg(1, true, None, 1).off, Some(FgOff::Paused));
+        assert_eq!(fg(1, false, Some(Generator::Fsr), 1).off, Some(FgOff::Paused));
         assert_eq!(fg(1, false, Some(Generator::Fsr), 1).running, FgRun::Off);
     }
 
@@ -582,11 +549,5 @@ mod tests {
         assert_eq!(paint(1920, 1080), Some((2, 1, vec![[1, 2, 3, 4]; 2])));
         assert_eq!(paint(2560, 1440), None);
         assert_eq!(output(), (2560, 1440));
-    }
-
-    #[test]
-    fn the_pill_stands_where_the_launchers_look_puts_it() {
-        assert_eq!(margin(1080), 12);
-        assert_eq!(margin(2160), 24);
     }
 }

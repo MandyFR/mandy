@@ -1,6 +1,6 @@
-//! Leonida: the language of the F1 settings menu and the F3 overlay,
-//! picked as the launcher picks its own (`tools/leonida_launcher.py`,
-//! `pick_language`): `LEONIDA_LANGUAGE` (`en`, `fr`, `es`, `pt`, `de`,
+//! Leonida: the language of the crate's own texts (the F1 menu's words
+//! without a host, the notices, the trainer), picked as the launcher picks
+//! its own (`tools/leonida_launcher.py`, `pick_language`): `LEONIDA_LANGUAGE` (`en`, `fr`, `es`, `pt`, `de`,
 //! `ru`; the launcher passes its "language" setting there) wins; unset or empty, the
 //! Windows display language (`GetUserDefaultUILanguage`, its primary
 //! language by the launcher's `WINDOWS_LANGUAGES`); anything else, English.
@@ -9,9 +9,8 @@
 //! (`i18n_table.rs`) takes the launcher's translation where it has the same
 //! English text, so both say the same thing. A text the table does not have
 //! stays English. Technical words (DLSS, FSR, FG 2x, VRAM, fps, ms, GB,
-//! Series S/X) are not translated, nor are the Details numbers of the F3
-//! panel (support reads them) or the classic dot-letter menu (it has no
-//! accented letters).
+//! Series S/X) are not translated. What F3 shows takes its words from the
+//! host's catalogue ([`crate::hud::Say`]).
 
 use std::sync::OnceLock;
 
@@ -160,7 +159,7 @@ static HOST: OnceLock<HostLookup> = OnceLock::new();
 /// Takes the host's catalog for the menu's own words ([`WORDS`]). From then on
 /// these words follow the host's language (which may change while the game
 /// runs), not `LEONIDA_LANGUAGE` nor the crate's table; every other text
-/// (the F3 panel's) is translated from the crate's table, in the language its
+/// (the notices') is translated from the crate's table, in the language its
 /// caller passes ([`current`]). The first call wins; false when a lookup was already set.
 pub fn set_host(lookup: HostLookup) -> bool {
     HOST.set(lookup).is_ok()
@@ -343,7 +342,7 @@ mod tests {
         assert_eq!(
             host_text(fake_host, "Picture"),
             None,
-            "not a menu word: left to the table (the F3 panel's words)"
+            "not a menu word: left to the table"
         );
     }
 

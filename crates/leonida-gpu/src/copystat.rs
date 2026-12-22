@@ -209,11 +209,6 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
-/// Counter `c` since the last [`log`] took it (for the profiler's plots).
-pub(crate) fn count(c: C) -> u64 {
-    COUNT[c as usize].load(Relaxed)
-}
-
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
