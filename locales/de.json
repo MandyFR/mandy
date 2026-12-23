@@ -293,6 +293,8 @@
         "menu.page_about.untested": "Das Spiel liest diesen Wert direkt. Seine Wirkung wurde noch nicht geprüft.",
         "menu.status.no_hooks": "Diese Spielversion wird nicht unterstützt: Die Einstellung wirkt nicht.",
         "menu.value.default": "Standard",
+        "notice.card.stopped": "Die Grafikkarte antwortet nicht mehr: Das Bild steht still.",
+        "notice.card.what_to_do": "Kommt es nicht zurück, schließt sich das Spiel von selbst: neu starten, Bericht senden.",
         "notice.disk.free_some": "Platz auf {0} schaffen und das Spiel neu starten: Bis dahin ruckelt es bei jedem Start.",
         "notice.disk.full": "Laufwerk {0} ist voll: Die für das Spiel erstellten Shader können nicht gespeichert werden.",
         "notice.disk.lacks": "Die Shader konnten nicht vorbereitet werden: Auf Laufwerk {0} fehlen {1} GB.",

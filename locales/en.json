@@ -290,6 +290,8 @@
         "menu.page_about.untested": "The game reads this value directly. Its effect here has not been checked yet.",
         "menu.status.no_hooks": "This version of the game is not supported: the setting does nothing.",
         "menu.value.default": "default",
+        "notice.card.stopped": "The graphics card has stopped answering: the picture is frozen.",
+        "notice.card.what_to_do": "If it does not come back, the game closes by itself: restart it and send us its report.",
         "notice.disk.free_some": "Free some room on {0} and restart the game: until then it stutters at every start.",
         "notice.disk.full": "Drive {0} is full: the shaders made for the game cannot be kept.",
         "notice.disk.lacks": "The shaders could not be prepared: drive {0} lacks {1} GB.",

@@ -292,6 +292,8 @@
         "menu.page_about.untested": "遊戲直接讀取此值，其效果尚未驗證。",
         "menu.status.no_hooks": "不支援此遊戲版本：該設定不起作用。",
         "menu.value.default": "預設",
+        "notice.card.stopped": "顯示卡已停止回應：畫面已凍結。",
+        "notice.card.what_to_do": "如果沒有恢復，遊戲會自行關閉：請重新啟動，並把報告傳給我們。",
         "notice.disk.free_some": "請在 {0} 上騰出空間並重新啟動遊戲：否則每次啟動都會卡頓。",
         "notice.disk.full": "磁碟 {0} 已滿：為遊戲產生的著色器無法儲存。",
         "notice.disk.lacks": "著色器未能準備好：磁碟 {0} 還缺 {1} GB 空間。",

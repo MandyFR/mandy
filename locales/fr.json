@@ -293,6 +293,8 @@
         "menu.page_about.untested": "Le jeu lit cette valeur directement. Son effet n’a pas encore été vérifié.",
         "menu.status.no_hooks": "Cette version du jeu n’est pas prise en charge : le réglage n’a pas d’effet.",
         "menu.value.default": "défaut",
+        "notice.card.stopped": "La carte graphique ne répond plus : l’image est figée.",
+        "notice.card.what_to_do": "Si elle ne revient pas, le jeu se ferme tout seul : relancez-le et envoyez-nous le rapport.",
         "notice.disk.free_some": "Libérez de la place sur {0} et relancez le jeu : sinon il saccade à chaque démarrage.",
         "notice.disk.full": "Le disque {0} est plein : les shaders préparés pour le jeu ne peuvent pas être gardés.",
         "notice.disk.lacks": "Les shaders n'ont pas pu être préparés : il manque {1} Go sur le disque {0}.",

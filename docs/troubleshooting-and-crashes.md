@@ -82,7 +82,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** free the gigabytes the box names on that drive and restart the game: the shaders are then made before it, from where they were left. In the launcher the shader cache can also be put on another drive.
 - **With "after two tries":** the graphics driver could not make them. They are tried again after a driver update, or once the shader cache is cleared in the launcher.
 
-### H. Sound that crackles only in the game
+### H. On-screen warning: "The graphics card has stopped answering"
+- **What it means:** no picture has begun for ten seconds and the graphics card has not finished its work: the last picture stays on the screen, often with the sound going on. It can come back, and the box goes then. If not, the game closes by itself after 30 seconds without a picture (`+0x23cf683` in section 3).
+- **Fix:** restart the game, update the graphics driver, and take off any overclock of the card. If it happens again, send the report: `play.log` says where the card stands (`card wait:`).
+- **Switch:** `LEONIDA_CARD_NOTICE=0` never shows it.
+
+### I. Sound that crackles only in the game
 Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
 of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
 playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start what kind of device Windows gave

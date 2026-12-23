@@ -290,6 +290,8 @@
         "menu.page_about.untested": "Oyun bu değeri doğrudan okur. Etkisi henüz denenmedi.",
         "menu.status.no_hooks": "Oyunun bu sürümü desteklenmiyor: ayarın etkisi yok.",
         "menu.value.default": "varsayılan",
+        "notice.card.stopped": "Ekran kartı yanıt vermiyor: görüntü dondu.",
+        "notice.card.what_to_do": "Geri gelmezse oyun kendiliğinden kapanır: yeniden başlatın ve raporu bize gönderin.",
         "notice.disk.free_some": "{0} üzerinde yer açıp oyunu yeniden başlatın: o zamana kadar her açılışta takılır.",
         "notice.disk.full": "{0} sürücüsü dolu: oyun için hazırlanan shader'lar saklanamıyor.",
         "notice.disk.lacks": "Shader'lar hazırlanamadı: {0} sürücüsünde {1} GB eksik.",

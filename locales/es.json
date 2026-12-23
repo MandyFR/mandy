@@ -291,6 +291,8 @@
         "menu.page_about.untested": "El juego lee este valor directamente. Su efecto aún no se ha comprobado.",
         "menu.status.no_hooks": "Esta versión del juego no es compatible: el ajuste no hace nada.",
         "menu.value.default": "Por defecto",
+        "notice.card.stopped": "La tarjeta gráfica ha dejado de responder: la imagen está congelada.",
+        "notice.card.what_to_do": "Si no vuelve, el juego se cerrará solo: reinícialo y envíanos el informe.",
         "notice.disk.free_some": "Libera espacio en {0} y reinicia el juego: hasta entonces dará tirones en cada inicio.",
         "notice.disk.full": "La unidad {0} está llena: los shaders creados para el juego no se pueden guardar.",
         "notice.disk.lacks": "No se han podido preparar los shaders: faltan {1} GB en la unidad {0}.",

@@ -290,6 +290,8 @@
         "menu.page_about.untested": "Il gioco legge questo valore direttamente. Il suo effetto non è ancora stato verificato.",
         "menu.status.no_hooks": "Questa versione del gioco non è supportata: l’impostazione non ha effetto.",
         "menu.value.default": "predefinito",
+        "notice.card.stopped": "La scheda grafica non risponde più: l’immagine è bloccata.",
+        "notice.card.what_to_do": "Se non torna, il gioco si chiude da solo: riavvialo e inviaci il rapporto.",
         "notice.disk.free_some": "Libera spazio su {0} e riavvia il gioco: fino ad allora andrà a scatti a ogni avvio.",
         "notice.disk.full": "L'unità {0} è piena: gli shader creati per il gioco non possono essere salvati.",
         "notice.disk.lacks": "Non è stato possibile preparare gli shader: mancano {1} GB sull'unità {0}.",

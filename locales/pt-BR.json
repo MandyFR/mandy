@@ -289,6 +289,8 @@
         "menu.page_about.untested": "O jogo lê este valor diretamente. O efeito ainda não foi verificado.",
         "menu.status.no_hooks": "Esta versão do jogo não é compatível: a configuração não tem efeito.",
         "menu.value.default": "padrão",
+        "notice.card.stopped": "A placa de vídeo parou de responder: a imagem está congelada.",
+        "notice.card.what_to_do": "Se ela não voltar, o jogo fecha sozinho: reinicie-o e envie-nos o relatório.",
         "notice.disk.free_some": "Libere espaço em {0} e reinicie o jogo: até lá ele engasga a cada início.",
         "notice.disk.full": "A unidade {0} está cheia: os shaders criados para o jogo não podem ser guardados.",
         "notice.disk.lacks": "Não foi possível preparar os shaders: faltam {1} GB na unidade {0}.",

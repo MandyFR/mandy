@@ -293,6 +293,8 @@
         "menu.page_about.untested": "游戏直接读取此值，其效果尚未验证。",
         "menu.status.no_hooks": "不支持此游戏版本：该设置不起作用。",
         "menu.value.default": "默认",
+        "notice.card.stopped": "显卡已停止响应：画面已冻结。",
+        "notice.card.what_to_do": "如果没有恢复，游戏会自行关闭：请重新启动，并把报告发给我们。",
         "notice.disk.free_some": "请在 {0} 上腾出空间并重新启动游戏：否则每次启动都会卡顿。",
         "notice.disk.full": "磁盘 {0} 已满：为游戏生成的着色器无法保存。",
         "notice.disk.lacks": "着色器未能准备好：磁盘 {0} 还缺 {1} GB 空间。",
