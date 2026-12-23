@@ -295,7 +295,7 @@ fn duo_engine() {
         leonida_say_alight(m.n() != 0);
         let cloud = |m: &mut Hear| Cloud { id: m.n() as u16, kind: 14, pos: m.v(), left_s: m.f() };
         leonida_say_clouds((0..m.n()).map(|_| cloud(&mut m)).collect());
-        leonida_say_streets((0..m.n()).map(|_| m.n() as u32).collect());
+        leonida_say_who_burns_there((0..m.n()).map(|_| m.n() as u32).collect());
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {

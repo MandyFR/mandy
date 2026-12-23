@@ -196,7 +196,7 @@ pub fn leonida_others_alight() -> Vec<u32> {
 }
 
 /// What burns in this game's streets, which are the others' too: by the numbers they know them by.
-pub fn leonida_say_streets(all: Vec<u32>) {
+pub fn leonida_say_who_burns_there(all: Vec<u32>) {
     burns().streets = all;
 }
 

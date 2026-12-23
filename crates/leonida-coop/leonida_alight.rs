@@ -112,7 +112,7 @@ impl Flames {
     ) {
         let burn_on = |word: u32| on_things.iter().filter(move |f| f.on == Some(word));
         crate::coop::leonida_say_alight(me.is_some_and(|me| burn_on(me).next().is_some()));
-        crate::coop::leonida_say_streets(streets_that_burn(base, rvas, on_things));
+        crate::coop::leonida_say_who_burns_there(streets_that_burn(base, rvas, on_things));
 
         let Some(mut burning) = street_things_alight(base, rvas) else { return };
         let said = crate::coop::leonida_others_alight();
