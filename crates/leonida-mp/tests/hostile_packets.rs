@@ -215,6 +215,7 @@ fn check_mycp(p: &MycpPacket) {
                 assert!(all.len() <= leonida_mp::burns::MAX_FIRES);
                 all.iter().for_each(|f| assert_pos(f.pos));
             }
+            leonida_mp::burns::BurnsMsg::Alight(_) => {}
             leonida_mp::burns::BurnsMsg::Thrown(all) => {
                 assert!(all.len() <= leonida_mp::burns::MAX_THROWN);
                 for t in all {

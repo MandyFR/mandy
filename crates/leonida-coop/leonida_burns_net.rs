@@ -55,6 +55,8 @@ const CHANGED_MS: u64 = 750;
 /// What flies is said this often, and what rests or that there is nothing, this often.
 const FLIES_EVERY_MS: u64 = 66;
 const NOTHING_EVERY_MS: u64 = 2_000;
+/// A player who burns says so as long; this long after the last word of it they burn no more.
+const ALIGHT_LASTS_MS: u64 = 3_500;
 /// How far from a player's character their fires and what they threw are believed.
 const BURNS_REACH_M: f32 = 300.0;
 
@@ -66,29 +68,77 @@ struct TheirBurns {
     thrown: Vec<Thrown>,
     thrown_stamp: Option<u32>,
     thrown_ms: u32,
+    /// Whether they burn themselves, and when that was heard.
+    alight: bool,
+    alight_stamp: Option<u32>,
+    alight_ms: u64,
+}
+
+impl TheirBurns {
+    const fn none(peer_id: u32) -> Self {
+        Self {
+            peer_id,
+            fires: Vec::new(),
+            fires_stamp: None,
+            thrown: Vec::new(),
+            thrown_stamp: None,
+            thrown_ms: 0,
+            alight: false,
+            alight_stamp: None,
+            alight_ms: 0,
+        }
+    }
+}
+
+/// When a kind of word was said last, and when it last changed.
+#[derive(Clone, Copy)]
+struct Word {
+    said_ms: u64,
+    changed_ms: u64,
+}
+
+impl Word {
+    const NONE: Self = Self { said_ms: 0, changed_ms: 0 };
+
+    /// Whether it is to be said now: soon after a change and a few times more, and every `unchanged_ms` after that.
+    fn is_due(&mut self, changed: bool, unchanged_ms: u64, now_ms: u64) -> bool {
+        let fresh = changed || now_ms.saturating_sub(self.changed_ms) < CHANGED_MS;
+        if now_ms.saturating_sub(self.said_ms) < if fresh { FIRES_SOONEST_MS } else { unchanged_ms } {
+            return false;
+        }
+        if changed {
+            self.changed_ms = now_ms;
+        }
+        self.said_ms = now_ms;
+        true
+    }
 }
 
 struct Burns {
     fires: Vec<Fire>,
     fires_said: Vec<u16>,
-    fires_said_ms: u64,
-    fires_changed_ms: u64,
+    fires_word: Word,
     thrown: Vec<Thrown>,
     thrown_said: Vec<(u16, u8)>,
     thrown_said_ms: u64,
     thrown_changed_ms: u64,
+    alight: bool,
+    alight_said: bool,
+    alight_word: Word,
     others: Vec<TheirBurns>,
 }
 
 static BURNS: Mutex<Burns> = Mutex::new(Burns {
     fires: Vec::new(),
     fires_said: Vec::new(),
-    fires_said_ms: 0,
-    fires_changed_ms: 0,
+    fires_word: Word::NONE,
     thrown: Vec::new(),
     thrown_said: Vec::new(),
     thrown_said_ms: 0,
     thrown_changed_ms: 0,
+    alight: false,
+    alight_said: false,
+    alight_word: Word::NONE,
     others: Vec::new(),
 });
 
@@ -103,6 +153,18 @@ pub fn leonida_say_fires(all: Vec<Fire>) {
 
 pub fn leonida_say_thrown(all: Vec<Thrown>) {
     burns().thrown = all;
+}
+
+/// Whether this player's character burns.
+pub fn leonida_say_alight(burns: bool) {
+    self::burns().alight = burns;
+}
+
+/// The others who burn.
+pub fn leonida_others_alight() -> Vec<u32> {
+    let now_ms = coop_now_ms();
+    let burns = |o: &&TheirBurns| o.alight && now_ms.saturating_sub(o.alight_ms) < ALIGHT_LASTS_MS;
+    self::burns().others.iter().filter(burns).map(|o| o.peer_id).collect()
 }
 
 /// The fires of the others: whose, and all of theirs. A player who never spoke of any is not there.
@@ -126,8 +188,20 @@ pub fn leonida_thrown_of_the_others() -> Vec<(u32, u32, Thrown)> {
 pub(crate) fn leonida_heard_fires(peer_id: u32, fires: Vec<Fire>) {
     let mut burns = burns();
     burns.others.retain(|o| o.peer_id != peer_id);
-    let (thrown, fires_stamp) = (Vec::new(), Some(1));
-    burns.others.push(TheirBurns { peer_id, fires, fires_stamp, thrown, thrown_stamp: None, thrown_ms: 0 });
+    burns.others.push(TheirBurns { fires, fires_stamp: Some(1), ..TheirBurns::none(peer_id) });
+}
+
+/// The same of whether they burn; and what is said of this player.
+#[cfg(test)]
+pub(crate) fn leonida_heard_alight(peer_id: u32, alight: bool) {
+    let mut burns = burns();
+    burns.others.retain(|o| o.peer_id != peer_id);
+    burns.others.push(TheirBurns { alight, alight_ms: coop_now_ms(), ..TheirBurns::none(peer_id) });
+}
+
+#[cfg(test)]
+pub(crate) fn leonida_own_alight() -> bool {
+    burns().alight
 }
 
 /// How many explosions of this game's were told lately.
@@ -146,6 +220,7 @@ pub fn leonida_forget_burns() {
     let mut burns = burns();
     burns.fires.clear();
     burns.thrown.clear();
+    burns.alight = false;
     burns.others.clear();
 }
 
@@ -159,20 +234,11 @@ fn say_burns(rt: &CoopRuntime, now_ms: u64) {
     burns.others.retain(|o| rt.peers.iter().any(|p| p.peer_id == o.peer_id));
     let packet = |msg| BurnsPacket { peer_id: rt.local_peer_id, at_ms: now_ms as u32, msg };
     let fires: Vec<u16> = burns.fires.iter().map(|f| f.id).collect();
-    let since = now_ms.saturating_sub(burns.fires_said_ms);
-    let changed = fires != burns.fires_said;
-    let every = match () {
-        () if changed || now_ms.saturating_sub(burns.fires_changed_ms) < CHANGED_MS => FIRES_SOONEST_MS,
-        () if fires.is_empty() => NOTHING_EVERY_MS,
-        () => FIRES_AGAIN_MS,
-    };
-    if since >= every {
-        if changed {
-            burns.fires_changed_ms = now_ms;
-        }
+    let again = if fires.is_empty() { NOTHING_EVERY_MS } else { FIRES_AGAIN_MS };
+    if burns.fires_word.is_due(fires != burns.fires_said, again, now_ms) {
         burns.fires.truncate(MAX_FIRES);
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Fires(burns.fires.clone())).encode());
-        (burns.fires_said, burns.fires_said_ms) = (fires, now_ms);
+        burns.fires_said = fires;
     }
     let thrown: Vec<(u16, u8)> = burns.thrown.iter().map(|t| (t.id, t.flags)).collect();
     let since = now_ms.saturating_sub(burns.thrown_said_ms);
@@ -189,6 +255,12 @@ fn say_burns(rt: &CoopRuntime, now_ms: u64) {
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Thrown(burns.thrown.clone())).encode());
         (burns.thrown_said, burns.thrown_said_ms) = (thrown, now_ms);
     }
+    // (Who does not burn says so for a moment after they did, and no more.)
+    let again = if burns.alight { FIRES_AGAIN_MS } else { u64::MAX };
+    if burns.alight_word.is_due(burns.alight != burns.alight_said, again, now_ms) {
+        send_raw_to_all_locked(rt, &packet(BurnsMsg::Alight(burns.alight)).encode());
+        burns.alight_said = burns.alight;
+    }
 }
 
 /// A player said it; a direct host tells the others.
@@ -202,16 +274,7 @@ fn hear_burns(rt: &CoopRuntime, heard: BurnsPacket, passes_on: bool) {
     let near = |at: [f32; 3]| peer.has_valid_pose && dist3(at, peer.last_pos) <= BURNS_REACH_M;
     let mut burns = burns();
     let i = burns.others.iter().position(|o| o.peer_id == heard.peer_id).unwrap_or_else(|| {
-        let peer_id = heard.peer_id;
-        let none = TheirBurns {
-            peer_id,
-            fires: Vec::new(),
-            fires_stamp: None,
-            thrown: Vec::new(),
-            thrown_stamp: None,
-            thrown_ms: 0,
-        };
-        burns.others.push(none);
+        burns.others.push(TheirBurns::none(heard.peer_id));
         burns.others.len() - 1
     });
     let theirs = &mut burns.others[i];
@@ -227,6 +290,9 @@ fn hear_burns(rt: &CoopRuntime, heard: BurnsPacket, passes_on: bool) {
             let half = peer.ways.clock.rtt_ms().or(rt.last_rtt_ms).unwrap_or(0).min(GUESSED_RTT_MS) / 2;
             theirs.thrown_ms =
                 peer.ways.clock.ours(heard.at_ms).unwrap_or_else(|| (coop_now_ms() as u32).wrapping_sub(half));
+        }
+        BurnsMsg::Alight(alight) if newer(theirs.alight_stamp) => {
+            (theirs.alight, theirs.alight_stamp, theirs.alight_ms) = (alight, Some(heard.at_ms), coop_now_ms());
         }
         _ => {}
     }

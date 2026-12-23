@@ -57508,6 +57508,7 @@ include!("../leonida_blasts.rs");
 include!("../leonida_air.rs");
 include!("../leonida_thrown.rs");
 include!("../leonida_flames.rs");
+include!("../leonida_alight.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_through.rs");

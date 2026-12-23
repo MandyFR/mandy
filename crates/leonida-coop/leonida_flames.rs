@@ -60,7 +60,7 @@ const AGAIN_MOST: u8 = 4;
 /// From this near a friend's flames do something.
 const BURNS_WITHIN_M: f32 = 12.0;
 
-/// A fire the title has on the ground.
+/// A fire the title has.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FireHere {
     place: u32,
@@ -69,10 +69,11 @@ struct FireHere {
     at: [f32; 3],
     by: u32,
     number: Option<u32>,
+    /// The title's word for what it burns on, if that is not the ground: it goes with it, and is its owner's to say.
+    on: Option<u32>,
 }
 
-/// All that burn on the ground: those on a vehicle or another thing go with it, and are its owner's to say. Read, and
-/// nothing else.
+/// All that burn. Read, and nothing else.
 fn fires_here(base: u64, rvas: &RvaTable) -> Vec<FireHere> {
     let list = rvas.leonida_rva("ground_fires");
     if list == 0 {
@@ -95,15 +96,13 @@ fn fires_here(base: u64, rvas: &RvaTable) -> Vec<FireHere> {
             let kept = first + u64::from(place) * FIRE_EACH;
             let marks = reader.read::<u32>((kept + FIRE_MARKS) as usize).unwrap_or(0);
             let Some(at) = reader.read::<[f32; 3]>((kept + FIRE_AT) as usize) else { continue };
-            if reader.read::<u32>((kept + FIRE_ON) as usize).is_none_or(|thing| thing & NOBODY != NOBODY) {
-                continue;
-            }
+            let Some(on) = reader.read::<u32>((kept + FIRE_ON) as usize) else { continue };
             if place >= places || marks & BURNS == 0 || !at.iter().all(|c| c.is_finite()) || length(at) < 1.0 {
                 continue;
             }
             let number = reader.read::<u32>((kept + FIRE_NUMBER) as usize).filter(|_| marks & A_SCRIPTS != 0);
             let by = reader.read::<u32>((kept + FIRE_BY) as usize).unwrap_or(NOBODY);
-            all.push(FireHere { place, kept, at, by, number });
+            all.push(FireHere { place, kept, at, by, number, on: Some(on).filter(|on| on & NOBODY != NOBODY) });
         }
     }
     all
@@ -143,13 +142,18 @@ struct NewFire {
 
 /// Lights one on the ground at `at`, as the title's scripts do, and gives its number.
 fn light_a_fire(base: u64, rvas: &RvaTable, at: [f32; 3]) -> Option<u32> {
+    light_a_fire_on(base, rvas, at, 0)
+}
+
+/// The same on an entity, wherever that is (0: on the ground).
+fn light_a_fire_on(base: u64, rvas: &RvaTable, at: [f32; 3], on: u64) -> Option<u32> {
     let light = rvas.leonida_rva("light_ground_fire");
     if light == 0 {
         return None;
     }
     let new = NewFire {
         at: [at[0], at[1], at[2], 0.0],
-        on: 0,
+        on,
         bone: -1,
         begins: 0.0,
         lives: 1.0,
@@ -217,6 +221,8 @@ struct Flames {
     looked_ms: u64,
     /// What this player and their vehicle are spared from for a friend's flames: whom, its number, and what was added.
     spared: [(u64, u32, u32); 2],
+    /// The friends who burn (`leonida_alight.rs`).
+    alight: Vec<Alight>,
 }
 
 static FLAMES: Mutex<Option<Flames>> = Mutex::new(None);
@@ -374,6 +380,7 @@ impl Flames {
         let safe = |peer: u32| !now.others.iter().find(|o| o.peer == peer).map_or(now.may_burn_me, |o| o.may_burn_me);
         let lit_by_safe = |by: u32| words.iter().zip(now.others).any(|(w, o)| *w == Some(by) && !o.may_burn_me);
         let burns = self.theirs.iter().any(|t| near(t.at) && safe(t.peer))
+            || self.alight.iter().any(|a| near(a.at) && safe(a.peer))
             || here.iter().any(|f| near(f.at) && lit_by_safe(f.by));
         for (kept, entity) in self.spared.iter_mut().zip(now.me) {
             let number = entity_number(rvas, entity);
@@ -415,7 +422,8 @@ fn set_spared(base: u64, rvas: &RvaTable, entity: u64, bits: u32, on: bool) {
 /// Once an update of a session.
 fn step_flames(base: u64, rvas: &RvaTable, now: &FlamesNow) {
     let now_ms = now.now_ms;
-    if !flames_are_shared() || rvas.leonida_rva("ground_fires") == 0 {
+    let (on_the_ground, on_players) = (flames_are_shared(), burning_is_shared());
+    if !(on_the_ground || on_players) || rvas.leonida_rva("ground_fires") == 0 {
         return;
     }
     let mut flames = FLAMES.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,15 +432,21 @@ fn step_flames(base: u64, rvas: &RvaTable, now: &FlamesNow) {
         return;
     }
     flames.looked_ms = now_ms;
-    let here = fires_here(base, rvas);
+    let (here, on_things): (Vec<_>, Vec<_>) = fires_here(base, rvas).into_iter().partition(|f| f.on.is_none());
     let word = |ped: u64| title_word(base, rvas, rvas.ped_pool, ped);
+    let words: Vec<Option<u32>> = now.others.iter().map(|o| word(o.character)).collect();
+    if on_players {
+        flames.step_alight(base, rvas, &on_things, word(now.me[0]), &words, now);
+    }
+    if !on_the_ground {
+        return;
+    }
     flames.note_own(&here, word(now.me[0]), now_ms);
     crate::coop::leonida_say_fires(flames.own.iter().map(|o| SaidFire { id: o.id, pos: o.at, size: 10 }).collect());
 
     let said = crate::coop::leonida_fires_of_the_others();
     flames.hear(&said, now_ms).into_iter().for_each(|n| put_out(base, rvas, n));
     flames.show(base, rvas, &here, now.at, now_ms);
-    let words: Vec<Option<u32>> = now.others.iter().map(|o| word(o.character)).collect();
     let them: Vec<(u32, u32)> = now
         .others
         .iter()
@@ -449,7 +463,8 @@ fn step_flames(base: u64, rvas: &RvaTable, now: &FlamesNow) {
 fn forget_flames(base: u64, rvas: &RvaTable) {
     crate::coop::leonida_forget_burns();
     let Some(flames) = FLAMES.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    flames.theirs.iter().filter_map(|t| t.number).for_each(|n| put_out(base, rvas, n));
+    let lit = flames.theirs.iter().filter_map(|t| t.number).chain(flames.alight.iter().filter_map(|a| a.number));
+    lit.for_each(|n| put_out(base, rvas, n));
     for (entity, number, added) in flames.spared {
         if added != 0 && entity_number(rvas, entity) == number {
             set_spared(base, rvas, entity, added, false);

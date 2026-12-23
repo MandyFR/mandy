@@ -20,6 +20,8 @@ pub(crate) mod fake_fires {
     /// The title lights none for a script for now, and how often it was asked.
     static REFUSES: AtomicBool = AtomicBool::new(false);
     static ASKED: AtomicUsize = AtomicUsize::new(0);
+    /// The table of the title the list is in.
+    static TABLE: Mutex<Option<RvaTable>> = Mutex::new(None);
 
     fn list() -> *mut List {
         static AT: OnceLock<usize> = OnceLock::new();
@@ -56,13 +58,19 @@ pub(crate) mod fake_fires {
     extern "system" fn light(new: *const NewFire) -> i32 {
         // SAFETY: what the engine gives the title.
         let new = unsafe { &*new };
-        assert!(new.on == 0 && new.size > 0.0, "on the ground, and of a size");
+        assert!(new.size > 0.0, "of a size");
         ASKED.fetch_add(1, Ordering::SeqCst);
-        if REFUSES.load(Ordering::SeqCst) {
+        // Nor does it light what flames, or anything, cannot harm.
+        let proof = new.on != 0 && super::fake_title::proofs(new.on) & (FIRE | ANYTHING) != 0;
+        if REFUSES.load(Ordering::SeqCst) || proof {
             return -1;
         }
+        let on = TABLE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| title_word(BASE, t, t.ped_pool, new.on));
+        assert!(new.on == 0 || on.is_some(), "on somebody who is there");
         let number = NEXT.fetch_add(1, Ordering::SeqCst);
-        begin([new.at[0], new.at[1], new.at[2]], NOBODY, number, BURNS | A_SCRIPTS);
+        let at = if new.on == 0 { [new.at[0], new.at[1], new.at[2]] } else { super::fake_title::place(new.on) };
+        let fire = begin(at, NOBODY, number, BURNS | A_SCRIPTS);
+        put(fire, FIRE_ON, on.unwrap_or(NOBODY));
         number as i32
     }
 
@@ -95,6 +103,7 @@ pub(crate) mod fake_fires {
         title.table.leonida_set_rva("light_ground_fire", light as *const () as u64 - BASE);
         title.table.leonida_set_rva("put_out_ground_fire", out as *const () as u64 - BASE);
         title.table.leonida_set_rva("end_ground_fire", end as *const () as u64 - BASE);
+        *TABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title.table.clone());
         REFUSES.store(false, Ordering::SeqCst);
         ASKED.store(0, Ordering::SeqCst);
         *FLAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -126,6 +135,11 @@ pub(crate) mod fake_fires {
 
     pub(crate) fn goes_out(fire: u64) {
         end(fire);
+    }
+
+    /// How many burn on the thing the title has this word for.
+    pub(crate) fn burn_on(thing: Option<u32>) -> usize {
+        burning().into_iter().filter(|f| thing.is_some_and(|thing| at::<u32>(*f, FIRE_ON) == thing)).count()
     }
 
     /// Where they burn.

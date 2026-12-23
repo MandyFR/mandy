@@ -1,5 +1,5 @@
-//! What a player threw and set on fire: the things of theirs that fly or lie there, and the fires that burn in their
-//! game. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share). Written for Leonida.
+//! What a player threw and set on fire: the things of theirs that fly or lie there, the fires that burn in their game,
+//! and whether they burn themselves. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share). Written for Leonida.
 //!
 //! A player says all they have of a kind, again and again: what is not in the last list is over, and who comes later
 //! hears of the fires that still burn. An engine that does not know the packet's kind drops it.
@@ -59,6 +59,8 @@ pub struct Thrown {
 pub enum BurnsMsg {
     Fires(Vec<Fire>),
     Thrown(Vec<Thrown>),
+    /// Whether the player's own character burns.
+    Alight(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +102,7 @@ impl BurnsPacket {
                     w.write_u16(0);
                 }
             }
+            BurnsMsg::Alight(burns) => w.write_bytes(&[3, u8::from(*burns)]),
         }
         w.into_vec()
     }
@@ -122,6 +125,8 @@ impl BurnsPacket {
             2 if whole(MAX_THROWN, THROWN_SIZE) => {
                 BurnsMsg::Thrown((0..count).map(|_| read_thrown(&mut r)).collect::<Option<_>>()?)
             }
+            // (Nothing follows.)
+            3 if count <= 1 && buf.len() == HEADER + 2 => BurnsMsg::Alight(count == 1),
             _ => return None,
         };
         (peer_id != 0).then_some(Self { peer_id, at_ms, msg })
@@ -172,8 +177,13 @@ mod tests {
         BurnsPacket { peer_id: 9, at_ms: 77, msg: BurnsMsg::Thrown((0..count).map(one).collect()) }
     }
 
+    fn alight(burns: bool) -> BurnsPacket {
+        BurnsPacket { peer_id: 9, at_ms: 77, msg: BurnsMsg::Alight(burns) }
+    }
+
     fn all() -> Vec<BurnsPacket> {
-        vec![fires(0), fires(1), fires(MAX_FIRES), thrown(0), thrown(1), thrown(MAX_THROWN)]
+        let lists = vec![fires(0), fires(1), fires(MAX_FIRES), thrown(0), thrown(1), thrown(MAX_THROWN)];
+        [lists, vec![alight(false), alight(true)]].concat()
     }
 
     #[test]
@@ -186,6 +196,7 @@ mod tests {
             assert_eq!(MycpPacket::decode(&bytes), Some(MycpPacket::Burns(read)));
         }
         assert_eq!(BurnsPacket::decode(&fires(2).encode()), Some(fires(2)));
+        assert_eq!(BurnsPacket::decode(&alight(true).encode()), Some(alight(true)));
         let BurnsMsg::Thrown(all) = BurnsPacket::decode(&thrown(1).encode()).unwrap().msg else { panic!("what flies") };
         assert!((all[0].vel[2] - 6.25).abs() < 0.01 && (all[0].turn[2] + 45.0).abs() < 0.01);
         // More than a player has are not said.
@@ -232,7 +243,8 @@ mod tests {
         assert!(with(fires(2), 5, &[PKT_BURNS]).is_some());
         assert!(with(fires(2), 7, &[2]).is_none(), "another version");
         assert!(with(fires(2), 8, &[0; 4]).is_none(), "from nobody");
-        assert!(with(fires(2), 16, &[2]).is_none() && with(fires(2), 16, &[3]).is_none(), "a kind not known");
+        assert!(with(fires(2), 16, &[2]).is_none() && with(fires(2), 16, &[9]).is_none(), "a kind not known");
+        assert!(with(fires(2), 16, &[3]).is_none() && with(alight(true), 17, &[2]).is_none(), "another kind's");
         assert!(with(fires(2), 17, &[1]).is_none() && with(fires(2), 17, &[255]).is_none(), "another count");
         assert!(with(fires(2), 18, &[0, 0]).is_none() && with(thrown(1), 18, &[0, 0]).is_none(), "without a number");
         assert!(with(thrown(1), 21, &[0; 8]).is_none(), "without a model");

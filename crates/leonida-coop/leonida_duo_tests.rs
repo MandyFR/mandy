@@ -276,6 +276,7 @@ fn duo_engine() {
         leonida_say_fires((0..m.n()).map(|_| fire(&mut m)).collect());
         let thrown = |m: &mut Hear| Thrown { id: 1, flags: m.n() as u8, model: 0xB0, pos: m.v(), vel: m.v(), ..Thrown::default() };
         leonida_say_thrown((0..m.n()).map(|_| thrown(&mut m)).collect());
+        leonida_say_alight(m.n() != 0);
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {
@@ -396,6 +397,11 @@ fn duo_engine() {
         for (peer, age, t) in &thrown {
             say.n(u64::from(*peer)).f(&crate::hook::thrown_carried_on(t, *age).0);
         }
+        let alight = leonida_others_alight();
+        say.n(alight.len() as u64);
+        for peer in &alight {
+            say.n(u64::from(*peer));
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -425,6 +431,8 @@ struct Me {
     fires: Vec<(u16, [f32; 3])>,
     /// What this player has in the air: the packet's marks, where and how fast.
     thrown: Vec<(u8, [f32; 3], [f32; 3])>,
+    /// Whether they burn.
+    alight: bool,
     /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
     cars: Vec<Car>,
     /// The doors around them that are free.
@@ -476,6 +484,8 @@ struct Seen {
     fires: Vec<(u32, u16, [f32; 3])>,
     /// What they have in the air: whose, and where it is by now.
     thrown: Vec<(u32, [f32; 3])>,
+    /// Who burns.
+    alight: Vec<u32>,
 }
 
 struct Engine {
@@ -602,6 +612,7 @@ impl Engine {
         for (flags, at, vel) in &me.thrown {
             say.n(u64::from(*flags)).f(at).f(vel);
         }
+        say.n(u64::from(me.alight));
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -651,6 +662,8 @@ impl Engine {
         seen.fires = (0..fires).map(|_| (m.n() as u32, m.n() as u16, m.v())).collect();
         let thrown = if m.is_over() { 0 } else { m.n() };
         seen.thrown = (0..thrown).map(|_| (m.n() as u32, m.v())).collect();
+        let alight = if m.is_over() { 0 } else { m.n() };
+        seen.alight = (0..alight).map(|_| m.n() as u32).collect();
         (seen, sent)
     }
 }
@@ -1602,6 +1615,42 @@ fn the_fires_of_a_player_are_known_to_the_others_until_they_go_out() {
         }
     }
     assert!(steps > 0 && bytes / 13 < 30_000, "{} bytes a second", bytes / 13);
+}
+
+/// A player burns for five seconds, on a line that loses one packet of ten: the others know when it begins and when it
+/// ends. Then their line goes while they burn: they do not burn for ever at the others'.
+#[test]
+fn who_burns_is_known_to_the_others_until_they_do_not() {
+    let mut s = Session::new(2, 41);
+    (s.net, s.dice) = (Net { loss_pct: 10, ..FRIENDS }, Dice(41));
+    s.frames(&[28.0, 28.0, 60.0]);
+    s.run(1_000, |i, _| Some(standing(i)), |_, _, _| {});
+    let (from, id) = (s.t, s.engines[1].id);
+    let burns = |ms: u64| (1_000..6_000).contains(&ms) || ms >= 8_000;
+    let mut seen_by: [Vec<(u64, bool)>; 3] = Default::default();
+    for (until, cut) in [(10_000, None), (15_000, Some(1))] {
+        s.cut = cut;
+        let ms = from + until - s.t;
+        s.run(
+            ms,
+            |i, t| Some(Me { alight: i == 1 && burns(t - from), ..standing(i) }),
+            |i, t, seen| {
+                assert!(seen.alight.iter().all(|who| *who == id), "{:?}", seen.alight);
+                if seen_by[i].last().map_or(false, |l| l.1) != !seen.alight.is_empty() {
+                    seen_by[i].push((t - from, !seen.alight.is_empty()));
+                }
+            },
+        );
+    }
+    assert!(seen_by[1].is_empty(), "it is their own");
+    for i in [0, 2] {
+        let all = &seen_by[i];
+        assert_eq!(all.iter().map(|s| s.1).collect::<Vec<_>>(), [true, false, true, false], "{all:?}");
+        for (when, seen) in [1_000, 6_000, 8_000].into_iter().zip(all) {
+            assert!(seen.0 >= when && seen.0 - when < 900, "{when}: {all:?}");
+        }
+        assert!((12_000..14_500).contains(&all[3].0), "the line went at 10 s: {all:?}");
+    }
 }
 
 /// A rocket at 50 m/s and a charge that is laid, on a line that loses one packet of twenty: where each is at that moment by
