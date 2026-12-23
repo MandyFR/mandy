@@ -388,9 +388,24 @@ pub(crate) mod fake_title {
 
     extern "system" fn move_other(entity: u64, to: *const trainer::Mat34V, _: u8, _: u8, _: u8) {
         // SAFETY: as above.
-        let to = trainer::unpack_sector_pos(unsafe { (*to).pos_packed });
+        let to = unsafe { &*to };
+        for (i, axis) in [to.right, to.forward, to.up].iter().enumerate() {
+            put(entity, RIGHT + 0x10 * i, [axis[0], axis[1], axis[2]]);
+        }
+        let to = trainer::unpack_sector_pos(to.pos_packed);
         did(Did::Moved(entity, to));
         set_place(entity, to);
+    }
+
+    /// Turns one where it is, in degrees.
+    pub(crate) fn turn_to(entity: u64, heading: f32, pitch: f32, roll: f32) {
+        let (right, ahead, up) = super::build_basis_from_yaw_pitch_roll(heading, pitch, roll);
+        [right, ahead, up].into_iter().enumerate().for_each(|(i, axis)| put(entity, RIGHT + 0x10 * i, axis));
+    }
+
+    /// Whether a vehicle blew up.
+    pub(crate) fn set_wreck(vehicle: u64, is: bool) {
+        put(vehicle, HEALTH + 0x10, if is { 4u8 } else { 0 });
     }
 
     extern "system" fn set_position(entity: u64, to: *const trainer::Vec4A, _: u8, _: u8, _: u8) {

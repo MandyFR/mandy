@@ -48723,6 +48723,21 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         slot.last_vel,
                     )
                 };
+                // Leonida: one that blew up here and not at the host's is made again (`leonida_deeds.rs`).
+                if slot.is_veh
+                    && tick % 6 == 0
+                    && slot.ent_ptr != local_veh
+                    && slot.ent_ptr != last_local_ptr
+                    && !peer_exclusions.contains(&slot.ent_ptr)
+                    && street_car_is_lost(base, rvas, slot, pos, now_mono_ms)
+                {
+                    despawn_ws_driver_for_vehicle(base, rvas, slot.ent_ptr, ped, local_veh, &peer_exclusions);
+                    purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
+                    expired_ws_ptrs.push(slot.ent_ptr);
+                    host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
+                    slot.ent_ptr = 0;
+                    continue;
+                }
                 // `#1127`: Skip snaps onto protected player/exited cars or within 2.5 m of another car!
                 if slot.is_veh {
                     if should_skip_world_sync_veh_spawn(pred_pos, &ws_protected_zones) {
@@ -48971,7 +48986,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             }
                         }
                     }
-                    if put_aircraft(base, rvas, slot.ent_ptr, pos, (pred_pos, pred_hdg, pred_vel)) {
+                    if put_aircraft(base, rvas, slot.ent_ptr, pos, (pred_pos, pred_hdg, pred_vel))
+                        || stands_up_again(base, rvas, slot, (pred_pos, pred_hdg, pred_vel), now_mono_ms)
+                    {
                         continue; // Leonida.
                     }
                     // Preserve real suspension pitch & roll on slopes/ramps instead of flattening to `0.0, 0.0`!
