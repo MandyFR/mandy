@@ -29,6 +29,8 @@ pub(super) struct Place {
     pub(super) hover: Option<leonida_menu::settings::Spot>,
     /// The slider the mouse holds, until it lets go.
     pub(super) drag: Option<Drag>,
+    /// The mouse holds the button that shows the picture before its style.
+    pub(super) comparing: bool,
     /// The start options changed in this run, with what each was at the start
     /// (`super::extra::STARTS`): the ones that wait for the next start.
     pub(super) started_with: std::collections::BTreeMap<usize, usize>,
@@ -56,6 +58,11 @@ pub(super) enum Item {
     /// The picture's ready-made look, which sets the rows under it
     /// (`super::looks`).
     Look,
+    /// Held: the picture without its look and colours (`menu::COMPARE`).
+    Compare,
+    /// The look, the colours and the brightness back to their defaults (two
+    /// presses).
+    LookReset,
     Console,
     See,
     /// The menus' size (`menu::SIZES`).
@@ -112,11 +119,12 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             (
                 "look.section.colors",
                 &[
-                    "*look", "exposure", "color_cine", "color_two_strip", "color_saturation", "color_contrast", "color_warmth",
-                    "color_tint", "color_tint_strength", "color_shadow_tint", "color_light_tint", "color_split",
+                    "*look", "*compare", "exposure", "color_cine", "color_two_strip", "color_saturation",
+                    "color_contrast", "color_warmth", "color_tint", "color_tint_strength", "color_shadow_tint",
+                    "color_light_tint", "color_split",
                 ],
             ),
-            ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette"]),
+            ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette", "*look_reset"]),
         ],
     ),
     (
@@ -265,6 +273,12 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                         .filter_map(|&k| {
                             if k == "*look" {
                                 return Some(Item::Look);
+                            }
+                            if k == "*compare" {
+                                return Some(Item::Compare);
+                            }
+                            if k == "*look_reset" {
+                                return Some(Item::LookReset);
                             }
                             if k == "*see" {
                                 return Some(Item::See);
@@ -438,7 +452,15 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         Item::KeyboardDriving => menu::set_keyboard_driving(s, raw != 0),
         Item::Online(row) if row.is_switch() => super::online::set_switch(s, row, raw != 0),
         Item::Online(row) if row.has_values() => super::online::set_value(s, row, raw),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {}
+        Item::Restart
+        | Item::Export
+        | Item::Import
+        | Item::Recommend
+        | Item::KeyReset
+        | Item::Compare
+        | Item::LookReset
+        | Item::Bind(_)
+        | Item::Online(_) => {}
     }
 }
 
@@ -579,6 +601,34 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
     moved
 }
 
+/// The row the cursor is on.
+fn picked(s: &State) -> Option<Item> {
+    let rows = rows(tabs(s).get(s.menu.look.tab)?);
+    let row = s.menu.look.row.get(s.menu.look.tab).copied().unwrap_or(0);
+    rows.get(row.min(rows.len().saturating_sub(1))).copied()
+}
+
+/// Whether the cursor is on a row that changes how the picture looks: the
+/// menu then leaves the game around it as it is, without its tint, so that
+/// what is chosen is seen.
+pub(super) fn on_picture_look(s: &State) -> bool {
+    match picked(s) {
+        Some(Item::Look | Item::Compare | Item::LookReset) => true,
+        Some(Item::Opt(o)) => matches!(s.opts[o].def.target, Target::Color(_) | Target::Exposure),
+        _ => false,
+    }
+}
+
+/// Whether what is held asks for the picture before its look: the key for it
+/// on the tab that has the colours, or Enter (A) on its row.
+pub(super) fn held_to_compare(s: &State, held: u32) -> bool {
+    if held & (menu::COMPARE | CONFIRM) == 0 {
+        return false;
+    }
+    let here = tabs(s).get(s.menu.look.tab).is_some_and(|tab| rows(tab).contains(&Item::Compare));
+    here && (held & menu::COMPARE != 0 || picked(s) == Some(Item::Compare))
+}
+
 /// Keyboard driving's default, on but with the Modern PC keys (0 off, 1 on).
 pub(super) fn keyboard_driving_default() -> usize {
     usize::from(mouse::profile() != mouse::Profile::Modern)
@@ -659,6 +709,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     let key_reset_armed = s.menu.note.as_deref() == Some(t("look.key_reset.again"));
+    let look_reset_armed = s.menu.note.as_deref() == Some(t("look.style_reset.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -762,6 +813,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            // (Held: [`held_to_compare`].)
+            Some(Item::Compare) => {}
+            Some(Item::LookReset) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(if look_reset_armed {
+                        super::looks::reset(s);
+                        t("look.style_reset.done").to_owned()
+                    } else {
+                        t("look.style_reset.again").to_owned()
+                    });
+                }
+            }
             // An answer is lit first, yes unless the arrow asks for no; Enter takes it.
             Some(Item::Online(super::online::Row::Story)) => {
                 if act & (LEFT | RIGHT | CONFIRM) != 0 {
@@ -814,6 +877,8 @@ pub(super) fn label(s: &State, item: Item) -> String {
         Item::Bind(c) => return key_label(c),
         Item::Online(row) => return super::online::label(s, row),
         Item::Look => "look.style.label",
+        Item::Compare => "look.compare.label",
+        Item::LookReset => "look.style_reset.label",
         Item::Console => "look.console.label",
         Item::See => "look.see.label",
         Item::MenuSize => "look.menu_size.label",
@@ -837,7 +902,11 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
         Item::Import => t("look.share.import.value").to_owned(),
         Item::Recommend => t("recommend.row.value").to_owned(),
         Item::Restart => t("look.restart.value").to_owned(),
-        Item::KeyReset => t("look.key_reset.value").to_owned(),
+        Item::KeyReset | Item::LookReset => t("look.key_reset.value").to_owned(),
+        Item::Compare if leonida_gpu::color::before_shown() => t("look.compare.now").to_owned(),
+        Item::Compare => {
+            leonida_core::i18n::format("look.compare.value", &[&if s.menu.look.pad { "LT" } else { "C" }])
+        }
         Item::Bind(c) if s.menu.rebind.is_some_and(|r| r.control == c) => t("look.key.waiting").to_owned(),
         Item::Bind(c) => key_text(c),
         Item::Online(row) => super::online::shown(s, row),
@@ -854,6 +923,8 @@ fn about(s: &State, item: Item) -> String {
         Item::Online(row) => return super::online::about(s, row),
         Item::Console => ["look.console.about_s", "look.console.about_x", "look.console.about_pro"][console_now(s)],
         Item::Look => "look.style.about",
+        Item::Compare => "look.compare.about",
+        Item::LookReset => "look.style_reset.about",
         Item::See => "look.see.about",
         Item::MenuSize => return menu::naming_trainer(t("look.menu_size.about")),
         Item::MenuOpacity => "look.menu_opacity.about",
@@ -879,6 +950,7 @@ fn at_next_start(s: &State, item: Item) -> Option<bool> {
         Item::Console | Item::Heap | Item::KeyboardDriving => true,
         Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
+        Item::Compare | Item::LookReset => return None,
     })
 }
 
@@ -1210,7 +1282,7 @@ mod tests {
         "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "gamma", "exposure", "no_vignette", "no_letterbox", "texture_sharpness", "anisotropic_16",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "color_two_strip", "color_shadow_tint", "color_light_tint", "color_split", "color_clarity", "color_sharpness",
-        "color_grain", "color_vignette", "*look",
+        "color_grain", "color_vignette", "*look", "*compare", "*look_reset",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",
@@ -1229,6 +1301,8 @@ mod tests {
             Item::Start(i) => format!("+{}", super::super::extra::STARTS[i].key),
             Item::Bind(c) => format!("={}", mouse::CONTROLS[c].key),
             Item::Look => "*look".to_owned(),
+            Item::Compare => "*compare".to_owned(),
+            Item::LookReset => "*look_reset".to_owned(),
             Item::Console => "*console".to_owned(),
             Item::See => "*see".to_owned(),
             Item::MenuSize => "*menu_size".to_owned(),
@@ -1301,6 +1375,29 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    /// The key on the tab of the colours, Enter on the row alone; the menu's tint goes on the rows of the picture's
+    /// look and on no other.
+    #[test]
+    fn the_picture_before_is_held_on_its_tab() {
+        let mut s = super::super::cards::tests::state(None);
+        let all = rows(&tabs(&s)[0]);
+        let place = |item: Item| all.iter().position(|&i| i == item).expect("its row");
+        let option = |s: &State, key: &str| Item::Opt(s.opts.iter().position(|o| o.def.key == key).expect("the option"));
+        let (upscaler, grain) = (option(&s, "upscaler"), option(&s, "color_grain"));
+        select(&mut s, 0, place(upscaler));
+        assert!(held_to_compare(&s, menu::COMPARE) && !held_to_compare(&s, CONFIRM) && !held_to_compare(&s, 0));
+        assert!(!on_picture_look(&s));
+        select(&mut s, 0, place(grain));
+        assert!(on_picture_look(&s) && !held_to_compare(&s, CONFIRM));
+        select(&mut s, 0, place(Item::Compare));
+        assert!(on_picture_look(&s) && held_to_compare(&s, CONFIRM));
+        // A press on it changes nothing.
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.look.choosing.is_none() && s.menu.note.is_none());
+        select_tab(&mut s, 1);
+        assert!(!held_to_compare(&s, menu::COMPARE | CONFIRM));
     }
 
     /// Every control has its row on the keys tab, once.

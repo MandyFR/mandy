@@ -42,7 +42,7 @@ use leonida_game::settings::{
 };
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
+    BACK, COMPARE, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
     from_pad, input_with_state, is_open, mouse as menu_mouse,
 };
 #[cfg(test)]

@@ -563,8 +563,9 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     use crate::settings as menu;
     // Virtual keys: F1, the arrows, Enter, Escape,
     // Tab, Page Up, Page Down, Q and E (the menu's tabs), Space and F
-    // (back to the default: the row, the tab).
-    const KEYS: [(u8, u32); 14] = [
+    // (back to the default: the row, the tab), and C held (the picture
+    // without its style).
+    const KEYS: [(u8, u32); 15] = [
         (0x70, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -579,6 +580,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (0x45, menu::NEXT_PAGE),
         (0x20, menu::RESET),
         (0x46, menu::RESET_ALL),
+        (0x43, menu::COMPARE),
     ];
     const BUTTONS: [(u32, u32); 10] = [
         (UP, menu::UP),
@@ -609,6 +611,9 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+        if pad.left_trigger > 0.5 {
+            held |= menu::COMPARE;
+        }
         // The left stick as a d-pad.
         for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
             if on {
@@ -700,6 +705,10 @@ fn the_menu_opens_on_f1_and_its_pad_chords_not_rb_with_the_d_pad() {
         0,
         "F9 is nobody's"
     );
+    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x43)]).0, menu::COMPARE, "C");
+    let mut trigger = pad(0);
+    trigger[0].as_mut().unwrap().left_trigger = 0.8;
+    assert_eq!(menu_poll_state(&trigger, &[]).0, menu::COMPARE, "LT");
     // RB with the d-pad (players reported it switches the character in
     // game) is the title's: no toggle, in game or in the open menu (the
     // next tab and a change of the row there).

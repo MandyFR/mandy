@@ -32,6 +32,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+/// Held: the picture without the colours' settings, to compare (LT on a pad, C).
+pub const COMPARE: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the menu shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -458,6 +460,27 @@ fn post_close_step(
     (false, expired_while_held)
 }
 
+/// The picture shown without its colours' settings while that is held: the
+/// key on the picture's tab, or Enter, A or the mouse on the row for it.
+fn compare(s: &mut State, held: u32) {
+    let shown = leonida_gpu::color::before_shown();
+    if !s.menu.open {
+        if shown {
+            leonida_gpu::color::show_before(false);
+        }
+        return;
+    }
+    if s.menu.look.comparing && !crate::mapmouse::primary_button_down() {
+        s.menu.look.comparing = false;
+    }
+    let free = s.menu.rebind.is_none() && s.menu.review.is_none() && s.menu.opened_with.is_none();
+    let on = free && (s.menu.look.comparing || super::look::held_to_compare(s, held));
+    if on != shown {
+        leonida_gpu::color::show_before(on);
+        show(s);
+    }
+}
+
 /// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
 /// (OR of digital button bitmasks across connected pads, excluding analog
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
@@ -471,6 +494,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
+    compare(s, held);
     // The numbers of the card "Right now", fresh about twice a second while the menu shows.
     if s.menu.open && s.menu.live_due.is_none_or(|due| now >= due) {
         s.menu.live_due = Some(now + LIVE_EVERY);
@@ -648,7 +672,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
-    let mut act = pressed;
+    // (Held, not pressed: [`compare`].)
+    let mut act = pressed & !COMPARE;
     // LB and RB pressed in the same poll (LB + RB + View, to close it):
     // no page either way. One after the other, the second turns the first
     // back (the tabs wrap around).
@@ -682,6 +707,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
     s.menu.look.drag = None;
+    s.menu.look.comparing = false;
+    leonida_gpu::color::show_before(false);
     super::set_menu_open(false);
     s.menu.opened_with = None;
     super::online::stop_typing();

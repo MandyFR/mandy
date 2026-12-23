@@ -265,9 +265,15 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
             let (names, at, default) = super::online::values(s, row);
             Choices::plain(names, at, default, super::online::control(s, row))
         }
-        Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {
-            return None;
-        }
+        Item::Export
+        | Item::Import
+        | Item::Recommend
+        | Item::Restart
+        | Item::KeyReset
+        | Item::Compare
+        | Item::LookReset
+        | Item::Bind(_)
+        | Item::Online(_) => return None,
     })
 }
 

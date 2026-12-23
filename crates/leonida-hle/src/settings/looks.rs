@@ -78,6 +78,20 @@ pub(super) fn take(s: &mut State, to: usize) {
     menu::change_all(s, &picks);
 }
 
+/// The look, every colour and the brightness back to their defaults.
+pub(super) fn reset(s: &mut State) {
+    let picks: Vec<(usize, Pick)> = s
+        .opts
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            (is_of_look(o.def.target) || o.def.target == Target::Exposure) && o.env.is_none()
+        })
+        .map(|(i, _)| (i, None))
+        .collect();
+    menu::change_all(s, &picks);
+}
+
 /// The looks' names, "None" first.
 pub(super) fn names() -> Vec<String> {
     let name = |key: &str| leonida_core::i18n::text(&format!("look.style.{key}.label")).to_owned();
@@ -95,6 +109,7 @@ pub(super) fn about(at: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::super::cards::tests::state;
+    use super::super::look;
     use super::*;
 
     /// A look taken here is asked of the picture too, which the process has
@@ -208,6 +223,52 @@ mod tests {
             assert_eq!(now(&s), Some(to));
             assert_eq!(text(&s, "color_contrast"), None);
         }
+    }
+
+    #[test]
+    fn the_picture_before_is_without_the_look_and_the_settings_stay() {
+        let _one = alone();
+        let mut s = state(None);
+        take(&mut s, place("neon"));
+        assert!(leonida_gpu::color::active());
+        let asked = leonida_gpu::color::Grade::current();
+        leonida_gpu::color::show_before(true);
+        let before = (
+            leonida_gpu::color::active(),
+            leonida_gpu::color::Grade::current().is_identity(),
+        );
+        leonida_gpu::color::show_before(false);
+        assert_eq!(before, (false, true));
+        assert_eq!(leonida_gpu::color::Grade::current(), asked);
+        assert_eq!(now(&s), Some(place("neon")));
+        take(&mut s, 0);
+        assert!(
+            !leonida_gpu::color::active(),
+            "no look: nothing is drawn over the picture"
+        );
+    }
+
+    #[test]
+    fn the_reset_row_takes_two_presses_and_nothing_else_with_it() {
+        let _one = alone();
+        let mut s = state(None);
+        take(&mut s, place("cold_night"));
+        set(&mut s, "exposure", Some("-0.5"));
+        set(&mut s, "motion_blur", Some("off"));
+        let rows = look::rows(&look::tabs(&s)[0]);
+        let row = rows
+            .iter()
+            .position(|&i| i == look::Item::LookReset)
+            .expect("its row");
+        look::select(&mut s, 0, row);
+        look::act_on(&mut s, menu::CONFIRM);
+        assert_eq!(now(&s), Some(place("cold_night")), "asked first");
+        look::act_on(&mut s, menu::CONFIRM);
+        assert_eq!(
+            (now(&s), text(&s, "exposure"), text(&s, "motion_blur")),
+            (Some(0), None, Some("off"))
+        );
+        assert!(!leonida_gpu::color::active());
     }
 
     #[test]
