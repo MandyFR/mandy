@@ -26,6 +26,46 @@ struct Packet {
     data: Box<[u8]>,
 }
 
+/// The packets of one turn: what `next` gives until there is no more. One that cannot be read holds nobody else's back:
+/// Windows says an error of a packet longer than the buffer, and of one sent earlier to a friend who has gone. How many
+/// those were, with the last error.
+fn one_turn(
+    mut next: impl FnMut() -> io::Result<(usize, SocketAddr)>,
+    mut each: impl FnMut(usize, SocketAddr),
+) -> (usize, Option<(u32, io::Error)>) {
+    let (mut read, mut unread) = (0, None);
+    for _ in 0..TURN {
+        match next() {
+            Ok((n, from)) => {
+                read += 1;
+                each(n, from);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => unread = Some((unread.map_or(1, |u: (u32, io::Error)| u.0 + 1), e)),
+        }
+    }
+    (read, unread)
+}
+
+/// The packets that could not be read, for the log: once a minute at the most.
+#[derive(Default)]
+struct Unread {
+    count: u32,
+    said_ms: Option<u64>,
+}
+
+impl Unread {
+    /// The number to say now, if it is time.
+    fn add(&mut self, more: u32, now_ms: u64) -> Option<u32> {
+        self.count = self.count.saturating_add(more);
+        if self.said_ms.is_some_and(|at| now_ms.saturating_sub(at) < 60_000) {
+            return None;
+        }
+        self.said_ms = Some(now_ms);
+        Some(std::mem::take(&mut self.count))
+    }
+}
+
 fn keep(queue: &mut VecDeque<Packet>, packet: Packet, most: usize) {
     while queue.len() >= most {
         queue.pop_front();
@@ -57,14 +97,21 @@ impl Receiver {
         let ours = shared.clone();
         let worker = thread::Builder::new().name("online receive".into()).spawn(move || {
             let mut buf = [0u8; PACKET_MAX];
+            let mut unread = Unread::default();
             while !ours.stop.load(Ordering::Acquire) {
                 let mut heard = false;
                 for socket in &sockets {
-                    for _ in 0..TURN {
-                        let Ok((n, from)) = socket.recv_from(&mut buf) else { break };
-                        heard = true;
-                        let packet = Packet { from, at: now(), data: buf[..n].into() };
+                    let buf = std::cell::RefCell::new(&mut buf);
+                    let next = || socket.recv_from(&mut buf.borrow_mut()[..]);
+                    let (read, errors) = one_turn(next, |n, from| {
+                        let packet = Packet { from, at: now(), data: buf.borrow()[..n].into() };
                         keep(&mut ours.queue.lock().unwrap_or_else(|e| e.into_inner()), packet, KEPT);
+                    });
+                    heard |= read > 0;
+                    if let Some((count, last)) = errors
+                        && let Some(count) = unread.add(count, now())
+                    {
+                        tracing::info!("online: {count} packets could not be read (the last: {last})");
                     }
                 }
                 if !heard {
@@ -139,6 +186,42 @@ mod tests {
         drop(receiver);
         drop(ours);
         UdpSocket::bind(addr).unwrap();
+    }
+
+    #[test]
+    fn a_packet_that_cannot_be_read_holds_no_other_back() {
+        let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        // One too long, two answers of a port that is closed, and three friends' packets between them.
+        let (too_long, gone) = (|| io::Error::from_raw_os_error(10040), || io::Error::from_raw_os_error(10054));
+        let mut there =
+            VecDeque::from([Err(too_long()), Ok((1, from)), Err(gone()), Err(gone()), Ok((2, from)), Ok((3, from))]);
+        let mut came = Vec::new();
+        let next = || there.pop_front().unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()));
+        let (read, errors) = one_turn(next, |n, _| came.push(n));
+        assert_eq!((read, came), (3, vec![1, 2, 3]));
+        assert_eq!(errors.map(|e| (e.0, e.1.raw_os_error())), Some((3, Some(10054))));
+        // Nothing but errors, for ever: the turn ends all the same.
+        assert_eq!(one_turn(|| Err(gone()), |_, _| {}).1.map(|e| e.0), Some(TURN as u32));
+        // Said at once, then counted for a minute.
+        let mut unread = Unread::default();
+        assert_eq!(unread.add(3, 1_000), Some(3));
+        assert_eq!((unread.add(5, 2_000), unread.add(7, 60_999)), (None, None));
+        assert_eq!(unread.add(1, 61_000), Some(13));
+    }
+
+    #[test]
+    fn a_packet_too_long_for_the_buffer_is_left_out_and_the_next_is_read() {
+        let ours = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.send_to(&[1; PACKET_MAX + 500], ours.local_addr().unwrap()).unwrap();
+        other.send_to(&[2; 20], ours.local_addr().unwrap()).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        ours.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; PACKET_MAX];
+        let mut came = Vec::new();
+        let (read, _) = one_turn(|| ours.recv_from(&mut buf), |n, _| came.push(n));
+        // (Elsewhere than on Windows it is read, cut short.)
+        assert!(came.last() == Some(&20) && read >= 1, "{came:?}");
     }
 
     #[test]
