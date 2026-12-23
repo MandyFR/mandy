@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
-use super::{hit, water};
+use super::pool::Slot;
+use super::{hit, motion, water};
 
 /// A side of the square of pixels a thread group decodes.
 pub(super) const GROUP: u32 = 8;
@@ -239,6 +240,9 @@ fn pass() -> Option<&'static Pass> {
                 if water::switch_on() {
                     water::make();
                 }
+                if motion::switch_on() {
+                    motion::make();
+                }
             })
             .is_err()
     {
@@ -419,6 +423,10 @@ pub(crate) struct Decoded {
     /// How far the reflections' rays went, for NGX, by the copies `given` ([`hit`]).
     pub(crate) hit: Option<Arc<hit::Target>>,
     pub(crate) given: hit::Given,
+    /// The frame's water, where its overlay wrote it over the guides.
+    pub(super) water: Option<Arc<Slot<water::Kept>>>,
+    /// The motion vectors of what the reflections show, for NGX ([`super::motion`]).
+    pub(crate) motion: Option<Arc<hit::Target>>,
 }
 
 impl Decoded {
@@ -527,6 +535,7 @@ pub(crate) fn record(
     given: hit::Given,
 ) -> Result<Decoded, &'static str> {
     let pass = pass().ok_or("the guide decode pass is not made yet")?;
+    crate::cardzones::own(list, "layer: Ray Reconstruction's guides");
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let outputs = outputs_for(device, size)?;
@@ -534,7 +543,7 @@ pub(crate) fn record(
         match variant_pass().ok_or("the pass for them is not made").and_then(|variant| {
             record_hit(list, variant, inputs, albedo_srgb, size, camera, &outputs, &given)
         }) {
-            Ok(distance) => return Ok(Decoded { outputs, hit: Some(distance), given }),
+            Ok(distance) => return Ok(Decoded { outputs, hit: Some(distance), given, water: None, motion: None }),
             // Nothing was recorded: the pass as it was, with no distance for NGX.
             Err(why) => hit::lacks(why),
         }
@@ -569,7 +578,7 @@ pub(crate) fn record(
     }
     list.keep(&heap);
     list.hold(Box::new(outputs.clone()));
-    Ok(Decoded { outputs, hit: None, given: hit::Given::default() })
+    Ok(Decoded { outputs, hit: None, given: hit::Given::default(), water: None, motion: None })
 }
 
 /// [`record`] with the variant that writes the hit distance too. An error comes before anything

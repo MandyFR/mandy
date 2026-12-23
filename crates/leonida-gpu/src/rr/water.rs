@@ -42,13 +42,25 @@ pub(crate) const DEPTH: (usize, u64) = (1, 24);
 
 /// Between the copies and the overlay: a shader's read outside the pixel stage.
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-const SURFACE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+pub(super) const SURFACE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 /// The colour format a plane of depth is copied into, and read as.
-const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
+pub(super) const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 
 /// Views in a heap of the overlay: the water's two textures, the scene's depth and the copy of the
 /// water's rays, then the four outputs (null ones for no copy and no distance).
 const VIEWS: u32 = 8;
+
+/// Where there is water, for the overlay and for the pass that asks the same behind it
+/// ([`super::motion`]).
+pub(super) const STANDS_HLSL: &str = r#"
+// Whether water stands at a pixel in front of what the scene's depth holds there (`behind`), by the title's texel of
+// its surface and its depth. The larger depth is the nearer. The scene's may hold the water's own by now.
+bool water_stands(float4 surface, float depth, float behind)
+{
+    uint gloss = (uint)round(saturate(surface.a) * 255.0) & 63u;
+    return any(surface.rgb) && gloss != 0u && depth > 0.0 && depth <= 1.0 && behind >= 0.0 && depth >= behind * 0.999;
+}
+"#;
 
 /// The overlay's entry point, behind the decode pass's own functions ([`source`]).
 const ENTRY: &str = r#"
@@ -68,15 +80,11 @@ void water_guides(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= size))
         return;
     float4 surface = w_surface[id.xy];
-    uint gloss = (uint)round(saturate(surface.a) * 255.0) & 63u;
-    float depth = w_depth[id.xy];
-    float behind = g_depth[id.xy];
-    // The larger depth is the nearer. The scene's may hold the water's own by now.
-    bool water = any(surface.rgb) && gloss != 0u && depth > 0.0 && depth <= 1.0;
-    if (!water || !(behind >= 0.0 && depth >= behind * 0.999))
+    if (!water_stands(surface, w_depth[id.xy], g_depth[id.xy]))
         return;
     float3 normal = unpack_normal(surface.rgb);
-    float roughness = (float)gloss / 63.0;
+    // (The two bits above are something else's.)
+    float roughness = (float)((uint)round(saturate(surface.a) * 255.0) & 63u) / 63.0;
     float2 ndc = ((float2(id.xy) + 0.5) / float2(size) * 2.0 - 1.0) * float2(1.0, -1.0);
     float3 to_eye = normalize(back.xyz - ndc.x / right_sx.w * right_sx.xyz - ndc.y / up_sy.w * up_sy.xyz);
     float n_dot_v = saturate(abs(dot(normal, to_eye)));
@@ -97,7 +105,7 @@ pub(super) fn source() -> Option<String> {
     };
     let constants = part("cbuffer Frame", "Texture2D<float4> g_albedo")?;
     let functions = part("// 24-bit octahedral normal", "[RootSignature(ROOT)]")?;
-    Some(format!("{constants}{functions}{}{ENTRY}", decode::DISTANCE_HLSL))
+    Some(format!("{constants}{functions}{}{STANDS_HLSL}{ENTRY}", decode::DISTANCE_HLSL))
 }
 
 /// `LEONIDA_RR_WATER`: on unless `0`, `off`, `false` or `no`. Read once.
@@ -130,8 +138,8 @@ pub(super) fn arm(on: bool) {
 
 /// A frame's water: ours, both of the scene's size and in [`REST`] between lists.
 pub(super) struct Kept {
-    surface: ID3D12Resource,
-    depth: ID3D12Resource,
+    pub(super) surface: ID3D12Resource,
+    pub(super) depth: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Kept {}
@@ -365,11 +373,11 @@ static HEAPS: Mutex<decode::Heaps> = Mutex::new(decode::Heaps::new());
 static NEXT_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// After the decode of a frame into `guides` on `list`: writes the frame's water over them, where
-/// it has some. `depth` is the scene's, readable by a compute shader and inverted (1 near).
+/// it has some, which `guides` then says. `depth` is the scene's, readable by a compute shader and inverted (1 near).
 /// Leaves the list's heaps, root signature and pipeline changed, as the decode does.
 pub(crate) fn overlay(
     list: &HostList,
-    guides: &Decoded,
+    guides: &mut Decoded,
     depth: Option<&ID3D12Resource>,
     inverted: bool,
     camera: &[[[f32; 4]; 4]; 2],
@@ -379,8 +387,9 @@ pub(crate) fn overlay(
     }
     // (Its reason is said where it was looked for.)
     let Some(water) = copies().of(frame()).cloned() else { return };
-    if let Err(why) = record(list, guides, &water, depth, inverted, camera) {
-        left_out(why);
+    match record(list, guides, &water, depth, inverted, camera) {
+        Ok(()) => guides.water = Some(water),
+        Err(why) => left_out(why),
     }
 }
 
@@ -509,7 +518,7 @@ mod tests {
     #[test]
     fn the_overlay_is_built_from_the_decode_pass_and_compiles() {
         let text = source().expect("the decode pass's parts");
-        for once in ["cbuffer Frame", "float3 unpack_normal", "float3 environment_brdf", "float ray_distance", "void water_guides"] {
+        for once in ["bool water_stands", "cbuffer Frame", "float3 unpack_normal", "float3 environment_brdf", "float ray_distance", "void water_guides"] {
             assert_eq!(text.matches(once).count(), 1, "{once}");
         }
         assert!(!text.contains("g_albedo"), "none of the decode's own bindings");

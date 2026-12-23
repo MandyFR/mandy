@@ -10,7 +10,7 @@
 //! ([`gbuffer`]), found by its targets' formats when they are bound, and are
 //! turned into what NGX reads by a compute pass of ours ([`decode`]); the
 //! camera comes from the camera record frame generation reads
-//! ([`crate::dlssfg::camera_matrices`]). A frame without one of them is
+//! ([`crate::dlssfg::title_view`]). A frame without one of them is
 //! upscaled by Super Resolution, and a failed creation or evaluation turns
 //! ray reconstruction off for the run (said once).
 //!
@@ -19,13 +19,16 @@
 //! Nothing of the title's shaders or pipelines changes.
 //!
 //! With `LEONIDA_RR_HIT_DISTANCE` ([`hit`], on by default) how far the reflections' rays went,
-//! which the title holds for a moment, is copied and given to NGX (`DLSSD.SpecularHitDistance`).
+//! which the title holds for a moment, is copied and given to NGX (`DLSSD.SpecularHitDistance`), and
+//! with `LEONIDA_RR_SPECULAR_MOTION` ([`motion`], on by default) so are the motion vectors of what
+//! the reflections show, made of it.
 //! With `LEONIDA_RR_WATER` ([`water`], on by default) the title's
 //! water, drawn after its G-buffer, has its own surface in the guides.
 
 mod decode;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+pub(crate) mod motion;
 mod pool;
 #[cfg(test)]
 mod software;
@@ -95,6 +98,7 @@ pub fn ask(on: bool) {
 fn changed(on: bool) {
     gbuffer::watch(on);
     hit::arm(on);
+    motion::arm(on);
     water::arm(on);
     if on {
         decode::prepare();
@@ -132,6 +136,7 @@ pub(crate) fn broke(why: &str, detail: impl std::fmt::Display) {
         gbuffer::watch(false);
         gbuffer::clear();
         hit::arm(false);
+        motion::arm(false);
         water::arm(false);
         tracing::warn!("DLSS Ray Reconstruction failed ({why}{detail}); DLSS Super Resolution for the rest of the run");
     }
@@ -186,6 +191,7 @@ pub(crate) fn fell_back(why: Option<&'static str>) {
 pub(crate) fn idle() {
     decode::release();
     hit::idle();
+    motion::idle();
     water::idle();
 }
 
@@ -193,13 +199,13 @@ pub(crate) fn evaluated() {
     RECONSTRUCTED.fetch_add(1, Relaxed);
 }
 
-/// The guide targets and the camera for a `render`-sized frame, or why not.
+/// The guide targets and the title's camera for a `render`-sized frame, or why not.
 pub(crate) fn inputs(
     render: [u32; 2],
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
-) -> Result<(gbuffer::Guides, [[[f32; 4]; 4]; 2]), &'static str> {
+) -> Result<(gbuffer::Guides, crate::dlssfg::View), &'static str> {
     if decode::failed() {
         broke("the guide decode pass was not made", "");
         return Err("the guide decode pass was not made");
@@ -208,7 +214,7 @@ pub(crate) fn inputs(
         return Err("the guide decode pass is not made yet");
     }
     let guides = gbuffer::guides(render)?;
-    let camera = crate::dlssfg::camera_matrices(planes, fov, depth_inverted).ok_or("no camera record matches the frame")?;
+    let camera = crate::dlssfg::title_view(planes, fov, depth_inverted).ok_or("no camera record matches the frame")?;
     Ok((guides, camera))
 }
 
