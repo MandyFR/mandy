@@ -41,6 +41,7 @@ mod destinations;
 mod inflate_cache;
 mod realtime;
 mod scratch;
+mod shield;
 mod stats;
 mod store;
 
@@ -530,7 +531,8 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
-/// The class of the reads the title needs in the frame.
+/// The classes of the reads the title needs soon, and in the frame.
+const HIGH: usize = 2;
 const REAL_TIME: usize = 3;
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
@@ -656,6 +658,8 @@ struct Job {
     staging: u64,
     queued: Stamp,
     boost: ReadBoost,
+    /// The frame waits for it ([`shield`]).
+    wanted: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -1075,6 +1079,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     set_worker_priority(BELOW_NORMAL);
     let mut current = BELOW_NORMAL;
     let large = std::thread::available_parallelism().map_or(4, |n| n.get()) > 16;
+    let shielded = shield::on();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
@@ -1093,7 +1098,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         };
         drop(lanes);
         if priorities() {
-            let priority = active_priority(BELOW_NORMAL, burst, job.boost, large, reader);
+            let own = active_priority(BELOW_NORMAL, burst, job.boost, large, reader);
+            let priority = if shielded && shield::covers(burst, reader, job.wanted) { shield::begin(own) } else { own };
             if priority != current && set_worker_priority(priority) {
                 current = priority;
             }
@@ -1128,6 +1134,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
+        shield::end();
         lanes = scheduler.lock();
         let freed = lanes.finish(&job, result.map(drop));
         if wakes_starved(freed, exact_wake()) && std::mem::take(&mut lanes.starved) {
@@ -1140,6 +1147,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             let ring_order = lanes.ring_order;
             drop(lanes);
             batches.say(past, ring_order);
+            shield::say(past);
             lanes = scheduler.lock();
         }
     }
@@ -1336,6 +1344,8 @@ impl Lanes {
         // (A lane that comes starts from the time of the one whose turn it was.)
         self.lane_now[class] = turn.unwrap_or(lane.clock);
         lane.clock += size;
+        let age = if priorities() { queued.at.elapsed() } else { Duration::ZERO };
+        let wanted = class >= HIGH || age >= shield::WAITED || matches!(into, Some(Destination::Buffer(_)));
         Some(Job {
             lane: id,
             seq,
@@ -1344,11 +1354,8 @@ impl Lanes {
             into,
             staging,
             queued: queued.stamp,
-            boost: if priorities() {
-                ReadBoost::for_read(false, waiting, class, queued.at.elapsed())
-            } else {
-                ReadBoost::None
-            },
+            boost: if priorities() { ReadBoost::for_read(false, waiting, class, age) } else { ReadBoost::None },
+            wanted,
         })
     }
 
@@ -2297,7 +2304,7 @@ fn release_caches() {
 /// Fills `out` from `file` at `offset`; on an error, the bytes read before it.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_caches)
+    read_exact_with(out, offset, |buf, at| shield::waits(|| file.seek_read(buf, at)), release_caches)
 }
 
 /// The waits before a read Windows refused for want of memory is asked again,
@@ -2332,7 +2339,7 @@ fn read_exact_with(
     read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
     release: impl FnOnce(),
 ) -> Result<(), (usize, HRESULT)> {
-    read_exact_waiting(out, offset, read, release, std::thread::sleep)
+    read_exact_waiting(out, offset, read, release, |wait| shield::waits(|| std::thread::sleep(wait)))
 }
 
 /// [`read_exact_with`], its waits made by `wait`. A read refused for want of

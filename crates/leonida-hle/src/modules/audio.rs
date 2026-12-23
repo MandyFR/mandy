@@ -1736,6 +1736,12 @@ fn voice_log(xma: &Xma) {
 /// A voice was enabled or read since the decoder's pass began.
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
+/// The priority of the decoding thread ([`wake_decoder`]).
+pub(super) fn decoder_priority() -> i32 {
+    let asked = std::env::var("LEONIDA_XMA_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok());
+    asked.map_or(1, |p| p.clamp(-2, 2))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LEONIDA_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1750,10 +1756,7 @@ fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LEONIDA_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+        let priority = decoder_priority();
         tracing::info!(priority, "XMA decoder: thread (LEONIDA_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("leonida XMA decoder".into())

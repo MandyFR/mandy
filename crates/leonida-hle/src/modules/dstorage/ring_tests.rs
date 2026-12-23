@@ -215,6 +215,18 @@ fn ring_queues_complete_through_the_workers_while_others_are_closed() {
     (0..8).for_each(ring_through_the_workers);
 }
 
+/// (More than two workers: the first two have their share of the reads sooner
+/// or later.)
+#[test]
+fn the_first_workers_run_real_time_reads_above_the_titles_threads() {
+    let _alone = alone_on_the_scheduler();
+    let from = Instant::now();
+    while shield::on() && shield::run_so() == 0 {
+        assert!(from.elapsed() < Duration::from_secs(20), "none of them did");
+        ring_through_the_workers(0);
+    }
+}
+
 /// The title's ring in made-up time: sixteen queues it fills and takes back in
 /// order, four workers whose reads take their size. The same reads in the same
 /// time in all, and each batch of a burst back sooner. A ring filled again at

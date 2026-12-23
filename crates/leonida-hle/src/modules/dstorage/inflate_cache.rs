@@ -457,7 +457,7 @@ fn read_uncached(file: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()
     let pad = bytes.as_ptr().align_offset(SECTOR);
     let aligned = bytes.get_mut(pad..pad + span)?;
     // (the end of the file may cut the last sector short, never the record)
-    if direct.seek_read(aligned, start).ok()? < skip + out.len() {
+    if super::shield::waits(|| direct.seek_read(aligned, start)).ok()? < skip + out.len() {
         return None;
     }
     out.copy_from_slice(&aligned[skip..skip + out.len()]);
