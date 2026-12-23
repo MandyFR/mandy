@@ -37,6 +37,7 @@ fn packet_speaker(packet: &MycpPacket) -> Option<u32> {
         MycpPacket::PartySync(p) => Some(p.peer_id),
         MycpPacket::Chat(p) => Some(p.sender_peer_id),
         MycpPacket::Share(p) => Some(p.peer_id),
+        MycpPacket::Time(p) => Some(p.peer_id),
         MycpPacket::KillNotice(_) => None,
     }
 }
@@ -495,14 +496,12 @@ fn driver_blip_reach_m(speed_mps: f32) -> f32 {
     2.5 + speed_mps.clamp(0.0, 120.0) * (DRIVER_EXIT_JITTER_GRACE_MS as f32 / 1000.0)
 }
 
-/// How long ago this PC's own boat was where another player saw it when they said where they stand
-/// on it: the way there and back, and what each side waits to smooth what it hears. `None` when the
-/// session is busy.
+/// How long ago this PC's own boat was where another player saw it when they said where they stand on it: each side draws
+/// the other where they are now, but for what is shown late of who is far away. `None` when the session is busy.
 pub fn deck_echo_ms(peer_id: u32) -> Option<u64> {
     let rt = COOP_RUNTIME.try_lock().ok()?;
     let peer = rt.peers.iter().find(|p| p.peer_id == peer_id)?;
-    let wait = peer.net_jitter.interp_delay_u32().clamp(60, 180);
-    Some(u64::from(rt.last_rtt_ms.unwrap_or(0).min(1_000) + 2 * wait))
+    Some(2 * peer.ways.foot.late_ms() as u64)
 }
 
 #[cfg(test)]

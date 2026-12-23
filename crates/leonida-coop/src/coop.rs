@@ -480,9 +480,12 @@ const DRIVER_EXIT_JITTER_GRACE_MS: u64 = 180;
 /// Genuine single exits remain instant, while rapid enter/exit oscillation (`< 3.0 s` on a slow/parked
 /// car) arms a `5.0 s` cooldown that absorbs `< 400 ms` stationary `!in_vehicle` blips and suppresses
 /// natural `TASK_ENTER_VEHICLE` / `TASK_LEAVE_VEHICLE` animation re-triggering.
-const PARKED_VEH_FLAP_WINDOW_MS: u64 = 3_000;
-const PARKED_VEH_FLAP_COOLDOWN_MS: u64 = 5_000;
-const PARKED_VEH_FLAP_HOLD_MS: u64 = 400;
+/// Leonida: a player who got out within three seconds of getting in was held in the vehicle for 400 ms more, and for five
+/// seconds nobody saw them use a door. What a game says of its player no longer trembles (`leonida_boarding.rs`): only
+/// what no hand can do is held back.
+const PARKED_VEH_FLAP_WINDOW_MS: u64 = 500;
+const PARKED_VEH_FLAP_COOLDOWN_MS: u64 = 1_500;
+const PARKED_VEH_FLAP_HOLD_MS: u64 = 200;
 const PARKED_VEH_GLITCH_HOLD_MS: u64 = 350;
 const NATURAL_BOARDING_EDGE_WINDOW_MS: u64 = 1_800;
 
@@ -1554,17 +1557,12 @@ struct RemotePeer {
     walk_arch_hash: u32,
     ragdoll_vel: [f32; 3],
     state_bag_rev: u16,
-    ped_jitter: SnapshotJitterBuffer<24>,
-    veh_jitter: SnapshotJitterBuffer<24>,
-    net_jitter: AdaptiveJitterEstimator,
+    ways: Ways, // Leonida: `leonida_course.rs`.
     clock_mapper: SenderClockMapper,
     /// `v4.1.5`: Live peer Passive Mode, typing indicator & Driver-Is-Always-Owner vehicle net ID.
     is_passive: bool,
     is_typing: bool,
     veh_net_id: u64,
-    /// `v4.1.0` (`#1376` §1): Observed inter-packet TX spacing (ms, EWMA) for 60 Hz LAN playout tuning.
-    last_state_stamp_ms: u32,
-    observed_tx_ms: f32,
     has_valid_pose: bool,
     ped_bag_seq: u16,
     veh_bag_seq: u16,
@@ -1762,6 +1760,8 @@ struct CoopRuntime {
     player_name: String,
     /// Reads the sockets below on a thread of its own (`receive.rs`); none: they are read in the update.
     receiver: Option<crate::receive::Receiver>,
+    last_said: Option<CoopPacket>, // Leonida: `leonida_halt.rs`.
+    stood_ms: u64,
     socket: Option<UdpSocket>,
     /// Paired IPv4 LAN socket on the same port when `socket` is IPv6 (Windows `IPV6_V6ONLY` safe!).
     ipv4_socket: Option<UdpSocket>,
@@ -1958,6 +1958,8 @@ impl CoopRuntime {
             host_peer_id: 0,
             player_name: String::new(),
             receiver: None,
+            last_said: None,
+            stood_ms: 0,
             socket: None,
             ipv4_socket: None,
             beacon_tx_socket: None,
@@ -7542,7 +7544,7 @@ pub fn drawn_behind_ms(peer_id: u32) -> u32 {
     rt.peers
         .iter()
         .find(|p| p.peer_id == peer_id)
-        .map_or(0, |p| p.ped_jitter.playout_delay_ms())
+        .map_or(0, |p| if p.in_vehicle { p.ways.vehicle.late_ms() } else { p.ways.foot.late_ms() } as u32)
 }
 
 /// `v4.1.0` (`#1355`): Broadcasts a real 1:1 explosion (`EVT_EXPLOSION_EX = 15`) with built-in
@@ -12544,12 +12546,12 @@ fn bind_dual_stack_udp(
 }
 
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
-    rt.receiver = None;
+    (rt.receiver, rt.last_said) = (None, None);
     // (The tests read their sockets in the update: they send and look at once.)
     if !cfg!(test)
         && let Some(sock) = &rt.socket
     {
-        rt.receiver = crate::receive::Receiver::start(sock, rt.ipv4_socket.as_ref(), coop_now_ms)
+        rt.receiver = crate::receive::Receiver::start(sock, rt.ipv4_socket.as_ref(), coop_now_ms, watch_for_a_halt)
             .inspect_err(|e| tracing::warn!("online: no thread reads the packets, the update does: {e}"))
             .ok();
     }
@@ -17179,6 +17181,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32())
         .clamp(1.0 / 240.0, 0.1);
     rt.last_step = Some(now);
+    note_update(now_ms, dt); // Leonida.
     actions.tick_dt_s = dt;
     rt.story.local_cutscene_active =
         local.cutscene_active || COOP_LOCAL_CUTSCENE_ACTIVE.load(Ordering::Relaxed);
@@ -17758,10 +17761,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         COOP_JITTER_MS.store(jit_i, Ordering::Relaxed);
         let delay = rt.net_jitter.interp_delay_u32();
         COOP_ADAPTIVE_INTERP_MS.store(delay, Ordering::Relaxed);
-        for p in &mut rt.peers {
-            p.ped_jitter.set_playout_delay_ms(delay);
-            p.veh_jitter.set_playout_delay_ms(delay);
-        }
     }
     // Handle relay errors cleanly without EVER spamming chat/logs (`RoomNotFound`/`Kicked`/`Banned` auto-disconnect!).
     for (_err_src, code, msg) in relay_errors {
@@ -17919,7 +17918,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
     let mut latest_world_sync: Option<(u32, Vec<WorldSyncEntity>)> = None;
     let is_direct_host_relay = rt.mode == COOP_MODE_HOST && rt.relay_addr.is_none();
-    let mut max_arrival_jitter_ms = 0.0f32;
     let mut candidate_veh_despawns: Vec<(u32, u64)> = Vec::new();
     let mut left_cars: Vec<(u32, u64)> = Vec::new(); // Leonida: those a player had parked (`leonida_streets.rs`).
     // `v4.1.5` (P0-1): Never feed synthetic `last_tx_probe` phase-offset into `rt.net_jitter`
@@ -17935,6 +17933,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     }
 
     note_moves(&mut rt, now_ms);
+    let rtt_ms = rt.last_rtt_ms;
     for (src, via_relay, rx_ext, packet, arrival_ms) in recv_mycp {
         if !via_relay && rt.mode == COOP_MODE_HOST && rt.direct_banned_ips.contains(&src.ip()) {
             continue;
@@ -18280,16 +18279,15 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     // immediately with our live `PKT_STATE` so both players appear on the very first tick!
                     if pkt.kind == PKT_HELLO {
                         if !pkt.name.is_empty() {
-                            peer.name = pkt.name;
+                            peer.name.clone_from(&pkt.name);
                         }
                         peer.platform = pkt.platform;
                         if peer.ped_model == 0 && pkt.ped_model != 0 {
                             peer.ped_model = pkt.ped_model;
                         }
                         if !peer.has_valid_pose && pose_valid {
-                            let snap_stamp = peer
-                                .clock_mapper
-                                .map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
+                            let clocks = (&peer.ways.clock, &mut peer.clock_mapper);
+                            let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
                             peer.has_valid_pose = true;
                             peer.last_pos = eff_ped_pos;
                             peer.last_vel = pkt.vel;
@@ -18297,16 +18295,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             peer.interp_pos = eff_ped_pos;
                             peer.interp_vel = pkt.vel;
                             peer.interp_heading_deg = pkt.heading_deg;
-                            peer.ped_jitter.clear();
-                            peer.ped_jitter.push(PoseSnapshot {
-                                stamp_ms: snap_stamp,
-                                pos: eff_ped_pos,
-                                vel: pkt.vel,
-                                yaw_deg: pkt.heading_deg,
-                                pitch_deg: 0.0,
-                                roll_deg: 0.0,
-                                yaw_rate_deg_s: 0.0,
-                            });
+                            let places = Places { at_ms, came_ms: arrival_ms as u32, foot: eff_ped_pos, vehicle: None };
+                            hear_places(&mut peer.ways, &places, &pkt);
                         }
                         need_immediate_state_tx = true;
                         if rt.mode == COOP_MODE_HOST {
@@ -18340,29 +18330,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     && peer.has_valid_pose
                                     && in_veh == peer.in_vehicle
                                 {
-                                    let snap_stamp = peer
-                                        .clock_mapper
-                                        .map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
-                                    peer.ped_jitter.push(PoseSnapshot {
-                                        stamp_ms: snap_stamp,
-                                        pos: eff_ped_pos,
-                                        vel: pkt.vel,
-                                        yaw_deg: pkt.heading_deg,
-                                        pitch_deg: 0.0,
-                                        roll_deg: 0.0,
-                                        yaw_rate_deg_s: 0.0,
-                                    });
-                                    if in_veh {
-                                        peer.veh_jitter.push(PoseSnapshot {
-                                            stamp_ms: snap_stamp,
-                                            pos: eff_veh_pos,
-                                            vel: pkt.vel,
-                                            yaw_deg: pkt.veh_heading_deg,
-                                            pitch_deg: pkt.veh_pitch_deg,
-                                            roll_deg: pkt.veh_roll_deg,
-                                            yaw_rate_deg_s: pkt.veh_yaw_rate_deg_s,
-                                        });
-                                    }
+                                    let clocks = (&peer.ways.clock, &mut peer.clock_mapper);
+                                    let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
+                                    let vehicle = in_veh.then_some(eff_veh_pos);
+                                    let places = Places { at_ms, came_ms: arrival_ms as u32, foot: eff_ped_pos, vehicle };
+                                    hear_places(&mut peer.ways, &places, &pkt);
                                 }
                                 continue;
                             }
@@ -18563,36 +18535,14 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         peer.parked_veh_pos = [0.0; 3];
                         peer.parked_veh_door_mask = 0;
                     }
-                    peer.name = pkt.name;
+                    peer.name.clone_from(&pkt.name);
                     peer.platform = pkt.platform;
                     if pkt.ped_model != 0 {
                         peer.ped_model = pkt.ped_model;
                     }
                     if pose_valid {
-                        let (snap_stamp, transit_delta_ms) = peer
-                            .clock_mapper
-                            .map_timestamp_with_delta(pkt.tx_stamp_ms, arrival_ms as u32);
-                        if peer.last_state_stamp_ms != 0 {
-                            let step_ms = snap_stamp.wrapping_sub(peer.last_state_stamp_ms) as i32;
-                            if (10..=120).contains(&step_ms) {
-                                peer.observed_tx_ms += (step_ms as f32 - peer.observed_tx_ms) * 0.125;
-                            }
-                        }
-                        peer.last_state_stamp_ms = snap_stamp;
-                        peer.net_jitter.set_tx_interval_ms(peer.observed_tx_ms);
-                        peer.net_jitter.record_arrival_delta(transit_delta_ms);
-                        if transit_delta_ms > max_arrival_jitter_ms {
-                            max_arrival_jitter_ms = transit_delta_ms;
-                        }
-                        let ped_snap = PoseSnapshot {
-                            stamp_ms: snap_stamp,
-                            pos: eff_ped_pos,
-                            vel: pkt.vel,
-                            yaw_deg: pkt.heading_deg,
-                            pitch_deg: 0.0,
-                            roll_deg: 0.0,
-                            yaw_rate_deg_s: 0.0,
-                        };
+                        let clocks = (&peer.ways.clock, &mut peer.clock_mapper);
+                        let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
                         let ped_teleported = !peer.has_valid_pose
                             || dist3(peer.last_pos, eff_ped_pos) > 50.0;
                         peer.has_valid_pose = true;
@@ -18602,12 +18552,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         }
                         peer.last_heading_deg = pkt.heading_deg;
                         if ped_teleported {
-                            peer.ped_jitter.clear();
                             peer.interp_pos = eff_ped_pos;
                             peer.interp_vel = pkt.vel;
                             peer.interp_heading_deg = pkt.heading_deg;
                         }
-                        peer.ped_jitter.push(ped_snap);
                         peer.in_vehicle = in_veh;
                         peer.veh_model = eff_veh_model;
                         if !driver_blip {
@@ -18619,20 +18567,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         if driver_blip {
                             // The vehicle goes on from the packets before.
                         } else if in_veh {
-                            let veh_snap = PoseSnapshot {
-                                stamp_ms: snap_stamp,
-                                pos: eff_veh_pos,
-                                vel: pkt.vel,
-                                yaw_deg: pkt.veh_heading_deg,
-                                pitch_deg: pkt.veh_pitch_deg,
-                                roll_deg: pkt.veh_roll_deg,
-                                yaw_rate_deg_s: pkt.veh_yaw_rate_deg_s,
-                            };
                             if !was_in_veh
                                 || veh_model_changed
                                 || dist3(peer.interp_veh_pos, eff_veh_pos) > 50.0
                             {
-                                peer.veh_jitter.clear();
+                                peer.ways.vehicle.forget();
                                 peer.veh_parked_settled = false;
                                 peer.interp_veh_pos = eff_veh_pos;
                                 peer.interp_veh_heading_deg = pkt.veh_heading_deg;
@@ -18644,10 +18583,13 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     pkt.veh_roll_deg,
                                 );
                             }
-                            peer.veh_jitter.push(veh_snap);
                         } else {
                             peer.veh_parked_settled = false;
                         }
+                        // Leonida: (a slip while driving has the pose of someone on foot.)
+                        let vehicle = (in_veh && !driver_blip).then_some(eff_veh_pos);
+                        let places = Places { at_ms, came_ms: arrival_ms as u32, foot: eff_ped_pos, vehicle };
+                        hear_places(&mut peer.ways, &places, &pkt);
                         peer.veh_rgb = pkt.veh_rgb;
                         peer.has_veh_rgb = pkt.has_veh_rgb;
                         peer.seat_idx = eff_seat_idx;
@@ -18705,37 +18647,13 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         pkt.peer_id
                     );
                     let mut clock_mapper = SenderClockMapper::new();
-                    let cur_delay = rt.net_jitter.interp_delay_u32();
-                    let mut ped_jb = SnapshotJitterBuffer::<24>::with_tuning(
-                        cur_delay,
-                        DEFAULT_HIGH_LATENCY_MAX_EXTRAP_MS,
-                    );
-                    let mut veh_jb = SnapshotJitterBuffer::<24>::with_tuning(
-                        cur_delay,
-                        DEFAULT_HIGH_LATENCY_MAX_EXTRAP_MS,
-                    );
+                    let mut ways = Ways::default();
                     if pose_valid {
-                        let snap_stamp = clock_mapper.map_timestamp(pkt.tx_stamp_ms, arrival_ms as u32);
-                        ped_jb.push(PoseSnapshot {
-                            stamp_ms: snap_stamp,
-                            pos: eff_ped_pos,
-                            vel: pkt.vel,
-                            yaw_deg: pkt.heading_deg,
-                            pitch_deg: 0.0,
-                            roll_deg: 0.0,
-                            yaw_rate_deg_s: 0.0,
-                        });
-                        if in_veh {
-                            veh_jb.push(PoseSnapshot {
-                                stamp_ms: snap_stamp,
-                                pos: eff_veh_pos,
-                                vel: pkt.vel,
-                                yaw_deg: pkt.veh_heading_deg,
-                                pitch_deg: pkt.veh_pitch_deg,
-                                roll_deg: pkt.veh_roll_deg,
-                                yaw_rate_deg_s: pkt.veh_yaw_rate_deg_s,
-                            });
-                        }
+                        let clocks = (&ways.clock, &mut clock_mapper);
+                        let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
+                        let vehicle = in_veh.then_some(eff_veh_pos);
+                        let places = Places { at_ms, came_ms: arrival_ms as u32, foot: eff_ped_pos, vehicle };
+                        hear_places(&mut ways, &places, &pkt);
                     }
                     let punch_meta = rt
                         .pending_punch_targets
@@ -18807,15 +18725,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         walk_arch_hash: pkt.walk_arch_hash,
                         ragdoll_vel: pkt.ragdoll_vel,
                         state_bag_rev: pkt.state_bag_rev,
-                        ped_jitter: ped_jb,
-                        veh_jitter: veh_jb,
-                        net_jitter: AdaptiveJitterEstimator::new(),
+                        ways,
                         clock_mapper,
                         is_passive: (pkt.flags & FLAG_PASSIVE_MODE) != 0,
                         is_typing: (pkt.flags & FLAG_TYPING_CHAT) != 0,
                         veh_net_id: 0,
-                        last_state_stamp_ms: 0,
-                        observed_tx_ms: 33.3,
                         has_valid_pose: pose_valid,
                         ped_bag_seq: 0,
                         veh_bag_seq: 0,
@@ -20483,6 +20397,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     }
                 }
             }
+            MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
             }
@@ -20658,16 +20573,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         rt.peers[driver_idx].spawned_veh_model = vmodel;
     }
 
-    // Feed observed one-way burst arrival jitter immediately into `AdaptiveJitterEstimator`
-    // so WAN relay hiccups expand playout smoothness without waiting for the 2 s ping!
-    if max_arrival_jitter_ms >= 4.0 {
-        rt.net_jitter.record_arrival_delta(max_arrival_jitter_ms);
-        let jit_i = rt.net_jitter.jitter_ms().round().clamp(0.0, 9999.0) as u32;
-        rt.last_jitter_ms = Some(jit_i);
-        COOP_JITTER_MS.store(jit_i, Ordering::Relaxed);
-        let delay = rt.net_jitter.interp_delay_u32();
-        COOP_ADAPTIVE_INTERP_MS.store(delay, Ordering::Relaxed);
-    }
     // Authority-side Free-Roam Shared Wanted propagation: escalate Host/Authority stars when any peer
     // gains a higher wanted level while Shared Wanted is ON (honoring local Never Wanted!).
     if is_world_sync_authority() && COOP_SHARED_WANTED.load(Ordering::Relaxed) && !local_never_wanted
@@ -21606,9 +21511,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     } else {
         100u64.max(nearest_peer_tier_ms)
     };
-    let should_tx = rt
-        .last_tx
-        .map_or(true, |prev| now.duration_since(prev) >= Duration::from_millis(tx_interval_ms));
+    let since_tx_ms = |prev: Instant| now.duration_since(prev).as_millis() as u64;
+    let should_tx = rt.last_tx.map_or(true, |prev| is_due(since_tx_ms(prev), tx_interval_ms, dt));
     if should_tx && rt.socket.is_some() {
         rt.last_tx = Some(now);
         rt.last_tx_discrete_sig = discrete_sig;
@@ -21715,8 +21619,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             door_mask: tx_door_mask,
             tire_burst_mask: tx_tire_burst_mask,
             ext_action_flags: COOP_LOCAL_EXT_ACTION_FLAGS.load(Ordering::Relaxed) & EXT_ACT_MASK,
-        }
-        .encode();
+        };
+        rt.last_said = Some(pkt.clone()); // Leonida: `leonida_halt.rs`.
+        let pkt = pkt.encode();
         // Distance-tiered per-peer transmission: direct peers only receive packets at their own
         // distance tier (`40/30/15/4 Hz`); relayed peers share one zero-copy `RelayForward` at
         // the nearest relayed peer's tier (or immediately on discrete change!).
@@ -21743,7 +21648,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         distance_tiered_tx_interval_ms(d)
                     }
                 };
-                if now_ms.saturating_sub(peer.last_tx_to_peer_ms) < tier_ms {
+                if !is_due(now_ms.saturating_sub(peer.last_tx_to_peer_ms), tier_ms, dt) {
                     continue;
                 }
                 peer.last_tx_to_peer_ms = now_ms;
@@ -21780,6 +21685,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             rt.last_tx_probe = Some(now);
         }
     }
+
+    ask_the_time(&mut rt, now_ms); // Leonida.
 
     // 3a. 5 s Relay Heartbeat keeps room & NAT mapping alive + 2 s `RLY_PING` measures live solo/CGNAT RTT & jitter
     //     + seamless `< 2.5 s` direct-UDP failover back to zero-copy `RLY_RELAY_FORWARD` & periodic 3-path re-punch!
@@ -21957,7 +21864,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
     // 4. Advance adaptive `SnapshotJitterBuffer<24>` (Hermite + damped <=180ms extrap + spring convergence) for all remote peers!
     let prev_count = COOP_PEER_COUNT.swap(rt.peers.len(), Ordering::Release);
-    let adaptive_delay_ms = rt.net_jitter.interp_delay_u32();
     let rc_hash = rt
         .room_code
         .0
@@ -21978,12 +21884,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         ^ (u64::from(effective_lobby_is_public()) << 40)
         ^ rc_hash.rotate_left(17)
         ^ lobby_hash.rotate_left(9);
-    let sample_ms = now_ms as u32;
-    let rot_alpha = (1.0 - (-14.0 * dt).exp()).clamp(0.10, 0.55);
     let vel_alpha = (1.0 - (-14.0 * dt).exp()).clamp(0.12, 0.55);
     let stop_vel_alpha = (1.0 - (-22.0 * dt).exp()).clamp(0.22, 0.72);
-    let ped_hdg_move_alpha = (1.0 - (-15.0 * dt).exp()).clamp(0.12, 0.72);
-    let ped_hdg_aim_alpha = (1.0 - (-22.0 * dt).exp()).clamp(0.18, 0.85);
     let riding_peer_now = COOP_RIDING_PEER_ID.load(Ordering::Relaxed);
     let local_pos_valid = is_valid_world_pos(local.pos);
     if local_pos_valid {
@@ -22091,191 +21993,21 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         }
         let age = now.duration_since(peer.last_rx).as_secs_f32();
         let riding_this_peer = riding_peer_now != 0 && riding_peer_now == peer.peer_id;
-        // `v4.1.5` (P0-1): Per-peer independent `AdaptiveJitterEstimator` (`peer.net_jitter`) so a
-        // 10 ms LAN friend and a 150 ms WAN friend NEVER cross-pollute each other's playout delay!
-        let peer_jit_ms = peer.net_jitter.jitter_ms();
-        let peer_base_delay_ms = peer.net_jitter.interp_delay_u32();
-        let ceiling_ms = menyoo_mp_proto::playout_ceiling_ms(peer.observed_tx_ms);
-        let peer_delay_ms = if peer.direct_verified
-            && peer.observed_tx_ms <= 22.0
-            && peer_jit_ms < 6.0
-        {
-            ((peer.observed_tx_ms * 1.9 + peer_jit_ms * 2.5).round() as u32)
-                .clamp(60, peer_base_delay_ms.min(adaptive_delay_ms).clamp(60, ceiling_ms))
-        } else if peer.direct_verified {
-            peer_base_delay_ms.clamp(60, ceiling_ms)
-        } else {
-            peer_base_delay_ms.max(adaptive_delay_ms).clamp(60, ceiling_ms)
-        };
-        peer.ped_jitter.set_playout_delay_ms(peer_delay_ms);
-        peer.veh_jitter.set_playout_delay_ms(peer_delay_ms);
-        let (evaluated_veh_pose, evaluated_ped_pose, target_vel) = if peer.in_vehicle {
-            let ev = peer.veh_jitter.sample_monotonic(sample_ms, peer_delay_ms);
-            let veh_extrap_recovering = peer.veh_jitter.is_extrap_recovering();
-            let mut tv = peer.last_vel;
-            let smoothed_ev = if let Some(mut ep) = ev {
-                let drift = dist3(peer.interp_veh_pos, ep.pos);
-                let spd = (ep.vel[0] * ep.vel[0] + ep.vel[1] * ep.vel[1] + ep.vel[2] * ep.vel[2]).sqrt();
-                let yaw_delta_deg = shortest_angle_delta_deg(peer.interp_veh_heading_deg, ep.yaw_deg).abs();
-                let pitch_delta_deg = (peer.interp_veh_pitch_deg - ep.pitch_deg).abs();
-                let roll_delta_deg = (peer.interp_veh_roll_deg - ep.roll_deg).abs();
-                let max_ang_deg = yaw_delta_deg.max(pitch_delta_deg).max(roll_delta_deg);
-                let max_snap_m = if riding_this_peer {
-                    28.0f32
-                } else {
-                    SPRING_CONVERGE_MAX_DRIFT_M
-                };
-                // Wave 8 hysteresis stationary dead-zone (`<0.20 m/s, <0.12 m, <0.5 deg` enter;
-                // `>0.30 m/s || >0.15 m || >1.0 deg` wake) suppresses parked forward/backward micro-jitter!
-                let settled = update_stationary_vehicle_settle(
-                    peer.veh_parked_settled,
-                    drift,
-                    spd,
-                    max_ang_deg,
-                );
-                peer.veh_parked_settled = settled;
-                if settled {
-                    ep.pos = peer.interp_veh_pos;
-                    ep.vel = [0.0; 3];
-                    tv = [0.0; 3];
-                    peer.interp_vel = [0.0; 3];
-                    ep.rot_quat = peer.interp_veh_quat;
-                    ep.yaw_deg = peer.interp_veh_heading_deg;
-                    ep.pitch_deg = peer.interp_veh_pitch_deg;
-                    ep.roll_deg = peer.interp_veh_roll_deg;
-                } else {
-                    // `v4.1.5` (P0-1) velocity-predicted zero-phase-split lockstep: scale the lockstep
-                    // threshold with `spd * dt` so highway driving (`> 21 m/s`) NEVER drops out of
-                    // lockstep Hermite + SLERP into mismatched spring/rot phase lag!
-                    let veh_lockstep_thresh = (spd * dt * 1.6 + 0.35).clamp(0.35, 3.5);
-                    if !veh_extrap_recovering && drift <= veh_lockstep_thresh {
-                        peer.interp_veh_pos = ep.pos;
-                        peer.interp_veh_quat = ep.rot_quat.normalize();
-                    } else if drift > max_snap_m {
-                        crate::meter::jump(peer.peer_id); // Leonida.
-                        peer.interp_veh_pos = ep.pos;
-                        peer.interp_veh_quat = ep.rot_quat.normalize();
-                    } else {
-                        peer.interp_veh_pos = spring_converge_pos(
-                            peer.interp_veh_pos,
-                            ep.pos,
-                            ep.vel,
-                            dt,
-                            max_snap_m,
-                        );
-                        peer.interp_veh_quat = peer.interp_veh_quat.slerp(ep.rot_quat, rot_alpha);
-                    }
-                    let (syaw, spitch, sroll) = peer.interp_veh_quat.to_euler_zxy_deg();
-                    peer.interp_veh_heading_deg = syaw;
-                    peer.interp_veh_pitch_deg = spitch;
-                    peer.interp_veh_roll_deg = sroll;
-                    tv = ep.vel;
-                    ep.pos = peer.interp_veh_pos;
-                    ep.rot_quat = peer.interp_veh_quat;
-                    ep.yaw_deg = syaw;
-                    ep.pitch_deg = spitch;
-                    ep.roll_deg = sroll;
-                }
-                Some(ep)
-            } else {
-                peer.interp_veh_pos = interpolate_peer_pose(
-                    peer.interp_veh_pos,
-                    peer.last_veh_pos,
-                    peer.last_vel,
-                    age,
-                    dt,
-                );
-                peer.interp_veh_heading_deg =
-                    lerp_angle_deg(peer.interp_veh_heading_deg, peer.last_veh_heading_deg, dt);
-                peer.interp_veh_pitch_deg =
-                    lerp_signed_angle_deg(peer.interp_veh_pitch_deg, peer.last_veh_pitch_deg, dt);
-                peer.interp_veh_roll_deg =
-                    lerp_signed_angle_deg(peer.interp_veh_roll_deg, peer.last_veh_roll_deg, dt);
-                peer.interp_veh_quat = Quat::from_euler_zxy_deg(
-                    peer.interp_veh_heading_deg,
-                    peer.interp_veh_pitch_deg,
-                    peer.interp_veh_roll_deg,
-                );
-                None
-            };
+        // Leonida: where they are now (`leonida_course.rs`).
+        let (evaluated_veh_pose, evaluated_ped_pose, target_vel) = draw_now(peer, now_ms);
+        if peer.in_vehicle {
             // While seated in a vehicle, lock `interp_pos` to `interp_veh_pos` and emit
             // `evaluated_ped_pose = None` so observer ped state NEVER fights the vehicle seat transform!
             peer.interp_pos = peer.interp_veh_pos;
             peer.interp_heading_deg = peer.interp_veh_heading_deg;
             peer.ped_settled = false;
-            (smoothed_ev, None, tv)
-        } else {
-            let evaluated_ped = peer.ped_jitter.sample_monotonic(sample_ms, peer_delay_ms);
-            let ped_extrap_recovering = peer.ped_jitter.is_extrap_recovering();
-            let is_aiming = (peer.action_flags & (ACT_AIM | ACT_FIRE)) != 0;
-            let hdg_alpha = if is_aiming {
-                ped_hdg_aim_alpha
-            } else {
-                ped_hdg_move_alpha
-            };
-            let (smoothed_ped, tv) = if let Some(mut ep) = evaluated_ped {
-                let drift = dist3(peer.interp_pos, ep.pos);
-                let spd = (ep.vel[0] * ep.vel[0] + ep.vel[1] * ep.vel[1] + ep.vel[2] * ep.vel[2]).sqrt();
-                let yaw_delta = shortest_angle_delta_deg(peer.interp_heading_deg, ep.yaw_deg);
-                let settled =
-                    update_stationary_ped_settle(peer.ped_settled, drift, spd, yaw_delta.abs());
-                peer.ped_settled = settled;
-                if settled {
-                    ep.pos = peer.interp_pos;
-                    ep.vel = [0.0; 3];
-                    ep.yaw_deg = peer.interp_heading_deg;
-                    peer.interp_vel = [0.0; 3];
-                    (Some(ep), [0.0; 3])
-                } else {
-                    // `v4.1.5` (P0-1) velocity-predicted lockstep Hermite on-foot: scale smoothly with
-                    // `spd * dt` so sprinting / jumping / falling stays in exact Hermite lockstep!
-                    let ped_lockstep_thresh = (spd * dt * 1.6 + 0.45).clamp(0.45, 2.5);
-                    peer.interp_pos = if !ped_extrap_recovering && drift <= ped_lockstep_thresh.max(1.8) {
-                        ep.pos
-                    } else {
-                        // One light follow toward the already-interpolated pose; hook.rs locomotion
-                        // owns the remaining on-foot convergence so we do not spring twice.
-                        spring_converge_pos(
-                            peer.interp_pos,
-                            ep.pos,
-                            ep.vel,
-                            dt,
-                            SPRING_CONVERGE_MAX_DRIFT_M,
-                        )
-                    };
-                    if yaw_delta.abs() <= 12.0 {
-                        peer.interp_heading_deg = ep.yaw_deg.rem_euclid(360.0);
-                    } else {
-                        peer.interp_heading_deg =
-                            (peer.interp_heading_deg + yaw_delta * hdg_alpha).rem_euclid(360.0);
-                    }
-                    ep.pos = peer.interp_pos;
-                    ep.yaw_deg = peer.interp_heading_deg;
-                    let tv = ep.vel;
-                    (Some(ep), tv)
-                }
-            } else {
-                peer.ped_settled = false;
-                peer.interp_pos =
-                    interpolate_peer_pose(peer.interp_pos, peer.last_pos, peer.last_vel, age, dt);
-                let yaw_delta =
-                    shortest_angle_delta_deg(peer.interp_heading_deg, peer.last_heading_deg);
-                if yaw_delta.abs() < 0.15 {
-                    peer.interp_heading_deg = peer.last_heading_deg.rem_euclid(360.0);
-                } else {
-                    peer.interp_heading_deg =
-                        (peer.interp_heading_deg + yaw_delta * hdg_alpha).rem_euclid(360.0);
-                }
-                (None, peer.last_vel)
-            };
-            (None, smoothed_ped, tv)
-        };
+        }
         // Leonida: how it goes, for the log (`meter.rs`).
         if peer.has_valid_pose {
             crate::meter::look(crate::meter::Look {
                 id: peer.peer_id,
-                delay_ms: peer_delay_ms,
-                ahead_ms: evaluated_veh_pose.as_ref().or(evaluated_ped_pose.as_ref()).map_or(0, |p| p.extrapolated_ms),
+                delay_ms: if peer.in_vehicle { peer.ways.vehicle.late_ms() } else { peer.ways.foot.late_ms() } as u32,
+                ahead_ms: if peer.in_vehicle { peer.ways.vehicle.ahead_ms() } else { peer.ways.foot.ahead_ms() },
                 off_m: dist3(
                     peer.effective_visual_pos(now_ms),
                     if peer.in_vehicle { peer.last_veh_pos } else { peer.last_pos },
@@ -22540,6 +22272,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 }
 
 include!("../leonida_rx.rs");
+include!("../leonida_course.rs");
+include!("../leonida_halt.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");
@@ -30715,15 +30449,11 @@ mod tests {
             walk_arch_hash: 0,
             ragdoll_vel: [0.0; 3],
             state_bag_rev: 0,
-            ped_jitter: SnapshotJitterBuffer::<24>::new(),
-            veh_jitter: SnapshotJitterBuffer::<24>::new(),
-            net_jitter: AdaptiveJitterEstimator::new(),
+            ways: Ways::default(),
             clock_mapper: SenderClockMapper::new(),
             is_passive: false,
             is_typing: false,
             veh_net_id: 0,
-            last_state_stamp_ms: 1000,
-            observed_tx_ms: 33.3,
             has_valid_pose: true,
             ped_bag_seq: 0,
             veh_bag_seq: 0,

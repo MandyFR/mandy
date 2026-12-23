@@ -2682,12 +2682,3 @@ fn v420_master_list_and_server_rpc_events_wire_roundtrip() {
     }
     assert_eq!(reconstructed, entries);
 }
-
-#[test]
-fn a_slow_sender_is_shown_later_than_a_quick_one() {
-    use leonida_mp::playout_ceiling_ms;
-    assert_eq!(playout_ceiling_ms(17.0), 140);
-    assert_eq!(playout_ceiling_ms(33.3), 140);
-    assert_eq!(playout_ceiling_ms(59.0), 180, "17 frames a second: three sends");
-    assert_eq!(playout_ceiling_ms(f32::NAN), 140);
-}

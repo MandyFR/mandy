@@ -19,6 +19,7 @@ const KEPT: usize = 1_024;
 /// Packets read from one socket before the other has its turn.
 const TURN: usize = 64;
 const PACKET_MAX: usize = 2_048;
+const WATCH_MS: u64 = 8;
 
 struct Packet {
     from: SocketAddr,
@@ -46,8 +47,14 @@ pub(crate) struct Receiver {
 }
 
 impl Receiver {
-    /// Reads `main` and `paired`, both non-blocking, from now on; `now` is the clock of the session.
-    pub(crate) fn start(main: &UdpSocket, paired: Option<&UdpSocket>, now: fn() -> u64) -> io::Result<Self> {
+    /// Reads `main` and `paired`, both non-blocking, from now on; `now` is the clock of the session, and `watch` is called
+    /// every few ms, packets or none.
+    pub(crate) fn start(
+        main: &UdpSocket,
+        paired: Option<&UdpSocket>,
+        now: fn() -> u64,
+        watch: fn(),
+    ) -> io::Result<Self> {
         let sockets: Vec<UdpSocket> =
             std::iter::once(main).chain(paired).map(UdpSocket::try_clone).collect::<io::Result<_>>()?;
         for socket in &sockets {
@@ -57,6 +64,7 @@ impl Receiver {
         let ours = shared.clone();
         let worker = thread::Builder::new().name("online receive".into()).spawn(move || {
             let mut buf = [0u8; PACKET_MAX];
+            let mut watched = now();
             while !ours.stop.load(Ordering::Acquire) {
                 let mut heard = false;
                 for socket in &sockets {
@@ -66,6 +74,10 @@ impl Receiver {
                         let packet = Packet { from, at: now(), data: buf[..n].into() };
                         keep(&mut ours.queue.lock().unwrap_or_else(|e| e.into_inner()), packet, KEPT);
                     }
+                }
+                if now().saturating_sub(watched) >= WATCH_MS {
+                    watched = now();
+                    watch();
                 }
                 if !heard {
                     thread::park_timeout(Duration::from_millis(1));
@@ -124,7 +136,7 @@ mod tests {
         let addr = ours.local_addr().unwrap();
         let other = UdpSocket::bind("127.0.0.1:0").unwrap();
         now();
-        let receiver = Receiver::start(&ours, None, now).unwrap();
+        let receiver = Receiver::start(&ours, None, now, || {}).unwrap();
         for i in 0..4u8 {
             other.send_to(&[i; 8], addr).unwrap();
             thread::sleep(Duration::from_millis(40));

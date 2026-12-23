@@ -27,15 +27,6 @@ pub const MIN_ADAPTIVE_INTERP_DELAY_MS: f32 = 60.0;
 /// one-way RTT so playout delay tracks `1.5 * tx_interval_ms + 2.5 * jitter_ms` without double-counting RTT!
 pub const MAX_ADAPTIVE_INTERP_DELAY_MS: f32 = 180.0;
 
-/// The most a remote player is shown late, for how often their game sends: 140 ms, but 180 ms
-/// ([`MAX_ADAPTIVE_INTERP_DELAY_MS`]) for one that sends less than about 22 times a second. At 17
-/// frames a second three sends are 176 ms: with less, their moves would be guessed past the last one
-/// received and corrected at the next.
-#[inline]
-pub fn playout_ceiling_ms(observed_tx_ms: f32) -> u32 {
-    if observed_tx_ms > 45.0 { MAX_ADAPTIVE_INTERP_DELAY_MS as u32 } else { 140 }
-}
-
 /// Baseline 30 Hz state transmit interval (`33.3 ms`) used in `AdaptiveJitterEstimator`.
 pub const DEFAULT_TX_INTERVAL_MS: f32 = 33.3;
 
@@ -1049,7 +1040,7 @@ pub fn spring_converge_pos(
 
 /// Cubic Hermite spline interpolation with automatic linear fallback on sharp velocity spikes,
 /// braking/impact velocity discontinuities, or teleports (zero wall/stop overshoot!).
-fn hermite_or_lerp_pos(
+pub(crate) fn hermite_or_lerp_pos(
     p0: [f32; 3],
     v0: [f32; 3],
     p1: [f32; 3],

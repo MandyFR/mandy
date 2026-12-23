@@ -13,11 +13,13 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod course;
 pub mod math_core;
 pub mod mycp;
 pub mod myrl;
 pub mod share;
 pub mod sync_math;
+pub mod time;
 pub mod wire;
 
 pub use math_core::{

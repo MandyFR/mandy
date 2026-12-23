@@ -175,6 +175,17 @@ fn duo_engine() {
             say.send(&mut to).unwrap();
             continue;
         }
+        if what == 3 {
+            // No update of the game: only the thread beside it runs.
+            watch_for_a_halt();
+            let sent = crate::clock::by_hand::take();
+            say.n(sent.len() as u64);
+            for (dst, bytes) in &sent {
+                say.b(dst.to_string().as_bytes()).b(bytes);
+            }
+            say.send(&mut to).unwrap();
+            continue;
+        }
         for _ in 0..m.n() {
             let (from, at, bytes) = (m.s().parse().unwrap(), m.n(), m.b());
             // (The session counts from its own start.)
@@ -387,6 +398,16 @@ impl Engine {
         whole
     }
 
+    /// The game stands still.
+    fn stands(&mut self, t: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut say = Say(Vec::new());
+        say.n(self.clock(t)).n(3).send(&mut self.link).unwrap();
+        let mut m = Hear::from(&mut self.link).expect("the engine goes on");
+        (0..m.n())
+            .map(|_| (m.s().parse().unwrap(), m.b()))
+            .collect()
+    }
+
     fn step(
         &mut self,
         t: u64,
@@ -565,7 +586,12 @@ impl Session {
             }
             // (No game has all its frames of one length.)
             self.engines[i].next += 1000.0 / self.engines[i].fps * (0.85 + 0.3 * self.dice.part());
-            let Some(me) = plays(i, t) else { continue };
+            let Some(me) = plays(i, t) else {
+                self.engines[i].next = (t + 10) as f64;
+                let sent = self.engines[i].stands(t);
+                self.leave(i, t, sent);
+                continue;
+            };
             self.t = t;
             let mut here: Vec<_> = Vec::new();
             self.on_the_way.retain_mut(|p| {
@@ -578,21 +604,25 @@ impl Session {
             here.sort_by_key(|p| p.0);
             let (seen, sent) = self.engines[i].step(t, &here, &me);
             looks(i, t, &seen);
-            for (dst, bytes) in sent {
-                let Some(to) = self.engines.iter().position(|e| e.at == dst) else {
-                    continue;
-                };
-                let cut = self.cut.is_some_and(|c| c == i || c == to);
-                if cut || self.dice.part() * 100.0 < self.net.loss_pct as f64 {
-                    continue;
-                }
-                let way =
-                    self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.part();
-                self.on_the_way
-                    .push((t + way.round() as u64, to, self.engines[i].at, bytes));
-            }
+            self.leave(i, t, sent);
         }
         self.t = end;
+    }
+
+    /// What engine `i` sent at `t` is on its way, or lost.
+    fn leave(&mut self, i: usize, t: u64, sent: Vec<(SocketAddr, Vec<u8>)>) {
+        for (dst, bytes) in sent {
+            let Some(to) = self.engines.iter().position(|e| e.at == dst) else {
+                continue;
+            };
+            let cut = self.cut.is_some_and(|c| c == i || c == to);
+            if cut || self.dice.part() * 100.0 < self.net.loss_pct as f64 {
+                continue;
+            }
+            let way = self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.part();
+            self.on_the_way
+                .push((t + way.round() as u64, to, self.engines[i].at, bytes));
+        }
     }
 }
 
