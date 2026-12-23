@@ -2026,6 +2026,54 @@ pub(crate) struct Census {
     pub(crate) pool_all: Vec<(usize, usize, u64, usize)>,
 }
 
+/// The bytes of the targets, depth buffers and textures shaders write that have
+/// memory of their own, their depth twins with them (`crate::roomfirst`). A copy
+/// being made just now is not counted.
+pub(crate) fn own_targets() -> u64 {
+    let twin = |t: &std::sync::Arc<Twin>| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes);
+    let all = textures();
+    all.iter()
+        .filter_map(|&at| {
+            // SAFETY: a texture leaves the table before it is freed, under the
+            // lock held here (`Drop for Resource`).
+            let made = unsafe { &*(at as *const Resource) }.host.made.try_lock().ok()?;
+            let (host, twins) = made.as_ref()?;
+            let own = if host.pooled || crate::residency::for_texture_flags(host.flags).is_none() { 0 } else { host.bytes };
+            Some(own + twins.as_ref().map_or(0, twin))
+        })
+        .sum()
+}
+
+/// A title texture of `width` by `height` texels of `format` at `address`, as the
+/// title makes one there, and its end ([`test_texture_ends`]).
+#[cfg(test)]
+pub(crate) fn test_texture(address: u64, [width, height]: [u32; 2], format: u32, flags: u32) -> (This, u64) {
+    let desc = ResourceDesc1 {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(width),
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+        mip_region: [0; 3],
+    };
+    let mut out: This = std::ptr::null();
+    // (The device is only asked whether it is there.)
+    let made = create_at_address(std::ptr::dangling(), address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
+    assert_eq!(made, S_OK);
+    (out, footprint(&desc.as_desc()).expect("a texture's bytes").size)
+}
+
+#[cfg(test)]
+pub(crate) fn test_texture_ends(this: This) {
+    assert_eq!(resource_release(this), 0);
+}
+
 /// For the memory lines: the title textures alive and their host copies
 /// ([`Census`]), in one walk of the table.
 #[cfg(feature = "diagnostics")]
@@ -2676,8 +2724,9 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     // At a frame reset of the title's, room for it first.
-    if d.flags & (TARGET | DEPTH | UNORDERED) != 0 || crate::regions::pool_range_of(at).is_some() {
-        crate::roomfirst::before_new();
+    let pools = crate::regions::pool_range_of(at).is_some();
+    if pools || d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+        crate::roomfirst::before_new(pools);
     }
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     // A read-only texture (no target, depth or unordered access) is made
@@ -2901,6 +2950,12 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // At a frame reset of the title's, what it released before leaves the card
+    // first. (Here no lock is held; a host copy is made under its texture's.)
+    let pools = matches!(backing, Backing::Address(at) if crate::regions::pool_range_of(at as usize).is_some());
+    if pools || (desc.dimension != BUFFER && crate::residency::for_texture_flags(desc.flags).is_some()) {
+        crate::roomfirst::making(pools);
+    }
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {

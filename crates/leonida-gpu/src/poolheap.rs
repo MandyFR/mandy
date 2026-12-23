@@ -303,6 +303,9 @@ struct Layout {
     /// With `LEONIDA_ALIAS_LET_GO`, the views of its members the title
     /// released: entry and generation, never a resource or a hold on one.
     released: HashSet<u64>,
+    /// The title released all of it at a frame reset ([`reset_begins`]): its
+    /// heaps are leaving the card, no copy is placed in them any more.
+    ended: bool,
 }
 
 #[derive(Default)]
@@ -390,7 +393,33 @@ impl State {
     }
 
     fn unreleased(&self, ids: &[u64]) -> usize {
-        self.late.values().filter(|id| ids.contains(id)).count()
+        let members = self.members.values().filter_map(|m| m.layout.as_ref());
+        self.late.values().chain(members).filter(|id| ids.contains(id)).count()
+    }
+
+    /// The layouts whose every object the title released end, each once, and give
+    /// up their heaps.
+    fn end_released(&mut self) -> Vec<(u64, Vec<ID3D12Heap>, u64)> {
+        let left: Vec<usize> = self.layouts.iter().map(|l| self.unreleased(&[l.id])).collect();
+        let over = self.layouts.iter_mut().zip(left).filter(|(l, left)| *left == 0 && !l.ended);
+        over.map(|(l, _)| {
+            (l.ended, l.pieces) = (true, None);
+            l.places.clear();
+            (l.id, std::mem::take(&mut l.heaps), l.held)
+        })
+        .collect()
+    }
+
+    /// The views of every object the title released that wait to be let go, with
+    /// no try due for them any more.
+    fn views_now(&mut self) -> HashSet<u64> {
+        let mut keys = std::mem::take(&mut self.reset.keys);
+        keys.extend(self.reset.loose.drain());
+        (self.reset.loose_bytes, self.reset.after) = (0, 0);
+        for layout in self.layouts.iter_mut().filter(|l| l.ended) {
+            keys.extend(layout.released.drain());
+        }
+        keys
     }
 
     fn release_views(&mut self, id: u64, keys: Vec<u64>, frame: u64) {
@@ -616,7 +645,8 @@ fn past() -> std::sync::MutexGuard<'static, Vec<Past>> {
     PAST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The host destroyed the pool's heap that was at `heap` (`crate::hostmem`).
+/// The host destroyed the pool's heap that was at `heap` (`crate::hostmem`), or
+/// the next placement took it over.
 pub(crate) fn heap_destroyed(heap: usize) {
     past().retain(|p| p.heap != heap);
 }
@@ -663,6 +693,36 @@ fn look_for_holders() {
     }
 }
 
+/// The title's frame reset makes things again from here on
+/// (`crate::dlss::resetting`). In its own order the pool ends first, every
+/// object released and the addresses given back; then come its other targets,
+/// owner by owner, each let go of and made again; the next pool is reserved and
+/// filled last, still inside the reset. So a layout with no object left is over
+/// now, not at the next reservation ([`State::prune`]), by when most of the next
+/// size's surfaces are made: its heaps are noted (`crate::roomfirst`).
+pub(crate) fn reset_begins() {
+    if !crate::perf_flags::alias_let_go() {
+        return;
+    }
+    let ended = state().as_mut().map(State::end_released).unwrap_or_default();
+    for (id, heaps, held) in ended {
+        note_past(&heaps);
+        crate::roomfirst::pool_over(id, &heaps, held);
+    }
+}
+
+/// The views to look for now, with the card idle ([`State::views_now`]).
+pub(crate) fn views_now() -> HashSet<u64> {
+    if !crate::perf_flags::alias_let_go() {
+        return HashSet::new();
+    }
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return HashSet::new() };
+    let keys = s.views_now();
+    RESET_AFTER.store(s.reset.after, Release);
+    keys
+}
+
 /// Once a second: a placement can be over with no copy asked of the next.
 pub(crate) fn trim_layouts() {
     if !crate::perf_flags::alias_let_go() {
@@ -696,19 +756,22 @@ pub(crate) fn unreleased(ids: &[u64]) -> usize {
     state().as_ref().map_or(0, |s| s.unreleased(ids))
 }
 
+/// `heaps`, of a layout that is over, are looked for until the host destroys them.
+fn note_past(heaps: &[ID3D12Heap]) {
+    let since = std::time::Instant::now();
+    past().extend(heaps.iter().map(|heap| Past { heap: heap.as_raw() as usize, bytes: heap_size(heap), since, looked: false }));
+}
+
 /// The layouts `retired` are over: said, and their heaps noted for the next
 /// frame's begin (`crate::roomfirst`).
 fn over(retired: &[Layout]) {
     if retired.is_empty() {
         return;
     }
-    let since = std::time::Instant::now();
-    past().extend(retired.iter().flat_map(|l| &l.heaps).map(|heap| {
-        // SAFETY: a plain query of a live heap.
-        let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
-        Past { heap: heap.as_raw() as usize, bytes, since, looked: false }
-    }));
     for layout in retired {
+        note_past(&layout.heaps);
+    }
+    for layout in retired.iter().filter(|l| !l.ended) {
         crate::roomfirst::pool_over(layout.id, &layout.heaps, layout.held);
     }
     let mb = retired.iter().map(|l| l.held).sum::<u64>() >> 20;
@@ -827,7 +890,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<Where> {
     if crate::regions::pool_range_of(address).is_some() {
-        crate::roomfirst::before_new();
+        crate::roomfirst::before_new(true);
     }
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
@@ -878,6 +941,12 @@ fn chain(heaps: &[ID3D12Heap]) -> bool {
     }
     // SAFETY: a plain call on live objects, as in [`hold`].
     heaps.windows(2).all(|pair| unsafe { pair[0].SetPrivateDataInterface(&NEXT, &pair[1]) }.is_ok())
+}
+
+/// `heap` holds no other any more: a past layout's that the next one takes over.
+pub(crate) fn unchain(heap: &ID3D12Heap) {
+    // SAFETY: a plain call on a live object: no data, which lets go of what is there.
+    let _ = unsafe { heap.SetPrivateData(&NEXT, 0, None) };
 }
 
 const PER_MB: u32 = ((1 << 20) / PAGE) as u32;
@@ -994,7 +1063,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             }
         }
     }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement && !l.ended)?;
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -2053,6 +2122,8 @@ fn lay_out_with(
         // In a frame reset of the title's: the past layout's, already on the
         // card, where it serves.
         if let Some(heap) = crate::roomfirst::past_heap(&desc) {
+            // (No past heap any more: nothing looks for what holds it.)
+            heap_destroyed(heap.as_raw() as usize);
             held += heap_size(&heap);
             heaps.push(heap);
             continue;
@@ -2169,7 +2240,12 @@ fn lay_out_with(
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Relaxed);
-    Ok(Layout { id, range, placement, heaps, pieces, held, places, uses, released: HashSet::new() })
+    Ok(Layout { id, range, placement, heaps, pieces, held, places, uses, released: HashSet::new(), ended: false })
+}
+
+/// The bytes of the heaps of the placements that stand.
+pub(crate) fn held_now() -> u64 {
+    state().as_ref().map_or(0, |s| s.layouts.iter().filter(|l| !l.ended).map(|l| l.held).sum())
 }
 
 pub(crate) fn heap_size(heap: &ID3D12Heap) -> u64 {
@@ -2776,6 +2852,7 @@ mod let_go_tests {
             places: HashMap::from([(0, place)]),
             uses: None,
             released: HashSet::new(),
+            ended: false,
         }
     }
 
@@ -2951,6 +3028,30 @@ mod let_go_tests {
         assert_eq!(s.layouts[0].released, HashSet::from([200]));
         assert_eq!(s.reset.keys, HashSet::from([100]));
         assert!(s.late.is_empty());
+    }
+
+    #[test]
+    fn a_layout_ends_at_the_reset_once_the_title_released_all_of_it_and_once() {
+        let ids = |s: &mut State| s.end_released().iter().map(|e| e.0).collect::<Vec<_>>();
+        let mut s = State::default();
+        s.layouts.push(layout(1, 1));
+        s.add_member(0, member_of(10, 1), true);
+        assert!(ids(&mut s).is_empty(), "the title holds an object of it");
+        // Another object took its place, and it was not released.
+        s.add_member(0, Member { layout: None, ..member_of(11, 1) }, true);
+        assert!(ids(&mut s).is_empty() && s.unreleased(&[1]) == 1);
+        assert_eq!(s.remove_member(10, 0), Some(1));
+        s.layouts.push(layout(2, 1));
+        s.add_member(PAGE, member_of(12, 2), true);
+        s.release_views(1, vec![100], 7);
+        s.release_views(2, vec![200], 7);
+        s.reset.enqueue([300], 7);
+        s.reset.enqueue_loose([400], 1, 9);
+        assert_eq!(ids(&mut s), [1], "the other is still in use");
+        assert!(ids(&mut s).is_empty(), "once");
+        assert_eq!(s.layouts.iter().map(|l| l.ended).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(s.views_now(), HashSet::from([100, 300, 400]), "all that wait but the views of the one in use");
+        assert!(s.views_now().is_empty() && s.reset.after == 0, "no try is due for them any more");
     }
 
     /// On the card: a reserved buffer over three heaps, its bytes written through it and read from each heap where

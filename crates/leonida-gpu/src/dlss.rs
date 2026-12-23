@@ -407,6 +407,12 @@ pub(crate) fn reset_again() -> bool {
     true
 }
 
+/// The share of the output's sides the title renders at with `choice`; none
+/// where its own upscaler answers, which picks its own.
+fn scale_of(choice: u64) -> Option<f32> {
+    (upscaler_of(choice) != OWN).then(|| f32::from_bits(choice as u32))
+}
+
 /// The upscaler that answers as the title was last told, or as asked
 /// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
 /// or [`FSR`].
@@ -427,7 +433,6 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
-    crate::roomfirst::reset_begins();
     let mut asked = asked_for();
     // A reset of the title's own while it runs keeps what was taken where a
     // change waits for the next start ([`reset_later`]).
@@ -437,6 +442,9 @@ pub fn resetting() {
     {
         asked = was;
     }
+    // (Of an unknown size, as if it grew.)
+    let sides = scale_of(TAKEN.load(Relaxed)).zip(scale_of(asked));
+    crate::roomfirst::reset_begins(sides.is_none_or(|(from, to)| to > from));
     tell_mip_bias(asked);
     let was = TAKEN.swap(asked, Relaxed);
     if upscaler_of(asked) != DLSS {

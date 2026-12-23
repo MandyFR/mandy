@@ -2512,6 +2512,25 @@ pub(crate) fn sweep() {
     });
 }
 
+/// [`sweep`]'s look at the whole tables now, and what it finds given back here,
+/// not on another thread: at the title's frame reset, with the card idle, before
+/// the next size's surfaces are made (`crate::roomfirst`). How many views; those a
+/// live list may still name wait for it as ever.
+pub(crate) fn sweep_now() -> usize {
+    if !crate::perf_flags::resize_let_go() {
+        return 0;
+    }
+    let now = crate::frame::current() + 1;
+    let mut retired: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+        sweep_table_incremental(table, ranged, let_go, &AtomicUsize::new(0), 1, now, &mut retired);
+    }
+    let views = retired.len();
+    let ready = ORDER.lock().unwrap_or_else(|e| e.into_inner()).retire_batch(retired);
+    drop(ready);
+    views
+}
+
 /// Threads that make views of per-frame memory no more: their sets end.
 /// With `exited` (`LEONIDA_STAGE_EXITED_THREADS`) a thread that ended also
 /// leaves the registry, and the slots it took and never used go to
