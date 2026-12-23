@@ -226,6 +226,107 @@ fn street_car_harm(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, pla
     }
 }
 
+/// What one of the host's cars here can be that the host's own is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Otherwise {
+    Wreck,
+    /// On its side, its nose or its roof.
+    Lies,
+}
+
+/// Those that are: the title's number, which of the two, since when, and when that was looked at last.
+static OTHERWISE: Mutex<Vec<(u32, Otherwise, u64, u64)>> = Mutex::new(Vec::new());
+const OTHERWISE_KEPT_MS: u64 = 2_500;
+
+/// For how long car `number` has been that, by what it `is` now.
+fn otherwise_for(number: u32, what: Otherwise, is: bool, now_ms: u64) -> u64 {
+    let mut all = OTHERWISE.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|o| now_ms.saturating_sub(o.3) < OTHERWISE_KEPT_MS && (is || (o.0, o.1) != (number, what)));
+    if !is {
+        return 0;
+    }
+    if let Some(one) = all.iter_mut().find(|o| (o.0, o.1) == (number, what)) {
+        one.3 = now_ms;
+        return now_ms.saturating_sub(one.2);
+    }
+    all.push((number, what, now_ms, now_ms));
+    0
+}
+
+/// A wreck here that is none at the host's is made again after this: if this player did it, the host's blows up by then too.
+const WRECK_WAITS_MS: u64 = 2_000;
+/// No farther from the player than this, and no more than one in so long: a street that wrecks them all is not made anew all
+/// the time.
+const REMADE_WITHIN_M: f32 = 120.0;
+const REMADE_EVERY_MS: u64 = 500;
+
+/// Whether one of the host's cars blew up here alone. Its health can be given back, but it stays black, and drove on so.
+fn street_car_is_lost(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> bool {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    if !harm_has_a_doer()
+        || !near(slot.target_pos, player, REMADE_WITHIN_M)
+        || slot.is_mission
+        || slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0
+        || rvas.fn_get_veh_damage_comp == 0
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, slot.ent_ptr)
+    {
+        return false;
+    }
+    let number = entity_number(rvas, slot.ent_ptr);
+    // SAFETY: the title's own look-up, by the number of a vehicle, as in `set_engine_health`.
+    let part_of: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_damage_comp) as usize) };
+    let part = if number == 0 { 0 } else { part_of(number) };
+    let is = part > 0x10000 && trainer::safe_read::<u8>((part + 0x10) as usize).is_some_and(|marks| marks & 4 != 0);
+    let lost = otherwise_for(number, Otherwise::Wreck, is, now_ms) >= WRECK_WAITS_MS
+        && now_ms.saturating_sub(LAST_MS.load(Ordering::Relaxed)) >= REMADE_EVERY_MS;
+    if lost {
+        LAST_MS.store(now_ms, Ordering::Relaxed);
+        note_undone();
+    }
+    lost
+}
+
+/// One that is driven faster than this at the host's stands on its wheels there, in metres a second: how it is turned is
+/// not told.
+const ON_ITS_WHEELS_M_S: f32 = 3.0;
+/// The upward part of a car's own up, below which it lies, and for how long it may.
+const LIES_BELOW: f32 = 0.45;
+const LIES_FOR_MS: u64 = 500;
+
+/// One of the host's cars that drives there and was knocked over here, now at `at`, is put on its wheels: whether it was.
+/// Its place and its way were followed, and it went on so on its roof.
+fn stands_up_again(
+    base: u64,
+    rvas: &RvaTable,
+    slot: &CoopWorldSyncSlot,
+    (at, heading, goes): ([f32; 3], f32, [f32; 3]),
+    now_ms: u64,
+) -> bool {
+    use crate::coop::{WORLD_ENT_FLAG_HAS_DRIVER, WORLD_ENT_FLAG_VEH_WRECKED};
+    let marks = slot.veh_flags & (WORLD_ENT_FLAG_HAS_DRIVER | WORLD_ENT_FLAG_VEH_WRECKED);
+    if !harm_has_a_doer() || marks != WORLD_ENT_FLAG_HAS_DRIVER || near(goes, [0.0; 3], ON_ITS_WHEELS_M_S) {
+        return false;
+    }
+    let Some((_, _, up, _)) = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas) else { return false };
+    let number = entity_number(rvas, slot.ent_ptr);
+    if otherwise_for(number, Otherwise::Lies, up[2] < LIES_BELOW, now_ms) < LIES_FOR_MS
+        || matches!(read_vehicle_type(slot.ent_ptr, rvas), Some(1 | 5 | 6 | 9..=11))
+    {
+        return false;
+    }
+    let (right, ahead, up) = build_basis_from_yaw_pitch_roll(heading, 0.0, 0.0);
+    if !write_entity_matrix_3d_safe(base, rvas, slot.ent_ptr, right, ahead, up, at) {
+        return false;
+    }
+    if !set_entity_vel_and_ang_vel_native(base, rvas, slot.ent_ptr, goes, [0.0; 3]) {
+        set_entity_velocity_native(base, rvas, slot.ent_ptr, goes);
+    }
+    otherwise_for(number, Otherwise::Lies, false, now_ms);
+    note_undone();
+    true
+}
+
 /// One that stood here for less than this, in updates, when the host says it is a wreck may have been one for long.
 const STOOD_HERE: u64 = 30;
 
@@ -440,6 +541,61 @@ mod leonida_deeds_tests {
         let far = t.make(Kind::Vehicle, at(90.0));
         street_car_harm(BASE, &t.table, &mut slot(far, true), HERE, 124, 7_300);
         assert_eq!((fake_title::proofs(far), how_many_are_kept(BASE, &t.table)), (0, 1));
+    }
+
+    /// It blew up here alone: it is made again, once the host had the time to say that its own did too.
+    #[test]
+    fn a_wreck_that_is_none_at_the_hosts_is_made_again() {
+        let t = title();
+        OTHERWISE.lock().unwrap().clear();
+        let car = t.make(Kind::Vehicle, at(20.0));
+        let mut its = slot(car, true);
+        let looks = |its: &CoopWorldSyncSlot, from: u64, to: u64| {
+            (from..to).step_by(200).find(|ms| street_car_is_lost(BASE, &t.table, its, HERE, *ms))
+        };
+        assert_eq!(looks(&its, 1_000, 9_000), None, "it is whole");
+        fake_title::set_wreck(car, true);
+        assert_eq!(looks(&its, 9_000, 20_000), Some(11_000));
+        assert!(!street_car_is_lost(BASE, &t.table, &its, HERE, 11_200), "one at a time");
+        its.target_pos = at(300.0);
+        assert_eq!(looks(&its, 12_000, 19_000), None, "far down the street");
+        its.target_pos = at(20.0);
+        // The host's is one as well, or it is of a mission.
+        its.veh_flags = crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        assert_eq!(looks(&its, 20_000, 30_000), None);
+        (its.veh_flags, its.is_mission) = (0, true);
+        assert_eq!(looks(&its, 30_000, 40_000), None);
+    }
+
+    #[test]
+    fn a_car_knocked_over_here_alone_is_on_its_wheels_after_half_a_second() {
+        let t = title();
+        OTHERWISE.lock().unwrap().clear();
+        let car = t.make(Kind::Vehicle, at(20.0));
+        let mut its = slot(car, true);
+        its.veh_flags = crate::coop::WORLD_ENT_FLAG_HAS_DRIVER;
+        let up = || trainer::read_entity_basis_and_pos(car, &t.table).unwrap().2[2];
+        let looks = |its: &CoopWorldSyncSlot, goes: f32, from: u64, to: u64| {
+            let told = (at(22.0), 30.0, [goes, 0.0, 0.0]);
+            (from..to).step_by(50).find(|ms| stands_up_again(BASE, &t.table, its, told, *ms))
+        };
+        for roll in [180.0, 90.0, -100.0] {
+            fake_title::turn_to(car, 30.0, 0.0, roll);
+            assert_eq!(looks(&its, 9.0, 1_000, 5_000), Some(1_500), "{roll}");
+            assert!(up() > 0.99 && near(fake_title::place(car), at(22.0), 0.01), "{roll}");
+        }
+        fake_title::turn_to(car, 30.0, -90.0, 0.0);
+        assert_eq!(looks(&its, 9.0, 6_000, 8_000), Some(6_500), "on its nose");
+        // A steep street, or a moment on two wheels.
+        fake_title::turn_to(car, 30.0, 35.0, 20.0);
+        assert_eq!(looks(&its, 9.0, 9_000, 12_000), None);
+        fake_title::turn_to(car, 30.0, 0.0, 180.0);
+        assert_eq!(looks(&its, 9.0, 13_000, 13_400), None);
+        // One that stands at the host's, or is a wreck there, may lie there too.
+        assert_eq!(looks(&its, 0.0, 14_000, 16_000), None);
+        its.veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        assert_eq!(looks(&its, 9.0, 17_000, 19_000), None);
+        assert!(up() < -0.99);
     }
 
     #[test]
