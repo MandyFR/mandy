@@ -68,7 +68,7 @@ In an [online session](online.md), **Y** opens the chat over the game (`online_c
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Leonida\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+2. Edit any key or sensitivity value and restart the game. Edited with the game open, the file keeps your lines when F1 changes another one.
 
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LEONIDA_PROMPTS=auto` (the default) key caps are chosen at start when `LEONIDA_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Leonida\bin\launch.ps1`:
