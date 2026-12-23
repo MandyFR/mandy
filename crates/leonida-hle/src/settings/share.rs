@@ -297,6 +297,12 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                         plan.starts.push((i, 0));
                     }
                 }
+                // As was the MFG Unlocker's "0".
+                "mfg_unlocker" if l.value == "0" => {
+                    if let Some(i) = extra::start("mfg_unlocker") {
+                        plan.starts.push((i, 0));
+                    }
+                }
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
                     Some(i) => match STARTS[i].values.iter().position(|v| v.0.eq_ignore_ascii_case(&l.value)) {
@@ -872,14 +878,17 @@ mod tests {
     /// "ngx" was the default an older version wrote whether it was chosen or not.
     #[test]
     fn an_older_files_default_frame_generation_path_is_not_taken_for_a_choice() {
-        let of = |value: &str| {
-            let plan = plan(&parse(&format!("[leonida-settings]\nversion = 1\n[menu]\nfg_backend = {value}\n")).unwrap());
+        let of = |key: &str, value: &str| {
+            let plan = plan(&parse(&format!("[leonida-settings]\nversion = 1\n[menu]\n{key} = {value}\n")).unwrap());
             plan.starts.iter().map(|&(i, v)| STARTS[i].values[v].0).collect::<Vec<_>>()
         };
-        assert_eq!(of("ngx"), ["auto"]);
-        assert_eq!(of("auto"), ["auto"]);
-        assert_eq!(of("own"), ["own"]);
-        assert_eq!(of("streamline"), ["streamline"]);
+        assert_eq!(of("fg_backend", "ngx"), ["auto"]);
+        assert_eq!(of("fg_backend", "auto"), ["auto"]);
+        assert_eq!(of("fg_backend", "own"), ["own"]);
+        assert_eq!(of("fg_backend", "streamline"), ["streamline"]);
+        // The MFG Unlocker's "0" was so too.
+        assert_eq!([of("mfg_unlocker", "0"), of("mfg_unlocker", "auto")], [["auto"], ["auto"]]);
+        assert_eq!(of("mfg_unlocker", "1"), ["1"]);
     }
 
     #[test]

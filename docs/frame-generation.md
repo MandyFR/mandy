@@ -91,7 +91,7 @@ is found (beside leonida.exe in `mfg\`, or the custom DLL chosen in the launcher
 the game does not turn on an unlocker it finds by itself in `mfg\`. The launcher's frame generation questions
 (`fg-tools`, `recommend`) are asked with the same variable.
 
-With nothing set, by card family:
+With nothing set (the menu's Auto), by card family:
 
 | Card | MFG Unlocker found | OptiScaler with `FGInput=dlssg` (or `nukems`) |
 |---|---|---|
