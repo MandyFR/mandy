@@ -235,6 +235,8 @@
         "look.start.fg_backend.about": "Who spaces DLSS’s generated frames. Auto takes the best for your card.",
         "look.start.fg_backend.label": "Spacing of the generated frames",
         "look.start.fixed": "Fixed by the environment or the command line: not changed here.",
+        "look.start.gas_rise_ms.about": "How long a held key takes to reach full gas, in a car or a boat. A tap stays light. Needs driving with the keyboard.",
+        "look.start.gas_rise_ms.label": "Gentle gas on the keyboard",
         "look.start.graphics_preset.about": "More frames a second for a less fine picture: the fastest upscaling and lighter textures. Off brings your own settings back.",
         "look.start.graphics_preset.label": "Performance mode",
         "look.start.haptics_gain.about": "To the right, stronger fine vibrations.",

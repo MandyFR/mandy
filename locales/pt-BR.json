@@ -234,6 +234,8 @@
         "look.start.fg_backend.about": "Quem distribui os quadros do DLSS. Auto escolhe o melhor para a sua placa.",
         "look.start.fg_backend.label": "Espaçamento dos quadros gerados",
         "look.start.fixed": "Definido pelo ambiente ou pela linha de comando: não é alterado aqui.",
+        "look.start.gas_rise_ms.about": "Quanto tempo uma tecla segurada leva para chegar ao máximo, no carro ou no barco. Um toque curto fica leve. Precisa da direção pelo teclado.",
+        "look.start.gas_rise_ms.label": "Acelerador progressivo no teclado",
         "look.start.graphics_preset.about": "Mais quadros por segundo, imagem menos nítida: o upscaling mais rápido e texturas mais leves. Em «Não», suas configurações voltam.",
         "look.start.graphics_preset.label": "Modo desempenho",
         "look.start.haptics_gain.about": "À direita, vibrações finas mais fortes.",

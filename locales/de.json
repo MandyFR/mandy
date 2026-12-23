@@ -238,6 +238,8 @@
         "look.start.fg_backend.about": "Wer die DLSS-Bilder verteilt. Auto nimmt das Beste für deine Karte.",
         "look.start.fg_backend.label": "Abstand der erzeugten Bilder",
         "look.start.fixed": "Durch Umgebung oder Befehlszeile festgelegt: hier nicht geändert.",
+        "look.start.gas_rise_ms.about": "Wie lange eine gehaltene Taste bis Vollgas braucht, im Auto oder Boot. Kurzes Antippen bleibt sanft. Braucht das Fahren mit der Tastatur.",
+        "look.start.gas_rise_ms.label": "Sanftes Gas mit der Tastatur",
         "look.start.graphics_preset.about": "Mehr Bilder pro Sekunde, gröberes Bild: schnellstes Upscaling und leichtere Texturen. Aus bringt deine Einstellungen zurück.",
         "look.start.graphics_preset.label": "Leistungsmodus",
         "look.start.haptics_gain.about": "Nach rechts stärkere feine Vibrationen.",

@@ -235,6 +235,8 @@
         "look.start.fg_backend.about": "DLSS karelerini kimin aralıkladığı. Otomatik, kartın için en iyisini seçer.",
         "look.start.fg_backend.label": "Üretilen karelerin aralığı",
         "look.start.fixed": "Ortam veya komut satırı tarafından sabitlendi: burada değiştirilmez.",
+        "look.start.gas_rise_ms.about": "Basılı tutulan tuşun arabada veya teknede tam gaza ulaşma süresi. Kısa dokunuş hafif kalır. Klavyeyle sürüş gerekir.",
+        "look.start.gas_rise_ms.label": "Klavyede yumuşak gaz",
         "look.start.graphics_preset.about": "Daha çok kare, daha az ince görüntü: en hızlı upscaling ve daha hafif dokular. Kapatınca kendi ayarların geri gelir.",
         "look.start.graphics_preset.label": "Performans modu",
         "look.start.haptics_gain.about": "Sağa doğru daha güçlü titreşim.",

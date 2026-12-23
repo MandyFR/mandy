@@ -101,6 +101,13 @@ static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
+/// The keyboard gas's ramp (`controls.ini` `gas_rise_ms`, default 0, off): the milliseconds a held key takes from 0
+/// to full gas, at the wheel with `keyboard_driving`; and `gas_fall_ms` (default 250, 0 at once) back down.
+static GAS_RISE_MS: AtomicU32 = AtomicU32::new(0);
+static GAS_FALL_MS: AtomicU32 = AtomicU32::new(GAS_FALL_DEFAULT_MS as u32);
+const GAS_FALL_DEFAULT_MS: u16 = 250;
+/// Longest gas ramp `controls.ini` may ask for.
+pub(crate) const GAS_RAMP_MAX_MS: u16 = 5000;
 /// `lmb_melee` / `LEONIDA_LMB_MELEE` (off by default): on foot and unarmed, the
 /// left mouse button also presses X (melee). Needs the weapon read
 /// (`crate::vehicle::is_unarmed`, build 1.0.2.1).
@@ -1245,6 +1252,14 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// The gas ramp's times in `controls.ini`; one that is no number of 0 to [`GAS_RAMP_MAX_MS`] is its default.
+fn gas_times(entries: &HashMap<String, String>) -> (u16, u16) {
+    let time = |key: &str, default: u16| {
+        entries.get(key).and_then(|v| v.trim().parse::<u16>().ok()).filter(|ms| *ms <= GAS_RAMP_MAX_MS).unwrap_or(default)
+    };
+    (time("gas_rise_ms", 0), time("gas_fall_ms", GAS_FALL_DEFAULT_MS))
+}
+
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
@@ -1252,6 +1267,9 @@ fn sync_atomics(s: &LiveStore) {
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    let (rise, fall) = gas_times(&s.entries);
+    GAS_RISE_MS.store(u32::from(rise), Ordering::Relaxed);
+    GAS_FALL_MS.store(u32::from(fall), Ordering::Relaxed);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     let functions = function_keys(&s.entries);
     for (to, vk) in FUNCTION_VKS.iter().zip(functions) {
@@ -1609,6 +1627,22 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// Milliseconds the held keyboard gas takes to reach full throttle (`gas_rise_ms`, 0 = off).
+pub(crate) fn gas_rise_ms() -> u16 {
+    let _ = load_config();
+    GAS_RISE_MS.load(Ordering::Relaxed) as u16
+}
+
+pub(crate) fn set_gas_rise_ms(ms: u16) -> Result<PathBuf, String> {
+    mutate_and_save(|s| keep_gas_rise(s, ms))
+}
+
+fn keep_gas_rise(s: &mut LiveStore, ms: u16) {
+    let val = ms.min(GAS_RAMP_MAX_MS).to_string();
+    s.raw_text = upsert_ini_key(&s.raw_text, "gas_rise_ms", &[], &val);
+    s.entries.insert("gas_rise_ms".to_owned(), val);
+}
+
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.vehicle_auto_center = mode;
@@ -1772,6 +1806,7 @@ pub(crate) struct ControlsImport {
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
+    pub(crate) gas_rise_ms: Option<u16>,
     /// Control key (`CONTROLS`) and its key text (`clean_binding`'s).
     pub(crate) binds: Vec<(&'static str, String)>,
 }
@@ -1787,6 +1822,7 @@ impl ControlsImport {
             self.wheel_invert.is_some(),
             self.vehicle_auto_center.is_some(),
             self.keyboard_driving.is_some(),
+            self.gas_rise_ms.is_some(),
         ]
         .into_iter()
         .filter(|&b| b)
@@ -1843,6 +1879,9 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             let val = if on { "1" } else { "0" };
             s.entries.insert("keyboard_driving".to_owned(), val.to_owned());
             s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
+        }
+        if let Some(ms) = c.gas_rise_ms {
+            keep_gas_rise(s, ms);
         }
         for (key, value) in &c.binds {
             let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
@@ -2320,6 +2359,7 @@ pub(super) fn discard_motion() {
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
+    GAS.lock().unwrap_or_else(|e| e.into_inner()).reset();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
     f.vy = 0.0;
@@ -3727,6 +3767,64 @@ fn apply_driving_overrides(
     *left_y = on(0x10) - if cinematic && ctrl_goes_back(cfg) { 0.0 } else { on(0x11) };
 }
 
+/// Attack and release for the keyboard gas at the wheel. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+#[derive(Default)]
+struct GasRamp {
+    level: f32,
+    last: Option<Instant>,
+}
+
+static GAS: Mutex<GasRamp> = Mutex::new(GasRamp { level: 0.0, last: None });
+/// Whether the right trigger of the last pad made here is the ramp's ([`gas_ramped`]).
+static GAS_RAMPED: AtomicBool = AtomicBool::new(false);
+
+impl GasRamp {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The trigger to send for a keyboard gas `target` (0 or 1). With `rise_ms == 0` the target
+    /// passes through unchanged, as before.
+    fn step(&mut self, now: Instant, target: f32, rise_ms: u16, fall_ms: u16) -> f32 {
+        if rise_ms == 0 {
+            self.reset();
+            return target;
+        }
+        let dt = self.last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1));
+        let target = target.clamp(0.0, 1.0);
+        if target > self.level {
+            self.level = (self.level + dt * 1000.0 / f32::from(rise_ms)).min(target);
+        } else if fall_ms == 0 {
+            self.level = target;
+        } else {
+            self.level = (self.level - dt * 1000.0 / f32::from(fall_ms)).max(target);
+        }
+        self.level
+    }
+
+    /// The gas of the keys held at the wheel: a mouse button bound to it is at once, and does not
+    /// interrupt a held keyboard ramp.
+    fn drive(&mut self, cfg: &Bindings, keys: &[KeyState], mb: u32, now: Instant, rise_ms: u16, fall_ms: u16) -> f32 {
+        let keyboard = key_held(keys, cfg.right_trigger_vk)
+            || cfg.move_up.iter().any(|&vk| !is_mouse_vk(vk) && key_held(keys, vk));
+        let mouse = cfg.move_up.iter().any(|&vk| is_mouse_vk(vk) && bound_vk_held(keys, mb, vk));
+        let pressure = self.step(now, f32::from(u8::from(keyboard)), rise_ms, fall_ms);
+        if mouse { 1.0 } else { pressure }
+    }
+}
+
+/// Whether the ramp drives the gas now: at the wheel in the world, never in cinematic cameras, the
+/// radial wheel, the map or a menu.
+fn routes_gas(driving: bool, cinematic: bool, radial_wheel: bool, map_or_menu: bool) -> bool {
+    driving && !cinematic && !radial_wheel && !map_or_menu
+}
+
+/// Whether the right trigger of the last [`mnk_pad`] eases: a pad pressed further then keeps its own
+/// pressure (`gameinput::with_ramped_gas`), and a tap is not held as a full press (`taps`).
+pub(super) fn gas_ramped() -> bool {
+    GAS_RAMPED.load(Ordering::Relaxed)
+}
+
 /// At the wheel with the phone up, Ctrl bound to B (Classic PC's Back) sends it
 /// again and does not lean: it went nowhere in the phone. Gas, brake and the
 /// handbrake keep their keys, as the car goes on. (Shift leans on: its button
@@ -4022,6 +4120,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    }
+
+    let gas_rise = GAS_RISE_MS.load(Ordering::Relaxed) as u16;
+    let ramped = gas_rise != 0
+        && routes_gas(driving, cinematic, wheel_open, map_open || crate::mousehook::is_title_menu_open());
+    if ramped {
+        let gas_fall = GAS_FALL_MS.load(Ordering::Relaxed) as u16;
+        let mut gas = GAS.lock().unwrap_or_else(|e| e.into_inner());
+        right_trigger = gas.drive(&cfg, keys, mb, Instant::now(), gas_rise, gas_fall);
+    }
+    if GAS_RAMPED.swap(ramped, Ordering::Relaxed) && !ramped {
+        GAS.lock().unwrap_or_else(|e| e.into_inner()).reset();
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -6596,5 +6706,91 @@ pub(crate) mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn gas_ramp_is_off_by_default_and_passes_the_key_through() {
+        assert_eq!(gas_times(&HashMap::new()), (0, 250));
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        assert_eq!(ramp.step(start, 1.0, 0, 250), 1.0);
+        assert_eq!(ramp.step(start + std::time::Duration::from_millis(16), 0.0, 0, 250), 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_settings_parse_and_a_wrong_one_is_the_default() {
+        let times = |text| gas_times(&parse_ini_text(text));
+        assert_eq!(times("gas_rise_ms = 700\ngas_fall_ms = 0\n"), (700, 0));
+        assert_eq!(times("gas_rise_ms = fast\n"), (0, 250));
+        assert_eq!(times("gas_rise_ms = -5\n"), (0, 250));
+        assert_eq!(times("gas_fall_ms = 5001\n"), (0, 250));
+    }
+
+    #[test]
+    fn gas_ramp_rises_over_the_configured_time_and_a_tap_stays_light() {
+        use std::time::Duration;
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        // 10 ms frames, key held: half throttle after half the 800 ms rise, full after all of it.
+        let mut level = 0.0;
+        for frame in 0..=40 {
+            level = ramp.step(at(frame * 10), 1.0, 800, 250);
+        }
+        assert!((level - 0.5).abs() < 0.05, "half way: {level}");
+        for frame in 41..=90 {
+            level = ramp.step(at(frame * 10), 1.0, 800, 250);
+        }
+        assert_eq!(level, 1.0);
+
+        // A 160 ms tap peaks well below full throttle, then falls back to zero.
+        let mut tap = GasRamp::default();
+        let mut peak = 0.0f32;
+        for frame in 0..=16 {
+            peak = peak.max(tap.step(at(frame * 10), 1.0, 800, 250));
+        }
+        assert!(peak > 0.1 && peak < 0.3, "light tap: {peak}");
+        let mut released = peak;
+        for frame in 17..=50 {
+            released = tap.step(at(frame * 10), 0.0, 800, 250);
+        }
+        assert_eq!(released, 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_falls_at_once_when_fall_is_zero_and_limits_hitches() {
+        use std::time::Duration;
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        ramp.step(start, 1.0, 500, 0);
+        // A 2 s stall counts as one 100 ms frame, so it cannot jump to full gas.
+        let level = ramp.step(start + Duration::from_secs(2), 1.0, 500, 0);
+        assert!((level - 0.2).abs() < 0.01, "hitch limited: {level}");
+        assert_eq!(ramp.step(start + Duration::from_millis(2010), 0.0, 500, 0), 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_routes_only_the_wheel_in_the_world() {
+        assert!(routes_gas(true, false, false, false));
+        assert!(!routes_gas(false, false, false, false), "on foot, a passenger or a pilot");
+        assert!(!routes_gas(true, true, false, false), "cinematic camera");
+        assert!(!routes_gas(true, false, true, false), "radial wheel");
+        assert!(!routes_gas(true, false, false, true), "map or menu");
+    }
+
+    #[test]
+    fn keyboard_gas_coasts_without_easing_mouse_bindings() {
+        use std::time::Duration;
+        let entries = parse_ini_text("move_up = W, Mouse4\nmove_down = S\nshoot_key = G\n");
+        let cfg = build_bindings(&entries);
+        assert_eq!(cfg.right_trigger_vk, b'G');
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        let mut drive = |ms, keys: &[KeyState], mb| ramp.drive(&cfg, keys, mb, start + Duration::from_millis(ms), 500, 250);
+        drive(0, &[ks(b'W')], 0);
+        assert!((drive(100, &[ks(b'W')], 0) - 0.2).abs() < 0.001);
+        assert!((drive(200, &[ks(b'G')], 0) - 0.4).abs() < 0.001);
+        assert!((drive(250, &[ks(b'S')], 0) - 0.2).abs() < 0.001);
+        assert_eq!(drive(300, &[], 0), 0.0);
+        assert_eq!(drive(310, &[], MB_X1), 1.0);
+        assert_eq!(drive(320, &[], 0), 0.0);
+        assert_eq!(drive(420, &[ks(b'W')], MB_X1), 1.0);
+        assert!((drive(520, &[ks(b'W')], 0) - 0.4).abs() < 0.001);
     }
 }

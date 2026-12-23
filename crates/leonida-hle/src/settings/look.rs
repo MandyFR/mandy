@@ -160,7 +160,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "first_person_fov", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+gas_rise_ms"]),
             ("look.section.pad", &["+controls", "+prompts"]),
             (
                 "look.section.dualsense",
@@ -864,6 +864,7 @@ pub(super) fn start_is_live(key: &str) -> bool {
     matches!(
         key,
         "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "sensitivity" | "invert_y" | "wheel_invert"
+            | "gas_rise_ms"
     )
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
         || (key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
@@ -1284,7 +1285,7 @@ mod tests {
         "color_two_strip", "color_shadow_tint", "color_light_tint", "color_split", "color_clarity", "color_sharpness",
         "color_grain", "color_vignette", "color_neutral_greys", "*look", "*compare", "*look_reset",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
-        "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",
+        "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+gas_rise_ms", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",
         "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
         "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr",

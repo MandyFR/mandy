@@ -238,6 +238,8 @@
         "look.start.fg_backend.about": "由谁安排 DLSS 生成帧的间隔。自动：为显卡选最佳方式。",
         "look.start.fg_backend.label": "生成帧的间隔",
         "look.start.fixed": "已由环境变量或命令行固定：此处不更改。",
+        "look.start.gas_rise_ms.about": "驾车或开船时，按住按键到全油门所需的时间。轻点则油门较轻。需要启用键盘驾驶。",
+        "look.start.gas_rise_ms.label": "键盘油门渐进",
         "look.start.graphics_preset.about": "以较低画质换取更高帧率：最快的超分辨率和更轻的纹理。关闭后恢复你的设置。",
         "look.start.graphics_preset.label": "性能模式",
         "look.start.haptics_gain.about": "向右震动更强。",

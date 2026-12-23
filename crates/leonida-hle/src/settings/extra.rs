@@ -65,6 +65,19 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LEONIDA_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LEONIDA_WHEEL_SCROLL_INVERT") },
     Start {
+        key: "gas_rise_ms",
+        store: Store::Controls,
+        values: &[
+            ("0", "menu.choice.off"),
+            ("300", "0.3 s"),
+            ("500", "0.5 s"),
+            ("700", "0.7 s"),
+            ("1000", "1 s"),
+            ("1500", "1.5 s"),
+        ],
+        first: None,
+    },
+    Start {
         key: "controls",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
@@ -198,6 +211,7 @@ fn controls_value(key: &str) -> Option<String> {
         "invert_y" => flag(mouse::look_invert_y()),
         "wheel_invert" => flag(mouse::wheel_invert()),
         "vehicle_auto_center" => mouse::vehicle_auto_center_mode().ini_value().to_owned(),
+        "gas_rise_ms" => mouse::gas_rise_ms().to_string(),
         _ => return None,
     })
 }
@@ -208,6 +222,7 @@ fn set_controls_value(key: &str, to: &str) -> Result<(), String> {
         "sensitivity" => mouse::set_sensitivity(to.parse().map_err(|_| format!("sensitivity {to}"))?),
         "invert_y" => mouse::set_invert_y(to == "1"),
         "wheel_invert" => mouse::set_wheel_invert(to == "1"),
+        "gas_rise_ms" => mouse::set_gas_rise_ms(to.parse().map_err(|_| format!("gas_rise_ms {to}"))?),
         "vehicle_auto_center" => {
             mouse::set_vehicle_auto_center_mode(mouse::AutoCenterMode::parse(to).unwrap_or_default())
         }
@@ -223,7 +238,9 @@ fn index_of(values: &[(&str, &str)], kept: &str) -> usize {
     }
     let Ok(kept) = kept.parse::<f32>() else { return 0 };
     let far = |v: &str| v.parse::<f32>().map_or(f32::MAX, |v| (v - kept).abs());
-    (0..values.len()).min_by(|&a, &b| far(values[a].0).total_cmp(&far(values[b].0))).unwrap_or(0)
+    // (A value other than 0 is not "off", however small.)
+    let off = kept != 0.0 && values.first().is_some_and(|v| v.1 == "menu.choice.off");
+    (usize::from(off)..values.len()).min_by(|&a, &b| far(values[a].0).total_cmp(&far(values[b].0))).unwrap_or(0)
 }
 
 /// The start options in MB: `leonida run` takes any number of them, not only those listed.

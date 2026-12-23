@@ -238,6 +238,8 @@
         "look.start.fg_backend.about": "Qui espace les images générées par DLSS. Auto prend le mieux pour ta carte.",
         "look.start.fg_backend.label": "Espacement des images générées",
         "look.start.fixed": "Fixé par l’environnement ou la ligne de commande : non modifié ici.",
+        "look.start.gas_rise_ms.about": "Le temps que met une touche tenue pour aller à fond, en voiture ou en bateau. Un petit appui reste léger. Demande la conduite au clavier.",
+        "look.start.gas_rise_ms.label": "Accélérateur progressif au clavier",
         "look.start.graphics_preset.about": "Plus d’images par seconde, une image moins fine : l’upscaling le plus rapide et des textures allégées. À « Non », tes réglages reviennent.",
         "look.start.graphics_preset.label": "Mode performance",
         "look.start.haptics_gain.about": "Vers la droite, des vibrations fines plus fortes.",

@@ -496,6 +496,25 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+/// `made` ([`with_keys`]) while the keyboard's gas eases (`mouse::gas_ramped`): the trigger is the one
+/// pressed further, the pad's own or the key's.
+fn with_ramped_gas(mut made: PadState, pad: &PadState, ramped: bool) -> PadState {
+    if ramped {
+        made.right_trigger = made.right_trigger.max(pad.right_trigger);
+    }
+    made
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_ramped_gas_shares_its_pressure_with_the_pad() {
+    let pad = PadState { left_trigger: 0.8, right_trigger: 0.9, ..Default::default() };
+    let keys = PadState { left_trigger: 0.2, right_trigger: 0.3, ..Default::default() };
+    let made = |ramped| with_ramped_gas(with_keys(pad, &keys), &pad, ramped);
+    assert_eq!((made(false).left_trigger, made(false).right_trigger), (0.2, 0.3));
+    assert_eq!((made(true).left_trigger, made(true).right_trigger), (0.2, 0.9));
+}
+
 /// The performance panel's key, F3 (`leonida_gpu::overlay::perf`): each
 /// press shows the next size or hides the panel.
 /// The title is not given the key.
@@ -1319,6 +1338,7 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
+        let ramped = mapped && mouse::gas_ramped();
         // A pad connecting beside the stand-in goes on its device: the
         // gamepad the title took stays connected.
         let own = std::array::from_fn(|slot| self.slots[slot].connected);
@@ -1332,8 +1352,12 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_look(with_keys(p, &keys), scripted_look(blocked)));
+            let mut keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            if ramped {
+                // A tap kept for the next reading is kept as a full press: not of a gas that eases.
+                keys.right_trigger = typed.right_trigger;
+            }
+            let pad = pad.map(|p| with_look(with_ramped_gas(with_keys(p, &keys), &p, ramped), scripted_look(blocked)));
             if let Some(p) = &pad {
                 for (held, now) in axes.iter_mut().zip([p.left_x, p.left_y, p.left_trigger, p.right_trigger]) {
                     if now.abs() > held.abs() {

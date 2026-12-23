@@ -235,6 +235,8 @@
         "look.start.fg_backend.about": "Chi distribuisce i fotogrammi di DLSS. Auto sceglie il meglio per la tua scheda.",
         "look.start.fg_backend.label": "Spaziatura dei fotogrammi generati",
         "look.start.fixed": "Fissato dall'ambiente o dalla riga di comando: non modificabile qui.",
+        "look.start.gas_rise_ms.about": "Quanto impiega un tasto tenuto premuto ad arrivare a fondo, in auto o in barca. Un tocco breve resta leggero. Serve la guida da tastiera.",
+        "look.start.gas_rise_ms.label": "Acceleratore graduale da tastiera",
         "look.start.graphics_preset.about": "Più fotogrammi al secondo, immagine meno fine: l’upscaling più veloce e texture più leggere. Su «No» tornano le tue impostazioni.",
         "look.start.graphics_preset.label": "Modalità prestazioni",
         "look.start.haptics_gain.about": "A destra, vibrazioni fini più forti.",

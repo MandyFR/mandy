@@ -237,6 +237,8 @@
         "look.start.fg_backend.about": "由誰安排 DLSS 生成影格的間隔。自動：為顯示卡選最佳方式。",
         "look.start.fg_backend.label": "生成影格的間隔",
         "look.start.fixed": "已由環境變數或命令列固定：此處不變更。",
+        "look.start.gas_rise_ms.about": "開車或開船時，按住按鍵到全油門所需的時間。輕點則油門較輕。需要啟用鍵盤駕駛。",
+        "look.start.gas_rise_ms.label": "鍵盤油門漸進",
         "look.start.graphics_preset.about": "以較低畫質換取更高幀率：最快的超解析度和更輕的紋理。關閉後恢復你的設定。",
         "look.start.graphics_preset.label": "效能模式",
         "look.start.haptics_gain.about": "向右震動更強。",

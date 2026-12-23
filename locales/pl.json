@@ -234,6 +234,8 @@
         "look.start.fg_backend.about": "Kto rozkłada klatki DLSS. Auto wybiera najlepsze dla karty.",
         "look.start.fg_backend.label": "Odstępy generowanych klatek",
         "look.start.fixed": "Ustawione przez środowisko lub wiersz poleceń: nie można tego zmienić tutaj.",
+        "look.start.gas_rise_ms.about": "Ile czasu trzymany klawisz potrzebuje do pełnego gazu, w aucie lub łodzi. Krótkie naciśnięcie daje lekki gaz. Wymaga jazdy z klawiatury.",
+        "look.start.gas_rise_ms.label": "Płynny gaz z klawiatury",
         "look.start.graphics_preset.about": "Więcej klatek, mniej dokładny obraz: najszybszy upscaling i lżejsze tekstury. Wyłączenie przywraca twoje ustawienia.",
         "look.start.graphics_preset.label": "Tryb wydajności",
         "look.start.haptics_gain.about": "W prawo mocniejsze wibracje.",
