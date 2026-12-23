@@ -20,7 +20,7 @@
 //!
 //! The idea and what the title's textures hold are from a GPL-3.0 port (see docs/credits.md).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -28,7 +28,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
 use super::decode::{self, Decoded};
-use super::hit::{self, State, Step};
+use super::hit;
+use super::pool::{Kind, Pool, Slot, if_never_sent};
 use crate::host::HostList;
 use crate::object::This;
 
@@ -135,19 +136,46 @@ unsafe impl Send for Kept {}
 // SAFETY: as above.
 unsafe impl Sync for Kept {}
 
-static RING: Mutex<State<Kept>> = Mutex::new(State::new());
-/// Whether the ring holds textures: [`idle`] looks no further than this.
-static HOLDING: AtomicBool = AtomicBool::new(false);
-/// The last frame a pass was seen in.
-static LAST: AtomicU64 = AtomicU64::new(0);
+/// The copies, and the last frame that has one.
+struct Copies<T> {
+    pool: Pool<T>,
+    newest: Option<(u64, Arc<Slot<T>>)>,
+    /// The last frame a pass was seen in.
+    seen: u64,
+}
 
-fn ring() -> std::sync::MutexGuard<'static, State<Kept>> {
-    RING.lock().unwrap_or_else(|e| e.into_inner())
+impl<T> Copies<T> {
+    const fn new() -> Self {
+        Copies { pool: Pool::new(), newest: None, seen: 0 }
+    }
+
+    /// A pass of `frame` is recorded, whose water is no other's from here: whether it is the
+    /// frame's first. No copy stands after this until [`Self::newest`] is set again.
+    fn first_of(&mut self, frame: u64) -> bool {
+        self.newest = None;
+        std::mem::replace(&mut self.seen, frame) != frame
+    }
+
+    /// The copy of `frame`, and of no other.
+    fn of(&self, frame: u64) -> Option<&Arc<Slot<T>>> {
+        self.newest.as_ref().filter(|(at, _)| *at == frame).map(|(_, slot)| slot)
+    }
+}
+
+static COPIES: Mutex<Copies<Kept>> = Mutex::new(Copies::new());
+/// Whether there are textures: [`idle`] looks no further than this.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+fn copies() -> std::sync::MutexGuard<'static, Copies<Kept>> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Lets the textures go; a list that names them holds its own share.
 fn release() {
-    let old = ring().clear();
+    let old = {
+        let mut copies = copies();
+        (copies.newest.take(), copies.pool.clear())
+    };
     drop(old);
     HOLDING.store(false, Relaxed);
 }
@@ -223,24 +251,25 @@ pub(crate) fn keep(list: &HostList, bound: Option<[usize; 2]>) {
     if found.as_ref().is_ok_and(|found| found.size != render) {
         return left_out("it is not of the scene's size");
     }
-    let done = if LAST.swap(frame, Relaxed) == frame {
-        Err("two views had water in one frame")
+    // Held to the end: a pass's water is recorded whole before another's is looked at.
+    let mut copies = copies();
+    let done = if copies.first_of(frame) {
+        found.and_then(|found| copy(list, &mut copies, &found, frame))
     } else {
-        found.and_then(|found| copy(list, &found, frame))
+        Err("two views had water in one frame")
     };
+    drop(copies);
     if let Err(why) = done {
-        ring().invalidate(frame);
         left_out(why);
     }
 }
 
 /// What a pass reads: the host copies of the surface and the depth with the layouts the list has
-/// them in, their size and the depth's format.
+/// them in, and their size.
 struct Found {
     surface: (Arc<crate::resource::HostTexture>, u32),
     depth: (Arc<crate::resource::HostTexture>, u32),
     size: [u32; 2],
-    depth_format: i32,
 }
 
 fn look(list: &HostList, bound: [usize; 2]) -> Result<Found, &'static str> {
@@ -257,34 +286,24 @@ fn look(list: &HostList, bound: [usize; 2]) -> Result<Found, &'static str> {
     // SAFETY: descriptions of live textures.
     let descs = unsafe { [surface.0.texture.GetDesc(), depth.0.texture.GetDesc()] };
     let size = readable(&descs[0], &descs[1]).ok_or("its textures are not of the formats looked for")?;
-    Ok(Found { surface, depth, size, depth_format: descs[1].Format.0 })
+    Ok(Found { surface, depth, size })
 }
 
-fn copy(list: &HostList, found: &Found, frame: u64) -> Result<(), &'static str> {
-    let Found { surface, depth, size, .. } = found;
+fn copy(list: &HostList, copies: &mut Copies<Kept>, found: &Found, frame: u64) -> Result<(), &'static str> {
+    let Found { surface, depth, size } = found;
     let size = *size;
     let host = crate::host::host().ok_or("no host device")?;
-    let step = ring().begin(size, frame);
-    let taken = match step {
-        Step::Taken(taken) => taken,
-        Step::Busy => return Err("no texture of ours is free for it"),
-        Step::Alloc { generation } => {
-            // Made outside the lock.
-            let made: Option<Vec<Arc<Kept>>> = (0..hit::RING)
-                .map(|_| {
-                    let surface = texture(&host.device, size, SURFACE_FORMAT)?;
-                    Some(Arc::new(Kept { surface, depth: texture(&host.device, size, DEPTH_FORMAT)? }))
-                })
-                .collect();
-            let made = made.ok_or("no texture to keep it in")?;
-            let (taken, old) = ring().install(size, frame, generation, made);
-            drop(old);
+    let bytes = u64::from(size[0]) * u64::from(size[1]) * 8;
+    let kept = copies
+        .pool
+        .take(Kind { size, format: SURFACE_FORMAT }, bytes, || {
             HOLDING.store(true, Relaxed);
-            taken.ok_or("no texture of ours is free for it")?
-        }
-    };
-    list.hold(Box::new(taken.slot.clone()));
-    for (ours, (theirs, layout)) in [(&taken.slot.surface, surface), (&taken.slot.depth, depth)] {
+            let surface = texture(&host.device, size, SURFACE_FORMAT)?;
+            Some(Kept { surface, depth: texture(&host.device, size, DEPTH_FORMAT)? })
+        })
+        .ok_or("no texture of ours is free for it")?;
+    list.hold(Box::new(kept.clone()));
+    for (ours, (theirs, layout)) in [(&kept.of.surface, surface), (&kept.of.depth, depth)] {
         list.hold(Box::new(theirs.clone()));
         let [there, back] =
             crate::barriers::around(&theirs.texture, crate::barriers::WHOLE, *layout, crate::barriers::ACCESS_COPY_SOURCE);
@@ -299,7 +318,13 @@ fn copy(list: &HostList, found: &Found, frame: u64) -> Result<(), &'static str> 
             list.list.ResourceBarrier(&[crate::host::transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
         }
     }
-    ring().publish(&taken, frame, found.depth_format);
+    // A list given up before it is sent leaves an older frame's water in the copy.
+    let of = Arc::downgrade(&kept);
+    if_never_sent(list, move || {
+        let mut copies = self::copies();
+        copies.newest.take_if(|(at, slot)| *at == frame && std::sync::Weak::ptr_eq(&of, &Arc::downgrade(slot)));
+    });
+    copies.newest = Some((frame, kept));
     Ok(())
 }
 
@@ -346,8 +371,8 @@ pub(crate) fn overlay(
         return;
     }
     // (Its reason is said where it was looked for.)
-    let Some((water, size, _)) = ring().newest_for_frame(hit::current_frame()) else { return };
-    if let Err(why) = record(list, guides, &water, size, depth, inverted, camera) {
+    let Some(water) = copies().of(hit::current_frame()).cloned() else { return };
+    if let Err(why) = record(list, guides, &water, depth, inverted, camera) {
         left_out(why);
     }
 }
@@ -355,8 +380,7 @@ pub(crate) fn overlay(
 fn record(
     list: &HostList,
     guides: &Decoded,
-    water: &Arc<Kept>,
-    size: [u32; 2],
+    water: &Arc<Slot<Kept>>,
     depth: Option<&ID3D12Resource>,
     inverted: bool,
     camera: &[[[f32; 4]; 4]; 2],
@@ -364,6 +388,7 @@ fn record(
     if !inverted {
         return Err("the scene's depth is not inverted");
     }
+    let size = water.kind.size;
     if guides.size() != size {
         return Err("it is not of the scene's size");
     }
@@ -378,7 +403,7 @@ fn record(
     let heap = decode::take_heap(device, &HEAPS, &NEXT_HEAP, VIEWS)?;
     let words = decode::constants(size, camera);
     let distance = guides.hit.as_ref().map(|used| &used.distance.texture);
-    let inputs = [(&water.surface, SURFACE_FORMAT), (&water.depth, DEPTH_FORMAT), (depth, view)];
+    let inputs = [(&water.of.surface, SURFACE_FORMAT), (&water.of.depth, DEPTH_FORMAT), (depth, view)];
     let outputs = [Some(&guides.albedo), Some(&guides.normal_roughness), Some(&guides.specular), distance];
     write_views(device, &heap, inputs, outputs);
     let writes: Vec<&ID3D12Resource> = outputs.into_iter().flatten().collect();
@@ -441,6 +466,31 @@ mod tests {
             assert!(!armed());
         }
         assert!(!HOLDING.load(Relaxed));
+    }
+
+    #[test]
+    fn a_frame_has_the_water_of_its_only_pass_and_of_no_other_frame() {
+        let kind = Kind { size: [1712, 960], format: SURFACE_FORMAT };
+        let mut copies = Copies::<u32>::new();
+        let mut keep = |copies: &mut Copies<u32>, frame, of| {
+            let first = copies.first_of(frame);
+            if first {
+                copies.newest = Some((frame, copies.pool.take(kind, 0, || Some(of)).unwrap()));
+            }
+            first
+        };
+        assert!(keep(&mut copies, 7, 1));
+        assert_eq!(copies.of(7).map(|s| s.of), Some(1));
+        assert!(copies.of(6).is_none() && copies.of(8).is_none(), "of no other frame");
+        // Which of two passes is the player's view is not known: none of them, nor a third.
+        for _ in 0..2 {
+            assert!(!keep(&mut copies, 7, 2));
+            assert!(copies.of(7).is_none());
+        }
+        // The next frame's takes the texture of the one before, which no list names.
+        assert!(keep(&mut copies, 8, 3));
+        assert_eq!(copies.of(8).map(|s| s.of), Some(1), "the same texture");
+        assert!(copies.of(7).is_none());
     }
 
     #[test]

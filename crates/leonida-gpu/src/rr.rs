@@ -27,6 +27,7 @@
 mod decode;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+mod pool;
 pub(crate) mod water;
 
 use std::sync::Mutex;
