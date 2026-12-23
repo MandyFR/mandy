@@ -144,11 +144,17 @@ pub enum ControllerOption {
     RemapFlyRight,
     RemapFlyOptions,
     RemapFlyTouchpad,
+    /// The pad button each back button of a DualSense Edge presses beside its
+    /// own (`super::edge`): 1 to 16 in the menu's order, nothing unless chosen.
+    LeftPaddle,
+    RightPaddle,
+    LeftFn,
+    RightFn,
 }
 
 impl ControllerOption {
     /// How many there are: each has its number, from 0.
-    pub const COUNT: usize = ControllerOption::RemapFlyTouchpad as usize + 1;
+    pub const COUNT: usize = ControllerOption::RightFn as usize + 1;
 }
 
 /// No choice made: the default.

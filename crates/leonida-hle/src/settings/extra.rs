@@ -56,7 +56,7 @@ const COLOUR: &[(&str, &str)] = &[
     ("6", "look.lightbar.purple"),
     ("7", "look.lightbar.white"),
 ];
-/// The button a swipe holds: none, then the pad's in `gameinput::touchpad`'s order.
+/// The button a swipe holds, or a back button of a DualSense Edge presses: none, then the pad's in `gameinput::touchpad`'s order.
 const HELD: &[(&str, &str)] = &[
     ("0", "look.pad.none"),
     ("1", "look.pad.cross"),
@@ -843,6 +843,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "pad_fly_right", store: Store::Menu, values: PRESSES[13], first: None },
     Start { key: "pad_fly_options", store: Store::Menu, values: PRESSES[14], first: None },
     Start { key: "pad_fly_touchpad", store: Store::Menu, values: PRESSES[15], first: None },
+    Start { key: "ds_edge_left_paddle", store: Store::Menu, values: HELD, first: None },
+    Start { key: "ds_edge_right_paddle", store: Store::Menu, values: HELD, first: None },
+    Start { key: "ds_edge_left_fn", store: Store::Menu, values: HELD, first: None },
+    Start { key: "ds_edge_right_fn", store: Store::Menu, values: HELD, first: None },
 ];
 
 /// The name of the pad's button a row gives another press; none for the other rows.
@@ -918,6 +922,10 @@ pub(super) fn pad_option(key: &str) -> Option<ControllerOption> {
         "pad_fly_right" => RemapFlyRight,
         "pad_fly_options" => RemapFlyOptions,
         "pad_fly_touchpad" => RemapFlyTouchpad,
+        "ds_edge_left_paddle" => LeftPaddle,
+        "ds_edge_right_paddle" => RightPaddle,
+        "ds_edge_left_fn" => LeftFn,
+        "ds_edge_right_fn" => RightFn,
         "ds_connection" => Connection,
         "ds_vibration" => VibrationStrength,
         "ds_haptics_boost" => HapticsBoost,

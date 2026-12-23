@@ -34,6 +34,8 @@ mod awake;
 pub mod mouse;
 mod drop_pause;
 #[cfg(any(windows, test))]
+mod edge;
+#[cfg(any(windows, test))]
 pub(crate) mod endpoint;
 mod engine_haptics;
 mod feedback;

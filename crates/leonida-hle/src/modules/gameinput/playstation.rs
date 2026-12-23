@@ -2490,6 +2490,7 @@ mod host {
             let link = Connection {
                 pad,
                 dongle: product == DONGLE,
+                edge: super::super::edge::is(product),
                 bluetooth,
                 took_over: false,
             };
@@ -2612,6 +2613,8 @@ mod host {
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
         /// A DualSense Edge, with its back buttons.
+        /// Whether it has back buttons.
+        edge: bool,
         bluetooth: bool,
         /// The same pad was read over its other connection until now, whose
         /// reader leaves what it told the pad to this one.
@@ -2626,6 +2629,7 @@ mod host {
         let Connection {
             pad: kind,
             dongle,
+            edge,
             bluetooth,
             took_over,
         } = link;
@@ -2831,6 +2835,9 @@ mod host {
                 Some(None)
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
+                    if edge {
+                        super::super::edge::add(&mut state, report, bluetooth);
+                    }
                     let gestures = touchpad_mode != super::super::touchpad::TouchpadMode::Off;
                     let packets = if gestures {
                         super::super::touchpad::parse_report(kind, report, bluetooth)

@@ -122,6 +122,8 @@ Enhanced `leonida.exe` includes **native HID support** over **both USB and Bluet
 
 **`F1 → Keys`** has a row for each button of the pad, Xbox or PlayStation, in four sets: on foot, at the wheel, in a boat and in the air. Each says what the game gets instead while you play. The last three follow the on-foot one until a button of theirs is changed. The game's menus, its map and F1 keep the buttons as they are, and the icons on the screen keep naming the game's own buttons.
 
+The two paddles and the two Fn buttons of a **DualSense Edge** have a row each below them: the button each also presses, nothing until one is chosen. (Not tried on a real Edge; and not with `SDL3.dll`.)
+
 ---
 
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
