@@ -6,8 +6,10 @@
 // read all of it, the way the streets are read for a guest. Nothing is changed.
 
 const CENSUS_EVERY_MS: u64 = 30_000;
-/// How many are nearer than each of these, in metres.
-const CENSUS_WITHIN_M: [f32; 6] = [50.0, 100.0, 150.0, 250.0, 400.0, 800.0];
+/// Where one ring around the player ends and the next begins, in metres; the last has no end.
+const CENSUS_RINGS_M: [f32; 5] = [50.0, 100.0, 150.0, 300.0, 600.0];
+/// Within this much of where the camera looks (its cosine: 45 degrees to each side), something counts as in view.
+const CENSUS_IN_VIEW: f32 = 0.707;
 
 /// Those of one sort, by how far they are.
 #[derive(Debug, Default)]
@@ -22,14 +24,20 @@ impl Sort {
     }
 
     fn says(&self) -> String {
-        let within = CENSUS_WITHIN_M.map(|m| self.away_m.iter().filter(|away| **away <= m).count().to_string());
+        let mut rings = [0; CENSUS_RINGS_M.len() + 1];
+        for away in &self.away_m {
+            rings[CENSUS_RINGS_M.iter().position(|end| away <= end).unwrap_or(CENSUS_RINGS_M.len())] += 1;
+        }
         let most = self.away_m.iter().copied().fold(0.0, f32::max);
-        format!("{} {} ({}; {most:.0} m at most)", self.away_m.len(), self.name, within.join("/"))
+        format!("{} {} ({}; {most:.0} m at most)", self.away_m.len(), self.name, rings.map(|n: usize| n.to_string()).join("/"))
     }
 }
 
 /// How many a pool of the title has, and how many it can have.
 fn census_room(base: u64, rvas: &RvaTable, pool_rva: u64) -> (u32, u32) {
+    if pool_rva == 0 {
+        return (0, 0);
+    }
     let pool = trainer::safe_read::<u64>((base + pool_rva) as usize).filter(|pool| *pool > 0x10000);
     let word = |off: u64| pool.and_then(|pool| trainer::safe_read::<u32>((pool + off) as usize)).unwrap_or(0);
     (word(rvas.pool_active_count), word(rvas.pool_max_count))
@@ -39,6 +47,15 @@ fn census_room(base: u64, rvas: &RvaTable, pool_rva: u64) -> (u32, u32) {
 fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
     let all = |pool: u64| trainer::find_nearby_entities_in_pool(base, rvas, pool, me, 100_000.0, &[], usize::MAX);
     let moves = |entity: u64, mps: f32| read_entity_velocity_direct(base, rvas, entity).is_some_and(|v| dist3m(v, [0.0; 3]) > mps);
+    let camera = trainer::read_camera_mat34(base, rvas).map(|(_, ahead, _, eye)| (eye, ahead));
+    let in_view = |entity: u64| {
+        let Some(((eye, ahead), (_, _, _, at))) = camera.zip(trainer::read_entity_basis_and_pos(entity, rvas)) else {
+            return false;
+        };
+        let way: [f32; 3] = std::array::from_fn(|i| at[i] - eye[i]);
+        (0..3).map(|i| way[i] * ahead[i]).sum::<f32>() >= CENSUS_IN_VIEW * dist3m(way, [0.0; 3])
+    };
+    let [mut seen_cars, mut seen_people] = ["vehicles where the camera looks", "people where it looks"].map(Sort::new);
     let began = Instant::now();
     let [mut driven, mut parked, mut flying, mut boats, mut rails, mut missions] =
         ["cars and bikes driven or moving", "parked", "aircraft", "boats", "on rails", "of a mission"].map(Sort::new);
@@ -63,12 +80,18 @@ fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
             _ => &mut parked,
         };
         sort.away_m.push(away);
+        if in_view(veh) {
+            seen_cars.away_m.push(away);
+        }
     }
     let cars_read = began.elapsed();
     let began = Instant::now();
     let [mut walk, mut stand, mut ride, mut dead, mut animals] =
         ["people who walk", "who stand or sit", "in vehicles", "dead", "animals"].map(Sort::new);
     for (away, ped) in all(rvas.ped_pool) {
+        if in_view(ped) && read_ped_vehicle_ptr(base, rvas, ped).is_none() {
+            seen_people.away_m.push(away);
+        }
         let animal = || {
             crate::names::lookup_ped(read_entity_model_hash64(ped))
                 .is_some_and(|e| crate::names::classify_ped_entry(&e, false) == crate::names::PedSkinGroup::Animal)
@@ -99,16 +122,23 @@ fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
             }
         }
     }
-    let rooms = [("vehicles", rvas.vehicle_pool), ("people", rvas.ped_pool), ("objects", rvas.object_pool)]
-        .map(|(name, pool)| {
-            let (has, most) = census_room(base, rvas, pool);
-            format!("{has} of {most} {name}")
-        });
+    // (What the title gives an entity a script holds may be the narrowest of its rooms: each copy may take one.)
+    let rooms = [
+        ("vehicles", rvas.vehicle_pool),
+        ("people", rvas.ped_pool),
+        ("objects", rvas.object_pool),
+        ("held by scripts", rvas.g_script_entity_ext_pool),
+    ]
+    .map(|(name, pool)| {
+        let (has, most) = census_room(base, rvas, pool);
+        format!("{has} of {most} {name}")
+    });
     let sorts = [
-        &driven, &parked, &flying, &boats, &rails, &missions, &walk, &stand, &ride, &dead, &animals, &things, &bodies, &moving,
+        &driven, &parked, &flying, &boats, &rails, &missions, &seen_cars, &walk, &stand, &ride, &dead, &animals, &seen_people,
+        &things, &bodies, &moving,
     ];
     format!(
-        "{} (how many within 50/100/150/250/400/800 m); the title's room: {}; read in {} us, {read} vehicles in {} us, the \
+        "{} (0-50/50-100/100-150/150-300/300-600 m/beyond); the title's room: {}; read in {} us, {read} vehicles in {} us, the \
          people in {} us, the objects in {} us",
         sorts.map(Sort::says).join(", "),
         rooms.join(", "),
@@ -153,11 +183,11 @@ mod leonida_census_tests {
         t.make(Kind::Object, [70.0, 100.0, 20.0]);
         let line = census(BASE, &t.table, trainer::read_entity_basis_and_pos(me, &t.table).unwrap().3);
         for part in [
-            "1 cars and bikes driven or moving (1/1/1/1/1/1; 10 m at most)",
-            "2 parked (0/0/1/1/1/1; 900 m at most)",
-            "2 who stand or sit (1/2/2/2/2/2; 60 m at most)",
-            "1 in vehicles (1/1/1/1/1/1; 10 m at most)",
-            "1 objects (0/1/1/1/1/1; 70 m at most)",
+            "1 cars and bikes driven or moving (1/0/0/0/0/0; 10 m at most)",
+            "2 parked (0/0/1/0/0/1; 900 m at most)",
+            "2 who stand or sit (1/1/0/0/0/0; 60 m at most)",
+            "1 in vehicles (1/0/0/0/0/0; 10 m at most)",
+            "1 objects (0/1/0/0/0/0; 70 m at most)",
             " of 24 vehicles, ",
         ] {
             assert!(line.contains(part), "{part:?} is not in {line:?}");
