@@ -79,6 +79,10 @@ struct Rig {
     // The textures there are, by texinfo: the levels held, in a job or not.
     held: RefCell<Vec<(u8, bool)>>,
     random: Cell<u64>,
+    /// The title's list of free jobs, and the rings of the jobs, which
+    /// [`beside`]'s tick takes from them.
+    free: usize,
+    rings: RefCell<HashMap<usize, usize>>,
     trace: RefCell<Option<Trace>>,
 }
 
@@ -130,7 +134,8 @@ fn timed<R>(part: Part, f: impl FnOnce() -> R) -> R {
 static RIG: AtomicPtr<Rig> = AtomicPtr::new(std::ptr::null_mut());
 
 fn rig() -> &'static Rig {
-    // SAFETY: set once, never freed; used by the test's thread alone.
+    // SAFETY: set once, never freed; used by the test's thread, and by the tick's
+    // while that one waits.
     unsafe { &*RIG.load(Ordering::Relaxed) }
 }
 
@@ -415,6 +420,47 @@ extern "system" fn publish_record(slot: u64, _: u64) -> u64 {
     0
 }
 
+/// The title's making of a thread's TLS block: there is none to make.
+extern "system" fn no_block() -> u64 {
+    0
+}
+
+/// The title's lock: held by none, or once by the tick, with a texinfo's.
+extern "system" fn lock(at: u64) -> u64 {
+    // SAFETY: a lock's dword, ours.
+    unsafe {
+        assert_eq!(get::<u32>(at as usize), 0, "taken twice");
+        put::<u32>(at as usize, 1);
+    }
+    0
+}
+
+extern "system" fn unlock(at: u64) -> u64 {
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(get::<u32>(at as usize), 1, "not held");
+        put::<u32>(at as usize, 0);
+    }
+    0
+}
+
+extern "system" fn guard_begin(guard: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    // SAFETY: the caller's 16 bytes.
+    unsafe { put::<u8>(guard as usize + 4, 1) };
+    0
+}
+
+extern "system" fn guard_end(guard: u64) -> u64 {
+    // SAFETY: as above.
+    assert_eq!(unsafe { get::<u8>(guard as usize + 4) }, 1);
+    submit();
+    0
+}
+
+extern "system" fn completed_seq() -> u64 {
+    completed()
+}
+
 extern "system" fn never() -> u64 {
     panic!("a title function the tick's mip textures never call")
 }
@@ -541,7 +587,7 @@ fn make(count: usize) -> &'static Rig {
             put::<u16>(texinfo + 6, i as u16 + 1);
         }
     }
-    let globals = zeroed(64);
+    let globals = zeroed(4096);
     let (pending, reading, tail, slots_at) = (globals, globals + 8, globals + 16, globals + 24);
     // SAFETY: the globals just made.
     unsafe { put::<usize>(slots_at, slots) };
@@ -576,6 +622,8 @@ fn make(count: usize) -> &'static Rig {
         free_views: RefCell::new((0..2 * (count + 1)).rev().map(|i| views + 32 * i).collect()),
         held: RefCell::new(vec![(0, false); count]),
         random: Cell::new(0x2545_F491_4F6C_DD1D),
+        free: globals + 56,
+        rings: Default::default(),
         trace: RefCell::new(None),
     };
     RIG.store(Box::leak(Box::new(made)), Ordering::Relaxed);
@@ -610,6 +658,14 @@ fn make(count: usize) -> &'static Rig {
     (g.classes, g.slots, g.files) = (classes, slots_at, files);
     (g.jobs_pending, g.jobs_reading, g.jobs_reading_tail) = (pending, reading, tail);
     (g.tracked, g.readback_hash) = (globals + 32, READBACK_HASH);
+    // (Index 0, this program's own block, which is made with the thread.)
+    (g.tls_index, m.calls.tls_init) = (globals + 128, no_block as *const () as usize);
+    let k = &mut m.tick;
+    (k.lock, k.unlock) = (lock as *const () as usize, unlock as *const () as usize);
+    (k.guard_begin, k.guard_end) = (guard_begin as *const () as usize, guard_end as *const () as usize);
+    k.completed = completed_seq as *const () as usize;
+    (k.releasing, k.releasing_tail, k.free) = (globals + 40, globals + 48, globals + 56);
+    (k.lock_at, k.slot_locks) = (globals + 64, globals + 1024);
     assert!(AT.set(At { m: Box::leak(Box::new(m)), base: 0 }).is_ok(), "one rig in the process");
     rig()
 }
@@ -692,6 +748,7 @@ impl Rig {
             put::<usize>(ring, list);
             put::<u32>(ring + 0x10, capacity as u32);
             put::<usize>(job + 0x60, ring);
+            self.rings.borrow_mut().insert(job, ring);
             put::<u32>(job + 0x68, read_at as u32);
             put::<u32>(job + 0x6C, ((read_at + entries.len()) % capacity) as u32);
             put::<i32>(job + 0x78, 3);
@@ -717,8 +774,30 @@ impl Rig {
         }
     }
 
+    /// The tick of [`beside`], on its thread, while this one waits: the jobs it
+    /// gave back to the title's free list are over.
+    fn tick_beside(&self) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| beside::start().expect("the thread"));
+        beside::hand_over(self.frame.get());
+        beside::over();
+        // SAFETY: the free jobs, ours, each with its ring.
+        unsafe {
+            while get::<usize>(self.free) != 0 {
+                let job = get::<usize>(self.free);
+                put::<usize>(self.free, get::<usize>(job));
+                assert_eq!(get::<usize>(job + 0x60), 0, "the ring let go");
+                let ring = self.rings.borrow()[&job];
+                assert_eq!(get::<u32>(ring + 8), get::<u32>(job + 0x6C), "read to the job's last entry");
+                put::<usize>(job + 0x60, ring);
+                self.done(job);
+            }
+        }
+    }
+
     /// The job is over: its textures may change again.
     unsafe fn done(&self, job: usize) {
+        self.rings.borrow_mut().remove(&job);
         unsafe {
             for entry in self.entries(job) {
                 self.held.borrow_mut()[(entry.texinfo() - self.texinfos) / 8].1 = false;
@@ -881,6 +960,44 @@ fn wait_landed(r: &Rig) {
     }
 }
 
+/// The digest of 400 frames of changes made by `tick`: see
+/// [`the_same_jobs_give_the_same_writes_in_the_same_order`].
+fn digest(r: &Rig, tick: impl Fn(&Rig)) -> String {
+    *r.trace.borrow_mut() = Some(Trace::default());
+    for frame in 0..400 {
+        r.ask(12, 1 + frame % 3);
+        tick(r);
+        submit_now();
+        wait_landed(r);
+        r.note_state();
+        r.note_ops(&settle());
+        r.frame.set(r.frame.get() + 1);
+    }
+    let trace = r.trace.borrow_mut().take().expect("noted");
+    println!("{} reads, {} requests, {} words noted", r.reads.get(), r.requests.get(), trace.words);
+    // Every texture let go (once no job has it): nothing of a handle stays
+    // anywhere.
+    assert!(leonida_gpu::tickrig::held()[0] > 100);
+    let ticks = || {
+        for _ in 0..4 {
+            tick(r);
+            wait_landed(r);
+            settle();
+            r.frame.set(r.frame.get() + 1);
+        }
+    };
+    ticks();
+    r.ask_none();
+    ticks();
+    // (With the releases made beside, they are a moment later.)
+    let since = Instant::now();
+    while leonida_gpu::tickrig::held() != [0; 4] && since.elapsed().as_secs() < 5 {
+        std::thread::yield_now();
+    }
+    assert_eq!(leonida_gpu::tickrig::held(), [0; 4], "records, buffers, registry entries, staged views' entries");
+    trace.hash.finalize().to_hex()[..32].to_owned()
+}
+
 /// Every call into the title, every write into its memory, every view and
 /// every op of 400 frames of changes, one after the other: the digest of those
 /// the tick gave before (at 0675a1681). One storage worker, so that the reads land
@@ -901,40 +1018,34 @@ fn the_same_jobs_give_the_same_writes_in_the_same_order() {
         println!("SKIP: no Direct3D 12 device");
         return;
     }
-    let r = make(600);
-    *r.trace.borrow_mut() = Some(Trace::default());
-    for frame in 0..400 {
-        r.ask(12, 1 + frame % 3);
-        r.tick();
-        submit_now();
-        wait_landed(r);
-        r.note_state();
-        r.note_ops(&settle());
-        r.frame.set(r.frame.get() + 1);
-    }
-    let trace = r.trace.borrow_mut().take().expect("noted");
-    // Every texture let go (once no job has it): nothing of a handle stays
-    // anywhere.
-    assert!(leonida_gpu::tickrig::held()[0] > 100);
-    let ticks = || {
-        for _ in 0..4 {
+    // One process has one rig: `LEONIDA_TICK_TRANSCRIBED` has the tick of
+    // `beside` in the title's place, and the same digest is asked of it. With
+    // the releases beside (`LEONIDA_MIPS_RELEASE_BESIDE`) a texture may still
+    // be found where it was read again: nothing left is all that is asked.
+    let on = |name| std::env::var_os(name).is_some();
+    let (ours, released_beside) = (on("LEONIDA_TICK_TRANSCRIBED"), on("LEONIDA_MIPS_RELEASE_BESIDE"));
+    let digest = digest(make(600), |r| {
+        if ours {
+            r.tick_beside();
+        } else {
             r.tick();
-            wait_landed(r);
-            settle();
-            r.frame.set(r.frame.get() + 1);
         }
-    };
-    ticks();
-    r.ask_none();
-    ticks();
-    // (With the releases made beside, they are a moment later.)
-    let since = Instant::now();
-    while leonida_gpu::tickrig::held() != [0; 4] && since.elapsed().as_secs() < 5 {
-        std::thread::yield_now();
+    });
+    if released_beside {
+        return;
     }
-    assert_eq!(leonida_gpu::tickrig::held(), [0; 4], "records, buffers, registry entries, staged views' entries");
-    println!("{} reads, {} requests, {} words noted", r.reads.get(), r.requests.get(), trace.words);
-    assert_eq!(trace.hash.finalize().to_hex()[..32], *BEFORE);
+    assert_eq!(digest, BEFORE, "the tick {}", if ours { "transcribed" } else { "as the title's" });
+    if ours {
+        return;
+    }
+    for other in ["LEONIDA_TICK_TRANSCRIBED", "LEONIDA_MIPS_RELEASE_BESIDE"] {
+        let again = std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args(["--exact", "mips::tick_tests::the_same_jobs_give_the_same_writes_in_the_same_order", "--nocapture"])
+            .env(other, "1")
+            .output()
+            .expect("run again");
+        assert!(again.status.success(), "{other}: {}", String::from_utf8_lossy(&again.stderr));
+    }
 }
 
 const BEFORE: &str = "a27ef3aca6e2f91647a1aa90d0cc11f3";

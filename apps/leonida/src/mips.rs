@@ -2767,8 +2767,11 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
-    Ok(())
+    beside::install(at())
 }
+
+mod beside;
+pub(crate) use beside::over as tick_over;
 
 #[cfg(test)]
 mod tick_tests;

@@ -301,6 +301,24 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     unsafe { patch(target, old, &new) }
 }
 
+/// [`call_site`] for a direct jump (`E9`), as a function ends in another's
+/// call: `hook` has the signature of the function it named, and returns to that
+/// function's caller.
+///
+/// # Safety
+/// As [`call_site`], of a jump.
+pub unsafe fn jump_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: mapped code, by contract.
+    if old[0] != 0xE9 || unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let to = reach(target, hook)?;
+    let mut new = *old;
+    new[1..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
 /// [`call_site`] while the title runs: other threads may be executing the call, so its five bytes
 /// change in one 16-byte exchange (a thread fetches the old call or the new one, never a mix), and
 /// a call that crosses a 16-byte boundary is refused. On an error the code is as it was.
@@ -455,6 +473,33 @@ mod tests {
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
     };
+
+    /// A function that ends in a jump to another then ends in the hook, whose
+    /// answer is its caller's; another jump, or a call there, is refused.
+    #[test]
+    fn a_jump_at_a_functions_end_goes_to_the_hook() {
+        extern "system" fn hook(a: u64) -> u64 {
+            a + 7
+        }
+        // SAFETY: new memory; the bytes are whole instructions: a jump to 16
+        // bytes on, and there `mov eax, 1; ret`.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let old = [0xE9, 11, 0, 0, 0];
+            std::ptr::copy_nonoverlapping(old.as_ptr(), page as *mut u8, 5);
+            std::ptr::copy_nonoverlapping([0xB8, 1, 0, 0, 0, 0xC3].as_ptr(), (page + 16) as *mut u8, 6);
+            let title: extern "system" fn(u64) -> u64 = std::mem::transmute(page);
+            assert_eq!(title(5), 1);
+            let hook = hook as *const () as usize;
+            assert!(jump_site(page, &[0xE9, 12, 0, 0, 0], hook).is_err(), "another jump");
+            assert!(jump_site(page, &[0xE8, 11, 0, 0, 0], hook).is_err(), "no jump");
+            assert_eq!(title(5), 1);
+            jump_site(page, &old, hook).expect("aimed at the hook");
+            assert_eq!(title(5), 12);
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn detour_failed_target_protect_leaves_original_and_pages_unchanged() {
