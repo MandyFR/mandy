@@ -2343,6 +2343,10 @@ fn streets_reach_m(rt: &CoopRuntime, peer_id: u32) -> f32 {
 /// Leonida: a guest's part of it, at each update: out of the host's reach the streets are the guest's own at once, and
 /// within it an empty street stays the host's. `reach_m`: how far the guest takes the host's word.
 fn follow_the_hosts_streets(rt: &CoopRuntime, at: [f32; 3], reach_m: f32, now_ms: u64) {
+    // (A host who sends a list of one's own says so with it.)
+    if leonida_named_by_the_host() {
+        return;
+    }
     let host = rt.peers.iter().find(|p| p.peer_id == rt.host_peer_id && p.has_valid_pose);
     let Some(host) = host.filter(|_| rt.mode == COOP_MODE_CLIENT && leonida_host_traffic_comes()) else { return };
     let host_at = if host.in_vehicle { host.interp_veh_pos } else { host.interp_pos };
@@ -9717,7 +9721,8 @@ pub fn proximity_world_sync_midpoint(local_pos: [f32; 3]) -> Option<[f32; 3]> {
     }
     let mut best: Option<(f32, [f32; 3])> = None;
     for p in &rt.peers {
-        if !p.has_valid_pose {
+        // Leonida: nor for a guest who has a list of their own (`leonida_sight.rs`).
+        if !p.has_valid_pose || has_own_list(&rt, p.peer_id) {
             continue;
         }
         let max_d = if story_mission_active { 350.0 } else { streets_reach_m(&rt, p.peer_id) };
@@ -9947,7 +9952,7 @@ pub fn submit_host_world_veh_damage(
     let mut close_direct_addrs: Vec<SocketAddr> = Vec::new();
     let mut close_relayed_ids: Vec<u32> = Vec::new();
     for peer in &rt.peers {
-        if !peer.has_valid_pose {
+        if !peer.has_valid_pose || has_own_list(&rt, peer.peer_id) {
             continue;
         }
         let pp = if peer.in_vehicle {
@@ -10084,7 +10089,7 @@ fn submit_host_world_sync_inner(
     let mut close_direct_addrs: Vec<SocketAddr> = Vec::new();
     let mut close_relayed_ids: Vec<u32> = Vec::new();
     for peer in &rt.peers {
-        if !peer.has_valid_pose {
+        if !peer.has_valid_pose || has_own_list(&rt, peer.peer_id) {
             continue;
         }
         let pp = if peer.in_vehicle {
@@ -20434,6 +20439,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Sure(_) => {}
             MycpPacket::Looks(heard) => hear_looks(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Burns(heard) => hear_burns(&rt, heard, is_direct_host_relay), // Leonida.
+            MycpPacket::Named(heard) => hear_named(&rt, heard, now_ms),               // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -21078,7 +21084,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             } else {
                 WORLD_SYNC_DESPAWN_M
             };
-            let host_dist_ok = rt
+            let named = leonida_named_by_the_host(); // Leonida: from however far (`leonida_sight.rs`).
+            let host_dist_ok = named || rt
                 .peers
                 .iter()
                 .find(|p| p.peer_id == hid)
@@ -21101,8 +21108,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 } else {
                     effective_npc_sync_cap()
                 };
+                let npc_cap = if named { WORLD_SYNC_MAX_TOTAL } else { npc_cap };
                 let mut ped_kept = 0usize;
-                if !ws_mission_only_rx && ents.iter().any(|e| !e.is_mission()) {
+                if !named && !ws_mission_only_rx && ents.iter().any(|e| !e.is_mission()) {
                     LEONIDA_HOST_TRAFFIC_MS.store(now_ms.max(1), Ordering::Relaxed);
                     LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Relaxed);
                 }
@@ -21171,6 +21179,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             && rt
                 .last_world_sync_rx
                 .is_some_and(|prev| now.duration_since(prev) > Duration::from_secs(3))
+            && !leonida_named_by_the_host()
         {
             rt.world_sync_active = false;
             COOP_WORLD_SYNC_ACTIVE.store(false, Ordering::Release);
@@ -22317,6 +22326,7 @@ include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
 include!("../leonida_burns_net.rs");
+include!("../leonida_sight.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");

@@ -157,6 +157,7 @@ pub fn leonida_over() {
     LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::Release);
     LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Release);
     crate::meter::forget();
+    forget_named();
     COOP_PASSIVE_MODE.store(false, Ordering::Release);
     COOP_FRIENDLY_FIRE.store(false, Ordering::Release);
     COOP_SHARED_WANTED.store(false, Ordering::Release);

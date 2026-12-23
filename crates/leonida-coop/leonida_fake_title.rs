@@ -678,6 +678,13 @@ pub(crate) mod fake_title {
         }
     }
 
+    /// What the title says an entity is, where the engine reads it.
+    pub(crate) fn set_model(entity: u64, model: u64) {
+        let kind: &'static mut [u64; 64] = Box::leak(Box::new([0; 64]));
+        kind[0x60 / 8] = model;
+        put(entity, 0x20, kind.as_ptr() as u64);
+    }
+
     /// Whether other things run into it, and whether it is seen.
     pub(crate) fn is_there_for_all(entity: u64) -> [bool; 2] {
         [HOLLOW, UNSEEN].map(|mark| at::<u32>(entity, mark) == 0)

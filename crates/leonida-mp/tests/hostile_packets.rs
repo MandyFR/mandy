@@ -224,6 +224,10 @@ fn check_mycp(p: &MycpPacket) {
                 }
             }
         },
+        MycpPacket::Named(n) => {
+            assert!(n.host_peer_id != 0);
+            assert!(n.vehicles.len() + n.people.len() <= leonida_mp::named::NAMED_MOST);
+        }
         MycpPacket::Chat(c) => {
             assert_line("name", &c.name, MAX_CHAT_NAME_BYTES);
             assert_line("text", &c.text, MAX_CHAT_TEXT_BYTES);

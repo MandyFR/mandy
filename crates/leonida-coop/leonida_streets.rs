@@ -313,9 +313,7 @@ mod leonida_streets_tests {
 
     /// What the title says a car is, where the engine reads it.
     fn set_model(car: u64, model: u64) {
-        let kind: &'static mut [u64; 16] = Box::leak(Box::new([0; 16]));
-        kind[0x60 / 8] = model;
-        assert!(trainer::safe_write::<u64>((car + 0x20) as usize, kind.as_ptr() as u64));
+        fake_title::set_model(car, model);
     }
 
     /// A guest's world, whose streets have just become the host's.

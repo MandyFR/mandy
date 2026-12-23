@@ -21,12 +21,14 @@ static LOOKS: Mutex<Looks> = Mutex::new(Looks {
         away: 0,
         seq: 0,
         lamps: 0,
+        streets: 0,
     },
     said: LooksPacket {
         peer_id: 0,
         away: 0,
         seq: 0,
         lamps: 0,
+        streets: 0,
     },
     said_ms: 0,
     others: Vec::new(),
@@ -57,6 +59,16 @@ fn harm_is_said_again(harm: VehDamageSnapshot, now_ms: u64) -> bool {
     harm.has_any_damage() && now_ms.saturating_sub(HARM_SAID_MS.load(Ordering::Relaxed)) >= HARM_EVERY_MS
 }
 
+/// How many of a host's cars and people this game has room for, in dozens; 0: it takes them as older engines send them.
+pub fn leonida_say_streets(dozens: u8) {
+    looks().own.streets = dozens;
+}
+
+/// The same that player `peer_id` said, 0 while they have not.
+fn streets_of(peer_id: u32) -> u8 {
+    looks().others.iter().find(|l| l.peer_id == peer_id).map_or(0, |l| l.streets)
+}
+
 /// The same of player `peer_id`.
 pub fn leonida_looks_of(peer_id: u32) -> Option<(u32, u8)> {
     looks()
@@ -76,7 +88,7 @@ fn say_looks(rt: &CoopRuntime, now_ms: u64) {
         .others
         .retain(|l| rt.peers.iter().any(|p| p.peer_id == l.peer_id));
     let (own, said) = (looks.own, looks.said);
-    let changed = (own.away, own.lamps) != (said.away, said.lamps);
+    let changed = (own.away, own.lamps, own.streets) != (said.away, said.lamps, said.streets);
     if !changed && now_ms.saturating_sub(looks.said_ms) < LOOKS_EVERY_MS {
         return;
     }

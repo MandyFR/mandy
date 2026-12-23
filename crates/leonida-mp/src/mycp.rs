@@ -4023,6 +4023,8 @@ pub enum MycpPacket {
     Looks(crate::looks::LooksPacket),
     /// And `burns.rs`.
     Burns(crate::burns::BurnsPacket),
+    /// And `named.rs`.
+    Named(crate::named::NamedPacket),
 }
 
 impl MycpPacket {
@@ -4042,6 +4044,7 @@ impl MycpPacket {
             Self::Sure(p) => p.encode(),
             Self::Looks(p) => p.encode(),
             Self::Burns(p) => p.encode(),
+            Self::Named(p) => p.encode(),
         }
     }
 
@@ -4065,6 +4068,7 @@ impl MycpPacket {
             PKT_KILL_NOTICE => KillNoticePacket::decode(buf).map(Self::KillNotice),
             crate::looks::PKT_LOOKS => crate::looks::LooksPacket::decode(buf).map(Self::Looks),
             crate::burns::PKT_BURNS => crate::burns::BurnsPacket::decode(buf).map(Self::Burns),
+            crate::named::PKT_NAMED => crate::named::NamedPacket::decode(buf).map(Self::Named),
             crate::sure::PKT_SURE => crate::sure::SurePacket::decode(buf).map(Self::Sure),
             crate::time::PKT_TIME => crate::time::TimePacket::decode(buf).map(Self::Time),
             crate::share::PKT_SHARE => crate::share::SharePacket::decode(buf).map(Self::Share),

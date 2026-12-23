@@ -44,9 +44,14 @@ fn parked_cars_stay() -> bool {
     *STAY.get_or_init(|| switched("LEONIDA_ONLINE_PARKED", "1"))
 }
 
-/// How far around them a guest's own streets are cleared, and how many cars and people at a look.
-fn own_streets_cleared() -> (f32, usize, usize) {
-    if parked_cars_stay() { (crate::coop::WORLD_SYNC_RADIUS_M, 6, 8) } else { (OWN_STREETS_M, OWN_CARS_AT_ONCE, OWN_PEOPLE_AT_ONCE) }
+/// How far around them a guest's own vehicles and people are looked at to go ([`own_goes_from`]), and how many of each go
+/// at a look.
+fn own_streets_cleared() -> ([f32; 2], usize, usize) {
+    if parked_cars_stay() {
+        return ([crate::coop::WORLD_SYNC_RADIUS_M; 2], 6, 8);
+    }
+    let far = |sort| if crate::coop::leonida_named_by_the_host() { seen_from(sort, true).1 + 20.0 } else { OWN_STREETS_M };
+    ([far(SeenSort::Aircraft), far(SeenSort::Person)], OWN_CARS_AT_ONCE, OWN_PEOPLE_AT_ONCE)
 }
 
 #[cfg(not(test))]
@@ -94,8 +99,10 @@ fn orders(base: u64, rvas: &RvaTable) -> (u32, u32) {
 
 /// Now and then, while the streets are the host's.
 fn keep_parked_cars_out(base: u64, rvas: &RvaTable, player: [f32; 3]) {
+    let named = crate::coop::leonida_named_by_the_host();
+    let far = if named { seen_from(SeenSort::Car, false).1 + 20.0 + PARKED_FOLLOWS_M } else { NOTHING_PARKED_M };
     if !parked_cars_stay() {
-        nothing_parked_around(base, rvas, player, NOTHING_PARKED_M);
+        nothing_parked_around(base, rvas, player, far);
     }
 }
 

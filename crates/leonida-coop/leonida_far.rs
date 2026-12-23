@@ -1,0 +1,923 @@
+// What a guest sees of the host's world from where they stand: included into `hook.rs`. Written for Leonida.
+//
+// The host's game has some four hundred vehicles and three hundred people alive in a busy street, aircraft up to six
+// kilometres away. The engine told a guest of the sixteen nearest and twelve people within 100 m of the middle between the
+// two, and of nothing once the host was 140 m away or as high. Here each guest gets their own ([`Views`]): aircraft and
+// boats from two kilometres on, cars that move from further than those that stand, people least far; the nearest of each
+// first, as many as the constants below say and their game has room for. Each thing is said as often as it is near and
+// moves, a parked car two or three times and then no more; all of them by number once a second (`leonida_sight.rs`). When
+// it takes the host too long or too much of the line, there are fewer of them.
+
+/// The most cars, people, and aircraft and boats of the host's for one guest. `LEONIDA_ONLINE_CARS`,
+/// `LEONIDA_ONLINE_PEOPLE` and `LEONIDA_ONLINE_AIRCRAFT` say other numbers.
+const CARS_MOST: usize = 80;
+const PEOPLE_FOR_ONE: usize = 60;
+const AIRCRAFT_MOST: usize = 24;
+/// What all of it may take of one update of the host's game that does it, in microseconds, and of the host's line, in
+/// bytes a second for all guests together.
+const TAKES_US: f32 = 1_500.0;
+const LINE_BYTES: f32 = 60_000.0;
+
+/// The host looks who and what is around this often, vehicles and people in turn, and tells this often.
+const LOOK_MS: u64 = 220;
+const TELL_MS: u64 = 95;
+const NAME_MS: u64 = 1_000;
+/// What a car or somebody is like besides where they are is read this often.
+const STATE_MS: u64 = 500;
+/// Somebody's state is said again after this.
+const STATE_AGAIN_MS: u64 = 3_000;
+/// One that stands is said again this long after it was said first, in case a word was lost, and after that every so long.
+const SAID_AGAIN_MS: [u64; 2] = [300, 1_200];
+const STANDS_SAID_MS: u64 = 5_000;
+/// Nothing of the ground is seen from higher over it than this, in metres.
+const HIGH_M: f32 = 500.0;
+/// One that is on a guest's list already counts this much nearer.
+const HAD_NEARER_M: f32 = 16.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeenSort {
+    Aircraft,
+    Boat,
+    Car,
+    Person,
+}
+
+/// From how near one comes onto a guest's list, and how far it goes off it again, in metres on the map.
+fn seen_from(sort: SeenSort, moves: bool) -> (f32, f32) {
+    match (sort, moves) {
+        (SeenSort::Aircraft | SeenSort::Boat, true) => (2_000.0, 2_200.0),
+        (SeenSort::Aircraft | SeenSort::Boat, false) => (700.0, 780.0),
+        (SeenSort::Car, true) => (300.0, 340.0),
+        (SeenSort::Car, false) => (170.0, 195.0),
+        (SeenSort::Person, _) => (150.0, 172.0),
+    }
+}
+
+/// How often one is said that moves, by how far it is from the guest.
+fn said_every_ms(sort: SeenSort, away: f32) -> u64 {
+    match sort {
+        SeenSort::Aircraft | SeenSort::Boat if away > 150.0 => 280,
+        _ if away < 60.0 => TELL_MS,
+        _ if away < 150.0 => 190,
+        _ => 380,
+    }
+}
+
+/// One of the host's world, as the host's game has it now.
+#[derive(Clone, Copy, Debug)]
+struct SeenThing {
+    entity: u64,
+    /// The title's number of it, which it goes by.
+    number: u32,
+    sort: SeenSort,
+    at: [f32; 3],
+    moves: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Most {
+    cars: usize,
+    people: usize,
+    aircraft: usize,
+}
+
+impl Most {
+    /// By default or as the switches say.
+    fn asked() -> Self {
+        static ASKED: OnceLock<Most> = OnceLock::new();
+        *ASKED.get_or_init(|| {
+            let said = |name: &str, most: usize| {
+                let n = std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
+                n.inspect(|n| tracing::info!("online: {name}={n}")).unwrap_or(most).min(140)
+            };
+            Most {
+                cars: said("LEONIDA_ONLINE_CARS", CARS_MOST),
+                people: said("LEONIDA_ONLINE_PEOPLE", PEOPLE_FOR_ONE),
+                aircraft: said("LEONIDA_ONLINE_AIRCRAFT", AIRCRAFT_MOST).min(40),
+            }
+        })
+    }
+
+    /// A part of it, `load` of one, that leaves no more than `room`.
+    fn within(&self, load: f32, room: usize) -> Self {
+        let left = room.saturating_sub(self.aircraft) as f32 / (self.cars + self.people).max(1) as f32;
+        let part = load.min(left).clamp(0.0, 1.0);
+        let of = |n: usize| (n as f32 * part) as usize;
+        Self { cars: of(self.cars), people: of(self.people), aircraft: self.aircraft.min(room) }
+    }
+}
+
+fn on_the_map(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// What of `things` a guest at `eye` is to have, by their places in `things`: the nearest of each sort. `shares`: the
+/// streets around them are the host's; otherwise only what flies or sails. `had`: what they have already.
+fn chosen_for(
+    things: &[SeenThing],
+    eye: [f32; 3],
+    shares: bool,
+    had: impl Fn(&SeenThing) -> bool,
+    most: Most,
+) -> Vec<usize> {
+    let mut sorts: [Vec<(f32, usize)>; 3] = Default::default();
+    for (i, t) in things.iter().enumerate() {
+        let far = matches!(t.sort, SeenSort::Aircraft | SeenSort::Boat);
+        if !far && (!shares || (t.at[2] - eye[2]).abs() > HIGH_M) || far && !shares && !t.moves {
+            continue;
+        }
+        let (away, had) = (on_the_map(t.at, eye), had(t));
+        let (from, until) = seen_from(t.sort, t.moves);
+        if away <= if had { until } else { from } {
+            let which = match t.sort {
+                SeenSort::Aircraft | SeenSort::Boat => 0,
+                SeenSort::Car => 1,
+                SeenSort::Person => 2,
+            };
+            sorts[which].push((if had { away - HAD_NEARER_M } else { away }, i));
+        }
+    }
+    let mut all = Vec::new();
+    for (mut of, most) in sorts.into_iter().zip([most.aircraft, most.cars, most.people]) {
+        of.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.extend(of.into_iter().take(most).map(|(_, i)| i));
+    }
+    all
+}
+
+/// What a thing is like besides where it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SeenState {
+    flags: u8,
+    harm: crate::coop::VehDamageSnapshot,
+    weapon: u32,
+    outfit: u32,
+    health: u8,
+    dead: bool,
+}
+
+/// What the host's side keeps of one thing.
+#[derive(Clone, Copy, Debug)]
+struct SeenBefore {
+    entity: u64,
+    model: u64,
+    state: SeenState,
+    state_ms: u64,
+    at: [f32; 3],
+    at_ms: u64,
+    looked_at: [f32; 3],
+}
+
+/// The last a guest was told of one.
+#[derive(Clone, Copy, Debug)]
+struct ToldOf {
+    entity: u64,
+    sort: SeenSort,
+    first_ms: u64,
+    /// 0: they were not told yet.
+    ms: u64,
+    times: u8,
+    word: Option<crate::coop::WorldSyncEntity>,
+    state: SeenState,
+    state_ms: u64,
+}
+
+/// One guest's list.
+#[derive(Debug, Default)]
+struct View {
+    guest: u32,
+    shares: bool,
+    told: std::collections::BTreeMap<u32, ToldOf>,
+    named_ms: u64,
+    changed: bool,
+}
+
+#[derive(Debug, Default)]
+struct Views {
+    of: Vec<View>,
+    known: std::collections::BTreeMap<u32, SeenBefore>,
+    vehicles: Vec<SeenThing>,
+    people: Vec<SeenThing>,
+    look_ms: u64,
+    people_next: bool,
+    tell_ms: u64,
+    /// The part of the most that is sent, and what it is found by: how long a step took and how much it said lately.
+    load: f32,
+    took_us: f32,
+    bytes: usize,
+    second_ms: u64,
+}
+
+static VIEWS: Mutex<Option<Views>> = Mutex::new(None);
+
+/// What of this game is not to be told: the players and what is theirs, by address and by place, and the cars a guest
+/// drives.
+struct NotTold<'a> {
+    vehicles: &'a [u64],
+    people: &'a [u64],
+    places: &'a [([f32; 3], f32)],
+    models: &'a [u64],
+    own_model: u64,
+    driven: &'a [u32],
+}
+
+impl Views {
+    /// Who, or what, is around the host.
+    fn look(&mut self, base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_>) {
+        let people = self.people_next;
+        self.people_next = !people;
+        let around = if people {
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, host, 520.0, not.people, usize::MAX)
+        } else {
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, host, 2_600.0, not.vehicles, usize::MAX)
+        };
+        let mut things = Vec::with_capacity(around.len());
+        for entity in around.into_iter().map(|a| a.1) {
+            let number = entity_number(rvas, entity);
+            if number == 0 || made_here(rvas, entity) {
+                continue;
+            }
+            let sort = if people {
+                if is_ped_destroying_or_missing_ecs_comp(base, rvas, entity)
+                    || read_ped_vehicle_ptr(base, rvas, entity).is_some()
+                {
+                    continue;
+                }
+                SeenSort::Person
+            } else {
+                if not.driven.contains(&number)
+                    || goes_on_rails(rvas, entity)
+                    || standing(base, rvas, entity, number) != Standing::Whole
+                {
+                    continue;
+                }
+                match read_vehicle_type(entity, rvas) {
+                    Some(1 | 5 | 6) => SeenSort::Aircraft,
+                    Some(9..=11) => SeenSort::Boat,
+                    _ => SeenSort::Car,
+                }
+            };
+            let Some((_, _, _, at)) = trainer::read_entity_basis_and_pos(entity, rvas) else { continue };
+            if !people && should_skip_world_sync_veh_spawn(at, not.places) {
+                continue;
+            }
+            let mut moves = false;
+            match self.known.get_mut(&number) {
+                Some(k) if k.entity == entity => {
+                    moves = !near(k.looked_at, at, 0.25);
+                    k.looked_at = at;
+                }
+                _ => {
+                    let model = read_entity_model_hash64(entity);
+                    let state = SeenState::default();
+                    self.known.insert(number, SeenBefore { entity, model, state, state_ms: 0, at, at_ms: 0, looked_at: at });
+                }
+            }
+            // (One that waits at a light has moved, and will: it is seen from as far as before.)
+            let moves = moves || !people && self.is_driven(base, rvas, entity, number);
+            things.push(SeenThing { entity, number, sort, at, moves });
+        }
+        if people { self.people = things } else { self.vehicles = things }
+        let there: std::collections::BTreeSet<u32> = self.vehicles.iter().chain(&self.people).map(|t| t.number).collect();
+        self.known.retain(|n, _| there.contains(n));
+    }
+
+    fn is_driven(&self, base: u64, rvas: &RvaTable, entity: u64, number: u32) -> bool {
+        match self.known.get(&number).filter(|k| k.state_ms != 0) {
+            Some(k) => k.state.flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER != 0,
+            None => read_veh_driver_ped_safe(base, rvas, entity).is_some(),
+        }
+    }
+
+    /// Puts what a guest is to have onto their list, and what they are not off it.
+    fn choose(&mut self, guest: &crate::coop::FarGuest, host: [f32; 3], now_ms: u64, not: &NotTold<'_>) {
+        let model_of = |t: &SeenThing| self.known.get(&t.number).map_or(0, |k| k.model);
+        let a_players = |model: u64| model == not.own_model || not.models.contains(&model);
+        let things: Vec<SeenThing> = self
+            .vehicles
+            .iter()
+            .chain(&self.people)
+            .filter(|t| {
+                // (Nobody who looks like a player: the engine never tells of one, and a guest would not make them.)
+                let model = model_of(t);
+                model != 0 && (t.sort != SeenSort::Person || !a_players(model))
+            })
+            .copied()
+            .collect();
+        let most = Most::asked().within(self.load, guest.room);
+        let i = self.of.iter().position(|v| v.guest == guest.id).unwrap_or_else(|| {
+            self.of.push(View { guest: guest.id, ..View::default() });
+            self.of.len() - 1
+        });
+        let view = &mut self.of[i];
+        let shares = crate::coop::streets_are_shared(host, guest.at, view.shares);
+        view.changed |= shares != view.shares;
+        view.shares = shares;
+        let had = |t: &SeenThing| view.told.get(&t.number).is_some_and(|o| o.entity == t.entity);
+        let chosen = chosen_for(&things, guest.at, shares, had, most);
+        let stays: std::collections::BTreeSet<u32> = chosen.iter().map(|i| things[*i].number).collect();
+        let before = view.told.len();
+        view.told.retain(|n, _| stays.contains(n));
+        view.changed |= view.told.len() != before;
+        for t in chosen.into_iter().map(|i| things[i]) {
+            view.told.entry(t.number).or_insert(ToldOf {
+                entity: t.entity,
+                sort: t.sort,
+                first_ms: now_ms,
+                ms: 0,
+                times: 0,
+                word: None,
+                state: SeenState::default(),
+                state_ms: 0,
+            });
+        }
+    }
+
+    /// How one is now, read once for all guests. `None`: it is not that one any more.
+    fn word_of(
+        &mut self,
+        base: u64,
+        rvas: &RvaTable,
+        number: u32,
+        told: &ToldOf,
+        now_ms: u64,
+    ) -> Option<(crate::coop::WorldSyncEntity, SeenState)> {
+        let is_veh = told.sort != SeenSort::Person;
+        let pool = if is_veh { rvas.vehicle_pool } else { rvas.ped_pool };
+        let known = self.known.get_mut(&number).filter(|k| k.entity == told.entity)?;
+        if entity_number(rvas, told.entity) != number || !trainer::is_entity_live_in_pool(base, rvas, pool, told.entity) {
+            return None;
+        }
+        let (_, ahead, _, at) = trainer::read_entity_basis_and_pos(told.entity, rvas)?;
+        if known.state_ms == 0 || now_ms.saturating_sub(known.state_ms) >= STATE_MS {
+            known.state =
+                if is_veh { vehicle_state(base, rvas, told.entity) } else { person_state(base, rvas, told.entity, number) };
+            known.state_ms = now_ms.max(1);
+        }
+        let mut goes = read_entity_velocity_direct(base, rvas, told.entity).unwrap_or([0.0; 3]);
+        let passed_ms = now_ms.saturating_sub(known.at_ms);
+        if !is_veh && known.at_ms != 0 {
+            goes = resolve_ws_ped_velocity_with_fd_fallback(goes, Some(known.at), at, passed_ms as f32 / 1_000.0);
+        }
+        if known.at_ms == 0 || passed_ms >= TELL_MS {
+            (known.at, known.at_ms) = (at, now_ms.max(1));
+        }
+        let word = crate::coop::WorldSyncEntity {
+            net_id: number,
+            is_veh,
+            model_hash: known.model,
+            pos: at,
+            heading_deg: (-ahead[0]).atan2(ahead[1]).to_degrees(),
+            vel: goes,
+            flags: known.state.flags,
+        };
+        (known.model != 0).then_some((word, known.state))
+    }
+
+    /// What there is to tell this guest now.
+    fn news(
+        &mut self,
+        base: u64,
+        rvas: &RvaTable,
+        guest: &crate::coop::FarGuest,
+        now_ms: u64,
+    ) -> crate::coop::StreetNews {
+        let mut news = crate::coop::StreetNews::default();
+        let Some(i) = self.of.iter().position(|v| v.guest == guest.id) else { return news };
+        let mut told = std::mem::take(&mut self.of[i].told);
+        told.retain(|number, one| {
+            let since = now_ms.saturating_sub(one.ms);
+            if one.word.is_some_and(|w| since < said_every_ms(one.sort, on_the_map(w.pos, guest.at))) {
+                return true;
+            }
+            let Some((word, state)) = self.word_of(base, rvas, *number, one, now_ms) else { return false };
+            let first = one.word.is_none();
+            let again = || match SAID_AGAIN_MS.get(usize::from(one.times)) {
+                Some(after) => now_ms >= one.first_ms + after,
+                None => since >= STANDS_SAID_MS,
+            };
+            if one.word.is_none_or(|was| is_another_word(&was, &word)) || again() {
+                one.times = if first { 0 } else { one.times.saturating_add(1) };
+                (one.word, one.ms) = (Some(word), now_ms);
+                if word.is_veh { news.cars.push(word) } else { news.people.push(word) }
+            }
+            if word.is_veh {
+                let harm = state.harm.steady_state();
+                let worth = harm.has_any_damage() || harm.doors_open_mask != 0 || harm.lights_state_mask & LAMPS_ON != 0;
+                if harm != one.state.harm && (worth || !first) {
+                    let mut said = harm;
+                    if one.state.harm.has_any_damage() && !harm.has_any_damage() {
+                        said.damage_flags |= crate::coop::VEH_DMG_FLAG_REPAIRED;
+                    }
+                    news.harm.push((*number, said));
+                    one.state.harm = harm;
+                }
+            } else if first || state != one.state || now_ms.saturating_sub(one.state_ms) >= STATE_AGAIN_MS {
+                (one.state, one.state_ms) = (state, now_ms);
+                news.states.push(crate::coop::WorldNpcCombatStateCmd {
+                    net_ent_id: *number,
+                    weapon_hash: state.weapon,
+                    health_pct: state.health,
+                    flags: if state.dead { crate::coop::WS_PED_FLAG_DEAD } else { 0 },
+                    outfit_hash: state.outfit,
+                });
+            }
+            true
+        });
+        let view = &mut self.of[i];
+        view.told = told;
+        let since = now_ms.saturating_sub(view.named_ms);
+        if view.named_ms == 0 || since >= NAME_MS || view.changed && since >= 300 {
+            (view.named_ms, view.changed) = (now_ms.max(1), false);
+            let of = |person: bool| -> Vec<u32> {
+                view.told.iter().filter(|(_, t)| (t.sort == SeenSort::Person) == person).map(|(n, _)| *n).collect()
+            };
+            news.named = Some((of(false), of(true), view.shares));
+        }
+        news
+    }
+
+    /// Fewer things when a step takes too long or says too much, and more again when there is room.
+    fn weigh(&mut self, took_us: f32, now_ms: u64) {
+        self.took_us = if self.took_us == 0.0 { took_us } else { self.took_us * 0.9 + took_us * 0.1 };
+        let passed = now_ms.saturating_sub(self.second_ms);
+        if passed < 1_000 {
+            return;
+        }
+        let a_second = self.bytes as f32 * 1_000.0 / passed as f32;
+        let over = (self.took_us / TAKES_US).max(a_second / LINE_BYTES);
+        // (Not by the first second, in which everything is said for the first time.)
+        if self.second_ms != 0 && over > 1.0 {
+            self.load = (self.load * 0.85).max(0.15);
+        } else if over < 0.8 {
+            self.load = (self.load + 0.05).min(1.0);
+        }
+        crate::meter::sent(self.took_us, a_second, self.load, self.of.iter().map(|v| v.told.len()).sum());
+        (self.bytes, self.second_ms) = (0, now_ms);
+    }
+
+    fn step(
+        &mut self,
+        base: u64,
+        rvas: &RvaTable,
+        host: [f32; 3],
+        not: &NotTold<'_>,
+        guests: &[crate::coop::FarGuest],
+        now_ms: u64,
+    ) {
+        self.of.retain(|v| guests.iter().any(|g| g.id == v.guest));
+        if now_ms.saturating_sub(self.look_ms) >= LOOK_MS {
+            self.look_ms = now_ms;
+            self.look(base, rvas, host, not);
+            for guest in guests {
+                self.choose(guest, host, now_ms, not);
+            }
+        }
+        for guest in guests {
+            let news = self.news(base, rvas, guest, now_ms);
+            self.bytes += crate::coop::leonida_tell_streets(guest.id, &news).unwrap_or(0);
+        }
+        // What was named, for a guest's word on it.
+        if let Ok(mut map) = COOP_WS_HOST_NET_MAP.try_lock() {
+            let map = map.get_or_insert_with(|| std::collections::HashMap::with_capacity(512));
+            if map.len() > 1_500 {
+                map.clear();
+            }
+            for (number, told) in self.of.iter().flat_map(|v| &v.told) {
+                map.insert(*number, (told.sort != SeenSort::Person, told.entity, *number));
+            }
+        }
+    }
+}
+
+/// The lamps a car has on, of those told.
+const LAMPS_ON: u8 =
+    crate::coop::VEH_LIGHT_ON_HEADLIGHTS | crate::coop::VEH_LIGHT_ON_HIGHBEAMS | crate::coop::VEH_LIGHT_ON_BRAKES;
+
+/// Whether what a guest was told of one is not how it is any more.
+fn is_another_word(told: &crate::coop::WorldSyncEntity, is: &crate::coop::WorldSyncEntity) -> bool {
+    let turned = menyoo_mp_proto::shortest_angle_delta_deg(told.heading_deg, is.heading_deg).abs();
+    let moved = if is.is_veh { 0.12 } else { 0.08 };
+    !near(told.pos, is.pos, moved) || turned > 2.5 || told.flags != is.flags || !near(told.vel, is.vel, 0.3)
+}
+
+fn vehicle_state(base: u64, rvas: &RvaTable, veh: u64) -> SeenState {
+    use crate::coop::{
+        VEH_DMG_FLAG_ON_FIRE, VEH_DMG_FLAG_WRECKED, WORLD_ENT_FLAG_COP_DRIVER, WORLD_ENT_FLAG_HAS_DRIVER,
+        WORLD_ENT_FLAG_VEH_ON_FIRE, WORLD_ENT_FLAG_VEH_TIRES_BURST, WORLD_ENT_FLAG_VEH_WRECKED,
+    };
+    let harm = read_veh_damage_snapshot(base, rvas, veh, true);
+    let driver = read_veh_driver_ped_safe(base, rvas, veh);
+    let marks = trainer::safe_read::<u32>((veh + rvas.veh_siren_flags) as usize).unwrap_or(0);
+    let siren = rvas.veh_siren_flags != 0 && marks & 1 != 0;
+    let flags = [
+        (driver.is_some(), WORLD_ENT_FLAG_HAS_DRIVER),
+        (driver.is_some_and(|d| is_law_or_emergency_driver(base, rvas, veh, d)), WORLD_ENT_FLAG_COP_DRIVER),
+        (siren, WS_VEH_FLAG_SIREN_ON | WS_VEH_FLAG_SIREN_ACTIVE_AUDIO | WORLD_ENT_FLAG_COP_DRIVER),
+        (harm.tire_burst_mask != 0, WORLD_ENT_FLAG_VEH_TIRES_BURST),
+        (harm.damage_flags & VEH_DMG_FLAG_WRECKED != 0, WORLD_ENT_FLAG_VEH_WRECKED),
+        (harm.damage_flags & VEH_DMG_FLAG_ON_FIRE != 0, WORLD_ENT_FLAG_VEH_ON_FIRE),
+    ];
+    let flags = flags.into_iter().filter(|f| f.0).fold(0, |all, f| all | f.1);
+    SeenState { flags, harm, ..SeenState::default() }
+}
+
+fn person_state(base: u64, rvas: &RvaTable, ped: u64, number: u32) -> SeenState {
+    let dead = is_ped_dead_safe(base, rvas, ped);
+    let health = match read_ped_health(base, rvas, ped) {
+        _ if dead => 0,
+        Some((is, most)) if most > 1.0 => ((is / most).clamp(0.01, 1.0) * 100.0).round() as u8,
+        _ => 100,
+    };
+    SeenState {
+        dead,
+        health,
+        weapon: weapon_in_use(base, rvas, number),
+        outfit: read_active_ped_outfit_state(base, rvas, number).1,
+        ..SeenState::default()
+    }
+}
+
+/// The weapon a character has in use, by the title's key; 0 if none.
+fn weapon_in_use(base: u64, rvas: &RvaTable, number: u32) -> u32 {
+    if rvas.fn_get_ped_weapon_mgr == 0 || rvas.fn_get_current_weapon == 0 || rvas.item_info_hash == 0 {
+        return 0;
+    }
+    // SAFETY: the title's own look-ups, as the engine makes them for its list of people.
+    let (weapons_of, in_use): (extern "system" fn(u32) -> u64, extern "system" fn(u64, u32) -> u64) = unsafe {
+        (
+            std::mem::transmute((base + rvas.fn_get_ped_weapon_mgr) as usize),
+            std::mem::transmute((base + rvas.fn_get_current_weapon) as usize),
+        )
+    };
+    let weapons = weapons_of(number);
+    if weapons <= 0x10000 {
+        return 0;
+    }
+    let one = Some(in_use(weapons + rvas.wep_mgr_active_slot, 0)).filter(|one| *one > 0x10000);
+    let what = one.and_then(|one| trainer::safe_read::<u64>((one + 0x28) as usize)).filter(|what| *what > 0x10000);
+    what.and_then(|what| trainer::safe_read::<u32>((what + rvas.item_info_hash) as usize)).unwrap_or(0)
+}
+
+/// Once an update, for a host.
+fn step_far_streets(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_>) {
+    let now_ms = hook_monotonic_ms();
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    if views.as_ref().is_some_and(|v| now_ms.saturating_sub(v.tell_ms) < TELL_MS) {
+        return;
+    }
+    let Some(guests) = crate::coop::leonida_far_guests() else { return };
+    if guests.is_empty() {
+        *views = None;
+        return;
+    }
+    let views = views.get_or_insert_with(|| Views { load: 1.0, ..Views::default() });
+    views.tell_ms = now_ms;
+    let began = Instant::now();
+    views.step(base, rvas, host, not, &guests, now_ms);
+    views.weigh(began.elapsed().as_micros() as f32, now_ms);
+}
+
+// ---- A guest's side ----
+
+/// How many of a host's things this game has room for, told to the host now and then
+/// ([`crate::coop::leonida_say_streets`]). A host says a number too, for a guest to know that it sends lists.
+fn say_room_for_streets(base: u64, rvas: &RvaTable, tick: u64) {
+    if tick % 60 != 0 {
+        return;
+    }
+    if !crate::coop::leonida_far_is_on() {
+        crate::coop::leonida_say_streets(0);
+        return;
+    }
+    let here = COOP_DIAG_WORLD_SYNC_ENTS.load(Ordering::Relaxed);
+    // Each keeps a script's handle for as long as it is here: a quarter of the title's room for those. And the title has
+    // its own vehicles and people to make.
+    let handles = handles_taken(base, rvas).map_or(400, |(_, room)| room / 4);
+    let left = |pool: u64| {
+        let (taken, room) = census_room(base, rvas, pool);
+        if room == 0 { 600 } else { room.saturating_sub(taken + 80) + here }
+    };
+    let room = handles.min(left(rvas.vehicle_pool)).min(left(rvas.ped_pool)).clamp(24, 600);
+    crate::coop::leonida_say_streets((room / 12) as u8);
+}
+
+/// How many of the host's cars and people a guest keeps: as many as the host names, or as the engine has it.
+fn kept_of_the_hosts(cars: usize, people: usize) -> (usize, usize) {
+    if crate::coop::leonida_named_by_the_host() { (cars.max(180), people.max(140)) } else { (cars, people) }
+}
+
+/// The host's last list: what is on it stays, said again or not, and what is not goes.
+fn keep_what_is_named(slots: &mut [CoopWorldSyncSlot], now: Instant) {
+    let Some((vehicles, people)) = crate::coop::leonida_take_named() else { return };
+    let shares = crate::coop::leonida_streets_are_the_hosts();
+    for slot in slots.iter_mut().filter(|s| !s.is_mission) {
+        let named = if slot.is_veh { &vehicles } else { &people }.contains(&slot.net_id);
+        if named {
+            // (Until two lists more were lost.)
+            slot.last_rx_instant = now + Duration::from_secs(2);
+        } else if shares {
+            slot.last_rx_instant = now.checked_sub(Duration::from_secs(20)).unwrap_or(now);
+        } else {
+            // The streets are the guest's own again: it goes in its time, not all of them at once.
+            slot.last_rx_instant = slot.last_rx_instant.min(now);
+        }
+    }
+}
+
+/// Whether one of the host's can be left to itself at this update: far away, it is brought to its place less often.
+fn rests_now(slot: &CoopWorldSyncSlot, player: [f32; 3], tick: u64) -> bool {
+    if !crate::coop::leonida_named_by_the_host()
+        || slot.is_mission
+        || tick.saturating_sub(slot.spawned_at_tick) <= 30
+    {
+        return false;
+    }
+    let away = on_the_map(slot.target_pos, player);
+    let moves = !near(slot.last_vel, [0.0; 3], 0.3);
+    let every = match (moves, away) {
+        (true, ..70.0) => 1,
+        (true, ..160.0) => 2,
+        (true, _) => 3,
+        (false, ..40.0) => 4,
+        (false, _) => 12,
+    };
+    // (All at one update: health is looked at every four and every six, and one that rests then is never looked at.)
+    tick % every != 0
+}
+
+/// Farther than this an aircraft of the host's is put where it is, as its way goes up or down, and not flown there.
+const AIRCRAFT_PUT_M: f32 = 80.0;
+
+/// An aircraft of the host's, now at `at`, that goes `goes`: whether it was put there.
+fn put_aircraft(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    player: [f32; 3],
+    (at, heading, goes): ([f32; 3], f32, [f32; 3]),
+) -> bool {
+    let flies = matches!(read_vehicle_type(veh, rvas), Some(1 | 5 | 6)) && goes[0].hypot(goes[1]) > 8.0;
+    if !flies || near(at, player, AIRCRAFT_PUT_M) {
+        return false;
+    }
+    let climbs = goes[2].atan2(goes[0].hypot(goes[1])).to_degrees().clamp(-25.0, 25.0);
+    let (right, ahead, up) = build_basis_from_yaw_pitch_roll(heading, climbs, 0.0);
+    let _ = write_entity_matrix_3d_safe(base, rvas, veh, right, ahead, up, at);
+    commit_entity_phys_sync(base, rvas, veh);
+    set_entity_velocity_native(base, rvas, veh, goes);
+    true
+}
+
+/// How far around the guest one of their own goes while the streets are the host's, by its sort: as far as the host's of
+/// that sort are sent, and a little further.
+fn own_goes_from(base: u64, rvas: &RvaTable, entity: u64, person: bool) -> f32 {
+    if !crate::coop::leonida_named_by_the_host() {
+        return OWN_STREETS_M;
+    }
+    let (sort, moves) = if person {
+        (SeenSort::Person, true)
+    } else {
+        let sort = match read_vehicle_type(entity, rvas) {
+            Some(1 | 5 | 6) => SeenSort::Aircraft,
+            Some(9..=11) => SeenSort::Boat,
+            _ => SeenSort::Car,
+        };
+        (sort, read_veh_driver_ped_safe(base, rvas, entity).is_some())
+    };
+    seen_from(sort, moves).1 + 20.0
+}
+
+#[cfg(test)]
+mod leonida_far_tests {
+    use super::fake_title::{self, BASE, Kind, title};
+    use super::*;
+
+    const HOST: [f32; 3] = [1_000.0, 1_000.0, 20.0];
+    const MOST: Most = Most { cars: CARS_MOST, people: PEOPLE_FOR_ONE, aircraft: AIRCRAFT_MOST };
+
+    fn from_host(x: f32, z: f32) -> [f32; 3] {
+        [HOST[0] + x, HOST[1], HOST[2] + z]
+    }
+
+    fn thing(number: u32, sort: SeenSort, at: [f32; 3], moves: bool) -> SeenThing {
+        SeenThing { entity: 0x10_0000 + u64::from(number), number, sort, at, moves }
+    }
+
+    #[test]
+    fn a_plane_is_seen_from_far_and_a_passer_by_is_not() {
+        let things = [
+            thing(1, SeenSort::Aircraft, from_host(1_500.0, 80.0), true),
+            thing(2, SeenSort::Aircraft, from_host(1_500.0, 0.0), false),
+            thing(3, SeenSort::Car, from_host(280.0, 0.0), true),
+            thing(4, SeenSort::Car, from_host(280.0, 0.0), false),
+            thing(5, SeenSort::Car, from_host(150.0, 0.0), false),
+            thing(6, SeenSort::Person, from_host(110.0, 0.0), true),
+            thing(7, SeenSort::Person, from_host(200.0, 0.0), true),
+        ];
+        let seen = |eye, shares, had: &[u32]| {
+            let chosen = chosen_for(&things, eye, shares, |t| had.contains(&t.number), MOST);
+            let mut all: Vec<u32> = chosen.into_iter().map(|i| things[i].number).collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(seen(HOST, true, &[]), [1, 3, 5, 6]);
+        // From three hundred metres over the same street: distances are the map's.
+        assert_eq!(seen(from_host(0.0, 300.0), true, &[]), [1, 3, 5, 6]);
+        // Streets of their own: only what flies.
+        assert_eq!(seen(HOST, false, &[]), [1]);
+        // At the edge one that is there stays.
+        assert_eq!(seen(from_host(-35.0, 0.0), true, &[3]), [1, 3, 6]);
+        assert_eq!(seen(from_host(-35.0, 0.0), true, &[]), [1, 6]);
+    }
+
+    #[test]
+    fn the_nearest_come_first_and_the_edge_does_not_change_at_every_step() {
+        let street = |step: usize| -> Vec<SeenThing> {
+            let at = |i: usize| from_host(1.0 + i as f32 + ((i + step) % 3) as f32 * 3.0, 0.0);
+            (0..200).map(|i| thing(i as u32 + 1, SeenSort::Car, at(i), true)).collect()
+        };
+        let mut had: Vec<u32> = Vec::new();
+        let mut changes = 0;
+        for step in 0..30 {
+            let things = street(step);
+            let chosen = chosen_for(&things, HOST, true, |t| had.contains(&t.number), MOST);
+            let now: Vec<u32> = chosen.into_iter().map(|i| things[i].number).collect();
+            assert_eq!(now.len(), CARS_MOST);
+            assert!(now.iter().all(|n| *n < 110), "{now:?}");
+            changes += usize::from(step > 0) * now.iter().filter(|n| !had.contains(n)).count();
+            had = now;
+        }
+        assert_eq!(changes, 0);
+    }
+
+    #[test]
+    fn a_smaller_room_or_too_much_work_leaves_fewer_and_the_aircraft() {
+        assert_eq!(MOST.within(1.0, 94), Most { cars: 40, people: 30, aircraft: 24 });
+        assert_eq!(MOST.within(0.5, 1_000), Most { cars: 40, people: 30, aircraft: 24 });
+        let mut views = Views { load: 1.0, ..Views::default() };
+        for s in 1..=20 {
+            views.bytes = 200_000;
+            views.weigh(300.0, s * 1_000);
+        }
+        assert!(views.load < 0.2, "{}", views.load);
+        for s in 21..=60 {
+            views.bytes = 10_000;
+            views.weigh(300.0, s * 1_000);
+        }
+        assert_eq!(views.load, 1.0);
+        for s in 61..=140 {
+            views.weigh(4_000.0, s * 1_000);
+        }
+        assert!(views.load < 0.2, "it takes too long: {}", views.load);
+    }
+
+    /// The busy street that was counted in the real game, and what a guest in the middle of it is told in a minute.
+    fn a_busy_street(guests: usize, most: Most) -> (f32, f32, f32) {
+        let t = title();
+        t.player(HOST);
+        let mut dice = 0x5EEDu64;
+        let mut roll = move || {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 40) as f32 / (1u64 << 24) as f32
+        };
+        const RINGS: [(f32, f32); 6] = [(3.0, 50.0), (50.0, 100.0), (100.0, 150.0), (150.0, 300.0), (300.0, 600.0), (600.0, 2_000.0)];
+        let mut place = |counts: [usize; 6]| -> Vec<[f32; 3]> {
+            let of = |(ring, n): ((f32, f32), usize)| (0..n).map(move |_| ring);
+            let rings: Vec<_> = RINGS.into_iter().zip(counts).flat_map(of).collect();
+            rings.into_iter().map(|(from, to)| {
+                let (away, turn) = (from + (to - from) * roll(), std::f32::consts::TAU * roll());
+                [HOST[0] + away * turn.cos(), HOST[1] + away * turn.sin(), HOST[2]]
+            }).collect()
+        };
+        let make = |kind, places: Vec<[f32; 3]>, model| -> Vec<u64> {
+            places.into_iter().map(|p| {
+                let one = t.make(kind, p);
+                fake_title::set_model(one, model);
+                one
+            }).collect()
+        };
+        let cars = make(Kind::Vehicle, place([3, 16, 25, 78, 3, 1]), 11);
+        make(Kind::Vehicle, place([1, 31, 125, 178, 51, 0]), 12);
+        // (Two of three stand or sit.)
+        let walk = make(Kind::Ped, place([10, 25, 50, 8, 0, 0]), 13);
+        make(Kind::Ped, place([19, 49, 102, 14, 0, 2]), 14);
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let all: Vec<_> = (0..guests).map(|i| crate::coop::FarGuest { id: 9 + i as u32, at: from_host(15.0 * i as f32, 0.0), room: 600 }).collect();
+        let mut views = Views { load: 1.0, ..Views::default() };
+        let (mut bytes, mut took, mut steps, mut longest) = (0usize, 0.0f32, 0, 0.0f32);
+        for ms in (1_000..31_000).step_by(100) {
+            let s = 0.1;
+            for (i, one) in cars.iter().chain(&walk).enumerate() {
+                let speed = if i < cars.len() { 11.0 } else { 1.3 };
+                let turn = i as f32;
+                let (goes, is) = ([speed * turn.cos(), speed * turn.sin(), 0.0], fake_title::place(*one));
+                let back = if (ms / 5_000) % 2 == 0 { 1.0 } else { -1.0 };
+                fake_title::set_place(*one, std::array::from_fn(|k| is[k] + goes[k] * s * back));
+                fake_title::set_speed_of(*one, goes.map(|v| v * back));
+            }
+            let began = Instant::now();
+            if ms % 200 == 0 {
+                views.look(BASE, &t.table, HOST, &not);
+                all.iter().for_each(|g| views.choose(g, HOST, ms, &not));
+            }
+            for guest in &all {
+                views.load = 1.0;
+                let news = views.news(BASE, &t.table, guest, ms);
+                let packets = menyoo_mp_proto::streets::encode(9, &news.cars, &news.people, 5);
+                // (Sealing and the head of a datagram; a person's state, a car's harm.)
+                let of = |p: &Vec<u8>| p.len() + 23 + 28;
+                let there = !news.cars.is_empty() || !news.people.is_empty();
+                bytes += if there { packets.iter().map(of).sum::<usize>() } else { 0 };
+                bytes += news.named.map_or(0, |(a, b, _)| 18 + 4 * (a.len() + b.len()) + 51);
+                bytes += news.states.len() * (30 + 51) + news.harm.len() * (40 + 51);
+            }
+            let ms = began.elapsed().as_micros() as f32 / 1_000.0;
+            (took, steps, longest) = (took + ms, steps + 1, longest.max(ms));
+        }
+        let _ = most;
+        (bytes as f32 / 30.0 / 1_000.0, took / steps as f32, longest)
+    }
+
+    #[test]
+    #[ignore = "prints what the host's streets cost"]
+    fn far_the_table() {
+        for guests in 1..=3 {
+            let (kb, ms, longest) = a_busy_street(guests, MOST);
+            println!("{guests} guests: {kb:.1} kB a second, {ms:.2} ms each time, {longest:.2} at most");
+        }
+    }
+
+    /// What is on the host's list stays without another word, what is not goes, and nothing goes at once when the streets
+    /// become the guest's own.
+    #[test]
+    fn a_guest_keeps_what_the_host_names() {
+        let _t = title();
+        let now = Instant::now();
+        let mut slots = [leonida_streets_tests::slot(1, HOST), leonida_streets_tests::slot(2, HOST)];
+        crate::coop::leonida_the_hosts_streets_for_tests(true);
+        crate::coop::leonida_named_for_tests(&[1], &[]);
+        keep_what_is_named(&mut slots, now);
+        let age = |s: &CoopWorldSyncSlot| now.saturating_duration_since(s.last_rx_instant).as_secs_f32();
+        assert!(should_keep_world_sync_slot(age(&slots[0])) && !should_keep_world_sync_slot(age(&slots[1])));
+        // (The same list is not looked at twice.)
+        slots[1].last_rx_instant = now;
+        keep_what_is_named(&mut slots, now);
+        assert!(should_keep_world_sync_slot(age(&slots[1])));
+        crate::coop::leonida_the_hosts_streets_for_tests(false);
+        crate::coop::leonida_named_for_tests(&[], &[]);
+        slots[0].last_rx_instant = now;
+        keep_what_is_named(&mut slots, now);
+        assert!(should_keep_world_sync_slot(age(&slots[0])));
+        crate::coop::leonida_forget_named_for_tests();
+    }
+
+    /// A street of the host's by the tests' title, for one guest: what is said of it in a minute.
+    #[test]
+    fn a_parked_car_is_said_three_times_and_then_rarely() {
+        let t = title();
+        t.player(HOST);
+        let parked = t.make(Kind::Vehicle, from_host(30.0, 0.0));
+        let goes = t.make(Kind::Vehicle, from_host(20.0, 0.0));
+        let somebody = t.make(Kind::Ped, from_host(15.0, 0.0));
+        for (one, model) in [(parked, 11), (goes, 12), (somebody, 13)] {
+            fake_title::set_model(one, model);
+        }
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 600 };
+        let mut views = Views { load: 1.0, ..Views::default() };
+        let (mut said, mut lists) = (std::collections::BTreeMap::<u32, u32>::new(), 0);
+        for ms in (1_000..61_000).step_by(100) {
+            let on = ((ms - 1_000) as f32 / 1_000.0 * 10.0) % 60.0;
+            fake_title::set_place(goes, from_host(20.0 + on, 0.0));
+            fake_title::set_speed_of(goes, [10.0, 0.0, 0.0]);
+            if ms % 200 == 0 {
+                views.look(BASE, &t.table, HOST, &not);
+                views.choose(&guest, HOST, ms, &not);
+            }
+            let news = views.news(BASE, &t.table, &guest, ms);
+            for e in news.cars.iter().chain(&news.people) {
+                *said.entry(e.net_id).or_default() += 1;
+            }
+            if let Some((cars, people, shares)) = news.named {
+                lists += 1;
+                assert!(shares && (ms < 2_500 || (cars.len(), people.len()) == (2, 1)), "{ms}: {cars:?} {people:?}");
+            }
+        }
+        let times = |one: u64| said[&fake_title::number(one)];
+        assert!(times(goes) > 400, "{said:?}");
+        assert!((10..=16).contains(&times(parked)) && (10..=16).contains(&times(somebody)), "{said:?}");
+        assert!((58..=64).contains(&lists), "{lists}");
+        // It goes: the next list has it no more.
+        fake_title::remove(parked);
+        for ms in (61_000..63_000).step_by(100) {
+            views.look(BASE, &t.table, HOST, &not);
+            views.choose(&guest, HOST, ms, &not);
+            if let Some((cars, ..)) = views.news(BASE, &t.table, &guest, ms).named {
+                assert_eq!(cars, [fake_title::number(goes)]);
+                return;
+            }
+        }
+        panic!("no list");
+    }
+}
