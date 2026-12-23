@@ -19,7 +19,15 @@ extern "system" fn create_device(
 ) -> HRESULT {
     leonida_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     leonida_gpu::on_failure(host_gpu_failed);
+    leonida_gpu::ending::prepare(host_gpu_failing);
+    leonida_loader::card_wait_from(leonida_gpu::card_wait);
     device::create(adapter, parameters, iid, out)
+}
+
+/// The cause of a host GPU failure, noted before its report is gathered, which can stand in the driver.
+fn host_gpu_failing(what: &str) {
+    leonida_loader::last_steps::said(format_args!("the end: the card failed: {what}"));
+    leonida_loader::log_note(&format!("leonida: the card failed, the report follows: {what}"));
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,

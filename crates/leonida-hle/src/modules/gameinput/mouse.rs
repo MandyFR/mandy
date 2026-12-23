@@ -779,6 +779,8 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 struct LiveStore {
     path: PathBuf,
     raw_text: String,
+    /// The file as it was last read or written here; none where there was none.
+    disk: Option<String>,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
     sens: f32,
@@ -1135,6 +1137,7 @@ fn store() -> &'static Mutex<LiveStore> {
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
+        let mut disk = None;
         let mut loaded_path: Option<PathBuf> = None;
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(explicit) = std::env::var("LEONIDA_CONTROLS_INI") {
@@ -1159,6 +1162,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let (found, tried) = first_controls(&candidates);
         if let Some((path, text)) = found {
             custom = parse_ini_text(&text);
+            disk = Some(text.clone());
             raw_text = text;
             tracing::info!(
                 path = %path.display(),
@@ -1293,6 +1297,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let live = LiveStore {
             path,
             raw_text,
+            disk,
             entries: custom,
             bindings,
             sens,
@@ -1337,19 +1342,56 @@ fn load_config() -> Arc<Bindings> {
 static UNREAD: AtomicBool = AtomicBool::new(false);
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
+    edit_and_save(store(), &UNREAD, f, sync_atomics)
+}
+
+/// Makes the change `f` in `store`, has it known (`publish`) and written. The file is read first: what was changed in
+/// it with the game open (in an editor, say) is the player's, and the change is made to that. It was made to the text
+/// of the start, whose lines then replaced theirs. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn edit_and_save(
+    store: &Mutex<LiveStore>,
+    unread: &AtomicBool,
+    f: impl FnOnce(&mut LiveStore),
+    publish: impl FnOnce(&LiveStore),
+) -> Result<PathBuf, String> {
     let (path, text) = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(text) = read_controls(&guard.path) {
+            unread.store(false, Ordering::Relaxed);
+            follow_file(&mut guard, text);
+        }
         f(&mut guard);
         guard.bindings = Arc::new(build_bindings(&guard.entries));
-        sync_atomics(&guard);
+        publish(&guard);
         (guard.path.clone(), guard.raw_text.clone())
     };
-    if UNREAD.load(Ordering::Relaxed) {
+    if unread.load(Ordering::Relaxed) {
         return Err(format!("{} is there but could not be read", path.display()));
     }
-    save_atomic(&path, &text)
-        .map(|()| path)
-        .map_err(|e| e.to_string())
+    save_atomic(&path, &text).map_err(|e| e.to_string())?;
+    // Only once it is written: after a write that failed the file is still the one before.
+    store.lock().unwrap_or_else(|e| e.into_inner()).disk = Some(text);
+    Ok(path)
+}
+
+/// Takes in the file's `text` if it is not the one last read or written here: its keys count from this change on, the
+/// options beside them (`sensitivity`...) stay in the file and count at the next start. An empty file is one an editor
+/// is still writing, and is not taken.
+fn follow_file(s: &mut LiveStore, text: String) {
+    if s.disk.as_deref() == Some(text.as_str()) || text.trim().is_empty() {
+        return;
+    }
+    let mut entries = parse_ini_text(&text);
+    let mut raw = text.clone();
+    s.profile = load_profile(&mut raw, &mut entries);
+    if !entries.contains_key("keyboard_driving") {
+        // As at the start: a change of profile must not change it.
+        let value = if s.keyboard_driving { "1" } else { "0" };
+        entries.insert("keyboard_driving".to_owned(), value.to_owned());
+        raw = upsert_ini_key(&raw, "keyboard_driving", &[], value);
+    }
+    tracing::info!("controls.ini was changed outside the game: its lines are kept");
+    (s.raw_text, s.entries, s.disk) = (raw, entries, Some(text));
 }
 
 pub(crate) fn set_capturing_rebind(capturing: bool) {
@@ -3955,6 +3997,82 @@ pub(crate) mod tests {
             assert_eq!(value("sensitivity").as_deref(), Some("2"), "{name}");
         }
         assert_eq!(read_controls(&dir.join("missing.ini")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line written in the file with the game open stays when F1 changes another, and a change made here is not
+    /// lost to the file either.
+    #[test]
+    fn a_change_here_keeps_what_was_written_in_the_file_meanwhile() {
+        let dir = std::env::temp_dir().join(format!("leonida-controls-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        let start = "sprint = SHIFT\njump = SPACE\nkeyboard_driving = 0\nprofile = custom\n";
+        std::fs::write(&path, start).unwrap();
+        let entries = parse_ini_text(start);
+        let store = Mutex::new(LiveStore {
+            path: path.clone(),
+            raw_text: start.to_owned(),
+            disk: Some(start.to_owned()),
+            bindings: Arc::new(build_bindings(&entries)),
+            entries,
+            sens: 1.0,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::default(),
+            keyboard_driving: false,
+            enabled: true,
+            profile: Profile::Custom,
+        });
+        let unread = AtomicBool::new(false);
+        let bind = |key: &'static str, value: &'static str| {
+            edit_and_save(
+                &store,
+                &unread,
+                |s| {
+                    s.entries.insert(key.to_owned(), value.to_owned());
+                    s.raw_text = upsert_ini_key(&s.raw_text, key, &[], value);
+                },
+                |_| {},
+            )
+        };
+        let file = || parse_ini_text(&std::fs::read_to_string(&path).unwrap());
+        let value = |key: &str| file().get(key).cloned().unwrap_or_default();
+
+        // The file as it was read: the change alone.
+        bind("sprint", "C").unwrap();
+        assert_eq!((value("sprint").as_str(), value("jump").as_str()), ("C", "SPACE"));
+        // The player writes `jump = E` and a comment in an editor, then changes another key in F1.
+        let theirs = std::fs::read_to_string(&path).unwrap().replace("SPACE", "E") + "# mine\nsensitivity = 2.50\n";
+        std::fs::write(&path, theirs).unwrap();
+        bind("crouch", "X").unwrap();
+        assert_eq!((value("sprint").as_str(), value("jump").as_str(), value("crouch").as_str()), ("C", "E", "X"));
+        assert_eq!(value("sensitivity"), "2.50");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# mine"));
+        // And their key is the one that counts from then on.
+        assert_eq!(store.lock().unwrap().entries["jump"], "E");
+        // Without the line, whether W and S drive stays what it was at the start.
+        std::fs::write(&path, "jump = F\nprofile = custom\n").unwrap();
+        bind("crouch", "V").unwrap();
+        assert_eq!((value("jump").as_str(), value("keyboard_driving").as_str()), ("F", "0"));
+        // Emptied by an editor that has not written it yet: what is known here is written again.
+        std::fs::write(&path, "").unwrap();
+        bind("sprint", "B").unwrap();
+        assert_eq!((value("sprint").as_str(), value("jump").as_str()), ("B", "F"));
+        // A write that fails keeps the change here, and the next one writes both.
+        let new = path.with_extension("ini.new");
+        std::fs::create_dir(&new).unwrap();
+        assert!(bind("sprint", "N").is_err());
+        std::fs::remove_dir(&new).unwrap();
+        bind("crouch", "M").unwrap();
+        assert_eq!((value("sprint").as_str(), value("crouch").as_str()), ("N", "M"));
+        // There at the start but not readable: not written over, until it can be read.
+        std::fs::remove_file(&path).unwrap();
+        unread.store(true, Ordering::Relaxed);
+        assert!(bind("sprint", "G").is_err());
+        std::fs::write(&path, "jump = H\n").unwrap();
+        bind("sprint", "G").unwrap();
+        assert_eq!((value("sprint").as_str(), value("jump").as_str()), ("G", "H"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

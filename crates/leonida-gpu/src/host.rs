@@ -863,6 +863,7 @@ impl Spans {
     }
 }
 
+mod cardstand;
 mod copy_stream;
 pub(crate) mod sendprep;
 pub(crate) mod coldspare;
@@ -3960,6 +3961,8 @@ pub(crate) fn frame_thread() {
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    // One thread reports, and its report has an end.
+    crate::ending::report(&text);
     let mut removed = false;
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -12227,6 +12230,7 @@ impl Host {
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    crate::ending::claim("host GPU device removed after submissions sent ahead");
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -14123,6 +14127,7 @@ impl Host {
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            crate::ending::claim("host GPU device removed after a submission");
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
@@ -17004,6 +17009,8 @@ fn wait_card_bounded(
 }
 
 fn wait_long(event: HANDLE, what: &str) {
+    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    cardstand::say(what);
     loop {
         match wait_card_bounded(
             60,
@@ -17049,6 +17056,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 if res == WaitSlice::TimedOut && slice == 9 && !warned {
                     warned = true;
                     tracing::warn!(what, "card wait: not ended after 10 s");
+                    cardstand::say(what);
                     #[cfg(feature = "diagnostics")]
                     unfinished_flights();
                 }
@@ -17080,6 +17088,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
                 tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
+                cardstand::say(what);
             }
         }
     }

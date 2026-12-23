@@ -2,7 +2,7 @@
 
 Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Leonida\logs\play.log` and `Leonida\data\7952987A\crashes.log`.
 
-**The game is gone and `crashes.log` has nothing new?** Then it did not crash: it was ended. `Leonida\data\7952987A\last-steps.txt` says by what, on its last lines (`the end: window closed, Alt and F4 held`, `the end: the title exits`...); with no "the end" in it, it was ended from outside (Task Manager, another program). Its first line says when the title's last update was and where it was: long before the end, the game had frozen first. Those of the three runs before are beside it (`last-steps.1.txt` is the one before this).
+**The game is gone and `crashes.log` has nothing new?** Then it did not crash: it was ended. `Leonida\data\7952987A\last-steps.txt` says by what, on its last lines (`the end: window closed, Alt and F4 held`, `the end: the title exits`, `the end: the card failed: ...`...); with no "the end" in it, it was ended from outside (Task Manager, another program). Its first line says when the title's last update was and where it was: long before the end, the game had frozen first. Those of the three runs before are beside it (`last-steps.1.txt` is the one before this).
 
 ---
 
@@ -87,7 +87,7 @@ the game, on which bus and in what format (`audio: the playback device's own for
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`Leonida\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`Leonida\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file. A line `the card was being waited for, for ... s` under the first one says that the graphics card had not finished its work for that long: look at Section 2A, not at the address.
 ```text
 leonida: unhandled exception 0x80000003 at leonida-image-b99f876b74d4a77f.dll+0x3e42541
 ```

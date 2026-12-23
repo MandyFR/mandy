@@ -14,9 +14,12 @@
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
-//! whom.
+//! whom. A shorter one gets a single line ([`freeze`]), and from the first
+//! report on the device is asked whether it is still there ([`lost`]).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+mod freeze;
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,16 +94,20 @@ struct Slot {
     counts: [AtomicU64; 2],
 }
 
-static SLOT: [Slot; SLOTS] = [const {
-    Slot {
-        thread: AtomicU32::new(0),
-        what: AtomicU32::new(0),
-        arg: AtomicU64::new(0),
-        since: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        counts: [const { AtomicU64::new(0) }; 2],
+impl Slot {
+    const fn free() -> Slot {
+        Slot {
+            thread: AtomicU32::new(0),
+            what: AtomicU32::new(0),
+            arg: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            counts: [const { AtomicU64::new(0) }; 2],
+        }
     }
-}; SLOTS];
+}
+
+static SLOT: [Slot; SLOTS] = [const { Slot::free() }; SLOTS];
 
 /// The process's clock in milliseconds ([`now_ms`]) as the thread that
 /// watches for stalls last read it (every 100 ms): what a note stores,
@@ -254,9 +261,116 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
+/// The seconds the longest wait for the card under way has stood, from 5 s on: for the report of a crash, which may
+/// neither lock nor wait. A title that waits on the card ends itself after some 30 s, and its report said nothing of
+/// the card. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn card_wait() -> Option<u64> {
+    card_wait_in(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms())
+}
+
+fn card_wait_in(slots: &[Slot], now: u64) -> Option<u64> {
+    let waits = slots.iter().filter(|s| s.what.load(Relaxed) == Doing::CardWait as u32);
+    waits.map(|s| now.saturating_sub(s.since.load(Relaxed)) / 1000).max().filter(|&s| s >= 5)
+}
+
+/// Whether the device is asked now if it is still there, `s` seconds into a frame that does not end, a report of which
+/// is due after `report` seconds, the device last asked at `asked`: once a second from the first report on, and before
+/// it, for a log that stands would keep this thread. The loss can show only later, and the title ends the run itself
+/// after some 30 s, with a report that knows nothing of it.
+fn ask_the_device(report: u64, s: u64, asked: u64) -> bool {
+    s >= report && s > asked
+}
+
+/// Ends the run as the card's failure it is, if the device is lost: no other thread may find it, all of them held
+/// inside the driver. Never makes the device to ask it. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn lost(s: u64, frame: u64) {
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    // SAFETY: a plain query.
+    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+        crate::host::fail(format_args!(
+            "host GPU device removed while no frame began for {s} s (frame {frame}), submissions started {}, finished {}",
+            crate::host::started(),
+            crate::host::finished()
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::*;
+
+    #[test]
+    fn the_crash_report_has_the_longest_wait_for_the_card_from_five_seconds_on() {
+        let slots = [Slot::free(), Slot::free(), Slot::free()];
+        let note = |i: usize, what: Doing, since: u64| {
+            slots[i].what.store(what as u32, Relaxed);
+            slots[i].since.store(since, Relaxed);
+        };
+        assert_eq!(card_wait_in(&slots, 90_000), None);
+        note(0, Doing::PipelineWait, 1_000);
+        note(1, Doing::CardWait, 85_100);
+        assert_eq!(card_wait_in(&slots, 90_000), None, "4.9 s, and a pipeline's");
+        note(2, Doing::CardWait, 63_000);
+        assert_eq!(card_wait_in(&slots, 90_000), Some(27));
+        note(2, Doing::Nothing, 0);
+        assert_eq!(card_wait_in(&slots, 90_100), Some(5));
+        // The clock a note takes is a tenth of a second behind, never ahead by more.
+        note(1, Doing::CardWait, 90_200);
+        assert_eq!(card_wait_in(&slots, 90_100), None);
+    }
+
+    /// In a process of its own, a device of the card taken away: the stall thread's look and a thread whose copy is
+    /// refused find it at the same moment, one of them reports it, once, with the reason the system gives.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device, and removes its own; run only when no game is running"]
+    fn a_lost_device_is_reported_once_from_a_stall() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
+        use windows::core::Interface;
+        const CHILD: &str = "LEONIDA_TEST_LOST_DEVICE";
+        if std::env::var_os(CHILD).is_some() {
+            crate::host::on_failure(|what| {
+                eprintln!("reported: {what}");
+                std::process::exit(41)
+            });
+            crate::ending::prepare(|what| eprintln!("noted: {what}"));
+            lost(20, 7);
+            let host = crate::host::host().expect("a D3D12 device");
+            lost(21, 7);
+            eprintln!("still there");
+            // SAFETY: this process's own device, which nothing else uses.
+            unsafe { host.device.cast::<ID3D12Device5>().expect("a device that can be removed").RemoveDevice() };
+            let copy = std::thread::spawn(|| crate::host::fail(format_args!("a copy could not be sent")));
+            lost(22, 7);
+            let _ = copy.join();
+            unreachable!("the run goes on without its device");
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stall::tests::a_lost_device_is_reported_once_from_a_stall", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        println!("{said}");
+        assert_eq!(out.status.code(), Some(41), "{said}");
+        for (what, times) in [("still there", 1), ("noted: ", 1), ("reported: ", 1), ("; device removed: ", 1)] {
+            assert_eq!(said.matches(what).count(), times, "{what}: {said}");
+        }
+        assert!(said.find("still there") < said.find("noted: ") && said.find("noted: ") < said.find("reported: "), "{said}");
+    }
+
+    #[test]
+    fn the_device_is_asked_each_second_between_the_first_report_and_the_titles_own_end() {
+        // The watching thread's looks, ten a second, with the first report at 20 s and the title's end at 30.
+        let (mut asked, mut at) = (0, Vec::new());
+        for look in 0..=300 {
+            let s = look / 10;
+            if ask_the_device(20, s, asked) {
+                asked = s;
+                at.push(s);
+            }
+        }
+        assert_eq!(at, (20..=30).collect::<Vec<_>>());
+    }
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -283,6 +397,9 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // The second of the stall the device was last asked at.
+            let mut asked = 0;
+            let mut freeze = freeze::Freeze::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -291,14 +408,24 @@ pub(crate) fn start() {
                     tracing::warn!("{text}");
                 }
                 let now = crate::frame::current();
+                let ms = since.elapsed().as_millis() as u64;
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    if let Some(line) = freeze.ended(frame, ms) {
+                        tracing::warn!("{line}");
+                    }
+                    (frame, since, said, asked) = (now, std::time::Instant::now(), 0, 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                freeze.look(ms);
+                let s = ms / 1000;
+                if ask_the_device(after_s(), s, asked) {
+                    asked = s;
+                    lost(s, frame);
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
+                    tracing::warn!("{}", freeze.lasts(frame, ms));
                     if said == 2 {
                         stacks("still no frame");
                     }

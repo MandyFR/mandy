@@ -1178,13 +1178,18 @@ mod player {
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         STGM_READ,
     };
-    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
     use windows::core::GUID;
 
     /// `PKEY_Device_FriendlyName`.
     const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 14,
+    };
+    /// `PKEY_AudioEndpoint_FormFactor`.
+    const FORM_FACTOR: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+        pid: 0,
     };
     /// Buffer asked of WASAPI and how full we keep it (100 ns units / frames).
     const BUFFER_HNS: i64 = 400_000;
@@ -1206,10 +1211,10 @@ mod player {
             let before_probe = super::wake_seq();
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
-                Ok(Some((device, name))) => {
+                Ok(Some((device, form_factor))) => {
                     announced = false;
                     // SAFETY: as above.
-                    let played = unsafe { play(&device, &name) };
+                    let played = unsafe { play(&device, form_factor) };
                     set_playing(false);
                     if let Err(e) = played
                         && !STOPPING.load(Ordering::Acquire)
@@ -1242,32 +1247,36 @@ mod player {
     /// Picks the first matching DualSense candidate whose probed channel count
     /// is 4, skipping non-DualSense endpoints and any candidate whose probe
     /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    /// The name goes no further than here, the log least of all: players hand
+    /// it over, and a name in Windows can be a person's.
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<D>
     where
         I: IntoIterator<Item = (D, String)>,
-        F: FnMut(&D, &str) -> Result<u16, E>,
+        F: FnMut(&D) -> Result<u16, E>,
         E: std::fmt::Display,
     {
         for (device, name) in candidates {
             if !is_dualsense(&name) {
                 continue;
             }
-            match probe_channels(&device, &name) {
-                Ok(4) => return Some((device, name)),
+            match probe_channels(&device) {
+                Ok(4) => return Some(device),
                 Ok(channels) => {
-                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                    tracing::debug!(channels, "haptics: skipping non-4-channel controller endpoint");
                 }
                 Err(error) => {
-                    tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
+                    tracing::debug!(%error, "haptics: skipping unavailable controller endpoint");
                 }
             }
         }
         None
     }
 
-    /// The controller's endpoint: a render endpoint by its name, with 4 channels.
-    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
-        // SAFETY: COM calls with parameters built here; the property and the
+    /// The controller's endpoint: a render endpoint by its name, with 4 channels;
+    /// and its `EndpointFormFactor` (1 speakers, 3 headphones, 5 a headset), for
+    /// the log.
+    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, Option<u32>)>> {
+        // SAFETY: COM calls with parameters built here; the properties and the
         // mix format are read, then freed.
         unsafe {
             let devices: IMMDeviceEnumerator =
@@ -1292,9 +1301,15 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                candidates.push((device, name));
+                let form_factor = store.GetValue(&FORM_FACTOR).ok().and_then(|mut value| {
+                    let inner = &value.Anonymous.Anonymous;
+                    let form_factor = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal);
+                    let _ = PropVariantClear(&mut value);
+                    form_factor
+                });
+                candidates.push(((device, form_factor), name));
             }
-            Ok(select_endpoint(candidates, |device, _| {
+            Ok(select_endpoint(candidates, |(device, _)| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
                 if format.is_null() {
@@ -1307,14 +1322,14 @@ mod player {
         }
     }
 
-    unsafe fn play(device: &IMMDevice, name: &str) -> windows::core::Result<()> {
+    unsafe fn play(device: &IMMDevice, form_factor: Option<u32>) -> windows::core::Result<()> {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
-                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                tracing::warn!(?form_factor, "haptics: controller returned null mix format; retrying");
                 return Ok(());
             }
             let f = *format;
@@ -1356,7 +1371,7 @@ mod player {
                 set_playing(true);
             }
             tracing::info!(
-                name,
+                ?form_factor,
                 channels,
                 rate,
                 bits,
@@ -1576,16 +1591,13 @@ mod tests {
             (2u32, "Headset (Wireless Controller)".to_owned()),
             (3u32, "Speakers (DualSense Wireless Controller)".to_owned()),
         ];
-        let picked = player::select_endpoint(candidates, |&id, _| match id {
+        let picked = player::select_endpoint(candidates, |&id| match id {
             1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
             2 => Ok(2),
             3 => Ok(4),
             other => panic!("non-DualSense endpoint {other} should not be probed"),
         });
-        assert_eq!(
-            picked,
-            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned()))
-        );
+        assert_eq!(picked, Some(3u32));
 
         // When every matching candidate fails or is non-4-channel, returns None cleanly.
         let none = player::select_endpoint(
@@ -1593,9 +1605,22 @@ mod tests {
                 (10u32, "Speakers (Wireless Controller)".to_owned()),
                 (11u32, "Headset (DualSense Wireless Controller)".to_owned()),
             ],
-            |&id, _| if id == 10 { Err("unavailable") } else { Ok(2) },
+            |&id| if id == 10 { Err("unavailable") } else { Ok(2) },
         );
         assert_eq!(none, None);
+    }
+
+    /// Players hand their log over, and what Windows calls a device can be a person's name: no line has it.
+    #[test]
+    fn no_line_of_the_log_has_an_endpoints_name() {
+        let source = include_str!("haptics.rs").replace("\r\n", "\n");
+        let player = &source[source.find("mod player {").unwrap()..source.find("mod tests {").unwrap()];
+        let lines: Vec<&str> = player.split("tracing::").skip(1).map(|l| &l[..l.find(");").unwrap()]).collect();
+        assert!(lines.len() > 8, "{}", lines.len());
+        for line in lines {
+            let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+            assert!(!words.any(|word| matches!(word, "name" | "FRIENDLY_NAME")), "{line}");
+        }
     }
 
     #[cfg(windows)]

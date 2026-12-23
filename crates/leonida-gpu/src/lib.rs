@@ -103,6 +103,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+pub mod ending;
 mod deferrec;
 #[cfg(any(test, pgo_gen))]
 mod pgo_gate;
@@ -188,6 +189,7 @@ mod titleviews;
 pub mod planes;
 pub mod color;
 mod stall;
+pub use stall::card_wait;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
