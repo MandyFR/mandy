@@ -701,6 +701,8 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LEONIDA_HAPTICS_GAIN_DB"),
     },
+    Start { key: "ds_speaker", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_DS_SPEAKER") },
+    Start { key: "ds_police_radio", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_DS_POLICE_RADIO") },
     Start {
         key: "mfg_unlocker",
         store: Store::Menu,

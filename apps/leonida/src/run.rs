@@ -1112,7 +1112,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| leonida_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 16] = [
         ("controls", "LEONIDA_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1161,6 +1161,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "14" => Some("14"),
             _ => None,
         }),
+        ("ds_speaker", "LEONIDA_DS_SPEAKER", |v| (v == "1").then_some("1")),
+        ("ds_police_radio", "LEONIDA_DS_POLICE_RADIO", |v| (v == "1").then_some("1")),
         // Off is passed on too: it keeps an MFG Unlocker found in leonida's folders out (`fgtools`).
         ("mfg_unlocker", "LEONIDA_MFG_UNLOCKER", |v| match v {
             "1" => Some("1"),
