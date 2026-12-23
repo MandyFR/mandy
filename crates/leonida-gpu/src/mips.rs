@@ -2505,7 +2505,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                // (The device's answer, asked for the count alone: not where
+                                // nothing counts, and the handles' lock is held here.)
+                                if cfg!(feature = "diagnostics") {
+                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
