@@ -22,6 +22,11 @@ struct Flies {
 
 /// All that are out of a hand. Read, and nothing else.
 fn all_that_flies(base: u64, rvas: &RvaTable) -> Vec<Flies> {
+    all_that_is_thrown(base, rvas).into_iter().filter_map(|(f, marks)| (marks & (IS_OUT | IS_OVER) == IS_OUT).then_some(f)).collect()
+}
+
+/// All in the title's list, with their marks: in a hand, in the air, or over.
+fn all_that_is_thrown(base: u64, rvas: &RvaTable) -> Vec<(Flies, u32)> {
     let list = rvas.leonida_rva("thrown_pool");
     let mut reader = trainer::FastSafeReader::new();
     let pool = if list == 0 { None } else { reader.read::<u64>((base + list) as usize) };
@@ -42,16 +47,13 @@ fn all_that_flies(base: u64, rvas: &RvaTable) -> Vec<Flies> {
         }
         let one = first + i * u64::from(each);
         let its = reader.read::<u32>((one + FLIES_MARKS) as usize).unwrap_or(0);
-        if its & IS_OUT == 0 || its & IS_OVER != 0 {
-            continue;
-        }
         let read = (
             reader.read::<u64>((one + FLIES_OBJECT) as usize).map(|o| o & !0xF).filter(|o| *o > 0x10000),
             reader.read::<u32>((one + FLIES_BY) as usize),
             reader.read::<u32>((one + FLIES_WEAPON) as usize),
         );
         if let (Some(object), Some(by), Some(weapon)) = read {
-            all.push(Flies { object, by, weapon });
+            all.push((Flies { object, by, weapon }, its));
         }
     }
     all

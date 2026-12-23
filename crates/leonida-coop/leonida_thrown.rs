@@ -44,6 +44,13 @@ const MADE_TRIES: u8 = 3;
 const BURST_M: f32 = 4.0;
 /// Marks the numbers these are asked of the title under, beside those of the things the players share.
 const THROWN_UID: u32 = 1 << 31;
+/// Asked for this high over where it is to be, each a little higher than the one before: the title does not say which
+/// object it made, and at the place itself is a friend's hand, or this player's, that draws another of the same model.
+const ASKED_OVER_M: f32 = 25.0;
+const ASKED_APART_M: f32 = 6.0;
+/// The one made for it is so near the place asked, and has fallen no further than this since.
+const MADE_WITHIN_M: f32 = 0.5;
+const FALLEN_M: f32 = 3.0;
 /// Put back where it is to be once it is this far off.
 const BACK_FROM_M: f32 = 0.02;
 
@@ -315,7 +322,8 @@ impl Sky for TheTitle<'_, '_> {
         if !is_object_model(base, rvas, resolve_model_id_any(base, rvas, t.model)) {
             return Make::NotYet;
         }
-        let thing = Thing { model: t.model, pos: at, turn: t.turn, ..Thing::default() };
+        let over = ASKED_OVER_M + ASKED_APART_M * (uid % 8) as f32;
+        let thing = Thing { model: t.model, pos: [at[0], at[1], at[2] + over], turn: t.turn, ..Thing::default() };
         let made = make_object(self.0, &mut objects(), uid, &thing);
         OBJECTS_ON.store(true, Ordering::Release);
         if let Make::Made(object) = made {
@@ -355,6 +363,21 @@ impl Sky for TheTitle<'_, '_> {
     fn take_away(&mut self, object: u64) {
         take_away(self.0.base, self.0.rvas, object);
     }
+}
+
+/// Of the `new` objects of its model, the one the title made for what was asked at `pos`: the nearest, right there or fallen
+/// a little since, and none that somebody holds or threw.
+fn thrown_made_at(base: u64, rvas: &RvaTable, pos: [f32; 3], new: impl Iterator<Item = u64>) -> Option<u64> {
+    let theirs = all_that_is_thrown(base, rvas);
+    let off = |object: &u64| {
+        let (_, _, _, is) = trainer::read_entity_basis_and_pos(*object, rvas)?;
+        let [x, y, z] = minus(is, pos);
+        (x.hypot(y) <= MADE_WITHIN_M && (-FALLEN_M..=MADE_WITHIN_M).contains(&z)).then(|| x.hypot(y))
+    };
+    new.filter(|object| theirs.iter().all(|t| t.0.object != *object))
+        .filter_map(|object| Some((off(&object)?, object)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, object)| object)
 }
 
 /// Runs into nothing, and nothing into it.
@@ -666,6 +689,107 @@ mod leonida_thrown_tests {
             things.show(&mut sky, &[(FRIEND, 0, one)], ME, tick, 0.036);
         }
         assert!(sky.held.is_empty() && length(minus(sky.there[0].2, one.pos)) < 0.05);
+    }
+
+    /// The title says of no object that it is the one that was asked for: at that moment a friend draws a grenade of the
+    /// same model, and so does this player.
+    #[test]
+    fn nobody_elses_grenade_is_taken_for_the_one_asked_for() {
+        use super::fake_air::{sky, throws};
+        use super::fake_title::{BASE, Did, Kind, set_place, title};
+        const MODEL: u64 = 0xB0;
+        static KNOWN: OnceLock<[usize; 3]> = OnceLock::new();
+        static ASKED: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+        extern "system" fn number_of(_: u64, to: *mut u32, _: u32) {
+            // SAFETY: what the engine gives the title.
+            unsafe { *to = 5 };
+        }
+        extern "system" fn is_loaded(_: u32) -> u8 {
+            1
+        }
+        extern "system" fn begin(params: *mut trainer::ObjectCreationParams, _: u64, _: u32) -> *mut u8 {
+            params.cast()
+        }
+        extern "system" fn create(params: *mut trainer::ObjectCreationParams, _: u64, _: u64, _: u64, _: u64) -> i32 {
+            // SAFETY: as above.
+            let raw = unsafe { &(*params).raw };
+            let at = |i: usize| f32::from_le_bytes(raw[0x30 + 4 * i..0x34 + 4 * i].try_into().unwrap());
+            *ASKED.lock().unwrap() = Some([at(0), at(1), at(2)]);
+            3
+        }
+        // One model, an object's: its record has its kind at 0 and its key at 0x60; then the table and what is used of it.
+        let [record, table, used] = *KNOWN.get_or_init(|| {
+            let record = Box::leak(Box::new([0u64; 0x10])).as_mut_ptr();
+            // SAFETY: a block that is never freed.
+            unsafe { record.add(0x60 / 8).write(MODEL) };
+            let table = Box::leak(Box::new([record as u64; 8])).as_ptr() as usize;
+            [record as usize, Box::leak(Box::new([table as u64, 8])).as_ptr() as usize, Box::leak(Box::new([Box::leak(Box::new([!0u64; 2])).as_ptr() as u64])).as_ptr() as usize]
+        });
+        let mut t = title();
+        sky(&mut t);
+        let of = |f: *const ()| f as u64 - BASE;
+        t.table.fn_get_model_id_from_hash64 = of(number_of as *const ());
+        t.table.fn_is_model_loaded_by_id = of(is_loaded as *const ());
+        t.table.fn_object_params_init = of(begin as *const ());
+        t.table.fn_create_object_direct = of(create as *const ());
+        t.table.model_info_bitset = used as u64 - BASE;
+        t.table.model_info_array = table as u64 - BASE;
+        t.table.model_info_stride = table as u64 + 8 - BASE;
+        let object = |at: [f32; 3]| {
+            let object = t.make(Kind::Object, at);
+            assert!(trainer::safe_write::<u64>(object as usize + 0x20, record as u64));
+            object
+        };
+        let (me, friend) = (t.player(ME), t.make(Kind::Ped, off(10.0)));
+        let one = [(FRIEND, 0, SaidThrown { model: MODEL, ..lies(1, 10.0) })];
+        let mut things = ThrownThings::default();
+        let update = |things: &mut ThrownThings, tick: u64| {
+            let title = Title {
+                base: BASE,
+                rvas: &t.table,
+                tick,
+                dt_s: 0.036,
+                local_ped: me,
+                local_veh: 0,
+                players: Vec::new(),
+                gone: Vec::new(),
+                copies: Vec::new(),
+            };
+            // What the title made is looked for before anything is asked of it.
+            std::mem::swap(thrown_things().get_or_insert_default(), things);
+            step_objects(&title, true, true);
+            std::mem::swap(thrown_things().get_or_insert_default(), things);
+            things.show(&mut TheTitle(&title), &one, ME, tick, 0.036);
+        };
+        let pictures = |things: &ThrownThings| things.pictures().map(|p| p.1).collect::<Vec<_>>();
+        update(&mut things, 1);
+        let asked = ASKED.lock().unwrap().take().expect("asked of the title");
+        assert!(asked[2] > ME[2] + 20.0, "away from every hand: {asked:?}");
+        // The friend's character and this player draw one each, where the thing is to be; this player throws another that
+        // passes by the place asked for.
+        let hands = [object(off(10.2)), object(off(0.4))];
+        let passes = object([asked[0], asked[1], asked[2] + 0.1]);
+        throws(passes, title_word(BASE, &t.table, t.table.ped_pool, me).unwrap(), 5);
+        update(&mut things, 2);
+        assert!(pictures(&things).is_empty(), "none of those is the one asked for");
+        // The title makes it now; it has fallen a little by the next update.
+        let made = object([asked[0], asked[1], asked[2] - 0.2]);
+        update(&mut things, 3);
+        assert_eq!(pictures(&things), [made]);
+        update(&mut things, 4);
+        assert!(length(minus(super::fake_title::place(made), off(10.0))) < 0.05, "and it is where it is to be");
+        for (hand, at) in hands.into_iter().zip([10.2, 0.4]) {
+            assert!(t.live(hand) && length(minus(super::fake_title::place(hand), off(at))) < 0.01, "theirs is let be");
+        }
+        assert!(t.live(passes) && t.live(friend));
+        // Nothing else is asked for, and it goes once.
+        assert_eq!(*ASKED.lock().unwrap(), None);
+        assert_eq!(things.bursts(FRIEND, off(10.0)).map(|b| b.0), Some(made));
+        assert!(t.did().iter().all(|d| !matches!(d, Did::Deleted(_))));
+        set_place(made, off(10.0));
+        *objects() = Objects { making: Vec::new(), models: Vec::new(), placed: Vec::new(), next: None };
+        OBJECTS_ON.store(false, Ordering::Release);
+        *thrown_things() = None;
     }
 
     #[test]
