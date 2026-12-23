@@ -25,7 +25,7 @@
 //!   cannot be done. `online <host|host:<port>|join:<invitation>|invite|leave|status>` hosts, joins or leaves a
 //!   session as F1's Online tab would (with its name), and logs the session in one line, `***` for its invitation; `online share` logs what the
 //!   players made appear, `online share:see:<0|1>` hides or shows the others', `online share:all:<0|1>` is « share
-//!   everything », and `online together:<...>` does what the F4 menu's page of that name does. `fgsep <metres|0>`,
+//!   everything », `online share:door` pushes the nearest free door, and `online together:<...>` does what the F4 menu's page of that name does. `fgsep <metres|0>`,
 //!   `fgdilated <0|1>` and `fgformats <0|1>` change what DLSS frame generation is told while the game runs, in place
 //!   of `LEONIDA_FG_SEPARATION` (0: DLSS-G's own), `LEONIDA_FG_DILATED` and `LEONIDA_FG_FORMATS`, to compare its
 //!   pictures within one run; these and `menu world.empty <0|1>` a mod can ask for too, with

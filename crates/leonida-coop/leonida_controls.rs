@@ -48,6 +48,23 @@ impl Controls {
     }
 }
 
+impl Controls {
+    /// With the brake down they give this throttle too, from 0 to 1: the wheels turn on the spot and smoke, and are not held
+    /// by a handbrake that is this PC's own.
+    fn with_foot(self, foot: f32, flags: u16) -> Self {
+        if self.brake <= 0.0 || self.throttle != 0.0 || foot <= 0.0 || how_controls_are_written() == AS_BEFORE {
+            return self;
+        }
+        Self { throttle: foot, handbrake: flags & crate::coop::VEH_FLAG_HANDBRAKE != 0, ..self }
+    }
+}
+
+/// The throttle that is not in the state packet, for the brake is, in eighths (`leonida_looks.rs`).
+fn foot_under_the_brake(throttle: f32, throttle_brake: i8, flags: u16) -> u8 {
+    let brakes = throttle_brake < 0 && flags & crate::coop::VEH_FLAG_REVERSE_GEAR == 0;
+    if brakes && throttle > 0.05 { (throttle.min(1.0) * 8.0).round() as u8 } else { 0 }
+}
+
 /// The controls of a road vehicle, by the title's own look-up.
 fn controls_of(base: u64, rvas: &RvaTable, veh: u64) -> Option<u64> {
     let number = entity_number(rvas, veh);
@@ -228,5 +245,24 @@ mod leonida_controls_tests {
         assert!(told(&t, car, 0.0, -64, crate::coop::VEH_FLAG_REVERSE_GEAR, false)[1] < -0.4);
         let [_, foot, brake, _] = told(&t, car, 0.0, -127, 0, false);
         assert_eq!((foot, brake), (0.0, 1.0));
+    }
+
+    #[test]
+    fn brake_and_throttle_together_are_both_seen() {
+        use crate::coop::{VEH_FLAG_HANDBRAKE, pack_veh_throttle_brake};
+        // What their game says of it.
+        let (said, flags) = pack_veh_throttle_brake(0.9, 1.0, 0);
+        assert_eq!((said, foot_under_the_brake(0.9, said, flags)), (-127, 7));
+        for (throttle, brake) in [(0.9, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+            let (said, flags) = pack_veh_throttle_brake(throttle, brake, 0);
+            assert_eq!(foot_under_the_brake(throttle, said, flags), 0, "{throttle} {brake}");
+        }
+        // And what is done with it here, where the vehicle stands.
+        let is = Controls::said(0.0, said, flags, true).with_foot(0.875, flags);
+        assert_eq!((is.throttle, is.brake, is.handbrake), (0.875, 1.0, false));
+        let held = flags | VEH_FLAG_HANDBRAKE;
+        assert!(Controls::said(0.0, said, held, true).with_foot(0.875, held).handbrake, "theirs is on");
+        // A foot said a moment ago does not stay on once the brake is let go.
+        assert_eq!(Controls::said(0.0, 0, 0, true).with_foot(0.875, 0), Controls { handbrake: true, ..Controls::default() });
     }
 }

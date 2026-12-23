@@ -1766,6 +1766,7 @@ struct CoopRuntime {
     last_said: Option<CoopPacket>, // Leonida: `leonida_halt.rs`.
     stood_ms: u64,
     went: Option<Went>,
+    moments: OwnMoments,
     meanwhile: Meanwhile,
     socket: Option<UdpSocket>,
     /// Paired IPv4 LAN socket on the same port when `socket` is IPv6 (Windows `IPV6_V6ONLY` safe!).
@@ -1967,6 +1968,7 @@ impl CoopRuntime {
             last_said: None,
             stood_ms: 0,
             went: None,
+            moments: OwnMoments::new(),
             meanwhile: Meanwhile::new(),
             socket: None,
             ipv4_socket: None,
@@ -12596,6 +12598,7 @@ fn bind_dual_stack_udp(
 
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     (rt.receiver, rt.last_said, rt.went) = (None, None, None);
+    rt.moments = OwnMoments::new();
     rt.meanwhile = Meanwhile::new();
     // (The tests read their sockets in the update: they send and look at once.)
     if !cfg!(test)
@@ -17233,6 +17236,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         .clamp(1.0 / 240.0, 0.1);
     rt.last_step = Some(now);
     note_update(&mut rt, now_ms, dt, local); // Leonida.
+    let place_ms = moment_of_own_place(&mut rt, now_ms, local); // Leonida: `leonida_moment.rs`.
     actions.tick_dt_s = dt;
     rt.story.local_cutscene_active =
         local.cutscene_active || COOP_LOCAL_CUTSCENE_ACTIVE.load(Ordering::Relaxed);
@@ -20472,6 +20476,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Burns(heard) => hear_burns(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Named(heard) => hear_named(&rt, heard, now_ms),               // Leonida.
             MycpPacket::Colours(heard) => hear_colours(&rt, heard),                   // Leonida.
+            MycpPacket::Room(heard) => hear_room(&rt, heard),                         // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -21677,7 +21682,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             action_flags: act_flags_tx,
             health_pct: local.health_pct.min(100),
             aim_pos: tx_aim_pos,
-            tx_stamp_ms: now_ms as u32,
+            tx_stamp_ms: place_ms,
             weapon_hash: local.weapon_hash,
             weather_id: local.weather_id,
             hour: local.hour,
@@ -21769,6 +21774,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     ask_the_time(&mut rt, now_ms); // Leonida.
     say_again(&rt, now_ms);
     say_looks(&rt, now_ms);
+    say_room(&rt, now_ms);
     say_doors(&rt, now_ms);
     say_burns(&rt, now_ms);
 
@@ -22357,6 +22363,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
 include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
+include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
@@ -22373,6 +22380,7 @@ include!("../leonida_reach_tests.rs");
 #[cfg(test)]
 mod leonida_duo_tests {
     include!("../leonida_duo_tests.rs");
+    include!("../leonida_slide_tests.rs");
     include!("../leonida_doors_tests.rs");
     include!("../leonida_wheel_tests.rs");
 }

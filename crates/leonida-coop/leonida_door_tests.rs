@@ -1547,7 +1547,7 @@ fn direct_a_friend_who_sends_anything_breaks_nothing() {
             away: 7,
             seq: 3,
             lamps: 3,
-            streets: 9,
+            foot: 8,
         }
         .encode(),
         TimePacket {
@@ -1660,17 +1660,13 @@ fn direct_only_players_of_the_session_are_in_a_race() {
 /// and nothing of what the other is told.
 #[test]
 fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own() {
-    use menyoo_mp_proto::{looks::LooksPacket, named::PKT_NAMED};
+    use menyoo_mp_proto::named::PKT_NAMED;
     let (_shut, host, secret) = Shut::direct();
     let mut older = Pal::comes(FRIEND, host, Some(secret.clone()));
     let mut newer = Pal::comes(OTHER, host, Some(secret));
     let mut all = [&mut older, &mut newer];
     assert!(until(&mut all, |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
-    let looks = LooksPacket { peer_id: OTHER, seq: 1, streets: 10, ..LooksPacket::default() };
-    // (Sealed as the engine does: this kind has the number of the door's own, which `Pal::send` leaves as they are.)
-    let door = newer.door.as_ref().unwrap();
-    let sealed = door.seals(door.at(host).unwrap(), &looks.encode()).unwrap();
-    newer.sends_as_it_is(Way::Straight(host), &sealed);
+    newer.send(Way::Straight(host), &RoomPacket { peer_id: OTHER, things: 120 }.encode());
     let mut all = [&mut older, &mut newer];
     assert!(until(&mut all, |_| leonida_far_guests().is_some_and(|g| !g.is_empty())));
     let guests = leonida_far_guests().unwrap();

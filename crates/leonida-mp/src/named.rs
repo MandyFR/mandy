@@ -72,6 +72,40 @@ impl NamedPacket {
     }
 }
 
+/// The packet's kind by which a player says that their game takes lists of their own; an older one is not heard to say it.
+pub const PKT_ROOM: u8 = 0xAD;
+const ROOM_SIZE: usize = 14;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomPacket {
+    pub peer_id: u32,
+    /// How many of a host's cars and people their game has room for.
+    pub things: u16,
+}
+
+impl RoomPacket {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::with_capacity(ROOM_SIZE);
+        w.write_bytes(&COOP_MAGIC);
+        w.write_bytes(&[COOP_PROTO_VER, PKT_ROOM, MARK, VERSION]);
+        w.write_u32(self.peer_id);
+        w.write_u16(self.things);
+        w.into_vec()
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != ROOM_SIZE
+            || buf[..4] != COOP_MAGIC
+            || buf[4..8] != [COOP_PROTO_VER, PKT_ROOM, MARK, VERSION]
+        {
+            return None;
+        }
+        let mut r = WireReader::new(&buf[8..]);
+        let (peer_id, things) = (r.read_u32()?, r.read_u16()?);
+        (peer_id != 0).then_some(Self { peer_id, things })
+    }
+}
+
 /// The packet's kind that has the colours of some of the host's cars, said a few times when a guest first gets them.
 pub const PKT_COLOURS: u8 = 0xAC;
 const COLOURS_HEAD: usize = 14;
@@ -140,6 +174,15 @@ impl ColoursPacket {
 mod tests {
     use super::*;
     use crate::myrl::MAX_RELAY_INNER_PAYLOAD;
+
+    #[test]
+    fn the_room_there_is_is_read_as_it_was_written() {
+        let one = RoomPacket { peer_id: 7, things: 462 };
+        let bytes = one.encode();
+        assert_eq!(RoomPacket::decode(&bytes), Some(one));
+        (0..bytes.len()).for_each(|n| assert_eq!(RoomPacket::decode(&bytes[..n]), None));
+        assert_eq!(RoomPacket::decode(&RoomPacket { peer_id: 0, things: 9 }.encode()), None);
+    }
 
     #[test]
     fn colours_are_read_as_they_were_written() {

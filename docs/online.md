@@ -206,6 +206,14 @@ further than 0.26 s in a vehicle and 0.12 s on foot: with a friend that far away
 drawn late by the rest. A player whose packets stop slows down and stands. A game that stands still (a loading, the map, a
 hitch) says so for its player, who then stands at the others' and stays in the session however long it takes.
 
+**Who falls is seen falling** (`leonida_fall.rs`). A player goes down faster than 2.5 m/s and this PC has no ground under
+them: their character lets go of its walk and gets their speed at every update, with what it takes to come up to them, and
+falls by the game's own fall. It is given no place, unless something holds it up for a fifth of a second. Of falls of 3, 10
+and 40 m, on the engine's own code and a game of the tests: it was moved by hand up to 154 times and as much as 1.4 m off
+its player's height; now once at most, and half a metre. Who is knocked down is known by the state of their body, and their
+character, once it tumbles too, is pushed towards them ten times a second when it is more than 35 cm away; it is put where
+they are from 6 m on. Nothing more is sent for any of it. `LEONIDA_ONLINE_FALLS=0` turns it off.
+
 What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
 the key, and not once the title has its player in the seat: the others see the way to the door as it is walked.
@@ -278,7 +286,10 @@ is as it was last said once it is there (the last 128). **No lock is touched**: 
 is not moved, whatever a friend does to it in theirs, and so does one whose lock cannot be read for sure. In a story the
 doors are the host's (above). The game's objects are not all gone through at each update: a sixtieth of them is, only
 those within 60 m are asked whether they are doors, and those that are, 64 at most, are read fifteen times a second.
-`LEONIDA_ONLINE_DOORS=0`: your doors are your own. An earlier version leaves the doors out and goes on as before.
+`LEONIDA_ONLINE_DOORS=0`: your doors are your own. An earlier version leaves the doors out and goes on as before. To try
+them with no hand on the game: the test command `online share:door` pushes the free door nearest to the player as if they
+had, the pretend player of `--scenario portes` moves it back four seconds later, and the log says where each one was to be
+and is.
 
 **A vehicle belongs to who drives it, and after that to who left it.** What it suffers - a door, a tyre, fire, that it blows
 up - is found in their game alone and told to the others, whose games show it and find nothing of their own
@@ -300,7 +311,24 @@ up - is found in their game alone and told to the others, whose games show it an
 
 The wheel, the pedals and the handbrake of that vehicle are written at each update as their player has them
 (`crates/leonida-coop/leonida_controls.rs`). They were *added* to what there was: a light foot was full throttle soon after,
-and stayed so once they had let go.
+and stayed so once they had let go. Brake and throttle together, the wheels turning on the spot, are both seen: the state
+packet has room for one of the two, and the throttle goes with the indicators (`crates/leonida-mp/src/looks.rs`).
+
+**A car that slides** - a half turn on the handbrake - asks for more than the rest, for it turns by 200 degrees a second and
+goes another way than its nose does:
+
+- The place an update reads is the one the title made for the picture before, and it was said with the time of the update: up
+  to a picture off, now more, now less. At 100 km/h that is half a metre, and the car shivered by as much as those times
+  differ. Now a place has the time it was made for. Which of the title's moments that is, the player's own way says: what
+  they went between two updates, by their speed, is a time, and the clock that shows the same time is the one
+  (`crates/leonida-coop/leonida_moment.rs`; `LEONIDA_ONLINE_MOMENT=0`: as before).
+- How fast it turns is read from the title, and how that changes is foreseen, up to where the turn ends. What a packet says
+  otherwise is made good as a door with a damper closes, and not at once (`crates/leonida-mp/src/course.rs`).
+- What stands here for it turns as fast as theirs, and a quarter of what is missing by the next picture besides, at a stand as
+  well. It was brought round by a spring: 28 to 52 degrees behind in a half turn, and a car that turned on the spot stayed
+  as it stood (`crates/leonida-coop/leonida_turns.rs`; `LEONIDA_ONLINE_TURNS=0`: as before).
+
+The numbers: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_slides`.
 
 `LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
 face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.

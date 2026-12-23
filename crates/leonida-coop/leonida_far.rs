@@ -670,7 +670,7 @@ fn say_room_for_streets(base: u64, rvas: &RvaTable, tick: u64) {
     };
     let room = handles.min(left(rvas.vehicle_pool)).min(left(rvas.ped_pool)).clamp(24, 600);
     let part = BROUGHT.lock().unwrap_or_else(|e| e.into_inner()).part_that_fits();
-    crate::coop::leonida_say_streets(((room as f32 * part) as u32 / 12).max(2) as u8);
+    crate::coop::leonida_say_streets(((room as f32 * part) as u16).max(24));
 }
 
 /// How long it takes a guest's game to make the host's things and bring them along, an update.

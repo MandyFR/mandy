@@ -2,11 +2,11 @@
 // for Leonida.
 //
 // The engine sends one list to whoever is within 140 m of the host, of what is within 100 m of the middle between the two.
-// A guest whose game says so (`leonida-mp`'s `looks.rs`) has their own instead: what they can see from where they stand,
+// A guest whose game says so has their own instead: what they can see from where they stand,
 // each thing as often as it matters to them, and once a second all of it by number (`named.rs`). An older game goes on
 // getting what it got, packet for packet.
 
-use menyoo_mp_proto::named::{COLOURS_MOST, ColoursPacket, NamedPacket};
+use menyoo_mp_proto::named::{COLOURS_MOST, ColoursPacket, NamedPacket, RoomPacket};
 
 pub(crate) use menyoo_mp_proto::named::CarColours;
 
@@ -26,6 +26,57 @@ pub(crate) fn leonida_far_is_on() -> bool {
         }
         !off
     })
+}
+
+/// How many of a host's things each player's game has room for, this PC's own among them, and when that was said last.
+struct Rooms {
+    own: u16,
+    said: u16,
+    said_ms: u64,
+    others: Vec<(u32, u16)>,
+}
+
+static ROOMS: Mutex<Rooms> = Mutex::new(Rooms { own: 0, said: 0, said_ms: 0, others: Vec::new() });
+const ROOM_EVERY_MS: u64 = 2_000;
+
+fn rooms() -> std::sync::MutexGuard<'static, Rooms> {
+    ROOMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many of a host's cars and people this game has room for; 0: it takes them as older engines send them.
+pub(crate) fn leonida_say_streets(things: u16) {
+    rooms().own = things;
+}
+
+/// The same that player `peer_id` said, 0 while they have not.
+fn streets_of(peer_id: u32) -> u16 {
+    rooms().others.iter().find(|r| r.0 == peer_id).map_or(0, |r| r.1)
+}
+
+/// Says it, when it is time. In a session with a door only: an older engine has no use for the packet.
+fn say_room(rt: &CoopRuntime, now_ms: u64) {
+    if rt.door.is_none() || rt.peers.is_empty() {
+        return;
+    }
+    let mut rooms = rooms();
+    rooms.others.retain(|r| rt.peers.iter().any(|p| p.peer_id == r.0));
+    let due = now_ms.saturating_sub(rooms.said_ms) >= ROOM_EVERY_MS;
+    if !due || rooms.own == 0 && rooms.said == 0 {
+        return;
+    }
+    (rooms.said, rooms.said_ms) = (rooms.own, now_ms);
+    let packet = RoomPacket { peer_id: rt.local_peer_id, things: rooms.own };
+    drop(rooms);
+    send_raw_to_all_locked(rt, &packet.encode());
+}
+
+fn hear_room(rt: &CoopRuntime, heard: RoomPacket) {
+    if rt.peers.iter().all(|p| p.peer_id != heard.peer_id) {
+        return;
+    }
+    let mut rooms = rooms();
+    rooms.others.retain(|r| r.0 != heard.peer_id);
+    rooms.others.push((heard.peer_id, heard.things));
 }
 
 /// Whether player `id` has a list of their own. In a mission of the host's everybody gets the engine's, with its cast.
@@ -56,7 +107,7 @@ pub(crate) fn leonida_far_guests() -> Option<Vec<FarGuest>> {
     let guest = |p: &RemotePeer| FarGuest {
         id: p.peer_id,
         at: if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos },
-        room: usize::from(streets_of(p.peer_id)) * 12,
+        room: usize::from(streets_of(p.peer_id)),
     };
     Some(rt.peers.iter().filter(there).map(guest).collect())
 }

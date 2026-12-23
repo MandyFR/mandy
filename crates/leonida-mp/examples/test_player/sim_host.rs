@@ -37,6 +37,10 @@ pub struct Guest {
     pub aiming: u32,
     pub trigger: u32,
     pub jumping: u32,
+    pub tumbling: u32,
+    pub climbing: u32,
+    /// The states on the way down at more than 5 m/s.
+    pub falling: u32,
     pub shots: u32,
     pub cars: Vec<u64>,
     pub weapons: Vec<u32>,
@@ -430,6 +434,9 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         aiming: 0,
         trigger: 0,
         jumping: 0,
+        tumbling: 0,
+        climbing: 0,
+        falling: 0,
         shots: 0,
         cars: Vec::new(),
         weapons: Vec::new(),
@@ -497,6 +504,9 @@ fn note_state(g: &mut Guest, s: &CoopStatePacket, host: [f32; 3], now: Instant) 
     g.aiming += is(ACT_AIM);
     g.trigger += is(ACT_FIRE);
     g.jumping += is(ACT_JUMP);
+    g.tumbling += is(ACT_RAGDOLL);
+    g.climbing += u32::from(s.ext_action_flags & EXT_ACT_CLIMB != 0);
+    g.falling += u32::from(s.vel[2] < -5.0);
     if s.flags & FLAG_IN_VEHICLE != 0 && s.seat_idx == 0 {
         g.driving += 1;
         g.boot_open += u32::from(s.door_mask == DOOR_BIT_TRUNK);

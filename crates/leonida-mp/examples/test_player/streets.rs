@@ -5,12 +5,11 @@ use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
-use leonida_mp::looks::LooksPacket;
-use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket};
+use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket, RoomPacket};
 use leonida_mp::*;
 
-/// Room for six hundred things, in dozens.
-const ROOM: u8 = 50;
+/// Room for so many things.
+const ROOM: u16 = 600;
 const TOLD_EVERY: Duration = Duration::from_secs(5);
 /// What a packet is longer by on its way: its seal and the heads of a datagram.
 const AROUND_A_PACKET: usize = 23 + 28;
@@ -18,7 +17,6 @@ const AROUND_A_PACKET: usize = 23 + 28;
 /// What a host's game told this player of its streets.
 #[derive(Default)]
 pub struct Streets {
-    seq: u16,
     bytes: usize,
     since: Option<Instant>,
     named: Option<NamedPacket>,
@@ -28,9 +26,8 @@ pub struct Streets {
 
 impl Streets {
     /// That this player takes lists of their own, once a second.
-    pub fn says(&mut self, me: u32) -> Vec<u8> {
-        self.seq = self.seq.wrapping_add(1);
-        LooksPacket { peer_id: me, seq: self.seq, streets: ROOM, ..LooksPacket::default() }.encode()
+    pub fn says(me: u32) -> Vec<u8> {
+        RoomPacket { peer_id: me, things: ROOM }.encode()
     }
 
     pub fn heard(&mut self, packet: &MycpPacket, bytes: usize, me: [f32; 3], now: Instant) -> Option<String> {

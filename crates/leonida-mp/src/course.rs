@@ -55,6 +55,9 @@ pub struct Reach {
     pub jolt_m: f32,
     /// Farther than this from where it is shown is a jump: there at once.
     pub jump_m: f32,
+    /// The same of its heading: its turning speed changes by no more than this, in degrees/s². 0: what was foreseen wrong
+    /// of it only fades, and nothing is foreseen of how its turning changes.
+    pub hardest_turn: f32,
 }
 
 /// Somebody on foot stops and turns on the spot: what is foreseen too far slides.
@@ -65,6 +68,7 @@ pub const ON_FOOT: Reach = Reach {
     hardest: 120.0,
     jolt_m: 0.09,
     jump_m: 6.0,
+    hardest_turn: 0.0,
 };
 /// A vehicle changes its way slowly, and covers a lot of it.
 pub const IN_VEHICLE: Reach = Reach {
@@ -74,6 +78,7 @@ pub const IN_VEHICLE: Reach = Reach {
     hardest: 70.0,
     jolt_m: 0.06,
     jump_m: 12.0,
+    hardest_turn: 2_500.0,
 };
 
 /// The places kept: half a second of a PC at 30 frames a second.
@@ -85,6 +90,15 @@ const OVERDUE_MS: f32 = 40.0;
 const SLOWS_MS: f32 = 80.0;
 /// How far back the speed is looked at to see how it changes, in ms.
 const PULL_OVER_MS: (i32, i32) = (45, 260);
+/// How far back it is looked at how fast one turns, and before that how fast they did, in ms.
+const TURN_OVER_MS: i32 = 35;
+const TURN_BEFORE_MS: i32 = 100;
+/// The strongest change of turning believed, in degrees/s².
+const TWIST: f32 = 1_200.0;
+/// How stiff the damper of a heading is, per second: two thirds of what was wrong are gone after two of these.
+const TURN_DAMPER: f32 = 14.0;
+/// Farther off than this a heading is put right at once, in degrees.
+const TURN_JUMP_DEG: f32 = 100.0;
 /// How long a line that was slow is not trusted: so many spans of so many ms.
 const TOOK_SPANS: usize = 4;
 const TOOK_SPAN_MS: i32 = 700;
@@ -103,6 +117,8 @@ pub struct Shown {
     pub pose: EvaluatedPose,
     /// The speed to add to theirs to be there at the next look too, while what was wrong fades.
     pub mends: [f32; 3],
+    /// How fast it turns as shown, in degrees a second, if that is foreseen ([`Reach::hardest_turn`]).
+    pub turns: Option<f32>,
 }
 
 /// The way of one player, or of their vehicle.
@@ -112,6 +128,10 @@ pub struct Course {
     len: usize,
     /// How the speed of the last place has been changing, in m/s².
     pull: [f32; 3],
+    /// How fast they turned there, in degrees a second, and how that has been changing.
+    turning: (f32, f32),
+    /// The heading they were drawn at last, and how fast that turned.
+    nose: (f32, f32),
     /// Where they were drawn last and how fast, and how long before that the look before it was.
     drawn: ([f32; 3], [f32; 3]),
     step_ms: f32,
@@ -152,6 +172,8 @@ impl Course {
             known: [NOWHERE; KNOWN],
             len: 0,
             pull: [0.0; 3],
+            turning: (0.0, 0.0),
+            nose: (0.0, 0.0),
             drawn: ([0.0; 3], [0.0; 3]),
             step_ms: 0.0,
             turned: [0.0; 3],
@@ -247,6 +269,7 @@ impl Course {
             return;
         }
         self.pull = self.pull_of_last(reach);
+        self.turning = self.turning_of_last(reach);
         // (No speed at all, from one place to the next, is a game that stands still, and then one that goes on.)
         let known = &self.known[..self.len];
         if let [.., last, now] = known
@@ -269,6 +292,11 @@ impl Course {
         ];
         for (off, (right, before)) in self.turned.iter_mut().zip(turns) {
             *off = wrap_angle_deg(*off + shortest_angle_delta_deg(right, before));
+        }
+        if reach.hardest_turn > 0.0 {
+            // (Its heading goes there by itself: `goes_on_turning`; one put right at once - an aircraft over the top of a
+            // loop looks the other way, and stands on its head - has the rest of it at once as well.)
+            self.turned = if self.turned[0].abs() > TURN_JUMP_DEG { [0.0; 3] } else { [0.0, self.turned[1], self.turned[2]] };
         }
     }
 
@@ -325,8 +353,47 @@ impl Course {
         }
     }
 
+    /// How fast they turn at the last place, and how that changes. One place says it by two pictures of their game, and so
+    /// up to a third wrong: it is the mean of those of the last moment, carried on to the last.
+    fn turning_of_last(&self, reach: &Reach) -> (f32, f32) {
+        let Some(last) = self.newest() else {
+            return (0.0, 0.0);
+        };
+        if reach.hardest_turn <= 0.0 {
+            return (last.yaw_rate_deg_s, 0.0);
+        }
+        // (The mean turning speed of those places, and how long ago that was.)
+        let mean = |from: i32, to: i32| {
+            let (mut n, mut rate, mut ago) = (0.0f32, 0.0f32, 0.0f32);
+            for p in &self.known[..self.len] {
+                let was = since(last.stamp_ms, p.stamp_ms);
+                if (from..to).contains(&was) {
+                    n += 1.0;
+                    rate += p.yaw_rate_deg_s;
+                    ago += was as f32 * 0.001;
+                }
+            }
+            (n > 0.0).then(|| (rate / n, ago / n))
+        };
+        let Some((now, ago)) = mean(0, TURN_OVER_MS) else {
+            return (last.yaw_rate_deg_s, 0.0);
+        };
+        let Some((then, before)) = mean(TURN_OVER_MS, TURN_BEFORE_MS) else {
+            return (now, 0.0);
+        };
+        let twist = ((now - then) / (before - ago).max(0.02)).clamp(-TWIST, TWIST);
+        let rate = now + twist * ago;
+        // (Who comes out of a turn does not go into the other by that.)
+        (if rate * now < 0.0 { 0.0 } else { rate }, twist)
+    }
+
     /// Where they were, or are, at `at` of this PC's time, as far as that is known.
     fn right_at(&self, at: u32) -> Option<EvaluatedPose> {
+        self.right_and_turning_at(at).map(|r| r.0)
+    }
+
+    /// The same, and how fast they turn, in degrees a second, and how that changes.
+    fn right_and_turning_at(&self, at: u32) -> Option<(EvaluatedPose, (f32, f32))> {
         let last = *self.newest()?;
         let ahead = since(at, last.stamp_ms);
         if ahead > 0 {
@@ -337,23 +404,26 @@ impl Course {
             .windows(2)
             .find(|w| since(at, w[1].stamp_ms) <= 0);
         let Some(&[a, b]) = pair.filter(|_| since(at, first.stamp_ms) > 0) else {
-            return Some(pose(if ahead == 0 { &last } else { &first }));
+            let one = if ahead == 0 { &last } else { &first };
+            return Some((pose(one), (one.yaw_rate_deg_s, 0.0)));
         };
         let span = since(b.stamp_ms, a.stamp_ms).max(1) as f32;
         let t = since(at, a.stamp_ms) as f32 / span;
         let between = |a: f32, b: f32| wrap_angle_deg(a + shortest_angle_delta_deg(a, b) * t);
-        Some(pose(&PoseSnapshot {
+        let turns = shortest_angle_delta_deg(a.yaw_deg, b.yaw_deg) * 1000.0 / span;
+        let place = PoseSnapshot {
             pos: hermite_or_lerp_pos(a.pos, a.vel, b.pos, b.vel, span * 0.001, t),
             vel: vec3_add(a.vel, vec3_scale(vec3_sub(b.vel, a.vel), t)),
             yaw_deg: between(a.yaw_deg, b.yaw_deg),
             pitch_deg: between(a.pitch_deg, b.pitch_deg),
             roll_deg: between(a.roll_deg, b.roll_deg),
             ..a
-        }))
+        };
+        Some((pose(&place), (turns, 0.0)))
     }
 
-    /// `last`, carried on by `ahead` ms.
-    fn foreseen(&self, last: &PoseSnapshot, ahead: f32) -> EvaluatedPose {
+    /// `last`, carried on by `ahead` ms, and how fast it turns there.
+    fn foreseen(&self, last: &PoseSnapshot, ahead: f32) -> (EvaluatedPose, (f32, f32)) {
         // While the next packet is only as late as they are; then ever slower.
         let sure = self.due_ms() + OVERDUE_MS;
         let over = (ahead - sure).max(0.0);
@@ -371,6 +441,9 @@ impl Course {
         let way = |axis: usize, s: f32| last.pos[axis] + v[axis] * s + 0.5 * a[axis] * s * s;
         let fast = |axis: usize, s: f32| (v[axis] + a[axis] * s) * goes_on;
         let stands = s > stops_s;
+        let (rate, twist) = self.turning;
+        // Who stops turning stands at the end, and does not turn back.
+        let turned_s = if rate * twist < 0.0 { s.min(-rate / twist) } else { s };
         let mut seen = pose(&PoseSnapshot {
             pos: [way(0, flat_s), way(1, flat_s), way(2, s)],
             vel: [
@@ -378,11 +451,12 @@ impl Course {
                 if stands { 0.0 } else { fast(1, s) },
                 fast(2, s),
             ],
-            yaw_deg: wrap_angle_deg(last.yaw_deg + last.yaw_rate_deg_s * s),
+            yaw_deg: wrap_angle_deg(last.yaw_deg + rate * turned_s + 0.5 * twist * turned_s * turned_s),
             ..*last
         });
+        let turns = if turned_s < s { (0.0, 0.0) } else { ((rate + twist * s) * goes_on, twist * goes_on) };
         seen.extrapolated_ms = (ahead - self.due_ms()).max(0.0) as u32;
-        seen
+        (seen, turns)
     }
 
     /// Where to draw them at `now_ms`; call it once a frame. `least_late_ms`: how late they are shown at the least.
@@ -398,7 +472,7 @@ impl Course {
             self.late_ms + (want - self.late_ms).clamp(-turn, turn)
         });
         let at = now_ms.wrapping_sub(self.late_ms as u32);
-        let right = self.right_at(at)?;
+        let (right, turns) = self.right_and_turning_at(at)?;
         self.shown = Some((at, now_ms));
         self.step_ms = dt.unwrap_or(0.0);
         let was = self.drawn;
@@ -414,11 +488,22 @@ impl Course {
             _ => (right.pos, right.vel),
         };
         self.turned = vec3_scale(self.turned, fades(self.step_ms, reach.fade_ms));
-        let [yaw_deg, pitch_deg, roll_deg] = [
+        let as_theirs = (right.yaw_deg, turns.0);
+        self.nose = match dt {
+            Some(dt) if dt < UNSEEN_MS => {
+                goes_on_turning(self.nose, (right.yaw_deg, turns.0, turns.1), dt, reach).unwrap_or(as_theirs)
+            }
+            _ => as_theirs,
+        };
+        let [mut yaw_deg, pitch_deg, roll_deg] = [
             wrap_angle_deg(right.yaw_deg + self.turned[0]),
             wrap_angle_deg(right.pitch_deg + self.turned[1]),
             wrap_angle_deg(right.roll_deg + self.turned[2]),
         ];
+        let foreseen = reach.hardest_turn > 0.0;
+        if foreseen {
+            yaw_deg = self.nose.0;
+        }
         let pose = EvaluatedPose {
             pos: self.drawn.0,
             yaw_deg,
@@ -430,6 +515,7 @@ impl Course {
         Some(Shown {
             pose,
             mends: vec3_sub(self.drawn.1, right.vel),
+            turns: foreseen.then_some(self.nose.1),
         })
     }
 
@@ -443,6 +529,11 @@ impl Course {
         let held = (pos, [0.0; 3]);
         self.drawn = goes_on(held, &right, self.step_ms, reach).unwrap_or((right.pos, right.vel));
         (self.drawn.0, vec3_sub(self.drawn.1, right.vel))
+    }
+
+    /// How fast they turned at the last place known, by what they said, in degrees a second.
+    pub const fn turned_at(&self) -> f32 {
+        self.turning.0
     }
 
     /// How far past the last place known they were shown last.
@@ -498,6 +589,38 @@ fn goes_on(
         wanted
     };
     Some((vec3_add(pos, vec3_scale(vel, s)), vel))
+}
+
+/// The same of a heading, in degrees, drawn at `nose` and turning at `rate`, that should be at `right`, turn at `turns` and
+/// change that by `twist`: the next one, and how fast it turns then. What a packet says otherwise than foreseen is not made
+/// good at once with a jerk of the turning, but as a door closes that has a good damper; what is foreseen of its turning
+/// costs no delay by that.
+fn goes_on_turning(
+    (nose, rate): (f32, f32),
+    (right, turns, twist): (f32, f32, f32),
+    dt: f32,
+    reach: &Reach,
+) -> Option<(f32, f32)> {
+    if dt < 0.5 {
+        return Some((nose, rate));
+    }
+    let s = dt * 0.001;
+    // How far off it was at the last look, from where it should have been then, and how much slower it turned.
+    let off = shortest_angle_delta_deg(nose, wrap_angle_deg(right - turns * s + 0.5 * twist * s * s));
+    if off.abs() > TURN_JUMP_DEG {
+        return None;
+    }
+    let slower = turns - twist * s - rate;
+    let left = fades(dt, 1000.0 / TURN_DAMPER);
+    let by = slower + TURN_DAMPER * off;
+    let next = turns - (slower - TURN_DAMPER * by * s) * left;
+    let most = reach.hardest_turn * s;
+    let hard = next - rate;
+    if hard.abs() > most {
+        let rate = rate + hard.clamp(-most, most);
+        return Some((wrap_angle_deg(nose + rate * s), rate));
+    }
+    Some((wrap_angle_deg(right - (off + by * s) * left), next))
 }
 
 fn pose(p: &PoseSnapshot) -> EvaluatedPose {
@@ -634,6 +757,76 @@ mod tests {
             }
         }
         assert!(worst < 0.05, "{worst} m off at the worst");
+    }
+
+    /// A half turn on the handbrake: its heading and how fast it turns, `t` ms after it was pulled.
+    fn half_turn(t: f32) -> (f32, f32) {
+        const TWIST: f32 = 950.0;
+        const FAST: f32 = 190.0;
+        let (ramp, held) = (FAST / TWIST, 0.75);
+        let s = t * 0.001;
+        if s <= 0.0 {
+            (0.0, 0.0)
+        } else if s < ramp {
+            (0.5 * TWIST * s * s, TWIST * s)
+        } else if s < ramp + held {
+            (0.5 * FAST * ramp + FAST * (s - ramp), FAST)
+        } else {
+            let left = (2.0 * ramp + held - s).max(0.0);
+            (FAST * (ramp + held) - 0.5 * TWIST * left * left, TWIST * left)
+        }
+    }
+
+    /// Seen 60 times a second, told as often, 13 ms on the way and up to 8 more: how far off its heading is at the worst, how
+    /// far past the end it turns, and the hardest change of its turning from one look to the next.
+    fn half_turn_seen(reach: &Reach) -> (f32, f32, f32) {
+        let mut course = Course::new();
+        let mut on_the_way = std::vec::Vec::new();
+        let (mut worst, mut past, mut hard) = (0.0f32, 0.0f32, 0.0f32);
+        let mut were = (0.0f32, 0.0f32);
+        for i in 0..240u32 {
+            let now = 1_000 + i * 17;
+            let (yaw_deg, yaw_rate_deg_s) = half_turn(now as f32 - 2_000.0);
+            let place = PoseSnapshot { stamp_ms: now, yaw_deg, yaw_rate_deg_s, ..Default::default() };
+            on_the_way.push((now + 13 + (i * 5) % 9, place));
+            on_the_way.retain(|(there, place)| {
+                if *there <= now {
+                    course.hear(*place, *there, reach);
+                }
+                *there > now
+            });
+            let Some(seen) = course.look(now, reach, 0.0) else { continue };
+            let yaw = seen.pose.yaw_deg;
+            let turns = shortest_angle_delta_deg(were.0, yaw) / 0.017;
+            if i > 30 {
+                worst = worst.max(shortest_angle_delta_deg(yaw_deg, yaw).abs());
+                past = past.max(yaw.rem_euclid(360.0) - half_turn(1e9).0);
+                hard = hard.max((turns - were.1).abs());
+            }
+            were = (yaw, turns);
+        }
+        (worst, if past > 100.0 { 0.0 } else { past }, hard)
+    }
+
+    #[test]
+    fn a_half_turn_is_seen_as_it_is_and_ends_where_it_does() {
+        let (worst, past, hard) = half_turn_seen(&IN_VEHICLE);
+        // It was carried on as fast as last heard, and what that was off by came at once: no farther off, but with a jerk.
+        let before = half_turn_seen(&Reach { hardest_turn: 0.0, ..IN_VEHICLE });
+        // (The car's own turning changes by 16 degrees a second from one look to the next.)
+        assert!(worst < 5.0 && past < 2.0 && hard < 32.0, "{worst} off, {past} too far, {hard} at once; {before:?} before");
+        assert!(before.2 > 1.2 * hard, "{before:?} before, {:?}", (worst, past, hard));
+    }
+
+    #[test]
+    fn a_heading_that_is_far_off_is_put_right_at_once_and_one_that_is_right_stays() {
+        let to = |nose, right| goes_on_turning(nose, right, 16.0, &IN_VEHICLE);
+        assert_eq!(to((0.0, 0.0), (150.0, 0.0, 0.0)), None);
+        let (nose, rate) = to((100.0, 90.0), (100.0 + 90.0 * 0.016, 90.0, 0.0)).unwrap();
+        assert!((nose - 101.44).abs() < 0.01 && (rate - 90.0).abs() < 0.1, "{nose} {rate}");
+        // Over the seam of the circle, the short way.
+        let (nose, rate) = to((179.0, 0.0), (-179.0, 0.0, 0.0)).unwrap();
+        assert!(rate > 0.0 && (nose > 179.0 || nose < -179.0), "{nose} {rate}");
     }
 
     #[test]

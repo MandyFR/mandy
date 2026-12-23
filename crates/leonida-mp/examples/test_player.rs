@@ -31,6 +31,8 @@ mod self_test;
 mod share;
 #[path = "test_player/sim_host.rs"]
 mod sim_host;
+#[path = "test_player/skid.rs"]
+mod skid;
 #[path = "test_player/spoken.rs"]
 mod spoken;
 #[path = "test_player/streets.rs"]
@@ -104,6 +106,10 @@ Faux joueur de test pour le multijoueur.
   --scenario NOM      marche     marche puis court en cercle à 4 m de l'hôte (par défaut)
                       visee      vise et tire en l'air
                       vehicule   monte en voiture, tourne à 12 m, redescend
+                      glisse     3 s à pied, puis en voiture, à 12 m devant l'hôte et en travers de son regard : demi-tours au
+                                 frein à main à 60 puis à 100 km/h, tête-à-queue d'un tour et demi à 80,
+                                 freinage à 80 puis demi-tour sur place ; recommencé. Il faut du plat, sans
+                                 rien : 90 m à droite de l'hôte, 60 m à gauche. Chaque manoeuvre est dite
                       helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
                                  260 m, revient et se pose (60 s au moins pour tout voir)
                       course     marche, puis fait la course que l'hôte lance (F1 > En ligne >
@@ -111,6 +117,9 @@ Faux joueur de test pour le multijoueur.
                       hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
                                  3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
                                  un tour de 19 s, recommencé
+                      chute      à 12 m de l'hôte, debout en l'air à 10 m puis à 40 m, comme sur un
+                                 toit, et tombe à 3 s et à 9 s ; renversé à 16 s, se relève à 19 s ;
+                                 grimpe de 2,5 m à 21 s et redescend ; un tour de 25 s, recommencé
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate
@@ -136,7 +145,8 @@ Faux joueur de test pour le multijoueur.
                                      arrêté, même si l'hôte reste au volant
                       portes     roule coffre ouvert (12 s), puis à pied : 4 s après que l'hôte a
                                  ouvert ou fermé une porte du jeu, la referme ou la rouvre, et
-                                 recommence, d'un côté puis de l'autre
+                                 recommence, d'un côté puis de l'autre. Sans manette, dans le jeu de
+                                 l'hôte : online share:door pousse la porte libre la plus proche
                       hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
                                  trop, trop loin, trop souvent, faux modèles, paquets abîmés
                       chat       envoie un message
@@ -152,9 +162,11 @@ pub enum Scenario {
     Walk,
     Aim,
     Drive,
+    Skid,
     Fly,
     Race,
     Heights,
+    Falls,
     Things,
     Gift,
     Throw,
@@ -185,9 +197,11 @@ impl Scenario {
             "marche" => Self::Walk,
             "visee" => Self::Aim,
             "vehicule" => Self::Drive,
+            "glisse" => Self::Skid,
             "helico" => Self::Fly,
             "course" => Self::Race,
             "hauteur" => Self::Heights,
+            "chute" => Self::Falls,
             "objets" => Self::Things,
             "cadeau" => Self::Gift,
             "lance" => Self::Throw,

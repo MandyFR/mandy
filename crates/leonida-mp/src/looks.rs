@@ -1,5 +1,5 @@
 //! What is seen of a player besides where they are: the weapon they carry and do not hold, and the indicators of the
-//! vehicle they drive; and what their game takes of a host's streets. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share). Written for Leonida.
+//! vehicle they drive. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share). Written for Leonida.
 //!
 //! Said when it changes and every two seconds, to everybody: one that is lost is made good by the next.
 
@@ -26,11 +26,13 @@ pub struct LooksPacket {
     pub seq: u16,
     /// [`LAMP_LEFT`] and [`LAMP_RIGHT`].
     pub lamps: u8,
-    /// How many of a host's cars and people their game has room for, in dozens, when it takes them one by one as
-    /// [`named`](crate::named) says; and as a host, whether they are sent so. 0: an engine that does not know of it, which
-    /// left this byte out of account.
-    pub streets: u8,
+    /// The throttle they give with the brake down as well, in eighths: the state packet has room for one of the two. An
+    /// earlier version sends 0 here, and does not look.
+    pub foot: u8,
 }
+
+/// The throttle all the way down.
+pub const FOOT_DOWN: u8 = 8;
 
 impl LooksPacket {
     pub fn encode(&self) -> Vec<u8> {
@@ -40,7 +42,7 @@ impl LooksPacket {
         w.write_u32(self.peer_id);
         w.write_u32(self.away);
         w.write_u16(self.seq);
-        w.write_bytes(&[self.lamps, self.streets]);
+        w.write_bytes(&[self.lamps, self.foot]);
         w.into_vec()
     }
 
@@ -53,13 +55,13 @@ impl LooksPacket {
         }
         let mut r = WireReader::new(&buf[8..]);
         let (peer_id, away, seq) = (r.read_u32()?, r.read_u32()?, r.read_u16()?);
-        let (lamps, streets) = (r.read_u8()?, r.read_u8()?);
-        (peer_id != 0 && lamps <= LAMP_LEFT | LAMP_RIGHT).then_some(Self {
+        let (lamps, foot) = (r.read_u8()?, r.read_u8()?);
+        (peer_id != 0 && lamps <= LAMP_LEFT | LAMP_RIGHT && foot <= FOOT_DOWN).then_some(Self {
             peer_id,
             away,
             seq,
             lamps,
-            streets,
+            foot,
         })
     }
 }
@@ -75,7 +77,7 @@ mod tests {
             away: 0x6370_1876,
             seq: 65_535,
             lamps: LAMP_LEFT | LAMP_RIGHT,
-            streets: 12,
+            foot: FOOT_DOWN,
         };
         let bytes = one.encode();
         assert_eq!(LooksPacket::decode(&bytes), Some(one));
@@ -85,6 +87,7 @@ mod tests {
         assert_eq!(LooksPacket::decode(&[&bytes[..], &[0]].concat()), None);
         for wrong in [
             LooksPacket { lamps: 4, ..one },
+            LooksPacket { foot: 9, ..one },
             LooksPacket { peer_id: 0, ..one },
         ] {
             assert_eq!(LooksPacket::decode(&wrong.encode()), None);

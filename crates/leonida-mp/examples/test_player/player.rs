@@ -18,6 +18,7 @@ use crate::spoken::Spoken;
 use crate::throws::Throws;
 use crate::visit::{Borrowed, TURN, Visit};
 use crate::wears::Wears;
+use crate::skid::{Skid, Slid};
 use crate::{Config, Scenario};
 
 /// The two protagonists' models (`protag_model_hash_0` and `_1` of `leonida-coop`'s address table).
@@ -75,6 +76,9 @@ enum Doing {
     Drive,
     Fly,
     Jump,
+    /// Knocked down, and lying there.
+    Tumble,
+    Climb,
     /// Where the player is put, at whatever pace that takes.
     Stand,
     /// In the host's vehicle, or on the way to its door.
@@ -120,6 +124,39 @@ fn heights(t: f32) -> Moment {
             silent: t >= 16.3,
             ..jump(t - 16.0).unwrap_or(flat)
         },
+        _ => flat,
+    }
+}
+
+/// How long the round of falls is, and from how high the second one is.
+pub const FALLS_SECONDS: f32 = 25.0;
+pub const FALLS_HIGH: f32 = 40.0;
+
+/// What the player does `t` seconds into the scenario `chute`: stands on nothing 10 m up and falls, the same from
+/// [`FALLS_HIGH`], is thrown into the air by a car and gets up, climbs a wall and comes down.
+fn falls(t: f32) -> Moment {
+    let t = t % FALLS_SECONDS;
+    let at = |height, rising, doing| Moment {
+        height,
+        rising,
+        doing,
+        silent: false,
+    };
+    let flat = at(0.0, 0.0, Doing::Walk);
+    let thrown = |from: f32, up: f32, since: f32, doing| {
+        let height = from + up * since - GRAVITY / 2.0 * since * since;
+        (height > 0.0).then(|| at(height, up - GRAVITY * since, doing))
+    };
+    match t {
+        1.0..3.0 => at(10.0, 0.0, Doing::Stand),
+        3.0..6.0 => thrown(10.0, 0.0, t - 3.0, Doing::Walk).unwrap_or(flat),
+        7.0..9.0 => at(FALLS_HIGH, 0.0, Doing::Stand),
+        9.0..13.0 => thrown(FALLS_HIGH, 0.0, t - 9.0, Doing::Walk).unwrap_or(flat),
+        16.0..19.0 => {
+            thrown(0.0, 4.0, t - 16.0, Doing::Tumble).unwrap_or(at(0.0, 0.0, Doing::Tumble))
+        }
+        21.0..22.5 => at((t - 21.0) * 2.5 / 1.5, 2.5 / 1.5, Doing::Climb),
+        22.5..24.0 => thrown(2.5, 0.0, t - 22.5, Doing::Walk).unwrap_or(flat),
         _ => flat,
     }
 }
@@ -187,6 +224,8 @@ pub struct Player {
     news: Vec<String>,
     /// The model of the car driven.
     car: u64,
+    skid: Skid,
+    slid: Option<Slid>,
 
     sent: u64,
     received: u64,
@@ -258,6 +297,8 @@ impl Player {
             spoken: Spoken::default(),
             news: Vec::new(),
             car: CAR,
+            skid: Skid::default(),
+            slid: None,
             sent: 0,
             received: 0,
             ping_ms: None,
@@ -479,18 +520,20 @@ impl Player {
     fn doing(&self, t: f32) -> Doing {
         match self.scenario {
             Scenario::Heights => heights(t).doing,
+            Scenario::Falls => falls(t).doing,
             Scenario::Aim => Doing::Aim {
                 trigger: t % SHOT_EVERY >= SHOT_EVERY - TRIGGER_HELD,
             },
             Scenario::Drive if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Drive
             }
+            Scenario::Skid if t >= FOOT_BEFORE_CAR => Doing::Drive,
             Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Fly
             }
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
-            Scenario::Ride | Scenario::Throw => Doing::Stand,
+            Scenario::Skid | Scenario::Ride | Scenario::Throw => Doing::Stand,
             Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
@@ -518,7 +561,7 @@ impl Player {
                 .is_none_or(|p| now.duration_since(p) >= Duration::from_secs(1))
         {
             self.last_ping = Some(now);
-            let says = self.streets.says(self.id);
+            let says = crate::streets::Streets::says(self.id);
             self.send(&says);
             let nonce = self.sent as u32;
             let ping = RelayMessage::Ping {
@@ -546,6 +589,7 @@ impl Player {
             Scenario::Doors if doing == Doing::Drive => (RADIUS_WITH_CAR, 0.0),
             Scenario::Fly => flight(t, self.seconds),
             Scenario::Heights => (RADIUS_WITH_CAR, heights(t).height),
+            Scenario::Falls => (RADIUS_WITH_CAR, falls(t).height),
             _ => (RADIUS_ON_FOOT, 0.0),
         };
         let mut doing = doing;
@@ -563,6 +607,12 @@ impl Player {
             (self.car, self.angle, self.radius) = (model, angle % TAU, TURN);
             self.center = [middle[0], middle[1], middle[2] + CAR_ORIGIN_DROP];
             doing = Doing::Drive;
+        } else if self.scenario == Scenario::Skid {
+            // (On foot where the car will be, until they get in.)
+            let is = self.skid.step(host_pos, host_looks, if doing == Doing::Drive { dt } else { 0.0 });
+            self.placed = Some(vec3_add(is.pos, [0.0, 0.0, CAR_ORIGIN_DROP]));
+            self.slid = Some(is);
+            self.news.extend(self.skid.take_news());
         } else if self.scenario == Scenario::Ride {
             self.step(host_pos, doing, dt);
             let (at, riding) = self.ride.step(self.on_the_circle(), now, dt);
@@ -664,11 +714,11 @@ impl Player {
             self.center = vec3_add(self.center, vec3_scale(vec3_sub(host, self.center), k));
         }
         let speed = match doing {
-            Doing::Walk => WALK_SPEED,
+            Doing::Walk | Doing::Tumble => WALK_SPEED,
             Doing::Run | Doing::Jump => RUN_SPEED,
             Doing::Drive => CAR_SPEED,
             Doing::Fly => HELICOPTER_SPEED,
-            Doing::Aim { .. } | Doing::Stand | Doing::Ride => 0.0,
+            Doing::Aim { .. } | Doing::Stand | Doing::Climb | Doing::Ride => 0.0,
         };
         self.angle = (self.angle + speed / self.radius * dt) % TAU;
     }
@@ -709,10 +759,10 @@ impl Player {
             }
         });
         // The title gives a character's speed, which a step up made at once has none of.
-        let vel = if self.scenario == Scenario::Heights {
-            [vel[0], vel[1], heights(t).rising]
-        } else {
-            vel
+        let vel = match self.scenario {
+            Scenario::Heights => [vel[0], vel[1], heights(t).rising],
+            Scenario::Falls => [vel[0], vel[1], falls(t).rising],
+            _ => vel,
         };
         let speed = vel[0].hypot(vel[1]);
         let was_heading = self.heading;
@@ -736,6 +786,8 @@ impl Player {
             Doing::Walk => s.action_flags = ACT_WALK,
             Doing::Run => s.action_flags = ACT_RUN,
             Doing::Jump => s.action_flags = ACT_RUN | ACT_JUMP,
+            Doing::Tumble => (s.action_flags, s.ragdoll_vel) = (ACT_RAGDOLL, vel),
+            Doing::Climb => s.ext_action_flags = EXT_ACT_CLIMB,
             Doing::Stand => {
                 // (The speeds at which the game says each.)
                 s.action_flags = match speed {
@@ -792,6 +844,16 @@ impl Player {
                 s.veh_steer_rad = 0.24;
                 s.veh_throttle_brake = 72;
                 s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
+                if let Some(is) = self.slid {
+                    (s.vel, s.veh_heading_deg, s.veh_yaw_rate_deg_s) = (is.vel, is.heading, is.yaw_rate);
+                    (s.heading_deg, self.heading) = (is.heading, is.heading);
+                    (s.veh_steer_rad, s.veh_throttle_brake) = (is.steer, is.pedals);
+                    if is.handbrake {
+                        s.veh_flags |= VEH_FLAG_HANDBRAKE | VEH_FLAG_BRAKE_LIGHTS;
+                    } else if is.pedals < 0 {
+                        s.veh_flags |= VEH_FLAG_BRAKE_LIGHTS;
+                    }
+                }
             }
             Doing::Fly => {
                 s.flags |= FLAG_IN_VEHICLE;
