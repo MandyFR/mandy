@@ -1140,9 +1140,12 @@ mod tests {
             0
         }
         const CREATE_SUSPENDED: u32 = 4;
-        // Threads are made one after the other until one gets an id again; every one of them has made sound.
-        let (mut again, mut ids) = (0, std::collections::HashSet::new());
-        for round in 0..4000 {
+        // Every id Windows may give next has made sound: how soon it gives one again is its own affair (after some
+        // 23 000 threads on Windows 11 build 26300).
+        let sound: std::collections::HashSet<u32> =
+            (0..1 << 20).step_by(4).filter(|&id| asked_priorities().audio.insert(id)).collect();
+        let mut again = 0;
+        for round in 0..20 {
             let (mut given, mut id) = (-9i32, 0u32);
             let flags = if round % 2 == 0 { CREATE_SUSPENDED } else { 0 };
             let thread = super::super::placement::CreateThread(
@@ -1163,19 +1166,15 @@ mod tests {
                 CloseHandle(thread);
             }
             assert_eq!(given, 0, "held at normal: nothing of the thread that had the id before");
-            again += usize::from(!ids.insert(id));
-            asked_priorities().audio.insert(id);
-            if again == 20 {
-                break;
-            }
+            again += usize::from(sound.contains(&id));
         }
         let mut threads = asked_priorities();
-        ids.iter().for_each(|id| {
+        sound.iter().for_each(|id| {
             threads.audio.remove(id);
             threads.held.remove(id);
         });
         drop(threads);
-        assert!(again > 0, "no id was given twice: nothing was tested");
+        assert!(again > 0, "no new thread had an id that made sound: nothing was tested");
     }
 
     #[test]

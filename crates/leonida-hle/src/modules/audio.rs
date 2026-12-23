@@ -2538,10 +2538,11 @@ mod tests {
             context.set(7, apu);
         }
         // Block voice 1. Voice 0 must publish only its first block before
-        // the scheduler visits voice 1, regardless of CPU timing.
+        // the scheduler visits voice 1, regardless of CPU timing. (Nothing
+        // kept ahead: with a lead, as on few processors, a turn fills the ring.)
         let second = lock(&state.slots[1].voice);
         let decoder = state.clone();
-        let worker = std::thread::spawn(move || decoder.pump(&mut Vec::new()));
+        let worker = std::thread::spawn(move || decoder.pump_with(&mut Vec::new(), 0, || false));
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let first = loop {
             let produced = state.slots[0].voice.try_lock().ok()
