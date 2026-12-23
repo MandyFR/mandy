@@ -103,6 +103,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod exposure;
 mod recorder;
 mod zeros;
 pub(crate) use zeros::typeless;

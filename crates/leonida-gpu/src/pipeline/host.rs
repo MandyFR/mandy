@@ -727,6 +727,8 @@ pub(crate) struct HostPipeline {
     /// The pixel shader of the distant buildings' lit windows is in it
     /// (`crate::barriers::is_far_windows`).
     pub(crate) far_windows: bool,
+    /// The step of the exposure its program is, if it is one.
+    pub(crate) exposure: Option<crate::barriers::exposure::Step>,
     /// Whether a thread has bound it yet ([`super::first_bind`]).
     pub(crate) first_bind: super::first_bind::FirstBind,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
@@ -1120,6 +1122,7 @@ impl HostPipeline {
                 compute: true,
                 hair_resolve: bound.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)),
                 far_windows: false,
+                exposure: bound.first().and_then(|s| crate::barriers::exposure::step(&s.shader.hash)),
                 first_bind: Default::default(),
                 mesh: false,
                 pso,
@@ -1181,6 +1184,7 @@ impl HostPipeline {
                 compute: false,
                 hair_resolve: false,
                 far_windows: draws_far_windows(&bound),
+                exposure: None,
                 first_bind: Default::default(),
                 mesh: true,
                 pso,
@@ -1312,6 +1316,7 @@ impl HostPipeline {
             compute: false,
             hair_resolve: false,
             far_windows: draws_far_windows(&bound),
+            exposure: None,
             first_bind: Default::default(),
             mesh: false,
             pso,
