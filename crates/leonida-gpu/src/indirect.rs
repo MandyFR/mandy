@@ -354,6 +354,19 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
+/// Makes and lets go a compute pipeline no start made before, never dispatched
+/// (`crate::drivercache::warm`): it stores a number that is the time.
+pub(crate) fn new_every_start() -> windows::core::Result<()> {
+    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos() as u64;
+    let source = format!(
+        "RWByteAddressBuffer dst : register(u0); [numthreads(1, 1, 1)] void main() {{ dst.Store2(0, uint2({}u, {}u)); }}",
+        now as u32,
+        (now >> 32) as u32
+    );
+    make_from(device, &source).map(drop)
+}
+
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
