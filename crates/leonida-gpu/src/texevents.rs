@@ -1043,15 +1043,13 @@ mod slot_filter {
 
 static SLOTS_KNOWN: slot_filter::Filter = slot_filter::Filter::new();
 
-/// `LEONIDA_SLOT_FILTER=1`: [`forget_known`] skips the registry's lock for a
-/// slot the filter says it does not know. Off by default.
+/// `LEONIDA_SLOT_FILTER`: [`forget_known`] skips the registry's lock for a
+/// slot the filter says it does not know. On by default, `0` turns it off.
 fn slot_filter_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_SLOT_FILTER");
-        if on {
-            tracing::info!("texture events: slots the registry does not know are forgotten without its lock (LEONIDA_SLOT_FILTER)");
-        }
+        let on = leonida_core::switch::on_by_default("LEONIDA_SLOT_FILTER");
+        tracing::info!(on, "texture events: slots the registry does not know are forgotten without its lock (LEONIDA_SLOT_FILTER)");
         on
     })
 }
@@ -1070,7 +1068,11 @@ fn slot_filter_on() -> bool {
 /// lock (the bucket counts it throughout), [`slot_freed`] claims it, and
 /// [`lingered`] only takes it out.
 fn forget_known(handle: u64) {
-    if slot_filter_on() && !SLOTS_KNOWN.may_know(handle) {
+    forget_known_by(handle, slot_filter_on());
+}
+
+fn forget_known_by(handle: u64, filter: bool) {
+    if filter && !SLOTS_KNOWN.may_know(handle) {
         return;
     }
     with_registry(|r| r.forget_slot(handle));
@@ -5647,6 +5649,119 @@ mod slot_filter_tests {
         f.raise(shared);
         f.lower(a);
         assert!(f.may_know(shared), "the other slot of the bucket stays known");
+    }
+
+    /// The registry's own functions, turn after turn: slots shown, shown
+    /// again as another texture's, released, let go at the end of their
+    /// linger, forgotten through the filter. After each turn the filter
+    /// knows every slot the maps hold, and once all are gone it knows none:
+    /// no function changes the maps and leaves the count as it was.
+    #[test]
+    fn the_filter_knows_every_slot_the_registry_holds() {
+        use super::*;
+        fn texture() -> Arc<Hosted> {
+            Arc::new(Hosted {
+                desc: Default::default(),
+                title: [0; 14],
+                made: OnceLock::new(),
+                making: Mutex::new(()),
+                kind: 0,
+                ready: AtomicBool::new(false),
+                sent: AtomicU64::new(0),
+                queued: Default::default(),
+                left: AtomicBool::new(false),
+                entries: Default::default(),
+                rest: SHADER_READ,
+                heap: AtomicU64::new(0),
+                #[cfg(feature = "diagnostics")]
+                present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            })
+        }
+        // Slots and memory of no other test's.
+        const SLOT: u64 = 0x6_5000_0000;
+        const MEMORY: u64 = 0x6_7000_0000;
+        const SLOTS: u64 = 40;
+        let slot = |k: u64| SLOT + k * 0x20;
+        let place = |k: u64| MEMORY + k * 0x1_0000;
+        let before: Vec<u16> = (0..SLOTS).map(|k| SLOTS_KNOWN.count(slot(k))).collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |most: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 9) % most
+        };
+        let holds = |k: u64| {
+            with_registry(|r| (u16::from(r.by_handle.contains_key(&slot(k))), u16::from(r.lingering.contains_key(&slot(k)))))
+        };
+        let (mut shown, mut lingered_on, mut passed) = (0, 0, 0);
+        for turn in 0..4000 {
+            let k = next(SLOTS);
+            match next(6) {
+                0..=2 => {
+                    let mut words = [0u32; 16];
+                    let at = place(next(8));
+                    (words[10], words[11]) = (at as u32, (at >> 32) as u32);
+                    let view = View::Placed(false, [0; 14], words);
+                    let found = Found { texture: Ok((texture(), [0; 10])), miss: None, clamped: false };
+                    let claim = SLOTS_KNOWN.claim(slot(k));
+                    with_registry(|r| r.show(slot(k), &view, &found));
+                    drop(claim);
+                }
+                3 => {
+                    let first = next(8);
+                    release(place(first), (1 + next(8 - first)) * 0x1_0000, UNMAPS_SEEN);
+                }
+                4 => {
+                    // (What a drain does with the slots a release gave it.)
+                    let slots: Vec<_> = with_registry(|r| {
+                        (0..SLOTS).filter_map(|k| r.lingering.get(&slot(k)).map(|(_, h)| (slot(k), h.clone()))).collect()
+                    });
+                    for (handle, hosted) in slots {
+                        with_registry(|r| {
+                            if r.lingering.get(&handle).is_some_and(|(_, h)| Arc::ptr_eq(h, &hosted)) {
+                                r.lingering.remove(&handle);
+                                SLOTS_KNOWN.lower(handle);
+                            }
+                        });
+                        lingered_on += 1;
+                    }
+                }
+                _ => {
+                    passed += usize::from(!SLOTS_KNOWN.may_know(slot(k)));
+                    forget_known_by(slot(k), true);
+                    assert_eq!(holds(k), (0, 0), "turn {turn}: slot {k} was to be forgotten");
+                }
+            }
+            for k in 0..SLOTS {
+                let (a, b) = holds(k);
+                shown += usize::from(a);
+                assert_eq!(SLOTS_KNOWN.count(slot(k)), before[k as usize] + a + b, "turn {turn}: slot {k}");
+            }
+        }
+        assert!(shown > 1000 && lingered_on > 50 && passed > 50, "{shown} {lingered_on} {passed}");
+        (0..SLOTS).for_each(|k| forget_known_by(slot(k), true));
+        with_queue(|q| q.unbind.retain(|(handle, _)| !(SLOT..slot(SLOTS)).contains(handle)));
+    }
+
+    /// `cargo test --release -p leonida-gpu --lib bench_a_slot_not_known -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_a_slot_not_known_forgotten() {
+        use super::*;
+        // As many slots known as a scene of the title's has.
+        const KNOWN: u64 = 10_000;
+        let slot = |k: u64| 0x6_9000_0000 + k * 0x20;
+        with_registry(|r| {
+            for k in 0..KNOWN {
+                SLOTS_KNOWN.raise(slot(k * 7));
+                r.by_handle.insert(slot(k * 7), Shown { address: k, key: [0; 14], view: [0; 10] });
+            }
+        });
+        // Slots written again are buffers' among them: none is the registry's.
+        let ask = |filter: bool| move |thread: usize, i: usize| forget_known_by(slot((thread * 9001 + i * 7 + 3) as u64), filter);
+        crate::benchtool::compare("a slot the registry does not know, forgotten", 60_000, ask(false), ask(true));
+        with_registry(|r| (0..KNOWN).for_each(|k| r.forget_slot(slot(k * 7))));
     }
 
     /// The registry's own bookkeeping: `forget_slot` lowers what a slot

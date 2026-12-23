@@ -3940,7 +3940,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
 /// copies, with a thread that asks no more.
 ///
-/// Why the span answers alike ([`holding_span`]): the buffer that holds an
+/// Why the span answers alike ([`holding_from`], [`next_above`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
 /// that start at or below it, that ends at or past the ask's end. From
 /// `from` to `until` the buffers that start at or below the address are the
@@ -4019,8 +4019,132 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
+/// The copy of an answer kept with `LEONIDA_KEPT_ANSWERS` above 4.
+enum Copy {
+    /// The fed heap's, there for the run: counted on the thread alone.
+    Fed(std::rc::Rc<Arc<Shadow>>),
+    /// Any other buffer's: a thread that asks no more must not hold it in
+    /// the card's memory, so it is only held once it has answered.
+    Other(std::sync::Weak<Shadow>),
+}
+
+impl Copy {
+    fn of(shadow: &Arc<Shadow>) -> Copy {
+        if shadow.fed { Copy::Fed(std::rc::Rc::new(shadow.clone())) } else { Copy::Other(Arc::downgrade(shadow)) }
+    }
+}
+
+thread_local! {
+    /// The thread's answers with `LEONIDA_KEPT_ANSWERS` above 4. (Never
+    /// dropped: a thread-local with something to drop has the thread's end
+    /// call into us. What is left holds no copy but the fed heap's.)
+    static ANSWERS: std::cell::RefCell<std::mem::ManuallyDrop<crate::answers::Answers<Copy>>> =
+        const { std::cell::RefCell::new(std::mem::ManuallyDrop::new(crate::answers::Answers::new())) };
+}
+
+/// The copy an answer of the calling thread's gives for `[address, end)`, if
+/// one does ([`ANSWERS`]). The use of it is noted as the table's answer
+/// notes one ([`note_small`]).
+fn answered(address: u64, end: u64) -> Option<Found> {
+    ANSWERS.with_borrow_mut(|answers| {
+        answers.catch_up(&crate::descriptor::stage::Told);
+        let found = match answers.find(address, end)? {
+            Copy::Fed(fed) => return Some(Found::Kept(fed.clone())),
+            Copy::Other(copy) => copy.upgrade(),
+        };
+        match found {
+            Some(copy) => {
+                if copy.uploaded.is_none() {
+                    note_small(&copy);
+                }
+                Some(Found::Shared(copy))
+            }
+            // (Let go since, its change told by the time the table is asked.)
+            None => {
+                answers.forget_last();
+                None
+            }
+        }
+    })
+}
+
+/// How the asks by address were answered since [`asks_line`] last said:
+/// ([`Answered`]).
+static ASKS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Who answered an ask, for [`ASKS`].
+#[derive(Clone, Copy)]
+pub(crate) enum Answered {
+    /// What the thread kept.
+    Thread,
+    /// The table: the fed heap's copy, a buffer object's in its class, any
+    /// other buffer's.
+    Fed,
+    Object,
+    Buffer,
+    /// No buffer holds it: a window of title memory, or nothing.
+    Window,
+    /// Its copy was made.
+    Made,
+    /// A draw state's own memo (`crate::draw` `Memo`), ahead of all these.
+    Memo,
+    /// The memo had no answer, and one of the above gave it.
+    MemoPassed,
+}
+
+/// Counts an ask. (On the thread, given to [`ASKS`] by the hundred: a count
+/// all recording threads write would cost more than what it counts.)
+#[inline]
+pub(crate) fn count_ask(by: Answered) {
+    thread_local! {
+        static COUNTS: std::cell::Cell<[u16; 8]> = const { std::cell::Cell::new([0; 8]) };
+    }
+    let mut counts = COUNTS.get();
+    counts[by as usize] += 1;
+    if counts[by as usize] == 128 {
+        for (all, n) in ASKS.iter().zip(&mut counts) {
+            if *n != 0 {
+                all.fetch_add(u64::from(std::mem::take(n)), Ordering::Relaxed);
+            }
+        }
+    }
+    COUNTS.set(counts);
+}
+
+/// The log's line of [`ASKS`], with how often the table was opened for a
+/// change and how many changes were told.
+pub(crate) fn asks_line(frames: f64) {
+    static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let now = [
+        OPENED.load(Ordering::Relaxed),
+        crate::descriptor::stage::memory_seq(),
+        crate::descriptor::stage::seq(),
+    ];
+    let [opened, memory, told] = [0, 1, 2].map(|i| now[i].abs_diff(LAST[i].swap(now[i], Ordering::Relaxed)) as f64 / frames);
+    let n: [f64; 8] = std::array::from_fn(|i| ASKS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if frames > 0.0 && n.iter().sum::<f64>() > 0.0 {
+        let of = |by: Answered| n[by as usize];
+        tracing::info!(
+            "host copies found by address, per frame over {frames:.0} frames (LEONIDA_KEPT_ANSWERS={}): {:.0} by what the \
+             thread kept, {:.0} by the table of title buffers ({:.0} the fed heap's, {:.0} buffer objects', {:.0} other \
+             buffers'), {:.1} made, {:.0} windows or none; draws' asks: {:.0} answered by their state's memo, {:.0} passed \
+             on; the table opened for a change {opened:.1} times, {memory:.1} changes of memory told of {told:.1}",
+            crate::perf_flags::kept_answers(),
+            of(Answered::Thread),
+            of(Answered::Fed) + of(Answered::Object) + of(Answered::Buffer),
+            of(Answered::Fed),
+            of(Answered::Object),
+            of(Answered::Buffer),
+            of(Answered::Made),
+            of(Answered::Window),
+            of(Answered::Memo),
+            of(Answered::MemoPassed),
+        );
+    }
+}
+
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
+/// end)`, if one does (`LEONIDA_KEPT_ANSWERS=4`; else [`answered`]).
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
@@ -5215,6 +5339,23 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     found_reading(address, len, None)
 }
 
+/// The copy an answer the calling thread keeps gives an ask ([`Kept`]), if
+/// one does: what [`found`] looks at before the table, with no lock and no
+/// count another thread writes. Not for a piece's address
+/// (`crate::pieces::holds`).
+pub(crate) fn found_kept(address: u64, len: u64) -> Option<Found> {
+    let end = address.checked_add(len.max(1))?;
+    let found = if crate::perf_flags::kept_as_before() {
+        kept(address, end, std::rc::Rc::clone).map(Found::Kept)
+    } else {
+        answered(address, end)
+    };
+    if found.is_some() {
+        count_ask(Answered::Thread);
+    }
+    found
+}
+
 /// [`found`] for an ask made by the whole buffer `[address, address + len)`
 /// of a view that reads `reads` (address, bytes) of it alone: the copy
 /// found is the same, but an ask through a window outside buffers is said
@@ -5233,12 +5374,15 @@ pub(crate) fn found_reading(address: u64, len: u64, reads: Option<(u64, u64)>) -
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    // Asked about by the thread before, and nothing told since that meets
+    // it: the same copy, with no lock taken.
+    if let Some(copy) = found_kept(address, len) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(Found::Kept(copy));
+        return Some(copy);
+    }
+    if !crate::perf_flags::kept_as_before() {
+        return lookup(address, len, end, reads).map(Found::Shared);
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
@@ -5406,26 +5550,48 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// [`holding`], with the start of the span of addresses whose asks ending at
+/// or below the holder's end find the same holder while the table is as it is
+/// ([`Kept`]): the start of the first buffer at or below `address`, or the
+/// furthest end of the buffers passed over if that is higher. It ends at
+/// [`next_above`], asked only for an answer that is kept (a search of the
+/// table of its own).
+fn holding_from<S>(map: &BTreeMap<(u64, usize), Entry<S>>, address: u64, end: u64) -> Option<((u64, usize), u64)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, from.max(passed)));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// For the benchmark of the lists' memo (`crate::descriptor::host`): a table
+/// of `n` title buffers of 16 KiB, asked as [`lookup`] asks it for a copy that
+/// is made; with `span`, as every ask was before the end of a kept answer's
+/// span was left to the asks that keep one.
+#[cfg(test)]
+pub(crate) fn table_asked(n: u64) -> impl Fn(u64, u64, bool) -> Option<Arc<u64>> + Sync {
+    let entry = |i: u64| Entry { end: (i + 1) << 14, shadow: Some(Arc::new(i)), taken: false, upload: false, object: None };
+    let table: RwLock<BTreeMap<(u64, usize), Entry<Arc<u64>>>> = RwLock::new((0..n).map(|i| ((i << 14, 1), entry(i))).collect());
+    move |address, len, span| {
+        let map = table.read().unwrap_or_else(|e| e.into_inner());
+        let (key, from) = holding_from(&map, address, address + len)?;
+        if span {
+            std::hint::black_box((from, next_above(&map, address)));
+        }
+        map[&key].shadow.clone()
+    }
+}
+
+/// The start of the next buffer above `address` (`u64::MAX`: none).
+fn next_above<S>(map: &BTreeMap<(u64, usize), Entry<S>>, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -5451,7 +5617,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     }
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
-    if kept(base, end, |_| ()).is_some() {
+    if found_kept(base, width).is_some() {
         return width;
     }
     let map = buffers();
@@ -5720,6 +5886,17 @@ impl Asked {
     /// else the answers a change of the table ended go, the fed heap's
     /// answer is kept and the copy noted. The copy.
     pub(crate) fn done(self) -> Option<Arc<Shadow>> {
+        if !crate::perf_flags::kept_as_before() {
+            // (The pass's thread answers no ask of its own here: nothing it
+            // kept is asked for, and what the look found is not kept, nearly
+            // every slot's copy being another.)
+            if let (Some(then), Some(copy)) = (&self.then, &self.copy)
+                && then.small
+            {
+                note_small(copy);
+            }
+            return self.copy;
+        }
         if let Some(then) = self.then
             && kept(then.address, then.end, |_| ()).is_none()
         {
@@ -5779,11 +5956,12 @@ pub(crate) fn found_unwritten(address: u64, len: u64) -> Option<Asked> {
     // was.
     let map = buffers();
     // No buffer holds it: a window (`missed`).
-    let (key, from, until) = holding_span(&map, address, end)?;
+    let (key, from) = holding_from(&map, address, end)?;
     let entry = &map[&key];
     // No copy yet: made at this ask.
     let shadow = entry.shadow.as_ref()?;
-    let keep = (entry.object.is_none() && shadow.fed).then(|| (OPENED.load(Ordering::Acquire), from, until, entry.end));
+    let keep = (entry.object.is_none() && shadow.fed && crate::perf_flags::kept_as_before())
+        .then(|| (OPENED.load(Ordering::Acquire), from, next_above(&map, address), entry.end));
     let small = match &entry.object {
         Some(object) if object.in_class() => false,
         // Its uploaded copy is replaced at this ask.
@@ -5819,7 +5997,8 @@ fn lookup(address: u64, len: u64, end: u64, reads: Option<(u64, u64)>) -> Option
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, from)) = holding_from(&map, address, end) else {
+                count_ask(Answered::Window);
                 return missed(map, address, end, len, reads);
             };
             let entry = &map[&key];
@@ -5827,20 +6006,44 @@ fn lookup(address: u64, len: u64, end: u64, reads: Option<(u64, u64)>) -> Option
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
+                let as_before = crate::perf_flags::kept_as_before();
                 if entry.object.is_none() && shadow.fed {
                     #[cfg(feature = "diagnostics")]
                     KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
+                    if as_before {
+                        keep(Kept {
+                            opened: OPENED.load(Ordering::Acquire),
+                            from,
+                            until: next_above(&map, address),
+                            end: entry.end,
+                            copy: std::rc::Rc::new(shadow.clone()),
+                        });
+                    }
                 }
+                let in_class = entry.object.as_ref().is_some_and(|object| object.in_class());
+                // With `LEONIDA_KEPT_ANSWERS` above 4, any buffer's: what ends
+                // it is told, a buffer object's leaving of its class too
+                // (`crate::bufobj` `Object::leave`); but for a copy to be
+                // replaced below. (The thread went through the changes before
+                // it asked here, [`answered`]: one told since ends this
+                // answer the next time.)
+                if !as_before && (in_class || shadow.uploaded.is_none()) {
+                    let answer = crate::answers::Answer {
+                        from,
+                        until: next_above(&map, address),
+                        end: entry.end,
+                        copy: Copy::of(shadow),
+                    };
+                    ANSWERS.with_borrow_mut(|answers| answers.keep(answer, crate::perf_flags::kept_answers()));
+                }
+                count_ask(match &entry.object {
+                    None if shadow.fed => Answered::Fed,
+                    Some(_) if in_class => Answered::Object,
+                    _ => Answered::Buffer,
+                });
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(_) if in_class => return Some(shadow.clone()),
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
@@ -5970,6 +6173,7 @@ fn lookup(address: u64, len: u64, end: u64, reads: Option<(u64, u64)>) -> Option
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
+            count_ask(Answered::Made);
             return Some(copy);
         }
     }
@@ -8919,6 +9123,114 @@ mod vram_tight_tests {
 #[cfg(test)]
 mod asked_tests {
     use super::{KEPT, Kept, asked_in};
+
+    /// The table itself: an ask answered by what the thread kept gets the
+    /// copy the table gives, as buffers come over the memory asked for, go
+    /// and come again, on this thread or another; and what is kept holds no
+    /// copy alive.
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn an_answer_kept_goes_with_the_buffers_registered() {
+        use super::{find, found, found_kept, register, unregister};
+        use std::sync::Arc;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const BYTES: u64 = 0x4_0000;
+        // SAFETY: memory of the test's own, never freed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        let (outer, inner) = (0x7300_0001, 0x7300_0002);
+        let same = |a: &Arc<super::Shadow>, b: &Arc<super::Shadow>| Arc::ptr_eq(a, b);
+        register(outer, base, BYTES);
+        let whole = find(base + 0x1100, 0x40).expect("a copy of the whole buffer");
+        // (Made at the first ask, kept at the second.)
+        assert!(same(&find(base + 0x1100, 0x40).expect("a copy"), &whole));
+        if crate::perf_flags::kept_as_before() {
+            println!("LEONIDA_KEPT_ANSWERS=4: nothing of this buffer is kept");
+        } else {
+            assert!(same(&found_kept(base + 0x3000, 0x10).expect("the answer kept is of the whole buffer"), &whole));
+        }
+        // A buffer over part of it: that part is the new one's, the rest is not.
+        register(inner, base + 0x1000, 0x1000);
+        let part = found(base + 0x1100, 0x40).expect("a copy of the part").shared();
+        assert!(!same(&part, &whole));
+        assert!(same(&found(base + 0x1100, 0x40).expect("a copy"), &part));
+        assert!(same(&found(base + 0x3000, 0x10).expect("a copy"), &whole));
+        // An ask that runs past the part is the whole buffer's.
+        assert!(same(&found(base + 0x1fc0, 0x80).expect("a copy"), &whole));
+        // The part goes, said on another thread.
+        std::thread::scope(|s| s.spawn(|| unregister(inner, base + 0x1000)).join().expect("no panic"));
+        assert!(same(&found(base + 0x1100, 0x40).expect("a copy"), &whole));
+        // The buffer goes: its copy is held by this test alone, not by the
+        // answers, and none of them gives it again.
+        found(base + 0x1100, 0x40);
+        unregister(outer, base);
+        drop(part);
+        assert_eq!(Arc::strong_count(&whole), 1, "held by the test alone");
+        assert!(found_kept(base + 0x1100, 0x40).is_none() && found_kept(base + 0x3000, 0x10).is_none());
+        register(outer, base, BYTES);
+        assert!(!same(&find(base + 0x1100, 0x40).expect("a copy"), &whole), "another copy, made anew");
+        unregister(outer, base);
+    }
+
+    /// What an ask costs as the title's threads make it: 12 buffers in turn,
+    /// four of them asked for by every thread, among 20,000; alone, and while
+    /// another thread registers and releases buffers elsewhere as the title's
+    /// streaming does. (Run with `LEONIDA_KEPT_ANSWERS=4` for the asks as
+    /// they were.)
+    /// `cargo test --release -p leonida-gpu --lib bench_asks_by_address -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench; requires D3D12; run alone"]
+    fn bench_asks_by_address() {
+        use super::{found, register, unregister};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const BUFFERS: u64 = 20_000;
+        const BYTES: u64 = 0x1_0000;
+        // SAFETY: address space of the test's own, never freed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), (BUFFERS * BYTES) as usize, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        (0..BUFFERS).for_each(|i| register(0x7400_0000 + i as usize, base + i * BYTES, BYTES));
+        let buffer = |thread: usize, k: u64| (if k < 4 { k * 1009 } else { (thread as u64 + 1) * 2003 + k * 211 }) % BUFFERS;
+        for thread in 0..8 {
+            for k in 0..12 {
+                let at = base + buffer(thread, k) * BYTES;
+                // SAFETY: inside the reservation above.
+                assert!(!unsafe { VirtualAlloc(at as *const _, BYTES as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+                assert!(found(at, 64).is_some());
+            }
+        }
+        for streams in [false, true] {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                if streams {
+                    s.spawn(|| {
+                        // Some hundreds of changes a frame's time.
+                        while !stop.load(Ordering::Relaxed) {
+                            for i in 0..8 {
+                                let (resource, at) = (0x7500_0000 + i, base + (BUFFERS + i as u64) * BYTES);
+                                register(resource, at, BYTES);
+                                unregister(resource, at);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    });
+                }
+                for threads in [1, 4, 8] {
+                    let ns = crate::benchtool::best_ns(threads, 60_000, 12, |thread, i| {
+                        let at = base + buffer(thread, i as u64 % 12) * BYTES + (i as u64 % 64) * 256;
+                        std::hint::black_box(found(at, 128).is_some());
+                    });
+                    println!(
+                        "a copy found by address, {} answers kept{}, {threads} threads: {ns:.0} ns",
+                        crate::perf_flags::kept_answers(),
+                        if streams { ", with changes elsewhere" } else { "" }
+                    );
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+        }
+        (0..BUFFERS).for_each(|i| unregister(0x7400_0000 + i as usize, base + i * BYTES));
+    }
 
     fn answer(opened: u64, from: u64, copy: u32) -> Kept<u32> {
         Kept { opened, from, until: from + 16, end: from + 16, copy: std::rc::Rc::new(copy) }

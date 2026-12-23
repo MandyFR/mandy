@@ -529,7 +529,14 @@ pub extern "system" fn XMemVirtualAlloc(
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
-        physical().reservations.insert(at as usize, size);
+        let mut physical = physical();
+        physical.reservations.insert(at as usize, size);
+        // The host just made one placeholder of exactly it: the first
+        // mapping needs no split that fails, and a part split out leaves
+        // both its sides known.
+        if lean() && (at as usize).is_multiple_of(PAGE) && size.is_multiple_of(PAGE) {
+            physical.placeholders.one(at as usize, size);
+        }
     }
     at
 }
@@ -936,7 +943,7 @@ struct Slice {
 }
 
 /// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// one ([`Physical::place`]).
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
@@ -1027,31 +1034,24 @@ impl Placeholders {
 }
 
 impl Physical {
-    /// Where `page` lives. A page gets its place in its section the first
-    /// time it is asked for: `wanted` if that place is free, else the
-    /// first free one. The title chooses which of an allocation's pages go
+    /// Gives `page` its place in its section, the first time it is mapped:
+    /// `wanted` if that place is free, else the first free one. The title chooses which of an allocation's pages go
     /// where, and maps one allocation over a whole reservation in an order
     /// of its own (its graphics heap: the fourth region first); with the
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
-        let p = self.pages.get_mut(&page)?;
-        let index = match p.place {
-            Some(index) => index,
-            None => {
-                let index = p.section.take(wanted);
-                p.place = Some(index);
-                index
-            }
-        };
-        Some(Slice { section: p.section.clone(), index })
+    fn place(&mut self, page: usize, wanted: Option<usize>) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.place.get_or_insert_with(|| p.section.take(wanted));
+        }
     }
 
-    /// Where `page` lives, if it has a place yet.
-    fn placed(&self, page: usize) -> Option<Slice> {
+    /// Where `page` lives, if it has a place yet: its section, lent, and its
+    /// place there.
+    fn placed(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        Some((&p.section, p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -1073,6 +1073,20 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LEONIDA_XMEM_LEAN`: the table of physical pages is held for less, on by
+/// default, read once: the pages of one view are found by one search of the
+/// views and not one each ([`Shown`]), a new reservation is known to be one
+/// placeholder, and the numbers of new pages are written into the title's
+/// memory once the table is let go. Source: `docs/credits.md`.
+fn lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_XMEM_LEAN");
+        tracing::info!(on, "xmem: the table of physical pages held for less (LEONIDA_XMEM_LEAN)");
+        on
+    })
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1139,12 +1153,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
+    // (Once: a table of 100,000 pages grows by moving all it holds.)
+    physical.pages.reserve(n);
     for index in 0..n {
-        let number = first + index * FRAMES;
-        physical.pages.insert(number, Page { section: section.clone(), place: None });
-        // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+        physical.pages.insert(first + index * FRAMES, Page { section: section.clone(), place: None });
     }
+    // The title's memory may fault in as it is written: nobody waits for it.
+    let held = (!lean()).then_some(physical);
+    for index in 0..n {
+        // SAFETY: the title passes room for `n` page numbers.
+        unsafe { pages.add(index).write(first + index * FRAMES) };
+    }
+    drop(held);
     1
 }
 
@@ -1178,6 +1198,33 @@ fn empty_clears() -> bool {
         if on {
             tracing::info!("xmem: unmappings of ranges that show no page return at once (LEONIDA_XMEM_EMPTY_CLEAR)");
         }
+        on
+    })
+}
+
+/// Whether a mapping joins its view to its neighbours ([`map_joined`]):
+/// `LEONIDA_XMEM_JOIN_VIEWS`, read once; unset, only under Wine, which walks
+/// all of a process's views at every change of one. Windows finds a view in a
+/// tree, and a join costs it four calls in place of one or two: the neighbour
+/// taken away, placeholders split and joined, and one view mapped over both.
+/// And every page of the neighbour the title had touched (up to 4 MiB) is
+/// gone from its page tables, so the title's threads fault it in again, 4 KiB
+/// at a time.
+fn join_views() -> bool {
+    #[cfg(test)]
+    match tests::JOIN.load(Ordering::Relaxed) {
+        0 => {}
+        join => return join == 1,
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "LEONIDA_XMEM_JOIN_VIEWS";
+        let value = std::env::var_os(NAME).filter(|v| !v.to_string_lossy().trim().is_empty());
+        let on = match &value {
+            Some(value) => leonida_core::switch::value_on(NAME, Some(value)),
+            None => crate::host::function("ntdll.dll", "wine_get_version").is_some(),
+        };
+        tracing::info!(on, set = value.is_some(), "xmem: a mapping joins its view to its neighbours ({NAME})");
         on
     })
 }
@@ -1227,7 +1274,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     if !pages.is_null() && n > 0 {
         // SAFETY: the title passes `n` page numbers.
         let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
+        if shown_already(&mut Shown::new(&physical, lean()), base, wanted) {
             leonida_gpu::mapping_note(3, n as u64);
             return address;
         }
@@ -1250,8 +1297,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
+    let join = join_views();
     let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
+    let (from, to) = if pages.is_null() || !join { (from, to) } else { joins(&physical, from, to) };
     let _changing = leonida_gpu::title_memory_remapping(from, to - from);
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
@@ -1260,14 +1308,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        physical.place(*page, wanted.map(|w| w + k));
     }
     let mut i = 0;
     while i < n {
-        let Some(first) = physical.placed(pages[i]) else {
+        let Some((section, index)) = physical.placed(pages[i]) else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
@@ -1276,20 +1324,25 @@ pub extern "system" fn XMemMapPhysicalPages(
             .iter()
             .zip(1..)
             .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
+                physical.placed(*page).is_some_and(|(other, place)| Arc::ptr_eq(other, section) && place == index + k)
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+        if let Some((next, _)) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
+            let why = if Arc::ptr_eq(next, section) {
                 leonida_gpu::ViewShort::Place
             } else {
                 leonida_gpu::ViewShort::Section
             };
             leonida_gpu::title_memory_view_short(why, 1);
         }
-        if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+        let first = Slice { section: section.clone(), index };
+        let (at, len) = (base + i * PAGE, run * PAGE);
+        let mapped = if join {
+            map_joined(&mut physical, at, len, first)
+        } else {
+            map(&mut physical, at, len, first, (at, at + len))
+        };
+        if !mapped {
             return std::ptr::null_mut();
         }
         i += run;
@@ -1328,7 +1381,7 @@ fn count_change(n: usize, map: bool) {
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`leonida_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
+/// ([`Physical::place`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.
 /// `false`, with nothing listed, while a mapping call holds the table: the
 /// askers hold locks of `leonida_gpu`'s and do not wait for one (a mapping
@@ -1358,21 +1411,39 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
-fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
-    pages.iter().enumerate().all(|(k, page)| {
-        let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+fn shown_already(shown: &mut Shown, base: usize, pages: &[usize]) -> bool {
+    pages.iter().enumerate().all(|(k, page)| shown.shows(base + k * PAGE, *page))
+}
+
+/// What the views mapped now show, asked address after address: the view the
+/// last answer came from is asked first, so a run of pages in one view costs
+/// one search of the views. (Views do not overlap: one that holds an address
+/// is the one a search would find.)
+struct Shown<'a> {
+    physical: &'a Physical,
+    /// The view found last: where it starts and ends, and what it shows.
+    last: Option<(usize, usize, &'a Slice)>,
+    /// Whether it is asked first ([`lean`]).
+    kept: bool,
+}
+
+impl<'a> Shown<'a> {
+    fn new(physical: &'a Physical, kept: bool) -> Self {
+        Shown { physical, last: None, kept }
+    }
+
+    /// Whether `page` is shown at `at`.
+    fn shows(&mut self, at: usize, page: usize) -> bool {
+        let Some((section, index)) = self.physical.placed(page) else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
-    })
+        if !self.kept || self.last.is_none_or(|(start, end, _)| at < start || at >= end) {
+            self.last = self.physical.views.range(..=at).next_back().map(|(&start, (size, slice))| (start, start + size, slice));
+        }
+        self.last.is_some_and(|(start, end, slice)| {
+            at < end && Arc::ptr_eq(&slice.section, section) && slice.index + (at - start) / PAGE == index
+        })
+    }
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -1431,10 +1502,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // whole, a gap over a page that does not change).
     let shown: Vec<bool> = {
         let physical = physical();
+        let mut shown = Shown::new(&physical, lean());
         (0..n)
             .map(|i| {
                 // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
+                !clear(i) && shown.shows(address(i) as usize, unsafe { *pages.add(i) })
             })
             .collect()
     };
@@ -1473,7 +1545,7 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// ends at `base` shows the places just before `slice`'s in the same
 /// section, or the view that starts at the range's end those just after,
 /// that view is taken away and one view is mapped over both, up to
-/// [`VIEW_MOST`]. So the views follow the places whatever the order the
+/// [`VIEW_MOST`] (only with [`join_views`]). So the views follow the places whatever the order the
 /// title maps its pages in: its pool at start-up goes page by page, 47,380
 /// calls, and one view a page left as many views for the system to keep,
 /// which under Wine every later change of mapping walks (the server's list
@@ -1701,23 +1773,34 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     true
 }
 
+/// The words of a bitmap that the `count` bits from bit `first` on lie in,
+/// each with the mask of those bits.
+fn words_of(first: usize, count: usize) -> impl Iterator<Item = (usize, u64)> + Clone {
+    let end = first + count;
+    let words = if count == 0 { 0..0 } else { first / 64..end.div_ceil(64) };
+    words.map(move |word| {
+        let (from, to) = (first.max(word * 64) - word * 64, end.min(word * 64 + 64) - word * 64);
+        (word, u64::MAX >> (64 - (to - from)) << from)
+    })
+}
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
-    let pages = slice.index..slice.index + len.div_ceil(PAGE);
     if slice.section.4 {
         return true;
     }
+    let words = words_of(slice.index, len.div_ceil(PAGE));
     let committed = &slice.section.1;
-    if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
+    if words.clone().all(|(word, mask)| committed[word].load(Acquire) & mask == mask) {
         return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+        for (word, mask) in words {
+            committed[word].fetch_or(mask, Release);
         }
         return true;
     }
@@ -1801,11 +1884,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .next_back()
         .filter(|(at, (size, _))| *at + size > base)
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
-    for at in hit {
+    // (No list is made where there is none of the latter.)
+    let inside: Vec<usize> = physical.views.range(base + 1..end).map(|(at, _)| *at).collect();
+    for at in first.into_iter().chain(inside) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
@@ -1984,6 +2065,10 @@ pub(crate) fn release_module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a test asks of [`join_views`] in place of the environment: 0
+    /// nothing, 1 joined, 2 not. (What is shown is the same either way.)
+    pub(super) static JOIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
@@ -2236,6 +2321,271 @@ mod tests {
         let mut none = 0usize;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut none, pages.as_mut_ptr()), 0);
         assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn a_runs_words_hold_its_bits_and_no_other() {
+        for first in 0..130 {
+            for count in 0..=200 {
+                let mut bits = [0u64; 6];
+                for (word, mask) in words_of(first, count) {
+                    assert!(mask != 0 && bits[word] == 0, "{first} {count}: each word once");
+                    bits[word] = mask;
+                }
+                for bit in 0..384 {
+                    assert_eq!(bits[bit / 64] >> (bit % 64) & 1 == 1, (first..first + count).contains(&bit), "{first} {count} {bit}");
+                }
+            }
+        }
+    }
+
+    /// Two sections of 64 pages, their pages numbered 1 to 128 and shown by
+    /// views of the lengths `views` gives, a page apart where it gives 0.
+    fn shown_by(views: &[usize]) -> Physical {
+        let section = || Arc::new(Section(std::ptr::null_mut(), Box::default(), 64 * PAGE, Mutex::default(), true));
+        let sections = [section(), section()];
+        let mut physical = Physical::default();
+        for (s, section) in sections.iter().enumerate() {
+            for k in 0..64 {
+                physical.pages.insert(s * 64 + k + 1, Page { section: section.clone(), place: Some(k) });
+            }
+        }
+        let (mut at, mut page) = (0x10 * PAGE, 0);
+        for &len in views {
+            let len = len.min(64 - page % 64);
+            if len > 0 {
+                physical.views.insert(at, (len * PAGE, Slice { section: sections[page / 64].clone(), index: page % 64 }));
+            }
+            at += len.max(1) * PAGE;
+            page = (page + len) % 128;
+        }
+        physical
+    }
+
+    /// The view kept between two asks changes no answer, whatever the order
+    /// of the asks, with gaps between the views and pages that are not known.
+    #[test]
+    fn a_page_is_shown_or_not_whether_the_last_view_is_kept() {
+        let physical = shown_by(&[5, 1, 0, 7, 64, 0, 0, 3, 40, 1, 1, 1, 9]);
+        let (mut kept, mut searched) = (Shown::new(&physical, true), Shown::new(&physical, false));
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |most: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 9) as usize % most
+        };
+        let mut shown = 0;
+        // Every address and page, then runs, forwards and backwards, and the wrong page now and then.
+        let all = (0..0xc0).flat_map(|at| (0..=130).map(move |page| (at, page)));
+        let runs: Vec<(usize, usize)> = (0..4000)
+            .flat_map(|_| {
+                let (at, page, back, off) = (next(0xc0), next(131), next(2) == 1, next(9));
+                (0..12).map(move |k| {
+                    let k = if back { 12 - k } else { k };
+                    (at + k, if off == k { page } else { page + k })
+                })
+            })
+            .collect();
+        for (at, page) in all.chain(runs) {
+            let answer = searched.shows(at * PAGE, page);
+            assert_eq!(kept.shows(at * PAGE, page), answer, "page {page} at {at:#x}");
+            shown += usize::from(answer);
+        }
+        assert!(shown > 100, "{shown} of them were shown");
+    }
+
+    /// Pages mapped, moved and cleared at random in a real reservation: what
+    /// each address shows is read back through the memory itself.
+    #[test]
+    fn pages_mapped_moved_and_cleared_show_what_the_title_asked() {
+        const N: usize = 48;
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_NOACCESS) as usize;
+        assert_ne!(at, 0);
+        assert_eq!(physical().placeholders.exact(at, N * PAGE), lean(), "one placeholder, and known to be");
+        // Two allocations, each page marked with its number.
+        let mut pages = [0usize; 2 * N];
+        for half in pages.chunks_mut(N) {
+            let mut count = N;
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut count, half.as_mut_ptr()), 1);
+            assert_eq!(XMemMapPhysicalPages(at as *mut c_void, N, half.as_ptr()) as usize, at);
+            for (k, &page) in half.iter().enumerate() {
+                // SAFETY: the page just mapped there, read-write.
+                unsafe { ((at + k * PAGE) as *mut usize).write(page) };
+            }
+        }
+        let mut now: Vec<usize> = pages[N..].to_vec();
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut next = |most: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 9) as usize % most
+        };
+        for round in 0..300 {
+            // (Views joined for a while, then not, over what the others left.)
+            JOIN.store(1 + (round / 40 % 2) as u8, Ordering::Relaxed);
+            let first = next(N);
+            let run = 1 + next(N - first);
+            let from = next(2 * N - run);
+            let given: Vec<usize> = (0..run).map(|k| if next(8) == 0 { pages[next(2 * N)] } else { pages[from + k] }).collect();
+            let done = match next(3) {
+                0 => XMemMapPhysicalPages((at + first * PAGE) as *mut c_void, run, std::ptr::null()) as usize != 0 && {
+                    now[first..first + run].fill(0);
+                    true
+                },
+                1 => XMemMapPhysicalPages((at + first * PAGE) as *mut c_void, run, given.as_ptr()) as usize != 0 && {
+                    now[first..first + run].copy_from_slice(&given);
+                    true
+                },
+                _ => {
+                    let addresses: Vec<*mut c_void> = (0..run).map(|k| (at + (first + k) * PAGE) as *mut c_void).collect();
+                    let given: Vec<usize> = given.iter().map(|&page| if next(5) == 0 { 0 } else { page }).collect();
+                    XMemMapPhysicalPagesScatter(addresses.as_ptr(), run, given.as_ptr()) == 1 && {
+                        now[first..first + run].copy_from_slice(&given);
+                        true
+                    }
+                }
+            };
+            assert!(done, "round {round}");
+            for (k, &page) in now.iter().enumerate() {
+                let here = at + k * PAGE;
+                let mut info = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: a query of our own address space, then a read of a committed page.
+                unsafe {
+                    VirtualQueryEx(GetCurrentProcess(), here as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
+                    if page == 0 {
+                        assert_eq!(info.State, MEM_RESERVE, "round {round}: page {k} shows nothing");
+                    } else {
+                        assert_eq!(info.State, MEM_COMMIT, "round {round}: page {k} shows something");
+                        assert_eq!((here as *const usize).read(), page, "round {round}: page {k}");
+                    }
+                }
+            }
+        }
+        JOIN.store(0, Ordering::Relaxed);
+        assert_ne!(XMemMapPhysicalPages(at as *mut c_void, N, std::ptr::null()) as usize, 0);
+        assert_eq!(XMemFreePhysicalPages(2 * N, pages.as_ptr()), 1);
+        // SAFETY: the reservation made here, all placeholders again.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// `cargo test --release -p leonida-hle --lib bench_pages_shown_already -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_pages_shown_already() {
+        // As many views as the title's world leaves, of 1 to 64 pages.
+        for (what, len) in [("one page a view", 1), ("8 pages a view", 8), ("64 pages a view", 64)] {
+            let physical = shown_by(&vec![len; 12_800 / len]);
+            let asks: Vec<(usize, usize)> = physical
+                .views
+                .iter()
+                .flat_map(|(&at, (size, slice))| {
+                    let first = physical.pages.iter().find(|(_, p)| Arc::ptr_eq(&p.section, &slice.section) && p.place == Some(slice.index));
+                    let first = *first.expect("a page there").0;
+                    (0..size / PAGE).map(move |k| (at + k * PAGE, first + k))
+                })
+                .collect();
+            let mut best = [f64::MAX; 2];
+            for _ in 0..60 {
+                for (kept, best) in [false, true].into_iter().zip(&mut best) {
+                    let began = std::time::Instant::now();
+                    let mut shown = Shown::new(&physical, kept);
+                    assert!(asks.iter().all(|&(at, page)| shown.shows(at, page)));
+                    *best = best.min(began.elapsed().as_nanos() as f64 / asks.len() as f64);
+                }
+            }
+            println!("{what}: {:.1} -> {:.1} ns a page", best[0], best[1]);
+        }
+        // The whole call, one thread and the host's own part in it: 64 pages taken away and mapped again.
+        const N: usize = 64;
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        let mut pages = [0usize; N];
+        let mut count = N;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let mut best = f64::MAX;
+        for _ in 0..400 {
+            let began = std::time::Instant::now();
+            assert!(!XMemMapPhysicalPages(at, N, pages.as_ptr()).is_null());
+            assert!(!XMemMapPhysicalPages(at, N, std::ptr::null()).is_null());
+            best = best.min(began.elapsed().as_nanos() as f64);
+        }
+        println!("{N} pages mapped and taken away: {best:.0} ns the two calls");
+        XMemFreePhysicalPages(N, pages.as_ptr());
+        // SAFETY: the reservation made here, all placeholders again.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+    }
+
+    /// The title's pool mapped page after page, then runs of it exchanged:
+    /// what the calls cost, and what the title pays to touch its memory again
+    /// after them, with the views joined and not.
+    /// `cargo test --release -p leonida-hle --lib bench_views_joined -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench; run alone"]
+    fn bench_views_joined_and_not() {
+        use std::time::Instant;
+        const N: usize = 2048;
+        let mut pages = vec![0usize; 2 * N];
+        for half in pages.chunks_mut(N) {
+            let mut count = N;
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut count, half.as_mut_ptr()), 1);
+        }
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_NOACCESS) as usize;
+        // Every 4 KiB page of `n` pages from `first` on, as a thread that reads them all.
+        let touch = |first: usize, n: usize| {
+            for page in (at + first * PAGE..at + (first + n) * PAGE).step_by(4096) {
+                // SAFETY: committed pages of the test's own.
+                unsafe { (page as *mut u64).write_volatile((page as *const u64).read_volatile() + 1) };
+            }
+        };
+        for round in 0..3 {
+            for (what, join) in [("joined", 1), ("not joined", 2)] {
+                JOIN.store(join, Ordering::Relaxed);
+                let (mut calls, mut touched) = (0.0, 0.0);
+                for k in 0..N {
+                    let began = Instant::now();
+                    assert!(!XMemMapPhysicalPages((at + k * PAGE) as *mut c_void, 1, &pages[k]).is_null());
+                    calls += began.elapsed().as_nanos() as f64;
+                    touch(k, 1);
+                }
+                let began = Instant::now();
+                touch(0, N);
+                touched += began.elapsed().as_nanos() as f64;
+                println!(
+                    "{what}, round {round}: {N} pages mapped one by one, {:.1} us a call; all touched again, {:.1} us a page",
+                    calls / N as f64 / 1e3,
+                    touched / N as f64 / 1e3
+                );
+                // Runs of 4 pages cleared, then given other pages, in a pool in use.
+                let (mut calls, mut touched, mut n) = (0.0, 0.0, 0);
+                let mut other = N;
+                for k in 0..400 {
+                    let first = k * 613 % (N - 16);
+                    let run = (at + first * PAGE) as *mut c_void;
+                    let began = Instant::now();
+                    assert!(!XMemMapPhysicalPages(run, 4, std::ptr::null()).is_null());
+                    assert!(!XMemMapPhysicalPages(run, 4, &pages[other]).is_null());
+                    calls += began.elapsed().as_nanos() as f64;
+                    other = N + (other - N + 4) % (N - 4);
+                    // What lies around it, which nobody asked to change.
+                    let began = Instant::now();
+                    touch(first.saturating_sub(32), 32.min(first));
+                    touch(first + 4, 12);
+                    touched += began.elapsed().as_nanos() as f64;
+                    n += 1;
+                }
+                println!(
+                    "{what}, round {round}: 4 pages exchanged, {:.1} us the two calls; the memory around them touched, {:.1} us",
+                    calls / f64::from(n) / 1e3,
+                    touched / f64::from(n) / 1e3
+                );
+                assert!(!XMemMapPhysicalPages(at as *mut c_void, N, std::ptr::null()).is_null());
+            }
+        }
+        JOIN.store(0, Ordering::Relaxed);
+        XMemFreePhysicalPages(2 * N, pages.as_ptr());
+        // SAFETY: the reservation made here, all placeholders again.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
     }
 
     /// `XMemAllocDefault` blocks count while they live.

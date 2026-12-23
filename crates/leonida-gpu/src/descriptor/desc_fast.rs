@@ -435,6 +435,15 @@ impl AtomicChangeRing {
         })
     }
 
+    /// `f` of each change of a count in `(after, upto]`, the latest first;
+    /// false, having stopped there, where one is not in the ring any more.
+    pub(crate) fn each(&self, after: u64, upto: u64, mut f: impl FnMut(u64, u64)) -> bool {
+        if upto > after && upto > self.head_seq.load(Acquire) {
+            return false;
+        }
+        (after + 1..=upto).rev().all(|seq| self.read(seq).map(|(start, end)| f(start, end)).is_some())
+    }
+
     pub(crate) fn changes_in(&self, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
         if upto <= after {
             return Some(Vec::new());
