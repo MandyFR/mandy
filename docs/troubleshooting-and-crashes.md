@@ -87,7 +87,11 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** restart the game, update the graphics driver, and take off any overclock of the card. If it happens again, send the report: `play.log` says where the card stands (`card wait:`).
 - **Switch:** `LEONIDA_CARD_NOTICE=0` never shows it.
 
-### I. Sound that crackles only in the game
+### I. "The game in this folder is version ..., and only version 1.0.2.1 works"
+- **What it means:** the game's executable is not the one of version 1.0.2.1 of the Xbox Series package, the only one leonida knows. Nothing was prepared. With *"it was changed, or it was not copied whole"* the package is the right one and `game_scarlett_master.exe` is not.
+- **Fix:** choose the folder of a copy of 1.0.2.1, or put the original executable back.
+
+### J. Sound that crackles only in the game
 Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
 of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
 playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start what kind of device Windows gave

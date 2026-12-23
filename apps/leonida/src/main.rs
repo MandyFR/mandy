@@ -24,6 +24,7 @@ mod inspect;
 mod instance_list;
 mod jobpool;
 mod join_wake;
+mod known_build;
 #[cfg(test)]
 mod launcher_contract;
 mod mips;
@@ -421,6 +422,10 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which leonida this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // Another build than the one known ends here, before anything is prepared for it.
+            if execute {
+                known_build::check(&exe)?;
+            }
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside leonida.exe as its own dependency.
@@ -493,7 +498,7 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
-        Command::FirstStart { game } => first_start::run(&game),
+        Command::FirstStart { game } => known_build::check(&game).and_then(|()| first_start::run(&game)),
         Command::Config => show_config(),
         Command::Recommend { exe, apply, decline } => {
             #[cfg(windows)]
