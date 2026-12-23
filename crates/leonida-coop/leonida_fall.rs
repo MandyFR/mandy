@@ -764,6 +764,7 @@ mod leonida_fall_tests {
             t.ground(Some(0.0));
             FALLS.lock().unwrap().clear();
             fallen().clear();
+            SAID_LAST.lock().unwrap().clear();
             forget_canopies();
             SAID_LAST.lock().unwrap().clear();
             let ped = t.make(Kind::Ped, [50.0, 0.0, 1.0 + high]);
