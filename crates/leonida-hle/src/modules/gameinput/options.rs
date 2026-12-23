@@ -21,8 +21,9 @@ pub enum ControllerOption {
     /// Times how much [`Self::VibrationStrength`] goes: 1, as on a PS5, up to 10,
     /// about an Xbox controller's.
     HapticsBoost,
-    /// The sounds a PS5 plays on the controller's speaker: 0 off, 1 there
-    /// alone, 2 there and on the main output (unless chosen).
+    /// The sounds a PS5 plays on the controller's speaker: 0 off, 2 there and
+    /// on the main output (unless chosen), 3 there alone. An earlier version's
+    /// menu kept 1 for on, before there was a choice of where: as 2.
     Speaker,
     /// The police radio among them.
     CopScanner,

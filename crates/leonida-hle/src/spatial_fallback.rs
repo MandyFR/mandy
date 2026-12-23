@@ -74,6 +74,7 @@ pub unsafe fn install(
     if unsafe { spec.changed.stands(base) } {
         CHANGED_NOTE.store(spec.manager_in_engine - spec.changed_note, Ordering::Release);
         ENGINE_BEFORE.store(spec.manager_in_engine, Ordering::Release);
+        ENGINE_AT.store(base + spec.engine, Ordering::Release);
         CHANGED.store(base + spec.changed.rva, Ordering::Release);
     } else {
         tracing::warn!("audio: the game's sound does not follow headphones plugged into a controller later: the title's code is not the expected one");
@@ -248,15 +249,17 @@ unsafe fn open_controller(force_stereo_ptr: *mut u8, call: impl FnOnce() -> u32)
     ret
 }
 
-/// The title's `aud_engine_output_changed_q` (0: not there), and how far
-/// before the manager its engine and the engine's note are.
+/// The title's `aud_engine_output_changed_q` (0: not there), where its pointer
+/// to the engine is, and how far before the manager the engine and its note are.
 static CHANGED: AtomicUsize = AtomicUsize::new(0);
+static ENGINE_AT: AtomicUsize = AtomicUsize::new(0);
 static ENGINE_BEFORE: AtomicUsize = AtomicUsize::new(0);
 static CHANGED_NOTE: AtomicUsize = AtomicUsize::new(0);
 
 /// Has the title set its output up again, as when Windows says that the
 /// playback device changed: whether it noted it, which it does not while it
-/// sets one up.
+/// sets one up. Nothing is asked of an engine that is not the title's any
+/// more: it frees it as it closes, with our readers still there.
 ///
 /// # Safety
 /// `manager` is the title's audio manager, as the initializer was given it.
@@ -266,12 +269,17 @@ unsafe fn choose_again(manager: usize) -> bool {
     if changed == 0 {
         return false;
     }
+    let engine = manager - ENGINE_BEFORE.load(Ordering::Acquire);
     // SAFETY: the title's function (its code was compared), made to be called
-    // from any thread, with the engine that the manager is a part of; the note
-    // is a byte of that engine, which its own threads read and write as we do.
+    // from any thread, with the engine that the manager is a part of, which
+    // the title still has; the note is a byte of that engine, which its own
+    // threads read and write as we do.
     unsafe {
+        if AtomicUsize::from_ptr(ENGINE_AT.load(Ordering::Acquire) as *mut usize).load(Ordering::Acquire) != engine {
+            return false;
+        }
         let changed: extern "system" fn(usize) = std::mem::transmute(changed);
-        changed(manager - ENGINE_BEFORE.load(Ordering::Acquire));
+        changed(engine);
         let note = (manager - CHANGED_NOTE.load(Ordering::Acquire)) as *mut u8;
         std::sync::atomic::AtomicU8::from_ptr(note).load(Ordering::Acquire) & 1 != 0
     }
@@ -300,11 +308,13 @@ static CHOICE: Mutex<Option<Choice>> = Mutex::new(None);
 
 impl Choice {
     /// The one made after `before`: one that came out the same goes on
-    /// counting how often it was asked for.
+    /// counting how often it was asked for, and any keeps when that was last.
+    /// A plug with a bad contact has the sound placed again every
+    /// [`ASK_AGAIN`] at most.
     fn after(before: Option<Choice>, manager: usize, pad: Container, worn: bool) -> Choice {
         match before {
             Some(before) if (before.pad, before.worn) == (pad, worn) => Choice { manager, ..before },
-            _ => Choice { manager, pad, worn, asked: 0, asked_at: None },
+            before => Choice { manager, pad, worn, asked: 0, asked_at: before.and_then(|before| before.asked_at) },
         }
     }
 
@@ -1282,8 +1292,8 @@ mod tests {
         assert!(!choice.stale(false, later(8)));
         // It chose again, off the pad; then headphones are plugged in.
         let mut choice = Choice::after(Some(choice), 1, pad, false);
-        assert_eq!((choice.asked, choice.asked_at), (0, None));
-        assert!(!choice.stale(false, later(500)) && choice.stale(true, later(504)));
+        assert_eq!((choice.asked, choice.asked_at), (0, Some(later(4))));
+        assert!(!choice.stale(false, later(2500)) && choice.stale(true, later(2504)));
         // One that comes out the same however often is let be.
         for asked in 1..=MOST_ASKED {
             (choice.asked, choice.asked_at) = (asked, Some(later(504)));
@@ -1297,8 +1307,30 @@ mod tests {
         assert!(Choice::after(Some(choice), 1, Container::new(6).unwrap(), false).stale(true, later(60_012)));
     }
 
+    /// Headphones that come and go every 50 ms, in a title that chooses again
+    /// 100 ms after it is asked.
+    #[test]
+    fn a_bad_contact_does_not_have_the_sound_placed_again_each_time() {
+        let pad = Container::new(5).unwrap();
+        let start = Instant::now();
+        let mut choice = Choice::after(None, 1, pad, false);
+        let mut asked: Vec<Duration> = Vec::new();
+        for ms in (0..20_000).step_by(4) {
+            let (now, plugged) = (start + Duration::from_millis(ms), ms / 50 % 2 == 1);
+            if asked.last().is_some_and(|&at| at + Duration::from_millis(100) == Duration::from_millis(ms)) {
+                choice = Choice::after(Some(choice), 1, pad, plugged);
+            }
+            if choice.stale(plugged, now) {
+                (choice.asked, choice.asked_at) = (choice.asked + 1, Some(now));
+                asked.push(Duration::from_millis(ms));
+            }
+        }
+        assert!((5..=10).contains(&asked.len()), "{asked:?}");
+        assert!(asked.windows(2).all(|two| two[1] - two[0] >= ASK_AGAIN), "{asked:?}");
+    }
+
     /// The title's function is given the engine around the manager, and what
-    /// it noted there is what counts.
+    /// it noted there is what counts; one that the title freed is left alone.
     #[cfg(windows)]
     #[test]
     fn the_title_is_asked_with_its_engine_and_may_refuse() {
@@ -1311,12 +1343,21 @@ mod tests {
         }
         let mut engine = [0u8; 64];
         let manager = engine.as_mut_ptr() as usize + 32;
+        let titles = AtomicUsize::new(0);
         // SAFETY: the engine above, laid out as said here.
         unsafe {
             assert!(!choose_again(manager), "not there");
             ENGINE_BEFORE.store(32, Ordering::Release);
             CHANGED_NOTE.store(30, Ordering::Release);
+            ENGINE_AT.store(titles.as_ptr() as usize, Ordering::Release);
             CHANGED.store(changed as *const () as usize, Ordering::Release);
+            // Freed, or another one in its place.
+            for other in [0, manager] {
+                titles.store(other, Ordering::Release);
+                assert!(!choose_again(manager));
+                assert!((&raw const engine).cast::<u8>().add(2).read_volatile() == 0, "not written to");
+            }
+            titles.store(manager - 32, Ordering::Release);
             BUSY.store(true, Ordering::Relaxed);
             assert!(!choose_again(manager));
             BUSY.store(false, Ordering::Relaxed);
