@@ -10,12 +10,14 @@ In any form (files, string literals, fixtures, snapshots, docs, issues, pull req
 
 * assets: models, textures, shaders, audio, video, text, archives;
 * the executable or any part of it: data sections, strings, tables, resources, code beyond the signatures below;
-* anything derived from those: converted assets, decompiled or disassembled code, shader dumps (DXBC, DXIL, GFX10
-  code, translations), compiled pipelines, extracted tables, saves, screenshots, and logs that quote any of them.
+* anything derived from those: converted assets, what a decompiler or a disassembler prints, shader dumps (DXBC, DXIL,
+  GFX10 code, translations), compiled pipelines, extracted tables, saves, screenshots, and logs that quote any of them.
 
 ## Allowed
 
 * our own code that understands formats;
+* taking the title's code apart to understand it, and a function written anew from that, by us or by another project
+  whose licence allows it, that does the work of one of the title's functions (project owner's decision, 2026-12-23);
 * build identities: the hash of an executable, CodeView GUID and age;
 * per-build offsets of functions we hook, under names we choose;
 * byte-pattern signatures that locate functions or data in the executable;
