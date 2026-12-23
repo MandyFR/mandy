@@ -118,6 +118,10 @@ impl Along {
 /// Puts a character somewhere and lets it go on with what it does; under a parachute, that with it. The title's own way
 /// (`teleport_entity_native`) has it begin anew: it stands a character up whose body is loose, and can take its parachute.
 fn moves_to(base: u64, rvas: &RvaTable, ped: u64, is: [f32; 3], to: [f32; 3]) {
+    // (The title's call follows the body without a look at it.)
+    if !has_a_body(rvas, ped) {
+        return;
+    }
     let (who, to): (u64, [f32; 3]) = match hangs_on(base, rvas, ped) {
         Some(on) => match trainer::read_entity_basis_and_pos(on, rvas) {
             Some((_, _, _, at)) => (on, std::array::from_fn(|i| at[i] + to[i] - is[i])),
@@ -125,7 +129,7 @@ fn moves_to(base: u64, rvas: &RvaTable, ped: u64, is: [f32; 3], to: [f32; 3]) {
         },
         None => (ped, to),
     };
-    if !to.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
+    if !has_a_body(rvas, who) || !to.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
         return;
     }
     let calls = trainer::safe_read::<u64>(who as usize).filter(|calls| *calls > 0x10000);

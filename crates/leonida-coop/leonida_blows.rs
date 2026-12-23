@@ -288,7 +288,7 @@ fn make_blows(base: u64, rvas: &RvaTable, here: &Here, heard: Vec<Blow>, host: b
         let (ped, number) = (who.ped, who.number);
         to_make.push(ToMake { ped, number, whom: whom.map(|w| (w.ped, w.number)), blow: one.blow, since_ms: now_ms, asked: false });
         if let (Fighter::Player(peer), Some(OneHere { is: Fighter::Street(_), ped, number, .. })) = (who.is, whom) {
-            note_struck(base, rvas, (ped, number), peer, host, now_ms);
+            note_struck(base, rvas, (ped, number), (peer, who.ped), host, now_ms);
         }
     }
     to_make.retain_mut(|t| {
@@ -315,7 +315,8 @@ fn make_blows(base: u64, rvas: &RvaTable, here: &Here, heard: Vec<Blow>, host: b
     });
 }
 
-/// Whose fight is over goes on with what they did. `fights`: whether a player says still that they are in one.
+/// Whose fight is over goes on with what they did. `fights`: whether a player says still that they are in one. Who is at
+/// something else by then, as at a car's door, under a parachute or with somebody in their arms, is left at it.
 fn end_fights(base: u64, rvas: &RvaTable, fights: impl Fn(u64) -> bool, now_ms: u64) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     made.retain(|&(ped, number, ms)| {
@@ -323,7 +324,8 @@ fn end_fights(base: u64, rvas: &RvaTable, fights: impl Fn(u64) -> bool, now_ms: 
             return true;
         }
         let there = still_stands(base, rvas, ped, number) && !is_ped_dead_safe(base, rvas, ped);
-        if there && !body_tumbles(base, rvas, number) && rvas.fn_clear_ped_tasks != 0 {
+        let in_it = there && !body_tumbles(base, rvas, number) && task_at(base, rvas, ped, FIGHT_TASK).is_some();
+        if in_it && rvas.fn_clear_ped_tasks != 0 {
             // SAFETY: the title's own task clear, called on the game's thread, for a character that is there.
             let clear: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
             clear(ped);
@@ -340,26 +342,78 @@ struct Struck {
     ped: u64,
     number: u32,
     peer: u32,
-    /// The health they had, what that friend said they took from it, and until when it is settled.
+    /// That friend's character, and whether it was at a move when it was looked at last.
+    by: u64,
+    strikes: bool,
+    /// The health they had at first and at the last look; not a number at a guest's.
     had: f32,
+    is: f32,
+    /// What went by that friend's moves here, what the friend said they took, and what was taken for their word besides.
+    took: f32,
     told: f32,
+    besides: f32,
+    /// Somebody else, a vehicle or a fire touched them: when it did last.
+    others_ms: Option<u64>,
+    /// Until when it is settled.
     until_ms: u64,
 }
 
+impl Struck {
+    /// They have `is` now. What is gone since the last look went by the friend's move, if their character is at one and
+    /// nobody else touched them just now; and by somebody else if not.
+    fn look(&mut self, is: f32, strikes: bool, now_ms: u64) {
+        let lost = self.is - is;
+        if lost >= LOST_LEAST {
+            if strikes && self.others_ms.is_none_or(|ms| now_ms.saturating_sub(ms) >= TOUCHED_FOR_MS) {
+                self.took += lost;
+            } else {
+                self.others_ms = Some(now_ms);
+            }
+        }
+        if lost >= LOST_LEAST || lost < 0.0 {
+            self.is = is;
+        }
+    }
+}
+
+/// Less than this is added up until it is as much.
+const LOST_LEAST: f32 = 0.5;
+/// What goes so soon after somebody else touched them may be theirs.
+const TOUCHED_FOR_MS: u64 = 250;
+
 static STRUCK: Mutex<Vec<Struck>> = Mutex::new(Vec::new());
+/// Whether there is anybody in that list.
+static ANY_STRUCK: AtomicBool = AtomicBool::new(false);
 
 fn struck() -> std::sync::MutexGuard<'static, Vec<Struck>> {
     STRUCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn note_struck(base: u64, rvas: &RvaTable, (ped, number): (u64, u32), peer: u32, host: bool, now_ms: u64) {
+fn note_struck(base: u64, rvas: &RvaTable, (ped, number): (u64, u32), (peer, by): (u32, u64), host: bool, now_ms: u64) {
     let Some((had, _)) = read_ped_health(base, rvas, ped) else { return };
     let mut all = struck();
     let until_ms = now_ms + SETTLED_MS;
     match all.iter_mut().find(|s| (s.ped, s.number, s.peer) == (ped, number, peer)) {
-        Some(s) => s.until_ms = until_ms,
-        // (At a guest's there is nothing to settle: only to wait for the host's word.)
-        None => all.push(Struck { ped, number, peer, had: if host { had } else { f32::NAN }, told: 0.0, until_ms }),
+        Some(s) => (s.by, s.until_ms) = (by, until_ms),
+        None => {
+            // (At a guest's there is nothing to settle: only to wait for the host's word.)
+            let had = if host { had } else { f32::NAN };
+            let (took, told, besides) = (0.0, 0.0, 0.0);
+            all.push(Struck { ped, number, peer, by, strikes: false, had, is: had, took, told, besides, others_ms: None, until_ms });
+        }
+    }
+    ANY_STRUCK.store(true, Ordering::Release);
+}
+
+/// The title asks whether `attacker` may harm `victim`, on any thread: whoever else it is than the friend who struck them,
+/// what they lose is not that friend's alone any more.
+fn note_touched(attacker: u64, victim: u64) {
+    if !ANY_STRUCK.load(Ordering::Acquire) || attacker <= 0x10000 || attacker == victim {
+        return;
+    }
+    let now_ms = hook_monotonic_ms();
+    for s in struck().iter_mut().filter(|s| s.ped == victim && s.by != attacker) {
+        s.others_ms = Some(now_ms);
     }
 }
 
@@ -372,30 +426,62 @@ fn was_struck(ped: u64, now_ms: u64) -> bool {
 /// was made here took some already. All of it when none was made.
 fn still_to_take(ped: u64, peer: u32, harm: f32, is: f32, now_ms: u64) -> f32 {
     let mut all = struck();
-    let Some(s) = all.iter_mut().find(|s| (s.ped, s.peer) == (ped, peer) && now_ms < s.until_ms) else { return harm };
-    s.told += harm;
-    (is - (s.had - s.told)).clamp(0.0, harm)
-}
-
-/// What a blow made here took beyond what its player says is given back, once all has been said.
-fn settle_blows(base: u64, rvas: &RvaTable, now_ms: u64) {
-    let mut over = Vec::new();
-    struck().retain(|s| {
-        let stays = now_ms < s.until_ms;
-        if !stays {
-            over.push(*s);
-        }
-        stays
-    });
-    for s in over.into_iter().filter(|s| s.had.is_finite()) {
-        if !still_stands(base, rvas, s.ped, s.number) || is_ped_dead_safe(base, rvas, s.ped) {
-            continue;
-        }
-        let ought = s.had - s.told;
-        if read_ped_health(base, rvas, s.ped).is_some_and(|(is, _)| ought - is >= 1.0) {
-            set_character_health(base, rvas, s.ped, ought);
+    let mut left = harm;
+    for s in all.iter_mut().filter(|s| s.ped == ped) {
+        if s.peer != peer {
+            s.others_ms = Some(now_ms);
+        } else if now_ms < s.until_ms {
+            s.look(is, s.strikes || makes_a_move(s.by, now_ms), now_ms);
+            s.told += harm;
+            left = (s.told - s.took - s.besides).clamp(0.0, harm);
+            s.besides += left;
         }
     }
+    all.iter_mut().filter(|s| s.ped == ped).for_each(|s| s.is = is - left);
+    left
+}
+
+/// Whether somebody else than the friend who struck them is at them now: a fire, another friend, or whoever fights them.
+fn others_are_at_them(base: u64, rvas: &RvaTable, here: &Here, s: &Struck, all: &[Struck]) -> bool {
+    let another = || all.iter().any(|o| o.ped == s.ped && o.peer != s.peer);
+    let at = here.people.iter().find(|o| o.ped == s.ped).map(|o| o.at);
+    let mut around = here.players.iter().chain(&here.people).filter(|o| at.is_some_and(|at| near(o.at, at, FIGHTS_WITHIN_M)));
+    let mut fought = || {
+        around.any(|o| {
+            let one = o.ped != s.by && o.ped != s.ped;
+            one && blow_of(base, rvas, o.ped).is_some() && fights_against(base, rvas, o.ped) == Some(s.number)
+        })
+    };
+    is_entity_on_fire_safe(base, rvas, s.ped) || another() || fought()
+}
+
+/// What a blow made here took beyond what its player says is given back, once all has been said: that and no more, and
+/// nothing at all if anybody or anything else touched them meanwhile.
+fn settle_blows(base: u64, rvas: &RvaTable, here: &Here, now_ms: u64) {
+    // (Nothing is asked of the title with the list in hand: it asks of it in its turn, by `note_touched`.)
+    let all = struck().clone();
+    for one in all.iter().filter(|s| s.is.is_finite()) {
+        let there = still_stands(base, rvas, one.ped, one.number) && !is_ped_dead_safe(base, rvas, one.ped);
+        let Some((is, _)) = read_ped_health(base, rvas, one.ped).filter(|_| there) else { continue };
+        let strikes = makes_a_move(one.by, now_ms) || blow_of(base, rvas, one.by).is_some();
+        let others = others_are_at_them(base, rvas, here, one, &all);
+        let mut now = struck();
+        let Some(s) = now.iter_mut().find(|s| (s.ped, s.number, s.peer) == (one.ped, one.number, one.peer)) else { continue };
+        if others {
+            s.others_ms = Some(now_ms);
+        }
+        s.look(is, strikes, now_ms);
+        s.strikes = strikes;
+        let back = (s.took + s.besides - s.told).min(s.had - s.told - is);
+        let gives = now_ms >= s.until_ms && s.others_ms.is_none() && back >= 1.0;
+        drop(now);
+        if gives {
+            set_character_health(base, rvas, one.ped, is + back);
+        }
+    }
+    let mut now = struck();
+    now.retain(|s| now_ms < s.until_ms);
+    ANY_STRUCK.store(!now.is_empty(), Ordering::Release);
 }
 
 /// Who did it, for the title: the friend's own character here, so that the street runs from them and the host's player has
@@ -576,7 +662,7 @@ fn step_people(
     let (blows, downs) = crate::coop::leonida_take_blows();
     make_blows(base, rvas, &here, blows, host, now_ms);
     end_fights(base, rvas, |ped| others.iter().any(|o| o.1 == ped && o.2), now_ms);
-    settle_blows(base, rvas, now_ms);
+    settle_blows(base, rvas, &here, now_ms);
     if host {
         go_down_by_a_guest(base, rvas, &here, downs, now_ms);
         tell_who_goes_down(base, rvas, &here, now_ms);
@@ -597,6 +683,7 @@ pub(crate) fn leonida_forget_fights() {
     empty(&TO_MAKE);
     empty(&MADE);
     empty(&STRUCK);
+    ANY_STRUCK.store(false, Ordering::Release);
     empty(&WHO_LIES);
     empty(&KNOCKED_DOWN);
     BODIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -739,25 +826,113 @@ mod leonida_blows_tests {
         assert_eq!(blow_of(BASE, &t.table, me), None);
     }
 
+    /// At the host's: a friend's character strikes somebody, who is watched from then on.
+    fn a_friend_strikes(t: &Title, here: &Here, seq: u16, ms: u64) {
+        let friend = here.find(Fighter::Player(FRIEND)).unwrap();
+        fights(friend.number, 0, 0);
+        let blow = Blow { seq, who: Fighter::Player(FRIEND), whom: Some(Fighter::Street(77)), blow: HOOK };
+        make_blows(BASE, &t.table, here, vec![blow], true, ms);
+        settle_blows(BASE, &t.table, here, ms);
+    }
+
+    fn all_here([me, friend, somebody]: [u64; 3]) -> Here {
+        let one = |is, ped| OneHere { is, ped, number: fake_title::number(ped), at: fake_title::place(ped) };
+        Here {
+            players: vec![one(Fighter::Player(0), me), one(Fighter::Player(FRIEND), friend)],
+            people: vec![one(Fighter::Street(77), somebody)],
+        }
+    }
+
     /// At the host's: the blow made here took 30, and its player says 20: they have lost 20, and not 50.
     #[test]
     fn what_a_friend_did_counts_once() {
-        let (t, [_, _, somebody]) = street();
-        let number = fake_title::number(somebody);
+        let (t, who) = street();
+        let (somebody, here) = (who[2], all_here(who));
         let had = fake_title::health(somebody);
-        note_struck(BASE, &t.table, (somebody, number), FRIEND, true, 1_000);
+        a_friend_strikes(&t, &here, 1, 1_000);
         fake_title::set_health_to(somebody, had - 30.0);
         assert_eq!(still_to_take(somebody, FRIEND, 20.0, had - 30.0, 1_100), 0.0);
-        settle_blows(BASE, &t.table, 1_200);
+        settle_blows(BASE, &t.table, &here, 1_200);
         assert_eq!(fake_title::health(somebody), had - 30.0, "not before all is said");
-        settle_blows(BASE, &t.table, 1_000 + SETTLED_MS);
+        settle_blows(BASE, &t.table, &here, 1_000 + SETTLED_MS);
         assert_eq!(fake_title::health(somebody), had - 20.0);
         // It took less than they say: the rest is taken.
-        note_struck(BASE, &t.table, (somebody, number), FRIEND, true, 5_000);
+        a_friend_strikes(&t, &here, 2, 5_000);
         assert_eq!(still_to_take(somebody, FRIEND, 20.0, had - 25.0, 5_100), 15.0);
+        fake_title::set_health_to(somebody, had - 40.0);
+        settle_blows(BASE, &t.table, &here, 5_000 + SETTLED_MS);
+        assert_eq!(fake_title::health(somebody), had - 40.0);
         // Another friend's round, or one with no blow made here: all of it.
         assert_eq!(still_to_take(somebody, FRIEND + 1, 20.0, had, 5_100), 20.0);
         assert_eq!(still_to_take(somebody, FRIEND, 20.0, had, 9_000), 20.0);
+    }
+
+    /// A friend's blow took 30 and they say 20; and somebody or something else took 40 of the same one before it is over.
+    /// Nothing of that is given back, nor of the friend's.
+    #[test]
+    fn what_others_took_meanwhile_is_not_given_back() {
+        let (t, who) = street();
+        let [me, friend, somebody] = who;
+        let here = all_here(who);
+        let had = fake_title::health(somebody);
+        let after = |others: &dyn Fn(u64)| {
+            leonida_forget_fights();
+            FIGHTS.lock().unwrap().clear();
+            fake_title::set_health_to(somebody, had);
+            a_friend_strikes(&t, &here, 1, 1_000);
+            fake_title::set_health_to(somebody, had - 30.0);
+            assert_eq!(still_to_take(somebody, FRIEND, 20.0, had - 30.0, 1_100), 0.0);
+            others(1_300);
+            fake_title::set_health_to(somebody, had - 70.0);
+            settle_blows(BASE, &t.table, &here, 1_350);
+            settle_blows(BASE, &t.table, &here, 1_000 + SETTLED_MS);
+            assert!(struck().is_empty() && !ANY_STRUCK.load(Ordering::SeqCst));
+            fake_title::health(somebody)
+        };
+        // Nobody else: by the friend's next move, which they have not told of.
+        assert_eq!(after(&|_| {}), had - 20.0);
+        // The friend's character is at nothing: a car, a fall.
+        let idle = |_| {
+            MADE.lock().unwrap().clear();
+            fights(fake_title::number(friend), 0, 0);
+        };
+        assert_eq!(after(&idle), had - 70.0);
+        // The title asked whether this player may harm them, with a bullet; and whether the friend's character may.
+        assert_eq!(after(&|_| note_touched(me, somebody)), had - 70.0);
+        assert_eq!(after(&|_| note_touched(friend, somebody)), had - 20.0);
+        // This player strikes them as well.
+        assert_eq!(after(&|_| fights(fake_title::number(me), JAB, fake_title::number(somebody))), had - 70.0);
+        // Another friend says that they took it.
+        assert_eq!(after(&|ms| assert_eq!(still_to_take(somebody, FRIEND + 1, 40.0, had - 30.0, ms), 40.0)), had - 70.0);
+        // They burn.
+        let burns = (somebody + ENTITY_BURNS.0) as usize;
+        let marks = trainer::safe_read::<u8>(burns).unwrap();
+        assert_eq!(after(&|_| assert!(trainer::safe_write::<u8>(burns, marks | ENTITY_BURNS.1))), had - 70.0);
+        let _ = trainer::safe_write::<u8>(burns, marks);
+        leonida_forget_fights();
+    }
+
+    /// Its last blow is long ago: a character still in that fight is taken out of it, and one that is at something else, as
+    /// at a car's door, is left at it.
+    #[test]
+    fn who_is_at_something_else_is_not_stopped() {
+        static CLEARED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        extern "system" fn clear(ped: u64) {
+            CLEARED.lock().unwrap().push(ped);
+        }
+        let (mut t, who) = street();
+        t.table.fn_clear_ped_tasks = clear as *const () as u64 - BASE;
+        let (friend, here) = (who[1], all_here(who));
+        a_friend_strikes(&t, &here, 1, 1_000);
+        end_fights(BASE, &t.table, |_| false, 1_000 + FIGHTS_FOR_MS - 1);
+        assert!(CLEARED.lock().unwrap().is_empty());
+        end_fights(BASE, &t.table, |_| false, 1_000 + FIGHTS_FOR_MS);
+        assert_eq!(std::mem::take(&mut *CLEARED.lock().unwrap()), [friend]);
+        a_friend_strikes(&t, &here, 2, 5_000);
+        FIGHTS.lock().unwrap().clear();
+        end_fights(BASE, &t.table, |_| false, 5_000 + FIGHTS_FOR_MS);
+        assert!(CLEARED.lock().unwrap().is_empty() && MADE.lock().unwrap().is_empty());
+        leonida_forget_fights();
     }
 
     #[test]
