@@ -1701,6 +1701,18 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     let of_kind = |pal: &Pal, kind: u8| pal.heard.iter().filter(|(_, p)| p.get(5) == Some(&kind)).count();
     assert_eq!((streets(&older), of_kind(&older, PKT_NAMED)), (vec![1, 2, 3], 0));
     assert_eq!((streets(&newer), of_kind(&newer, PKT_NAMED)), (vec![9], 1));
+    // Their places have the time they are of, not that of the sending.
+    newer.heard.clear();
+    let of = {
+        let mut rt = COOP_RUNTIME.lock().unwrap();
+        let now = coop_now_ms() as u32;
+        (rt.moments.last, rt.moments.said) = (Some((now, 0, SPOT, [0.0; 3])), Some(now - 60));
+        now - 60
+    };
+    assert!(leonida_tell_streets(OTHER, &news).is_some());
+    let heard = until(&mut [&mut older, &mut newer], |p| p[1].heard.iter().any(|(_, b)| decode_world_sync_packet(b).is_some()));
+    let times: Vec<u32> = newer.heard.iter().filter_map(|(_, b)| menyoo_mp_proto::streets::at_ms(b)).collect();
+    assert!(heard && times == [of], "{times:?}, not {of}");
     // With the newer one alone the engine's own list is not made at all.
     let _ = older;
     assert!(until(&mut [&mut newer], |_| there() == [OTHER]));

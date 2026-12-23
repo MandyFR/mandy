@@ -172,6 +172,8 @@ struct SeenBefore {
     at: [f32; 3],
     at_ms: u64,
     looked_at: [f32; 3],
+    /// Its speed was worked out from its way ([`goes_by_its_way`]).
+    by_its_way: bool,
     colours: [Option<[u8; 3]>; 2],
     colours_ms: u64,
 }
@@ -287,6 +289,7 @@ impl Views {
                         at,
                         at_ms: 0,
                         looked_at: at,
+                        by_its_way: false,
                         colours: [None; 2],
                         colours_ms: 0,
                     };
@@ -383,7 +386,8 @@ impl Views {
                 if is_veh { vehicle_state(base, rvas, told.entity) } else { person_state(base, rvas, told.entity, number) };
             known.state_ms = now_ms.max(1);
         }
-        let mut goes = read_entity_velocity_direct(base, rvas, told.entity).unwrap_or([0.0; 3]);
+        let own = read_entity_velocity_direct(base, rvas, told.entity).unwrap_or([0.0; 3]);
+        let mut goes = own;
         let passed_ms = now_ms.saturating_sub(known.at_ms);
         if known.at_ms != 0 {
             let passed = passed_ms as f32 / 1_000.0;
@@ -393,6 +397,7 @@ impl Views {
                 resolve_ws_ped_velocity_with_fd_fallback(goes, Some(known.at), at, passed)
             };
         }
+        known.by_its_way = goes != own;
         if known.at_ms == 0 || passed_ms >= TELL_MS {
             (known.at, known.at_ms) = (at, now_ms.max(1));
         }
@@ -444,6 +449,9 @@ impl Views {
                 one.times = if first { 0 } else { one.times.saturating_add(1) };
                 (one.word, one.ms) = (Some(word), now_ms);
                 if word.is_veh { news.cars.push(word) } else { news.people.push(word) }
+                if word.is_veh && self.known.get(number).is_some_and(|k| k.by_its_way) {
+                    news.by_their_way.push(*number);
+                }
             }
             if word.is_veh && colours_are_told() && (one.times < 3 || now_ms.saturating_sub(one.colours_ms) >= COLOURS_MS) {
                 one.colours_ms = now_ms;
@@ -528,7 +536,16 @@ impl Views {
         }
         for guest in guests {
             let news = self.news(base, rvas, guest, now_ms);
-            self.bytes += crate::coop::leonida_tell_streets(guest.id, &news).unwrap_or(0);
+            if let Some(bytes) = crate::coop::leonida_tell_streets(guest.id, &news) {
+                self.bytes += bytes;
+                continue;
+            }
+            // Nothing was said: a car's harm, which is not said again by itself, is new the next time.
+            for view in self.of.iter_mut().filter(|v| v.guest == guest.id) {
+                for (number, _) in &news.harm {
+                    view.told.get_mut(number).into_iter().for_each(|one| one.state.harm = Default::default());
+                }
+            }
         }
         // What was named, for a guest's word on it.
         if let Ok(mut map) = COOP_WS_HOST_NET_MAP.try_lock() {

@@ -127,6 +127,8 @@ pub(crate) struct StreetNews {
     /// Said until it came: how a car was harmed. And once: how somebody is, which is said again anyway.
     pub(crate) harm: Vec<(u32, VehDamageSnapshot)>,
     pub(crate) states: Vec<WorldNpcCombatStateCmd>,
+    /// Those of `cars` whose speed was worked out from their way: they say nothing of the time their places are of.
+    pub(crate) by_their_way: Vec<u32>,
     /// The colours of cars they get for the first time, a few times over.
     pub(crate) colours: Vec<CarColours>,
     /// Everything they are to have, when it is time to say it: the cars, the people, and whether the streets are shared.
@@ -143,7 +145,10 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
     }
     let mut packets = Vec::new();
     if !news.cars.is_empty() || !news.people.is_empty() {
-        packets = menyoo_mp_proto::streets::encode(me, &news.cars, &news.people, now_ms);
+        let own_speed = |c: &&WorldSyncEntity| !news.by_their_way.contains(&c.net_id);
+        let tell: Vec<WorldSyncEntity> = news.cars.iter().filter(own_speed).copied().collect();
+        let at_ms = moment_of_the_streets(&mut rt, now_ms, &tell);
+        packets = menyoo_mp_proto::streets::encode(me, &news.cars, &news.people, at_ms);
     }
     if let Some((vehicles, people, shares)) = news.named.clone() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
