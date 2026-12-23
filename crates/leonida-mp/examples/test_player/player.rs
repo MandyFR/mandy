@@ -13,6 +13,7 @@ use crate::line::Line;
 use crate::race::Race;
 use crate::ride::{Ride, Riding};
 use crate::share::Share;
+use crate::spoken::Spoken;
 use crate::visit::{Borrowed, TURN, Visit};
 use crate::wears::Wears;
 use crate::{Config, Scenario};
@@ -176,6 +177,7 @@ pub struct Player {
     /// Where the player is instead of on the circle.
     placed: Option<[f32; 3]>,
     pub wears: Wears,
+    spoken: Spoken,
     news: Vec<String>,
     /// The model of the car driven.
     car: u64,
@@ -244,6 +246,7 @@ impl Player {
             riding: None,
             placed: None,
             wears: Wears::new(config.outfit),
+            spoken: Spoken::default(),
             news: Vec::new(),
             car: CAR,
             sent: 0,
@@ -384,6 +387,19 @@ impl Player {
         self.received += 1;
         self.last_rx = Some(now);
         self.port_closed = false;
+        let ms = self.clock_ms(now) as u32;
+        let packet = match self.spoken.hear(self.id, &packet, ms) {
+            None => packet,
+            Some(heard) => {
+                for answer in heard.answers {
+                    self.send(&answer);
+                }
+                let Some(inside) = heard.inside.and_then(|b| MycpPacket::decode(&b)) else {
+                    return;
+                };
+                inside
+            }
+        };
         match packet {
             // The host passes the other players' states on: only its own carries the host flag.
             MycpPacket::State(s) if s.flags & FLAG_IS_HOST != 0 => {

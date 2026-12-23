@@ -29,6 +29,8 @@ mod self_test;
 mod share;
 #[path = "test_player/sim_host.rs"]
 mod sim_host;
+#[path = "test_player/spoken.rs"]
+mod spoken;
 #[path = "test_player/visit.rs"]
 mod visit;
 #[path = "test_player/wears.rs"]
