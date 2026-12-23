@@ -857,6 +857,16 @@ fn asked(at: usize, len: usize) -> Option<Hold> {
     Some(Hold { memory, from, len, brought: AtomicUsize::new(usize::MAX) })
 }
 
+/// `f` with the handles as [`with_mips_read`], if no other thread changes them
+/// now; not run else.
+fn with_mips_free(f: impl FnOnce(Option<&Mips>)) {
+    match MIPS.try_read() {
+        Ok(g) => f(g.as_ref()),
+        Err(std::sync::TryLockError::Poisoned(e)) => f(e.into_inner().as_ref()),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+}
+
 /// Buffers registered and not landed: with none, a request's destination
 /// is title memory, with no look at the map ([`destination`]).
 static BUFFERS: AtomicU64 = AtomicU64::new(0);
@@ -1511,7 +1521,10 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
+    // The premises' check alone: the view is written the same whatever it
+    // finds. Not made while another thread has the handles, for which the
+    // title's thread would wait, twice a texture it swaps.
+    with_mips_free(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
