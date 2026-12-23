@@ -778,60 +778,75 @@ pub(super) fn neural_on(def: &leonida_game::settings::Setting) -> Pick {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    // (An import or a preset may ask for more than holds the option.)
-    let to = opt.within_hold(to, super::Free::now());
-    if opt.wanted == to {
+    change_all(s, &[(o, to)]);
+}
+
+/// [`change`] of several options, the file written once.
+pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
+    // (The option, its new pick, and what it was, for the log.)
+    let mut changed: Vec<(usize, Pick, String)> = Vec::new();
+    for &(o, to) in to {
+        let opt = &mut s.opts[o];
+        // (An import or a preset may ask for more than holds the option.)
+        let to = opt.within_hold(to, super::Free::now());
+        if opt.wanted == to {
+            continue;
+        }
+        // Neural rendering is not turned on where it cannot run: why, instead.
+        if to.is_some()
+            && neural_on(opt.def) == to
+            && let Some(why) = leonida_gpu::dlssnr::missing()
+        {
+            s.menu.note = Some(why.to_owned());
+            continue;
+        }
+        changed.push((o, to, opt.text(opt.wanted)));
+        opt.wanted = to;
+        let text = to.map_or("default", |i| opt.def.choices[i].text);
+        s.file.set(opt.def.key, text, opt.def.page);
+    }
+    if changed.is_empty() {
         return;
     }
-    // Neural rendering is not turned on where it cannot run: why, instead.
-    if to.is_some()
-        && neural_on(opt.def) == to
-        && let Some(why) = leonida_gpu::dlssnr::missing()
-    {
-        s.menu.note = Some(why.to_owned());
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
-                "at once, by the layer"
-            } else {
-                "at the title's frame reset, which the layer asks for"
+    for (o, to, was) in changed {
+        let opt = &mut s.opts[o];
+        let def = opt.def;
+        let when = match opt.when(s.live) {
+            w @ (When::Now | When::Reset) if !def.target.in_block() => {
+                opt.running = to;
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+                if w == When::Now {
+                    "at once, by the layer"
+                } else {
+                    "at the title's frame reset, which the layer asks for"
+                }
+                .to_owned()
             }
-            .to_owned()
-        }
-        w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
-            QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now {
-                "at once"
-            } else {
-                "at once, by the title's frame reset"
+            w @ (When::Now | When::Reset) => {
+                opt.queued = Some(to);
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+                if w == When::Now {
+                    "at once"
+                } else {
+                    "at once, by the title's frame reset"
+                }
+                .to_owned()
             }
-            .to_owned()
+            When::Start(why) => format!("at the next start ({why})"),
+        };
+        println!(
+            "settings       menu: {} {} -> {}, {when}; {saved}",
+            def.key,
+            was,
+            opt.text(to)
+        );
+        if def.target == Target::FrameGenerator {
+            clamp_for_xefg(s);
         }
-        When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
-    if def.target == Target::FrameGenerator {
-        clamp_for_xefg(s);
     }
 }
 

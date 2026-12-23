@@ -24,6 +24,7 @@ mod extra;
 mod file;
 mod fps_panel;
 mod look;
+mod looks;
 mod menu;
 mod online;
 pub use online::asked as online_asked;

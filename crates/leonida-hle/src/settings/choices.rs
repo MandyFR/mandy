@@ -9,7 +9,7 @@ use leonida_menu::settings::Control;
 use crate::modules::gameinput::mouse;
 
 use super::look::{self, Item};
-use super::{Free, Opt, State, extra, menu};
+use super::{Free, Opt, State, extra, looks, menu};
 
 /// A value offered.
 #[derive(Clone, Debug, PartialEq)]
@@ -218,6 +218,12 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
     Some(match item {
         Item::Opt(o) => of_option(&s.opts[o]),
         Item::Start(i) => of_start(s, i),
+        Item::Look => {
+            // One made by hand is named as that, over the list's "None".
+            let now = looks::now(s);
+            let own = now.is_none().then(|| t("look.style.custom").to_owned());
+            Choices { own, ..Choices::plain(looks::names(), now.unwrap_or(0), Some(0), Control::Choice) }
+        }
         Item::Console => {
             Choices::plain(["Series S", "Series X", "PS5 Pro"].map(str::to_owned), look::console_now(s), None, Control::Choice)
         }

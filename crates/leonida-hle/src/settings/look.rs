@@ -53,6 +53,9 @@ pub(super) struct Drag {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
     Opt(usize),
+    /// The picture's ready-made look, which sets the rows under it
+    /// (`super::looks`).
+    Look,
     Console,
     See,
     /// The menus' size (`menu::SIZES`).
@@ -109,7 +112,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             (
                 "look.section.colors",
                 &[
-                    "exposure", "color_cine", "color_two_strip", "color_saturation", "color_contrast", "color_warmth",
+                    "*look", "exposure", "color_cine", "color_two_strip", "color_saturation", "color_contrast", "color_warmth",
                     "color_tint", "color_tint_strength", "color_shadow_tint", "color_light_tint", "color_split",
                 ],
             ),
@@ -260,6 +263,9 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| {
+                            if k == "*look" {
+                                return Some(Item::Look);
+                            }
                             if k == "*see" {
                                 return Some(Item::See);
                             }
@@ -424,6 +430,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
                 s.menu.look.started_with.entry(i).or_insert(was);
             }
         }
+        Item::Look => super::looks::take(s, raw),
         Item::See => menu::set_see(s, menu::SEES[raw]),
         Item::MenuSize => menu::set_menu_size(s, menu::SIZES[raw]),
         Item::MenuOpacity => menu::set_menu_opacity(s, menu::OPACITIES[raw]),
@@ -806,6 +813,7 @@ pub(super) fn label(s: &State, item: Item) -> String {
         Item::Start(i) => return t(&format!("look.start.{}.label", super::extra::STARTS[i].key)).to_owned(),
         Item::Bind(c) => return key_label(c),
         Item::Online(row) => return super::online::label(s, row),
+        Item::Look => "look.style.label",
         Item::Console => "look.console.label",
         Item::See => "look.see.label",
         Item::MenuSize => "look.menu_size.label",
@@ -845,6 +853,7 @@ fn about(s: &State, item: Item) -> String {
         Item::Export => return leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
         Item::Online(row) => return super::online::about(s, row),
         Item::Console => ["look.console.about_s", "look.console.about_x", "look.console.about_pro"][console_now(s)],
+        Item::Look => "look.style.about",
         Item::See => "look.see.about",
         Item::MenuSize => return menu::naming_trainer(t("look.menu_size.about")),
         Item::MenuOpacity => "look.menu_opacity.about",
@@ -868,7 +877,7 @@ fn at_next_start(s: &State, item: Item) -> Option<bool> {
         Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || waits_for_room(s.opts[o].def.target),
         Item::Start(i) => !start_is_live(super::extra::STARTS[i].key),
         Item::Console | Item::Heap | Item::KeyboardDriving => true,
-        Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
+        Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
     })
 }
@@ -972,6 +981,13 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             }
             if opt.def.page == Page::Untested {
                 say(t("menu.page_about.untested").to_owned(), Tone::Info);
+            }
+        }
+        Item::Look => {
+            let now = super::looks::now(s);
+            say(now.and_then(super::looks::about).unwrap_or_default(), Tone::Info);
+            if now != Some(0) {
+                say(interface_filtered().to_owned(), Tone::Info);
             }
         }
         Item::Start(i) if super::extra::fixed(i) => {
@@ -1194,7 +1210,7 @@ mod tests {
         "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "gamma", "exposure", "no_vignette", "no_letterbox", "texture_sharpness", "anisotropic_16",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "color_two_strip", "color_shadow_tint", "color_light_tint", "color_split", "color_clarity", "color_sharpness",
-        "color_grain", "color_vignette",
+        "color_grain", "color_vignette", "*look",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",
@@ -1212,6 +1228,7 @@ mod tests {
             Item::Opt(o) => s.opts[o].def.key.to_owned(),
             Item::Start(i) => format!("+{}", super::super::extra::STARTS[i].key),
             Item::Bind(c) => format!("={}", mouse::CONTROLS[c].key),
+            Item::Look => "*look".to_owned(),
             Item::Console => "*console".to_owned(),
             Item::See => "*see".to_owned(),
             Item::MenuSize => "*menu_size".to_owned(),

@@ -431,6 +431,93 @@ pub const TINT_COLOURS: &[Choice] = &[
     c("violet", 275.0),
     c("rose", 330.0),
 ];
+/// A ready-made look of the finished picture: a name for a set of the colour
+/// options' values, which are then the player's to change. An option it does
+/// not name is at its default. The brightness (`exposure`) is none of them:
+/// it is set for the player's screen.
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    /// What its texts are kept under (`look.style.<key>.label`).
+    pub key: &'static str,
+    /// Options of [`SETTINGS`] by their keys, and their values' texts.
+    pub values: &'static [(&'static str, &'static str)],
+}
+
+/// The looks offered, in the menu's order.
+pub const LOOKS: &[Look] = &[
+    Look {
+        key: "clean",
+        values: &[("color_saturation", "1.1"), ("color_clarity", "0.4"), ("color_sharpness", "0.3")],
+    },
+    Look {
+        key: "early_cinema",
+        values: &[
+            ("color_two_strip", "0.8"),
+            ("color_cine", "0.25"),
+            ("color_saturation", "1.3"),
+            ("color_contrast", "1.1"),
+            ("color_tint", "gold"),
+            ("color_tint_strength", "0.1"),
+        ],
+    },
+    Look {
+        key: "golden_film",
+        values: &[
+            ("color_cine", "0.25"),
+            ("color_warmth", "+0.8"),
+            ("color_contrast", "1.1"),
+            ("color_light_tint", "gold"),
+            ("color_split", "0.3"),
+            ("color_grain", "0.3"),
+        ],
+    },
+    Look {
+        key: "eighties_sun",
+        values: &[
+            ("color_saturation", "0.9"),
+            ("color_contrast", "0.8"),
+            ("color_warmth", "+0.6"),
+            ("color_shadow_tint", "rose"),
+            ("color_light_tint", "gold"),
+            ("color_split", "0.4"),
+            ("color_grain", "0.3"),
+        ],
+    },
+    Look {
+        key: "neon",
+        values: &[
+            ("color_cine", "0.5"),
+            ("color_saturation", "1.3"),
+            ("color_contrast", "1.1"),
+            ("color_shadow_tint", "blue"),
+            ("color_light_tint", "rose"),
+            ("color_split", "0.3"),
+            ("color_clarity", "0.3"),
+        ],
+    },
+    Look {
+        key: "cold_night",
+        values: &[
+            ("color_saturation", "0.7"),
+            ("color_contrast", "1.2"),
+            ("color_warmth", "-0.8"),
+            ("color_shadow_tint", "blue"),
+            ("color_light_tint", "teal"),
+            ("color_split", "0.4"),
+            ("color_vignette", "0.2"),
+        ],
+    },
+    Look {
+        key: "black_and_white",
+        values: &[
+            ("color_saturation", "0"),
+            ("color_contrast", "1.2"),
+            ("color_clarity", "0.3"),
+            ("color_grain", "0.4"),
+        ],
+    },
+];
+
 /// The strengths neural rendering is offered at.
 const NEURAL_STRENGTH: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
@@ -1464,6 +1551,42 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
+        }
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn a_look_names_colour_options_once_and_values_they_have() {
+        for look in LOOKS {
+            let mut seen: Vec<&str> = Vec::new();
+            for &(key, text) in look.values {
+                let def = option(key);
+                assert!(matches!(def.target, Target::Color(_)), "{}: {key} is no colour option", look.key);
+                assert!(def.choices.iter().any(|c| c.text == text), "{}: {key} has no value {text}", look.key);
+                assert_ne!(def.target.layer_default(), Some(text), "{}: {key} is at its default", look.key);
+                assert!(!seen.contains(&key), "{}: {key} twice", look.key);
+                seen.push(key);
+            }
+            assert!(!seen.is_empty(), "{} changes nothing", look.key);
+            // A colour goes with its strength, and the other way round.
+            for (colour, strength) in [
+                ("color_tint", "color_tint_strength"),
+                ("color_shadow_tint", "color_split"),
+                ("color_light_tint", "color_split"),
+            ] {
+                assert!(!seen.contains(&colour) || seen.contains(&strength), "{}: {colour} shows nothing", look.key);
+            }
+        }
+        for (i, look) in LOOKS.iter().enumerate() {
+            assert!(LOOKS[..i].iter().all(|other| other.key != look.key), "{} twice", look.key);
         }
     }
 }

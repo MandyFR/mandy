@@ -518,3 +518,85 @@ fn the_constants_are_in_the_shader_s_order() {
         &[7, 1, LOCAL | STRIPS | TWO_TONES | VIGNETTE | GRAIN]
     );
 }
+
+/// The ready-made looks as the settings menu gives them.
+fn looks() -> Vec<(&'static str, Grade)> {
+    use leonida_game::settings::{Color, LOOKS, SETTINGS, Target};
+    let of = |look: &'static leonida_game::settings::Look| {
+        let mut g = Grade::default();
+        for (key, text) in look.values {
+            let def = SETTINGS.iter().find(|s| s.key == *key).expect(key);
+            let value = def.choices.iter().find(|c| c.text == *text).expect(text);
+            let Target::Color(part) = def.target else {
+                panic!("{key} is no colour option")
+            };
+            let part = match part {
+                Color::Saturation => &mut g.saturation,
+                Color::Contrast => &mut g.contrast,
+                Color::Warmth => &mut g.warmth,
+                Color::TintHue => &mut g.tint_hue,
+                Color::TintStrength => &mut g.tint_strength,
+                Color::Cine => &mut g.cine,
+                Color::TwoStrip => &mut g.finish.two_strip,
+                Color::Clarity => &mut g.finish.clarity,
+                Color::Sharpness => &mut g.finish.sharpness,
+                Color::ShadowHue => &mut g.finish.shadow_hue,
+                Color::LightHue => &mut g.finish.light_hue,
+                Color::Split => &mut g.finish.split,
+                Color::Grain => &mut g.finish.grain,
+                Color::Vignette => &mut g.finish.vignette,
+            };
+            *part = value.value as f32;
+        }
+        (look.key, g)
+    };
+    LOOKS.iter().map(of).collect()
+}
+
+/// Each look on a picture: black kept, no channel out of range, a lighter
+/// grey never darker, and the middle grey still one: no look hides the night.
+#[test]
+fn every_ready_made_look_keeps_black_and_the_order_of_the_greys() {
+    for (name, look) in looks() {
+        for hdr in [false, true] {
+            let white = look.finish.effective(&frame(hdr)).white;
+            let shot = |c: [f32; 3], look: &Grade| {
+                finished(c, &Around::flat(c), CENTRE, look, &frame(hdr), 1.0)
+            };
+            assert!(
+                close(shot([0.0; 3], &look), [0.0; 3], 2e-6),
+                "{name}, HDR {hdr}"
+            );
+            for c in colours() {
+                let out = shot(c, &look);
+                assert!(
+                    out.iter().all(|v| (0.0..=1.0).contains(v)),
+                    "{name}, HDR {hdr}, {c:?}: {out:?}"
+                );
+            }
+            let still = Grade {
+                finish: Finish {
+                    grain: 0.0,
+                    ..look.finish
+                },
+                ..look
+            };
+            let light = |v: f32| dot(shot([v * white; 3], &still), luma(hdr)) / white;
+            let greys: Vec<f32> = (0..=100).map(|i| light(i as f32 / 100.0)).collect();
+            assert!(
+                greys.windows(2).all(|w| w[1] >= w[0] - 1e-5),
+                "{name}, HDR {hdr}: {greys:?}"
+            );
+            assert!(
+                (0.35..0.65).contains(&greys[50]),
+                "{name}, HDR {hdr}: {}",
+                greys[50]
+            );
+            assert!(
+                greys[20] > 0.1,
+                "{name}, HDR {hdr}: a dark grey is lost, {}",
+                greys[20]
+            );
+        }
+    }
+}
