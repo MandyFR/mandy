@@ -7,7 +7,7 @@
 // getting what it got, packet for packet.
 
 use menyoo_mp_proto::turned::{TURNED_MOST, Turned, TurnedPacket};
-use menyoo_mp_proto::named::{COLOURS_MOST, ColoursPacket, NamedPacket, RoomPacket, WHOLE};
+use menyoo_mp_proto::named::{COLOURS_MOST, ColoursPacket, Long, NamedPacket, RoomPacket, WHOLE};
 
 pub(crate) use menyoo_mp_proto::named::CarColours;
 
@@ -47,6 +47,11 @@ fn rooms() -> std::sync::MutexGuard<'static, Rooms> {
 /// How many of a host's cars and people this game has room for; 0: it takes them as older engines send them.
 pub(crate) fn leonida_say_streets(things: u16) {
     rooms().own = things;
+}
+
+/// The same for a game that takes all its host has (`leonida_all.rs`): how many vehicles and how many people.
+pub(crate) fn leonida_say_room_for_all(vehicles: usize, people: usize) {
+    rooms().own = RoomPacket::all(0, vehicles, people).things;
 }
 
 /// The same that player `peer_id` said, 0 while they have not.
@@ -96,6 +101,8 @@ pub(crate) struct FarGuest {
     pub(crate) at: [f32; 3],
     /// How many things their game has room for.
     pub(crate) room: usize,
+    /// How many vehicles and people, of one that takes all.
+    pub(crate) all: Option<(usize, usize)>,
 }
 
 /// Those of this session, for its host. `None`: the session is held by another thread.
@@ -109,8 +116,23 @@ pub(crate) fn leonida_far_guests() -> Option<Vec<FarGuest>> {
         id: p.peer_id,
         at: if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos },
         room: usize::from(streets_of(p.peer_id)),
+        all: RoomPacket { peer_id: p.peer_id, things: streets_of(p.peer_id) }.of_all().filter(|_| crate::hook::leonida_all_is_told()),
     };
     Some(rt.peers.iter().filter(there).map(guest).collect())
+}
+
+/// How the line is, for a host. `None`: the session is held by another thread.
+pub(crate) fn leonida_line() -> Option<crate::hook::LineNow> {
+    let rt = COOP_RUNTIME.try_lock().ok()?;
+    let of = |n: fn(&RemotePeer) -> u32| rt.peers.iter().map(|p| u64::from(n(p))).sum();
+    Some(crate::hook::LineNow { rtt_ms: rt.last_rtt_ms, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost) })
+}
+
+/// Where the other players are.
+pub(crate) fn leonida_players_places() -> Vec<[f32; 3]> {
+    let Ok(rt) = COOP_RUNTIME.try_lock() else { return Vec::new() };
+    let at = |p: &RemotePeer| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
+    rt.peers.iter().filter(|p| p.has_valid_pose).map(at).collect()
 }
 
 /// Whether the streets around a guest at `at` are those of the host at `host`, as they were before.
@@ -138,6 +160,8 @@ pub(crate) struct StreetNews {
     pub(crate) named: Option<(Vec<u32>, Vec<u32>, bool)>,
     /// With that: how far around them nothing of each sort was left out, in metres (`leonida_far.rs`).
     pub(crate) reach: [f32; 4],
+    /// For a guest that takes all: around which point, and how far, what stands is the host's.
+    pub(crate) stands: Option<([i32; 2], u16)>,
 }
 
 /// Tells guest `to`. How many bytes that was; `None`: the session is held by another thread, and nothing was said.
@@ -158,7 +182,11 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
     if let Some((vehicles, people, shares)) = news.named.clone() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let reach = news.reach.map(|m| if m < f32::from(WHOLE) { m as u16 } else { WHOLE });
-        packets.push(NamedPacket { host_peer_id: me, seq, shares, reach, vehicles, people }.encode());
+        let list = NamedPacket { host_peer_id: me, seq, shares, reach, vehicles, people, long: None };
+        match news.stands {
+            Some((centre, stands_m)) => packets.extend(list.in_parts(centre, stands_m).iter().map(NamedPacket::encode)),
+            None => packets.push(list.encode()),
+        }
     }
     // (With each list, be there none: the guest knows by it that this host says how they are turned.)
     if leans_are_told() && (!news.turned.is_empty() || news.named.is_some()) {
@@ -220,6 +248,28 @@ struct LastNamed {
     vehicles: Vec<u32>,
     people: Vec<u32>,
     reach: [u16; 4],
+    long: Option<Long>,
+}
+
+/// The parts that came of a long list, until all did.
+static PARTS: Mutex<Vec<NamedPacket>> = Mutex::new(Vec::new());
+
+/// The whole list, once `heard` was the last part of it that was missing. A newer one begins anew.
+fn whole_list(heard: NamedPacket) -> Option<NamedPacket> {
+    let Some(long) = heard.long else { return Some(heard) };
+    let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+    let of = |p: &NamedPacket| (p.host_peer_id, p.seq, p.long.map_or(0, |l| l.parts));
+    parts.retain(|p| of(p) == of(&heard) && p.long.is_some_and(|l| l.part != long.part));
+    parts.push(heard);
+    if parts.len() < usize::from(long.parts) {
+        return None;
+    }
+    let mut all = parts.pop()?;
+    for part in parts.drain(..) {
+        all.vehicles.extend(part.vehicles);
+        all.people.extend(part.people);
+    }
+    Some(all)
 }
 
 static LAST_NAMED: Mutex<Option<LastNamed>> = Mutex::new(None);
@@ -241,8 +291,9 @@ fn hear_named(rt: &CoopRuntime, heard: NamedPacket, now_ms: u64) {
     if old {
         return;
     }
-    let NamedPacket { host_peer_id: host, seq, shares, reach, vehicles, people } = heard;
-    *last = Some(LastNamed { host, seq, at_ms: now_ms, news: true, vehicles, people, reach });
+    let Some(heard) = whole_list(heard) else { return };
+    let NamedPacket { host_peer_id: host, seq, shares, reach, vehicles, people, long } = heard;
+    *last = Some(LastNamed { host, seq, at_ms: now_ms, news: true, vehicles, people, reach, long });
     drop(last);
     let shares = shares && proximity_traffic_sync_enabled();
     LEONIDA_HOST_TRAFFIC_MS.store(if shares { now_ms.max(1) } else { 0 }, Ordering::Relaxed);
@@ -331,6 +382,12 @@ pub(crate) fn leonida_told_until() -> Option<[f32; 4]> {
     last_named().as_ref().map(|l| l.reach.map(|m| if m == WHOLE { f32::INFINITY } else { f32::from(m) }))
 }
 
+/// Of a host that tells all: around which point of the map, and how far, what stands is the host's.
+pub(crate) fn leonida_told_all() -> Option<([f32; 2], f32)> {
+    let long = last_named().as_ref()?.long?;
+    Some((long.centre.map(|m| m as f32), f32::from(long.stands_m)))
+}
+
 /// The cars and people on the last list, once.
 pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
     let mut last = last_named();
@@ -347,13 +404,14 @@ fn forget_named() {
     car_colours().clear();
     *leans() = Leans { heard_ms: 0, all: std::collections::BTreeMap::new() };
     *last_named() = None;
+    PARTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// A list the host sent, for the tests of what a guest does with it.
 #[cfg(test)]
 pub(crate) fn leonida_named_for_tests(vehicles: &[u32], people: &[u32]) {
     let (at_ms, vehicles, people) = (coop_now_ms(), vehicles.to_vec(), people.to_vec());
-    *last_named() = Some(LastNamed { host: 1, seq: 1, at_ms, news: true, vehicles, people, reach: [WHOLE; 4] });
+    *last_named() = Some(LastNamed { host: 1, seq: 1, at_ms, news: true, vehicles, people, reach: [WHOLE; 4], long: None });
 }
 
 #[cfg(test)]

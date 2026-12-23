@@ -972,6 +972,12 @@ pub(crate) mod fake_title {
         put(flag(entity), 0, 0u32);
     }
 
+    /// So many vehicles, or people, are in the title's table, whoever they are.
+    pub(crate) fn set_taken(rvas: &RvaTable, vehicles: bool, taken: u32) {
+        let pool = at::<u64>(BASE + if vehicles { rvas.vehicle_pool } else { rvas.ped_pool }, 0);
+        put(pool, rvas.pool_active_count as usize, taken);
+    }
+
     pub(crate) fn place(entity: u64) -> [f32; 3] {
         trainer::unpack_sector_pos(at(entity, PLACE))
     }

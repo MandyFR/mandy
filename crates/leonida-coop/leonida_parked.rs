@@ -109,9 +109,13 @@ fn keep_parked_cars_out(base: u64, rvas: &RvaTable, player: [f32; 3]) {
     if named {
         follow_the_reach();
     }
-    let far = if named { own_reach(SeenSort::Car, false) + NAMED_BEYOND_M } else { NOTHING_PARKED_M };
+    let (point, far) = match crate::coop::leonida_told_all().filter(|_| named) {
+        Some(all) => nothing_parks_where(player, all, own_reach(SeenSort::Car, false)),
+        None if named => (player, own_reach(SeenSort::Car, false) + NAMED_BEYOND_M),
+        None => (player, NOTHING_PARKED_M),
+    };
     if !parked_cars_stay() {
-        nothing_parked_around(base, rvas, player, far);
+        nothing_parked_around(base, rvas, point, far);
     }
 }
 

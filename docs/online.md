@@ -265,6 +265,19 @@ host the streets are the guest's own again, and only what flies or sails is the 
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
 `crates/leonida-mp/src/named.rs`). The host's line of the log says what is told to the guests and what it costs.
 
+**Beside the host a guest sees all that the host has**: a busy street of the real game has 35 cars that go, 250 parked, 120
+boats and 220 people around its player. A guest whose game says that it takes all is told of up to 540 vehicles and 440
+people: what goes first, then what is parked by how far it is, then moored boats; vehicles from 600 m, people from 320 m.
+What stands is said three times and then every 5 s, or every 20 s from farther than 150 m, and the host looks at it less
+often than at what goes. The title parks few cars beyond 300 m of its own player, so the guest's own stay where the host
+has none: with the two together everything parked within 600 m is the host's, 200 m apart what is within 300 m of the host.
+The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
+any more, and what is over goes, moored boats first and then what is parked from the farthest in, never what goes, is near
+a player or in use; under 520 and 420 it goes on. The host's line may take 60 kB a second to begin with, and up to 250
+while nothing is lost and the way there and back does not grow longer; it falls back at once. Both logs have a line every
+ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
+it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
+
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that

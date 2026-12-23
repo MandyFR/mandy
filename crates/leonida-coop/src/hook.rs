@@ -36679,7 +36679,7 @@ fn take_own_streets_away(
         }
         let at = trainer::read_entity_basis_and_pos(vp, rvas).map_or(local_pos, |(_, _, _, p)| p);
         // Leonida: as far as the host's of its sort are sent.
-        if !parked_cars_stay() && (on_the_map(at, local_pos) > own_goes_from(base, rvas, vp) || is_in_front(spared, at)) {
+        if !parked_cars_stay() && (on_the_map(at, local_pos) > own_goes_from(base, rvas, vp, at) || is_in_front(spared, at)) {
             continue;
         }
         if !own_car_goes(dist, at, &wanted) || is_mission_entity(base, rvas, vp) || stays_with_the_guest(base, rvas, vp) {
@@ -48355,6 +48355,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
             let comes_and_goes = come_and_go();
             let held = crate::coop::leonida_who_holds(); // Leonida.
+            let full = the_table(base, rvas, &ws, pos); // Leonida: (`leonida_all.rs`).
             let mut unspawned_order: Vec<(usize, u8, f32)> = ws
                 .iter()
                 .enumerate()
@@ -48367,6 +48368,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         && !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms())
                         && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
                         // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
+                        && !waits_for_room(s, full, pos)
                         && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
                         && (s.last_spawn_try_tick == 0
                             || tick.saturating_sub(s.last_spawn_try_tick) >= 6)
@@ -49246,6 +49248,19 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let too_long = left_too_long(base, rvas, local_veh);
     if !too_long.is_empty() {
         despawn_coop_entities(base, rvas, &too_long, ped, local_veh, &peer_exclusions);
+    }
+    // Leonida: and what of the host's this game has no room for (`leonida_all.rs`).
+    follow_the_zoom(base, rvas);
+    if tick % 6 == 0
+        && crate::coop::leonida_named_by_the_host()
+        && let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock()
+    {
+        let (players, last_veh) = (crate::coop::leonida_players_places(), last_local_veh_opt.map_or(0, |(p, _)| p));
+        let too_many = let_go_of_the_far(base, rvas, &mut ws, &players, [local_veh, last_veh], pos);
+        drop(ws);
+        if !too_many.is_empty() {
+            despawn_coop_entities(base, rvas, &too_many, ped, local_veh, &peer_exclusions);
+        }
     }
     if tick % 8 == 0
         && let Ok(ws) = COOP_WORLD_SYNC_ENTS.try_lock()
@@ -57675,6 +57690,7 @@ include!("../leonida_deeds.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
+include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_drivers.rs");
 include!("../leonida_shocks.rs");
