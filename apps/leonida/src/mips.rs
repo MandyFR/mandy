@@ -510,10 +510,29 @@ fn unreached(address: u64, what: &str) -> ! {
 }
 
 /// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SMALL: Mutex<HashMap<u64, u32, Handles>> = Mutex::new(HashMap::with_hasher(Handles::new()));
 
 /// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CPU_READ: Mutex<HashSet<u64, Handles>> = Mutex::new(HashSet::with_hasher(Handles::new()));
+
+/// Maps by handle: numbers of ours, mixed once.
+type Handles = std::hash::BuildHasherDefault<HandleHasher>;
+
+#[derive(Default)]
+struct HandleHasher(u64);
+
+impl std::hash::Hasher for HandleHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b.into()));
+    }
+    fn write_u64(&mut self, x: u64) {
+        let h = (self.0 ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ h >> 32;
+    }
+}
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).

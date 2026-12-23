@@ -1032,7 +1032,9 @@ pub fn hand_out_asking(range: &Range) -> (u64, bool) {
         shown_whole: false,
         shown_hashes: None,
         target: range.first,
-        changes: VecDeque::new(),
+        // (Room for the one opened here: most handles have no other. The room
+        // for four asked for at the first is near a KiB.)
+        changes: VecDeque::with_capacity(1),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
@@ -2692,7 +2694,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: crate::host::FastMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
