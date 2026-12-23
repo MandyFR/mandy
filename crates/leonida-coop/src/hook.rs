@@ -44293,6 +44293,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let connected_peer_count = actions.peers.len();
     let mut live_anchors: Vec<(u32, [f32; 3])> = Vec::with_capacity(connected_peer_count);
     let mut pvp_proxy_peds: Vec<u64> = Vec::with_capacity(actions.peers.len().min(64));
+    let mut not_on_their_feet: Vec<u32> = Vec::new(); // Leonida.
     let mut peer_live_info: Vec<(u32, u64, u64, u64, u32, bool)> =
         Vec::with_capacity(actions.peers.len());
     // Leonida: the boats another player may be standing on.
@@ -45242,6 +45243,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
         // Snapshot freshly spawned/equipped peer state for post-loop gunshot dispatch (`P1-3`).
         peer_live_info.push((peer.peer_id, p_ptr, v_ptr, v_model, applied_wep, peer.is_passive));
+        if peer.is_dead || peer.in_vehicle || peer.action_flags & crate::coop::ACT_RAGDOLL != 0 {
+            not_on_their_feet.push(peer.peer_id); // Leonida.
+        }
 
         // Cutscene, StoryPartnerBridge Yield & Death Safety Guard: pause forced proxy teleports
         // while cutscening or while `StoryPartnerBridge` has yielded `partner_ped` back to RAGE!
@@ -47033,7 +47037,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let blocked = |passive| should_coop_pvp_be_blocked(ff_enabled, cutscene_paused, local_passive, passive);
     let others: Vec<FlamesOf> = peer_live_info
         .iter()
-        .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
+        .map(|p| FlamesOf {
+            peer: p.0,
+            character: p.1,
+            may_burn_me: !blocked(p.5),
+            lies: not_on_their_feet.contains(&p.0),
+        })
         .collect();
     note_who_stands_for_the_others(others.iter().map(|o| (o.peer, o.character)));
     step_the_air(base, rvas, pos, now_mono_ms);

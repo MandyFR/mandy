@@ -223,6 +223,7 @@ struct Flames {
     spared: [(u64, u32, u32); 2],
     /// The friends who burn (`leonida_alight.rs`).
     alight: Vec<Alight>,
+    after_fire: Vec<AfterFire>,
     /// The smoke and the gas (`leonida_smoke.rs`).
     clouds: Clouds,
 }
@@ -235,6 +236,8 @@ struct FlamesOf {
     peer: u32,
     character: u64,
     may_burn_me: bool,
+    /// They were knocked down, or are dead.
+    lies: bool,
 }
 
 /// What an update of the session knows.
@@ -443,6 +446,7 @@ fn step_flames(base: u64, rvas: &RvaTable, now: &FlamesNow) {
     }
     if on_players {
         flames.step_alight(base, rvas, &on_things, word(now.me[0]), &words, now);
+        flames.step_after_fire(base, rvas, now);
     }
     if !on_the_ground {
         return;
@@ -518,7 +522,7 @@ mod leonida_flames_tests {
 
     /// Updates of the game from `from` to `to`, 28 a second; with the shooting on unless `peace`.
     fn plays(t: &Title, [me, friend]: [u64; 2], peace: bool, from: u64, to: u64) {
-        let others = [FlamesOf { peer: FRIEND, character: friend, may_burn_me: !peace }];
+        let others = [FlamesOf { peer: FRIEND, character: friend, may_burn_me: !peace, lies: false }];
         for now_ms in (from..to).step_by(36) {
             let at = super::fake_title::place(me);
             step_flames(BASE, &t.table, &FlamesNow { me: [me, 0], at, others: &others, may_burn_me: !peace, now_ms });
