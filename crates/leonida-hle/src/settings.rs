@@ -548,7 +548,8 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
-        Target::FramePacer => leonida_gpu::frame::ask_pacer(value == Some(1.0)),
+        // (On where nothing is asked for, as `layer_default` says; the variable's own `0` comes here as 0.)
+        Target::FramePacer => leonida_gpu::frame::ask_pacer(value != Some(0.0)),
         Target::FrameGeneration => {
             leonida_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -2301,6 +2302,18 @@ mod tests {
         }
         assert_eq!(from_env(Target::FramePacer, "2"), None);
         assert_eq!(from_env(Target::FrameWarp, "steady"), None);
+    }
+
+    /// Left at default the option is on, as the menu and the file say it is: every bench and every player
+    /// without a value of their own had it turned off by the first look at the settings.
+    #[test]
+    fn the_frame_pacer_left_at_default_stays_on() {
+        assert_eq!(Target::FramePacer.layer_default(), Some("on"));
+        let on = || !super::ours_status(Target::FramePacer).is_empty();
+        for (value, wanted) in [(None, true), (Some(0.0), false), (Some(1.0), true), (Some(0.0), false), (None, true)] {
+            super::ours(Target::FramePacer, value);
+            assert_eq!(on(), wanted, "{value:?}");
+        }
     }
 
     #[test]
