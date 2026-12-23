@@ -31740,7 +31740,7 @@ fn despawn_any_entities(
 }
 
 /// `v4.1.5` World-sync 4-slot Hermite jitter buffers keyed by `(is_veh, net_id)` (`#1611` P0-1).
-static COOP_WS_JITTER_SLOTS: Mutex<Vec<(bool, u32, crate::coop::WorldSyncJitterSlot)>> =
+static COOP_WS_JITTER_SLOTS: Mutex<Vec<(bool, u32, crate::coop::StreetWay)>> =
     Mutex::new(Vec::new());
 
 /// `v4.1.5` Ambient/cop driver proxy peds seated inside Host-synced moving traffic vehicles:
@@ -47901,6 +47901,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // streaming Story companions/deuteragonists (zero permanent `ent_ptr = 0` drops!).
     let now_ws = Instant::now();
     let now_ws_ms32 = hook_monotonic_ms() as u32;
+    let streets_age_ms = crate::coop::streets_age_ms(); // Leonida.
     let max_ws_slots = (max_ws_vehs + max_ws_peds).max(16);
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
@@ -47912,10 +47913,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             for e in &ents {
                 if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock() {
                     if let Some(je) = jslots.iter_mut().find(|x| x.0 == e.is_veh && x.1 == e.net_id) {
-                        je.2.push(now_ws_ms32, e.pos, e.vel, e.heading_deg);
+                        je.2.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
                     } else if jslots.len() < max_ws_slots.saturating_mul(2).max(64) {
-                        let mut js = crate::coop::WorldSyncJitterSlot::new();
-                        js.push(now_ws_ms32, e.pos, e.vel, e.heading_deg);
+                        let mut js = crate::coop::StreetWay::new();
+                        js.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
                         jslots.push((e.is_veh, e.net_id, js));
                     }
                 }
@@ -48746,14 +48747,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         continue;
                     }
                 }
-                // `v4.1.5` (`#1611` P0-1): 4-slot Hermite `WorldSyncJitterSlot` smoothing eliminates 10 Hz
-                // step jitter on moving NPC cars & pedestrians, falling back cleanly to dead-reckoning!
+                // Leonida: where it is now, like the players beside it (`leonida_course.rs`).
                 let elapsed_s = now_ws.saturating_duration_since(slot.last_rx_instant).as_secs_f32();
                 let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().and_then(|mut jslots| {
                     jslots
                         .iter_mut()
                         .find(|x| x.0 == slot.is_veh && x.1 == slot.net_id)
-                        .and_then(|x| x.2.sample_monotonic(now_ws_ms32, 110))
+                        .and_then(|x| x.2.look(now_ws_ms32))
                 });
                 let (pred_pos, pred_hdg, pred_vel) = if let Some(ev) = jitter_sample {
                     (ev.pos, ev.yaw_deg, ev.vel)
@@ -49077,19 +49077,28 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 || (d_sq <= 4.5 * 4.5 && yaw_err_deg <= 25.0 && ticks_since_snap < 12));
                         if smooth_vel_ok {
                             let gain = 3.0f32;
-                            set_entity_velocity_native(
-                                base,
-                                rvas,
-                                slot.ent_ptr,
-                                [
-                                    (pred_vel[0] + (pred_pos[0] - cp[0]) * gain)
-                                        .clamp(-120.0, 120.0),
-                                    (pred_vel[1] + (pred_pos[1] - cp[1]) * gain)
-                                        .clamp(-120.0, 120.0),
-                                    (pred_vel[2] + (pred_pos[2] - cp[2]) * gain)
-                                        .clamp(-40.0, 40.0),
-                                ],
-                            );
+                            let goes = [
+                                (pred_vel[0] + (pred_pos[0] - cp[0]) * gain).clamp(-120.0, 120.0),
+                                (pred_vel[1] + (pred_pos[1] - cp[1]) * gain).clamp(-120.0, 120.0),
+                                (pred_vel[2] + (pred_pos[2] - cp[2]) * gain).clamp(-40.0, 40.0),
+                            ];
+                            // Leonida: and it turns as it goes: it slid sideways through a bend until it was 12
+                            // degrees off, and was then put right at once.
+                            let turned = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas).map(|(r, f, u, _)| {
+                                let (is, ..) = extract_yaw_pitch_roll_from_basis(r, f, u);
+                                menyoo_mp_proto::shortest_angle_delta_deg(is, pred_hdg)
+                            });
+                            let spins = turned
+                                .filter(|off| off.abs() > 0.3)
+                                .zip(read_entity_ang_vel_native(base, rvas, slot.ent_ptr))
+                                .is_some_and(|(off, spin)| {
+                                    let turn = (off.to_radians() * 5.0).clamp(-2.5, 2.5);
+                                    let spin = [spin[0], spin[1], turn];
+                                    set_entity_vel_and_ang_vel_native(base, rvas, slot.ent_ptr, goes, spin)
+                                });
+                            if !spins {
+                                set_entity_velocity_native(base, rvas, slot.ent_ptr, goes);
+                            }
                             continue;
                         }
                     }

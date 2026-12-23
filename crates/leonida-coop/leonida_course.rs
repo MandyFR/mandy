@@ -53,6 +53,110 @@ fn reach_of(vehicle: bool) -> &'static Reach {
     }
 }
 
+/// The host's cars and people are said ten times a second, and turn less than a player.
+const IN_THE_STREETS: Reach = Reach {
+    ahead_ms: 340.0,
+    pull: 6.0,
+    fade_ms: 180.0,
+    hardest: 70.0,
+    jolt_m: 0.06,
+    jump_m: 9.0,
+};
+
+/// The way of one of the host's cars or people.
+#[derive(Clone, Debug)]
+pub struct StreetWay(Course);
+
+impl StreetWay {
+    pub const fn new() -> Self {
+        Self(Course::new())
+    }
+
+    /// Where it was `age_ms` ago.
+    pub fn hear(&mut self, now_ms: u32, age_ms: u32, pos: [f32; 3], vel: [f32; 3], yaw_deg: f32) {
+        let stamp_ms = now_ms.wrapping_sub(age_ms);
+        // (How it turns is not said.)
+        let yaw_rate_deg_s = self.0.newest().map_or(0.0, |last| {
+            let ms = stamp_ms.wrapping_sub(last.stamp_ms) as i32;
+            let rate = shortest_angle_delta_deg(last.yaw_deg, yaw_deg) * 1000.0 / ms.max(1) as f32;
+            let drives = dist3(vel, [0.0; 3]) > 2.0 && (40..=400).contains(&ms);
+            if drives && rate.abs() < 90.0 {
+                rate
+            } else {
+                0.0
+            }
+        });
+        if self
+            .0
+            .newest()
+            .is_some_and(|last| dist3(last.pos, pos) > ELSEWHERE_M)
+        {
+            self.0.forget();
+        }
+        let place = PoseSnapshot {
+            stamp_ms,
+            pos,
+            vel,
+            yaw_deg,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_rate_deg_s,
+        };
+        self.0.hear(place, now_ms, Self::reach());
+    }
+
+    /// Where it is.
+    pub fn look(&mut self, now_ms: u32) -> Option<EvaluatedPose> {
+        self.0
+            .look(now_ms, Self::reach(), 0.0)
+            .map(|shown| shown.pose)
+    }
+
+    fn reach() -> &'static Reach {
+        const LATE: Reach = Reach {
+            ahead_ms: 0.0,
+            ..IN_THE_STREETS
+        };
+        if reach_of(true).ahead_ms > 0.0 {
+            &IN_THE_STREETS
+        } else {
+            &LATE
+        }
+    }
+}
+
+impl Default for StreetWay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How old the places of the host's streets are that this update hands on.
+static STREETS_AGE_MS: AtomicU32 = AtomicU32::new(0);
+
+pub fn streets_age_ms() -> u32 {
+    STREETS_AGE_MS.load(Ordering::Relaxed)
+}
+
+/// Places of the host's streets came, taken at `stamp` of the host's clock.
+fn note_streets(rt: &mut CoopRuntime, host: u32, stamp: Option<u32>, came_ms: u64) {
+    let rtt_ms = rt.last_rtt_ms;
+    let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == host) else {
+        return;
+    };
+    let clocks = (
+        &peer.ways.clock,
+        &mut peer.ways.said,
+        &mut peer.clock_mapper,
+    );
+    let at_ms = match stamp {
+        Some(stamp) => moment_of(clocks, stamp, came_ms as u32, rtt_ms),
+        None => (came_ms as u32).wrapping_sub(rtt_ms.unwrap_or(0).min(1_000) / 2),
+    };
+    let age_ms = (coop_now_ms() as u32).wrapping_sub(at_ms) as i32;
+    STREETS_AGE_MS.store(age_ms.clamp(0, 2_000) as u32, Ordering::Relaxed);
+}
+
 /// The most a word there and back is believed to take before the players' clocks are known, a fifth of a second later. The
 /// first measured in a session may be of its beginning, over a second: the line was then taken for that slow, and the
 /// player drawn a third of a second late for the first three.

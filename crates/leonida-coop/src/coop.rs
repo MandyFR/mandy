@@ -9858,7 +9858,7 @@ pub fn submit_host_world_sync_prioritized(
     if !is_world_sync_authority() {
         return false;
     }
-    let now = Instant::now();
+    let now = crate::clock::now();
     let (mut enriched, story_mission_active) = {
         let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
             return false;
@@ -10065,7 +10065,7 @@ fn submit_host_world_sync_inner(
     if !proximity_traffic_sync_enabled() && !story_mission_active {
         return false;
     }
-    let now = Instant::now();
+    let now = crate::clock::now();
     // Adaptive proximity sync cadence under high RTT so WAN tunnels never queue-bloat.
     let rtt_ms = rt.last_rtt_ms.unwrap_or(0);
     let min_interval_ms = if rtt_ms >= 150 {
@@ -10163,7 +10163,12 @@ fn submit_host_world_sync_inner(
 
     let mut sent_any = false;
     if let Some((delta_vehs, delta_peds)) = delta_opt {
-        let chunks = encode_world_sync_chunks(rt.local_peer_id, &delta_vehs, &delta_peds);
+        // Leonida: with the time, for who reads it.
+        let chunks = if rt.door.is_some() {
+            menyoo_mp_proto::streets::encode(rt.local_peer_id, &delta_vehs, &delta_peds, now_ms)
+        } else {
+            encode_world_sync_chunks(rt.local_peer_id, &delta_vehs, &delta_peds)
+        };
         for raw in chunks {
             for &addr in &close_direct_addrs {
                 if send_udp_locked(&rt, &raw, addr) {
@@ -17292,6 +17297,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         veh_type_icon: u8,
         /// Leonida: said to this player alone (`leonida_sure.rs`), or passed on already (`leonida_halt.rs`).
         passed_on: bool,
+        /// Leonida: when the places in it were taken, by the clock of who sent it.
+        places_at: Option<u32>,
     }
     let extract_rx_ext = |raw: &[u8]| -> RxPacketExt {
         RxPacketExt {
@@ -17300,6 +17307,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             cutscene_sync_ext: CoopEvent::peek_cutscene_sync_ext(raw),
             veh_type_icon: StateBagPacket::peek_veh_type_icon(raw),
             passed_on: false,
+            places_at: menyoo_mp_proto::streets::at_ms(raw),
         }
     };
     let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket, u64)> = Vec::new();
@@ -19634,6 +19642,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             }
                         }
                     };
+                    note_streets(&mut rt, ws.host_peer_id, rx_ext.places_at, arrival_ms); // Leonida.
                     match &mut latest_world_sync {
                         Some((hid, merged)) if *hid == ws.host_peer_id => {
                             merge_into(merged, ws.entities);
