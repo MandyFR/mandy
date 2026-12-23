@@ -32986,28 +32986,6 @@ fn read_local_veh_controls_and_flags(base: u64, rvas: &RvaTable, veh: u64) -> (f
     (steer, packed_tb, flags)
 }
 
-/// Pure cruise throttle floor for rolling remote Co-Op vehicles (`#1396` Bug #3B):
-/// keeps `audVehicleAudioEntity` generating live RPM/driving sound when a remote car rolls
-/// above `1.5 m/s` with coasting/zero throttle and no braking instead of gliding silently!
-#[inline]
-pub(crate) fn compute_coop_remote_cruise_throttle(
-    throttle_signed: f32,
-    brake: f32,
-    speed_mps: f32,
-    engine_on: bool,
-) -> f32 {
-    if engine_on
-        && speed_mps.is_finite()
-        && speed_mps > 1.5
-        && brake < 0.1
-        && throttle_signed.abs() < 0.05
-    {
-        (0.15 + ((speed_mps - 1.5) / 30.0) * 0.15).clamp(0.15, 0.30)
-    } else {
-        throttle_signed
-    }
-}
-
 /// Keeps a remote peer's vehicle engine running and unmuted in `audVehicleAudioEntity` (`#1396` Bug #3B).
 fn apply_coop_remote_veh_engine_audio(
     base: u64,
@@ -33051,18 +33029,6 @@ fn apply_coop_remote_veh_engine_audio(
 /// skipped when `veh_settled == true` on parked cars) and mirrors headlights, high-beams, brake lights,
 /// engine audio, siren & doors (`0..5`) strictly on edge changes.
 #[allow(clippy::too_many_arguments)]
-/// Pure `v4.2.6` (`1581499382786826315`) guard: while local player is riding as a high-speed
-/// passenger (`> 5.0 m/s`), skip unbuffered steering/brake/handbrake control-channel overrides
-/// that fight the jitter buffer (while preserving RPM throttle audio!).
-#[inline]
-pub(crate) fn should_apply_remote_veh_steer_brake_overrides(
-    veh_settled: bool,
-    is_local_passenger: bool,
-    veh_speed_mps: f32,
-) -> bool {
-    !veh_settled && !(is_local_passenger && veh_speed_mps.is_finite() && veh_speed_mps > 5.0)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_remote_veh_controls_and_flags(
     base: u64,
@@ -33087,76 +33053,10 @@ fn apply_remote_veh_controls_and_flags(
         return;
     }
 
-    // Leonida: at rest nothing below is told, and what was told last goes on: with the foot down when it came to rest, the
-    // copy stood there with its wheels spinning in their smoke.
-    if veh_settled && rvas.fn_get_veh_perf_mod_comp != 0 && vehicle_supports_tire_grip(veh, rvas) {
-        hold_at_rest(base, rvas, ent_id);
-    }
-
-    // 1. Live steering, signed throttle (forward + reverse + rolling cruise audio floor), brake & handbrake
-    //    on wheeled road vehicles (guards boats/planes/helis AND skips drive control writes when parked,
-    //    and skips unbuffered steering/brake/handbrake overrides when riding as a high-speed passenger!).
-    if !veh_settled && rvas.fn_get_veh_perf_mod_comp != 0 && vehicle_supports_tire_grip(veh, rvas) {
-        let get_ctrl: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_perf_mod_comp) as usize) };
-        let ctrl = get_ctrl(ent_id);
-        if ctrl > 0x10000 {
-            let (raw_throttle, brake) =
-                crate::coop::unpack_veh_throttle_brake(throttle_brake, veh_flags);
-            let engine_on = (veh_flags & crate::coop::VEH_FLAG_ENGINE_ON) != 0;
-            let throttle_signed =
-                compute_coop_remote_cruise_throttle(raw_throttle, brake, veh_speed_mps, engine_on);
-            let hb = u8::from((veh_flags & crate::coop::VEH_FLAG_HANDBRAKE) != 0);
-            let apply_steer_brake = should_apply_remote_veh_steer_brake_overrides(
-                veh_settled,
-                is_local_passenger,
-                veh_speed_mps,
-            );
-            if rvas.fn_veh_ctrl_set_channel != 0 {
-                let set_ch: extern "system" fn(u64, u64, *const CtrlChanVal, u32, u32) = unsafe {
-                    std::mem::transmute((base + rvas.fn_veh_ctrl_set_channel) as usize)
-                };
-                if apply_steer_brake {
-                    let sv = CtrlChanVal {
-                        val: if steer_rad.is_finite() {
-                            steer_rad.clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        },
-                        flags: 0,
-                        _pad: [0; 2],
-                    };
-                    set_ch(ctrl, VEH_CTRL_CHAN_STEERING, &sv, 0x1002, 0);
-                } else if is_local_passenger && veh_speed_mps > 5.0 {
-                    // `v4.3.0` 150 MPH passenger steering: gently drive front-wheel steering channel
-                    // without overriding brakes/handbrake or fighting the jitter buffer!
-                    let sv = CtrlChanVal {
-                        val: compute_passenger_high_speed_steer_rad(steer_rad, veh_speed_mps),
-                        flags: 0,
-                        _pad: [0; 2],
-                    };
-                    set_ch(ctrl, VEH_CTRL_CHAN_STEERING, &sv, 0x1002, 0);
-                }
-                let tv = CtrlChanVal {
-                    val: throttle_signed,
-                    flags: 0,
-                    _pad: [0; 2],
-                };
-                set_ch(ctrl, VEH_CTRL_CHAN_THROTTLE, &tv, 0x1002, 0);
-            }
-            if apply_steer_brake && rvas.fn_veh_ctrl_set_brake != 0 {
-                let set_brk: extern "system" fn(u64, f32, u32) =
-                    unsafe { std::mem::transmute((base + rvas.fn_veh_ctrl_set_brake) as usize) };
-                set_brk(ctrl, brake, 0);
-            }
-            if apply_steer_brake && rvas.fn_veh_ctrl_set_handbrake != 0 {
-                let set_hb: extern "system" fn(u64, u8) = unsafe {
-                    std::mem::transmute((base + rvas.fn_veh_ctrl_set_handbrake) as usize)
-                };
-                set_hb(ctrl, hb);
-            }
-        }
-    }
+    // Leonida: the wheel, the pedals and the handbrake, as their player has them (`leonida_controls.rs`).
+    let said = Controls::said(steer_rad, throttle_brake, veh_flags, veh_settled);
+    note_revs_at_rest(base, rvas, veh, &said, veh_speed_mps, true, veh_settled);
+    work_the_controls(base, rvas, veh, &said);
 
     // 2. Sustained horn refresh (`> 1.2 s` holds stay audible every `45` ticks ~750 ms)!
     if (veh_flags & crate::coop::VEH_FLAG_HORN) != 0
@@ -45360,6 +45260,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // `v4.3.0` Dead-driver coasting: keep proxy vehicle unfrozen and coasting naturally
             // with zero throttle/steer/handbrake overrides instead of instant hard-braking!
             if v_live && v_ptr > 0x10000 {
+                work_the_controls(base, rvas, v_ptr, &Controls::default()); // Leonida: that zero.
                 if let Some((_, _, _, lp)) = trainer::read_entity_basis_and_pos(v_ptr, rvas) {
                     live_anchors.push((peer.peer_id, lp));
                 }
@@ -57040,21 +56941,6 @@ fn clear_guest_seated_mission_occupants(base: u64, rvas: &RvaTable, local_ped: u
     }
 }
 
-/// Pure `v4.3.0` damped passenger steering wheel helper up to 150 MPH (`67 m/s`): preserves visible
-/// front-wheel turning at highway speeds without letting steering overrides fight the jitter buffer.
-#[inline]
-pub(crate) fn compute_passenger_high_speed_steer_rad(steer_rad: f32, veh_speed_mps: f32) -> f32 {
-    if !steer_rad.is_finite() || !veh_speed_mps.is_finite() {
-        return 0.0;
-    }
-    let damp = if veh_speed_mps <= 5.0 {
-        1.0
-    } else {
-        (1.0 - ((veh_speed_mps - 5.0) / 62.0).clamp(0.0, 0.72)).clamp(0.28, 1.0)
-    };
-    (steer_rad * damp).clamp(-0.65, 0.65)
-}
-
 /// Applies synced WorldSync vehicle siren state (bits 2/3) on edge changes for police/emergency cars.
 fn apply_world_sync_veh_siren(base: u64, rvas: &RvaTable, veh_ptr: u64, siren_on: bool) {
     if veh_ptr <= 0x10000 || (rvas.fn_veh_set_siren == 0 && rvas.fn_veh_set_emergency_siren_state == 0)
@@ -57631,7 +57517,7 @@ include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
-include!("../leonida_at_rest.rs");
+include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_through.rs");
 include!("../leonida_boarding.rs");

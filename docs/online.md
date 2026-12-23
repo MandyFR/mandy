@@ -228,6 +228,10 @@ up - is found in their game alone and told to the others, whose games show it an
   at least, it runs into nothing. The same for one that is brought back from more than 2.5 m off, and for a friend's
   aircraft in flight more than 60 m from you, or that you ride in (`crates/leonida-coop/leonida_through.rs`).
 
+The wheel, the pedals and the handbrake of that vehicle are written at each update as their player has them
+(`crates/leonida-coop/leonida_controls.rs`). They were *added* to what there was: a light foot was full throttle soon after,
+and stayed so once they had let go.
+
 `LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
 face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.
 
