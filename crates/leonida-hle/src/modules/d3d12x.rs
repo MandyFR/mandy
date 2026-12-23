@@ -21,6 +21,7 @@ extern "system" fn create_device(
     leonida_gpu::on_failure(host_gpu_failed);
     leonida_gpu::ending::prepare(host_gpu_failing);
     leonida_loader::card_wait_from(leonida_gpu::card_wait);
+    leonida_gpu::refusal::title_runs();
     device::create(adapter, parameters, iid, out)
 }
 

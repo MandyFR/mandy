@@ -682,6 +682,8 @@ fn note_after(made: &anyhow::Result<()>, interrupted: bool) -> Option<&'static s
 
 /// `leonida first-start <game exe>`: the step itself, in a process of its own.
 pub(crate) fn run(game: &Path) -> anyhow::Result<()> {
+    // Nothing is prepared for a card that cannot run the game.
+    leonida_gpu::refusal::require_device();
     ensure(game);
     Ok(())
 }
@@ -724,6 +726,8 @@ fn start_and_wait(game: &Path) {
     #[cfg(test)]
     crate::warm::tests::note_started(&started);
     match started.and_then(|mut child| child.wait()) {
+        // The card cannot run the game: the step has said so, and the title would only find it out again.
+        Ok(ended) if ended.code() == Some(leonida_gpu::refusal::EXIT) => std::process::exit(leonida_gpu::refusal::EXIT),
         Ok(_) => {}
         Err(e) => say!("The pipeline list's precompile could not be started ({e}); the game starts without it."),
     }

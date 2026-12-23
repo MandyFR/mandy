@@ -75,9 +75,10 @@ source and let each player supply their own copy.
 - **Windows 10 or 11, 64-bit.** The launcher installs Microsoft's Direct3D 12 Agility SDK runtime beside
   `leonida.exe` by itself.
 - **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
-  shaders. A card with no DXR at all stops at start with exit code 78; a DXR 1.0 card (GTX 16 series) is not
-  supported either ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and
-  tested on **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
+  shaders. A card or a driver without them stops at start with exit code 78 and a line that says which one is
+  missing; a DXR 1.0 card (GTX 16 series) is not supported either
+  ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and tested on
+  **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
 - **Video memory** decides the console profile the launcher recommends (`launcher/src-tauri/src/pcsetup.rs`):
 
   | Video memory | Recommended |

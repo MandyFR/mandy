@@ -138,6 +138,7 @@ mod loopreport;
 #[cfg(feature = "diagnostics")]
 mod meshreport;
 pub(crate) mod fg_notice;
+pub mod refusal;
 mod rt_notice;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
 mod fgcap;
