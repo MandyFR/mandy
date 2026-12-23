@@ -6,17 +6,21 @@ use menyoo_mp_proto::lives::{Lives, LivesPacket};
 /// Said again after this, changed or not; and no more often than that.
 const LIVES_EVERY_MS: u64 = 2_000;
 const LIVES_SOONEST_MS: u64 = 100;
+/// The last change is said so often in all, that soon one after the other: lost, it was known two seconds later only.
+const LIVES_CHANGE_SAID: u8 = 3;
 
 /// What this PC's player's vehicle has, what was said of it, and what the others said last.
 struct AllLives {
     own: Option<Lives>,
     said: Option<Lives>,
+    /// How often that is to be said again soon.
+    again: u8,
     seq: u16,
     said_ms: u64,
     others: Vec<LivesPacket>,
 }
 
-static ALL_LIVES: Mutex<AllLives> = Mutex::new(AllLives { own: None, said: None, seq: 0, said_ms: 0, others: Vec::new() });
+static ALL_LIVES: Mutex<AllLives> = Mutex::new(AllLives { own: None, said: None, again: 0, seq: 0, said_ms: 0, others: Vec::new() });
 
 fn all_lives() -> std::sync::MutexGuard<'static, AllLives> {
     ALL_LIVES.lock().unwrap_or_else(|e| e.into_inner())
@@ -50,10 +54,12 @@ fn say_lives(rt: &CoopRuntime, now_ms: u64) {
         all.said = None;
         return;
     };
-    let every_ms = if all.said == Some(lives) { LIVES_EVERY_MS } else { LIVES_SOONEST_MS };
+    let changed = all.said != Some(lives);
+    let every_ms = if changed || all.again > 0 { LIVES_SOONEST_MS } else { LIVES_EVERY_MS };
     if now_ms.saturating_sub(all.said_ms) < every_ms {
         return;
     }
+    all.again = if changed { LIVES_CHANGE_SAID - 1 } else { all.again.saturating_sub(1) };
     (all.seq, all.said, all.said_ms) = (all.seq.wrapping_add(1), Some(lives), now_ms);
     let packet = LivesPacket { peer_id: rt.local_peer_id, seq: all.seq, lives };
     drop(all);
