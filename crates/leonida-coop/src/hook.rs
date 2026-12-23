@@ -49102,7 +49102,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             if !spins {
                                 set_entity_velocity_native(base, rvas, slot.ent_ptr, goes);
                             }
-                            note_speed_given(rvas, slot.ent_ptr, goes, now_mono_ms); // Leonida.
+                            note_speed_given(base, rvas, slot.ent_ptr, goes, now_mono_ms); // Leonida.
                             continue;
                         }
                     }
@@ -49208,7 +49208,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     streets_took(now_ws); // Leonida.
     if crate::coop::leonida_named_by_the_host() {
-        step_shocks_of_a_guest(my_vehicle, now_mono_ms);
+        step_shocks_of_a_guest(rvas, my_vehicle, now_mono_ms);
     }
     // Leonida: a car of the host's own that their traffic never named (`leonida_streets.rs`), and what is there now.
     let too_long = left_too_long(base, rvas, local_veh);
