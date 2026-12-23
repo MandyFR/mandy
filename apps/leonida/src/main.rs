@@ -337,6 +337,13 @@ enum Command {
     },
 }
 
+impl Command {
+    /// Whether this starts the title: only `run` with `--execute` does.
+    fn starts_title(&self) -> bool {
+        matches!(self, Command::Run { execute: true, .. })
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
     Trap,
@@ -365,13 +372,24 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::try_parse();
+    // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
+    // Keep its place before the log's thread, the mods, the title's images
+    // and the drivers can take it. Nothing but a run of the title needs it.
+    let low_memory = cli
+        .as_ref()
+        .is_ok_and(|cli| cli.command.starts_title())
+        .then(leonida_hle::modules::xmem::reserve_low4g_cushion);
     agility::choose();
     leonida_core::logging::init();
+    if let Some(low_memory) = low_memory {
+        low_memory.log("at the start");
+    }
     #[cfg(pgo_gen)]
     pgo_dump::start();
     leonida_tracy::thread_name("leonida-main");
     leonida_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    let cli = cli.unwrap_or_else(|error| error.exit());
     leonida_core::i18n::initialize(cli.lang.as_deref());
     // The age of this source, for the shader cache's clean-up of older translators' folders.
     if let Some(time) = header::commit_time() {
@@ -633,6 +651,45 @@ mod tests {
         assert!(parse_budget_mb("0").is_err());
         assert!(parse_budget_mb("1048577").is_err());
         assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn only_a_run_of_the_title_reserves_low_memory() {
+        let starts = |args: &[&str]| {
+            Cli::try_parse_from([&["leonida"], args].concat()).is_ok_and(|cli| cli.command.starts_title())
+        };
+        // As the launcher starts it, and as the title starts itself again.
+        assert!(starts(&["run", "game.exe", "--execute"]));
+        assert!(starts(&["run", "game.exe", "--execute", "--console", "series-s", "--", "-again"]));
+        for other in [
+            &["run", "game.exe"][..],
+            &["run", "game.exe", "--", "--execute"],
+            &["translate", "folder", "--pipelines"],
+            &["translate", "folder"],
+            &["shader-info", "folder"],
+            &["inspect", "game.exe"],
+            &["--version"],
+            &["--help"],
+            &["run", "--execute"],
+            &[],
+        ] {
+            assert!(!starts(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn low_memory_is_reserved_before_anything_is_loaded_or_started() {
+        let source = include_str!("main.rs");
+        let body = &source[source.find("fn main() -> Result<()> {").unwrap()..];
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}"));
+        let reserved = at("xmem::reserve_low4g_cushion");
+        for later in ["agility::choose()", "logging::init()", "wait_for_profiler()", "mods::load_all(", "virage::load()", "run::run("] {
+            assert!(reserved < at(later), "{later}");
+        }
+        // The second try, before the device and its drivers.
+        let run = include_str!("run.rs");
+        let again = run.find("reserve_low4g_cushion().log(\"before device creation\")").unwrap();
+        assert!(again < run.find("dlss::prepare()").unwrap());
     }
 
     #[test]

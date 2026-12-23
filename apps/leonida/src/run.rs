@@ -178,7 +178,8 @@ pub fn run(
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
-    leonida_hle::modules::xmem::reserve_low4g_cushion();
+    // `main` reserved its place first of all: this is the second try.
+    leonida_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
     // Release DualSense adaptive triggers and stop pad rumble, and let a save under way be written, if `run`
     // returns normally or unwinds after startup.
     struct PadReleaseGuard;

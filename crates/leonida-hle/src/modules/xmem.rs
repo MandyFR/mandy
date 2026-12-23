@@ -10,11 +10,12 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -31,6 +32,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
+
+mod lowmap;
 
 const MIB: usize = 1 << 20;
 
@@ -324,66 +327,6 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
-/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
-/// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
-/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
-static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
-
-/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
-/// 4 GiB before the host D3D12 device is created. Released automatically if a
-/// 32-bit `XMemVirtualAlloc` needs the space.
-pub fn reserve_low4g_cushion() {
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
-        return;
-    }
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: std::ptr::null_mut(),
-        HighestEndingAddress: u32::MAX as usize as *mut c_void,
-        Alignment: 0,
-    };
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256] {
-        // SAFETY: reserves virtual address space only (no commit).
-        let at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                mb * MIB,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-                &mut parameter,
-                1,
-            )
-        };
-        if !at.is_null() {
-            *slot = Some(at as usize);
-            tracing::info!(
-                at = format_args!("{at:p}"),
-                size_mb = mb,
-                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
-            );
-            return;
-        }
-    }
-}
-
-fn release_low4g_cushion() -> bool {
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = slot.take() else {
-        return false;
-    };
-    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
-    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
-    tracing::info!(
-        at = format_args!("{at:#x}"),
-        "xmem: released low-4GiB cushion for 32-bit title allocation"
-    );
-    true
-}
-
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -400,6 +343,166 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// The title's 32-bit graphics heap (`XMemVirtualAlloc` of this size).
+const TITLE_LOW_HEAP: usize = 185 * MIB;
+
+/// What the cushion tries to take, in MiB, the biggest first.
+const CUSHION_MB: [usize; 4] = [512, 384, 256, 192];
+// The heap may ask for 2 MiB alignment, and the cushion starts anywhere on a
+// 64 KiB boundary: even the smallest must hold the heap after that.
+const _: () = assert!(CUSHION_MB[CUSHION_MB.len() - 1] * MIB >= TITLE_LOW_HEAP + 2 * MIB);
+
+/// Keep a contiguous range available for the title's 185 MiB graphics heap
+/// during device creation. Mods, the title's image and driver cache mappings
+/// can otherwise fragment the low 4 GiB even on a machine with ample RAM.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Whether the log already says what takes the low addresses.
+static LOW4G_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// How [`reserve_low4g_cushion`] went. Logged apart from it: its first call
+/// comes before there is a log.
+#[must_use]
+pub struct CushionResult(Cushion);
+
+enum Cushion {
+    /// An earlier call's is still there.
+    Held,
+    Reserved(usize),
+    Failed(lowmap::LowMap),
+}
+
+impl CushionResult {
+    /// `when`: "at the start" or "before device creation".
+    pub fn log(&self, when: &str) {
+        match &self.0 {
+            Cushion::Held => {}
+            Cushion::Reserved(mb) => {
+                LOW4G_REPORTED.store(false, Ordering::Relaxed);
+                tracing::info!(
+                    mb,
+                    "xmem: reserved low address space for 32-bit title allocations {when}"
+                );
+            }
+            Cushion::Failed(map) => {
+                LOW4G_REPORTED.store(true, Ordering::Relaxed);
+                tracing::warn!("xmem: could not reserve low address space {when}");
+                map.log();
+            }
+        }
+    }
+}
+
+/// A private reservation only. It has no commit charge or GPU bookkeeping.
+/// Called first of all when the title is to run, and once more before the
+/// device is made, which does nothing while the first one's is there.
+pub fn reserve_low4g_cushion() -> CushionResult {
+    CushionResult(reserve_cushion(&LOW4G_CUSHION, |mb| {
+        host_alloc(
+            std::ptr::null_mut(),
+            mb * MIB,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+            ADDRESS_32BIT,
+            0,
+        )
+    }))
+}
+
+fn reserve_cushion(
+    cushion: &Mutex<Option<usize>>,
+    mut allocate: impl FnMut(usize) -> Result<*mut c_void, u32>,
+) -> Cushion {
+    let mut held = cushion.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_some() {
+        return Cushion::Held;
+    }
+    for mb in CUSHION_MB {
+        if let Ok(at) = allocate(mb) {
+            *held = Some(at as usize);
+            return Cushion::Reserved(mb);
+        }
+    }
+    Cushion::Failed(lowmap::LowMap::take())
+}
+
+fn host_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    flags: u64,
+    alignment: usize,
+) -> Result<*mut c_void, u32> {
+    let (lowest, highest) = address_range(flags);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: alignment,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    let constrained = base.is_null();
+    // SAFETY: the address requirements live through the call and are only
+    // passed when the host chooses the address.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base,
+            size,
+            kind,
+            protect,
+            if constrained {
+                &mut parameter
+            } else {
+                std::ptr::null_mut()
+            },
+            constrained.into(),
+        )
+    };
+    if at.is_null() {
+        // SAFETY: read this thread's error before any logging or cleanup.
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(at)
+    }
+}
+
+fn allocate_with_cushion(
+    cushion: &Mutex<Option<usize>>,
+    base: *mut c_void,
+    flags: u64,
+    mut allocate: impl FnMut() -> Result<*mut c_void, u32>,
+) -> Result<*mut c_void, u32> {
+    if !base.is_null() || flags & ADDRESS_32BIT == 0 {
+        return allocate();
+    }
+    // Serialize low-address requests through the retry so another title
+    // allocation cannot take the freed span before this request uses it.
+    let mut held = cushion.lock().unwrap_or_else(|e| e.into_inner());
+    let first = allocate();
+    let (Err(ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY), Some(at)) = (first, *held) else {
+        return first;
+    };
+    // SAFETY: only the base of our own private reservation is stored here.
+    if unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } == 0 {
+        // SAFETY: VirtualFree just failed on this thread.
+        let error = unsafe { GetLastError() };
+        tracing::warn!(error, "xmem: could not release low address space");
+        return first;
+    }
+    *held = None;
+    let result = allocate();
+    drop(held);
+    tracing::info!(
+        recovered = result.is_ok(),
+        "xmem: released low address space and retried 32-bit allocation"
+    );
+    result
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -408,15 +511,10 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
-    let (lowest, highest) = address_range(flags);
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: lowest as *mut c_void,
-        HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+    let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        2 * MIB
+    } else {
+        0
     };
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -446,9 +544,6 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
     if constrained {
@@ -460,55 +555,34 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
-    };
-    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
-        at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
+    let at = match allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
+        host_alloc(base, size, kind, protect, flags, alignment)
+    }) {
+        Ok(at) => at,
+        Err(error) => {
+            tracing::warn!(
                 size,
-                kind,
-                protect,
-                &mut parameter,
-                1,
-            )
-        };
-    }
-    if at.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            base = format_args!("{base:p}"),
-            size,
-            size_mb = size / MIB,
-            asked_kind = format_args!("{asked_kind:#x}"),
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            lowest = format_args!("{lowest:#x}"),
-            highest = format_args!("{highest:#x}"),
-            %error,
-            "XMemVirtualAlloc: failed"
-        );
-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
-            log_low4g_map();
+                kind = format_args!("{kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                constrained,
+                error,
+                "XMemVirtualAlloc: failed"
+            );
+            if constrained
+                && flags & ADDRESS_32BIT != 0
+                && matches!(error, ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY)
+                && !LOW4G_REPORTED.swap(true, Ordering::Relaxed)
+            {
+                lowmap::LowMap::take().log();
+            }
+            // SAFETY: restore the allocation error for the title after logging.
+            unsafe { SetLastError(error) };
+            return std::ptr::null_mut();
         }
-    } else if base.is_null() {
+    };
+    if constrained && flags & ADDRESS_32BIT != 0 && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        tracing::info!(size, "XMemVirtualAlloc: reserved 32-bit title placeholder");
+    } else if constrained {
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -517,18 +591,16 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: placed by the host"
         );
     }
-    if !at.is_null() {
-        leonida_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
-        if tracking() && records(kind) {
-            record_reservation(at as usize, size);
-        }
+    leonida_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+    if tracking() && records(kind) {
+        record_reservation(at as usize, size);
     }
-    if on_demand && !at.is_null() {
+    if on_demand {
         leonida_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
-    if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
+    if kind & MEM_RESERVE_PLACEHOLDER != 0 {
         let mut physical = physical();
         physical.reservations.insert(at as usize, size);
         // The host just made one placeholder of exactly it: the first
@@ -539,52 +611,6 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
     at
-}
-
-/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
-/// when a 32-bit `XMemVirtualAlloc` fails.
-fn log_low4g_map() {
-    use windows_sys::Win32::System::Memory::MEM_FREE;
-    let mut addr: usize = 0;
-    let limit: usize = 1usize << 32;
-    let mut max_free: usize = 0;
-    let mut total_free: usize = 0;
-    let mut busy = Vec::new();
-    while addr < limit {
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: querying our own process.
-        let got = unsafe {
-            VirtualQueryEx(
-                GetCurrentProcess(),
-                addr as *const c_void,
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if got == 0 || info.RegionSize == 0 {
-            break;
-        }
-        let end = addr.saturating_add(info.RegionSize).min(limit);
-        let span = end.saturating_sub(addr);
-        if info.State == MEM_FREE {
-            max_free = max_free.max(span);
-            total_free += span;
-        } else if span >= 32 * MIB {
-            busy.push(format!(
-                "{addr:#x}..{end:#x} ({} MiB, state={:#x}, type={:#x})",
-                span / MIB,
-                info.State,
-                info.Type
-            ));
-        }
-        addr = end;
-    }
-    tracing::warn!(
-        max_free_mb = max_free / MIB,
-        total_free_mb = total_free / MIB,
-        large_regions = ?busy,
-        "XMemVirtualAlloc: low 4 GiB address space map"
-    );
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -2059,6 +2085,183 @@ pub(crate) fn release_module() -> HleModule {
             name: "VirtualFree",
             address: title_virtual_free as *const () as usize,
         }],
+    }
+}
+
+#[cfg(test)]
+mod low4g_tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    const LOW: u64 = GRAPHICS | ADDRESS_32BIT;
+
+    // One private 64 KiB reservation per test. Never touch the process-wide
+    // slot or fill the address space to force a failure.
+    fn reserve() -> *mut c_void {
+        let at = host_alloc(null_mut(), PAGE, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).unwrap();
+        assert!((at as usize) + PAGE <= 1 << 32);
+        at
+    }
+
+    #[test]
+    fn a_failed_low_request_releases_once_and_retries_as_a_placeholder() {
+        let held = Mutex::new(Some(reserve() as usize));
+        let mut calls = 0;
+        let placed = allocate_with_cushion(&held, null_mut(), LOW, || {
+            calls += 1;
+            if calls == 1 {
+                return Err(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            host_alloc(
+                null_mut(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                LOW,
+                0,
+            )
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(held.lock().unwrap().is_none());
+        assert!((placed as usize) + PAGE <= 1 << 32);
+        // SAFETY: release the test's new placeholder at its original base.
+        assert_ne!(unsafe { VirtualFree(placed, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn fixed_high_successful_and_unrelated_failures_keep_the_reservation() {
+        let at = reserve();
+        let held = Mutex::new(Some(at as usize));
+        for (base, flags, answer) in [
+            (at, LOW, Err(ERROR_NOT_ENOUGH_MEMORY)),
+            (null_mut(), GRAPHICS, Err(ERROR_NOT_ENOUGH_MEMORY)),
+            (null_mut(), LOW, Err(ERROR_COMMITMENT_LIMIT)),
+            (null_mut(), LOW, Ok(at)),
+        ] {
+            let mut calls = 0;
+            let result = allocate_with_cushion(&held, base, flags, || {
+                calls += 1;
+                answer
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(result, answer);
+            assert_eq!(*held.lock().unwrap(), Some(at as usize));
+        }
+        // SAFETY: all four cases left our reservation intact.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn retry_failure_surfaces_the_last_error_and_cannot_retry_again() {
+        let held = Mutex::new(Some(reserve() as usize));
+        let mut errors = [ERROR_OUTOFMEMORY, ERROR_COMMITMENT_LIMIT, ERROR_OUTOFMEMORY].into_iter();
+        for expected in [ERROR_COMMITMENT_LIMIT, ERROR_OUTOFMEMORY] {
+            let result =
+                allocate_with_cushion(&held, null_mut(), LOW, || Err(errors.next().unwrap()));
+            assert_eq!(result, Err(expected));
+            assert!(held.lock().unwrap().is_none());
+        }
+        assert_eq!(errors.next(), None);
+    }
+
+    #[test]
+    fn the_cushion_takes_the_biggest_that_fits_and_only_once() {
+        for (room, expected) in [(4096, 512), (512, 512), (511, 384), (383, 256), (255, 192), (192, 192)] {
+            let slot = Mutex::new(None);
+            let mut asked = Vec::new();
+            let mut allocate = |mb: usize| {
+                asked.push(mb);
+                if mb <= room { Ok((mb * MIB) as *mut c_void) } else { Err(ERROR_NOT_ENOUGH_MEMORY) }
+            };
+            assert!(matches!(reserve_cushion(&slot, &mut allocate), Cushion::Reserved(mb) if mb == expected));
+            assert_eq!(*slot.lock().unwrap(), Some(expected * MIB));
+            // The second try leaves the first one's alone.
+            let first = asked.len();
+            let mut allocate = |mb: usize| {
+                asked.push(mb);
+                Err(ERROR_NOT_ENOUGH_MEMORY)
+            };
+            assert!(matches!(reserve_cushion(&slot, &mut allocate), Cushion::Held));
+            assert_eq!(asked.len(), first);
+        }
+        // Less than the title's heap needs is not worth holding.
+        let slot = Mutex::new(None);
+        let full = reserve_cushion(&slot, |mb| if mb < 192 { Ok(null_mut()) } else { Err(ERROR_NOT_ENOUGH_MEMORY) });
+        assert!(matches!(full, Cushion::Failed(_)));
+        assert!(slot.lock().unwrap().is_none());
+        // A failed first try leaves the second one free to succeed.
+        assert!(matches!(reserve_cushion(&slot, |mb| Ok((mb * MIB) as *mut c_void)), Cushion::Reserved(512)));
+    }
+
+    /// Reserves everything below 4 GiB but for one gap of at most `leave` MiB.
+    fn fill(leave: usize) {
+        let gap = (leave > 0).then(|| host_alloc(null_mut(), leave * MIB, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).unwrap());
+        let mut size = 1 << 30;
+        while size >= PAGE {
+            if host_alloc(null_mut(), size, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).is_err() {
+                size /= 2;
+            }
+        }
+        if let Some(gap) = gap {
+            // SAFETY: releases the reservation made above.
+            assert_ne!(unsafe { VirtualFree(gap, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    /// The title's own request, with the biggest alignment it can ask for.
+    fn title_heap() -> *mut c_void {
+        XMemVirtualAlloc(null_mut(), TITLE_LOW_HEAP, MEM_RESERVE | PAGES_2M, LOW, PAGE_READWRITE)
+    }
+
+    /// Runs only as a process of its own ([`in_a_process_of_its_own`]).
+    #[test]
+    fn low4g_child() {
+        match std::env::var("LEONIDA_TEST_LOW4G").as_deref() {
+            Ok("early") => {
+                let first = reserve_low4g_cushion();
+                assert!(matches!(first.0, Cushion::Reserved(_)));
+                // Mods, images and drivers take all the rest.
+                fill(0);
+                assert!(matches!(reserve_low4g_cushion().0, Cushion::Held));
+                let heap = title_heap() as usize;
+                assert!(heap != 0 && heap % (2 * MIB) == 0 && heap + TITLE_LOW_HEAP <= 1 << 32);
+            }
+            Ok("smallest") => {
+                fill(192);
+                assert!(matches!(reserve_low4g_cushion().0, Cushion::Reserved(192)));
+                let heap = title_heap() as usize;
+                assert!(heap != 0 && heap % (2 * MIB) == 0 && heap + TITLE_LOW_HEAP <= 1 << 32);
+            }
+            Ok("late") => {
+                fill(150);
+                let Cushion::Failed(map) = reserve_low4g_cushion().0 else { panic!("there was room") };
+                let lines = map.lines();
+                assert!(lines[0].contains("biggest free gap 150.0 MB"), "{lines:?}");
+                assert!(lines[1].contains("Bottom-up ASLR "), "{lines:?}");
+                assert!(lines[2].contains(" MB private at 0x"), "{lines:?}");
+                assert!(title_heap().is_null());
+                // SAFETY: plain query; the title sees the reason, not the report's.
+                assert_eq!(unsafe { GetLastError() }, ERROR_NOT_ENOUGH_MEMORY);
+                println!("{}", lines.join("\n"));
+            }
+            _ => return,
+        }
+        println!("low4g child done");
+    }
+
+    #[test]
+    fn in_a_process_of_its_own() {
+        for case in ["early", "smallest", "late"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xmem::low4g_tests::low4g_child", "--nocapture"])
+                .env("LEONIDA_TEST_LOW4G", case)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("low4g child done"), "{case}: {text}{errors}");
+        }
     }
 }
 
