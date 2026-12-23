@@ -46,7 +46,7 @@ pub(super) fn pack_normal(n: [f32; 3]) -> [u8; 3] {
     [(q[0] & 0xFF) as u8, (((q[0] >> 8) & 0xF) | ((q[1] & 0xF) << 4)) as u8, (q[1] >> 4) as u8]
 }
 
-/// The software adapter, with a list of ours to record into.
+/// The software adapter, with a list of ours to record into, held by one test at a time ([`warp`]).
 pub(super) struct Gpu {
     pub(super) device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -54,10 +54,16 @@ pub(super) struct Gpu {
     /// Kept alive with the list that records into it, and the upload buffers until the run.
     _allocator: ID3D12CommandAllocator,
     keep: Vec<ID3D12Resource>,
+    /// (Last: let go once the rest is.)
+    _one: std::sync::MutexGuard<'static, ()>,
 }
 
+/// The software adapter where there is one, for the caller alone until it lets it go: the adapter falls where
+/// two make their shaders at once (`crate::cardwrite::tests::one_device_test`). A test that has it and asks again
+/// waits for itself.
 pub(super) fn warp() -> Option<Gpu> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4};
+    let one = crate::cardwrite::tests::one_device_test();
     // SAFETY: plain creation calls on the software adapter, where there is one.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).ok()?;
@@ -72,7 +78,7 @@ pub(super) fn warp() -> Option<Gpu> {
         let list = device
             .CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None::<&ID3D12PipelineState>)
             .ok()?;
-        Some(Gpu { device, queue, list, _allocator: allocator, keep: Vec::new() })
+        Some(Gpu { device, queue, list, _allocator: allocator, keep: Vec::new(), _one: one })
     }
 }
 
@@ -355,4 +361,22 @@ impl Back {
             out
         }
     }
+}
+
+/// (Without the lock the second has it at once, and the whole test program ends now and then.)
+#[test]
+fn the_software_adapter_is_one_test_s_at_a_time() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let Some(first) = warp() else {
+        eprintln!("no WARP adapter: not tested");
+        return;
+    };
+    let let_go = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let second = s.spawn(|| warp().map(|_| let_go.load(SeqCst)));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let_go.store(true, SeqCst);
+        drop(first);
+        assert_eq!(second.join().unwrap(), Some(true), "the second had it while the first did");
+    });
 }

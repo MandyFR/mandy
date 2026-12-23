@@ -1823,6 +1823,7 @@ mod device_tests {
     #[ignore = "requires D3D12 ray tracing and dxc.exe (device test)"]
     fn rays_meet_the_triangles_of_builds_run_beside_each_other() {
         let rays = rays().expect("dxc.exe of a Windows SDK, or the DXC variable");
+        let _one = crate::cardwrite::tests::one_device_test();
         let mut judged = 0;
         for (name, nvidia, device, root) in devices() {
             let tier = crate::host::raytracing_tier(&device).unwrap_or(0);
@@ -1949,6 +1950,7 @@ mod device_dispatch_tests {
     #[test]
     #[ignore = "requires D3D12 (device test)"]
     fn draws_behind_dispatches_in_a_row_read_what_the_first_one_wrote() {
+        let _one = crate::cardwrite::tests::one_device_test();
         for (name, _, device, root) in devices() {
             let (early, wrong) = (wrong_draws(&device, &root, false, false), wrong_draws(&device, &root, true, false));
             eprintln!(

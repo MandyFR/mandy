@@ -1201,9 +1201,56 @@ pub(crate) mod tests {
     /// counts (copies alive, writes in place, sends queued), so two at once
     /// would see each other's. Held for the test's length; a failed test
     /// does not keep the others out.
+    ///
+    /// And the tests that run shaders on the software adapter, for another
+    /// reason: d3d10warp.dll (10.0.26100.10248) falls, an access violation
+    /// inside its own shader compiler, in the caller's thread or in one of its
+    /// own, where two tests give it theirs at once; that ends the whole test
+    /// program with 0xC0000005 and no word of a test. (The layer itself never
+    /// takes a software adapter where there is a card.)
     pub(crate) fn one_device_test() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Who names the software adapter has the lock first, or is known to need none: a test that forgets ends the
+    /// whole program now and then, with nothing that says which one it was.
+    #[test]
+    fn who_runs_shaders_on_the_software_adapter_is_alone_on_it() {
+        const KNOWN: [(&str, &str); 8] = [
+            // Lists of devices: those who run shaders on them have the lock.
+            ("barriers.rs", "devices"),
+            ("cardwrite.rs", "devices"),
+            // In a process of its own.
+            ("barriers.rs", "shading_syncs_with_constant_buffer_reads_close_and_run_on_the_device"),
+            // No shader: fences, textures, buffers, root signatures.
+            ("host.rs", "uses_answered_lately_note_what_uses_noted_one_by_one_do"),
+            ("host.rs", "pipelines_answered_lately_note_what_binds_noted_one_by_one_do"),
+            ("host.rs", "root_signatures_and_device2_are_kept_per_device"),
+            ("rt.rs", "warp_device"),
+            ("compact.rs", "warp_device"),
+        ];
+        let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let (mut sites, mut alone_on_it) = (0, 0);
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).expect("the sources") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let file = path.file_name().unwrap().to_str().unwrap();
+                let text = std::fs::read_to_string(&path).expect("a source");
+                for (at, _) in text.match_indices(concat!("Enum", "WarpAdapter")) {
+                    let from = text[..at].rfind("fn ").expect("a function");
+                    let name = text[from + 3..].split(['(', '<']).next().unwrap();
+                    let alone = text[from..at].contains("one_device_test()");
+                    assert!(alone || KNOWN.contains(&(file, name)), "{}: {name} has not the lock", path.display());
+                    (sites, alone_on_it) = (sites + 1, alone_on_it + usize::from(alone));
+                }
+            }
+        }
+        assert!(sites >= 10 && alone_on_it >= 2, "{sites} places, {alone_on_it} with the lock: the scan no longer sees them");
     }
 
     /// References held on `resource`, this call's own left out.
