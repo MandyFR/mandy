@@ -468,6 +468,8 @@ const META_BAG_HEARTBEAT_MS: u32 = 12_000;
 /// Brief passenger packet-jitter grace window (`400 ms`) so a single dropped/out-of-order UDP state
 /// packet or momentary bike-bump seat glitch NEVER drops passenger lock or throws passengers out!
 pub const PASSENGER_JITTER_GRACE_MS: u64 = 400;
+/// Leonida: in a vehicle that stands still they get out by the door, and their character is to begin with them.
+const PARKED_PASSENGER_GRACE_MS: u64 = 120;
 
 /// Brief driver high-speed `!in_vehicle` packet-jitter grace (`180 ms`) so a single transient
 /// seat-read miss while actively driving (`> 2.5 m/s` and within `2.5 m` of the vehicle) NEVER
@@ -18391,8 +18393,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         if peer.passenger_drop_since_ms == 0 {
                             peer.passenger_drop_since_ms = now_ms;
                         }
+                        let stands = peer.last_vel.iter().map(|v| v * v).sum::<f32>() <= 2.5 * 2.5;
                         now_ms.saturating_sub(peer.passenger_drop_since_ms)
-                            < PASSENGER_JITTER_GRACE_MS
+                            < if stands { PARKED_PASSENGER_GRACE_MS } else { PASSENGER_JITTER_GRACE_MS }
                     } else {
                         peer.passenger_drop_since_ms = 0;
                         false

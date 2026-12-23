@@ -31409,6 +31409,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     }
     forget_shots_waiting();
     *boarding() = None;
+    *sitting() = Sitting::default();
     getting_in().clear();
     COOP_LAST_LOCAL_ATTACK_MS.store(0, Ordering::Relaxed);
     COOP_LOCAL_FIRING_FLAG_PREV.store(false, Ordering::Relaxed);
@@ -42592,7 +42593,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
-    let local_frame = crate::coop::LocalCoopFrame {
+    let mut local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
         vel,
@@ -42633,6 +42634,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         is_melee,
         aim_target: aim_pos,
     };
+    say_in_time(base, rvas, ped, cur_veh, &mut local_frame);
     // Report live occupied seats, Driver-Is-Always-Owner claims, & per-vehicle radio station BEFORE
     // `tick_network_and_peers` so conflict-free passenger seat resolution, vehicle theft handoffs,
     // and `EVT_VEH_RADIO` broadcasts stay frame-accurate!
@@ -44264,6 +44266,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 .map_or(0.0, |v| v[0].hypot(v[1]));
             crate::coop::set_ride_along_peer(0);
             if v_spd < 3.0 && try_task_leave_vehicle_natural(base, rvas, ped, local_veh) {
+                leaves_by_the_door(local_veh);
                 local_veh = 0;
             } else {
                 let exit_basis = trainer::read_entity_basis_and_pos(local_veh, rvas);
@@ -46499,14 +46502,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 m.retain(|(id, _, _, _)| *id != peer.peer_id);
             }
             forget_getting_in(peer.peer_id);
+            // Leonida: nor on its way out any more once it is out: the next time from the same vehicle was over at once.
+            let rides = read_ped_vehicle_ptr(base, rvas, p_ptr);
             if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
-                bs.retain(|(id, _, _, _, ent)| *id != peer.peer_id || !*ent);
+                bs.retain(|(id, _, _, _, ent)| *id != peer.peer_id || (!*ent && rides.is_some()));
             }
             // `#1127` Parked Vehicle Persistence (`#1128` contract with `coop.rs`):
             // `coop.rs` moved `spawned_veh_ptr -> peer.parked_veh_ptr` when the peer stepped out!
             // Keep `peer.parked_veh_ptr` alive, unlocked, and unfrozen in the world (NEVER despawn
             // it here!) — only detach `p_ptr` and clear the handle if the pool recycled it!
-            let mut natural_exiting = false;
+            // Leonida: out of another player's vehicle too, which is nothing of theirs that was left behind.
+            let mut natural_exiting = peer.parked_veh_ptr <= 0x10000
+                && rides.is_some_and(|veh| gets_out_by_the_door(base, rvas, &peer, p_ptr, veh, peer_dist, tick, tick_dt_s));
             if peer.parked_veh_ptr > 0x10000 {
                 if !trainer::is_entity_live_in_pool(
                     base,
@@ -46521,24 +46528,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     if let Some(cur_seated_v) = read_ped_vehicle_ptr(base, rvas, p_ptr) {
                         set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, false);
-                        if peer.allow_natural_veh_boarding
-                            && should_use_natural_veh_boarding(peer_dist, peer.vel[0].hypot(peer.vel[1]))
-                            && let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock()
-                        {
-                            if let Some(e) = bs
-                                .iter_mut()
-                                .find(|(id, pp, vp, _, ent)| *id == peer.peer_id && *pp == p_ptr && *vp == cur_seated_v && !*ent)
-                            {
-                                if tick.saturating_sub(e.3) < 90 {
-                                    natural_exiting = true;
-                                }
-                            } else if try_task_leave_vehicle_natural(base, rvas, p_ptr, cur_seated_v)
-                            {
-                                bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
-                                bs.push((peer.peer_id, p_ptr, cur_seated_v, tick, false));
-                                natural_exiting = true;
-                            }
-                        }
+                        natural_exiting =
+                            gets_out_by_the_door(base, rvas, &peer, p_ptr, cur_seated_v, peer_dist, tick, tick_dt_s);
                         if !natural_exiting {
                             if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
                                 bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);

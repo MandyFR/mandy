@@ -3,6 +3,9 @@
 //
 // Both had been put in the seat at once, while getting out has always been the title's own task. Here the title's task goes
 // first, once, and the seat at once is what is left when it does not get there: the vehicle drives off, or time is up.
+//
+// The others are told in time: the title says "in a vehicle" once its door opens and "out of it" once it is shut again, and
+// their copy of the player only began then, two seconds late.
 
 /// The longest a player or a character takes to the door, and to their seat in all. The title names the vehicle as theirs
 /// from the opening of the door on: they were taken off it at the first of the two, about to sit, and put in the seat.
@@ -176,6 +179,117 @@ fn boarding_into(veh: u64) -> Option<(u32, i8)> {
     boarding().filter(|b| b.veh == veh).map(|b| (b.peer_id, b.seat as i8))
 }
 
+/// How long a player whose seat is gone has to be out of it, and how far from the vehicle's middle, to be on foot. Between
+/// two seats, and over a bump, the title names none for a moment.
+const OUT_OF_SEAT_MS: u64 = 100;
+const OUT_OF_SEAT_M: f32 = 0.9;
+/// How long a player who was sent out by the door is believed to be on their way, while the title has them sitting.
+const LEAVES_MS: u64 = 3_000;
+
+/// This PC's player in a vehicle, as long as the title names one.
+#[derive(Clone, Copy, Default)]
+struct Sitting {
+    veh: u64,
+    /// Last seen in a seat of it.
+    last_ms: u64,
+    /// Sent out of it by the door.
+    leaves_ms: Option<u64>,
+    /// Said to be on foot, until they sit again.
+    out: bool,
+}
+
+static SITTING: Mutex<Sitting> = Mutex::new(Sitting { veh: 0, last_ms: 0, leaves_ms: None, out: false });
+
+fn sitting() -> std::sync::MutexGuard<'static, Sitting> {
+    SITTING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Sitting {
+    /// Whether they are getting out of `veh`, which the title still names. `beside`: farther from it than its seats.
+    fn is_out(&mut self, veh: u64, seat: i8, beside: bool, now_ms: u64) -> bool {
+        let leaves = self.veh == veh && self.leaves_ms.is_some_and(|at| now_ms.saturating_sub(at) < LEAVES_MS);
+        if seat >= 0 {
+            let leaves_ms = self.leaves_ms.filter(|_| leaves);
+            *self = Self { veh, last_ms: now_ms, leaves_ms, out: leaves };
+        } else if self.veh == veh {
+            self.out |= leaves || (beside && now_ms.saturating_sub(self.last_ms) >= OUT_OF_SEAT_MS);
+        } else {
+            *self = Self::default();
+        }
+        self.out
+    }
+}
+
+/// This PC's player was given the title's task to get out of `veh`.
+fn leaves_by_the_door(veh: u64) {
+    let mut sitting = sitting();
+    if sitting.veh == veh {
+        sitting.leaves_ms = Some(hook_monotonic_ms());
+    }
+}
+
+/// What the others are told of this PC's player, who gets in or out: from the press of the key on when that is known, else
+/// as soon as their seat is empty. A player who gets behind a wheel is only known to when the door opens: the title is
+/// not asked what its characters are doing.
+fn say_in_time(base: u64, rvas: &RvaTable, ped: u64, cur_veh: Option<u64>, said: &mut crate::coop::LocalCoopFrame) {
+    if let Some(veh) = cur_veh {
+        let seat = read_ped_seat_index_in_veh(base, rvas, veh, ped);
+        let beside = way_to_vehicle(base, rvas, ped, veh).is_some_and(|(away_m, _)| away_m >= OUT_OF_SEAT_M);
+        if sitting().is_out(veh, seat, beside, hook_monotonic_ms()) {
+            say_on_foot(said);
+        }
+        return;
+    }
+    *sitting() = Sitting::default();
+    let on_the_way = *boarding();
+    if let Some(b) = on_the_way
+        && b.ped == ped
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, b.veh)
+        && let Some((right, forward, up, at)) = trainer::read_entity_basis_and_pos(b.veh, rvas)
+    {
+        let turned = extract_yaw_pitch_roll_from_basis(right, forward, up);
+        let vel = read_entity_velocity_direct(base, rvas, b.veh).unwrap_or_default();
+        say_on_board(said, &b, read_entity_model_hash64(b.veh), at, turned, vel);
+    }
+}
+
+/// As the title says it a moment later, when the door is shut.
+fn say_on_foot(said: &mut crate::coop::LocalCoopFrame) {
+    said.in_vehicle = false;
+    said.seat_idx = -1;
+    said.ride_host_peer_id = 0;
+    (said.veh_model, said.veh_pos, said.veh_heading_deg) = (0, said.pos, said.heading_deg);
+    (said.veh_pitch_deg, said.veh_roll_deg, said.veh_yaw_rate_deg_s) = (0.0, 0.0, 0.0);
+    (said.veh_rgb, said.has_veh_rgb) = ([0; 3], false);
+    (said.veh_steer_rad, said.veh_throttle_brake) = (0.0, 0);
+    (said.veh_flags, said.veh_ext_flags, said.tire_burst_mask) = (0, 0, 0);
+    said.action_flags &= !(crate::coop::ACT_IN_VEH | crate::coop::ACT_PASSENGER);
+}
+
+/// As the title says it a moment later, when the door opens. Not of somebody who fell or died on the way.
+fn say_on_board(
+    said: &mut crate::coop::LocalCoopFrame,
+    b: &Boarding,
+    model: u64,
+    at: [f32; 3],
+    (yaw, pitch, roll): (f32, f32, f32),
+    vel: [f32; 3],
+) {
+    use crate::coop::{ACT_DEAD, ACT_IN_CUTSCENE, ACT_IN_INTERIOR, ACT_IN_VEH, ACT_PASSENGER, ACT_RAGDOLL};
+    if (said.action_flags & (ACT_DEAD | ACT_RAGDOLL)) != 0 || model == 0 {
+        return;
+    }
+    said.in_vehicle = true;
+    said.seat_idx = b.seat as i8;
+    said.ride_host_peer_id = b.peer_id;
+    (said.veh_model, said.veh_pos, said.vel) = (model, at, vel);
+    (said.veh_heading_deg, said.veh_pitch_deg, said.veh_roll_deg) = (yaw, pitch, roll);
+    // Neither the walk to the door nor a weapon: both would take their character off its way.
+    said.action_flags = (said.action_flags & (ACT_IN_CUTSCENE | ACT_IN_INTERIOR)) | ACT_IN_VEH | ACT_PASSENGER;
+    said.stance = crate::coop::STANCE_STAND;
+    (said.is_aiming, said.is_shooting, said.is_reloading, said.is_melee) = (false, false, false, false);
+}
+
 /// Another player's character, on its way to the wheel of the vehicle they drive.
 struct GettingIn {
     peer_id: u32,
@@ -300,10 +414,7 @@ fn gets_in_by_the_door(
         }
         GetIn::Wait => true,
         GetIn::ByTheDoor => {
-            // Those the engine clears before it sends a passenger to the door.
-            for flag in [41, 223, PCF_DISABLE_VEHICLE_TRANSITIONS, 368, 369, 47] {
-                set_ped_config_flag(base, rvas, ped, flag, false);
-            }
+            let_through_doors(base, rvas, ped);
             ensure_warped_vehicle_ready(base, rvas, veh);
             let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, veh, false);
             if let Ok(mut loco) = COOP_PEER_LOCO_STATE.try_lock() {
@@ -320,9 +431,56 @@ fn gets_in_by_the_door(
     }
 }
 
+/// Clears the marks the engine keeps a character in its seat with, or out of it: those it clears itself before it sends a
+/// passenger to the door.
+fn let_through_doors(base: u64, rvas: &RvaTable, ped: u64) {
+    for flag in [41, 223, PCF_DISABLE_VEHICLE_TRANSITIONS, 368, 369, 47] {
+        set_ped_config_flag(base, rvas, ped, flag, false);
+    }
+}
+
+/// Whether the character of a player who got out of `veh` is on its way out by the door too. The engine did it for the
+/// vehicle the player drove, and for 90 updates: a passenger's character was put beside the car at once.
+#[allow(clippy::too_many_arguments)]
+fn gets_out_by_the_door(
+    base: u64,
+    rvas: &RvaTable,
+    peer: &crate::coop::RemotePeerRenderState,
+    ped: u64,
+    veh: u64,
+    away_m: f32,
+    tick: u64,
+    update_s: f32,
+) -> bool {
+    // Not once they run off, or fall.
+    if (peer.action_flags & crate::coop::ACT_RAGDOLL) != 0
+        || !should_use_natural_veh_boarding(away_m, peer.vel[0].hypot(peer.vel[1]))
+    {
+        return false;
+    }
+    let Ok(mut on_the_way) = COOP_PEER_BOARDING_SINCE.try_lock() else {
+        return false;
+    };
+    let whose = |e: &(u32, u64, u64, u64, bool)| (e.0, e.1, e.2, e.4) == (peer.peer_id, ped, veh, false);
+    if let Some(e) = on_the_way.iter().find(|e| whose(e)) {
+        return updates_to_ms(tick.saturating_sub(e.3), update_s) < LEAVES_MS;
+    }
+    if !peer.allow_natural_veh_boarding {
+        return false;
+    }
+    let_through_doors(base, rvas, ped);
+    let goes = try_task_leave_vehicle_natural(base, rvas, ped, veh);
+    if goes {
+        on_the_way.retain(|e| e.0 != peer.peer_id);
+        on_the_way.push((peer.peer_id, ped, veh, tick, false));
+    }
+    goes
+}
+
 #[cfg(test)]
 mod leonida_boarding_tests {
     use super::*;
+    use crate::coop::{ACT_AIM, ACT_FIRE, ACT_IN_INTERIOR, ACT_IN_VEH, ACT_PASSENGER, ACT_RAGDOLL, ACT_RUN, LocalCoopFrame};
 
     #[test]
     fn nobody_is_thrown_out_of_a_full_vehicle() {
@@ -364,6 +522,64 @@ mod leonida_boarding_tests {
         use crate::coop::{DOOR_BIT_FL, DOOR_BIT_FR, DOOR_BIT_RL, DOOR_BIT_RR};
         assert_eq!([0, 1, 2, 3].map(door_of_seat), [DOOR_BIT_FL, DOOR_BIT_FR, DOOR_BIT_RL, DOOR_BIT_RR]);
         assert_eq!([-1, 4, 15].map(door_of_seat), [0; 3], "neither the bonnet nor the boot");
+    }
+
+    #[test]
+    fn a_player_is_on_foot_once_their_seat_is_empty() {
+        let mut s = Sitting::default();
+        // The title names the vehicle at the opening of the door: getting in, not out.
+        assert!(!s.is_out(9, -1, true, 1_000) && !s.is_out(9, -1, true, 3_000));
+        assert!(!s.is_out(9, 0, false, 3_100));
+        // No seat for a moment, or from one seat to the next.
+        assert!(!s.is_out(9, -1, true, 3_150) && !s.is_out(9, 0, false, 3_190));
+        assert!(!s.is_out(9, -1, false, 5_000), "not beside the vehicle yet");
+        assert!(s.is_out(9, -1, true, 5_016));
+        assert!(s.is_out(9, -1, false, 5_032), "said once, it holds");
+        assert!(!s.is_out(9, 1, false, 5_100), "in again");
+        assert!(!s.is_out(8, -1, true, 9_000), "another vehicle's door");
+        assert!(!s.is_out(9, -1, true, 9_100));
+    }
+
+    #[test]
+    fn a_player_sent_out_by_the_door_is_on_foot_from_the_key_on() {
+        let mut s = Sitting::default();
+        assert!(!s.is_out(9, 1, false, 1_000));
+        s.leaves_ms = Some(1_000);
+        assert!(s.is_out(9, 1, false, 1_016) && s.is_out(9, 1, false, 3_900));
+        assert!(s.is_out(9, -1, false, 3_950));
+        // They stayed: said to sit again.
+        assert!(!s.is_out(9, 1, false, 4_000) && s.leaves_ms.is_none());
+    }
+
+    #[test]
+    fn the_others_hear_of_it_as_the_title_says_it_later() {
+        let walks = LocalCoopFrame {
+            pos: [10.0, 20.0, 3.0],
+            vel: [2.0, 0.0, 0.0],
+            action_flags: ACT_RUN | ACT_AIM | ACT_FIRE | ACT_IN_INTERIOR,
+            is_shooting: true,
+            stance: crate::coop::STANCE_CROUCH,
+            seat_idx: -1,
+            ..LocalCoopFrame::default()
+        };
+        let b = Boarding { peer_id: 5, veh: 0x30000, ped: 0x20000, seat: 1, since_ms: 0 };
+        let mut said = walks.clone();
+        say_on_board(&mut said, &b, 77, [12.0, 20.0, 3.0], (90.0, 1.0, 2.0), [0.0; 3]);
+        assert!(said.in_vehicle && !said.is_shooting);
+        assert_eq!((said.seat_idx, said.ride_host_peer_id, said.veh_model), (1, 5, 77));
+        assert_eq!((said.pos, said.veh_pos, said.vel), (walks.pos, [12.0, 20.0, 3.0], [0.0; 3]));
+        assert_eq!(said.action_flags, ACT_IN_VEH | ACT_PASSENGER | ACT_IN_INTERIOR);
+        assert_eq!(said.stance, crate::coop::STANCE_STAND);
+        let mut fell = LocalCoopFrame { action_flags: ACT_RAGDOLL, ..walks.clone() };
+        say_on_board(&mut fell, &b, 77, [12.0, 20.0, 3.0], (0.0, 0.0, 0.0), [0.0; 3]);
+        assert!(!fell.in_vehicle, "they fell on the way");
+
+        let mut out = LocalCoopFrame { veh_flags: 3, veh_throttle_brake: 100, tire_burst_mask: 1, has_veh_rgb: true, ..said.clone() };
+        say_on_foot(&mut out);
+        assert_eq!((out.in_vehicle, out.seat_idx, out.ride_host_peer_id, out.veh_model), (false, -1, 0, 0));
+        assert_eq!((out.veh_pos, out.veh_flags, out.veh_throttle_brake, out.tire_burst_mask), (out.pos, 0, 0, 0));
+        assert_eq!(out.action_flags, ACT_IN_INTERIOR);
+        assert!(!out.has_veh_rgb);
     }
 
     const WHO: (u32, u64, u64) = (7, 0x20000, 0x30000);
