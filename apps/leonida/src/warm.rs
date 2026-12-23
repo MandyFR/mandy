@@ -442,7 +442,7 @@ pub fn run(
     let began = Instant::now();
     // `LEONIDA_PIPELINE_RECIPES` (off by default): the shipped recipes the book lacks go into it first, with the
     // containers found in the player's own files, and are made below as the book's own.
-    crate::recipes::before_warm(&dir, shaders, known::learn_on(), leonida_hle::pipeline_tags::current());
+    crate::recipes::before_warm(&dir, shaders, known::learn_on(), leonida_hle::pipeline_tags::current())?;
     // Leonida (this base): the translations are in the cache's `shaders` folder, which the pipelines folder is not
     // always beside (`LEONIDA_PIPELINE_CACHE_DIR`, the title's `pipeline_cache_dir`).
     leonida_hle::known_pipelines::use_translations(leonida_core::Config::load()?.cache_subdir("shaders")?);
@@ -573,6 +573,17 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    // Each is a file of its own (but those with no name, which have no pipeline here): none is begun on a drive that
+    // cannot take them all.
+    let blob_bytes = crate::room::pipeline_bytes();
+    let files = match &names {
+        // Gone over again as asked (`--again`): their files are there.
+        _ if again && leonida_gpu::pipeline::precompile::blobs_kept() == Some(true) => 0,
+        names if names.is_empty() => all.len(),
+        names => all.iter().filter(|&n| names.contains_key(n)).count(),
+    };
+    crate::room::check(&[(&dir, files as u64 * blob_bytes)])?;
+    let no_room = AtomicBool::new(false);
     if !suspect.is_empty() {
         say!(
             "{} pipelines in warm-bad.txt ended a process of an earlier precompile once: made again, out for good only if one ends a process again",
@@ -606,6 +617,10 @@ pub fn run(
             for _ in 0..jobs.min(chunks.len()) {
                 s.spawn(|| {
                     'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if no_room.load(Ordering::Relaxed) || leonida_gpu::disk::gone(&dir) {
+                            no_room.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         let stop = drive(
                             chunk,
                             start_retry_on(),
@@ -662,7 +677,7 @@ pub fn run(
             say!("the precompile was interrupted: no other round, what is left is for the next precompile");
             break;
         }
-        if round == rounds {
+        if round == rounds || no_room.load(Ordering::Relaxed) {
             break;
         }
         let before = todo.len();
@@ -718,6 +733,10 @@ pub fn run(
     // (`LEONIDA_PIPELINE_LEARN=0`) its keys still count as known: their lines stay, as nothing here makes them.
     let learned_out = if known::learn_on() { Vec::new() } else { known::learned_keys(&dir) };
     let struck = settle_strikes(&bad_file, bad_fp, &keys, &learned_out, &answered, &struck, &made_now);
+    // What was made is noted: the next precompile goes on from there.
+    if no_room.into_inner() {
+        return Err(crate::room::stopped(&dir, unmade.min(files) as u64 * blob_bytes).into());
+    }
     // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
     if interrupted.into_inner() {
         note_interrupted(true);
@@ -734,7 +753,7 @@ pub fn run(
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
-    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo);
+    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo)?;
     // Leonida: then the blobs given to the driver once for this executable (`LEONIDA_WARM_DRIVER_BLOBS`). It does not
     // change how the precompile ends.
     driver_blobs(&dir, limit);
@@ -766,6 +785,34 @@ fn planned(
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all
+}
+
+/// How many pipelines a precompile for the translation `fingerprint` would make: those of the shipped list `list` and of
+/// the book in `dir` not marked made for it, nor kept out by `warm-bad.txt`. (As [`run`] plans them, but for those it
+/// then finds made by what is in them, which it knows once their shaders are translated.)
+pub(crate) fn to_make(dir: &Path, list: &Path, fingerprint: &str) -> usize {
+    let learn = known::learn_on();
+    let shipped = std::fs::read(list).ok().and_then(|bytes| known::recipes::read(&bytes).ok()).unwrap_or_default();
+    let mut keys: HashSet<String> = known::keys(dir).into_iter().collect();
+    keys.extend(
+        shipped
+            .iter()
+            .filter(|r| (learn || !r.learned) && r.matches(leonida_hle::pipeline_tags::current()))
+            .map(|r| r.key.iter().map(|b| format!("{b:02x}")).collect()),
+    );
+    let done = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+    let trusted = leonida_gpu::pipeline::precompile::blobs_kept() != Some(false);
+    let done = if trusted { marked(&done, &driver_mark(fingerprint)) } else { HashSet::new() };
+    let bad = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
+    let (bad, _) = strikes(&bad, known::bad_fp_on().then_some(fingerprint));
+    keys.iter().filter(|key| !done.contains(key.as_str()) && !bad.contains(key.as_str())).count()
+}
+
+/// Whether pipelines of another translation were made here for this driver, some of which this one may find made by what
+/// is in them ([`run`]).
+pub(crate) fn some_by_content(dir: &Path) -> bool {
+    let done = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+    !marked(&done, &driver_mark(&known::made_for(dir))).is_empty()
 }
 
 /// Leonida (this base): how a precompile that was not interrupted ends: with an error when pipelines it planned are
@@ -1047,23 +1094,23 @@ fn blob_store_on() -> bool {
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling.
 ///
-/// (Leonida, this base: what it did not keep is returned, [`unkept`].)
+/// (Leonida, this base: what it did not keep is returned, [`unkept`]; an error where the disk is full.)
 fn store_as_blobs(
     dir: &Path,
     fingerprint: &str,
     mark: &str,
     keys: &[String],
     todo: &[usize],
-) -> usize {
+) -> io::Result<usize> {
     if !blob_store_on() || todo.is_empty() {
-        return 0;
+        return Ok(0);
     }
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
     // again for it: every start would lose that time. One that was interrupted is no failure ([`failed_line`]).
     // (The file keeps the name earlier builds gave it.)
     if store_gave_up(dir, fingerprint) {
         say!("the pipeline blobs are not kept for this translation (their store failed twice)");
-        return 0;
+        return Ok(0);
     }
     say!("{} pipelines through the pipeline blobs (kept there, or passed over: kept already)", todo.len());
     let began = Instant::now();
@@ -1073,7 +1120,7 @@ fn store_as_blobs(
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
     if let Err(e) = std::fs::write(&listed, list.join(",")) {
         say!("the pipeline blobs were not kept (their list: {e}): the game makes those pipelines itself");
-        return todo.len();
+        return if leonida_gpu::disk::is_full(&e) { Err(e) } else { Ok(todo.len()) };
     }
     let (_, ended, _) = child(todo, Some(&listed), |n, _, kept| {
         if kept {
@@ -1085,7 +1132,11 @@ fn store_as_blobs(
         }
     });
     let _ = std::fs::remove_file(&listed);
+    let ended = ended.map(|why| unwritten_said(&why).unwrap_or(why));
     let well = store_ended(dir, fingerprint, mark, keys, &there, ended.as_deref());
+    if ended.as_deref() == Some(DISK_FULL) {
+        return Err(io::Error::new(io::ErrorKind::StorageFull, DISK_FULL));
+    }
     if well {
         say!(
             "{} of {} kept as pipeline blobs, in {:.0} s",
@@ -1094,7 +1145,35 @@ fn store_as_blobs(
             began.elapsed().as_secs_f64()
         );
     }
-    store_unkept(todo.len(), there.len(), well)
+    Ok(store_unkept(todo.len(), there.len(), well))
+}
+
+/// How the store's process ([`store_these`]) ends when the files of the blobs it says it kept were not written: the
+/// disk was full, or more than one in a hundred was refused ([`unwritten`]).
+const UNWRITTEN_FULL: i32 = 4;
+const UNWRITTEN: i32 = 5;
+
+/// What [`store_as_blobs`] says of the first.
+const DISK_FULL: &str = "the disk is full";
+
+/// The store's exit code for what the blobs' writer could not write, once it has written all it was given, of the `of`
+/// pipelines of the store: a blob is said kept when it is handed to the writer, before it is on the disk.
+fn unwritten(refused: Option<leonida_gpu::disk::Refused>, of: usize) -> Option<i32> {
+    let refused = refused?;
+    if refused.full {
+        return Some(UNWRITTEN_FULL);
+    }
+    (refused.files as usize * 100 > of).then_some(UNWRITTEN)
+}
+
+/// Those codes in words, from how the process ended (`why`).
+fn unwritten_said(why: &str) -> Option<String> {
+    let code = why.strip_prefix("exit code: ")?.parse().ok()?;
+    match code {
+        UNWRITTEN_FULL => Some(DISK_FULL.to_owned()),
+        UNWRITTEN => Some("their files could not be written".to_owned()),
+        _ => None,
+    }
 }
 
 /// Leonida (this base): what [`store_as_blobs`] counts as not kept after its process, of the `of` pipelines it gave
@@ -1142,7 +1221,7 @@ fn store_ended(
             );
         }
         None => say!(
-            "the pipeline blobs were not all kept ({why}: not a failure of the store): the next precompile keeps them"
+            "the pipeline blobs were not all kept ({why}, which is no failure of theirs): the next precompile keeps them"
         ),
     }
     false
@@ -1177,8 +1256,8 @@ pub(crate) fn no_blobs_to_keep(dir: &Path, fingerprint: &str) -> bool {
 /// Leonida (this base): [`failed_line`] for a store that ended with `why`; an interrupted one is told to the first
 /// start ([`note_interrupted`]), which then notes neither done nor failed.
 fn after_store(fingerprint: &str, why: &str) -> Option<String> {
-    // A store that did not start is no failure of the store, nor an interrupt.
-    if why.starts_with(NOT_STARTED) {
+    // A store that did not start, or whose disk was full, is no failure of the store, nor an interrupt.
+    if why.starts_with(NOT_STARTED) || why == DISK_FULL {
         return None;
     }
     let line = failed_line(fingerprint, why);
@@ -1252,8 +1331,8 @@ fn store_these(dir: &Path, these: &str, present: bool) -> Result<()> {
     let _ = writeln!(out, "saving").and_then(|()| out.flush());
     known::save_library();
     let _ = out.flush();
-    // Only a process that came this far ends well: one that ended otherwise is a failed store.
-    std::process::exit(0)
+    // Only a process that came this far, its blobs on the disk, ends well: one that ended otherwise is a failed store.
+    std::process::exit(unwritten(leonida_gpu::disk::refused(), these.len()).unwrap_or(0))
 }
 
 /// Leonida: the driver-blobs step's process (`leonida warm --these <list> --store --present`), started by
@@ -3487,6 +3566,27 @@ d x
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The store said its blobs kept when they were handed to the thread that writes them: with the disk full it ended
+    /// well with none of them written, the list counted as made, and the version before lost its own.
+    #[test]
+    fn a_store_whose_files_were_not_written_does_not_end_well() {
+        use leonida_gpu::disk::{Refused, is_full};
+        let refused = |files, full| Some(Refused { files, full, drive: "C:".into(), why: "no".into() });
+        assert_eq!(unwritten(None, 78_000), None);
+        assert_eq!(unwritten(refused(3, false), 78_000), None, "a few held by another program: made again by the game");
+        assert_eq!(unwritten(refused(1, true), 78_000), Some(UNWRITTEN_FULL));
+        assert_eq!(unwritten(refused(5_000, false), 78_000), Some(UNWRITTEN));
+        // As the process that waits for it reads its end.
+        let ended = |code: i32| {
+            let status = Command::new("cmd").args(["/c", &format!("exit {code}")]).status().unwrap();
+            unwritten_said(&status.to_string())
+        };
+        assert_eq!(ended(UNWRITTEN_FULL).as_deref(), Some(DISK_FULL));
+        assert!(ended(UNWRITTEN).is_some());
+        assert_eq!(ended(1), None, "a crash is still one");
+        assert!(is_full(&io::Error::new(io::ErrorKind::StorageFull, DISK_FULL)));
     }
 
     /// Leonida (this base): with no number asked, the precompile starts [`processes`] for this PC's logical

@@ -62,6 +62,8 @@ not, spaces and dashes do not matter, and no letter looks like another (no `I`, 
 - **An older Mandy, or Menyoo DX12**, cannot show it, and does not get into a session of this version. The player is told
   so in the chat, in the host's language and in English. The other way round nothing changes: with the short code,
   `CODE:password` or the address of an older host, this version joins it as before.
+- **Two versions with the invite do not play together** when what is said in a session changed between them (the number in
+  `MARK`, `crates/leonida-invite/src/wire.rs`). Who joins reads that the versions differ, and nothing is opened.
 - **It is in no log**, no report and no captured frame: `***` stands for it there, and in F1 while the game may write
   frames (`LEONIDA_CAPTURE`, a diagnostics build), where *Copy the invite* still gives it. Treat it as a key to your
   session: who has it can come in and pass it on.
@@ -82,6 +84,10 @@ Chosen before hosting, in *Create a session*:
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
   the tab while it is on and are told when it changes.
 
+**When the host never answers.** A relay says that there is a room, not that its host is still there. A guest who has not
+heard the host after 20 s is told that a game that loads may take a minute, and after 90 s the session ends with a word on
+what to ask the host. Only the time of the guest's own updates counts: a game that loads itself gives nobody up.
+
 **When the relay stops answering.** A session with a code lives on its relay. After 15 s without a word from it (of the
 game's running: a loading does not count) the game says so, over the picture and in the tab, the code is shown as not
 working and can no longer be copied; it says so too when the relay is back. Those who are connected straight to each
@@ -89,6 +95,13 @@ other go on playing, the others stop moving and go after 20 s.
 
 In a session, everybody has **Do not get hit** in *More options* (the engine's passive mode: this player neither hurts nor is hurt by the
 others, until the session ends). It does not depend on the story, and neither does the race.
+
+**The map and the pause menu** do not stop the game while somebody else is in a free roam session: the host's traffic and
+passers-by are everybody's, and the title sends nothing while it is stopped. The player is told so the first time; they can
+be hurt meanwhile. In a mission, in a scene, in a story and alone it stops as ever (`crates/leonida-coop/leonida_pause.rs`;
+`LEONIDA_ONLINE_PAUSE=1` stops it always). What stops it all the same (a loading, a hitch, another window in front) is
+spoken for by the thread that reads the packets: the player stands at the others', and a host who is joined by address goes
+on passing its guests' packets from one to the other.
 
 **The race.** The host places a point on the game's map, at least 50 m away, and starts: 3, 2, 1, then the way to the
 finish, who is where and the times at the top right, and a mark on the finish. A player within 18 m of the point has
@@ -166,6 +179,38 @@ the effects, the game of tag (who is « it » passes it on by coming within 5.5 
 The three can be turned off in a session, in *More options* (`names`, `card` and `messages` in `online.ini`, `0` for
 off). No name shows over the pause menu or the map.
 
+## Where the others are drawn
+
+A player gives their place at every frame of their game, up to 60 times a second, and each place has the time of their
+own clock. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
+very moment: with the speed it had and with how that speed was changing (`crates/leonida-mp/src/course.rs`). So a friend's
+car beside yours is where your friend has it, at any speed, and how unevenly the packets come does not show. What was
+foreseen wrong - somebody brakes, turns on the spot - fades within a tenth of a second, and never by a step the eye takes for a jump (6 cm from one frame to the next for a vehicle). Nobody is foreseen
+further than 0.26 s in a vehicle and 0.12 s on foot: with a friend that far away (about 400 ms there and back) they are
+drawn late by the rest. A player whose packets stop slows down and stands. A game that stands still (a loading, the map, a
+hitch) says so for its player, who then stands at the others' and stays in the session however long it takes.
+
+What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own
+and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
+the key, and not once the title has its player in the seat: the others see the way to the door as it is walked.
+
+The host's cars and passers-by have the host's time as well (`crates/leonida-mp/src/streets.rs`) and are brought to now in
+the same way. One the title takes away as soon as it is made (no ground loaded there, no room) is asked for again after half
+a second, a second, two, up to half a minute, and not sixteen times a second (`crates/leonida-coop/leonida_again.rs`).
+
+Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
+(`crates/leonida-mp/src/looks.rs`).
+
+`LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
+face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.
+
+## The relay in this repository
+
+`crates/leonida-mp-relay` is the relay of a room, for tests and for the game's own use on this PC or a home network. It
+must not be put on the Internet as it is: it writes down who enters, opens a room and sends its lists without first having
+the address they come from proven, so that a forged address costs others traffic. Entering, opening and listing have to ask
+for a round trip first. The game uses Menyoo's public relays.
+
 ## What it touches
 
 - **Alone, nothing.** Until you host or join, no thread runs, no socket is open and no byte of the game is changed.
@@ -192,7 +237,8 @@ off). No name shows over the pause menu or the map.
   how long a word takes there and back, the places lost, and for each other player (a number, no name) how many places a
   second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
-  own streets was asked away or is kept out of sight. After « we did not see the same thing », send the logs of both.
+  own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
+  (that should be 0). After « we did not see the same thing », send the logs of both.
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save

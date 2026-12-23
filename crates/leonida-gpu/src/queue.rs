@@ -234,7 +234,7 @@ fn watch_values() {
 
 /// Says whether a queue stands at an unmet wait for a memory value
 /// ([`STANDS_AT_VALUE`]), and starts the thread that watches for it.
-fn stands_at_value(stands: bool) {
+pub(crate) fn stands_at_value(stands: bool) {
     let mut now = lock(&STANDS_AT_VALUE.0);
     if *now == stands {
         return;
@@ -244,7 +244,7 @@ fn stands_at_value(stands: bool) {
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("leonida-value-wait".into()).spawn(watch_values) {
+            if let Err(e) = std::thread::Builder::new().name("leonida-value-wait".into()).spawn(crate::ending::waited_for(watch_values)) {
                 tracing::warn!(error = %e, "queues: no thread to watch the memory values they wait for");
             }
         });
@@ -1304,7 +1304,7 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(texture, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);

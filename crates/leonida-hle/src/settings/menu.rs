@@ -126,6 +126,8 @@ pub(super) struct Menu {
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// The file could not be written last: `values` has what it lacks.
+    unwritten: bool,
     /// Where the cursor is.
     pub(super) look: super::look::Place,
     /// Clicks and wheel turns the window took for the cards, made at the
@@ -149,16 +151,22 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
+/// A value of the menu's own file set (`None`: taken out) and the file written. The file is read first: the launcher
+/// changes values of it too, with the game open or not, and what was read at the start would take them back.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
-    let mut v = values(s);
+    let mut v = if s.menu.unwritten { Default::default() } else { super::menu_values(&s.path) };
+    if v.is_empty() {
+        v = values(s);
+    }
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
     };
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
-    if let Err(e) = save(&super::menu_path(&s.path), &text) {
+    let saved = save(&super::menu_path(&s.path), &text);
+    s.menu.unwritten = saved.is_err();
+    if let Err(e) = saved {
         println!("settings       menu: menu file not written ({e})");
     }
 }

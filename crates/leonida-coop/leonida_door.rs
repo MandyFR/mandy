@@ -286,7 +286,9 @@ fn door_lets_in(
     }
     // Asked for the invitation: whoever knocks at a host's port, and the others only from where
     // the player they speak for may be.
-    if rt.direct_banned_ips.contains(&src.ip()) {
+    // (Not for less than the question is long: whoever forged that address would have more sent there than they send.
+    // A player who is there says where they are thirty times a second, which is longer.)
+    if rt.direct_banned_ips.contains(&src.ip()) || bytes.len() < leonida_invite::ASKING {
         return false;
     }
     // (All that a guest of a direct session hears comes from its host.)
@@ -467,7 +469,7 @@ fn door_speaks(rt: &CoopRuntime, door: &Door, src: SocketAddr, packet: &MycpPack
     if rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT {
         return id == rt.host_peer_id;
     }
-    packet_speaker(packet).is_none_or(|who| who == id)
+    packet_speaker(packet) == id
 }
 
 /// Goodbye to who is in, before the sockets close.

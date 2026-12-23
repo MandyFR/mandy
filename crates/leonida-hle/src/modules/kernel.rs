@@ -555,10 +555,32 @@ fn asked_priority(threads: &mut Asked, id: u32, asked: i32, capped: i32) -> i32 
     capped
 }
 
+/// `LEONIDA_THREAD_ID_FRESH`: a thread the title creates starts with nothing
+/// known of its id ([`forget_thread`]); on by default, read once.
+pub(crate) fn fresh_thread_ids() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_THREAD_ID_FRESH");
+        tracing::info!(on, "title: a new thread starts with nothing known of its id (LEONIDA_THREAD_ID_FRESH)");
+        on
+    })
+}
+
+/// The title's thread `id` is a new one, not running yet: what is known of a
+/// thread that had the id before it is not its own. Windows gives the ids of
+/// threads that ended again: a job thread that got one of a thread that made
+/// sound kept the priority it asked for, above the threads that record the
+/// frame, which the cap is there to stop. Source: `docs/credits.md`.
+pub(crate) fn forget_thread(id: u32) {
+    let mut threads = asked_priorities();
+    threads.held.remove(&id);
+    threads.audio.remove(&id);
+}
+
 /// The calling title thread makes sound (`super::audiothreads`): the priority
 /// it asked for and did not get, if any, which it gets now with `give`. (A
-/// thread's id may have been another's: its first request, which comes
-/// before its first block, has replaced what was kept then.)
+/// thread's id may have been another's: what was known of that one went when
+/// the title made this one, [`forget_thread`].)
 pub(crate) fn audio_priority(give: bool) -> Option<i32> {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
     // SAFETY: no arguments.
@@ -1101,6 +1123,59 @@ mod tests {
         }
         assert!(!super::overridden_name("ReleaseSemaphore"));
         assert!(!super::overridden_name(""));
+    }
+
+    /// An id that made sound, given to a new thread by the title's own
+    /// `CreateThread`: the new thread is held at normal like any other. (The
+    /// id of a thread that waits to be let go is known before it runs.)
+    #[cfg(windows)]
+    #[test]
+    fn a_new_thread_does_not_keep_what_its_id_was_given() {
+        use super::{asked_priorities, asked_priority};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, ResumeThread, WaitForSingleObject};
+        extern "system" fn ask(out: *mut std::ffi::c_void) -> u32 {
+            // SAFETY: no arguments; the place the test passes, alive until this thread has ended.
+            unsafe { out.cast::<i32>().write(asked_priority(&mut asked_priorities(), GetCurrentThreadId(), 2, 0)) };
+            0
+        }
+        const CREATE_SUSPENDED: u32 = 4;
+        // Threads are made one after the other until one gets an id again; every one of them has made sound.
+        let (mut again, mut ids) = (0, std::collections::HashSet::new());
+        for round in 0..4000 {
+            let (mut given, mut id) = (-9i32, 0u32);
+            let flags = if round % 2 == 0 { CREATE_SUSPENDED } else { 0 };
+            let thread = super::super::placement::CreateThread(
+                std::ptr::null(),
+                0,
+                ask as *const std::ffi::c_void,
+                (&raw mut given).cast(),
+                flags,
+                &mut id,
+            );
+            assert!(!thread.is_null() && id != 0, "the title is told the id");
+            // SAFETY: the handle just made.
+            unsafe {
+                if flags != 0 {
+                    assert_eq!(ResumeThread(thread), 1, "still waiting to be let go, as asked");
+                }
+                WaitForSingleObject(thread, u32::MAX);
+                CloseHandle(thread);
+            }
+            assert_eq!(given, 0, "held at normal: nothing of the thread that had the id before");
+            again += usize::from(!ids.insert(id));
+            asked_priorities().audio.insert(id);
+            if again == 20 {
+                break;
+            }
+        }
+        let mut threads = asked_priorities();
+        ids.iter().for_each(|id| {
+            threads.audio.remove(id);
+            threads.held.remove(id);
+        });
+        drop(threads);
+        assert!(again > 0, "no id was given twice: nothing was tested");
     }
 
     #[test]

@@ -25,12 +25,15 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod answers;
 mod arc;
 /// `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0 where the title's frame begins, on AMD cards.
 mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;
+#[cfg(test)]
+mod benchtool;
 mod byteviews;
 mod pix;
 mod made;
@@ -108,8 +111,10 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+pub mod disk;
 pub mod ending;
 mod deferrec;
+mod demoted;
 mod depth16;
 #[cfg(any(test, pgo_gen))]
 mod pgo_gate;
@@ -144,6 +149,8 @@ mod loopreport;
 mod meshreport;
 mod meshrest;
 pub(crate) mod fg_notice;
+pub mod refusal;
+mod rt_notice;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
 mod fgcap;
 /// The waits of the thread that shows leonida's own generated pictures.
@@ -157,6 +164,7 @@ pub mod overlay;
 mod output_mode;
 pub mod pipeline;
 mod primitive;
+mod published;
 pub mod query;
 pub mod queue;
 mod queues;
@@ -165,6 +173,7 @@ pub mod reflex;
 mod reflex_cpu;
 pub mod regions;
 mod residency;
+mod roomfirst;
 pub mod resource;
 mod cache_generations;
 pub mod root;

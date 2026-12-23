@@ -1331,13 +1331,13 @@ fn host_barrier(
             let _ = crate::resource::twin_resource(r);
             return Some(LegacyBarrierHost::Twin(
                 twin.colour.texture.as_raw().cast_const().cast(),
-                twin,
+                twin.clone(),
             ));
         }
         if copy.rest().is_some() {
             Some(LegacyBarrierHost::Owned(
                 copy.texture.as_raw().cast_const().cast(),
-                copy,
+                copy.clone(),
             ))
         } else {
             Some(LegacyBarrierHost::Null)
@@ -1424,7 +1424,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
-        list.uses(resource, &copy, state);
+        list.uses(resource, copy, state);
     }
 }
 

@@ -75,9 +75,10 @@ source and let each player supply their own copy.
 - **Windows 10 or 11, 64-bit.** The launcher installs Microsoft's Direct3D 12 Agility SDK runtime beside
   `leonida.exe` by itself.
 - **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
-  shaders. A card with no DXR at all stops at start with exit code 78; a DXR 1.0 card (GTX 16 series) is not
-  supported either ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and
-  tested on **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
+  shaders. A card or a driver without them stops at start with exit code 78 and a line that says which one is
+  missing; a DXR 1.0 card (GTX 16 series) is not supported either
+  ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and tested on
+  **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
 - **Video memory** decides the console profile the launcher recommends (`launcher/src-tauri/src/pcsetup.rs`):
 
   | Video memory | Recommended |
@@ -92,7 +93,8 @@ source and let each player supply their own copy.
 
 - **16 GB of RAM or more, and a Windows page file.** The game commits far more memory than most PCs have; with the
   page file turned off it crashes. The PC Setup page checks both.
-- **Disk space** for the shader cache and the compiled pipelines, which the first start writes.
+- **Disk space** for the shader cache and the compiled pipelines, which the first start writes: about 5 GB on the
+  drive of the shader cache. With less, the game says how much is missing and starts without them, with stutters.
 
 ### Installing with the Mandy launcher
 
@@ -184,7 +186,7 @@ Five pages, in the order of the top bar:
   and for the touchpad click (which is View too). Menu first, then View: the game gets Menu at once, as before, and
   may open its pause menu behind F1.
 - **F3**: under the game's own bars, the frame rate, then the panel (what holds the frame rate, frame times, memory,
-  the upscaler and frame generation in use), then nothing.
+  the upscaler and frame generation in use), then nothing. The next start shows what it was left at.
 - **F4** (or on a pad LB + RB held, then Menu held about 0.4 s; L1 + R1, then Options held on a PlayStation pad):
   the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)). A short press of Menu stays the
   game's pause. It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher

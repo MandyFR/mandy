@@ -53,8 +53,8 @@ pub(crate) enum Priority {
     /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
     /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
     Elevated,
-    /// System-memory upload, read-back, and shared staging allocations, and
-    /// heaps of a past alias pool (`D3D12_RESIDENCY_PRIORITY_LOW`).
+    /// System-memory upload, read-back, and shared staging allocations
+    /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
     Low,
 }
 

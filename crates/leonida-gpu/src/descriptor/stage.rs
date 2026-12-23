@@ -775,6 +775,39 @@ pub(crate) fn memory_changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>
     Some(changes)
 }
 
+/// The changes told, as a thread's kept answers go by them
+/// (`crate::answers`).
+pub(crate) struct Told;
+
+/// The changes a thread goes through at once at most: past it, letting go
+/// all it kept costs less.
+const TOLD_MOST: u64 = 2048;
+
+impl crate::answers::Changes for Told {
+    #[inline]
+    fn memory(&self) -> u64 {
+        memory_seq()
+    }
+    fn seq(&self) -> u64 {
+        seq()
+    }
+    fn each(&self, after: u64, upto: u64, mut f: impl FnMut(u64, u64)) -> bool {
+        // (A change of a mip handle is of no memory.)
+        let mut memory = |start, end| {
+            if !crate::mips::is_handle(start) {
+                f(start, end);
+            }
+        };
+        if upto.saturating_sub(after) > TOLD_MOST {
+            return false;
+        }
+        if super::desc_fast::env_enabled() {
+            return RING.each(after, upto, memory);
+        }
+        changes_in(after, upto).map(|changes| changes.into_iter().for_each(|(start, end)| memory(start, end))).is_some()
+    }
+}
+
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
@@ -2549,6 +2582,25 @@ pub(crate) fn sweep() {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(slots);
         }
     });
+}
+
+/// [`sweep`]'s look at the whole tables now, and what it finds given back here,
+/// not on another thread: at the title's frame reset, with the card idle, before
+/// the next size's surfaces are made (`crate::roomfirst`). How many views; those a
+/// live list may still name wait for it as ever.
+pub(crate) fn sweep_now() -> usize {
+    if !crate::perf_flags::resize_let_go() {
+        return 0;
+    }
+    let now = crate::frame::current() + 1;
+    let mut retired: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+        sweep_table_incremental(table, ranged, let_go, &AtomicUsize::new(0), 1, now, &mut retired);
+    }
+    let views = retired.len();
+    let ready = ORDER.lock().unwrap_or_else(|e| e.into_inner()).retire_batch(retired);
+    drop(ready);
+    views
 }
 
 /// Threads that make views of per-frame memory no more: their sets end.

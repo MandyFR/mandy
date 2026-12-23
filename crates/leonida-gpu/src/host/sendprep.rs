@@ -65,6 +65,94 @@ fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -
     max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
 }
 
+/// Why [`idle`] did not run its work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Busy {
+    /// The card was not idle in time.
+    Late,
+    /// Submissions were started past the count the caller knew of.
+    Moved,
+}
+
+/// Runs `work` with the device while the card is idle and nothing can be sent
+/// to it: `started` submissions have started and all have landed, the graphics,
+/// compute and copy queues have come to the end of what they were given (a
+/// fence of its own behind each, so a present counts too), and the gate is held
+/// under which [`super::retire`] destroys an object at once: a submission waits
+/// for it at its entry. No lock is held while anything is waited for, and
+/// nothing is waited for past `longest`, so a caller may hold a lock of a
+/// title object's: at worst the work is not done. `work` is short and submits
+/// nothing.
+pub(crate) fn idle<T>(
+    longest: std::time::Duration,
+    started: u64,
+    work: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> T,
+) -> Result<T, Busy> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    const STEP: std::time::Duration = std::time::Duration::from_millis(1);
+    let host = super::host_if_initialized().ok_or(Busy::Late)?;
+    let began = Instant::now();
+    loop {
+        let (now, landed) = super::submissions();
+        if now != started {
+            return Err(Busy::Moved);
+        }
+        if landed >= now {
+            break;
+        }
+        if began.elapsed() >= longest {
+            return Err(Busy::Late);
+        }
+        std::thread::sleep(STEP);
+    }
+    // What the layer sent beside the submissions: presents, copies.
+    // SAFETY: plain fence creations.
+    let fence = || unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.map_err(|_| Busy::Late);
+    let ends = [fence()?, fence()?, fence()?];
+    let [graphics, compute, copies] = &ends;
+    // SAFETY: live queues and fences of one device; the graphics queue under its
+    // own lock (`Host::with_queue`), under which no other of ours is taken.
+    let sent = unsafe {
+        host.with_queue(crate::queues::GRAPHICS, |q| q.Signal(graphics, 1))
+            .and_then(|()| host.with_queue(crate::queues::COMPUTE, |q| q.Signal(compute, 1)))
+            .and_then(|()| host.copy_queue.Signal(copies, 1))
+    };
+    // SAFETY: plain queries of live fences.
+    while sent.is_err() || ends.iter().any(|end| unsafe { end.GetCompletedValue() } == 0) {
+        if sent.is_err() || began.elapsed() >= longest {
+            // (A queue may still signal them.)
+            std::mem::forget(ends);
+            return Err(Busy::Late);
+        }
+        std::thread::sleep(STEP);
+    }
+    let gate = loop {
+        if let Some(gate) = super::try_enter_idle_retire_gate() {
+            break gate;
+        }
+        if super::submissions().0 != started {
+            return Err(Busy::Moved);
+        }
+        if began.elapsed() >= longest {
+            return Err(Busy::Late);
+        }
+        std::thread::sleep(STEP);
+    };
+    // (Under the gate it cannot move any more.)
+    if super::submissions().0 != started {
+        return Err(Busy::Moved);
+    }
+    let done = work(&host.device);
+    drop(gate);
+    Ok(done)
+}
+
+/// `f` with the graphics queue, for a test's own work behind what the layer sent.
+#[cfg(test)]
+pub(crate) fn test_graphics<R>(f: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> R) -> R {
+    super::host().expect("a D3D12 device").with_queue(crate::queues::GRAPHICS, f)
+}
+
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 

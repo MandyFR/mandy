@@ -14,7 +14,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Leonida\bin\leonida.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default (automatic; a budget far below it can trigger the `+0x2279daa` crash). |
-| **`78`** | `0x4E` | leonida's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LEONIDA_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
+| **`78`** | `0x4E` | leonida's own stop: the graphics card, or its driver, cannot run the game. The `Error:` line of `play.log` says what is missing (no DirectX 12 device, D3D12 enhanced barriers, mesh shaders or barycentrics of shader model 6.6, DirectX ray tracing) and names the cards of the PC with their drivers | Update the graphics driver: an old one hides what a card can do. A card older than NVIDIA RTX 20, AMD RX 6000 or Intel Arc is not supported (see the GTX 10-Series entry in section 4). For ray tracing alone, `LEONIDA_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Leonida\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -77,7 +77,25 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** close other programs, or set the page file as in section C (**System managed size**, or at least 2× your physical RAM). Task Manager → **Performance** → **Memory** → **Committed** shows what is in use and the limit.
 - **Switch:** `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`); `0` turns the warning off.
 
-### G. Sound that crackles only in the game
+### G. On-screen warning: "The shaders could not be prepared" or "Drive ... is full"
+- **What it means:** the shaders the game needs are made before it starts, about 5 GB on the drive of the shader cache. That drive has not the room, so nothing was made, or not all: the game makes what it lacks while you play, and stutters at every start.
+- **Fix:** free the gigabytes the box names on that drive and restart the game: the shaders are then made before it, from where they were left. In the launcher the shader cache can also be put on another drive.
+- **With "after two tries":** the graphics driver could not make them. They are tried again after a driver update, or once the shader cache is cleared in the launcher.
+
+### H. On-screen warning: "The graphics card has stopped answering"
+- **What it means:** no picture has begun for ten seconds and the graphics card has not finished its work: the last picture stays on the screen, often with the sound going on. It can come back, and the box goes then. If not, the game closes by itself after 30 seconds without a picture (`+0x23cf683` in section 3).
+- **Fix:** restart the game, update the graphics driver, and take off any overclock of the card. If it happens again, send the report: `play.log` says where the card stands (`card wait:`).
+- **Switch:** `LEONIDA_CARD_NOTICE=0` never shows it.
+
+### I. On-screen warning: "Your saves cannot be written" or "The shaders cannot be kept"
+- **What it means:** the folder named on the second line takes no file. Without the saves' folder, what you play is lost when the game closes; without the shaders', the game stutters at every start.
+- **Fix:** allow `leonida.exe` in your antivirus (in Windows Security, *Ransomware protection* blocks programs from the Documents folder), take the *Read-only* mark off the folder, or free some room on its drive.
+
+### J. "The game in this folder is version ..., and only version 1.0.2.1 works"
+- **What it means:** the game's executable is not the one of version 1.0.2.1 of the Xbox Series package, the only one leonida knows. Nothing was prepared. With *"it was changed, or it was not copied whole"* the package is the right one and `game_scarlett_master.exe` is not.
+- **Fix:** choose the folder of a copy of 1.0.2.1, or put the original executable back.
+
+### K. Sound that crackles only in the game
 Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
 of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
 playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start what kind of device Windows gave

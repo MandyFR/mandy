@@ -129,6 +129,7 @@ pub fn leonida_tick() {
         note_a_world_loaded(base, &rvas);
         ensure_update_entity_now_hook(base, &rvas);
         step_updates_left_out(tick);
+        step_stops(base, &rvas, tick);
         now_in("online: this player");
         step_coop_main_tick(base, &rvas, tick);
         now_in("online: a character to make");

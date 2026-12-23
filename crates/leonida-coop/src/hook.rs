@@ -31740,7 +31740,7 @@ fn despawn_any_entities(
 }
 
 /// `v4.1.5` World-sync 4-slot Hermite jitter buffers keyed by `(is_veh, net_id)` (`#1611` P0-1).
-static COOP_WS_JITTER_SLOTS: Mutex<Vec<(bool, u32, crate::coop::WorldSyncJitterSlot)>> =
+static COOP_WS_JITTER_SLOTS: Mutex<Vec<(bool, u32, crate::coop::StreetWay)>> =
     Mutex::new(Vec::new());
 
 /// `v4.1.5` Ambient/cop driver proxy peds seated inside Host-synced moving traffic vehicles:
@@ -39736,7 +39736,13 @@ fn drive_coop_peer_ped_locomotion(
             let rad = target_heading.to_radians();
             [-rad.sin(), rad.cos()]
         };
-        let lead_dist = if aim_while_moving {
+        // Leonida: how it keeps up (`leonida_walk.rs`).
+        let closer = !aim_while_moving && walks_closer();
+        let low = crouched || prone;
+        let behind_m = (target_pos[0] - cur_pos[0]) * vel_dir[0] + (target_pos[1] - cur_pos[1]) * vel_dir[1];
+        let lead_dist = if closer {
+            sent_ahead_m(horiz_speed, low)
+        } else if aim_while_moving {
             (horiz_speed * 0.35).clamp(0.5, 1.2)
         } else if sprinting {
             (horiz_speed * 0.85).clamp(2.2, 5.0)
@@ -39748,7 +39754,11 @@ fn drive_coop_peer_ped_locomotion(
             target_pos[1] + vel_dir[1] * lead_dist,
             target_pos[2],
         ];
-        let eff_blend = compute_coop_foot_catchup_blend(desired_blend, dist, aim_while_moving);
+        let eff_blend = if closer {
+            pace_to_keep_up(desired_blend, behind_m, low)
+        } else {
+            compute_coop_foot_catchup_blend(desired_blend, dist, aim_while_moving)
+        };
         let eff_tier = if aim_while_moving {
             blend_tier | if (action_flags & crate::coop::ACT_FIRE) != 0 { 0xC0 } else { 0x80 }
         } else {
@@ -39768,7 +39778,18 @@ fn drive_coop_peer_ped_locomotion(
                 let near_goal = ped_to_goal_d2 < 1.4 * 1.4 && elapsed_ms >= 180;
                 let periodic_refresh = elapsed_ms >= if aim_while_moving { 160 } else { 450 };
                 let cross_track = horiz_dist > 1.05 && elapsed_ms >= 180;
-                if !entry.was_moving || gait_changed || sharp_turn || near_goal || periodic_refresh || cross_track {
+                let again = if closer {
+                    is_sent_again(SentOn {
+                        since_ms: elapsed_ms,
+                        turned: dir_dot,
+                        left_m: ped_to_goal_d2.sqrt(),
+                        behind_m,
+                        gait: entry.last_blend_tier != eff_tier,
+                    })
+                } else {
+                    gait_changed || sharp_turn || near_goal || periodic_refresh || cross_track
+                };
+                if !entry.was_moving || again {
                     tier_changed = entry.last_blend_tier != eff_tier;
                     entry.goal_pos = lead_pos;
                     entry.last_dispatch = now_inst;
@@ -39853,7 +39874,8 @@ fn drive_coop_peer_ped_locomotion(
         }
         // Only update desired move blend when `fn_task_go_straight_to_coord_real` didn't already set it
         // on this tick (eliminates redundant move-blend stomps & sprint A-pose hiccups!).
-        if ((should_issue && !used_real_go) || (!should_issue && tier_changed))
+        // Leonida: at every update but that one, the pace is what it takes to keep up.
+        if ((should_issue && !used_real_go) || (!should_issue && (tier_changed || closer)))
             && rvas.fn_set_ped_desired_move_blend != 0
         {
             let set_blend: extern "system" fn(u64, f32) =
@@ -42447,6 +42469,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     log_shots(now_mono_ms);
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
+    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), weapon_hash, weapon_said); // Leonida.
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
@@ -43196,7 +43219,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     ensure_warped_vehicle_ready(base, rvas, veh_ptr);
                     ensure_coop_vehicle_visible_and_lod0_ex(base, rvas, veh_ptr, false, true);
-                    crate::meter::made(true, slot.net_id);
+                    host_thing_made(true, slot.net_id);
                     slot.ent_ptr = veh_ptr;
                     slot.spawned_at_tick = tick;
                     slot.applied_dmg = crate::coop::VehDamageSnapshot::default();
@@ -45280,6 +45303,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
         }
 
+        // Leonida: and the one they carry and do not hold.
+        if !cutscene_paused && !peer.is_dead && peer.weapon_hash == applied_wep {
+            carries_on_their_back(base, rvas, peer.peer_id, p_ptr, applied_wep);
+        }
+
         // Snapshot freshly spawned/equipped peer state for post-loop gunshot dispatch (`P1-3`).
         peer_live_info.push((peer.peer_id, p_ptr, v_ptr, v_model, applied_wep, peer.is_passive));
 
@@ -46396,6 +46424,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // High-fidelity steering, throttle (incl. reverse!), brake, handbrake, lights, siren, horn, doors, roof & burst tires!
                 let merged_veh_flags =
                     crate::coop::pack_veh_flags_with_door_mask(peer.veh_flags, peer.door_mask);
+                show_lamps(base, rvas, peer.peer_id, v_ptr); // Leonida.
                 apply_remote_veh_controls_and_flags(
                     base,
                     rvas,
@@ -46516,7 +46545,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if let Ok(mut m) = COOP_PEER_LAST_SEAT.try_lock() {
                 m.retain(|(id, _, _, _)| *id != peer.peer_id);
             }
-            forget_getting_in(peer.peer_id);
+            if forget_getting_in(peer.peer_id) {
+                turns_back(base, rvas, p_ptr);
+            }
             // Leonida: nor on its way out any more once it is out: the next time from the same vehicle was over at once.
             let rides = read_ped_vehicle_ptr(base, rvas, p_ptr);
             if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
@@ -47877,6 +47908,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // streaming Story companions/deuteragonists (zero permanent `ent_ptr = 0` drops!).
     let now_ws = Instant::now();
     let now_ws_ms32 = hook_monotonic_ms() as u32;
+    let streets_age_ms = crate::coop::streets_age_ms(); // Leonida.
     let max_ws_slots = (max_ws_vehs + max_ws_peds).max(16);
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
@@ -47888,10 +47920,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             for e in &ents {
                 if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock() {
                     if let Some(je) = jslots.iter_mut().find(|x| x.0 == e.is_veh && x.1 == e.net_id) {
-                        je.2.push(now_ws_ms32, e.pos, e.vel, e.heading_deg);
+                        je.2.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
                     } else if jslots.len() < max_ws_slots.saturating_mul(2).max(64) {
-                        let mut js = crate::coop::WorldSyncJitterSlot::new();
-                        js.push(now_ws_ms32, e.pos, e.vel, e.heading_deg);
+                        let mut js = crate::coop::StreetWay::new();
+                        js.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
                         jslots.push((e.is_veh, e.net_id, js));
                     }
                 }
@@ -48318,6 +48350,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             })
             .unwrap_or_default();
         if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
+            let comes_and_goes = come_and_go();
             let mut unspawned_order: Vec<(usize, u8, f32)> = ws
                 .iter()
                 .enumerate()
@@ -48326,6 +48359,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         && s.model_hash != 0
                         // Leonida: not one the host has stopped naming: it would go again before it is well there.
                         && now_ws.saturating_duration_since(s.last_rx_instant) <= WORD_IS_FRESH
+                        // Leonida: nor one that went at once the last time (`leonida_again.rs`).
+                        && !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms())
                         && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
                         && (s.is_veh || !s.pending_dead || s.is_mission)
                         && (s.last_spawn_try_tick == 0
@@ -48337,6 +48372,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     (i, prio, d)
                 })
                 .collect();
+            drop(comes_and_goes);
             unspawned_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
             let mut ped_spawns = 0usize;
             let mut veh_reqs = 0usize;
@@ -48366,7 +48402,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         match for_the_hosts_car(base, rvas, its, (pos, last_veh), &others) {
                             ForIt::This(veh) => {
                                 becomes_traffic(base, rvas, slot, veh, tick);
-                                crate::meter::made(true, slot.net_id);
+                                host_thing_made(true, slot.net_id);
                                 continue;
                             }
                             ForIt::NotYet => continue,
@@ -48410,7 +48446,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         slot.outfit_hash,
                     );
                     if ent_ptr > 0x10000 {
-                        crate::meter::made(false, slot.net_id);
+                        host_thing_made(false, slot.net_id);
                         slot.ent_ptr = ent_ptr;
                         slot.spawned_at_tick = tick;
                         slot.last_hp = read_ped_health(base, rvas, ent_ptr)
@@ -48641,7 +48677,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         }
                     }
                     let old_ptr = slot.ent_ptr;
-                    crate::meter::went(true, slot.net_id, crate::meter::Why::Taken);
+                    host_thing_went(true, slot.net_id, crate::meter::Why::Player);
                     if old_ptr == last_local_ptr && local_veh == 0 {
                         note_left(rvas, old_ptr, slot.net_id);
                     } else if old_ptr != local_veh {
@@ -48674,7 +48710,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if !slot.is_veh
                     && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, slot.ent_ptr)
                 {
-                    crate::meter::went(false, slot.net_id, crate::meter::Why::Taken);
+                    host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
                     slot.ent_ptr = 0;
                     continue;
                 }
@@ -48722,14 +48758,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         continue;
                     }
                 }
-                // `v4.1.5` (`#1611` P0-1): 4-slot Hermite `WorldSyncJitterSlot` smoothing eliminates 10 Hz
-                // step jitter on moving NPC cars & pedestrians, falling back cleanly to dead-reckoning!
+                // Leonida: where it is now, like the players beside it (`leonida_course.rs`).
                 let elapsed_s = now_ws.saturating_duration_since(slot.last_rx_instant).as_secs_f32();
                 let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().and_then(|mut jslots| {
                     jslots
                         .iter_mut()
                         .find(|x| x.0 == slot.is_veh && x.1 == slot.net_id)
-                        .and_then(|x| x.2.sample_monotonic(now_ws_ms32, 110))
+                        .and_then(|x| x.2.look(now_ws_ms32))
                 });
                 let (pred_pos, pred_hdg, pred_vel) = if let Some(ev) = jitter_sample {
                     (ev.pos, ev.yaw_deg, ev.vel)
@@ -48775,7 +48810,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             &peer_exclusions,
                         );
                         purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
-                        crate::meter::went(true, slot.net_id, crate::meter::Why::Taken);
+                        host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
                         slot.ent_ptr = 0;
                         continue;
                     }
@@ -49053,19 +49088,28 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 || (d_sq <= 4.5 * 4.5 && yaw_err_deg <= 25.0 && ticks_since_snap < 12));
                         if smooth_vel_ok {
                             let gain = 3.0f32;
-                            set_entity_velocity_native(
-                                base,
-                                rvas,
-                                slot.ent_ptr,
-                                [
-                                    (pred_vel[0] + (pred_pos[0] - cp[0]) * gain)
-                                        .clamp(-120.0, 120.0),
-                                    (pred_vel[1] + (pred_pos[1] - cp[1]) * gain)
-                                        .clamp(-120.0, 120.0),
-                                    (pred_vel[2] + (pred_pos[2] - cp[2]) * gain)
-                                        .clamp(-40.0, 40.0),
-                                ],
-                            );
+                            let goes = [
+                                (pred_vel[0] + (pred_pos[0] - cp[0]) * gain).clamp(-120.0, 120.0),
+                                (pred_vel[1] + (pred_pos[1] - cp[1]) * gain).clamp(-120.0, 120.0),
+                                (pred_vel[2] + (pred_pos[2] - cp[2]) * gain).clamp(-40.0, 40.0),
+                            ];
+                            // Leonida: and it turns as it goes: it slid sideways through a bend until it was 12
+                            // degrees off, and was then put right at once.
+                            let turned = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas).map(|(r, f, u, _)| {
+                                let (is, ..) = extract_yaw_pitch_roll_from_basis(r, f, u);
+                                menyoo_mp_proto::shortest_angle_delta_deg(is, pred_hdg)
+                            });
+                            let spins = turned
+                                .filter(|off| off.abs() > 0.3)
+                                .zip(read_entity_ang_vel_native(base, rvas, slot.ent_ptr))
+                                .is_some_and(|(off, spin)| {
+                                    let turn = (off.to_radians() * 5.0).clamp(-2.5, 2.5);
+                                    let spin = [spin[0], spin[1], turn];
+                                    set_entity_vel_and_ang_vel_native(base, rvas, slot.ent_ptr, goes, spin)
+                                });
+                            if !spins {
+                                set_entity_velocity_native(base, rvas, slot.ent_ptr, goes);
+                            }
                             continue;
                         }
                     }
@@ -49648,23 +49692,8 @@ mod place_hook_tests {
         rva: u64,
         key: &PrologueKey<N>,
     ) -> Result<(), String> {
-        let rva = usize::try_from(rva).map_err(|e| e.to_string())?;
-        if rva == 0 {
-            return Err("no address".into());
-        }
-        let u32_at = |at: usize| -> Option<usize> {
-            Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize)
-        };
-        let pe = u32_at(0x3C).ok_or("no PE header")?;
-        let sections = u32_at(pe + 4).ok_or("no PE header")? >> 16;
-        let table = pe + 24 + (u32_at(pe + 20).ok_or("no PE header")? & 0xFFFF);
-        let at = (0..sections)
-            .find_map(|i| {
-                let s = table + i * 40;
-                let (va, size, raw) = (u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-                (va..va + size).contains(&rva).then(|| rva - va + raw)
-            })
-            .ok_or("outside the file")?;
+        let at = place_in_file(file, rva)?;
+        let rva = rva as usize;
         let code: &[u8; N] = file
             .get(at..at + N)
             .and_then(|b| b.try_into().ok())
@@ -49678,6 +49707,32 @@ mod place_hook_tests {
             return Err("a branch of the function comes back into them".into());
         }
         Ok(())
+    }
+
+    /// The `N` bytes of the title in `file` that are at `rva` once it is loaded.
+    pub(super) fn bytes_in_file<const N: usize>(file: &[u8], rva: u64) -> Option<[u8; N]> {
+        let at = place_in_file(file, rva).ok()?;
+        file.get(at..at + N)?.try_into().ok()
+    }
+
+    fn place_in_file(file: &[u8], rva: u64) -> Result<usize, String> {
+        let rva = usize::try_from(rva).map_err(|e| e.to_string())?;
+        if rva == 0 {
+            return Err("no address".into());
+        }
+        let u32_at = |at: usize| -> Option<usize> {
+            Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize)
+        };
+        let pe = u32_at(0x3C).ok_or("no PE header")?;
+        let sections = u32_at(pe + 4).ok_or("no PE header")? >> 16;
+        let table = pe + 24 + (u32_at(pe + 20).ok_or("no PE header")? & 0xFFFF);
+        (0..sections)
+            .find_map(|i| {
+                let s = table + i * 40;
+                let (va, size, raw) = (u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+                (va..va + size).contains(&rva).then(|| rva - va + raw)
+            })
+            .ok_or_else(|| "outside the file".to_owned())
     }
 }
 
@@ -57577,6 +57632,10 @@ include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
+include!("../leonida_walk.rs");
+include!("../leonida_pause.rs");
+include!("../leonida_again.rs");
+include!("../leonida_lamps.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 #[cfg(test)]

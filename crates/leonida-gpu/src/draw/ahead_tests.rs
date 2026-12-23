@@ -44,6 +44,9 @@ struct World {
     /// The asks made ahead.
     asks: Option<(Asked, Vec<Arc<u32>>)>,
     broken: Broken,
+    /// A slot the pass makes is named for the next one by that
+    /// (`LEONIDA_VIEW_PASS_ONCE=0`).
+    twice: bool,
 }
 
 const SLOTS: u32 = 48;
@@ -51,7 +54,7 @@ const BUFFERS: u32 = 8;
 const SIZE: u64 = 0x1000;
 
 impl World {
-    fn new(broken: Broken) -> Self {
+    fn new(broken: Broken, twice: bool) -> Self {
         let mut picks = Picks::default();
         picks.early.watched = Some(Default::default());
         Self {
@@ -65,6 +68,7 @@ impl World {
             picks,
             asks: None,
             broken,
+            twice,
         }
     }
 
@@ -94,12 +98,14 @@ impl World {
     }
 
     /// As `draw::look_at`: a slot whose record changed is made, which names
-    /// it once more.
-    fn look(&mut self, slot: u32) -> Option<Picked<u32>> {
+    /// it once more, but where the pass makes it (`By::Pass`).
+    fn look(&mut self, slot: u32, in_pass: bool) -> Option<Picked<u32>> {
         let record = self.records[slot as usize];
         if self.made[slot as usize] != record {
             self.made[slot as usize] = record;
-            self.written.insert(slot);
+            if !in_pass || self.twice {
+                self.written.insert(slot);
+            }
         }
         let (buffer, from, to, entry) = record?;
         let id = buffer * 1000 + self.age[buffer as usize];
@@ -129,7 +135,7 @@ impl World {
                 }
                 return;
             }
-            let now = self.look(slot);
+            let now = self.look(slot, false);
             self.picks.update_with(slot, now, true);
         }
         if self.asks.is_none() {
@@ -163,7 +169,7 @@ impl World {
         (self.picks.seq, self.picks.ended) = (seq, ended);
         self.picks.passes += 1;
         for &slot in &slots {
-            let now = self.look(slot);
+            let now = self.look(slot, true);
             self.picks.update_with(slot, now, true);
         }
         let asked = match self.asks.take() {
@@ -243,9 +249,10 @@ impl Random {
 
 /// Frames of a title's writes, releases and replaced copies, the same for
 /// the pass without looks ahead and for the one with: the first fault found.
-fn run(seed: u64, silent: bool, broken: Broken) -> Result<(), String> {
+/// `twice`: the pass names the slots it makes for the next one.
+fn run(seed: u64, silent: bool, broken: Broken, twice: bool) -> Result<(), String> {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let (mut old, mut new) = (World::new(Broken::No), World::new(broken));
+    let (mut old, mut new) = (World::new(Broken::No, twice), World::new(broken, twice));
     for frame in 0..40 {
         for _ in 0..random.below(14) {
             let op = random.op(silent);
@@ -283,8 +290,38 @@ fn run(seed: u64, silent: bool, broken: Broken) -> Result<(), String> {
 #[test]
 fn with_looks_ahead_at_any_moment_the_pass_asks_for_the_same() {
     for seed in 1..=600 {
-        run(seed, false, Broken::No).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for twice in [false, true] {
+            run(seed, false, Broken::No, twice).unwrap_or_else(|e| panic!("seed {seed}, {twice}: {e}"));
+        }
     }
+}
+
+/// A pass that does not name the slots it makes finds the same as one that
+/// does, and looks at fewer slots for it.
+#[test]
+fn a_slot_the_pass_makes_need_not_be_looked_at_again() {
+    let (mut looked, mut twice_looked) = (0, 0);
+    for seed in 1..=600u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let (mut once, mut twice) = (World::new(Broken::No, false), World::new(Broken::No, true));
+        for frame in 0..40 {
+            for _ in 0..random.below(14) {
+                let op = random.op(false);
+                if !matches!(op, Op::Ahead(_)) {
+                    once.do_it(&op);
+                    twice.do_it(&op);
+                }
+            }
+            let ((slots, asked), (all, as_before)) = (once.pass(), twice.pass());
+            assert_eq!(asked, as_before, "seed {seed}, frame {frame}");
+            assert_eq!(asked, once.all_asked(), "seed {seed}, frame {frame}");
+            for slot in 0..SLOTS {
+                assert_eq!(once.has(slot), once.truth(slot), "seed {seed}, frame {frame}: slot {slot}");
+            }
+            (looked, twice_looked) = (looked + slots.len(), twice_looked + all.len());
+        }
+    }
+    assert!(looked * 10 < twice_looked * 9, "{looked} slots looked at, {twice_looked} as before");
 }
 
 /// Where a copy changes with no event, the pass finds it at a slot it looks
@@ -293,15 +330,21 @@ fn with_looks_ahead_at_any_moment_the_pass_asks_for_the_same() {
 #[test]
 fn what_no_event_tells_of_is_found_no_later_with_looks_ahead() {
     for seed in 1..=600 {
-        run(seed, true, Broken::No).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for twice in [false, true] {
+            run(seed, true, Broken::No, twice).unwrap_or_else(|e| panic!("seed {seed}, {twice}: {e}"));
+        }
     }
 }
 
 #[test]
 fn every_way_to_break_the_order_is_caught() {
     for broken in [Broken::Since, Broken::Again, Broken::Moved, Broken::Late, Broken::Stopped] {
-        let caught = (1..=600).any(|seed| run(seed, true, broken).is_err());
-        assert!(caught, "{broken:?} went unseen");
+        // (The slots of the pass before are looked at again only as a pass
+        // that names the slots it makes would have.)
+        for twice in if broken == Broken::Again { vec![true] } else { vec![false, true] } {
+            let caught = (1..=600).any(|seed| run(seed, true, broken, twice).is_err());
+            assert!(caught, "{broken:?} went unseen ({twice})");
+        }
     }
 }
 
@@ -477,6 +520,9 @@ fn the_real_pass_on_one_thread_and_on_four_asks_the_same() {
                 let must: BTreeSet<(usize, usize)> = must.values().map(|&(from, to)| (from as usize, (to - from) as usize)).collect();
                 let has: BTreeSet<(usize, usize)> = list.asked().0.iter().map(|&(_, at, len)| (at, len)).collect();
                 assert_eq!(has, must, "{written} slots written, {ways:?}");
+                // What the pass made it knows: the next is not given it again.
+                let named = crate::descriptor::heap(heap).host().unwrap().buffer_changes();
+                assert_eq!(named.is_empty(), crate::perf_flags::view_pass_once() || views.is_empty(), "{written} slots written, {ways:?}");
                 drop(recording);
                 list.close();
                 list.release();
@@ -493,6 +539,95 @@ fn the_real_pass_on_one_thread_and_on_four_asks_the_same() {
         }
     }
     crate::viewpass::tests::ask(None);
+}
+
+/// What the title's own writes of buffer views cost its threads, over slots
+/// a pass has made: 1,536 of them shared out to 1, 4 and 8 threads, and the
+/// pass after them. (Run once with a switch and once without it:
+/// `LEONIDA_SLOT_FILTER=1`, `=0`.)
+/// `cargo test --release -p leonida-gpu --lib ahead_tests::bench_the_titles_writes -- --ignored --nocapture`
+#[test]
+#[ignore = "micro-bench; requires D3D12; run alone"]
+fn bench_the_titles_writes_of_buffer_views() {
+    use crate::object::This;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    const VIEWS: u32 = 16_384;
+    const WRITTEN: usize = 1536;
+    const COPIES: u64 = 1024;
+    const BYTES: u64 = 0x1_0000;
+    let desc = [0u32, VIEWS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut heap: This = std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &crate::descriptor::HEAP_IIDS[0], &mut heap), 0);
+    // SAFETY: memory of the test's own, never freed.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), (COPIES * BYTES) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    assert_ne!(base, 0);
+    for i in 0..COPIES {
+        crate::shadow::register(0x7200_0000 + i as usize, base + i * BYTES, BYTES);
+    }
+    let start = crate::descriptor::heap(heap).start;
+    let write = |slot: u32, copy: u64, first: u64| {
+        let at = base + copy * BYTES;
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4], resource[6], resource[7]) = (1, BYTES as u32, 1, 1);
+        let mut view = [0u32; 16];
+        (view[1], view[2], view[4], view[6], view[7]) = (1, 0x1688, first as u32, 16, 16);
+        (view[10], view[11]) = (at as u32, (at >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start + u64::from(slot) * 32);
+    };
+    let mut random = Random(0x0bad_cafe);
+    (0..VIEWS).for_each(|slot| write(slot, random.below(COPIES), random.below(64)));
+    crate::phaseorder::run_started();
+    let mut frame = 0u32;
+    for threads in [1usize, 4, 8] {
+        let (mut writes, mut passes) = (Vec::new(), Vec::new());
+        for _ in 0..60 {
+            frame += 1;
+            let recording = crate::phaseorder::recording(1000 - frame, true);
+            let list = crate::host::host().unwrap().new_list().unwrap();
+            let mut state = Box::<super::State>::default();
+            state.set_heaps(&[heap]);
+            let began = std::time::Instant::now();
+            assert!(state.heap_buffers(&list).is_some());
+            passes.push(began.elapsed().as_secs_f64() * 1e3);
+            drop(recording);
+            list.close();
+            list.release();
+            // Slots of its own for each thread, a run of four neighbours at a time.
+            let first = random.below(u64::from(VIEWS)) as u32;
+            let what: Vec<(u32, u64, u64)> = (0..WRITTEN as u32)
+                .map(|n| ((first + (n / 4) * 37 + n % 4) % VIEWS, random.below(COPIES), random.below(64)))
+                .collect();
+            let ready = std::sync::Barrier::new(threads);
+            let took: f64 = std::thread::scope(|s| {
+                let parts: Vec<_> = what
+                    .chunks(WRITTEN / threads)
+                    .map(|part| {
+                        let (ready, write) = (&ready, &write);
+                        s.spawn(move || {
+                            // (A thread's first write makes what it keeps for all the others.)
+                            write(part[0].0, part[0].1, part[0].2);
+                            ready.wait();
+                            let began = std::time::Instant::now();
+                            part.iter().for_each(|&(slot, copy, first)| write(slot, copy, first));
+                            began.elapsed().as_nanos() as f64 / part.len() as f64
+                        })
+                    })
+                    .collect();
+                parts.into_iter().map(|t| t.join().unwrap()).sum::<f64>() / threads as f64
+            });
+            writes.push(took);
+        }
+        writes.sort_by(f64::total_cmp);
+        passes.sort_by(f64::total_cmp);
+        println!(
+            "{threads} threads: a buffer view written over one shown, {:.0} ns at best, {:.0} in the middle; the pass over \
+             {WRITTEN}: {:.2} ms at best, {:.2} in the middle",
+            writes[0],
+            writes[writes.len() / 2],
+            passes[0],
+            passes[passes.len() / 2]
+        );
+    }
 }
 
 /// The parts of a pass that do not go by its slots, at the size of a frame
