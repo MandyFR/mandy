@@ -1,9 +1,10 @@
 //! `LEONIDA_PRESENT_GATE`, taken over as it is with its constants, rules and
 //! tests (whose it is: `docs/credits.md`, GPL-3.0-or-later). Changed here: the
 //! switch's reading, the last tick handed out, which is the process's
-//! ([`LAST`]), and the second wait told before the present instead of after it
-//! ([`Gate::wait`]). The title's queue holds no lock of ours at a present, so
-//! none is let go for that wait.
+//! ([`LAST`]), the second wait told before the present instead of after it
+//! ([`Gate::wait`]), and the time no reserve covers, which is not charged to
+//! the clock ([`Gate::anchor`]). The title's queue holds no lock of ours at a
+//! present, so none is let go for that wait.
 //!
 //! Split one blocking flip deadline between the title and the direct presenter.
 //! The FLIP clock remains the only phase anchor. A gate is consumed by one
@@ -29,6 +30,12 @@ const REPORT_OVERRUN: Duration = Duration::from_micros(100);
 fn wake_tolerance(interval: Duration) -> Duration {
     // Recover at most 3% of a frame, with a 32.833 ms floor at 30 FPS.
     (interval * 3 / 100).min(Duration::from_micros(500))
+}
+
+/// The longest reserve at `interval`: a 4 ms copy fits at 120 FPS, and it
+/// stays below one frame.
+fn longest(interval: Duration) -> Duration {
+    MAX.min(interval * 55 / 100)
 }
 
 pub(super) fn enabled() -> bool {
@@ -86,8 +93,7 @@ impl Cadence {
             self.peak = INITIAL;
             self.generated = generated;
         }
-        // Allow a 4 ms copy at 120 FPS while keeping the reserve below one frame.
-        Some((self.peak + MARGIN).clamp(MIN, MAX.min(interval * 55 / 100)))
+        Some((self.peak + MARGIN).clamp(MIN, longest(interval)))
     }
 
     fn observe(&mut self, work: Duration, at: Instant) {
@@ -217,14 +223,30 @@ pub(crate) fn take_gate() -> Option<Gate> {
 }
 
 impl Gate {
+    /// What the next deadline is counted from.
     fn anchor(&self, ready: Instant, entry: Instant, interval: Duration) -> Instant {
         // Bounded wake jitter stays on the original grid. Late work and
         // larger oversleeps start a fresh period with no catch-up credit.
-        if ready <= self.deadline && entry.saturating_duration_since(self.deadline) <= wake_tolerance(interval) {
-            self.deadline
-        } else {
-            entry
+        if ready <= self.deadline {
+            return if entry.saturating_duration_since(self.deadline) <= wake_tolerance(interval) {
+                self.deadline
+            } else {
+                entry
+            };
         }
+        // Written here. Frames that take longer from their flip to their
+        // present than the longest reserve are late each time, and a fresh
+        // period behind each lowers the cap by what is over (8 ms of work at
+        // 60 FPS: 53.6). The reserve at its longest, or near it (it sheds a
+        // little at a quicker frame), says that frames do take that long:
+        // what is over is then not the clock's. A lone long frame is still
+        // followed by a whole period, one among such frames by half of one.
+        let longest = longest(interval);
+        if self.reserve < longest * 95 / 100 {
+            return entry;
+        }
+        let over = entry.saturating_duration_since(self.released).saturating_sub(longest);
+        entry - over.min(interval / 2)
     }
 
     /// The rest of the flip's wait, the frame's copy sent. It is told here,
@@ -543,6 +565,70 @@ mod tests {
                     prev = next;
                 }
             }
+        }
+    }
+
+    /// Counted from each late present, these caps gave with 8 ms of work 28.3
+    /// frames a second at 30 and 53.6 at 60 (48.4 with 10 ms), and with 6 ms
+    /// 102.6 at 120.
+    #[test]
+    fn a_cap_holds_with_more_work_than_the_longest_reserve() {
+        for (fps, most) in [(20, 12), (30, 12), (40, 12), (60, 12), (120, 7)] {
+            let period = precise_period(interval_of(fps));
+            for work in 1..=most {
+                let start = Instant::now();
+                let mut clock = at(start, fps);
+                let mut prev = start;
+                // The first frames, while the reserve grows to the work.
+                for _ in 0..3 {
+                    prev = present(&mut clock, prev + MS(1), MS(work), Duration::ZERO);
+                }
+                for frame in 0..600 {
+                    let entry = present(&mut clock, prev + MS(1), MS(work), Duration::ZERO);
+                    assert_eq!(entry - prev, period, "fps={fps}, work={work} ms, frame={frame}");
+                    prev = entry;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cap_holds_on_average_where_only_some_frames_outgrow_the_reserve() {
+        for fps in [30, 40, 60] {
+            let start = Instant::now();
+            let mut clock = at(start, fps);
+            let period = precise_period(interval_of(fps));
+            let work = [8000, 1000, 10_000, 5500, 7000, 2000].map(Duration::from_micros);
+            let mut prev = start;
+            for work in work {
+                prev = present(&mut clock, prev + MS(1), work, Duration::ZERO);
+            }
+            let first = prev;
+            for _ in 0..600 {
+                for work in work {
+                    let entry = present(&mut clock, prev + MS(1), work, Duration::ZERO);
+                    assert!(entry - prev >= period / 2, "fps={fps}, work={work:?}");
+                    prev = entry;
+                }
+            }
+            let mean = (prev - first) / 3600;
+            assert!(mean.abs_diff(period) < Duration::from_micros(10), "fps={fps}, {mean:?} a frame");
+        }
+    }
+
+    #[test]
+    fn a_stall_is_followed_by_a_whole_period_or_by_half_where_frames_outgrow_the_reserve() {
+        let period = precise_period(interval_of(60));
+        for (usual, next) in [(1, period), (8, period - interval_of(60) / 2)] {
+            let start = Instant::now();
+            let mut clock = at(start, 60);
+            let mut prev = start;
+            for _ in 0..10 {
+                prev = present(&mut clock, prev + MS(1), MS(usual), Duration::ZERO);
+            }
+            let late = present(&mut clock, prev + MS(1), MS(40), Duration::ZERO);
+            let entry = present(&mut clock, late + MS(1), MS(1), Duration::ZERO);
+            assert_eq!(entry - late, next, "after frames of {usual} ms");
         }
     }
 
