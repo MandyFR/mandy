@@ -9058,19 +9058,19 @@ fn late_helper() {
 
 /// Starts the threads of [`late`], once: the one that looks at what
 /// queues hold, the lander, and the one that lands flights.
-fn late_threads() {
+pub(crate) fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("leonida-late-wait".into()).spawn(late_helper) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-late-wait".into()).spawn(crate::ending::waited_for(late_helper)) {
             tracing::warn!(error = %e, "submissions: no thread to look at what queues hold once flights land");
         }
         // Without it landed lists would never come back for reuse.
-        if let Err(e) = std::thread::Builder::new().name("leonida-land".into()).spawn(lander) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-land".into()).spawn(crate::ending::waited_for(lander)) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
         }
         tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
-        if let Err(e) = std::thread::Builder::new().name("leonida-relay".into()).spawn(relay_worker) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-relay".into()).spawn(crate::ending::waited_for(relay_worker)) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });

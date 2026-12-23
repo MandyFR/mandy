@@ -305,10 +305,12 @@ pub(crate) mod tests {
                 }
                 "leonida-value-wait" => crate::queue::stands_at_value(true),
                 "leonida-frame-pacer" => crate::dlssfg::start_pacer(),
-                _ => unreachable!("{which}"),
+                _ => crate::host::late_threads(),
             }
         });
-        for thread in ["leonida-wide", "leonida-value-wait", "leonida-frame-pacer"] {
+        let mut threads = vec!["leonida-relay", "leonida-land", "leonida-late-wait"];
+        threads.extend(["leonida-wide", "leonida-value-wait", "leonida-frame-pacer"]);
+        for thread in threads {
             ends_with_the_report("ending::tests::a_thread_that_others_wait_for_ends_the_run_when_it_panics", thread);
         }
     }
