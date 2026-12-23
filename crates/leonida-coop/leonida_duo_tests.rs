@@ -236,6 +236,13 @@ fn duo_engine() {
                 flags: WORLD_ENT_FLAG_HAS_DRIVER,
             })
             .collect();
+        for _ in 0..m.n() {
+            let (at, tag) = (m.v(), m.n() as i32);
+            leonida_blast_is_mine(at);
+            report_local_explosion(at, tag, 1.0);
+        }
+        let fire = |m: &mut Hear| Fire { id: m.n() as u16, pos: m.v(), size: 10 };
+        leonida_say_fires((0..m.n()).map(|_| fire(&mut m)).collect());
         let began = std::time::Instant::now();
         let did = tick_network_and_peers(&me);
         let took = began.elapsed().as_nanos() as u64;
@@ -324,6 +331,15 @@ fn duo_engine() {
         }
         let rtt = COOP_RUNTIME.lock().unwrap().last_rtt_ms;
         say.n(rtt.map_or(u64::MAX, u64::from));
+        say.n(did.incoming_explosions.len() as u64);
+        for e in &did.incoming_explosions {
+            say.n(u64::from(e.peer_id)).f(&e.pos).n(e.explosion_tag as u64);
+        }
+        let fires = leonida_fires_of_the_others();
+        say.n(fires.iter().map(|f| f.1.len() as u64).sum());
+        for (peer, f) in fires.iter().flat_map(|(peer, all)| all.iter().map(move |f| (*peer, *f))) {
+            say.n(u64::from(peer)).n(u64::from(f.id)).f(&f.pos);
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -347,6 +363,10 @@ struct Me {
     flags: u16,
     shots: Vec<([f32; 3], [f32; 3])>,
     hits: Vec<(u32, f32)>,
+    /// What explodes in this game: where, and its kind.
+    blasts: Vec<([f32; 3], i32)>,
+    /// The fires of this player's that burn in this game: number and place.
+    fires: Vec<(u16, [f32; 3])>,
     /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
     cars: Vec<Car>,
 }
@@ -380,6 +400,10 @@ struct Seen {
     /// The host's cars: where they are drawn, and where they were drawn before (`WorldSyncJitterSlot`).
     cars: Vec<(u32, [f32; 3], [f32; 3])>,
     rtt_ms: Option<u64>,
+    /// The others' explosions: whose, where, their kind.
+    blasts: Vec<(u32, [f32; 3], i32)>,
+    /// Their fires: whose, number and place.
+    fires: Vec<(u32, u16, [f32; 3])>,
 }
 
 struct Engine {
@@ -482,6 +506,14 @@ impl Engine {
         for (id, pos, vel, yaw) in &me.cars {
             say.n(u64::from(*id)).f(pos).f(vel).f(&[*yaw]);
         }
+        say.n(me.blasts.len() as u64);
+        for (at, tag) in &me.blasts {
+            say.f(at).n(*tag as u64);
+        }
+        say.n(me.fires.len() as u64);
+        for (id, at) in &me.fires {
+            say.n(u64::from(*id)).f(at);
+        }
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -514,6 +546,8 @@ impl Engine {
             .collect();
         seen.cars = (0..m.n()).map(|_| (m.n() as u32, m.v(), m.v())).collect();
         seen.rtt_ms = Some(m.n()).filter(|ms| *ms != u64::MAX);
+        seen.blasts = (0..m.n()).map(|_| (m.n() as u32, m.v(), m.n() as i32)).collect();
+        seen.fires = (0..m.n()).map(|_| (m.n() as u32, m.n() as u16, m.v())).collect();
         (seen, sent)
     }
 }
@@ -1222,6 +1256,123 @@ fn what_one_guest_does_to_another_arrives_once_through_the_host() {
     whole.sort_unstable();
     let once: Vec<_> = (1..=40).map(|n| ((2, n), 1)).collect();
     assert_eq!(whole, once, "each once, and only to the one it was for");
+}
+
+/// Three charges set off at once, a grenade of the friend's beside them right after, and another in the same place three
+/// seconds later, on a line that loses one packet of ten: every one is there at the other's, once.
+#[test]
+fn every_explosion_of_a_player_is_there_at_the_others_once() {
+    let mut s = Session::new(1, 21);
+    (s.net, s.dice) = (
+        Net {
+            loss_pct: 10,
+            ..FRIENDS
+        },
+        Dice(21),
+    );
+    s.frames(&[28.0, 60.0]);
+    // (A player's explosions count once they have been seen in their place for three seconds.)
+    s.run(4_000, |i, _| Some(standing(i)), |_, _, _| {});
+    let from = s.t;
+    let near = |x: f32| [lane(0)[0] + x, lane(0)[1] + 12.0, 18.0];
+    let mut plan = vec![
+        (from, 0, near(0.0), 2),
+        (from, 0, near(1.0), 2),
+        (from, 0, near(2.0), 2),
+        (from + 400, 1, near(3.5), 0),
+        (from + 3_400, 0, near(0.0), 2),
+    ];
+    let all = plan.clone();
+    let ids = [s.engines[0].id, s.engines[1].id];
+    let mut there = Vec::new();
+    s.run(
+        5_000,
+        |i, t| {
+            let mut me = standing(i);
+            plan.retain(|(at, who, pos, tag)| {
+                let now = *who == i && t >= *at;
+                if now {
+                    me.blasts.push((*pos, *tag));
+                }
+                !now
+            });
+            Some(me)
+        },
+        |i, _, seen| {
+            assert!(seen.hits.is_empty(), "nobody is told that they were hit");
+            there.extend(seen.blasts.iter().map(|b| (i, *b)));
+        },
+    );
+    for (_, who, pos, tag) in &all {
+        let times = there.iter().filter(|(i, b)| *i == 1 - who && b.0 == ids[*who] && dist3(b.1, *pos) < 0.05 && b.2 == *tag);
+        let due = all.iter().filter(|a| (a.1, a.2, a.3) == (*who, *pos, *tag)).count();
+        assert_eq!(times.count(), due, "{who} at {pos:?}: {there:?}");
+    }
+    assert_eq!(there.len(), all.len(), "{there:?}");
+}
+
+/// A bottle's fires: three, one that spreads, one that goes out, then all of them. The other has them within a fifth of a
+/// second on a line that loses one packet of ten, and a third player who comes later hears of those that still burn.
+#[test]
+fn the_fires_of_a_player_are_known_to_the_others_until_they_go_out() {
+    let mut s = Session::new(2, 33);
+    (s.net, s.dice) = (
+        Net {
+            loss_pct: 10,
+            ..FRIENDS
+        },
+        Dice(33),
+    );
+    s.frames(&[28.0, 28.0, 60.0]);
+    let id = s.engines[1].id;
+    let at = |i: u16| (i, [lane(1)[0] + 2.0 * f32::from(i), lane(1)[1] + 8.0, 18.0]);
+    let plan: [(u64, &[u16]); 4] = [
+        (1_000, &[1, 2, 3]),
+        (4_000, &[1, 2, 3, 4]),
+        (7_000, &[1, 3, 4]),
+        (10_000, &[]),
+    ];
+    let from = s.t;
+    let burn = |t: u64| plan.iter().rev().find(|p| t >= from + p.0).map_or(&[][..], |p| p.1);
+    // The third one's line is down until the seventh second: they were not there before.
+    let mut seen_by: [Vec<(u64, Vec<u16>)>; 3] = Default::default();
+    let (mut bytes, mut steps) = (0, 0);
+    for (until, cut) in [(6_500, Some(2)), (13_000, None)] {
+        s.cut = cut;
+        let ms = from + until - s.t;
+        s.run(
+            ms,
+            |i, t| {
+                let mut me = standing(i);
+                if i == 1 {
+                    me.fires = burn(t).iter().map(|n| at(*n)).collect();
+                }
+                Some(me)
+            },
+            |i, t, seen| {
+                let mut there: Vec<u16> = seen.fires.iter().map(|f| f.1).collect();
+                there.sort_unstable();
+                for f in &seen.fires {
+                    assert_eq!((f.0, f.2), (id, at(f.1).1), "whose and where");
+                }
+                if seen_by[i].last().is_none_or(|l| l.1 != there) {
+                    seen_by[i].push((t - from, there));
+                }
+                if i == 1 {
+                    (bytes, steps) = (bytes + seen.sent_bytes, steps + 1);
+                }
+            },
+        );
+    }
+    for (when, all) in plan {
+        let after = |i: usize| seen_by[i].iter().filter(|s| s.1 == all && s.0 >= when).map(|s| s.0 - when).min();
+        // (Said four times in half a second: one packet of ten is lost.)
+        assert!(after(0).is_some_and(|ms| ms < 500), "the host at {when}: {:?}", seen_by[0]);
+        if when >= 7_000 {
+            assert!(after(2).is_some_and(|ms| ms < 500), "who came late at {when}: {:?}", seen_by[2]);
+        }
+    }
+    assert!(steps > 0 && bytes / 13 < 30_000, "{} bytes a second", bytes / 13);
 }
 
 /// A loading, the map, another window in front: the game of one of them stands still, and their line does not.

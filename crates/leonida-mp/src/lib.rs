@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod burns;
 pub mod course;
 pub mod looks;
 pub mod math_core;

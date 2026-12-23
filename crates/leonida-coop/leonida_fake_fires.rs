@@ -1,0 +1,129 @@
+// The fires of the made-up title (`leonida_fake_title.rs`): its list of them, and the calls that light one and put one
+// out. Included into `hook.rs` for tests alone. Written for Leonida.
+
+#[cfg(test)]
+pub(crate) mod fake_fires {
+    use super::fake_title::{BASE, Title};
+    use super::*;
+
+    const PLACES: usize = 64;
+
+    #[repr(C, align(16))]
+    struct List {
+        /// Where the fires are, which places are taken, and how many there are (at 0x20).
+        head: [u64; 5],
+        taken: [u32; PLACES / 32],
+        fires: [[u8; FIRE_EACH as usize]; PLACES],
+    }
+
+    static NEXT: AtomicU32 = AtomicU32::new(40);
+    /// The title lights none for a script for now, and how often it was asked.
+    static REFUSES: AtomicBool = AtomicBool::new(false);
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+    fn list() -> *mut List {
+        static AT: OnceLock<usize> = OnceLock::new();
+        // SAFETY: plain numbers, for which all zero is a value; never freed.
+        *AT.get_or_init(|| Box::into_raw(unsafe { Box::<List>::new_zeroed().assume_init() }) as usize) as *mut List
+    }
+
+    fn place(i: usize) -> u64 {
+        // SAFETY: a place in the block that is never freed.
+        unsafe { &raw const (*list()).fires[i] as u64 }
+    }
+
+    fn put<T: Copy>(to: u64, off: u64, what: T) {
+        assert!(trainer::safe_write::<T>((to + off) as usize, what));
+    }
+
+    fn at<T: Copy>(from: u64, off: u64) -> T {
+        trainer::safe_read::<T>((from + off) as usize).expect("memory of the tests")
+    }
+
+    fn begin(pos: [f32; 3], by: u32, number: u32, marks: u32) -> u64 {
+        // SAFETY: as above; one test at a time (`fake_title::title`).
+        let taken = unsafe { &mut *(&raw mut (*list()).taken) };
+        let i = (0..PLACES).find(|i| taken[i / 32] & 1 << (i % 32) == 0).expect("room for a fire");
+        taken[i / 32] |= 1 << (i % 32);
+        put(place(i), FIRE_AT, pos);
+        put(place(i), FIRE_BY, by);
+        put(place(i), FIRE_NUMBER, number);
+        put(place(i), FIRE_MARKS, marks);
+        place(i)
+    }
+
+    extern "system" fn light(new: *const NewFire) -> i32 {
+        // SAFETY: what the engine gives the title.
+        let new = unsafe { &*new };
+        assert!(new.on == 0 && new.size > 0.0, "on the ground, and of a size");
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        if REFUSES.load(Ordering::SeqCst) {
+            return -1;
+        }
+        let number = NEXT.fetch_add(1, Ordering::SeqCst);
+        begin([new.at[0], new.at[1], new.at[2]], NOBODY, number, BURNS | A_SCRIPTS);
+        number as i32
+    }
+
+    extern "system" fn out(number: u32) {
+        let all = burning().into_iter().filter(|f| at::<u32>(*f, FIRE_NUMBER) == number);
+        all.filter(|f| at::<u32>(*f, FIRE_MARKS) & A_SCRIPTS != 0).for_each(|f| end(f));
+    }
+
+    extern "system" fn end(fire: u64) {
+        let i = (fire - place(0)) as usize / FIRE_EACH as usize;
+        put(fire, FIRE_MARKS, 0u32);
+        // SAFETY: as above.
+        unsafe { (*list()).taken[i / 32] &= !(1 << (i % 32)) };
+    }
+
+    fn burning() -> Vec<u64> {
+        // SAFETY: as above.
+        let taken = unsafe { (*list()).taken };
+        (0..PLACES).filter(|i| taken[i / 32] & 1 << (i % 32) != 0).map(place).collect()
+    }
+
+    /// The list, empty, in the table of `title`.
+    pub(crate) fn fires(title: &mut Title) {
+        // SAFETY: as above.
+        unsafe {
+            std::ptr::write_bytes(list(), 0, 1);
+            (*list()).head = [place(0), &raw const (*list()).taken as u64, 0, 0, PLACES as u64];
+            title.table.leonida_set_rva("ground_fires", &raw const (*list()).head as u64 - BASE);
+        }
+        title.table.leonida_set_rva("light_ground_fire", light as *const () as u64 - BASE);
+        title.table.leonida_set_rva("put_out_ground_fire", out as *const () as u64 - BASE);
+        title.table.leonida_set_rva("end_ground_fire", end as *const () as u64 - BASE);
+        REFUSES.store(false, Ordering::SeqCst);
+        ASKED.store(0, Ordering::SeqCst);
+        *FLAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn asked() -> usize {
+        ASKED.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn burn_out_all() {
+        burning().into_iter().for_each(|f| end(f));
+    }
+
+    pub(crate) fn refuses(on: bool) {
+        REFUSES.store(on, Ordering::SeqCst);
+    }
+
+    /// The title lights one itself: `by` its word for who did, or nobody.
+    pub(crate) fn begins(pos: [f32; 3], by: Option<u32>) -> u64 {
+        begin(pos, by.unwrap_or(NOBODY), 0, BURNS)
+    }
+
+    pub(crate) fn goes_out(fire: u64) {
+        end(fire);
+    }
+
+    /// Where they burn.
+    pub(crate) fn places() -> Vec<[f32; 3]> {
+        let mut all: Vec<[f32; 3]> = burning().into_iter().map(|f| at(f, FIRE_AT)).collect();
+        all.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        all
+    }
+}

@@ -1710,6 +1710,10 @@
   "pause_menu_token_callsite": "0x2356a54",
   "ui_page_token_callsite": "0x5ea9abb",
   "vehicle_component_of": "0x4db6340",
-  "train_component_of": "0x4e2a320"
+  "train_component_of": "0x4e2a320",
+  "ground_fires": "0xab83ed0",
+  "light_ground_fire": "0x3a11dd0",
+  "put_out_ground_fire": "0x3a12360",
+  "end_ground_fire": "0x10ce880"
  }
 }
