@@ -564,7 +564,8 @@ pub(crate) fn result_name(result: u32) -> Option<ResultName> {
         // Line 150.
         0xBAD0_000B => (
             "UnableToInitializeFeature",
-            "the feature could not be initialised, likely because its library was not found",
+            "the feature could not be initialised: its library is not in a folder NGX was given when it started \
+             (by us or by Streamline before us), or the driver does not take it",
         ),
         // Line 154.
         0xBAD0_000C => ("OutOfDate", "a newer driver or feature library is needed"),
