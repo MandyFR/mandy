@@ -35,6 +35,18 @@ const HELD_UP_MS: u64 = 200;
 const HELD_UP_M: f32 = 0.8;
 /// How long their character may take to come down once they are.
 const LANDS_WITHIN_MS: u64 = 500;
+/// One that goes less than half of the way its speed would take it, for so long and at so many updates in a row, is taken
+/// along by hand for the rest of the fall, a step at every update. In the game most of them hung where they were, whatever
+/// speed they were given, until they were six metres off and put there: up to four times in 40 m, and 98 times under a
+/// parachute. (Who still stands on the ledge gets over it by their speed within less.)
+const HANGS_FOR_MS: u64 = 150;
+const HANGS_FOR: u8 = 3;
+
+/// `LEONIDA_ONLINE_FALLS_BY_HAND=0`: they are only ever given a speed.
+fn some_fall_by_hand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_ONLINE_FALLS_BY_HAND").map_or(true, |v| v.trim() != "0"))
+}
 
 /// A friend's character, as it falls with them.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +56,84 @@ struct Fall {
     since_ms: u64,
     /// They are down since.
     down_ms: Option<u64>,
+    along: Along,
+}
+
+/// Whether a character goes at the speed it is given.
+#[derive(Clone, Copy, Debug, Default)]
+struct Along {
+    /// Where it was, or was put by hand, the speed it was given there, and when.
+    last: Option<([f32; 3], [f32; 3], u64)>,
+    /// So many updates in a row it hardly moved, and since when.
+    hangs: u8,
+    since_ms: u64,
+    by_hand: bool,
+}
+
+impl Along {
+    /// The character is at `is` now.
+    fn sees(&mut self, is: [f32; 3], now_ms: u64) {
+        let Some((was, speed, ms)) = self.last.filter(|_| !self.by_hand) else { return };
+        let way = speed[2] * now_ms.saturating_sub(ms).min(100) as f32 / 1000.0;
+        // (Of a few centimetres nothing can be said.)
+        if way > -0.03 {
+            return;
+        }
+        if is[2] - was[2] <= way * 0.5 {
+            self.hangs = 0;
+            return;
+        }
+        if self.hangs == 0 {
+            self.since_ms = ms;
+        }
+        self.hangs = self.hangs.saturating_add(1);
+        let long = now_ms.saturating_sub(self.since_ms) >= HANGS_FOR_MS;
+        self.by_hand = long && self.hangs >= HANGS_FOR && some_fall_by_hand();
+    }
+
+    /// Where it would be by now at the speed of its player, and the speed it had: one that is taken along by hand is where
+    /// it was taken to, whatever its body did since.
+    fn seen(&self, f: &Falling, now_ms: u64) -> Falling {
+        match self.last.filter(|_| self.by_hand) {
+            Some((was, goes, ms)) => {
+                let s = now_ms.saturating_sub(ms).min(100) as f32 / 1000.0;
+                Falling { is: std::array::from_fn(|i| was[i] + f.vel[i] * s), goes, ..*f }
+            }
+            None => *f,
+        }
+    }
+
+    /// Where it is taken to now, at this speed; and no lower than its player is, once they are down.
+    fn goes(&self, speed: [f32; 3], down_at: Option<f32>, now_ms: u64) -> Option<[f32; 3]> {
+        let (was, _, ms) = self.last.filter(|_| self.by_hand)?;
+        let s = now_ms.saturating_sub(ms).min(100) as f32 / 1000.0;
+        let mut to: [f32; 3] = std::array::from_fn(|i| was[i] + speed[i] * s);
+        if let Some(z) = down_at {
+            to[2] = to[2].max(z.min(was[2]));
+        }
+        Some(to)
+    }
+}
+
+/// Puts a character somewhere and lets it go on with what it does; under a parachute, that with it. The title's own way
+/// (`teleport_entity_native`) has it begin anew: it stands a character up whose body is loose, and can take its parachute.
+fn moves_to(base: u64, rvas: &RvaTable, ped: u64, is: [f32; 3], to: [f32; 3]) {
+    let (who, to): (u64, [f32; 3]) = match hangs_on(base, rvas, ped) {
+        Some(on) => match trainer::read_entity_basis_and_pos(on, rvas) {
+            Some((_, _, _, at)) => (on, std::array::from_fn(|i| at[i] + to[i] - is[i])),
+            None => return,
+        },
+        None => (ped, to),
+    };
+    if !to.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
+        return;
+    }
+    let calls = trainer::safe_read::<u64>(who as usize).filter(|calls| *calls > 0x10000);
+    let set = calls.and_then(|calls| trainer::safe_read::<u64>((calls + 0x178) as usize)).filter(|set| *set > 0x10000);
+    let Some(set) = set else { return };
+    // SAFETY: the entity's own `SetPosition`, as the engine calls it for one that walks, its body with it.
+    let set: extern "system" fn(u64, *const trainer::Vec4A, u8, u8, u8) = unsafe { std::mem::transmute(set as usize) };
+    set(who, &trainer::Vec4A([to[0], to[1], to[2], 0.0]), 1, 0, 0);
 }
 
 static FALLS: Mutex<Vec<Fall>> = Mutex::new(Vec::new());
@@ -114,7 +204,7 @@ fn falls_with_its_player(
     watch_a_fall(base, rvas, (peer_id, ped), f, falling, now_ms);
     if at.is_none() && falling {
         all.retain(|x| x.peer_id != peer_id);
-        all.push(Fall { peer_id, ped, since_ms: now_ms, down_ms: None });
+        all.push(Fall { peer_id, ped, since_ms: now_ms, down_ms: None, along: Along::default() });
         stops_walking(base, rvas, peer_id, ped);
     }
     glides_with_its_player(base, rvas, (peer_id, ped), air, f, now_ms); // (`leonida_parachute.rs`)
@@ -128,18 +218,32 @@ fn falls_with_its_player(
     } else {
         all[i].down_ms.get_or_insert(now_ms);
     }
-    match falls(f, &all[i], now_ms) {
+    let fall = &mut all[i];
+    fall.along.sees(f.is, now_ms);
+    let seen = fall.along.seen(f, now_ms);
+    match falls(&seen, fall, now_ms) {
         Falls::At(speed) => {
-            set_entity_velocity_native(base, rvas, ped, speed);
+            let to = fall.along.goes(speed, fall.down_ms.map(|_| f.to[2]), now_ms);
+            if let Some(to) = to {
+                moves_to(base, rvas, ped, f.is, to);
+            }
+            set_entity_velocity_native(base, rvas, hangs_on(base, rvas, ped).unwrap_or(ped), speed);
+            fall.along.last = Some((to.unwrap_or(f.is), speed, now_ms));
             if let Some(fell) = fallen().iter_mut().find(|fell| fell.peer_id == peer_id) {
                 fell.given = Some(speed[2]);
+                fell.by_hand += u32::from(to.is_some());
             }
         }
         Falls::From(speed) => {
-            let (right, forward, _) = build_basis_from_yaw_pitch_roll(heading, 0.0, 0.0);
-            let _ = teleport_entity_native(base, rvas, ped, f.to, Some((right, forward)), false);
-            set_entity_velocity_native(base, rvas, ped, speed);
-            all[i].since_ms = now_ms;
+            if air != 0 {
+                moves_to(base, rvas, ped, f.is, f.to);
+            } else {
+                let (right, forward, _) = build_basis_from_yaw_pitch_roll(heading, 0.0, 0.0);
+                let _ = teleport_entity_native(base, rvas, ped, f.to, Some((right, forward)), false);
+            }
+            set_entity_velocity_native(base, rvas, hangs_on(base, rvas, ped).unwrap_or(ped), speed);
+            fall.since_ms = now_ms;
+            fall.along.last = Some((f.to, speed, now_ms));
             if let Some(fell) = fallen().iter_mut().find(|fell| fell.peer_id == peer_id) {
                 fell.put += 1;
             }
@@ -206,9 +310,12 @@ struct Fell {
     ped: u64,
     began_ms: u64,
     from_z: f32,
-    /// How often the character was put where its player was, and how far off their height it was at most.
+    /// How often the character was put where its player was, and how far off their height it was at most; at how many
+    /// updates it was taken along by hand; and the states its body was in, a bit for each.
     put: u32,
     off_m: f32,
+    by_hand: u32,
+    bodies: u16,
     /// The speed down it was given last; how far from that it went at the next look, in all, and how many looks.
     given: Option<f32>,
     amiss: (f32, u32),
@@ -238,7 +345,8 @@ fn watch_a_fall(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), f: &Fall
         None => {
             let (states, down_ms, went_ms) = (vec![None], None, now_ms);
             let (began_ms, from_z, given, amiss) = (now_ms, f.is[2], None, (0.0, 0));
-            all.push(Fell { peer_id, ped, began_ms, from_z, put: 0, off_m: 0.0, given, amiss, states, marks: 0, down_ms, went_ms });
+            let (put, off_m, by_hand, bodies, marks) = (0, 0.0, 0, 0, 0);
+            all.push(Fell { peer_id, ped, began_ms, from_z, put, off_m, by_hand, bodies, given, amiss, states, marks, down_ms, went_ms });
             all.len() - 1
         }
     };
@@ -258,6 +366,8 @@ fn watch_a_fall(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), f: &Fall
         fell.went_ms = now_ms;
     }
     if falling {
+        let number = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).unwrap_or(0);
+        fell.bodies |= body_state(base, rvas, number).map_or(0, |state| 1 << state);
         fell.down_ms = None;
         fell.off_m = fell.off_m.max((f.to[2] - f.is[2]).abs());
         return;
@@ -308,14 +418,18 @@ fn fall_line(fell: &Fell, is_z: f32, to_z: f32) -> String {
     } else {
         format!("still {:.1} m from their height", is_z - to_z)
     };
+    let bodies: Vec<_> = (0..16).filter(|bit| fell.bodies >> bit & 1 != 0).map(|bit: u32| bit.to_string()).collect();
+    let bodies = if bodies.is_empty() { "not known".to_owned() } else { bodies.join(", ") };
     format!(
         "online: player {:08x} fell {:.1} m in {} ms: their character {late}, {:.1} m off their height at most, put by hand {} \
-         times, {amiss}; the title's own fall: {states} ({marks})",
+         times, {amiss}; the title's own fall: {states} ({marks}); taken along by hand at {} updates, its body in the \
+         states {bodies}",
         fell.peer_id,
         fell.from_z - to_z,
         down - fell.began_ms,
         fell.off_m,
         fell.put,
+        fell.by_hand,
     )
 }
 
@@ -637,6 +751,57 @@ mod leonida_fall_tests {
         }
     }
 
+    /// What was seen in the title: a character that hangs where it is, whatever speed it is given. From 40 m, and under a
+    /// parachute from 100 m, at 20 and at 60 updates a second: it comes down with its player, and nothing begins it anew.
+    #[test]
+    fn one_that_takes_no_speed_is_taken_along() {
+        for (high, open, fps) in [(40.0f32, false, 60u64), (40.0, false, 20), (100.0, true, 60), (100.0, true, 20)] {
+            let mut t = title();
+            t.can_walk();
+            t.has_bodies();
+            t.has_parachutes();
+            t.player([0.0; 3]);
+            t.ground(Some(0.0));
+            FALLS.lock().unwrap().clear();
+            fallen().clear();
+            forget_canopies();
+            SAID_LAST.lock().unwrap().clear();
+            let ped = t.make(Kind::Ped, [50.0, 0.0, 1.0 + high]);
+            fake_title::takes_speed(false);
+            crate::coop::leonida_air_said(9, if open { AIR_OPEN } else { AIR_NONE });
+            let what = format!("{high} m, open: {open}, {fps} a second");
+            let (mut last, mut most, mut leap) = (1.0 + high, 0.0f32, 0.0f32);
+            for tick in 0..fps * if open { 22 } else { 6 } {
+                let s = tick as f32 / fps as f32;
+                let (fell, vz) = if open { (5.0 * s, -5.0) } else { (4.905 * s * s, -9.81 * s) };
+                let z = (1.0 + high - fell).max(1.0);
+                let down = z <= 1.0;
+                if down && open {
+                    crate::coop::leonida_air_said(9, AIR_NONE);
+                }
+                let vel = [0.0, 0.0, if down { 0.0 } else { vz }];
+                let f = Falling { is: fake_title::place(ped), goes: [0.0; 3], to: [50.0, 0.0, z], vel };
+                falls_with_its_player(BASE, &t.table, (9, ped), &f, 0.0, 1_000 + tick * 1_000 / fps);
+                let is = fake_title::place(ped)[2];
+                assert!(is > 0.9, "{what}: through the ground: {is}");
+                leap = leap.max((last - is) - vz.abs() / fps as f32);
+                last = is;
+                if !down {
+                    most = most.max((is - z).abs());
+                }
+            }
+            assert_eq!(fake_title::afresh(), 0, "{what}: put there the way that begins it anew");
+            assert!(most < 1.2 && leap < 0.6, "{what}: {most} m off, a step of {leap} m");
+            assert!((last - 1.0).abs() < 0.31, "{what}: it is down: {last}");
+            let said = std::mem::take(&mut *SAID_LAST.lock().unwrap());
+            assert!(said.len() == 1 && said[0].contains("put by hand 0 times"), "{what}: {said:?}");
+            assert!(!said[0].contains("at 0 updates"), "{what}: {said:?}");
+            crate::coop::leonida_air_said(9, AIR_NONE);
+            FALLS.lock().unwrap().clear();
+            forget_canopies();
+        }
+    }
+
     /// One that something holds up here, and that the title has not fall at all: the log says both.
     #[test]
     fn the_log_says_what_did_not_go_as_it_should() {
@@ -660,8 +825,8 @@ mod leonida_fall_tests {
         let said = std::mem::take(&mut *SAID_LAST.lock().unwrap());
         assert!(said.len() == 1 && said[0].contains("the title's own fall: none (it had it fall at no time)"), "{said:?}");
         assert!(!said[0].contains("0.0 m/s off") && !said[0].contains("no speed"), "it took none of what it was given: {said:?}");
-        let times: u32 = said[0].split("put by hand ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-        assert!((3..=12).contains(&times), "{said:?}");
+        let number = |after: &str| -> u32 { said[0].split(after).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+        assert!(number("put by hand ") == 0 && number("along by hand at ") > 80, "{said:?}");
         FALLS.lock().unwrap().clear();
     }
 
@@ -676,7 +841,7 @@ mod leonida_fall_tests {
 
     #[test]
     fn a_character_held_up_by_something_is_put_beside_its_player() {
-        let fall = Fall { peer_id: 1, ped: 2, since_ms: 1_000, down_ms: None };
+        let fall = Fall { peer_id: 1, ped: 2, since_ms: 1_000, down_ms: None, along: Along::default() };
         let vel = [3.0, 0.0, -4.0];
         let stands = Falling { is: [0.0, 0.0, 5.0], goes: [0.0; 3], to: [0.5, 0.0, 4.0], vel };
         assert!(matches!(falls(&stands, &fall, 1_100), Falls::At(_)), "it may still go over the ledge");

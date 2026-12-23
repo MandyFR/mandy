@@ -390,6 +390,20 @@ pub(crate) mod fake_title {
         let [x, y, z, _] = unsafe { (*to).0 };
         did(Did::Moved(ped, [x, y, z]));
         set_place(ped, [x, y, z]);
+        AFRESH.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How often a character was put somewhere the way that begins it anew.
+    static AFRESH: AtomicU32 = AtomicU32::new(0);
+    /// Not one that hangs where it is, whatever speed it is given.
+    static TAKES_SPEED: AtomicBool = AtomicBool::new(true);
+
+    pub(crate) fn afresh() -> u32 {
+        AFRESH.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn takes_speed(on: bool) {
+        TAKES_SPEED.store(on, Ordering::SeqCst);
     }
 
     extern "system" fn move_other(entity: u64, to: *const trainer::Mat34V, _: u8, _: u8, _: u8) {
@@ -557,7 +571,7 @@ pub(crate) mod fake_title {
     extern "system" fn set_velocity(_body: u64, number: u32, to: *const trainer::Vec4A, _: u8) {
         // SAFETY: what the engine gives the title.
         let [x, y, z, _] = unsafe { (*to).0 };
-        if let Some(entity) = by_number(number) {
+        if let Some(entity) = by_number(number).filter(|_| TAKES_SPEED.load(Ordering::SeqCst)) {
             set_speed_of(entity, [x, y, z]);
         }
     }
@@ -699,6 +713,29 @@ pub(crate) mod fake_title {
         put(beside(ped), AIR, u32::from(air));
     }
 
+    /// The characters with a parachute on their back; and one that hangs on something, and on what.
+    static WEARS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static HANGS_ON: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+    pub(crate) fn hang(ped: u64, on: u64) {
+        *HANGS_ON.lock().unwrap() = (ped, on);
+    }
+
+    extern "system" fn carried_by(number: u32) -> u64 {
+        let (ped, on) = *HANGS_ON.lock().unwrap();
+        if by_number(number) == Some(ped) { on } else { 0 }
+    }
+
+    extern "system" fn wears(number: u32) -> u8 {
+        u8::from(by_number(number).is_some_and(|ped| WEARS.lock().unwrap().contains(&ped)))
+    }
+
+    extern "system" fn puts_on(ped: u64, _: u8, _: u32, which: u32) {
+        assert_eq!(which, 2);
+        WEARS.lock().unwrap().push(ped);
+        did(Did::Air("puts one on"));
+    }
+
     pub(crate) fn steered(ped: u64) -> [f32; 3] {
         at(beside(ped), STEERED)
     }
@@ -711,8 +748,11 @@ pub(crate) mod fake_title {
 
     extern "system" fn jumps(handle: *const trainer::ScriptHandle) {
         // SAFETY: what the engine gives the title.
-        set_air(unsafe { (*handle).0[0] }, 1);
-        did(Did::Air("jumps"));
+        let ped = unsafe { (*handle).0[0] };
+        if WEARS.lock().unwrap().contains(&ped) {
+            set_air(ped, 1);
+            did(Did::Air("jumps"));
+        }
     }
 
     extern "system" fn free_fall(ped: u64, on: u8, _: u16) {
@@ -901,6 +941,10 @@ pub(crate) mod fake_title {
         KEEPS.store(false, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);
         ALONG.store(0, Ordering::SeqCst);
+        TAKES_SPEED.store(true, Ordering::SeqCst);
+        AFRESH.store(0, Ordering::SeqCst);
+        WEARS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *HANGS_ON.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1068,6 +1112,9 @@ pub(crate) mod fake_title {
                 ("ped_tasks_of", tasks_of as *const ()),
                 ("find_task", find_task as *const ()),
                 ("parachute_target", steers as *const ()),
+                ("ped_wears_parachute", wears as *const ()),
+                ("ped_put_on_parachute", puts_on as *const ()),
+                ("entity_carried_by", carried_by as *const ()),
                 ("parachute_task_table", find_task as *const ()),
             ] {
                 self.table.leonida_set_rva(name, of(f));

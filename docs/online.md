@@ -212,19 +212,26 @@ falls by the game's own fall. It is given no place, unless something holds it up
 and 40 m, on the engine's own code and a game of the tests: it was moved by hand up to 154 times and as much as 1.4 m off
 its player's height; now once at most, and half a metre. In the game itself it was put by hand up to seven times in 40 m and
 was 5 to 7 m off: the game had it fall with a loose body, which by those numbers takes nothing of the speed it is given. So a
-friend's character goes loose only when its player does (`LEONIDA_ONLINE_FEET=0`: whenever the game has it so). Who is knocked
+friend's character goes loose only when its player does (`LEONIDA_ONLINE_FEET=0`: whenever the game has it so). In the next
+trial it was put by hand up to four times in 40 m still, and the log saw no loose body: so whoever has hardly moved for a
+seventh of a second is taken along by hand from there on, a step at every update along the way its speed would have taken
+it, and goes on with what the game has it do (`LEONIDA_ONLINE_FALLS_BY_HAND=0`: never). Who is knocked
 down is known by the state of their body, and their
 character, once it tumbles too, is pushed towards them ten times a second when it is more than 35 cm away; it is put where
 they are from 6 m on. When they get up, their character is let go and gets up by the game's own way, and nothing moves it
 until it stands (it was taken for one under a ledge and lifted, and knelt in the air); one whose body is still loose two
 seconds later is stood up. Nothing more is sent for any of it. The log has a line for each fall: how high and how long, how
-far off the character was, how often it was put by hand, how far it went from the speed it was given, and what the game's own
-falls did with it: `begins, falls, lands, over` for the one, `loose` for the other. `LEONIDA_ONLINE_FALLS=0` turns it off.
+far off the character was, how often it was put by hand, how far it went from the speed it was given, what the game's own
+falls did with it (`begins, falls, lands, over` for the one, `loose` for the other), at how many updates it was taken along,
+and the states its body was in (0 and 2: it does as it is told, 6: loose). `LEONIDA_ONLINE_FALLS=0` turns it off.
 
 **A parachute is seen** (`leonida_parachute.rs`). How a player is in the air - falling free, opening, open, lost - is told as
 their game has it, four times within a quarter of a second when it changes. Their character is told to jump, to open and to
 cut by the game's own means, which the characters of the story follow each other with, and steers to where its player will be
-in three seconds; the game makes the parachute and the landing. It is told again up to five times if it does not, and
+in three seconds; the game makes the parachute and the landing. It has to have one on its back: the game ends the jump of who
+has none, and nothing opens. So it is given the usual one before it jumps, as the game gives one to the characters that
+follow their leader. Under an open parachute it is the parachute that is moved, and the character hangs on it. It is told no
+more than six things until its player does something else, and
 stopped three seconds after its player is down if it still hangs there. An earlier version sees them fall without one.
 `LEONIDA_ONLINE_PARACHUTE=0` turns it off.
 

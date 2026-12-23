@@ -20,15 +20,20 @@ const TASK_PARACHUTE: PrologueKey<34> = PrologueKey::new("task_parachute", 0x2c0
 const FREE_FALL: PrologueKey<34> = PrologueKey::new("ped_set_free_fall", 0xdfae_22a4_c01b_5bd4);
 const OPEN_PARACHUTE: PrologueKey<34> = PrologueKey::new("ped_open_parachute", 0xcb61_3219_09c1_f3e2);
 const PARACHUTE_TARGET: PrologueKey<34> = PrologueKey::new("parachute_target", 0x0eae_4243_7552_ab2c);
+const WEARS_PARACHUTE: PrologueKey<34> = PrologueKey::new("ped_wears_parachute", 0x9b20_84bf_b604_ef2b);
+const PUT_ON_PARACHUTE: PrologueKey<34> = PrologueKey::new("ped_put_on_parachute", 0xf28c_0d04_e9f0_88cc);
+const CARRIED_BY: PrologueKey<34> = PrologueKey::new("entity_carried_by", 0x2998_6e26_e0b0_4a1f);
 /// Where the title has the functions of that task: what a task found is one of begins with it.
 const PARACHUTE_TASK: &str = "parachute_task_table";
 
 /// In the part of a character with its tasks: those it does now; and the number of the parachute's among them.
 const TASKS_NOW: u64 = 0x660;
 const IS_PARACHUTING: u32 = 0x44;
-/// For as long as nobody says otherwise; and for a moment, as the title's scripts have a parachute opened.
+/// For as long as nobody says otherwise. (The title's scripts have a parachute opened for a moment, and say so again and
+/// again: it is there only once it is loaded.)
 const FOR_GOOD: u16 = 0xFFFF;
-const FOR_A_MOMENT: u16 = 100;
+/// The usual parachute, as the title gives it to who has none; there are others.
+const USUAL: u32 = 2;
 
 /// The title's calls for it.
 #[derive(Clone, Copy)]
@@ -42,6 +47,12 @@ struct AirCalls {
     open: extern "system" fn(u64, u8, u16),
     /// `(the task, whom to follow or 0, where to)`.
     steer: extern "system" fn(u64, u64, *const trainer::Vec4A),
+    /// Whether the character of this number has a parachute on its back.
+    wears: extern "system" fn(u32) -> u8,
+    /// `(the character, whether another it has goes first, its looks or 0 for the usual, which)`.
+    put_on: extern "system" fn(u64, u8, u32, u32),
+    /// What the character of this number hangs on, or 0.
+    carried_by: extern "system" fn(u32) -> u64,
     table: u64,
 }
 
@@ -66,6 +77,9 @@ impl AirCalls {
                 free: std::mem::transmute::<usize, extern "system" fn(u64, u8, u16)>(at(&FREE_FALL)?),
                 open: std::mem::transmute::<usize, extern "system" fn(u64, u8, u16)>(at(&OPEN_PARACHUTE)?),
                 steer: std::mem::transmute::<usize, extern "system" fn(u64, u64, *const trainer::Vec4A)>(at(&PARACHUTE_TARGET)?),
+                wears: std::mem::transmute::<usize, extern "system" fn(u32) -> u8>(at(&WEARS_PARACHUTE)?),
+                put_on: std::mem::transmute::<usize, extern "system" fn(u64, u8, u32, u32)>(at(&PUT_ON_PARACHUTE)?),
+                carried_by: std::mem::transmute::<usize, extern "system" fn(u32) -> u64>(at(&CARRIED_BY)?),
                 table: place(PARACHUTE_TASK)?,
             })
         }
@@ -103,6 +117,16 @@ impl AirCalls {
         }
     }
 
+    /// Has a character wear a parachute, if it has none: without one the title ends a jump at its next look, and nothing
+    /// opens. Its own characters are given one before they follow their leader out.
+    fn gives_one(&self, rvas: &RvaTable, ped: u64) -> bool {
+        let Some(number) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).filter(|n| *n != 0) else { return false };
+        if (self.wears)(number) == 0 {
+            (self.put_on)(ped, 0, 0, USUAL);
+        }
+        (self.wears)(number) != 0
+    }
+
     /// Has a character under a parachute steer to a place.
     fn steers_to(&self, rvas: &RvaTable, ped: u64, to: [f32; 3]) {
         let Some(task) = self.tasks(rvas, ped).map(|tasks| (self.find)(tasks, IS_PARACHUTING)) else { return };
@@ -110,6 +134,17 @@ impl AirCalls {
             (self.steer)(task, 0, &trainer::Vec4A([to[0], to[1], to[2], 0.0]));
         }
     }
+}
+
+/// The parachute that a character hangs on, once it is open: it is that which moves, and the character with it.
+fn hangs_on(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
+    let calls = AirCalls::of(base, rvas).filter(|_| parachutes_are_shown())?;
+    if !matches!(calls.air_of(rvas, ped), AIR_OPENS | AIR_OPEN) {
+        return None;
+    }
+    let number = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).filter(|n| *n != 0)?;
+    let on = Some((calls.carried_by)(number)).filter(|on| *on > 0x10000)?;
+    trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, on).then_some(on)
 }
 
 /// How this PC's player is in the air. Asked only from when they fall on, and until they are down.
@@ -140,8 +175,11 @@ enum Told {
 struct Canopy {
     peer_id: u32,
     ped: u64,
-    /// What it was told last, when, and how many times in a row.
-    told: Option<(Told, u64, u8)>,
+    /// What it was told last, and when; and how many times it was told something since its player last did another thing.
+    told: Option<(Told, u64)>,
+    times: u8,
+    /// Whether its player's was open by then, if they had one.
+    theirs_open: Option<bool>,
     /// Its player has none since.
     down_ms: Option<u64>,
     steered_ms: u64,
@@ -149,9 +187,10 @@ struct Canopy {
     was: u8,
 }
 
-/// The same is not told again before this, nor more often than this.
+/// The same is not told again before this; and no more is told than this until its player does another thing: a character
+/// whose jump did not last was told to jump and to open in turn, forty times in half a minute.
 const TOLD_AGAIN_MS: u64 = 1_000;
-const TOLD_MOST: u8 = 5;
+const TOLD_MOST: u8 = 6;
 /// The title's own landing takes about this long.
 const LANDS_MS: u64 = 3_000;
 /// Lower than this over the ground nobody is told to jump any more: a character that landed a moment before its player would
@@ -162,9 +201,17 @@ const STEERS_AHEAD_S: f32 = 3.0;
 const STEERS_EVERY_MS: u64 = 100;
 
 impl Canopy {
+    fn of(peer_id: u32, ped: u64) -> Self {
+        Self { peer_id, ped, told: None, times: 0, theirs_open: None, down_ms: None, steered_ms: 0, was: AIR_NONE }
+    }
+
     /// Its player is `theirs` and it is `is`; `high`: there is room under them for a jump.
     fn next(&mut self, theirs: u8, is: u8, high: impl FnOnce() -> bool, now_ms: u64) -> Option<Told> {
         let is_open = |air| matches!(air, AIR_OPENS | AIR_OPEN);
+        let theirs_open = (theirs != AIR_NONE).then(|| is_open(theirs));
+        if theirs_open != self.theirs_open {
+            (self.theirs_open, self.told, self.times) = (theirs_open, None, 0);
+        }
         let what = if theirs == AIR_NONE {
             let since = *self.down_ms.get_or_insert(now_ms);
             (is != AIR_NONE && now_ms.saturating_sub(since) >= LANDS_MS).then_some(Told::Stop)
@@ -177,20 +224,12 @@ impl Canopy {
                 _ => None,
             }
         };
-        let Some(what) = what else {
-            self.told = None;
+        let what = what?;
+        let soon = self.told.is_some_and(|(last, at)| last == what && now_ms.saturating_sub(at) < TOLD_AGAIN_MS);
+        if soon || self.times >= TOLD_MOST {
             return None;
-        };
-        let times = match self.told {
-            Some((last, at, times)) if last == what => {
-                if times >= TOLD_MOST || now_ms.saturating_sub(at) < TOLD_AGAIN_MS {
-                    return None;
-                }
-                times + 1
-            }
-            _ => 1,
-        };
-        self.told = Some((what, now_ms, times));
+        }
+        (self.told, self.times) = (Some((what, now_ms)), self.times + 1);
         Some(what)
     }
 }
@@ -207,7 +246,7 @@ fn glides_with_its_player(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64)
     }
     let Some(calls) = AirCalls::of(base, rvas) else { return };
     let i = at.unwrap_or_else(|| {
-        all.push(Canopy { peer_id, ped, told: None, down_ms: None, steered_ms: 0, was: AIR_NONE });
+        all.push(Canopy::of(peer_id, ped));
         all.len() - 1
     });
     let is = calls.air_of(rvas, ped);
@@ -219,17 +258,20 @@ fn glides_with_its_player(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64)
     let under = || worldprobe_raycast_ground(base, rvas, ped, f.to, [0.0, 0.0, -1.0], JUMPS_FROM_M);
     let high = || rvas.fn_worldprobe_raycast_sync == 0 || under().is_none();
     if let Some(what) = c.next(theirs, is, high, now_ms) {
-        let times = c.told.map_or(0, |t| t.2);
-        tracing::info!("online: player {peer_id:08x}'s character is told: {what:?}, time {times} (theirs: {})", air_name(theirs));
+        let times = c.times;
+        tracing::info!("online: player {peer_id:08x}'s character is told: {what:?}, {times} by now (theirs: {})", air_name(theirs));
         match what {
             Told::Jump => {
+                if !calls.gives_one(rvas, ped) {
+                    tracing::info!("online: player {peer_id:08x}'s character has no parachute on, and the title gives it none");
+                }
                 if let Some(handle) = get_entity_script_handle(base, rvas, ped) {
                     (calls.jump)(&handle);
                     // (The title's command has it opened at once.)
                     (calls.open)(ped, 0, FOR_GOOD);
                 }
             }
-            Told::Open => (calls.open)(ped, 1, FOR_A_MOMENT),
+            Told::Open => (calls.open)(ped, 1, FOR_GOOD),
             Told::Cut => (calls.open)(ped, 0, FOR_GOOD),
             Told::Stop => {
                 (calls.free)(ped, 0, FOR_GOOD);
@@ -268,7 +310,7 @@ mod leonida_parachute_tests {
     const FRIEND: u32 = 0x5041_0001;
 
     fn canopy() -> Canopy {
-        Canopy { peer_id: 1, ped: 2, told: None, down_ms: None, steered_ms: 0, was: AIR_NONE }
+        Canopy::of(1, 2)
     }
 
     #[test]
@@ -299,6 +341,51 @@ mod leonida_parachute_tests {
         };
         assert_eq!(times(&mut c, false), 0, "it landed a moment before its player");
         assert_eq!(times(&mut c, true), usize::from(TOLD_MOST));
+    }
+
+    /// What was seen in the title: the jump takes at once and is over two thirds of a second later, again and again.
+    #[test]
+    fn one_whose_jump_does_not_last_is_told_a_few_times_and_no_more() {
+        let (mut c, mut jumped, mut told) = (canopy(), None, Vec::new());
+        for ms in (0..24_000u64).step_by(16) {
+            let is = match jumped {
+                Some(at) if (50..650).contains(&(ms - at)) => AIR_FREE,
+                _ => AIR_NONE,
+            };
+            if let Some(what) = c.next(AIR_OPEN, is, || true, 1_000 + ms) {
+                told.push(what);
+                jumped = if what == Told::Jump { Some(ms) } else { jumped };
+            }
+        }
+        assert_eq!(told.len(), usize::from(TOLD_MOST), "{told:?}");
+        assert_eq!(told[..4], [Told::Jump, Told::Open, Told::Jump, Told::Open]);
+        // Its player cuts theirs: that is another thing.
+        assert_eq!(c.next(AIR_FREE, AIR_NONE, || true, 30_000), Some(Told::Jump));
+    }
+
+    /// Under an open parachute it is the parachute that is moved, by as much as the character is to be.
+    #[test]
+    fn who_hangs_on_a_parachute_is_moved_with_it() {
+        let mut t = title();
+        t.has_parachutes();
+        let ped = t.make(Kind::Ped, [10.0, 0.0, 100.0]);
+        let canopy = t.make(Kind::Object, [10.0, 0.5, 106.0]);
+        fake_title::hang(ped, canopy);
+        let (is, to) = ([10.0, 0.0, 100.0], [12.0, 0.0, 97.0]);
+        let moved = |t: &fake_title::Title| match t.did()[..] {
+            [Did::Moved(who, at)] => (who, at.map(|v| (v * 100.0).round() / 100.0)),
+            ref other => panic!("{other:?}"),
+        };
+        fake_title::set_air(ped, AIR_FREE);
+        assert_eq!(hangs_on(BASE, &t.table, ped), None, "it is not open");
+        moves_to(BASE, &t.table, ped, is, to);
+        assert_eq!(moved(&t), (ped, to));
+        fake_title::set_air(ped, AIR_OPEN);
+        moves_to(BASE, &t.table, ped, is, to);
+        assert_eq!(moved(&t), (canopy, [12.0, 0.5, 103.0]));
+        // (What it hangs on is gone.)
+        fake_title::remove(canopy);
+        assert_eq!(hangs_on(BASE, &t.table, ped), None);
     }
 
     /// The engine's own code for a friend's character: from an aeroplane to the ground.
@@ -350,9 +437,10 @@ mod leonida_parachute_tests {
             assert!(off < 1.0, "{ms} ms: {off} m");
         }
         let words: Vec<_> = told.iter().map(|t| t.1).collect();
-        // (Each jump is followed by "shut": the command alone has it opened at once.)
-        assert_eq!(words, ["jumps", "shut", "open", "shut", "open", "lands"], "{told:?}");
-        assert!(told[2].0 - 3_000 < 60 && told[3].0 - 8_000 < 60, "{told:?}");
+        // (Without a parachute on its back it would not jump. Each jump is followed by "shut": the command alone has it
+        // opened at once.)
+        assert_eq!(words, ["puts one on", "jumps", "shut", "open", "shut", "open", "lands"], "{told:?}");
+        assert!(told[3].0 - 3_000 < 60 && told[4].0 - 8_000 < 60, "{told:?}");
         let to = fake_title::steered(ped);
         assert!((to[0] - 100.0).abs() < 0.01 && to[2] < 30.0, "to where they are going: {to:?}");
         assert!(CANOPIES.lock().unwrap().is_empty());
@@ -386,7 +474,8 @@ mod leonida_parachute_tests {
         };
         let file = std::fs::read(path).expect("the title's executable");
         let table = RvaTable::leonida_embedded();
-        for key in [PARACHUTE_STATE, TASK_PARACHUTE, FREE_FALL, OPEN_PARACHUTE, TASKS_OF, FIND_TASK, PARACHUTE_TARGET] {
+        let more = [PARACHUTE_TARGET, WEARS_PARACHUTE, PUT_ON_PARACHUTE, CARRIED_BY];
+        for key in [PARACHUTE_STATE, TASK_PARACHUTE, FREE_FALL, OPEN_PARACHUTE, TASKS_OF, FIND_TASK].into_iter().chain(more) {
             let code = place_hook_tests::bytes_in_file::<34>(&file, table.leonida_rva(key.name));
             assert!(code.is_some_and(|code| key.matches(&code)), "{}", key.name);
         }

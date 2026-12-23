@@ -1742,6 +1742,9 @@
   "ped_set_free_fall": "0xb78e60",
   "ped_open_parachute": "0x3206350",
   "parachute_target": "0x3000460",
+  "ped_wears_parachute": "0x147c7b0",
+  "ped_put_on_parachute": "0xd30540",
+  "entity_carried_by": "0x4de6230",
   "parachute_task_table": "0x63b60c0"
  }
 }
