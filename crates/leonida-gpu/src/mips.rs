@@ -158,7 +158,7 @@
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
-//! reserve, which the next textures take. With the use past the target
+//! reserve, which the next textures take ([`holes`]). With the use past the target
 //! from other pools that asks for more free space than the reserve, down
 //! to nothing kept: a heap all of whose textures went is given back to the
 //! system by the allocator. The measure is the heaps' free space and not
@@ -234,6 +234,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
+
+mod holes;
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -2703,10 +2705,10 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let mut short = holes::to_drop([f.used, f.reserve(), f.target()], heaps.saturating_sub(taken), going);
+        while short > 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            short = short.saturating_sub(bytes);
         }
     }
 
