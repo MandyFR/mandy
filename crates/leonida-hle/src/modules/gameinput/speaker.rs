@@ -30,9 +30,10 @@
 //!
 //! The speaker belongs to one connection of one DualSense ([`own`]): only that
 //! pad's reader says what is in its jack and whether it took the report that
-//! sets its output path. Sounds move to `Pad` once both are known, and are the
-//! pad's alone. The setting's "both" also sends the voice to the main output
-//! as it goes there without the speaker: the routing's send for its group
+//! sets its output path. Sounds move to `Pad` once both are known. The voice
+//! goes to the main output too, unless the pad alone was asked for, so that
+//! somebody who listens on the PC has the call as well: as it goes there
+//! without the speaker, by the routing's send for its group
 //! (`0x144de7060`: the group, the voice's gain, its pan from the routing's
 //! frame, its sends). While anything of this is not known, and with the
 //! speaker off, not playing or not there, selector 6 goes to the main output
@@ -153,14 +154,14 @@ fn enabled() -> bool {
     })
 }
 
-/// The sounds on the main output as well: the menu's choice, else
-/// `LEONIDA_DS_SPEAKER=both`.
+/// The sounds on the main output as well, unless the pad alone is the menu's
+/// choice, or `LEONIDA_DS_SPEAKER=pad` where it has none.
 fn both() -> bool {
-    static BOTH: OnceLock<bool> = OnceLock::new();
+    static ALONE: OnceLock<bool> = OnceLock::new();
     match options::chosen(ControllerOption::Speaker) {
-        Some(choice) => choice == 2.0,
+        Some(choice) => choice != 1.0,
         None => {
-            *BOTH.get_or_init(|| std::env::var("LEONIDA_DS_SPEAKER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("both")))
+            !*ALONE.get_or_init(|| std::env::var("LEONIDA_DS_SPEAKER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pad")))
         }
     }
 }
@@ -543,6 +544,16 @@ pub(super) fn route(stream: Option<u64>) {
 /// The speaker stops at once when they are plugged in.
 pub(super) fn headphones(id: u64, plugged: bool) {
     let mut owner = lock(&OWNER);
+    if owner.id != Some(id) {
+        return;
+    }
+    // With every report: a change comes while the title sets its output up.
+    #[cfg(windows)]
+    if let Some(pad) = owner.wired {
+        drop(owner);
+        crate::spatial_fallback::headphones_said(pad, plugged);
+        owner = lock(&OWNER);
+    }
     if owner.id != Some(id) || owner.jack == Some(plugged) {
         return;
     }
@@ -1017,9 +1028,11 @@ static TESTED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(super) static ROUTING: Mutex<()> = Mutex::new(());
 
+/// The speaker there for a test, with the pad alone asked for.
 #[cfg(test)]
 pub(super) fn test(on: bool) {
     TESTED.store(on, Ordering::Release);
+    options::set(ControllerOption::Speaker, on.then_some(1.0));
 }
 
 /// How many frames to take when both streams come from the same mixer
@@ -1970,9 +1983,9 @@ mod tests {
     }
 
     #[test]
-    fn both_is_the_menus_choice_and_keeps_the_main_output() {
+    fn the_main_output_is_kept_unless_the_pad_alone_is_chosen() {
         let _pad = Pad::new(Some(false), true);
-        for (choice, main_too) in [(Some(1.0), 0), (Some(2.0), 1)] {
+        for (choice, main_too) in [(Some(1.0), 0), (Some(2.0), 1), (Some(1.0), 0), (None, 1)] {
             options::set(ControllerOption::Speaker, choice);
             route(None);
             assert_eq!(MAIN_TOO.load(Ordering::Relaxed), main_too);

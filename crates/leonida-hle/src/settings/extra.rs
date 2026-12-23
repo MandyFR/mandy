@@ -702,7 +702,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "ds_speaker",
         store: Store::Menu,
-        values: &[("1", "look.speaker.pad"), ("2", "look.speaker.both"), ("0", "menu.choice.off")],
+        values: &[("2", "look.speaker.both"), ("1", "look.speaker.pad"), ("0", "menu.choice.off")],
         first: None,
     },
     Start { key: "ds_phone", store: Store::Menu, values: ON_OFF, first: None },
@@ -964,6 +964,19 @@ pub(super) fn apply_pad_options(s: &State) {
             options::set(option, o.values[current(s, i)].0.parse().ok().filter(|_| current(s, i) != 0));
         }
     }
+    let kept = menu::value(s, "haptics_gain");
+    if let Some(db) = kept.as_deref().and_then(old_haptics_gain) {
+        tracing::info!(
+            "settings: the haptics gain kept from an earlier version ({db} dB) is not used any more: the DualSense's haptics have the PS5's own level now; F1 > Controls has \"Vibration strength\" and \"Stronger than a PS5\" to change it"
+        );
+    }
+}
+
+/// The haptics' gain in dB that an earlier version's menu kept, if the player
+/// had changed it from its default.
+fn old_haptics_gain(kept: &str) -> Option<&str> {
+    let kept = kept.trim();
+    (kept.parse::<f32>().is_ok_and(|db| db != 8.0)).then_some(kept)
 }
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -1469,6 +1482,11 @@ mod tests {
             assert_eq!(shown(&s).0, auto, "{no}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_gain_the_player_had_changed_is_told() {
+        assert_eq!([" 12 ", "0", "8", "8.0", "", "loud"].map(old_haptics_gain), [Some("12"), Some("0"), None, None, None, None]);
     }
 
     /// An option the command line or a variable fixes says what that gives it, not what the menu's file has.

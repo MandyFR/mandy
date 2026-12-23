@@ -1423,6 +1423,16 @@ pub struct SpatialAudioInit {
     pub init: Function,
     /// Offset in the image of the title's `u8` force-stereo flag.
     pub force_stereo_rva: usize,
+    /// `aud_engine_output_changed_q(engine)`, all of it: what the title's own
+    /// `IMMNotificationClient` calls, on Windows' threads, when the default
+    /// playback device changes. It notes that the output is to be set up
+    /// again, unless that is being done just then; the audio thread sees the
+    /// note, and a thread of the title's runs `aud_engine_init_devices_q`.
+    pub changed: Function,
+    /// How far inside the engine the manager is that `init` is given.
+    pub manager_in_engine: usize,
+    /// Where in the engine the note is, a `u8`.
+    pub changed_note: usize,
 }
 
 /// The title's fence wait and its default comparison helper.
@@ -2776,6 +2786,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         force_stereo_rva: 0x9AE_A534,
+        changed: Function {
+            rva: 0x43A_D600,
+            entry: Code::new(28, 0x2949_16aa_912b_557b),
+            rip_relative: &[],
+        },
+        manager_in_engine: 0x3_CED0,
+        changed_note: 0x3_CEBA,
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
@@ -3277,5 +3294,7 @@ mod tests {
         assert_eq!(s.init.rva, 0x1E7_F580);
         assert_eq!(s.init.entry.length(), 12);
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+        // The note lies before the manager, in the same engine.
+        assert!(s.changed_note < s.manager_in_engine);
     }
 }
