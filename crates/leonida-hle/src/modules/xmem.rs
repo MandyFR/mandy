@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -483,20 +482,23 @@ fn allocate_with_cushion(
     // allocation cannot take the freed span before this request uses it.
     let mut held = cushion.lock().unwrap_or_else(|e| e.into_inner());
     let first = allocate();
-    let (Err(ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY), Some(at)) = (first, *held) else {
+    // Whatever the error: the title does not start without this range, and
+    // full low addresses need not be answered with "not enough memory".
+    let (Err(first_error), Some(at)) = (first, *held) else {
         return first;
     };
     // SAFETY: only the base of our own private reservation is stored here.
     if unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } == 0 {
         // SAFETY: VirtualFree just failed on this thread.
         let error = unsafe { GetLastError() };
-        tracing::warn!(error, "xmem: could not release low address space");
+        tracing::warn!(first_error, error, "xmem: could not release low address space");
         return first;
     }
     *held = None;
     let result = allocate();
     drop(held);
     tracing::info!(
+        first_error,
         recovered = result.is_ok(),
         "xmem: released low address space and retried 32-bit allocation"
     );
@@ -570,7 +572,6 @@ pub extern "system" fn XMemVirtualAlloc(
             );
             if constrained
                 && flags & ADDRESS_32BIT != 0
-                && matches!(error, ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY)
                 && !LOW4G_REPORTED.swap(true, Ordering::Relaxed)
             {
                 lowmap::LowMap::take().log();
@@ -2092,6 +2093,9 @@ pub(crate) fn release_module() -> HleModule {
 mod low4g_tests {
     use super::*;
     use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY,
+    };
 
     const LOW: u64 = GRAPHICS | ADDRESS_32BIT;
 
@@ -2130,13 +2134,38 @@ mod low4g_tests {
     }
 
     #[test]
-    fn fixed_high_successful_and_unrelated_failures_keep_the_reservation() {
+    fn any_failure_of_a_low_request_frees_the_place_and_tries_again() {
+        for error in [
+            ERROR_NOT_ENOUGH_MEMORY,
+            ERROR_OUTOFMEMORY,
+            ERROR_COMMITMENT_LIMIT,
+            ERROR_INVALID_PARAMETER,
+            ERROR_INVALID_ADDRESS,
+        ] {
+            let held = Mutex::new(Some(reserve() as usize));
+            let mut calls = 0;
+            let result = allocate_with_cushion(&held, null_mut(), LOW, || {
+                calls += 1;
+                if calls == 1 {
+                    return Err(error);
+                }
+                host_alloc(null_mut(), PAGE, MEM_RESERVE, PAGE_NOACCESS, LOW, 0)
+            });
+            assert_eq!(calls, 2, "error {error}");
+            assert!(held.lock().unwrap().is_none(), "error {error}");
+            let placed = result.unwrap_or_else(|e| panic!("error {error}, then {e}"));
+            // SAFETY: release the test's own reservation at its base.
+            assert_ne!(unsafe { VirtualFree(placed, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    #[test]
+    fn fixed_high_and_successful_requests_keep_the_reservation() {
         let at = reserve();
         let held = Mutex::new(Some(at as usize));
         for (base, flags, answer) in [
             (at, LOW, Err(ERROR_NOT_ENOUGH_MEMORY)),
             (null_mut(), GRAPHICS, Err(ERROR_NOT_ENOUGH_MEMORY)),
-            (null_mut(), LOW, Err(ERROR_COMMITMENT_LIMIT)),
             (null_mut(), LOW, Ok(at)),
         ] {
             let mut calls = 0;
@@ -2148,7 +2177,7 @@ mod low4g_tests {
             assert_eq!(result, answer);
             assert_eq!(*held.lock().unwrap(), Some(at as usize));
         }
-        // SAFETY: all four cases left our reservation intact.
+        // SAFETY: all three cases left our reservation intact.
         assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
     }
 
