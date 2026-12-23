@@ -13,6 +13,8 @@
 //! does, which a host of today turns away. The invitation is not in what it prints.
 //! Only 127.0.0.1 and private IPv4 addresses are accepted. Its texts are French, like its options.
 
+#[path = "test_player/burning.rs"]
+mod burning;
 #[path = "test_player/doors.rs"]
 mod doors;
 #[path = "test_player/hosts.rs"]
@@ -121,6 +123,14 @@ Faux joueur de test pour le multijoueur.
                                  22 s, éclate à 25 s), une bombe collante 10 m devant (à 30 s, éclate à
                                  35 s) ; un tour de 40 s, recommencé. L'objet qui vole a le modèle du
                                  dernier que l'hôte a lancé : lancez-en un d'abord, ou --objet 0xCLE
+                      brule      marche puis court en cercle à 4 m de l'hôte, et brûle de 4 s à 12 s :
+                                 son personnage doit être en flammes chez l'hôte, et continuer son
+                                 chemin ; un tour de 20 s, recommencé
+                      fumee      à 4 m de l'hôte, sa grenade fume 9 m devant lui, de 4 s à 20 s ; elle
+                                 roule de 3 m pendant la première seconde et demie ; un tour de 30 s,
+                                 recommencé
+                      gaz        la même chose avec du gaz : qui se tient dedans doit suffoquer, si les
+                                 joueurs peuvent se tirer dessus
                       cadeau     propose une arme à l'hôte jusqu'à sa réponse, puis de l'argent
                       loin       reste à 300 m de l'hôte ; quand il vient (F4 > Ensemble > Aller à),
                                  le touche 10 s plus tard et dit si sa vie a baissé (il faut que les
@@ -164,6 +174,9 @@ pub enum Scenario {
     Things,
     Gift,
     Throw,
+    Burn,
+    /// Smoke or gas: the title's kind of it.
+    Cloud(u8),
     Far,
     Borrow,
     Ride,
@@ -199,6 +212,9 @@ impl Scenario {
             "objets" => Self::Things,
             "cadeau" => Self::Gift,
             "lance" => Self::Throw,
+            "brule" => Self::Burn,
+            "fumee" => Self::Cloud(13),
+            "gaz" => Self::Cloud(14),
             "loin" => Self::Far,
             "emprunt" => Self::Borrow,
             "passager" => Self::Ride,
@@ -590,6 +606,8 @@ mod tests {
         assert_eq!(Scenario::parse("hostile-partage"), Some(Scenario::HostileShare));
         assert_eq!(Scenario::parse("loin"), Some(Scenario::Far));
         assert_eq!(Scenario::parse("lance"), Some(Scenario::Throw));
+        assert_eq!(Scenario::parse("brule"), Some(Scenario::Burn));
+        assert_eq!(["fumee", "gaz"].map(Scenario::parse), [Some(Scenario::Cloud(13)), Some(Scenario::Cloud(14))]);
         assert_eq!(Scenario::parse("emprunt"), Some(Scenario::Borrow));
         assert_eq!((c.outfit, c.places, c.ride), (Outfit::Own, PLACES, None));
         let Ok(Command::Join(c)) =
