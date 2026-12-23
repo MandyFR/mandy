@@ -24,6 +24,7 @@
 //! A retired replacement's source (`crates/leonida-gpu/src/retired_shaders.rs`,
 //! which the loader shares) is kept but not compiled. The folder also gets
 //! [`ATLAS_MARK`]: its shadow atlas programs write the layer's layout.
+//! [`MADE_LIST`] beside it names every file made: the layer takes no other.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -109,6 +110,10 @@ fn main() {
 }
 
 include!("../../crates/leonida-gpu/src/retired_shaders.rs");
+
+/// The list of the files made here, one path in the folder a line
+/// (`crates/leonida-gpu/src/shader_replace.rs`, `MADE_LIST`).
+const MADE_LIST: &str = "made-files";
 
 /// The file the loader requires beside the seven programs of the local shadow
 /// atlas (`shader_replace::ATLAS_MARK`): their sources write the atlas as the
@@ -415,6 +420,20 @@ fn replacements() {
         && let Err(e) = std::fs::write(&mark, said)
     {
         failed.push(format!("{}: {e}", mark.display()));
+    }
+    // The list of what is made here: an update of the game's folder leaves the files of older
+    // packages in it, and the game takes those of this list alone.
+    let mut list: Vec<String> = made
+        .iter()
+        .filter_map(|path| Some(path.strip_prefix(&out).ok()?.to_str()?.replace('\\', "/") + "\n"))
+        .collect();
+    list.sort();
+    list.dedup();
+    let (at, list) = (out.join(MADE_LIST), list.concat());
+    if std::fs::read_to_string(&at).ok().as_deref() != Some(&list)
+        && let Err(e) = std::fs::write(&at, &list)
+    {
+        failed.push(format!("{}: {e}", at.display()));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

@@ -755,7 +755,7 @@ pub fn open() -> Result<(), String> {
             let _ = READ_IDENTITY.set(folder_identity(&dir));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
-                let _ = RAW.set(read_raw(&dir.join("raw")));
+                let _ = RAW.set(read_raw(&Made::of(&dir), &dir.join("raw")));
             }
             let files = read(&dir).map(compact)?;
             // They take a table list's word as a slot alone, and their lists through one raw view.
@@ -773,11 +773,11 @@ pub fn open() -> Result<(), String> {
 static RAW: OnceLock<HashMap<ReplacementHash, File>> = OnceLock::new();
 
 /// The usable compute containers of `dir` (and their 2,097,152-slot builds beside them), by hash.
-fn read_raw(dir: &Path) -> HashMap<ReplacementHash, File> {
+fn read_raw(made: &Made, dir: &Path) -> HashMap<ReplacementHash, File> {
     let mut found = HashMap::new();
     let mut refused = 0u64;
     let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect(),
+        Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && made.has(p)).collect(),
         Err(e) => {
             tracing::warn!(folder = %dir.display(), "raw shadows: no raw programs ({e}); the shadows go as before");
             return found;
@@ -788,7 +788,7 @@ fn read_raw(dir: &Path) -> HashMap<ReplacementHash, File> {
         match load(&path) {
             Ok(((hash, "compute"), mut file)) => {
                 let wide = dir.join("heap-2097152").join(path.file_name().expect("a file"));
-                file.wide = load_variant(&wide, &file, "raw wide", &mut refused).map(Box::new);
+                file.wide = load_variant(made, &wide, &file, "raw wide", &mut refused).map(Box::new);
                 found.insert(ReplacementHash::parse(&hash).expect("key() validated the hash"), file);
             }
             Ok(_) => {
@@ -961,6 +961,35 @@ const OLD_SHADOW_ATLAS: [&str; 7] = [
 /// folder's [`OLD_SHADOW_ATLAS`] programs write the translations' layout.
 pub(crate) const ATLAS_MARK: &str = "shadow-atlas-layout";
 
+/// The list `apps/leonida/build.rs` writes into the folder it compiles: the path of each file it
+/// made there, one a line, `/` between folders.
+pub(crate) const MADE_LIST: &str = "made-files";
+
+/// The files of a replacements' folder this build made ([`MADE_LIST`]), or all of them in a
+/// folder without the list. An update writes its files over the older ones and takes none out: a
+/// player who had a package of 2.0.x still has the 2,097,152-slot build of a program that has no
+/// such build any more, which reads other bindings than the one beside it.
+struct Made<'a> {
+    dir: &'a Path,
+    list: Option<std::collections::HashSet<String>>,
+}
+
+impl<'a> Made<'a> {
+    fn of(dir: &'a Path) -> Self {
+        let list = std::fs::read_to_string(dir.join(MADE_LIST)).ok();
+        Self { dir, list: list.map(|text| text.lines().map(str::to_owned).collect()) }
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        self.list.as_ref().is_none_or(|list| {
+            path.strip_prefix(self.dir)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|name| list.contains(&name.replace('\\', "/")))
+        })
+    }
+}
+
 /// Whether a file of a replacements' folder is for a program of
 /// [`OLD_SHADOW_ATLAS`] (its container, or a declaration beside it).
 fn old_shadow_atlas(path: &Path) -> bool {
@@ -988,7 +1017,19 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             file_names(&gone).join(", ")
         );
     }
-    let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.file_name().is_none_or(|n| n != ATLAS_MARK)).collect();
+    let paths: Vec<PathBuf> =
+        paths.into_iter().filter(|p| p.file_name().is_none_or(|n| n != ATLAS_MARK && n != MADE_LIST)).collect();
+    let made = Made::of(dir);
+    let (paths, others): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| made.has(p));
+    if !others.is_empty() {
+        tracing::warn!(
+            folder = %dir.display(),
+            "shader replacements: {} files this build did not make are not used ({}): an older package's, or your \
+             own, which the game takes once {MADE_LIST} is out of the folder",
+            others.len(),
+            file_names(&others).join(", ")
+        );
+    }
     let (old, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| !marked && old_shadow_atlas(p));
     if !old.is_empty() {
@@ -1070,7 +1111,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         }
     }
     promote(&mut files, bound, &mut refused);
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(&made, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -1139,8 +1180,12 @@ fn promote(files: &mut HashMap<(String, &'static str), File>, paths: Vec<PathBuf
     }
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+fn load_variant(made: &Made, path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
     if !path.is_file() {
+        return None;
+    }
+    if !made.has(path) {
+        tracing::warn!(file = %path.display(), "{label} shader replacement not used: not of this build ({MADE_LIST})");
         return None;
     }
     match load(path) {
@@ -1174,16 +1219,18 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    let dir = made.dir;
     for file in files.values_mut() {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+        file.wide = load_variant(made, &dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        if let Some(mut od) = load_variant(made, &dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
+                made,
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
                 file,
                 "-Od wide",
@@ -1193,9 +1240,9 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             file.od = Some(Box::new(od));
         }
         let unguarded_dir = dir.join("committed-unguarded");
-        if let Some(mut unguarded) = load_variant(&unguarded_dir.join(&fname), file, "unguarded", refused) {
+        if let Some(mut unguarded) = load_variant(made, &unguarded_dir.join(&fname), file, "unguarded", refused) {
             unguarded.wide =
-                load_variant(&unguarded_dir.join("heap-2097152").join(&fname), file, "unguarded wide", refused)
+                load_variant(made, &unguarded_dir.join("heap-2097152").join(&fname), file, "unguarded wide", refused)
                     .map(Box::new);
             file.unguarded = Some(Box::new(unguarded));
         }
@@ -2195,6 +2242,44 @@ mod tests {
         all.push(kept.to_owned());
         all.sort();
         assert_eq!(hashes(super::read(dir.path()).unwrap()), all, "the mark is no replacement of its own");
+    }
+
+    /// A player's folder keeps what older packages put there: beside the build's list, a program and a 2,097,152-slot
+    /// build that are not in it are not used, and what is in it is, in every folder of variants.
+    #[test]
+    fn beside_the_builds_list_an_older_packages_files_are_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = empty_compute();
+        let (ours, both, theirs) = ("0000000000000001", "0000000000000002", "0000000000000003");
+        let subs = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "committed-unguarded"];
+        for sub in subs {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+            for hash in [ours, both, theirs] {
+                std::fs::write(dir.path().join(sub).join(format!("{hash}.compute.dxil")), &container).unwrap();
+            }
+        }
+        let read = || {
+            let files = super::read(dir.path()).unwrap();
+            let mut found: Vec<(String, [bool; 4])> = files
+                .into_iter()
+                .map(|((hash, _), f)| {
+                    let od_wide = f.od.as_ref().is_some_and(|od| od.wide.is_some());
+                    (hash, [f.wide.is_some(), f.od.is_some(), od_wide, f.unguarded.is_some()])
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let all = [ours, both, theirs].map(|h| (h.to_owned(), [true; 4]));
+        assert_eq!(read(), all, "a folder without the list is taken whole");
+        let list = [
+            format!("{ours}.compute.dxil"),
+            format!("{both}.compute.dxil"),
+            format!("heap-2097152/{both}.compute.dxil"),
+            format!("nvidia-od/{both}.compute.dxil"),
+        ];
+        std::fs::write(dir.path().join(super::MADE_LIST), list.map(|l| l + "\n").concat()).unwrap();
+        assert_eq!(read(), [(ours.to_owned(), [false; 4]), (both.to_owned(), [true, true, false, false])]);
     }
 
     /// A retired replacement's files are skipped by their whole `<hash>.<stage>`, in any folder.
