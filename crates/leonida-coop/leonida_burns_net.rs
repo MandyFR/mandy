@@ -51,7 +51,7 @@ use menyoo_mp_proto::burns::{BurnsMsg, BurnsPacket, Fire, MAX_FIRES, MAX_THROWN,
 const FIRES_SOONEST_MS: u64 = 150;
 const FIRES_AGAIN_MS: u64 = 1_000;
 /// For this long after a change it is said again as often as may be.
-const CHANGED_MS: u64 = 450;
+const CHANGED_MS: u64 = 750;
 /// What flies is said this often, and what rests or that there is nothing, this often.
 const FLIES_EVERY_MS: u64 = 66;
 const NOTHING_EVERY_MS: u64 = 2_000;
