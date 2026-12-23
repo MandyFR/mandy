@@ -16,6 +16,8 @@
 mod player;
 #[path = "test_player/race.rs"]
 mod race;
+#[path = "test_player/ride.rs"]
+mod ride;
 #[path = "test_player/self_test.rs"]
 mod self_test;
 #[path = "test_player/share.rs"]
@@ -24,10 +26,12 @@ mod share;
 mod sim_host;
 #[path = "test_player/visit.rs"]
 mod visit;
+#[path = "test_player/wears.rs"]
+mod wears;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use leonida_invite::{Found, Secret};
 use leonida_mp::{DEFAULT_COOP_PORT, truncate_utf8_bytes};
@@ -39,6 +43,9 @@ const STATE_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_PLAYERS: usize = 7;
 /// What the state packet keeps of a name.
 const MAX_NAME_BYTES: usize = 12;
+/// The driver's place included.
+const PLACES: u8 = 4;
+const MAX_PLACES: u8 = 16;
 
 const USAGE: &str = "\
 Faux joueur de test pour le multijoueur.
@@ -55,6 +62,8 @@ Faux joueur de test pour le multijoueur.
   --players N         nombre de faux joueurs en même temps, 1 à 7 (1)
   --objet 0xCLE       modèle de l'objet du scénario objets, par sa clé de 64 bits ; sans elle, celui
                       du premier objet que l'hôte partage
+  --tenue NOM         hote : porte ce que porte l'hôte, et prend son personnage ; nue : ne porte rien.
+                      Avec tous les scénarios ; sans elle, l'hôte lui donne la tenue du personnage
   --scenario NOM      marche     marche puis court en cercle à 4 m de l'hôte (par défaut)
                       visee      vise et tire en l'air
                       vehicule   monte en voiture, tourne à 12 m, redescend
@@ -74,6 +83,15 @@ Faux joueur de test pour le multijoueur.
                       emprunt    prend la voiture d'où l'hôte vient de descendre, la conduit 10 s et
                                  quitte la partie dedans ; les autres joueurs (--players 2) disent
                                  combien de voitures du menu F4 l'hôte a encore
+                      passager   attend à 4 m, sans bouger ; quand l'hôte est au volant d'un véhicule
+                                 arrêté depuis 1 s, monte par la portière, reste assis tant que
+                                 l'hôte conduit et descend avec lui ; 5 s à pied, puis recommence.
+                                 L'heure (UTC) de chaque touche, de chaque place prise et de chaque
+                                 descente est dite. Le joueur 1 prend la place 1, le 2 la place 2...
+                        --places N   places du véhicule, celle du conducteur comprise, 2 à 16 (4) :
+                                     l'hôte ne les dit pas ; qui n'en a pas reste à pied
+                        --trajet N   descend N secondes après s'être assis, dès que le véhicule est
+                                     arrêté, même si l'hôte reste au volant
                       hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
                                  trop, trop loin, trop souvent, faux modèles, paquets abîmés
                       chat       envoie un message
@@ -96,10 +114,22 @@ pub enum Scenario {
     Gift,
     Far,
     Borrow,
+    Ride,
     HostileShare,
     Chat,
     Mute,
     Vanish,
+}
+
+/// What the player says it wears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outfit {
+    /// Nothing is said of it.
+    Own,
+    /// What the host does.
+    Host,
+    /// Nothing.
+    Bare,
 }
 
 impl Scenario {
@@ -115,6 +145,7 @@ impl Scenario {
             "cadeau" => Self::Gift,
             "loin" => Self::Far,
             "emprunt" => Self::Borrow,
+            "passager" => Self::Ride,
             "hostile-partage" => Self::HostileShare,
             "chat" => Self::Chat,
             "muet" => Self::Mute,
@@ -140,6 +171,10 @@ pub struct Config {
     pub scenario: Scenario,
     /// The model of the object of [`Scenario::Things`].
     pub object: Option<u64>,
+    pub outfit: Outfit,
+    /// Those of the host's vehicle, for [`Scenario::Ride`], and how long a ride is.
+    pub places: u8,
+    pub ride: Option<Duration>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -180,6 +215,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut players = 1;
     let mut scenario = Scenario::Walk;
     let mut object = None;
+    let mut outfit = Outfit::Own;
+    let mut places = PLACES;
+    let mut ride = None;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -220,6 +258,24 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                 let key = v.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok());
                 object = Some(key.ok_or_else(|| format!("--objet : {v} n'est pas une clé 0x..."))?);
             }
+            "--tenue" => {
+                outfit = match value()?.as_str() {
+                    "hote" | "hôte" => Outfit::Host,
+                    "nue" => Outfit::Bare,
+                    v => return Err(format!("--tenue : hote ou nue, pas {v}")),
+                };
+            }
+            "--places" => {
+                places = value()?
+                    .parse()
+                    .ok()
+                    .filter(|n| (2..=MAX_PLACES).contains(n))
+                    .ok_or("--places : un nombre de 2 à 16")?;
+            }
+            "--trajet" => {
+                let seconds = value()?.parse().ok().filter(|n| (1..=86_400).contains(n));
+                ride = Some(Duration::from_secs(seconds.ok_or("--trajet : un nombre de 1 à 86400")?));
+            }
             "--scenario" => {
                 let v = value()?;
                 scenario = Scenario::parse(&v).ok_or_else(|| format!("scénario inconnu : {v}"))?;
@@ -236,6 +292,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         players,
         scenario,
         object,
+        outfit,
+        places,
+        ride,
     }))
 }
 
@@ -271,6 +330,13 @@ fn player_name(base: &str, index: usize, count: usize) -> String {
     name
 }
 
+/// As in the log of the game: 00:05:16.1.
+fn time_of_day(now: SystemTime) -> String {
+    let ms = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let s = ms / 1000 % 86_400;
+    format!("{:02}:{:02}:{:02}.{}", s / 3600, s / 60 % 60, s % 60, ms % 1000 / 100)
+}
+
 /// Plays the scenario with every player from this one thread, then leaves. `print` shows a line a
 /// second for each player.
 pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
@@ -289,6 +355,13 @@ pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
         if now >= next_state {
             for p in &mut players {
                 p.tick(now);
+            }
+            for p in &mut players {
+                for said in p.take_news() {
+                    if print {
+                        println!("[{} UTC] {} : {said}", time_of_day(SystemTime::now()), p.name);
+                    }
+                }
             }
             next_state += STATE_INTERVAL;
             if next_state < now {
@@ -423,6 +496,14 @@ mod tests {
         assert_eq!(Scenario::parse("hostile-partage"), Some(Scenario::HostileShare));
         assert_eq!(Scenario::parse("loin"), Some(Scenario::Far));
         assert_eq!(Scenario::parse("emprunt"), Some(Scenario::Borrow));
+        assert_eq!((c.outfit, c.places, c.ride), (Outfit::Own, PLACES, None));
+        let Ok(Command::Join(c)) =
+            parse("--to 127.0.0.1 --scenario passager --places 2 --trajet 20 --tenue hote")
+        else {
+            panic!("a ride in the host's clothes must be read");
+        };
+        assert_eq!((c.scenario, c.outfit, c.places), (Scenario::Ride, Outfit::Host, 2));
+        assert_eq!(c.ride, Some(Duration::from_secs(20)));
         let Ok(Command::Join(c)) = parse("--to 127.0.0.1 --scenario objets --objet 0xAB") else {
             panic!("an object by its key must be read");
         };
@@ -452,11 +533,20 @@ mod tests {
             "--to 127.0.0.1 --seconds 0",
             "--to 127.0.0.1 --scenario vole",
             "--to 127.0.0.1 --objet borne",
+            "--to 127.0.0.1 --tenue rouge",
+            "--to 127.0.0.1 --places 1",
+            "--to 127.0.0.1 --trajet 0",
             "--to 127.0.0.1 --what",
             "--to",
         ] {
             assert!(parse(no).is_err(), "{no}");
         }
+    }
+
+    #[test]
+    fn the_time_is_that_of_the_games_log() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(86_400_000 * 20_000 + 316_190);
+        assert_eq!(time_of_day(at), "00:05:16.1");
     }
 
     #[test]
