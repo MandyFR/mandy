@@ -2225,19 +2225,17 @@ fn picks_wanted() -> std::sync::MutexGuard<'static, Option<std::collections::Has
 /// it: its view made if it is not, its host copy found or made.
 fn look_at(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, index: u32) -> Option<Picked> {
     let handle = heap.handle(index)?;
-    look_whole(host, index, handle)?.1
+    look_whole(host.mirror(index, handle, true)?, handle).1
 }
 
-/// Slot `index`, whose record is at `handle`, made for a draw where it is
-/// not (`HostHeap::mirror`), with what it reads; `None` where the record names
-/// no view.
-fn look_whole(host: &crate::descriptor::host::HostHeap, index: u32, handle: u64) -> Option<(crate::descriptor::View, Option<Picked>)> {
-    let view = host.mirror(index, handle, true)?;
+/// `view`, which a slot whose record is at `handle` was just made from, with
+/// what it reads.
+fn look_whole(view: crate::descriptor::View, handle: u64) -> (crate::descriptor::View, Option<Picked>) {
     let picked = crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| {
         let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
         Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
     });
-    Some((view, picked))
+    (view, picked)
 }
 
 /// What a thread of the pass found of a slot (`crate::viewpass`).
@@ -5599,7 +5597,11 @@ impl State {
                 if !writes || (holds && crate::slotfree::waits(handle)) {
                     return None;
                 }
-                Some(look_whole(host, index, handle).map_or(Looked::Nothing, |(view, picked)| Looked::Whole(view, picked)))
+                // Made for the pass: what is found here it keeps.
+                Some(host.mirror_in_pass(index, handle).map_or(Looked::Nothing, |view| {
+                    let (view, picked) = look_whole(view, handle);
+                    Looked::Whole(view, picked)
+                }))
             })
         };
         let (threads, share) = (crate::viewpass::threads(), crate::viewpass::share());
@@ -5628,7 +5630,7 @@ impl State {
                     (Some(view), None, Some(picked))
                 }
                 Some(Looked::Nothing) => (None, None, None),
-                None => (handle.and_then(|handle| host.mirror(index, handle, true)), None, None),
+                None => (handle.and_then(|handle| host.mirror_in_pass(index, handle)), None, None),
             };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {

@@ -164,6 +164,12 @@ pub(crate) enum By {
     Write,
     /// A draw that reads the slot through a table, or a pass for one.
     Draw,
+    /// The pass over the heap's buffer views (`crate::draw`
+    /// `State::heap_buffers`), as a draw's: it keeps what the slot reads as it
+    /// makes it, so the making does not name the slot for the next pass
+    /// ([`HostHeap::buffer_changes`]). It did, and each slot written was looked
+    /// at by two passes (`LEONIDA_VIEW_PASS_ONCE=0` has it so).
+    Pass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -1578,6 +1584,13 @@ impl HostHeap {
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
     fn note_buffer(&self, index: u32, view: Option<&View>) {
+        self.note_buffer_by(index, view, true);
+    }
+
+    /// [`HostHeap::note_buffer`]; without `named` the next
+    /// [`HostHeap::buffer_changes`] does not give the slot: the pass that
+    /// asks for them is the one that makes it, and keeps what it found of it.
+    fn note_buffer_by(&self, index: u32, view: Option<&View>, named: bool) {
         if self.sampler {
             return;
         }
@@ -1621,7 +1634,7 @@ impl HostHeap {
         if held != stride.is_some() {
             self.buffers.set(index, stride.is_some());
         }
-        if held || stride.is_some() {
+        if named && (held || stride.is_some()) {
             self.changed.insert(index);
         }
     }
@@ -2016,6 +2029,12 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// [`HostHeap::mirror`] for the pass over the heap's buffer views
+    /// ([`By::Pass`]).
+    pub(crate) fn mirror_in_pass(&self, index: u32, handle: u64) -> Option<View> {
+        self.mirror_by(index, handle, if crate::perf_flags::view_pass_once() { By::Pass } else { By::Draw })
+    }
+
     /// [`HostHeap::mirror`] for a draw, on a thread that must write
     /// nothing (`crate::viewpass`): the view, where the slot was made from
     /// the record it has now, so that the making writes nothing and
@@ -2064,7 +2083,9 @@ impl HostHeap {
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool, batch: Option<&mut remake::RemakeBatch>) -> Option<View> {
         let _zone = leonida_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::Pass);
+        // Whether the slot is named for the next pass over the buffer views.
+        let named = by != By::Pass;
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -2211,14 +2232,14 @@ impl HostHeap {
                 );
                 if self.holds {
                     // (the stride goes before the descriptor it is of)
-                    self.note_buffer(index, None);
+                    self.note_buffer_by(index, None, named);
                 }
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer_by(index, None, named);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer_by(index, None, named);
             } else {
                 if by == By::Drain && self.holds {
                     // A view left for later has a stride in the table though its
@@ -2280,7 +2301,7 @@ impl HostHeap {
             // the descriptor is there (below); an old one is cleared before a texture's.
             let stride_late = (self.kinds || self.holds) && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());
             if !stride_late {
-                self.note_buffer(index, Some(&view));
+                self.note_buffer_by(index, Some(&view), named);
             }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -2411,7 +2432,7 @@ impl HostHeap {
                 // (The order of this thread's writes alone: the hold on a freed slot is what
                 // keeps the card from a slot written again.)
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
-                self.note_buffer(index, Some(&view));
+                self.note_buffer_by(index, Some(&view), named);
             }
         }
         Some(view)

@@ -125,6 +125,15 @@ pub(crate) fn slot_bits() -> bool {
     env_default_on(&ON, "LEONIDA_SLOT_BITS", "a view heap's buffer slots, and those written, a bit each with no lock")
 }
 
+/// Whether a slot the pass over the heap's buffer views makes is not named
+/// for the next pass by that making (`LEONIDA_VIEW_PASS_ONCE`,
+/// `crate::descriptor::host::By::Pass`; on by default, `0` has every slot
+/// written looked at by two passes, as before).
+pub(crate) fn view_pass_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_VIEW_PASS_ONCE", "a slot the buffer views' pass makes is not looked at again by the next")
+}
+
 /// How many answers to "which host copy answers for this title memory" a
 /// thread keeps (`LEONIDA_KEPT_ANSWERS`, `crate::shadow` `kept`): 16 by
 /// default, of the fed heap and of any other title buffer, each until a
