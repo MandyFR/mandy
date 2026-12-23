@@ -6659,6 +6659,7 @@ extern "system" fn can_attacker_damage_victim_detour(
     weapon_info: u64,
     victim: u64,
 ) -> u8 {
+    note_touched(attacker, victim); // Leonida: (`leonida_blows.rs`).
     let hurt_on = (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_HURT_PROTECTED_NPCS) != 0;
     let local_ped = LOCAL_PED_PTR_SAFEHOUSE.load(Ordering::Relaxed);
     if should_bypass_can_attacker_damage_victim(hurt_on, attacker, victim, local_ped) {
