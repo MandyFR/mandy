@@ -634,11 +634,13 @@ pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
     RESET_AFTER.store(s.reset.after, Release);
 }
 
-/// A heap of a past layout that is still alive: no reference of ours, its
-/// address leaves [`PAST`] as the host destroys it ([`heap_destroyed`]).
+/// The heaps of a past layout that are still alive, their addresses and bytes:
+/// no reference of ours, each leaves [`PAST`] as the host destroys it
+/// ([`heap_destroyed`]). Looked for together: a layout made in a frame reset has a
+/// heap a piece (13 of 64 MB in play at 1440p, and up to 60 of 16 MB), and what
+/// holds one holds those behind it ([`chain`]).
 struct Past {
-    heap: usize,
-    bytes: u64,
+    heaps: Vec<(usize, u64)>,
     since: std::time::Instant,
     /// What holds it was looked for.
     looked: bool,
@@ -657,42 +659,55 @@ fn past() -> std::sync::MutexGuard<'static, Vec<Past>> {
 /// The host destroyed the pool's heap that was at `heap` (`crate::hostmem`), or
 /// the next placement took it over.
 pub(crate) fn heap_destroyed(heap: usize) {
-    past().retain(|p| p.heap != heap);
+    over_with(&mut past(), heap);
 }
 
-/// Of `past`, those held for [`HELD_LONG`] at `now`, each given once: address
-/// and bytes.
-fn held_long(past: &mut [Past], now: std::time::Instant) -> Vec<(usize, u64)> {
+fn over_with(past: &mut Vec<Past>, heap: usize) {
+    past.retain_mut(|p| {
+        p.heaps.retain(|h| h.0 != heap);
+        !p.heaps.is_empty()
+    });
+}
+
+/// Of `past`, those held for [`HELD_LONG`] at `now`, each layout given once: its
+/// heaps, address and bytes.
+fn held_long(past: &mut [Past], now: std::time::Instant) -> Vec<Vec<(usize, u64)>> {
     let long = past.iter_mut().filter(|p| !p.looked && now.saturating_duration_since(p.since) >= HELD_LONG);
     long.map(|p| {
         p.looked = true;
-        (p.heap, p.bytes)
+        p.heaps.clone()
     })
     .collect()
 }
 
-/// Says once what holds each past heap that did not go (hundreds of MB of an 8
-/// GB card), and has the slots among it that show released objects made null as
-/// any other. On a thread of its own: it asks every slot.
+/// Says once what holds the heaps of each past layout that did not go (hundreds
+/// of MB of an 8 GB card), and has the slots among it that show released objects
+/// made null as any other. On a thread of its own: it asks every slot, once a
+/// layout.
 fn look_for_holders() {
     let held = held_long(&mut past(), std::time::Instant::now());
     if held.is_empty() {
         return;
     }
     let look = move || {
-        for (heap, bytes) in held {
-            let holders = crate::descriptor::holders(heap);
-            if !past().iter().any(|p| p.heap == heap) {
+        for heaps in held {
+            let holders = crate::descriptor::holders(&heaps.iter().map(|h| h.0).collect());
+            let still: Vec<u64> = {
+                let past = past();
+                heaps.iter().filter(|h| past.iter().any(|p| p.heaps.contains(h))).map(|h| h.1).collect()
+            };
+            if still.is_empty() {
                 continue;
             }
             tracing::info!(
-                mb = bytes >> 20,
+                heaps = still.len(),
+                mb = still.iter().sum::<u64>() >> 20,
                 slots_of_released_objects = holders.expired.len(),
                 slots_of_live_objects = holders.live,
                 slots_by_address = holders.placed,
                 other_slots = holders.other,
                 not_asked = holders.busy,
-                "alias pool: a past placement's heap is still held after ten seconds (LEONIDA_ALIAS_LET_GO)"
+                "alias pool: a past placement's heaps are still held after ten seconds (LEONIDA_ALIAS_LET_GO)"
             );
             retry_views(holders.expired, 0);
         }
@@ -767,8 +782,11 @@ pub(crate) fn unreleased(ids: &[u64]) -> usize {
 
 /// `heaps`, of a layout that is over, are looked for until the host destroys them.
 fn note_past(heaps: &[ID3D12Heap]) {
-    let since = std::time::Instant::now();
-    past().extend(heaps.iter().map(|heap| Past { heap: heap.as_raw() as usize, bytes: heap_size(heap), since, looked: false }));
+    if heaps.is_empty() {
+        return;
+    }
+    let heaps = heaps.iter().map(|heap| (heap.as_raw() as usize, heap_size(heap))).collect();
+    past().push(Past { heaps, since: std::time::Instant::now(), looked: false });
 }
 
 /// The layouts `retired` are over: said, and their heaps noted for the next
@@ -3086,14 +3104,19 @@ mod let_go_tests {
     }
 
     #[test]
-    fn a_past_heap_is_looked_into_once_and_only_when_it_stays() {
+    fn a_past_layout_is_looked_into_once_whatever_its_pieces_and_only_when_some_stay() {
         let since = std::time::Instant::now();
-        let heap = |heap, since| Past { heap, bytes: 8, since, looked: false };
-        let mut past = vec![heap(1, since), heap(2, since + HELD_LONG / 2)];
+        let layout = |heaps: std::ops::Range<usize>, since| Past { heaps: heaps.map(|h| (h, 8)).collect(), since, looked: false };
+        // One of 90 pieces, the first 60 of which went, and one of one heap.
+        let mut past = vec![layout(1..91, since), layout(100..101, since + HELD_LONG / 2)];
+        (1..61).for_each(|heap| over_with(&mut past, heap));
         assert!(held_long(&mut past, since + HELD_LONG - std::time::Duration::from_millis(1)).is_empty());
-        assert_eq!(held_long(&mut past, since + HELD_LONG), [(1, 8)]);
-        assert_eq!(held_long(&mut past, since + 2 * HELD_LONG), [(2, 8)]);
+        let held = held_long(&mut past, since + HELD_LONG);
+        assert_eq!(held, [(61..91).map(|h| (h, 8)).collect::<Vec<_>>()], "one look for all of them");
+        assert_eq!(held_long(&mut past, since + 2 * HELD_LONG), [[(100, 8)]]);
         assert!(held_long(&mut past, since + 3 * HELD_LONG).is_empty());
+        (61..91).for_each(|heap| over_with(&mut past, heap));
+        assert_eq!(past.len(), 1, "a layout with no heap left is over");
     }
 
     #[test]

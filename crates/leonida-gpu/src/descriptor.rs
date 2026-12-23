@@ -367,7 +367,7 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     cleared
 }
 
-/// What keeps a heap of the alias pool alive among the title's view slots
+/// What keeps heaps of the alias pool alive among the title's view slots
 /// ([`holders`]).
 #[derive(Default)]
 pub(crate) struct Holders {
@@ -382,7 +382,7 @@ pub(crate) struct Holders {
 }
 
 impl Holders {
-    /// A slot made from the view numbered `key` (0: none) holds the heap;
+    /// A slot made from the view numbered `key` (0: none) holds one of the heaps;
     /// `expired` asks whether an object's view is.
     fn note(&mut self, key: u64, expired: impl FnOnce(u32, u32) -> bool) {
         let (i, generation) = (key as u32, (key >> 32) as u32);
@@ -397,10 +397,10 @@ impl Holders {
     }
 }
 
-/// The view slots that hold a resource lying in the heap at address `heap`
-/// (`crate::poolheap::held_heap`). Asks every slot of every heap, each lock for a
-/// moment and never waited for: not for a frame's thread.
-pub(crate) fn holders(heap: usize) -> Holders {
+/// The view slots that hold a resource lying in one of the heaps at the addresses
+/// `of` (`crate::poolheap::held_heap`). Asks every slot of every heap of views,
+/// each lock for a moment and never waited for: not for a frame's thread.
+pub(crate) fn holders(of: &std::collections::HashSet<usize>) -> Holders {
     let mut out = Holders::default();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(_, _, at) in heaps.iter() {
@@ -409,7 +409,7 @@ pub(crate) fn holders(heap: usize) -> Holders {
         if views.desc.kind == VIEWS_KIND
             && let Some(Some(host)) = views.host.get()
         {
-            host.holders(heap, &mut out);
+            host.holders(of, &mut out);
         }
     }
     out
