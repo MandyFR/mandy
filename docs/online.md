@@ -208,6 +208,12 @@ host does not send its own, and a guest's go on while the streets are the host's
 vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
 
+**Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
+once, however close they come. Where the players may shoot each other, each is hurt by them on their own PC, by what
+burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
+(`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
+A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours.
+
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
 (`crates/leonida-mp/src/looks.rs`).
 

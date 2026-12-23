@@ -7585,23 +7585,8 @@ pub fn report_local_explosion(pos: [f32; 3], explosion_tag: i32, dmg_scale: f32)
     let tag = explosion_tag.clamp(-1, 255);
     rt.recent_remote_explosions
         .retain(|e| now_ms.saturating_sub(e.2) < 1_500);
-    if rt
-        .recent_remote_explosions
-        .iter()
-        .any(|e| dist3(e.0, pos) <= 5.0)
-    {
-        return false;
-    }
-    rt.recent_local_explosions
-        .retain(|e| now_ms.saturating_sub(e.2) < 500);
-    if rt
-        .last_explosion_tx_ms
-        .is_some_and(|prev_ms| now_ms.saturating_sub(prev_ms) < 120)
-        || rt
-            .recent_local_explosions
-            .iter()
-            .any(|e| e.1 == tag && dist3(e.0, pos) <= 3.0)
-    {
+    // Leonida: a player's own is not another's that came before it, nor lost for coming fast (`leonida_burns_net.rs`).
+    if !is_worth_telling(&mut rt, pos, tag, now_ms) {
         return false;
     }
     if rt.recent_local_explosions.len() >= 16 {
@@ -19220,7 +19205,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             .retain(|e| now_ms.saturating_sub(e.2) < 1_500);
                         let dup = rt.recent_remote_explosions.iter().any(|e| {
                             e.1 == *explosion_tag
-                                && dist3(e.0, *pos) <= 2.0
+                                && dist3(e.0, *pos) <= SAME_BLAST_M // Leonida: two metres were two grenades.
                                 && now_ms.saturating_sub(e.2) < 250
                         });
                         if rt.recent_remote_explosions.len() >= 24 {
@@ -22321,6 +22306,7 @@ include!("../leonida_course.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
+include!("../leonida_burns_net.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");

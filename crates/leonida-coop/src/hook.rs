@@ -6671,6 +6671,10 @@ extern "system" fn can_attacker_damage_victim_detour(
             for (dst, src) in proxies.iter_mut().zip(COOP_PVP_PROXY_PEDS.iter()) {
                 *dst = src.load(Ordering::Relaxed);
             }
+            // Leonida: an explosion or a fire is found by who stands in it (`leonida_blasts.rs`).
+            if let Some(may) = may_blast_between_players(attacker, weapon_info, victim, coop_local, &proxies) {
+                return u8::from(may);
+            }
             if let Some(may) = may_hurt_between_players(attacker, victim, coop_local, &proxies) {
                 return u8::from(may);
             }
@@ -39233,19 +39237,21 @@ fn scan_local_active_explosions_for_coop(
             live_ptrs.push(e_ptr);
         }
     }
+    // Leonida: told apart by when they were born as well (`blast_id`).
+    let live: Vec<(u64, u64)> = live_ptrs.iter().map(|&e| (blast_id(&mut reader, e), e)).collect();
     // Silent baseline seed on first scan after Co-Op start so pre-existing slots never trigger phantom audio!
     if !COOP_EXPLOSION_SCAN_SEEDED.swap(true, Ordering::AcqRel) {
         seen.clear();
-        for &e_ptr in &live_ptrs {
-            seen.push((e_ptr, now));
+        for &(id, _) in &live {
+            seen.push((id, now));
         }
         return;
     }
     seen.retain(|&(p, seen_at)| {
-        live_ptrs.contains(&p) || now.saturating_duration_since(seen_at) < Duration::from_secs(8)
+        live.iter().any(|&(id, _)| id == p) || now.saturating_duration_since(seen_at) < Duration::from_secs(8)
     });
-    for e_ptr in live_ptrs {
-        if seen.iter().any(|&(p, _)| p == e_ptr) {
+    for (id, e_ptr) in live {
+        if seen.iter().any(|&(p, _)| p == id) {
             continue;
         }
         let Some(tag) = reader.read::<i32>(e_ptr as usize) else {
@@ -39257,7 +39263,8 @@ fn scan_local_active_explosions_for_coop(
         if !epos4[0].is_finite() || !epos4[1].is_finite() || !epos4[2].is_finite() {
             continue;
         }
-        seen.push((e_ptr, now));
+        seen.push((id, now));
+        note_who_made_it(base, rvas, &mut reader, e_ptr, [epos4[0], epos4[1], epos4[2]]); // Leonida.
         if !is_syncable_coop_explosion_tag(tag) {
             continue;
         }
@@ -43814,6 +43821,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     local_passive,
                     attacker_passive,
                 ) && !local_god
+                    && !is_theirs_to_find(base, rvas, hit_wep) // Leonida: an older version sends those too.
                     && target_peer_id != 0
                     && target_peer_id == my_peer_id
                 {
@@ -44919,7 +44927,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             ms_since_atk,
                             local_inflicted,
                             false,
-                        );
+                        ) && !is_theirs_to_find(base, rvas, weapon_hash); // Leonida.
                         if attributed_to_local {
                             hp_dropped_this_tick = true;
                             let lethal = cur_hp <= 1.0;
@@ -44997,6 +45005,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 hp_map.push((peer.peer_id, p_ptr, cur_hp));
             }
         }
+        spare_from_blasts(base, rvas, p_ptr, !peer_pvp_blocked); // Leonida.
         // Bounded 0..=180 ms melee-impact fallback window (`GH #101` `v4.2.6`): if local player swings
         // melee facing a live proxy ped within `<= 2.8 m` (`max(body_dot, cam_dot) > 0.30`) with
         // `friendly_fire = true` and engine HP didn't drop, deliver strictly 1 hit per swing!
@@ -57678,6 +57687,7 @@ include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
+include!("../leonida_blasts.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
 include!("../leonida_walk.rs");
