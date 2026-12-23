@@ -162,6 +162,8 @@ struct Own {
     entity: u64,
     number: u32,
     car: bool,
+    /// The title's kind of a vehicle, for the log.
+    kind: u8,
     place: [f32; 3],
     since: u64,
 }
@@ -244,7 +246,7 @@ fn may_ask(asked: &mut Vec<Asked>, own: Own, tick: u64, stands: impl Fn(&Own) ->
     if ask {
         a.times += 1;
         if a.times == ASK_TIMES {
-            let what = if own.car { "car" } else { "passer-by" };
+            let what = if own.car { format!("vehicle of kind {}", own.kind) } else { "passer-by".to_owned() };
             tracing::info!(target: "leonida_coop::proxy", "a {what} of this game's own streets is made again on the spot: out of sight if it comes back");
         }
     }
@@ -274,7 +276,8 @@ fn ask_once(base: u64, rvas: &RvaTable, goes: &mut Vec<u64>, tick: u64) -> Vec<u
         if is == Standing::Gone {
             return false;
         }
-        let own = Own { entity: e, number, car, place, since: seen_since(e, number, tick) };
+        let kind = if car { vehicle_kind(rvas, e).unwrap_or(0) } else { 0 };
+        let own = Own { entity: e, number, car, kind, place, since: seen_since(e, number, tick) };
         let answer = may_ask(&mut asked, own, tick, |o| still_stands(base, rvas, o.entity, o.number));
         if answer.hide {
             hide.push(e);
@@ -610,7 +613,7 @@ mod leonida_made_tests {
         }
         assert_eq!([asks[&slow], asks[&kept], asks[&anew]], [1, 3, 3]);
         // Another one altogether at an address of before: somewhere else, and whatever was asked there.
-        let own = Own { entity: 7, number: 1, car: false, place: HERE, since: 0 };
+        let own = Own { entity: 7, number: 1, car: false, kind: 0, place: HERE, since: 0 };
         let elsewhere = Own { number: 2, place: [HERE[0] + 40.0, HERE[1], HERE[2]], since: 200, ..own };
         let before = Asked { own, first: 0, at: 0, times: ASK_TIMES };
         assert_eq!(may_ask(&mut vec![before], elsewhere, 200, |_| false), Answer { ask: true, hide: false });
@@ -621,7 +624,7 @@ mod leonida_made_tests {
     /// them is that one made again; and one the title does make again there is.
     #[test]
     fn a_queue_of_cars_is_not_one_car_made_again() {
-        let car = |n: u32, since| Own { entity: u64::from(n) * 0x1000, number: n, car: true, place: HERE, since };
+        let car = |n: u32, since| Own { entity: u64::from(n) * 0x1000, number: n, car: true, kind: 0, place: HERE, since };
         let mut asked = Vec::new();
         for n in 0..5 {
             let tick = 100 + u64::from(n) * 90;

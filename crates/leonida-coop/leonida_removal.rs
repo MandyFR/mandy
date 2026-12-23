@@ -78,11 +78,15 @@ enum Standing {
     Loose,
 }
 
-/// Whether a vehicle goes on rails, by the title's own kinds.
+/// The title's kind of a vehicle.
+fn vehicle_kind(rvas: &RvaTable, veh: u64) -> Option<u8> {
+    let known = rvas.veh_class_byte != 0 && veh > 0x10000;
+    known.then(|| trainer::safe_read::<u8>((veh + rvas.veh_class_byte) as usize)).flatten()
+}
+
+/// Whether a vehicle goes on rails.
 fn goes_on_rails(rvas: &RvaTable, veh: u64) -> bool {
-    rvas.veh_class_byte != 0
-        && veh > 0x10000
-        && trainer::safe_read::<u8>((veh + rvas.veh_class_byte) as usize).is_some_and(|kind| (12..=14).contains(&kind))
+    vehicle_kind(rvas, veh).is_some_and(|kind| (12..=14).contains(&kind))
 }
 
 /// How vehicle `veh` is, which had the number `number` when it was seen.
@@ -162,22 +166,49 @@ fn may_be_taken(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
     }
 }
 
-/// Of `ptrs`, which are to be taken away, those that can be, with the number each has: every character and thing, and the
-/// vehicles the gate would let through. Nobody is sent out of the others, and nothing else is done with them.
+/// Whether a character may be taken away, or a thing: still the one that was seen, and of a character that the title is
+/// not taking it away already. The title follows a part of a character there that is gone by then.
+fn can_go_as(base: u64, rvas: &RvaTable, ptr: u64, number: u32) -> bool {
+    entity_number(rvas, ptr) == number
+        && !(trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr)
+            && is_ped_destroying_or_missing_ecs_comp(base, rvas, ptr))
+}
+
+/// Of `ptrs`, which are to be taken away, those that can be, each once, with the number it has: the vehicles the gate would
+/// let through, and the characters and things. Nobody is sent out of the others, and nothing else is done with them.
 fn that_can_go(base: u64, rvas: &RvaTable, ptrs: &[u64]) -> Vec<(u64, u32)> {
-    let numbered = ptrs.iter().map(|&ptr| (ptr, entity_number(rvas, ptr)));
-    numbered
-        .filter(|&(ptr, number)| {
-            if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
-                return true;
-            }
+    let mut goes: Vec<(u64, u32)> = Vec::with_capacity(ptrs.len());
+    for &ptr in ptrs {
+        let number = entity_number(rvas, ptr);
+        let can = if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
             let is = standing(base, rvas, ptr, number);
             if is == Standing::Loose {
                 leave_loose_wagon(base, rvas, ptr, number);
             }
             is == Standing::Whole && !asked_lately(ptr, number, hook_monotonic_ms())
-        })
-        .collect()
+        } else {
+            can_go_as(base, rvas, ptr, number)
+        };
+        if can && !goes.contains(&(ptr, number)) {
+            goes.push((ptr, number));
+        }
+    }
+    goes
+}
+
+/// A thing of the host's mission in a guest's game is known by its address, and the title gives that to another once the
+/// thing is gone: it is the thing's only while it has the thing's number too.
+impl GuestMissionObjectSlot {
+    fn takes(&mut self, rvas: &RvaTable, entity: u64, made_here: bool) {
+        (self.ent_ptr, self.number, self.owned_by_guest) = (entity, entity_number(rvas, entity), made_here);
+    }
+
+    fn has_its_own(&self, base: u64, rvas: &RvaTable) -> bool {
+        base > 0x10000
+            && self.ent_ptr > 0x10000
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, self.ent_ptr)
+            && entity_number(rvas, self.ent_ptr) == self.number
+    }
 }
 
 /// The wagons left where they are, so that each is put out of sight, and in the log, once.
@@ -192,7 +223,7 @@ fn leave_loose_wagon(base: u64, rvas: &RvaTable, veh: u64, number: u32) {
     loose.retain(|l| entity_number(rvas, l.0) == l.1);
     loose.push((veh, number));
     drop(loose);
-    let kind = trainer::safe_read::<u8>((veh + rvas.veh_class_byte) as usize).unwrap_or(0);
+    let kind = vehicle_kind(rvas, veh).unwrap_or(0);
     tracing::warn!("online: a wagon stays, out of sight: its train is not all there (kind {kind}, {veh:#x}, number {number:#x})");
     if read_current_vehicle(base, rvas) != Some(veh) && has_a_body(rvas, veh) {
         set_in_sight(base, rvas, veh, false);
@@ -319,6 +350,72 @@ mod leonida_removal_tests {
         assert_eq!(t.did(), [Did::Deleted(whole)]);
         assert!(!destroy_vehicle_safe(BASE, &t.table, going) && !destroy_vehicle_safe(BASE, &t.table, torn));
         assert_eq!(t.did(), []);
+    }
+
+    /// A friend leaves: their character is on its way out already, with a part of it gone or not, and each player's vehicle
+    /// is named twice. The title is asked for each thing once, and for nobody it has begun with.
+    #[test]
+    fn a_character_on_their_way_out_is_not_asked_for_again() {
+        let t = fresh();
+        let me = t.player(HERE);
+        let [going, torn, whole, sits] = [10.0, 20.0, 30.0, 40.0].map(|m| t.make(Kind::Ped, at(m)));
+        let car = t.make(Kind::Vehicle, at(40.0));
+        t.sit(sits, car, 1);
+        fake_title::mark_going(going);
+        fake_title::take_parts(torn);
+        despawn_any_entities(BASE, &t.table, &[going, torn, whole, car, sits, car, whole], me, 0, &[]);
+        assert_eq!(t.did(), [Did::Out(sits), Did::Deleted(whole), Did::Deleted(car), Did::Deleted(sits)]);
+        // Somebody the title is taking away sits in a car that is to go: they are not sent out of it.
+        let car = t.make(Kind::Vehicle, at(40.0));
+        t.sit(going, car, 1);
+        despawn_any_entities(BASE, &t.table, &[car, going], me, 0, &[]);
+        assert_eq!(t.did(), [Did::Deleted(car)]);
+        // A passenger the title takes along with the car: looked at again, right before their turn.
+        let car = t.make(Kind::Vehicle, at(50.0));
+        let along = t.make(Kind::Ped, at(50.0));
+        t.takes_along(along);
+        despawn_any_entities(BASE, &t.table, &[car, along], me, 0, &[]);
+        assert_eq!(t.did(), [Did::Deleted(car)]);
+    }
+
+    /// Named twice in one list, and the title does not mark who it keeps for now.
+    #[test]
+    fn what_is_named_twice_is_asked_for_once() {
+        let t = fresh();
+        let me = t.player(HERE);
+        let (somebody, thing) = (t.make(Kind::Ped, at(10.0)), t.make(Kind::Vehicle, at(20.0)));
+        t.keeps_all(true);
+        despawn_any_entities(BASE, &t.table, &[somebody, thing, somebody, thing, somebody], me, 0, &[]);
+        assert_eq!(t.did(), [Did::Deleted(somebody), Did::Deleted(thing)]);
+    }
+
+    /// The host's mission is over, and the title has given the address of one of its things to a thing of the guest's own.
+    #[test]
+    fn a_missions_thing_is_known_by_its_number() {
+        let t = fresh();
+        let [things, own] = [10.0, 20.0].map(|m| t.make(Kind::Object, at(m)));
+        let slot = |net_id| GuestMissionObjectSlot {
+            net_id,
+            model_hash64: 1,
+            number: 0,
+            ent_ptr: 0,
+            str_tok: 0,
+            last_flags: 0,
+            last_seen_tick: 0,
+            pending_spawn_tick: 0,
+            pre_existing: Vec::new(),
+            spawn_attempts: 0,
+            owned_by_guest: false,
+        };
+        let mut both = vec![slot(1), slot(2)];
+        both[0].takes(&t.table, things, true);
+        both[1].takes(&t.table, own, true);
+        fake_title::renumber(own);
+        assert!(both[0].has_its_own(BASE, &t.table) && !both[1].has_its_own(BASE, &t.table));
+        *COOP_GUEST_MISSION_OBJECTS.lock().unwrap() = both;
+        clear_guest_mission_objects(BASE, &t.table);
+        assert_eq!(t.did(), [Did::Deleted(things)]);
+        assert!(t.live(own) && COOP_GUEST_MISSION_OBJECTS.lock().unwrap().is_empty());
     }
 
     /// A vehicle without the part that has the mark is asked for as before, and once: the title could be asked twice.

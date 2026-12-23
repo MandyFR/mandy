@@ -2706,6 +2706,8 @@ struct CoopRemotePlayerNativeBlip {
 
 #[derive(Clone, Debug)]
 struct GuestMissionObjectSlot {
+    /// Leonida: the title's number of `ent_ptr`, set with it ([`Self::takes`]).
+    number: u32,
     net_id: u16,
     model_hash64: u64,
     ent_ptr: u64,
@@ -31680,7 +31682,7 @@ fn despawn_any_entities(
                 };
                 if occ_ped == local_ped {
                     local_in_this_veh = true;
-                } else {
+                } else if !is_ped_destroying_or_missing_ecs_comp(base, rvas, occ_ped) {
                     detach_ped_from_vehicle(base, rvas, occ_ped);
                     if let Some(clr) = clear_tasks {
                         clr(occ_ped);
@@ -31765,6 +31767,10 @@ fn despawn_any_entities(
                 }
             }
         } else if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr) {
+            // Leonida: looked at again too, for the vehicle they sat in may have taken them along.
+            if !can_go_as(base, rvas, ptr, number) {
+                continue;
+            }
             if let Some(dp) = destroy_ped_def {
                 dp(ptr);
             } else if let Some(d) = destroy_fallback {
@@ -56432,8 +56438,7 @@ fn apply_guest_mission_objects(
                 release_str_request(base, rvas, &mut s.str_tok);
             }
             if s.owned_by_guest
-                && s.ent_ptr > 0x10000
-                && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, s.ent_ptr)
+                && s.has_its_own(base, rvas) // Leonida: and no other at its address.
                 && let Some(del) = destroy_ent
             {
                 del(s.ent_ptr, 0);
@@ -56463,6 +56468,7 @@ fn apply_guest_mission_objects(
             slots.push(GuestMissionObjectSlot {
                 net_id: o.net_id,
                 model_hash64: o.model_hash64,
+                number: 0,
                 ent_ptr: 0,
                 str_tok: 0,
                 last_flags: o.flags,
@@ -56481,11 +56487,8 @@ fn apply_guest_mission_objects(
             .collect();
         let slot = &mut slots[slot_idx];
         slot.last_seen_tick = tick;
-        if slot.ent_ptr > 0x10000
-            && !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, slot.ent_ptr)
-        {
-            slot.ent_ptr = 0;
-            slot.owned_by_guest = false;
+        if slot.ent_ptr > 0x10000 && !slot.has_its_own(base, rvas) {
+            slot.takes(rvas, 0, false);
         }
         if slot.ent_ptr <= 0x10000 {
             // 1. If an async `fn_create_object_direct` is already in flight, poll `object_pool`
@@ -56497,8 +56500,7 @@ fn apply_guest_mission_objects(
                     .iter()
                     .find(|p| !slot.pre_existing.contains(p) && !owned_ptrs.contains(p))
                 {
-                    slot.ent_ptr = new_ent;
-                    slot.owned_by_guest = true;
+                    slot.takes(rvas, new_ent, true);
                     slot.pending_spawn_tick = 0;
                     slot.pre_existing.clear();
                     if slot.str_tok != 0 {
@@ -56517,8 +56519,7 @@ fn apply_guest_mission_objects(
             let existing_near =
                 trainer::collect_objects_in_pool_by_hash(base, rvas, o.pos, 2.5, o.model_hash64);
             if let Some(&adopt_ent) = existing_near.iter().find(|p| !owned_ptrs.contains(p)) {
-                slot.ent_ptr = adopt_ent;
-                slot.owned_by_guest = false;
+                slot.takes(rvas, adopt_ent, false);
                 if slot.str_tok != 0 {
                     release_str_request(base, rvas, &mut slot.str_tok);
                 }
@@ -56579,8 +56580,7 @@ fn apply_guest_mission_objects(
                     .iter()
                     .find(|p| !pre_existing.contains(p) && !owned_ptrs.contains(p))
                 {
-                    slot.ent_ptr = new_ent;
-                    slot.owned_by_guest = true;
+                    slot.takes(rvas, new_ent, true);
                     if slot.str_tok != 0 {
                         release_str_request(base, rvas, &mut slot.str_tok);
                     }
@@ -56641,9 +56641,7 @@ fn clear_guest_mission_objects(base: u64, rvas: &RvaTable) {
                 release_str_request(base, rvas, &mut s.str_tok);
             }
             if s.owned_by_guest
-                && s.ent_ptr > 0x10000
-                && base > 0x10000
-                && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, s.ent_ptr)
+                && s.has_its_own(base, rvas) // Leonida.
                 && let Some(del) = destroy_ent
             {
                 del(s.ent_ptr, 0);
