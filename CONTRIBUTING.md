@@ -8,7 +8,7 @@ to host. They hold for everyone, people and coding agents alike; agents also rea
 - **No game data, ever.** No archives, executables or parts of them, carved files, shaders in any form (DXBC, DXIL,
   FSSM, disassembly, SPIR-V, compiled pipelines), textures, models, audio, video, saves, screenshots, or logs and
   reports that quote them: not in commits, issues, pull requests, test fixtures or the files a test writes. What is
-  allowed and what is not, and the one exception: [docs/asset-policy.md](docs/asset-policy.md). Before each commit:
+  allowed and what is not, and the two exceptions: [docs/asset-policy.md](docs/asset-policy.md). Before each commit:
 
   ```powershell
   python -I tools/no-game-data/check_no_game_data.py              # every tracked file
