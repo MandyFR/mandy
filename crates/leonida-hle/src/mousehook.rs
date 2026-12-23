@@ -53,6 +53,7 @@ const SCREEN_FADE: usize = 0x098c_1444;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone"): the player's phone, held up
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -422,22 +423,40 @@ pub fn is_menu_shown() -> bool {
         }
 }
 
-/// Whether the title shows a shop's menu (`shop_menu`). Always false without
-/// the direct camera, whose known build the HUD table is read for.
+/// Whether the title shows a shop's menu (`shop_menu`). Always false on a
+/// build the HUD table is not known for.
 pub fn is_shop_menu_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
-    let base = BASE.load(Ordering::Acquire);
-    // SAFETY: `BASE` is set only for the known build; the table is checked by `hud_table`.
-    let open = base != 0
-        && unsafe {
-            hud_table(base).is_some_and(|(entries, count)| {
-                hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            })
-        };
+    let open = known_hud_comp_visible(HUD_SHOP_MENU);
     if LAST.swap(open, Ordering::Relaxed) != open {
         tracing::debug!(open, "vehicle controls: shop menu changed");
     }
     open
+}
+
+/// Whether the player holds the phone up (`cellphone`). The title asks the two
+/// the same way, one after the other, at `0x143d3c457`. Always false on a
+/// build the HUD table is not known for.
+pub fn is_phone_open() -> bool {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let open = known_hud_comp_visible(HUD_CELLPHONE);
+    if LAST.swap(open, Ordering::Relaxed) != open {
+        tracing::debug!(open, "vehicle controls: phone changed");
+        if open && !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("vehicle controls: the phone is open at the wheel, a Back on Ctrl goes back (said once)");
+        }
+    }
+    open
+}
+
+/// Whether the HUD component `hash` is shown, with or without the direct
+/// camera (false on a build the HUD table is not known for).
+fn known_hud_comp_visible(hash: u32) -> bool {
+    let base = KNOWN.load(Ordering::Acquire);
+    // SAFETY: `KNOWN` is set only for the known build; the table is checked by `hud_table`.
+    base != 0
+        && unsafe { hud_table(base).is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, hash)) }
 }
 
 /// Places the look hook when `LEONIDA_MOUSE_CAMERA=direct` and the image is

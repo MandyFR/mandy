@@ -3976,7 +3976,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
+            if (dred_on() || crate::lostbefore::lately()) && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
             log_removal_context();
@@ -4601,6 +4601,17 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("device-removed data on (LEONIDA_D3D12_DRED): breadcrumbs and page faults");
             } else {
                 tracing::warn!("device-removed data asked (LEONIDA_D3D12_DRED) but this D3D12 gave no settings for it");
+            }
+        } else if crate::lostbefore::lately() {
+            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+            if D3D12GetDebugInterface(&mut dred).is_ok()
+                && let Some(dred) = dred
+            {
+                dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!(
+                    "one of the last runs lost the card: should it be lost again, the log says whether it read memory \
+                     that was not there (LEONIDA_D3D12_DRED=0 keeps nothing, =1 the commands too, slower)"
+                );
             }
         }
         // Intel's XeSS frame generation (`crate::xefg`), when the player
@@ -14253,6 +14264,8 @@ impl Host {
                 }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+            } else if (dred_on() || crate::lostbefore::lately()) && dred.GetPageFaultAllocationOutput1().is_ok() {
+                text.push_str("; no page fault");
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.

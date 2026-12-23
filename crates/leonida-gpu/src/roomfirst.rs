@@ -441,12 +441,32 @@ pub(crate) fn making(pools: bool) {
     }
 }
 
+thread_local! {
+    /// This thread makes no room ([`apart`]).
+    static APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, in which this thread makes textures but no room for them: making room
+/// waits for all that was submitted, and the thread that submits would wait for
+/// itself.
+pub(crate) fn apart<R>(f: impl FnOnce() -> R) -> R {
+    let was = APART.replace(true);
+    let made = f();
+    APART.set(was);
+    made
+}
+
+/// Whether a frame reset of the title's is under way.
+pub(crate) fn under_way() -> bool {
+    OPEN.load(Acquire)
+}
+
 /// A host copy is about to be made: a target's, or one in the alias pool
 /// (`pools`). Under that texture's own lock at most. (Where another thread is at
 /// it, this one goes on.)
 #[inline]
 pub(crate) fn before_new(pools: bool) {
-    if OPEN.load(Acquire) {
+    if OPEN.load(Acquire) && !APART.get() {
         let mut guard = match RESET.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),

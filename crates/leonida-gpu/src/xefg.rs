@@ -247,7 +247,8 @@ static PRESENTS: AtomicBool = AtomicBool::new(false);
 /// chain presents, it keeps the copies of depth and motion vectors of the
 /// last [`KEPT_FRAMES`] frames it was given, and the next frame's dispatch
 /// writes into a pair nobody holds (`crate::dlssfg`, `pick_copies`), not
-/// into one it may still read.
+/// into one it may still read; with every pair held, into the one given the
+/// longest ago.
 pub(crate) fn keeps_inputs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     presents() && *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_XEFG_KEEP_INPUTS"))

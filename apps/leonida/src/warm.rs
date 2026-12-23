@@ -30,16 +30,17 @@ const SLOW_MS: f64 = 1000.0;
 /// and no pipeline is to blame.
 const STARTS: u32 = 5;
 
-/// `LEONIDA_WARM_START_RETRY=1` (off by default): a process that ends before it began a
+/// `LEONIDA_WARM_START_RETRY` (on unless `0`): a process that ends before it began a
 /// pipeline (no `at N` line) is not blamed on the first pipeline left: that one is not put in
-/// `warm-bad.txt` for good, and the process is started again after a pause (2, 4, 8 ... s, at
+/// `warm-bad.txt`, and the process is started again after a pause (2, 4, 8 ... s, at
 /// most 30), `STARTS` times in a row without a pipeline made at most. Off: the first pipeline
-/// left is noted as bad whatever ended the process, as before, but an interrupt ([`drive`]).
+/// left is noted as bad whatever ended the process, as up to 2.1.4, but an interrupt ([`drive`]):
+/// a PC on which the processes could not work for a while lost one pipeline to each.
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `after`, `failed_in_a_row`,
 /// `pause`), GPL-3.0.
 fn start_retry_on() -> bool {
-    std::env::var_os("LEONIDA_WARM_START_RETRY").is_some_and(|v| v == "1")
+    leonida_core::switch::on_by_default("LEONIDA_WARM_START_RETRY")
 }
 
 /// What a worker does after a process of its own ended with `rest` left, `ended` badly or not,
@@ -73,11 +74,12 @@ fn pause(tries: u32) -> Duration {
     Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
 }
 
-/// `LEONIDA_WARM_BAD_FP=1` (off by default, [`known::bad_fp_on`]): a pipeline that ended a process is
+/// `LEONIDA_WARM_BAD_FP` (on unless `0`, [`known::bad_fp_on`]): a pipeline that ended a process is
 /// quarantined in `warm-bad.txt` under the translator and driver it ended it on
 /// (`<key> fp=<fingerprint> <why>`; the key stays first), and the next precompile, and the game's
 /// guard (`pipeline/guard.rs`), skip it only under that fingerprint: after a translator or driver
-/// change it is tried again. Lines without a fingerprint stay out whatever it is.
+/// change it is tried again. A line without a fingerprint (an earlier version's) keeps its pipeline
+/// out of the game until the next precompile has tried it once more ([`for_good`]).
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; Darner's own source
 /// credits TaynanGT's Vice-Tay#316 and BlueCatsz's Belobug#294; file by trustno1-coder,
@@ -112,12 +114,23 @@ fn listed_entry<'a>(line: &'a str, fingerprint: Option<&str>) -> Option<(&'a str
     }
 }
 
+/// Whether `line` of `warm-bad.txt`, whose reason is `why`, is of a second end of a process ([`known::TWICE`]) that
+/// counts under `fingerprint`: a line that names no translation and driver ([`known::bad_names_a_fingerprint`]) does
+/// not, as those of the two ends are not known, so its pipeline is a suspect again. Without a fingerprint
+/// (`LEONIDA_WARM_BAD_FP=0`) every one counts.
+fn for_good(line: &str, why: &str, fingerprint: Option<&str>) -> bool {
+    known::twice(why) && (fingerprint.is_none() || known::bad_names_a_fingerprint(line))
+}
+
 /// Leonida (this base): of the keys `warm-bad.txt` (`text`) lists under `fingerprint` ([`bad_listed`]), those out for
-/// good (a line of theirs is of a second end of a process, [`known::TWICE`]) and the suspects (every line of theirs is
+/// good (a line of theirs is of a second end of a process, [`for_good`]) and the suspects (every line of theirs is
 /// of a first end: made again by the next precompile, [`planned`]).
 pub(crate) fn strikes<'a>(text: &'a str, fingerprint: Option<&str>) -> (HashSet<&'a str>, HashSet<&'a str>) {
-    let entries: Vec<_> = text.lines().filter_map(|line| listed_entry(line, fingerprint)).collect();
-    let out: HashSet<&str> = entries.iter().filter(|(_, why)| known::twice(why)).map(|&(key, _)| key).collect();
+    let entries: Vec<_> = text
+        .lines()
+        .filter_map(|line| listed_entry(line, fingerprint).map(|(key, why)| (key, for_good(line, why, fingerprint))))
+        .collect();
+    let out: HashSet<&str> = entries.iter().filter(|(_, good)| *good).map(|&(key, _)| key).collect();
     let suspect = entries.iter().map(|&(key, _)| key).filter(|key| !out.contains(key)).collect();
     (out, suspect)
 }
@@ -133,12 +146,14 @@ pub(crate) fn replace_whole(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Leonida (this base): what `warm-bad.txt` (`text`) keeps after a precompile: every line but those of a first end of a
-/// process ([`known::TWICE`] not in it) whose pipeline, as [`listed_entry`] reads the line under `fingerprint`, `still`
+/// process ([`for_good`] says no) whose pipeline, as [`listed_entry`] reads the line under `fingerprint`, `still`
 /// says is no longer suspect (made by this precompile, or no longer known). A line of a second end, and the lines it
 /// does not read as a pipeline's (comments, another fingerprint's, an interrupt's), stay as they are.
 fn bad_left(text: &str, fingerprint: Option<&str>, still: impl Fn(&str) -> bool) -> String {
     text.lines()
-        .filter(|line| listed_entry(line, fingerprint).is_none_or(|(key, why)| known::twice(why) || still(key)))
+        .filter(|line| {
+            listed_entry(line, fingerprint).is_none_or(|(key, why)| for_good(line, why, fingerprint) || still(key))
+        })
         .map(|line| format!("{line}\n"))
         .collect()
 }
@@ -156,7 +171,7 @@ fn cleared<'a>(answered: impl IntoIterator<Item = &'a str>, made: &HashSet<&'a s
 /// world leaves 2,000 to 4,000; one that ended at the menu or crashed at the start leaves a few,
 /// and warming only those left every other pipeline to be made while playing (Darner v2026.11.29:
 /// "1 to make" of 60,672, its discussion #3156).
-const USED_LIST_MIN: usize = 1000;
+pub(crate) const USED_LIST_MIN: usize = 1000;
 
 /// `LEONIDA_WARM_AUTO_USED=1` (off by default): a precompile that was not asked for `--used` makes
 /// only the pipelines earlier runs drew with when the list of them holds at least
@@ -236,7 +251,7 @@ const ROUNDS_MOST: usize = 5;
 /// (`LEONIDA_WARM_ROUNDS=<n>`, 1 to 5; unset, `0`, `1` or anything else: one pass, as before). A
 /// process that ended before it answered for all of its pipelines (or never started) left them to
 /// the game; they go round again here, until each is answered (made, refused by the driver, or
-/// noted bad) or a pass answers none. Best with `LEONIDA_WARM_START_RETRY=1`.
+/// noted bad) or a pass answers none.
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `ROUNDS`; its discussion #3217:
 /// "I had to run the precompilation 2-3 times"), GPL-3.0.
@@ -3430,6 +3445,26 @@ d x
         let text = format!("{a} fp={then} exit code: 1 (twice)\n{a} fp={now} exit code: 1\n{b} fp={now} exit code: 1 (twice)\n");
         let (out, suspect) = strikes(&text, Some(now));
         assert_eq!((out, suspect), (HashSet::from([b]), HashSet::from([a])));
+    }
+
+    /// A pipeline put out for good by a version that did not note under which driver and translation (up to 2.1.4)
+    /// is kept out of the game until the next precompile has tried it once more, and loses its lines once it is made;
+    /// put out for good again, it is under the driver and translation of now only.
+    #[test]
+    fn a_pipeline_put_out_by_an_earlier_version_gets_one_more_try() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (now, later) = ("00000000000000aa", "00000000000000bb");
+        let text = format!("{a} exit code: 3\n{a} exit code: 3 (twice)\n{b} exit code: 0xc0000005\n{b} exit code: 0xc0000005 (twice)\n");
+        assert_eq!(strikes(&text, Some(now)), (HashSet::new(), HashSet::from([a, b])));
+        assert_eq!(bad_listed(&text, Some(now)), HashSet::from([a, b]), "kept out of the game meanwhile");
+        // `a` is made, `b` ends its process again.
+        let left = bad_left(&text, Some(now), |key| key != a);
+        assert!(!left.contains(a) && left.contains(b), "{left}");
+        let left = format!("{left}{}\n", bad_line(b, &format!("exit code: 0xc0000005 {}", known::TWICE), Some(now)));
+        assert_eq!(strikes(&left, Some(now)), (HashSet::from([b]), HashSet::new()));
+        assert_eq!(strikes(&left, Some(later)), (HashSet::new(), HashSet::from([b])), "a new driver: tried again");
+        // The switch off: as before.
+        assert_eq!(strikes(&text, None), (HashSet::from([a, b]), HashSet::new()));
     }
 
     /// Leonida (this base): after a precompile `warm-bad.txt` loses the lines of a first end of the pipelines it made

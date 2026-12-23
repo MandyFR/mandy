@@ -2469,6 +2469,39 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
     }
 }
 
+/// Whether the bottom level at `dest`, which the title updates but which takes no update (it was built from checked
+/// vertices, [`built_updatable`]), stays as it is: when the full build in the update's place (`need` bytes) does not
+/// fit the range, as the title allocated it at the compacted size. Refused, its record ended, and the thing was in no
+/// ray traced shadow, reflection or light from its first update on. Now it is there, in the shape it was built in.
+/// (Never a top level: one that stays names bottom levels that are gone. Players' logs also have such updates where
+/// nothing may have stood, some from before vertices were checked: the refusal's line says which it is.)
+fn stands_on(dest: u64, top: bool, need: u64) -> bool {
+    let there = map_read().as_ref().is_some_and(|m| m.get(&dest).is_some_and(|s| !s.top));
+    // (The map's lock is let go: the range is asked under one of the title's.)
+    let stays = left_standing(top, there, need, || range_at(dest).map_or(0, |(_, range, _)| range));
+    if stays {
+        static KEPT: AtomicU64 = AtomicU64::new(0);
+        if KEPT.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                at = format_args!("{dest:#x}"),
+                host = need,
+                "host ray tracing: a structure that takes no update, and has no room to be built again, stays as it was \
+                 built (said once)"
+            );
+        }
+    }
+    stays
+}
+
+/// The choice of [`stands_on`]: `there`, a bottom level stands at the destination; `range`, the bytes the title gave it
+/// (0: not known).
+fn left_standing(top: bool, there: bool, need: u64, range: impl FnOnce() -> u64) -> bool {
+    !top && there && {
+        let range = range();
+        range != 0 && need > range
+    }
+}
+
 /// D3D12's (and the title's build descriptions') `PERFORM_UPDATE` build flag.
 const PERFORM_UPDATE: u32 = 0x20;
 
@@ -3105,9 +3138,20 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+                None if job.flags & 0x20 != 0 => {
+                    let there = map_read().as_ref().is_some_and(|m| m.contains_key(&dest));
+                    let what = if there {
+                        "an update the structure there does not take, a full build"
+                    } else {
+                        "an update with no structure, a full build"
+                    };
+                    (job.info.ResultDataMaxSizeInBytes, what)
+                }
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
+            if standing.is_none() && job.flags & 0x20 != 0 && stands_on(dest, job.top, need) {
+                continue;
+            }
             let Some((block, span, capacity)) = placed(dest, need, what) else { continue };
             let all = ordered.as_ref().map_or((&scratches[..], false), |o| (&o[..], true));
             let Some(scratch) = title_scratch(dest, scratches[i as usize], all) else { continue };
@@ -7154,6 +7198,13 @@ mod live_parts_tests {
     /// A structure built from checked positions is never updated in place.
     #[test]
     fn checked_positions_are_never_updated() {
+        // One of the sizes in the players' logs: the full build does not fit the compacted size.
+        use super::left_standing;
+        assert!(left_standing(false, true, 5_029_504, || 3_289_088));
+        assert!(!left_standing(false, true, 5_029_504, || 5_029_504), "it fits: built in full");
+        assert!(!left_standing(false, false, 5_029_504, || 3_289_088), "nothing stands there");
+        assert!(!left_standing(false, true, 5_029_504, || 0), "no range known: refused as before");
+        assert!(!left_standing(true, true, 5_029_504, || panic!("a top level is never left")));
         use super::built_updatable;
         assert!(built_updatable(0x1, false));
         assert!(!built_updatable(0x1, true));

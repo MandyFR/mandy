@@ -316,6 +316,8 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     }
     // Leonida (this base): one first start at a time on this folder; the note is read once it is ours.
     let _held = folder_lock(&pipelines, true);
+    // Before the precompile, its driver-blobs step and the game read which pipelines are drawn with.
+    crate::drawn_first::stand_in(&pipelines);
     // Leonida (this base): the list is made for this translation and driver: the note's id also follows the book's
     // fingerprint, and (not Mandy's, review A M2) the source that names the blobs besides the translation and the
     // replacement shaders.
@@ -1142,11 +1144,15 @@ mod tests {
         // keeps it out.
         std::fs::write(dir.join("warm-done.txt"), format!("{} {a}\n", crate::warm::driver_mark(fp))).unwrap();
         assert_eq!(suspects_due(&dir, fp), Some(2), "one marked made, its line still there");
-        std::fs::write(&bad, format!("{a} exit code: 0xffffffff\n{b} hung for 180 s\n{b} exit code: 0xc0000005 (twice)\n"))
+        std::fs::write(&bad, format!("{a} exit code: 0xffffffff\n{b} hung for 180 s\n{b} fp={fp} exit code: 0xc0000005 (twice)\n"))
             .unwrap();
         assert_eq!(suspects_due(&dir, fp), Some(1), "the other out for good");
-        std::fs::write(&bad, format!("{a} exit code: 0xffffffff (twice)\n{b} exit code: 0xc0000005 (twice)\n")).unwrap();
+        let twice = |fp: &str| format!("{a} {fp}exit code: 0xffffffff (twice)\n{b} {fp}exit code: 0xc0000005 (twice)\n");
+        std::fs::write(&bad, twice(&format!("fp={fp} "))).unwrap();
         assert_eq!(suspects_due(&dir, fp), None, "both out for good");
+        // Put out by a version that did not note its driver and translation (up to 2.1.4): one more try.
+        std::fs::write(&bad, twice("")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), Some(2), "an earlier version's, tried again");
         // Review minors: a blank line is no suspect; with the learned list left out, a learned pipeline's line is not
         // counted (nothing would take it out), with it in, it is.
         std::fs::write(&bad, "\n\n").unwrap();
@@ -2069,18 +2075,20 @@ mod tests {
             // suspect in `warm-bad.txt` (marked made: it was stopped before its tidy); after a second end marked it out.
             let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
             let pipelines = note_path(&game).unwrap().parent().unwrap().to_path_buf();
-            let key = "ab".repeat(16);
+            // (A translation and driver as the lines name them: a second end that names none is tried again.)
+            let (key, fp) = ("ab".repeat(16), "00000000000000b1");
             let mut runs = Vec::new();
             for start in 0..3 {
                 if start == 1 {
                     std::fs::write(pipelines.join("warm-bad.txt"), format!("{key} exit code: 0xffffffff\n")).unwrap();
-                    let mark = crate::warm::driver_mark("B1");
+                    let mark = crate::warm::driver_mark(fp);
                     std::fs::write(pipelines.join("warm-done.txt"), format!("{mark} {key}\n")).unwrap();
                 }
                 if start == 2 {
-                    std::fs::write(pipelines.join("warm-bad.txt"), format!("{key} exit code: 0xffffffff (twice)\n")).unwrap();
+                    let twice = format!("{key} fp={fp} exit code: 0xffffffff (twice)\n");
+                    std::fs::write(pipelines.join("warm-bad.txt"), twice).unwrap();
                 }
-                let mut steps = Noted { identity: "B1", naming: "N1", blobs: true, asked: Vec::new() };
+                let mut steps = Noted { identity: fp, naming: "N1", blobs: true, asked: Vec::new() };
                 ensure_with(&game, &list, &mut steps);
                 runs.push(steps.asked.join(","));
             }
