@@ -108,6 +108,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub use list::order_behind_earlier;
+pub use pipeline::uses_stencil;
 pub mod descriptor;
 pub mod device;
 mod draw;

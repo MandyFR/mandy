@@ -38,16 +38,29 @@
 //! phase stays whole for [`AGAIN`] frames and longer each time, and the step is
 //! known from then on.
 //!
-//! The same is done for what else of a context a pass may find as another left
-//! it ([`STATE`], [`tables_of`], the viewport its passes write matrices into): a
-//! piece begins with what the whole phase has at its cut, and that is compared
-//! too. (`super::found` says what else of a context differs there.)
+//! **The draw state and the world matrix.** A pass that needs either sets it; most
+//! put back what they found. So at a cut they are what the last pass left, which
+//! is there only once the piece before has all but ended, and nearly always
+//! nobody asks. A later piece begins with a mark in them too: a value the title
+//! never has in the fields of the draw state every pass sets ([`INHERITED`]), and
+//! in the thread's viewport a world matrix that is said not to be the identity
+//! ([`mark_world`]). The title reads those fields in one place, where it applies
+//! them to its list for a draw, and that matrix in one place, where it makes the
+//! composites anew: there, and only for what is read, the mark is replaced by what
+//! the pieces before left ([`state_applied`], [`world_read`]).
+//!
+//! What else of a context a pass may find as another left it ([`STATE`],
+//! [`tables_of`], the rest of the viewport) a piece begins with. All of it is
+//! compared like the names. (`super::found` says what else of a context differs
+//! at a cut.)
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
+use super::constants;
 use super::found;
+use super::held::{self, Why};
 use super::steps::{self, Here, PIECES};
 
 /// Where a context keeps what is bound by name, an address each: views that
@@ -81,7 +94,7 @@ const CONSTANTS_BYTES_AT: usize = 0x38;
 /// The shared tables bound, by kind, and the words that say what changed.
 const TABLES_AT: usize = 0x3_2160;
 const TABLES: usize = 4;
-const NAMES_CHANGED_AT: usize = 0x20;
+pub(super) const NAMES_CHANGED_AT: usize = 0x20;
 const TABLE_CHANGED: u64 = 0x1011;
 
 /// A viewport of the title's, in words of eight bytes: matrices, and what is made
@@ -400,6 +413,12 @@ struct Kept {
     state: [[u64; FIELDS]; 2],
     tables: [[usize; TABLES]; 2],
     viewport: [[u64; VIEWPORT]; 2],
+    /// Where its thread's viewport was behind the prologue.
+    viewport_at: usize,
+    /// What it was given of the draw state (which field, and what), and of the
+    /// world matrix.
+    state_given: Vec<(usize, u64)>,
+    world_given: Option<Box<[u64; VIEWPORT]>>,
 }
 
 impl Kept {
@@ -419,6 +438,9 @@ impl Kept {
             state: [[0; FIELDS]; 2],
             tables: [[0; TABLES]; 2],
             viewport: [[0; VIEWPORT]; 2],
+            viewport_at: 0,
+            state_given: Vec::new(),
+            world_given: None,
         }
     }
 
@@ -427,6 +449,8 @@ impl Kept {
         self.own.clear();
         self.made.clear();
         self.given.clear();
+        self.state_given.clear();
+        self.world_given = None;
         (self.just, self.views_used) = (0, 0);
     }
 
@@ -502,22 +526,25 @@ pub(super) enum Whole {
 /// What is known of one phase's names, from every frame so far.
 pub(super) struct Phase {
     /// The steps in which what stands under a name changed; a shared table; the
-    /// viewport; and a field of the draw state.
+    /// viewport but for its world matrix; that; and a field of the draw state.
     bound: [AtomicU64; NAMES],
     tables: [AtomicU64; TABLES],
     viewport: AtomicU64,
+    world: AtomicU64,
     states: [AtomicU64; FIELDS],
     /// By the piece a step is in where there are the most: read as nothing there
     /// by the whole phase.
     nothing: [Bits; PIECES],
     /// By cut (0: none): the draw state there and whether it was seen; which
     /// fields, shared tables and (the bit behind theirs) the viewport were not as
-    /// behind the phase's prologue; and which fields were not as the frame before.
+    /// behind the phase's prologue; which fields were not as the frame before; and
+    /// which words of the viewport moved (a bit each).
     state: [[AtomicU64; FIELDS]; PIECES],
     state_seen: [AtomicBool; PIECES],
     state_moves: [AtomicU32; PIECES],
     state_varies: [AtomicU32; PIECES],
     tables_move: [AtomicU32; PIECES],
+    viewport_moves: [[AtomicU64; 4]; PIECES],
     /// The steps each global block is bound in.
     blocks: [AtomicU64; BLOCKS],
     /// By piece: the steps it needs in its first [`EARLY_US`], in the frame
@@ -533,10 +560,14 @@ pub(super) struct Phase {
     saw_async: AtomicBool,
     lost: AtomicBool,
     /// For the log, by [`Count`]; and the microseconds waited by name.
-    counts: [AtomicU64; 6],
+    counts: [AtomicU64; 8],
     waits: [AtomicU32; NAMES],
     /// The step a name was last waited for in.
     waited_in: [AtomicU8; NAMES],
+    /// By piece, what a name was when it was last given; and how often since the
+    /// last line it was that again, and how often another.
+    last: [[AtomicU64; NAMES]; PIECES],
+    again_same: [[AtomicU32; 2]; NAMES],
 }
 
 #[derive(Clone, Copy)]
@@ -547,6 +578,10 @@ enum Count {
     Wrong,
     WrongState,
     ByReference,
+    /// Fields of the draw state a draw read, and world matrices the title read,
+    /// that the piece had not set.
+    States,
+    Worlds,
 }
 
 /// The title's global blocks.
@@ -571,6 +606,7 @@ impl Phase {
             bound: [const { AtomicU64::new(0) }; NAMES],
             tables: [const { AtomicU64::new(0) }; TABLES],
             viewport: AtomicU64::new(0),
+            world: AtomicU64::new(0),
             states: [const { AtomicU64::new(0) }; FIELDS],
             nothing: [const { [const { AtomicU64::new(0) }; WORDS] }; PIECES],
             state: [const { [const { AtomicU64::new(0) }; FIELDS] }; PIECES],
@@ -578,6 +614,7 @@ impl Phase {
             state_moves: [const { AtomicU32::new(0) }; PIECES],
             state_varies: [const { AtomicU32::new(0) }; PIECES],
             tables_move: [const { AtomicU32::new(0) }; PIECES],
+            viewport_moves: [const { [const { AtomicU64::new(0) }; 4] }; PIECES],
             blocks: [const { AtomicU64::new(0) }; BLOCKS],
             early: [const { AtomicU64::new(0) }; PIECES],
             early_now: [const { AtomicU64::new(0) }; PIECES],
@@ -587,9 +624,11 @@ impl Phase {
             ran_whole: AtomicBool::new(false),
             saw_async: AtomicBool::new(false),
             lost: AtomicBool::new(false),
-            counts: [const { AtomicU64::new(0) }; 6],
+            counts: [const { AtomicU64::new(0) }; 8],
             waits: [const { AtomicU32::new(0) }; NAMES],
             waited_in: [const { AtomicU8::new(0) }; NAMES],
+            last: [const { [const { AtomicU64::new(0) }; NAMES] }; PIECES],
+            again_same: [const { [const { AtomicU32::new(0) }; 2] }; NAMES],
         }
     }
 
@@ -681,6 +720,9 @@ impl Phase {
     fn compared(phase: u8, pieces: u8) -> Wrong {
         let all: Vec<_> = (0..pieces).map(|piece| kept(phase, piece)).collect();
         let mut wrong = Wrong::default();
+        // What the whole phase has at the cut looked at: of the draw state, and the
+        // viewport whose world matrix it is.
+        let mut truth = (all[0].state[1], &all[0].viewport[1]);
         for piece in 1..usize::from(pieces) {
             let (before, me) = (&all[..piece], &all[piece]);
             for given in &me.given {
@@ -700,13 +742,24 @@ impl Phase {
             }
             let cut = &before[piece - 1];
             for (i, field) in STATE.iter().enumerate() {
-                if asked_of(phase) & 1 << i != 0 && me.state[0][i] != cut.state[1][i] && !wrong.state.contains(&field.name) {
+                // (What it had a mark for: only if it was asked for.)
+                let had = me.state[0][i];
+                let right = Some(had) == mark_of(i) || had == truth.0[i];
+                let given = me.state_given.iter().all(|&(of, given)| of != i || given == truth.0[i]);
+                if asked_of(phase) & 1 << i != 0 && !(right && given) && !wrong.state.contains(&field.name) {
                     wrong.state.push(field.name);
+                }
+                if Some(me.state[1][i]) != mark_of(i) {
+                    truth.0[i] = me.state[1][i];
                 }
             }
             // (Phase 11's own function gives each thread a viewport of its own at the cut.)
-            let viewport = phase == 0 && me.viewport[0] != cut.viewport[1];
-            for (called, differs) in [("shared tables", me.tables[0] != cut.tables[1]), ("viewport", viewport)] {
+            let viewport = phase == 0 && differ(&me.viewport[0], &cut.viewport[1], Part::Rest);
+            let world = me.world_given.as_ref().is_some_and(|given| differ(given, truth.1, Part::World));
+            if !world_marked(&me.viewport[1]) {
+                truth.1 = &me.viewport[1];
+            }
+            for (called, differs) in [("shared tables", me.tables[0] != cut.tables[1]), ("viewport", viewport), ("world matrix", world)] {
                 if differs && !wrong.state.contains(&called) {
                     wrong.state.push(called);
                 }
@@ -717,9 +770,9 @@ impl Phase {
 
     /// For the line in the log, over `frames` split frames: of the names waited
     /// for longest, the place behind which each is bound last ahead of where it was
-    /// read, and that place.
+    /// read, that place, and how often it was then what it had been the frame before.
     pub(super) fn says(&self, phase: u8, frames: f64) -> String {
-        let [given, waited, waited_us, wrong, state, by_reference] = self.counts.each_ref().map(|n| n.swap(0, Relaxed));
+        let [given, waited, waited_us, wrong, state, by_reference, states, worlds] = self.counts.each_ref().map(|n| n.swap(0, Relaxed));
         let mut longest: Vec<(u32, usize)> =
             self.waits.iter().enumerate().map(|(name, us)| (us.swap(0, Relaxed), name)).filter(|w| w.0 != 0).collect();
         longest.sort_unstable_by(|a, b| b.cmp(a));
@@ -733,16 +786,27 @@ impl Phase {
                 let from = cut.into_iter().rfind(|&cut| cut <= read).unwrap_or(0);
                 let bound = (self.bound[name].load(Relaxed) & steps::before(from)).checked_ilog2().unwrap_or(0) as u8;
                 let ms = per(us.into()) / 1e3;
-                format!("{}{} {ms:.2} from {:x} in {:x}", called(name), id_words(name), steps::place_of(phase, bound), steps::place_of(phase, read))
+                let [same, other] = self.again_same[name].each_ref().map(|n| n.load(Relaxed));
+                format!(
+                    "{}{} {ms:.2} from {:x} in {:x}, as the frame before {same} of {}",
+                    called(name),
+                    id_words(name),
+                    steps::place_of(phase, bound),
+                    steps::place_of(phase, read),
+                    same + other
+                )
             })
             .collect();
+        self.again_same.iter().flatten().for_each(|n| n.store(0, Relaxed));
         format!(
-            "{:.1} names given, {:.2} waited for, {:.2} ms ({}); wrong: {wrong} names, {state} fields of the draw state; {by_reference} by \
-             reference",
+            "{:.1} names given, {:.2} waited for, {:.2} ms ({}); {:.2} fields of the draw state and {:.2} world matrices given; wrong: \
+             {wrong} names, {state} fields of the draw state; {by_reference} by reference",
             per(given),
             per(waited),
             per(waited_us) / 1e3,
             if longest.is_empty() { "none".to_string() } else { longest.join(", ") },
+            per(states),
+            per(worlds),
         )
     }
 
@@ -758,7 +822,9 @@ impl Phase {
             }
             out.extend((0..TABLES).filter(|k| tables & 1 << k != 0).map(|k| format!("shared table {k} at cut {cut}")));
             if tables & 1 << TABLES != 0 {
-                out.push(format!("viewport at cut {cut}"));
+                let words = &self.viewport_moves[cut];
+                let at = (0..VIEWPORT).filter(|w| words[w / 64].load(Relaxed) & 1 << (w % 64) != 0).map(|w| format!(" +{:#x}", w * 8));
+                out.push(format!("viewport at cut {cut}:{}", at.collect::<String>()));
             }
         }
         if out.is_empty() { "as at the start".into() } else { out.join(", ") }
@@ -819,6 +885,30 @@ const SETTABLE: u32 = {
     bits
 };
 
+const STENCIL_VALUE: usize = 5;
+pub(super) const STENCIL_VALUE_AT: usize = STATE[STENCIL_VALUE].at;
+const DEPTH_STATE: usize = 6;
+const BLEND_STATE: usize = 7;
+const RASTER_STATE: usize = 8;
+/// The fields a later piece begins with a mark in, and the mark: the numbers of
+/// states the title makes (it uses 0x1ff itself for "none applied") and a stencil
+/// value, which has eight bits. A pass that keeps one of them to put it back keeps
+/// the mark (`super::STENCIL_LOADS` are the two that would not).
+const INHERITED: [(usize, u64); 4] = [(STENCIL_VALUE, 0xFEFE_FEFE), (DEPTH_STATE, 0xFE), (BLEND_STATE, 0xFEFE), (RASTER_STATE, 0xFEFE)];
+
+fn mark_of(i: usize) -> Option<u64> {
+    INHERITED.iter().find(|of| of.0 == i).map(|of| of.1)
+}
+
+/// The changes the title applies to its list ahead of a draw (`title+0x32520`):
+/// those that make it look for a pipeline by the depth, blend and raster state,
+/// if none is set at [`PIPELINE_AT`]; and the stencil value's.
+const KEY_CHANGES: u64 = 0x80FD_0000;
+const STENCIL_CHANGE: u64 = 1 << 25;
+const PIPELINE_AT: usize = 0x1_2330;
+/// The pipeline applied to the list, as the title was given it.
+const APPLIED_PIPELINE_AT: usize = 0x3_2148;
+
 /// The fields a later piece of `phase` must begin with. Phase 11's second one
 /// begins between the title's opening of render targets and its closing them,
 /// which says so in the last field; its first piece closes them itself.
@@ -877,11 +967,94 @@ unsafe fn tables_of(context: usize) -> [usize; TABLES] {
     std::array::from_fn(|k| unsafe { ((context + TABLES_AT + k * 8) as *const usize).read() })
 }
 
+// The viewport.
+
+/// The bytes of a viewport that are its world matrix and what is made of it, as
+/// `title+0x4e3d470` and `0x4e3d5c0` write them; and the byte that says that it is
+/// the identity, by which a pass that needs that one does not set it again.
+const WORLD: [(usize, usize); 6] = [(0, 0x40), (0x100, 0x140), (0x240, 0x280), (0x340, 0x380), (0x470, 0x490), (0x510, 0x550)];
+const IS_IDENTITY_AT: usize = 0x715;
+/// In a later piece's viewport, until it sets a world matrix of its own: the last
+/// words of three of its rows, 0 in any other, next to nothing in this one.
+const WORLD_MARKS: [(usize, u32); 3] = [(0x0C, 0x0B1D), (0x1C, 0x0CA7), (0x2C, 0x0D09)];
+
+/// The bits of each word that are the world matrix's.
+const WORLD_BITS: [u64; VIEWPORT] = {
+    let (mut bits, mut i) = ([0; VIEWPORT], 0);
+    while i < WORLD.len() {
+        let mut at = WORLD[i].0 / 8;
+        while at < WORLD[i].1 / 8 {
+            bits[at] = u64::MAX;
+            at += 1;
+        }
+        i += 1;
+    }
+    bits[IS_IDENTITY_AT / 8] = 0xFF << (IS_IDENTITY_AT % 8 * 8);
+    bits
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    World,
+    Rest,
+}
+
+impl Part {
+    fn of(self, word: usize) -> u64 {
+        if self == Self::World { WORLD_BITS[word] } else { !WORLD_BITS[word] }
+    }
+}
+
+/// The words of `part` in which two viewports differ.
+fn differing<'a>(a: &'a [u64; VIEWPORT], b: &'a [u64; VIEWPORT], part: Part) -> impl Iterator<Item = usize> + 'a {
+    (0..VIEWPORT).filter(move |&w| (a[w] ^ b[w]) & part.of(w) != 0)
+}
+
+fn differ(a: &[u64; VIEWPORT], b: &[u64; VIEWPORT], part: Part) -> bool {
+    differing(a, b, part).next().is_some()
+}
+
+/// Whether the world matrix in `viewport` is the mark of one not set.
+fn world_marked(viewport: &[u64; VIEWPORT]) -> bool {
+    WORLD_MARKS.iter().all(|&(at, mark)| (viewport[at / 8] >> (at % 8 * 8)) as u32 == mark)
+}
+
+/// Leaves the viewport at `at` without a world matrix: a pass that needs the
+/// identity sets it.
+///
+/// # Safety
+/// `at` is a viewport this thread alone uses.
+unsafe fn mark_world(at: usize) {
+    // SAFETY: by contract.
+    unsafe {
+        for (of, mark) in WORLD_MARKS {
+            ((at + of) as *mut u32).write(mark);
+        }
+        ((at + IS_IDENTITY_AT) as *mut u8).write(0);
+    }
+}
+
+/// Gives the viewport at `at` the `part` of `from`.
+///
+/// # Safety
+/// As [`mark_world`].
+unsafe fn give_viewport(at: usize, from: &[u64; VIEWPORT], part: Part) {
+    for (w, &from) in from.iter().enumerate() {
+        // SAFETY: by contract: its words.
+        unsafe {
+            let word = (at as *mut u64).add(w);
+            word.write(word.read() & !part.of(w) | from & part.of(w));
+        }
+    }
+}
+
 // What the threads do.
 
 thread_local! {
     /// The task's context, while a phase that is looked at is recorded.
     static CONTEXT: Cell<usize> = const { Cell::new(0) };
+    /// Its draw state began with marks.
+    static INHERITS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The viewport of this thread, whose words its passes write (all 0: none).
@@ -923,6 +1096,7 @@ unsafe fn lengths_now(context: usize, to: &mut [u16; NAMES]) {
 /// `context` is the task's (0: none), live until [`left`].
 pub(super) unsafe fn begin(here: &Here, context: usize) {
     CONTEXT.set(context);
+    INHERITS.set(false);
     if here.from != 0 {
         // Its names are marked where it begins ([`start_empty`]).
         return;
@@ -966,6 +1140,7 @@ pub(super) fn prologue_ended(here: &Here) {
         me.tables[0] = tables_of(context);
         viewport_now(&mut me.viewport[0]);
         me.viewport[1] = me.viewport[0];
+        me.viewport_at = super::viewport();
         me.state[1] = me.state[0];
         if here.whole {
             found::start(here.phase, context, super::thread_block(), &super::own_elements());
@@ -975,8 +1150,8 @@ pub(super) fn prologue_ended(here: &Here) {
 
 /// A later piece is where it begins, behind the phase's prologue. What the
 /// prologue bound the first piece's prologue bound too, and what became of it
-/// there is asked for like the rest: every name gets the mark. The draw state is
-/// the one the whole phase has here.
+/// there is asked for like the rest: every name gets the mark, and so do the draw
+/// state every pass sets and the world matrix.
 ///
 /// # Safety
 /// The thread's context is live, its list begun.
@@ -993,39 +1168,40 @@ pub(super) unsafe fn start_empty(here: &Here) {
         for (at, many) in [(SRV_LENGTHS_AT, SRVS), (CBV_LENGTHS_AT, CBVS)] {
             std::ptr::write_bytes((context + at) as *mut u16, 0, many);
         }
-        // The draw state: what is there as the prologue left it here too stays; what
-        // is always the same there is set; the rest is the piece's before this one.
+        // The other fields of the draw state: what is there as the prologue left it here
+        // too stays; what is always the same there is set; the rest is the piece's before
+        // this one.
         let (moves, varies) = (phase.state_moves[cut].load(Relaxed), phase.state_varies[cut].load(Relaxed));
-        if moves != 0 {
-            let mut to = state_of(context);
-            for i in (0..FIELDS).filter(|i| moves & !varies & 1 << i != 0) {
-                to[i] = phase.state[cut][i].load(Relaxed);
-            }
-            if moves & varies != 0 {
-                let asked = || (0..FIELDS).filter(|i| moves & varies & 1 << i != 0);
-                let last = asked().fold(0, |steps, i| steps | phase.states[i].load(Relaxed));
-                let there = before(here, last, |piece| piece.state[1]);
-                asked().for_each(|i| to[i] = there[i]);
-            }
-            set_state(context, &to);
+        let mut to = state_of(context);
+        for i in (0..FIELDS).filter(|&i| moves & 1 << i != 0 && mark_of(i).is_none()) {
+            to[i] = if varies & 1 << i == 0 {
+                phase.state[cut][i].load(Relaxed)
+            } else {
+                before(here, phase.states[i].load(Relaxed), Why::State(i as u16), |piece| piece.state[1][i])
+            };
         }
+        INHERITED.iter().for_each(|&(i, mark)| to[i] = mark);
+        set_state(context, &to);
+        INHERITS.set(true);
         let moves = phase.tables_move[cut].load(Relaxed);
         for k in (0..TABLES).filter(|k| moves & 1 << k != 0) {
-            let table = before(here, phase.tables[k].load(Relaxed), |piece| piece.tables[1][k]);
+            let table = before(here, phase.tables[k].load(Relaxed), Why::Table(k as u16), |piece| piece.tables[1][k]);
             ((context + TABLES_AT + k * 8) as *mut usize).write(table);
             let changed = (context + NAMES_CHANGED_AT) as *mut u64;
             changed.write(changed.read() | TABLE_CHANGED << k);
         }
         // (Phase 11's own function sets its viewport anew at the cut.)
-        if moves & 1 << TABLES != 0 && here.phase == 0 {
-            let to = super::viewport();
-            // (Its last step's: it changes in none behind the ones waited for.)
-            let words = before(here, phase.viewport.load(Relaxed), |piece| Box::new(piece.viewport[1]));
-            if to != 0 {
-                std::ptr::copy_nonoverlapping(words.as_ptr(), to as *mut u64, VIEWPORT);
-                super::set_viewport(to);
+        let own = super::viewport();
+        if here.phase == 0 && own != 0 {
+            if moves & 1 << TABLES != 0 {
+                // (Its last step's: it changes in none behind the ones waited for.)
+                let words = before(here, phase.viewport.load(Relaxed), Why::Viewport, |piece| Box::new(piece.viewport[1]));
+                give_viewport(own, &words, Part::Rest);
+                super::set_viewport(own);
             }
+            mark_world(own);
         }
+        constants::given(here.phase, cut, context, &super::own_elements());
     }
     let mut me = kept(here.phase, here.piece);
     // SAFETY: by contract.
@@ -1042,11 +1218,135 @@ pub(super) unsafe fn start_empty(here: &Here) {
 
 /// What `of` finds in the piece before `here`, once that one has begun and the
 /// steps ahead of `here` in which it changes (`steps`) are done.
-fn before<T>(here: &Here, steps_of: u64, of: impl FnOnce(&Kept) -> T) -> T {
+fn before<T>(here: &Here, steps_of: u64, why: Why, of: impl FnOnce(&Kept) -> T) -> T {
     let piece = here.piece - 1;
     // (It has begun once its first step is done, with what the one before it ended with.)
-    needs(here, steps_of & steps::before(here.from) | steps::first_of_piece(here, piece));
+    needs(here, steps_of & steps::before(here.from) | steps::first_of_piece(here, piece), why);
     of(&kept(here.phase, piece))
+}
+
+/// What the pieces before `here` left of something they begin with a mark in, or
+/// the prologue if none set it: `of` finds it in one, `None` where it has the mark.
+/// Each is waited for until it sets it no more, in `steps_of`.
+fn inherited<T>(here: &Here, steps_of: u64, why: Why, of: impl Fn(&Kept) -> Option<T>) -> Option<T> {
+    for piece in (0..here.piece).rev() {
+        // (One that no frame saw set it has it from the one before, the first at least
+        // from the prologue.)
+        let set = steps_of & steps::of_piece(here, piece) | u64::from(piece == 0);
+        if set == 0 {
+            continue;
+        }
+        early(here, set, why);
+        steps::wait(here, set, why);
+        if let Some(found) = of(&kept(here.phase, piece)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The title is about to apply the draw state of `context` to its list, of which
+/// `changes` say what changed since it last did (`apply`, its own function for it,
+/// which reads no other). What this piece did not set itself and is read now it has
+/// from the pieces before; and the stencil value, which is applied for every list
+/// anew, only once the pipeline in use has stencil (`stencil`).
+///
+/// # Safety
+/// The arguments of that function, on the piece's thread.
+pub(super) unsafe fn state_applied(
+    here: &Here,
+    context: usize,
+    changes: u64,
+    apply: impl Fn(u64) -> u64,
+    stencil: impl Fn(usize) -> bool,
+) -> u64 {
+    if !INHERITS.get() || context != CONTEXT.get() {
+        return apply(changes);
+    }
+    // SAFETY: by contract: this thread's live context.
+    let marked = |i: usize| unsafe { Some(field(context, STATE[i].at, STATE[i].len)) == mark_of(i) };
+    // SAFETY: as above.
+    let word = |at: usize| unsafe { ((context + at) as *const usize).read() };
+    if changes & KEY_CHANGES != 0 && word(PIPELINE_AT) == 0 {
+        for i in [DEPTH_STATE, BLEND_STATE, RASTER_STATE].into_iter().filter(|&i| marked(i)) {
+            // SAFETY: as above.
+            unsafe { give_state(here, context, i) };
+        }
+    }
+    // (That none is there now does not say that none comes: a pass may have one to put back.)
+    if !marked(STENCIL_VALUE) {
+        return apply(changes);
+    }
+    let applied = apply(changes & !STENCIL_CHANGE);
+    let pipeline = word(APPLIED_PIPELINE_AT);
+    if pipeline != 0 && stencil(pipeline) {
+        // SAFETY: as above.
+        unsafe { give_state(here, context, STENCIL_VALUE) };
+        apply(STENCIL_CHANGE);
+    }
+    applied
+}
+
+/// Puts what the pieces before left in field `i` in the place of its mark.
+///
+/// # Safety
+/// `context` is this thread's.
+unsafe fn give_state(here: &Here, context: usize, i: usize) {
+    let phase = phase_of(here);
+    let left = |piece: &Kept| Some(piece.state[1][i]).filter(|&value| Some(value) != mark_of(i));
+    let value = inherited(here, phase.states[i].load(Relaxed), Why::State(i as u16), left).unwrap_or_else(|| {
+        phase.lost_one();
+        phase.state[steps::cut_of(here.phase, here.from)][i].load(Relaxed)
+    });
+    // SAFETY: by contract; at most the eight bytes of the value.
+    unsafe { std::ptr::copy_nonoverlapping((&raw const value).cast::<u8>(), (context + STATE[i].at) as *mut u8, STATE[i].len) };
+    let mut me = kept(here.phase, here.piece);
+    // (No change of the piece's own: a later one asks further back.)
+    me.state[1][i] = value;
+    me.state_given.push((i, value));
+    phase.count(Count::States, 1);
+}
+
+/// The title is about to make the composites of the viewport at `at` anew, of its
+/// world matrix and the others: one that has a mark there gets the matrix the
+/// pieces before left.
+///
+/// # Safety
+/// `at` is a live viewport of this thread's.
+pub(super) unsafe fn world_read(here: &Here, at: usize) {
+    // SAFETY: by contract.
+    let words = || unsafe { Box::new((at as *const [u64; VIEWPORT]).read_unaligned()) };
+    if here.phase != 0 || !world_marked(&words()) {
+        return;
+    }
+    let phase = phase_of(here);
+    let left = |piece: &Kept| (!world_marked(&piece.viewport[1])).then(|| Box::new(piece.viewport[1]));
+    let Some(from) = inherited(here, phase.world.load(Relaxed), Why::World, left) else {
+        phase.lost_one();
+        return;
+    };
+    // SAFETY: by contract.
+    unsafe { give_viewport(at, &from, Part::World) };
+    let mut me = kept(here.phase, here.piece);
+    if at == super::viewport() {
+        me.viewport[1] = *words();
+    }
+    me.world_given = Some(from);
+    phase.count(Count::Worlds, 1);
+}
+
+/// What `why` says, for the log.
+pub(super) fn called_why(why: Why) -> String {
+    match why {
+        Why::Name(name) => format!("{}{}", called(name.into()), id_words(name.into())),
+        Why::Block(block) => format!("its turn at block {block}"),
+        Why::Memory => "the title's own memory".into(),
+        Why::State(i) => STATE.get(usize::from(i)).map_or("the draw state", |field| field.name).into(),
+        Why::World => "the world matrix".into(),
+        Why::Viewport => "the viewport".into(),
+        Why::Table(kind) => format!("shared table {kind}"),
+        Why::Thread => "a thread".into(),
+    }
 }
 
 /// What was bound since [`start_empty`] is what the title binds at the cut
@@ -1133,10 +1433,12 @@ pub(super) fn look(here: &Here) {
         me.state[1] = now;
         let mut now = [0; VIEWPORT];
         viewport_now(&mut now);
-        if now != me.viewport[1] {
-            set(&phase.viewport, bit);
-            me.viewport[1] = now;
+        for (steps, part) in [(&phase.viewport, Part::Rest), (&phase.world, Part::World)] {
+            if differ(&now, &me.viewport[1], part) {
+                set(steps, bit);
+            }
         }
+        me.viewport[1] = now;
     }
 }
 
@@ -1166,13 +1468,25 @@ pub(super) fn at_cut(here: &Here, cut: usize) {
         let me = kept(here.phase, here.piece);
         let moves = (0..FIELDS).filter(|&i| state[i] != me.state[0][i]).fold(0, |bits, i| bits | 1 << i);
         let tables = (0..TABLES).filter(|&k| me.tables[1][k] != me.tables[0][k]).fold(0, |bits, k| bits | 1 << k);
-        let viewport = u32::from(me.viewport[1] != me.viewport[0]) << TABLES;
+        let mut viewport = 0;
+        for word in differing(&me.viewport[1], &me.viewport[0], Part::Rest) {
+            phase.viewport_moves[cut][word / 64].fetch_or(1 << (word % 64), Relaxed);
+            viewport = 1 << TABLES;
+        }
+        // (Another viewport is the thread's here: what is in it counts, whole.)
+        if super::viewport() != me.viewport_at {
+            phase.viewport_moves[cut][3].fetch_or(1 << 63, Relaxed);
+            viewport = 1 << TABLES;
+        }
         phase.state_moves[cut].fetch_or(moves, Relaxed);
         phase.tables_move[cut].fetch_or(tables | viewport, Relaxed);
     }
+    let own = super::own_elements();
+    // SAFETY: this thread's elements.
+    unsafe { constants::leaves(here.phase, cut, &own) };
     if here.whole {
         // SAFETY: as above; and this thread's block.
-        unsafe { found::at_cut(here.phase, cut, context, super::thread_block(), &super::own_elements()) };
+        unsafe { found::at_cut(here.phase, cut, context, super::thread_block(), &own) };
     }
     let seen = phase.state_seen[cut].swap(true, Relaxed);
     for (i, (to, value)) in phase.state[cut].iter().zip(state).enumerate() {
@@ -1235,6 +1549,7 @@ pub(super) unsafe fn end(here: &Here, uploads: Option<&Uploads>) {
 /// behind it.
 pub(super) fn left(here: &Here, last: bool) {
     CONTEXT.set(0);
+    INHERITS.set(false);
     let mut me = kept(here.phase, here.piece);
     if here.whole || last {
         me.context = 0;
@@ -1269,8 +1584,8 @@ fn resolve(here: &Here, name: usize, uploads: Option<&Uploads>, inside: bool) ->
                 _ => phase.bound[name].load(Relaxed) & its,
             };
             if !inside {
-                early(here, bound);
-                waited |= steps::wait(here, bound);
+                early(here, bound, Why::Name(name as u16));
+                waited |= steps::wait(here, bound, Why::Name(name as u16));
             } else if !steps::done(here.phase, bound) {
                 phase.lost_one();
             }
@@ -1300,21 +1615,22 @@ fn resolve(here: &Here, name: usize, uploads: Option<&Uploads>, inside: bool) ->
     found
 }
 
-/// `here` needs `steps`: if in its first moments, it is not started before they
-/// are done in the next frame.
-fn early(here: &Here, steps: u64) {
+/// `here` needs `steps`, for `why`: if in its first moments, it is not started
+/// before they are done in the next frame.
+fn early(here: &Here, steps: u64, why: Why) {
     if steps::worked_us() < EARLY_US {
+        held::early(here.phase, steps, why);
         phase_of(here).early_now[usize::from(here.piece)].fetch_or(steps, Relaxed);
     }
 }
 
 /// `here` needs those of `steps` that are ahead of it done, for something else
 /// than a name.
-pub(super) fn needs(here: &Here, steps: u64) {
+pub(super) fn needs(here: &Here, steps: u64, why: Why) {
     let earlier = steps & steps::before(here.from);
     if earlier != 0 {
-        early(here, earlier);
-        steps::wait(here, earlier);
+        early(here, earlier, why);
+        steps::wait(here, earlier, why);
     }
 }
 
@@ -1440,6 +1756,8 @@ unsafe fn serve(here: &Here, context: usize, layout: usize, counts: [usize; 3], 
             // SAFETY: by contract.
             unsafe { give(here, context, name.into(), &value, uploads) };
             let says = value.says();
+            let before = phase.last[usize::from(here.piece)][usize::from(name)].swap(says, Relaxed);
+            phase.again_same[usize::from(name)][usize::from(before != says)].fetch_add(1, Relaxed);
             kept(here.phase, here.piece).given.push(Given { name, says, uploaded: says, stands: 0, word: 0 });
         }
         phase.count(Count::Given, n as u64);
@@ -1556,7 +1874,7 @@ pub(super) fn block_turn(here: &Here, block: usize, inside: bool, written: impl 
     while earlier != 0 && !written() {
         let first = earlier & earlier.wrapping_neg();
         if !inside {
-            needs(here, first);
+            needs(here, first, Why::Block(block as u16));
         } else if !steps::done(here.phase, first) {
             phase.lost_one();
             break;
