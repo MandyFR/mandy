@@ -70,6 +70,8 @@ const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+/// Boats and other craft on the water (types 9 to 11).
+const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -664,6 +666,27 @@ pub(crate) fn player_wanted_stars() -> Option<u8> {
     unsafe { wanted_stars(crate::mousehook::known_image()) }
 }
 
+/// Which of the pad's sets of buttons counts where the player is.
+pub(crate) fn pad_set() -> crate::modules::gameinput::remap::Set {
+    use crate::modules::gameinput::remap::Set;
+    let base = crate::mousehook::known_image();
+    // SAFETY: as in [`player_trigger_place`]; the player and the vehicle are
+    // pointer-checked by the seat's own reading.
+    match unsafe { seat_in(base) } {
+        Some(Seat::AircraftPilot) => Set::Fly,
+        Some(Seat::Driver) => {
+            // SAFETY: as above.
+            let boat = unsafe {
+                let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+                let handle = ((player + 0x9c) as *const u32).read_unaligned();
+                vehicle_ped_is_in(base, player, handle).is_some_and(|veh| vehicle_type_in(veh, VEH_TYPE_BOAT_MASK))
+            };
+            if boat { Set::Boat } else { Set::Drive }
+        }
+        Some(Seat::None | Seat::Passenger) | None => Set::Foot,
+    }
+}
+
 /// Whether the player plays: nothing of the title's over the world, and a
 /// player in it. False on a build it is not known for.
 pub(crate) fn player_plays() -> bool {
@@ -910,6 +933,15 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
 /// # Safety
 /// `veh` may be any value.
 unsafe fn is_aircraft(veh: u64) -> bool {
+    // SAFETY: the caller's.
+    unsafe { vehicle_type_in(veh, VEH_TYPE_AIRCRAFT_MASK) }
+}
+
+/// Whether the vehicle's model is of one of the types whose bits `mask` has.
+///
+/// # Safety
+/// As [`is_aircraft`].
+unsafe fn vehicle_type_in(veh: u64, mask: u32) -> bool {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
         return false;
@@ -923,7 +955,7 @@ unsafe fn is_aircraft(veh: u64) -> bool {
             return false;
         }
         let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        veh_type <= 31 && (mask >> veh_type) & 1 != 0
     }
 }
 

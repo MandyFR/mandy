@@ -204,6 +204,42 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             ("look.section.dpad", &["=menu", "=view", "=dpad_up", "=dpad_down", "=dpad_left", "=dpad_right"]),
             ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag"]),
+            (
+                "look.section.pad_foot",
+                &[
+                    "+pad_foot_cross", "+pad_foot_circle", "+pad_foot_square", "+pad_foot_triangle",
+                    "+pad_foot_l1", "+pad_foot_r1", "+pad_foot_l2", "+pad_foot_r2",
+                    "+pad_foot_l3", "+pad_foot_r3", "+pad_foot_up", "+pad_foot_down",
+                    "+pad_foot_left", "+pad_foot_right", "+pad_foot_options", "+pad_foot_touchpad",
+                ],
+            ),
+            (
+                "look.section.pad_drive",
+                &[
+                    "+pad_drive_cross", "+pad_drive_circle", "+pad_drive_square", "+pad_drive_triangle",
+                    "+pad_drive_l1", "+pad_drive_r1", "+pad_drive_l2", "+pad_drive_r2",
+                    "+pad_drive_l3", "+pad_drive_r3", "+pad_drive_up", "+pad_drive_down",
+                    "+pad_drive_left", "+pad_drive_right", "+pad_drive_options", "+pad_drive_touchpad",
+                ],
+            ),
+            (
+                "look.section.pad_boat",
+                &[
+                    "+pad_boat_cross", "+pad_boat_circle", "+pad_boat_square", "+pad_boat_triangle",
+                    "+pad_boat_l1", "+pad_boat_r1", "+pad_boat_l2", "+pad_boat_r2",
+                    "+pad_boat_l3", "+pad_boat_r3", "+pad_boat_up", "+pad_boat_down",
+                    "+pad_boat_left", "+pad_boat_right", "+pad_boat_options", "+pad_boat_touchpad",
+                ],
+            ),
+            (
+                "look.section.pad_fly",
+                &[
+                    "+pad_fly_cross", "+pad_fly_circle", "+pad_fly_square", "+pad_fly_triangle",
+                    "+pad_fly_l1", "+pad_fly_r1", "+pad_fly_l2", "+pad_fly_r2",
+                    "+pad_fly_l3", "+pad_fly_r3", "+pad_fly_up", "+pad_fly_down",
+                    "+pad_fly_left", "+pad_fly_right", "+pad_fly_options", "+pad_fly_touchpad",
+                ],
+            ),
             ("look.section.function_keys", &["=first_person_key", "=trainer_key"]),
             ("online.tab", &["=online_chat", "=online_accept"]),
         ],
@@ -888,6 +924,9 @@ pub(super) fn start_is_live(key: &str) -> bool {
 pub(super) fn label(s: &State, item: Item) -> String {
     let key = match item {
         Item::Opt(o) => return menu::setting_label(s.opts[o].def),
+        Item::Start(i) if super::extra::button_name(i).is_some() => {
+            return super::extra::button_name(i).unwrap_or_default().to_owned();
+        }
         Item::Start(i) => return t(&format!("look.start.{}.label", super::extra::STARTS[i].key)).to_owned(),
         Item::Bind(c) => return key_label(c),
         Item::Online(row) => return super::online::label(s, row),
@@ -933,6 +972,7 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
 fn about(s: &State, item: Item) -> String {
     let key = match item {
         Item::Opt(o) => return menu::setting_about(s.opts[o].def),
+        Item::Start(i) if super::extra::button_name(i).is_some() => "look.start.pad_button.about",
         Item::Start(i) => return t(&format!("look.start.{}.about", super::extra::STARTS[i].key)).to_owned(),
         Item::Export => return leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
         Item::Online(row) => return super::online::about(s, row),
@@ -1354,7 +1394,8 @@ mod tests {
         now.push("picture_preset".to_owned());
         assert!(!now.iter().any(|k| k == "sync_interval"), "it does nothing under a frame-rate cap");
         let untested = s.opts.iter().filter(|o| o.def.page == Page::Untested).map(|o| o.def.key.to_owned());
-        let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key));
+        let buttons = super::super::extra::STARTS.iter().filter(|s| s.key.starts_with("pad_")).map(|s| format!("+{}", s.key));
+        let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key)).chain(buttons);
         let mut before: Vec<String> = BEFORE.iter().map(|k| (*k).to_owned()).chain(untested).chain(keys).collect();
         now.sort_unstable();
         before.sort_unstable();

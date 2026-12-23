@@ -44,6 +44,8 @@ pub(crate) mod options;
 mod playstation;
 mod ps5_rumble;
 mod ps5_trigger;
+#[cfg(any(windows, test))]
+pub(crate) mod remap;
 mod script;
 mod seat;
 /// `LEONIDA_INPUT_RECORD` / `LEONIDA_INPUT_REPLAY`: the pads taped and played back.
@@ -1469,6 +1471,8 @@ pub struct Hub {
     /// The trainer menu's and the settings menu's pad chords, per host pad
     /// ([`TrainerChord`], [`ViewChord`]).
     chords: Mutex<[PadChords; PADS]>,
+    /// What outlives a poll of the remapped buttons.
+    remaps: Mutex<remap::PadRemaps>,
     /// Whether the trainer menu takes its chord now ([`trainer_takes_its_chord`]).
     trainer_on: fn() -> bool,
 }
@@ -1570,6 +1574,7 @@ impl Hub {
             }),
             returned: Condvar::new(),
             chords: Mutex::new([PadChords::default(); PADS]),
+            remaps: Default::default(),
             trainer_on,
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
@@ -1627,7 +1632,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys, for_menu) = self.read_host(Instant::now());
+        let (mut pads, keys, for_menu) = self.read_host(Instant::now());
         seat::sample(crate::vehicle::player_plays);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1635,6 +1640,9 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay owns input.
         let blocked = menu_input(&for_menu, &keys);
+        // The buttons the player gave another press, last: the menus read them as they are.
+        let wanted = remap::wanted(crate::vehicle::pad_set);
+        lock(&self.remaps).apply(&wanted, &mut pads, !blocked, crate::settings::is_open(), crate::vehicle::player_plays);
         frame_warp_input(&pads, blocked);
         awake::poll(&for_menu, now() / 1000);
         let (events, rumble_to) = {

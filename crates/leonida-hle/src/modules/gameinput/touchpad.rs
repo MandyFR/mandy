@@ -28,7 +28,7 @@ use super::{
 };
 
 /// The pad's buttons in the menu's order: their bits, then L2 and R2.
-const BUTTONS: [(u32, bool, bool); 16] = [
+pub(super) const BUTTONS: [(u32, bool, bool); 16] = [
     (A, false, false),
     (B, false, false),
     (X, false, false),

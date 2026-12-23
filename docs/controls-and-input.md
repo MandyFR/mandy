@@ -116,6 +116,12 @@ Enhanced `leonida.exe` includes **native HID support** over **both USB and Bluet
 
 ---
 
+### Giving the pad's buttons another press
+
+**`F1 → Keys`** has a row for each button of the pad, Xbox or PlayStation, in four sets: on foot, at the wheel, in a boat and in the air. Each says what the game gets instead while you play. The last three follow the on-foot one until a button of theirs is changed. The game's menus, its map and F1 keep the buttons as they are, and the icons on the screen keep naming the game's own buttons.
+
+---
+
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
 
 Without extra files, `leonida.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
