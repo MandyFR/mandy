@@ -24,6 +24,7 @@ libdeflate-sys.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 leonida-tracy.workspace = true
+leonida-ultrawide.workspace = true
 # File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
 windows = { workspace = true, features = [
     "Win32_Foundation",

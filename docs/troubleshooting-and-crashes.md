@@ -122,7 +122,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:**
   1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Leonida\data\7952987A\settings.ini` to reset to console default.
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
-  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
+  3. For **21:9 / 32:9 Ultrawide**, leave `resolution` at `default` (the screen's own size) or choose a wide size; a size the game cannot be given is said in `play.log` (`resolution: … cannot be given to the game`) and another taken.
 
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)

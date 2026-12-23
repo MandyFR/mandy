@@ -202,7 +202,7 @@ impl Target {
                 | Color::Grain
                 | Color::Vignette,
             ) => Some("off"),
-            Target::HudPlacement => Some("centered"),
+            Target::HudPlacement => Some("screen edges"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::FramePacer => Some("on"),
@@ -270,6 +270,31 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// The output sizes in the title's own fixed mode list (all 16:9). Any
+/// other size of the `resolution` option is one the title is changed for
+/// (`leonida-ultrawide`), or has its interface kept in the middle of
+/// ([`CENTRED_SIZES`]).
+pub const TITLE_SIZES: [(u32, u32); 5] = [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+/// The wide sizes whose interface can be kept in the middle, 16:9
+/// (`apps/leonida` hooks' `ultrawide_output`).
+pub const CENTRED_SIZES: [(u32, u32); 2] = [(5120, 1440), (3440, 1440)];
+
+/// Whether the title lists the size itself ([`TITLE_SIZES`]).
+pub fn title_lists(width: u32, height: u32) -> bool {
+    TITLE_SIZES.contains(&(width, height))
+}
+
+/// The largest of the title's own sizes inside `width` x `height` (the
+/// smallest of them when none fits).
+pub fn listed_within(width: u32, height: u32) -> (u32, u32) {
+    TITLE_SIZES
+        .into_iter()
+        .filter(|&(w, h)| w <= width && h <= height)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .unwrap_or((1280, 720))
+}
+
 /// The most pixels the automatic output size gives the Series S console:
 /// 1920x1080's, the console's own output. The Series S profile is the one for
 /// small cards, where a larger output costs frames (a 4K output gives 2 to 12
@@ -278,25 +303,19 @@ pub fn size_of(v: f64) -> (u32, u32) {
 pub const SERIES_S_AUTO_PIXELS: u64 = 1920 * 1080;
 
 /// The output size `resolution` left at `default` takes on a `monitor` of
-/// that many pixels: the monitor's own size when the title lists it (the
-/// `resolution` option's choices, the title's fixed list), else the largest
-/// listed size (by its pixels, then its width) that fits inside the monitor
-/// along both axes and has at most `max_pixels`, shown with bars around it.
-/// `None` when no listed size fits (a monitor below 1280x720): the title's
-/// own size, as before.
-///
-/// Only listed sizes are taken: the title makes its display mode from its
-/// own list (`frame_settings_fill_device_cfg`, the comment of the
-/// `resolution` option), and a size not in it was never measured to render
-/// at that size.
+/// that many pixels: the monitor's own size when it is one of
+/// [`TITLE_SIZES`] or [`CENTRED_SIZES`], else the largest of them (by its
+/// pixels, then its width) that fits inside the monitor along both axes and
+/// has at most `max_pixels`, shown with bars around it.
+/// `None` when no such size fits (a monitor below 1280x720): the title's
+/// own size, as before. A wide monitor is asked of
+/// `leonida_ultrawide::automatic` first.
 pub fn auto_output_size(monitor: (u32, u32), max_pixels: Option<u64>) -> Option<(u32, u32)> {
     let (mw, mh) = monitor;
-    let resolution = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. }))?;
     let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
-    resolution
-        .choices
-        .iter()
-        .map(|c| size_of(c.value))
+    TITLE_SIZES
+        .into_iter()
+        .chain(CENTRED_SIZES)
         .filter(|&(w, h)| w <= mw && h <= mh)
         .filter(|&s| max_pixels.is_none_or(|m| pixels(s) <= m))
         .max_by_key(|&s| (pixels(s), s.0))
@@ -701,17 +720,22 @@ pub const SETTINGS: &[Setting] = &[
         about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these five sizes; one not in it
+        // the title's own fixed list ([`TITLE_SIZES`]; one not in it
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // buffers again for a changed size. For the wide sizes the title is
+        // changed first (`apps/leonida` wide.rs).
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -886,7 +910,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        about: "On an ultrawide screen: the interface over the whole width, or 16:9 in the middle (3440x1440 and 5120x1440).",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
@@ -896,7 +920,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental radar size, anchored at the bottom left.",
+        about: "On an ultrawide screen: the size of the interface (80% at least); of the minimap alone with the interface in the middle.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -1445,6 +1469,23 @@ mod auto_output_tests {
         ] {
             assert_eq!(auto_output_size(monitor, None), Some(auto), "{monitor:?}");
         }
+    }
+
+    #[test]
+    fn every_size_offered_is_the_titles_or_a_wide_one() {
+        use super::{SETTINGS, TITLE_SIZES, listed_within, size_of, title_lists};
+        let choices = SETTINGS.iter().find(|s| s.key == "resolution").unwrap().choices;
+        let sizes: Vec<(u32, u32)> = choices.iter().map(|c| size_of(c.value)).collect();
+        assert!(sizes.windows(2).all(|two| two[0].0 * two[0].1 > two[1].0 * two[1].1), "the largest first");
+        assert!(TITLE_SIZES.iter().all(|s| sizes.contains(s)));
+        for (c, (w, h)) in choices.iter().zip(sizes) {
+            assert_eq!(c.text, format!("{w}x{h}"));
+            assert!(title_lists(w, h) || w * 9 > h * 16, "{}", c.text);
+            assert!(title_lists(listed_within(w, h).0, listed_within(w, h).1));
+        }
+        assert_eq!(listed_within(3440, 1440), (2560, 1440));
+        assert_eq!(listed_within(2560, 1080), (1920, 1080));
+        assert_eq!(listed_within(640, 480), (1280, 720));
     }
 
     #[test]

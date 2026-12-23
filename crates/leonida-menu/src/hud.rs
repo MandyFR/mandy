@@ -338,12 +338,25 @@ const TOP: f32 = 0.108;
 /// Where the title's own bars begin (the ring around the heart), as a share of its height: the pill fits over them.
 const BARS_TOP: f32 = 31.0 / 1440.0;
 
+/// Whether the title's interface goes to the edges of a picture wider than 16:9, and is not in its middle.
+static TO_THE_EDGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title's interface goes to the edges of a wide picture in this run.
+pub fn interface_to_the_edges() {
+    TO_THE_EDGES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The top left corner of what F3 shows on the title's picture, `size` big, in its pixels. The title's interface is
-/// the whole of a 16:9 picture (and of a narrower one, pressed in), and the middle of a wider one.
+/// the whole of a 16:9 picture (and of a narrower one, pressed in), and the middle of a wider one or the whole of it.
 pub fn corner(size: (u32, u32)) -> (f32, f32) {
+    corner_of(size, TO_THE_EDGES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn corner_of(size: (u32, u32), to_the_edges: bool) -> (f32, f32) {
     let (w, h) = (size.0 as f32, size.1 as f32);
     let interface = (h * 16.0 / 9.0).min(w);
-    ((w - interface) / 2.0 + interface * LEFT * 9.0 / 16.0, h * TOP)
+    let side = if to_the_edges { 0.0 } else { (w - interface) / 2.0 };
+    (side + interface * LEFT * 9.0 / 16.0, h * TOP)
 }
 
 /// The line of the title's picture, `height` lines high, where its own bars begin ([`corner`] is under them).
@@ -1197,6 +1210,9 @@ mod tests {
         // The interface is in the middle of a wider picture.
         assert_eq!(at(3440, 1440), (440 + 44, 156));
         assert_eq!(at(5120, 1440), (1280 + 44, 156));
+        // Or goes to its edges; a 16:9 picture is the same either way.
+        assert_eq!(corner_of((3440, 1440), true), corner_of((2560, 1440), true));
+        assert_eq!(corner_of((2560, 1440), true), corner_of((2560, 1440), false));
         // The panel at its highest ends in the upper half: an online session's messages end at 0.70 of the height, the
         // title's minimap begins at 0.82.
         let most = PanelData {

@@ -109,6 +109,9 @@ impl Opt {
 
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if let (Target::OutputSize { .. }, Some(&(w, h))) = (self.def.target, FALLEN_BACK.get()) {
+            return Some(size(w, h));
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -129,6 +132,11 @@ impl Opt {
                 } else {
                     When::Start("the experimental HUD frame reset is unavailable")
                 }
+            }
+            _ if self.def.target == Target::HudPlacement && wide_on()
+                || self.def.target == Target::HudScale && wide_ran() =>
+            {
+                When::Start("a wide screen's interface is laid out once, at the start")
             }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
@@ -891,15 +899,71 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 
 /// The output size `resolution` at `default` takes this run, as a choice's
 /// number, and the monitor it is for: the primary display (where the
-/// layer's window opens), by `leonida_game::settings::auto_output_size`,
-/// at most 1440p's pixels on the Series S console. `None` where the
-/// monitor is not known or no listed size fits it.
-fn auto_output() -> Option<(f64, (u32, u32))> {
+/// layer's window opens), by `leonida_ultrawide::automatic` on a wide one
+/// (`wide`: it may be used) and by
+/// `leonida_game::settings::auto_output_size` on any other, at most 1080p's
+/// pixels on the Series S console. `None` where the monitor is not known or
+/// no listed size fits it.
+fn auto_output(wide: bool) -> Option<(f64, (u32, u32))> {
     let monitor = leonida_gpu::hwinfo::primary_display_size()?;
     let max = (crate::console::current() == crate::console::Console::SeriesS)
         .then_some(leonida_game::settings::SERIES_S_AUTO_PIXELS);
-    let (w, h) = leonida_game::settings::auto_output_size(monitor, max)?;
+    let (w, h) = wide
+        .then(|| leonida_ultrawide::automatic(monitor, max))
+        .flatten()
+        .or_else(|| leonida_game::settings::auto_output_size(monitor, max))?;
     Some((size(w, h), monitor))
+}
+
+/// `LEONIDA_ULTRAWIDE`: whether the title may be changed for a size it does
+/// not list (`leonida-ultrawide`); on unless `0`. Read once.
+pub fn wide_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_ULTRAWIDE"))
+}
+
+/// Whether this run has the title changed for its size: the interface then
+/// takes `hud_scale` whole and at the start, not the minimap's viewport.
+fn wide_ran() -> bool {
+    WIDE.get().is_some()
+}
+
+/// Whether a wide screen's interface was asked for in the middle
+/// (`hud_placement`, or the experimental virtual HUD, which goes with it).
+pub fn interface_centred() -> bool {
+    leonida_gpu::hud_layout::virtual_hud()
+        || state().as_ref().is_some_and(|s| wanted_in(&s.opts, Target::HudPlacement) == Some(0.0))
+}
+
+/// The interface's size asked for (`hud_scale`), none at its default.
+pub fn interface_scale() -> Option<f64> {
+    state().as_ref().and_then(|s| wanted_in(&s.opts, Target::HudScale))
+}
+
+fn wanted_in(opts: &[Opt], target: Target) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == target).and_then(Opt::written)
+}
+
+/// The title is changed for this run's output size (`apps/leonida` wide.rs);
+/// `Some` where its interface plane is to have another size than 3840x2160.
+static WIDE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+/// The size this run has where the one asked for could not be given.
+static FALLEN_BACK: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// The title is changed for the size asked for. `plane`: the size of its
+/// interface plane, where it is not 3840x2160. Before the title runs.
+pub fn wide_ready(plane: Option<(u32, u32)>) {
+    let _ = WIDE.set(plane);
+}
+
+/// The output size this run has, once it is known that the title can be
+/// given it: the one asked for, or another in its place. Before the title
+/// runs, and before the first present.
+pub fn output_settled(width: u32, height: u32) {
+    if requested_resolution() != Some((width, height)) {
+        let _ = FALLEN_BACK.set((width, height));
+    }
+    leonida_gpu::set_present_size(width, height);
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -962,13 +1026,6 @@ pub fn load(path: PathBuf) {
             own: None,
         })
         .collect();
-    // What `default` gives the output size: worked out whatever the file
-    // says, so the menu's `default` row names it, and used only while
-    // neither the environment nor the file gives a size.
-    let auto = auto_output();
-    if let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        o.auto = auto.map(|(v, _)| v);
-    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -1000,6 +1057,16 @@ pub fn load(path: PathBuf) {
                 file::values(o.def)
             ),
         }
+    }
+    // What `default` gives the output size: worked out whatever the file
+    // says of it, so the menu's `default` row names it, and used only while
+    // neither the environment nor the file gives a size.
+    let placed = opts.iter().find(|o| o.def.target == Target::HudPlacement);
+    let centred = leonida_gpu::hud_layout::virtual_hud()
+        || placed.and_then(|o| o.env.as_ref().map(|e| e.1).or(o.wanted.map(|i| o.def.choices[i].value))) == Some(0.0);
+    let auto = auto_output(wide_on() && !centred);
+    if let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        o.auto = auto.map(|(v, _)| v);
     }
     for o in &mut opts {
         // (One held at the title's own value waits for it: `apply_to`.)
@@ -1047,7 +1114,10 @@ pub fn load(path: PathBuf) {
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
-            leonida_gpu::set_present_size(width, height);
+            // (Any other size waits for [`output_settled`]: the title may not take it.)
+            if leonida_game::settings::title_lists(width, height) {
+                leonida_gpu::set_present_size(width, height);
+            }
         }
         let given = match (&o.env, o.running, auto) {
             (Some((_, v)), _, _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -1416,7 +1486,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     let active = if leonida_gpu::hud_layout::virtual_hud() {
                         leonida_gpu::hud_layout::active_virtual_size()
                     } else {
-                        None
+                        WIDE.get().copied().flatten()
                     };
                     let legacy = legacy_ui_size(active);
                     write(block, 0x63C, Kind::U32, f64::from(legacy.0));
@@ -1700,7 +1770,8 @@ pub unsafe fn asking(manager: usize) {
 }
 
 /// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
-/// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
+/// Only uses a virtual HUD layout when `ultrawide_output` actually installed one, or the size
+/// `leonida-ultrawide` gave the interface plane ([`wide_ready`]);
 /// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
 /// use `(3840, 2160)` to match the patched UI memory pool.
 fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {

@@ -55,6 +55,7 @@ mod virage;
 mod warm;
 mod water_order;
 mod weather;
+mod wide;
 mod ziplogs;
 
 use std::path::PathBuf;

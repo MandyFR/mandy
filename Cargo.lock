@@ -343,6 +343,7 @@ dependencies = [
  "leonida-pe",
  "leonida-shader",
  "leonida-tracy",
+ "leonida-ultrawide",
  "memchr",
  "mimalloc",
  "tracing",
@@ -434,6 +435,7 @@ dependencies = [
  "leonida-mp",
  "leonida-pe",
  "leonida-tracy",
+ "leonida-ultrawide",
  "libdeflate-sys",
  "libdeflater",
  "opus-pure",
@@ -538,6 +540,16 @@ version = "2.2.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "leonida-ultrawide"
+version = "2.2.0"
+dependencies = [
+ "leonida-core",
+ "leonida-game",
+ "leonida-loader",
  "windows-sys 0.61.2",
 ]
 
