@@ -125,6 +125,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette", "*look_reset"]),
+            ("look.section.hdr", &["hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white"]),
         ],
     ),
     (
@@ -1107,6 +1108,7 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             if says_how_it_runs(opt.def.target) {
                 say(super::ours_status(opt.def.target), Tone::Info);
             }
+            say(super::hdr_note(opt.def.key), Tone::Info);
             if opt.def.page == Page::Untested {
                 say(t("menu.page_about.untested").to_owned(), Tone::Info);
             }
@@ -1179,6 +1181,7 @@ fn says_how_it_runs(target: Target) -> bool {
             | Target::NeuralLevel
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Hdr
     )
 }
 
@@ -1353,6 +1356,7 @@ mod tests {
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
         "motion_blur_scale", "hud_placement", "hud_scale", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
+        "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
     ];
 
     /// The key a row had in the layout's notation.

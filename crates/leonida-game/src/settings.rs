@@ -140,6 +140,11 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// HDR10 output (`leonida_gpu::hdr::ask_hdr`): 0 off, 1 on.
+    Hdr,
+    /// How bright the interface and the menus are on an HDR10 output, in nits
+    /// (`leonida_gpu::hdr::ask_paper_white`).
+    HdrPaperWhite,
     /// How wide the first-person view sees (`apps/leonida` `first_person_fov.rs`): degrees across a
     /// 16:9 picture; at default the title's own.
     FirstPersonFov,
@@ -209,7 +214,8 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv | Target::PicturePreset => Some("off"),
+            Target::NvapiCvv | Target::PicturePreset | Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
@@ -245,6 +251,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::PicturePreset
+            | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
@@ -374,7 +382,24 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+macro_rules! numbers {
+    ($($number:literal),+ $(,)?) => {
+        &[$(c(stringify!($number), $number as f64)),+]
+    };
+}
+
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// The nits the title's HDR highlights are offered at.
+const HDR_PEAKS: &[Choice] = numbers![
+    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
+    2500, 3000, 4000,
+];
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = numbers![
+    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
+/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
+const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
 const TEXTURE_SHARPNESS: &[Choice] = &[c("off", 0.0), c("soft", 1.0), c("full", 2.0)];
 /// The colour filters' contrast.
 const COLOR_SCALE: &[Choice] = &[
@@ -669,8 +694,7 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -881,6 +905,73 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("x1", 1.0), c("x2", 2.0), c("x3", 3.0)],
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_LEVEL"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR",
+        about: "HDR10 output. HDR has to be on for the display in Windows; without it the picture stays SDR.",
+        target: Target::Hdr,
+        choices: SWITCH,
+        when: When::Start("the title asks for HDR once, at the start"),
+        env: Some("LEONIDA_HDR"),
+    },
+    // The title's HDR fields, in its graphics part beside gamma: the
+    // hdrPeakBrightness, hdrBlackLevels and hdrIntensity of its
+    // settings.xml. Written into a live block they change nothing; the
+    // title takes them at its settings manager's apply. Their effect was
+    // measured elsewhere on HDR10 captures (scRGB in nits) of one scene,
+    // switching a few seconds apart, as below (docs/credits.md).
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR: picture brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The title's default is 50.",
+        // graphics.hdrIntensity: the median went to about 9, 55 and 91
+        // nits at 0, 50 and 100; the brightest pixel stayed under the
+        // peak brightness (about 1020 nits at 100 with a 1000 peak).
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR: peak brightness",
+        about: "Brightest highlights in HDR, in nits: the display's peak brightness. The title's default is 1000.",
+        // graphics.hdrPeakBrightness (the title's default,
+        // hdrPeakBrightnessGameDefaultNits, is 1000): the brightest pixel
+        // went to about 450, 1050 and 1950 nits at 400, 1000 and 2000,
+        // the 99th percentile to 240, 370 and 480, while the median
+        // stayed near 50.
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR: black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The title's default is 50.",
+        // graphics.hdrBlackLevels: the darkest pixel went to about 0.21,
+        // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
+        // 0.59, 0.75 and 1.37; the brighter pixels stayed.
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR: interface brightness",
+        about: "Brightness of the interface, the title's menus and the layer's own in HDR, in nits. The default is 150.",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("LEONIDA_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "hud_placement",
@@ -1602,5 +1693,38 @@ mod look_tests {
         for (i, look) in LOOKS.iter().enumerate() {
             assert!(LOOKS[..i].iter().all(|other| other.key != look.key), "{} twice", look.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_picture_settings_are_live_and_in_order() {
+        for (key, offset, first, last) in [
+            ("hdr_brightness", Some(0x474), 0.0, 100.0),
+            ("hdr_peak_brightness", Some(0x484), 400.0, 4000.0),
+            ("hdr_black_level", Some(0x488), 0.0, 100.0),
+            ("hdr_paper_white", None, 80.0, 500.0),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
+            match offset {
+                Some(at) => assert_eq!(def.target, field(at, Kind::U32), "{key}"),
+                None => {
+                    assert_eq!(def.target, Target::HdrPaperWhite);
+                    assert!(!def.target.in_block());
+                    assert_eq!(def.env, Some("LEONIDA_HDR_PAPER_WHITE"));
+                }
+            }
+            assert_eq!(def.choices.first().map(|c| c.value), Some(first), "{key}");
+            assert_eq!(def.choices.last().map(|c| c.value), Some(last), "{key}");
+            assert!(def.choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+        }
+        let hdr = SETTINGS.iter().position(|s| s.key == "hdr").unwrap();
+        assert_eq!(SETTINGS[hdr].target.layer_default(), Some("off"));
+        assert_eq!(Target::HdrPaperWhite.layer_default(), Some("150"));
+        assert!(SETTINGS[hdr + 1..hdr + 5].iter().all(|s| s.key.starts_with("hdr_")));
     }
 }

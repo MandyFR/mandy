@@ -1,11 +1,12 @@
-//! HDR10 presentation (`LEONIDA_HDR=1`): queries the host display's HDR luminance
+//! HDR10 presentation (`LEONIDA_HDR=1`, or `hdr = on` in `settings.ini`): queries the host display's HDR luminance
 //! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
-//! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
+//! Ported from a GPL-3.0-or-later port; the settings' side, the swap chain's
+//! metadata and the status are adapted from another (docs/credits.md).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -13,7 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1, IDXGIFactory1,
+    IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible};
 use windows::core::{BOOL, Interface};
@@ -27,20 +29,33 @@ const SDR: u8 = 0;
 const REFUSED: u8 = 1;
 const HDR10: u8 = 2;
 
-/// Whether HDR10 output was opted in via `LEONIDA_HDR=1`.
+/// What `settings.ini` says (0: nothing yet, 1 off, 2 on).
+static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
+
+/// HDR10 as `settings.ini` says, before the first HDR query.
+pub fn ask_hdr(on: bool) {
+    HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Whether HDR10 output was opted in: `LEONIDA_HDR`, else `settings.ini`.
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LEONIDA_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+        for name in ["LEONIDA_HDR", "DARNER_HDR"] {
+            // (Empty is unset, as for the other variables of the settings.)
+            if let Some(v) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+                return asked_on(&v);
+            }
+        }
+        HDR_ASKED.load(Ordering::Acquire) == 2
     })
 }
 
-/// Whether a `LEONIDA_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set LEONIDA_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `LEONIDA_HDR_PAPER_WHITE` is read.
+/// Whether a `LEONIDA_HDR` value asks for HDR10, the spaces around it left out
+/// (a cmd line's `set LEONIDA_HDR=1 && ...` leaves `1 `, which kept HDR off
+/// with nothing said), as `LEONIDA_HDR_PAPER_WHITE` is read.
 fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
 #[cfg(test)]
@@ -98,13 +113,48 @@ mod tests {
     }
 
     #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+    fn hdr_is_asked_for_by_1_or_on_with_spaces_around_it() {
         // `set LEONIDA_HDR=1 && leonida.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+        for v in ["1", "1 ", " 1", "\t1\r\n", "on", "ON", "true"] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
-        for v in ["", "0", " 0 ", "10", "on"] {
+        for v in ["", "0", " 0 ", "10", "off", "false"] {
             assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
+
+    #[test]
+    fn hdr_status_says_why_hdr10_is_not_active() {
+        use super::{NoHdr10, status_of};
+        assert_eq!(status_of(HDR10, None), "status.hdr_active");
+        assert_eq!(status_of(HDR10, Some(NoHdr10::NotAsked)), "status.hdr_active");
+        assert_eq!(status_of(SDR, Some(NoHdr10::NotAsked)), "");
+        for (chain, why, says) in [
+            (SDR, Some(NoHdr10::NoDisplay), "status.hdr_no_display"),
+            (SDR, Some(NoHdr10::WindowsHdrOff), "status.hdr_windows_off"),
+            (SDR, None, "status.hdr_not_ten_bit"),
+            (REFUSED, None, "status.hdr_refused"),
+        ] {
+            assert_eq!(status_of(chain, why), says);
+            assert!(leonida_core::i18n::lookup(says).is_some(), "{says}");
+        }
+    }
+
+    #[test]
+    fn paper_white_follows_the_setting_and_is_held_in_range() {
+        use super::{ask_paper_white, paper_white, parse_paper_white};
+        for (text, nits) in [("203", Some(203.0)), (" 40 ", Some(80.0)), ("1000", Some(500.0))] {
+            assert_eq!(parse_paper_white(text), nits, "{text:?}");
+        }
+        for text in ["", "bright", "NaN", "inf"] {
+            assert_eq!(parse_paper_white(text), None, "{text:?}");
+        }
+        if std::env::var_os("LEONIDA_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
+            return;
+        }
+        for (asked, nits) in [(Some(203.0), 203.0), (Some(1e9), 500.0), (Some(f32::NAN), 150.0), (None, 150.0)] {
+            ask_paper_white(asked);
+            assert_eq!(paper_white(), nits, "{asked:?}");
         }
     }
 }
@@ -142,18 +192,92 @@ fn set_within(hdr10: bool, mut set: impl FnMut() -> bool) -> bool {
     set() || (hdr10 && set())
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LEONIDA_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// Why HDR10 output is not active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoHdr10 {
+    /// Not opted in.
+    NotAsked,
+    /// The display could not be queried through DXGI.
+    NoDisplay,
+    /// Windows HDR was off on the display at the game's start.
+    WindowsHdrOff,
+}
+
+/// How HDR10 stands, for the settings menu; empty where it is not asked for.
+pub fn status() -> String {
+    use leonida_core::i18n::{format, text};
+    match status_of(SWAP_CHAIN.load(Ordering::Relaxed), display_query().err()) {
+        "" => String::new(),
+        "status.hdr_active" => format("status.hdr_active", &[&format!("{:.0}", paper_white())]),
+        key => text(key).to_owned(),
+    }
+}
+
+/// The text for the swap chain's state and what keeps HDR10 from being asked of it.
+fn status_of(chain: u8, why: Option<NoHdr10>) -> &'static str {
+    match (chain, why) {
+        (HDR10, _) => "status.hdr_active",
+        (_, Some(NoHdr10::NotAsked)) => "",
+        (_, Some(NoHdr10::NoDisplay)) => "status.hdr_no_display",
+        (_, Some(NoHdr10::WindowsHdrOff)) => "status.hdr_windows_off",
+        (REFUSED, None) => "status.hdr_refused",
+        // The title's picture is in 8 bits (a start does begin so).
+        (_, None) => "status.hdr_not_ten_bit",
+    }
+}
+
+/// SDR UI paper white brightness in nits on an HDR10 output, 80..=500:
+/// `LEONIDA_HDR_PAPER_WHITE`, else the `hdr_paper_white` setting, else
+/// `DARNER_HDR_PAPER_WHITE`, else 150. Read at every use, so a change from
+/// the menu shows from the next frame.
 pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LEONIDA_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
-    })
+    static ENV: OnceLock<(Option<f32>, Option<f32>)> = OnceLock::new();
+    let (ours, darner) = *ENV.get_or_init(|| {
+        let var = |name| std::env::var(name).ok().as_deref().and_then(parse_paper_white);
+        (var("LEONIDA_HDR_PAPER_WHITE"), var("DARNER_HDR_PAPER_WHITE"))
+    });
+    let asked = match PAPER_WHITE_ASKED.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    };
+    ours.or(asked).or(darner).unwrap_or(150.0)
+}
+
+/// The paper white asked for by `settings.ini` or the menu, as `f32` bits
+/// (`0`: none).
+static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// The paper white of `settings.ini` or the menu (`None`: the default).
+/// `LEONIDA_HDR_PAPER_WHITE` wins over it.
+pub fn ask_paper_white(nits: Option<f32>) {
+    let bits = nits.and_then(held_paper_white).map_or(0, f32::to_bits);
+    PAPER_WHITE_ASKED.store(bits, Ordering::Relaxed);
+}
+
+/// A paper white given as text: a finite number of nits, held to 80..=500.
+pub fn parse_paper_white(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().and_then(held_paper_white)
+}
+
+fn held_paper_white(nits: f32) -> Option<f32> {
+    nits.is_finite().then(|| nits.clamp(80.0, 500.0))
+}
+
+/// What the display is told of the picture: HDR10's primaries and the
+/// luminance the title was given.
+fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
+    let xy = |x: f64, y: f64| [(x * 50000.0).round() as u16, (y * 50000.0).round() as u16];
+    let nits = |n: f32| n.clamp(0.0, 10000.0).round() as u16;
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: xy(0.708, 0.292),
+        GreenPrimary: xy(0.170, 0.797),
+        BluePrimary: xy(0.131, 0.046),
+        WhitePoint: xy(0.3127, 0.3290),
+        MaxMasteringLuminance: max.clamp(0.0, 10000.0).round() as u32,
+        MinMasteringLuminance: (min.clamp(0.0, 1.0) * 10000.0).round() as u32,
+        MaxContentLightLevel: nits(max),
+        MaxFrameAverageLightLevel: nits(max_full),
+    }
 }
 
 /// A rectangle of the desktop: left, top, right, bottom.
@@ -227,16 +351,21 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LEONIDA_HDR=1` and the Windows display is in HDR mode.
+/// HDR10 is opted in and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
-    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    display_query().ok()
+}
+
+/// [`display_info`], or why there is none.
+fn display_query() -> Result<[f32; 3], NoHdr10> {
+    static INFO: OnceLock<Result<[f32; 3], NoHdr10>> = OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
-            return None;
+            return Err(NoHdr10::NotAsked);
         }
         let Some(d) = output_desc() else {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
-            return None;
+            return Err(NoHdr10::NoDisplay);
         };
         tracing::info!(
             color_space = d.ColorSpace.0,
@@ -250,7 +379,7 @@ pub fn display_info() -> Option<[f32; 3]> {
                 color_space = d.ColorSpace.0,
                 "HDR: Windows display is not in HDR mode; falling back to SDR"
             );
-            return None;
+            return Err(NoHdr10::WindowsHdrOff);
         }
         let override_max = std::env::var("LEONIDA_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
@@ -276,15 +405,16 @@ pub fn display_info() -> Option<[f32; 3]> {
             max = m;
             max_full = max_full.min(m);
         }
-        Some([min, max, max_full])
+        Ok([min, max, max_full])
     })
 }
 
-/// Configures the swap chain color space for HDR10 when `LEONIDA_HDR=1` is active
+/// Configures the swap chain color space for HDR10 when HDR10 is opted in
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     crate::planes::output_is(format);
-    let (display, ten_bit) = (display_info().is_some(), format == DXGI_FORMAT_R10G10B10A2_UNORM);
+    let (info, ten_bit) = (display_info(), format == DXGI_FORMAT_R10G10B10A2_UNORM);
+    let display = info.is_some();
     let want_hdr = display && ten_bit;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
@@ -297,7 +427,21 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     SWAP_CHAIN.store(chain_after(before, display, ten_bit, ok), Ordering::Relaxed);
     if want_hdr {
         if ok {
-            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+            if let (Some(info), Ok(sc4)) = (info, swap_chain.cast::<IDXGISwapChain4>()) {
+                let m = metadata(info);
+                // SAFETY: our live swap chain; the struct's own bytes (plain integers).
+                let set = unsafe {
+                    let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&m).cast::<u8>(), size_of_val(&m));
+                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+                };
+                if let Err(e) = set {
+                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
+                }
+            }
+            tracing::info!(
+                paper_white = paper_white(),
+                "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
+            );
         } else {
             tracing::warn!("swap chain: HDR10 was refused twice (SetColorSpace1); SDR, and the title is told so");
         }
