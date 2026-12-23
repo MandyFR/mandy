@@ -5561,8 +5561,10 @@ impl PlanePass {
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
-/// (`HostList::pass_state_left`).
+/// (`HostList::pass_state_left`). Only the mips and slices of `range`
+/// (`crate::barriers::twins::plane_range`).
 fn record_plane_pass(
+    range: [u32; 6],
     list: &crate::barriers::Recorder,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
@@ -5601,8 +5603,8 @@ fn record_plane_pass(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    for slice in 0..slices {
-        for mip in 0..mips {
+    for slice in range[2]..range[2] + range[3] {
+        for mip in range[0]..range[0] + range[1] {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -5694,7 +5696,7 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
 /// the twin's into the depth texture, each side where a copy may read or
 /// write it: textures of one size in one format family, which the host
 /// copies as they are; or, for the twin of a stencil plane, that plane
-/// alone and whole, through the twin's buffer.
+/// alone, through the twin's buffer.
 fn record_twin_copy(
     list: &crate::barriers::Recorder,
     depth: &crate::resource::HostTexture,
@@ -5748,9 +5750,14 @@ fn record_twin_copy(
     // the depth plane's; the twin has the one plane.
     let rows = &twin.through_rows;
     let planes = rows.len() as u32;
+    let Some(range) = crate::barriers::twins::plane_range(sub, [mips, slices, 2]) else { return };
     if planes == 0 {
         return;
     }
+    let selected = |i: usize| {
+        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+        (range[0]..range[0] + range[1]).contains(&mip) && (range[2]..range[2] + range[3]).contains(&slice)
+    };
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
@@ -5769,12 +5776,12 @@ fn record_twin_copy(
     // as these footprints, and rests in the common state between copies.
     unsafe {
         list.ResourceBarrier(&[transition(through, common, dest)]);
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate().filter(|&(i, _)| selected(i)) {
             let index = first_from + i as u32;
             list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
         list.ResourceBarrier(&[transition(through, dest, source)]);
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate().filter(|&(i, _)| selected(i)) {
             let index = first_to + i as u32;
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
@@ -14796,6 +14803,9 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
+        if write {
+            self.list.texture_written(copy.texture.as_raw() as usize);
+        }
         #[cfg(feature = "diagnostics")]
         if legal & WRITE_STATES != 0 && copy.first_use_id != 0 {
             self.first_use.lock().unwrap_or_else(|e| e.into_inner()).invalidate(copy.first_use_id);
@@ -14969,7 +14979,7 @@ impl HostList {
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        self.list.keeping(|| unsafe { self.list.ResourceBarrier(&[barrier]) });
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -15002,8 +15012,11 @@ impl HostList {
     /// into its colour twin (`colour`) or of the twin's into the depth
     /// texture, the depth texture in the common layout
     /// (`crate::barriers`); the twin from its resting state and back.
-    /// False, counted and said once, for a range of a depth texture with a
-    /// stencil plane: its planes' twins are copied whole.
+    /// False where the two are equal already (`crate::barriers::twins`), for
+    /// the depth plane alone into its twin (which is never given it,
+    /// [`record_twin_copy`]), and, counted and said once, for a range of a
+    /// depth texture with a stencil plane that is not inside it or with
+    /// `LEONIDA_PLANE_RANGES=0`: its planes' twins are then copied whole only.
     fn twin_copy(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -15014,7 +15027,22 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        use crate::barriers::twins::{self, TwinSync};
+        let (depth_raw, colour_raw) = (depth.texture.as_raw() as usize, twin.colour.texture.as_raw() as usize);
+        let ranged = twin.through.is_some() && sub != crate::barriers::WHOLE;
+        let range = if ranged && twins::plane_ranges() { twins::plane_range(sub, depth.shape()) } else { None };
+        if let Some([.., 0, 1]) = range {
+            if colour || twin.plane.is_none() {
+                return false;
+            }
+            // The depth plane alone: the pass that draws it follows.
+            self.list.texture_written(depth_raw);
+            self.holds_twin(twin);
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            return true;
+        }
+        if ranged && range.is_none() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -15027,6 +15055,23 @@ impl HostList {
             });
             return false;
         }
+        let pair = TwinSync::for_copy(depth_raw, colour_raw, sub, depth.shape(), twin.plane.is_some())
+            .filter(|_| twins::versioning());
+        let mut equal = self.list.twins();
+        if pair.is_some_and(|pair| equal.covers(pair)) {
+            return false;
+        }
+        let (mut known, mut asked) = (pair, sub);
+        if twin.through.is_none()
+            && depth.shape()[2] == 1
+            && twins::strips()
+            && let Some((union, strip)) = pair.and_then(|pair| equal.extend(pair))
+        {
+            (known, asked) = (Some(union), strip);
+        } else if pair.is_some_and(|pair| pair.is_whole(depth.shape())) {
+            asked = crate::barriers::WHOLE;
+        }
+        equal.invalidate_resource(if colour { colour_raw } else { depth_raw });
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -15034,8 +15079,12 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
+        record_twin_copy(&self.list, depth, twin, asked, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
+        if let Some(known) = known {
+            equal.record(known);
+        }
+        self.list.twins_are(&equal);
         true
     }
 
@@ -15076,11 +15125,18 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        let Some(range) = crate::barriers::twins::plane_range(sub, depth.shape()) else { return };
+        if range[4] != 0 {
+            return;
+        }
         crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
+            let [mut write, mut back] = crate::barriers::depth_written(depth);
+            if sub != crate::barriers::WHOLE {
+                (write.sub, back.sub) = (range, range);
+            }
             self.list.textures(&[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             self.list.textures(&[back]);
         });
@@ -15500,7 +15556,8 @@ impl HostList {
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
-        unsafe {
+        // (They write that buffer alone, no texture: `Recorder::keeping`.)
+        self.list.keeping(|| unsafe {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
@@ -15520,7 +15577,7 @@ impl HostList {
                 (address + len) as usize,
             ));
             Some((buffer.clone(), at))
-        }
+        })
     }
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to

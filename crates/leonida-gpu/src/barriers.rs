@@ -105,6 +105,7 @@ use crate::host::HostList;
 
 pub(crate) mod exposure;
 mod recorder;
+pub(crate) mod twins;
 mod zeros;
 pub(crate) use zeros::{pictures, typeless};
 pub(crate) use recorder::{ComputePass, Recorder, Stamped};
@@ -482,6 +483,13 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         Ok(list7) => record(&list7, &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
+}
+
+/// Whether a texture holds nothing known behind the barrier `t`.
+fn discards(t: &Texture) -> bool {
+    /// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`.
+    const DISCARD: u32 = 1;
+    t.flags & DISCARD != 0 || t.layout.contains(&LAYOUT_UNDEFINED)
 }
 
 /// The barriers that take the whole of a depth texture from the common
@@ -1717,6 +1725,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
+        // (Ahead of the copies too: what this call discards is no longer equal.)
+        list.list.discarded(&read.textures);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }

@@ -61,6 +61,7 @@ use super::{
     SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NON_PIXEL_SHADING, SYNC_NONE, SYNC_PIXEL_SHADING,
     SYNC_VERTEX_SHADING, Texture, record, stages,
 };
+use super::twins::TwinSyncTracker;
 use crate::deferrec::{self, Arg, Chunk, Command, Pipe, Stream};
 #[allow(unused_imports)] // named in the documentation
 use crate::host::HostList;
@@ -455,6 +456,11 @@ pub(crate) struct Recorder {
     mesh: AtomicU8,
     /// That mesh pipeline.
     mesh_pipeline: Mutex<Option<ID3D12PipelineState>>,
+    /// Whether the pairs of `twins` still are equal: any command that may write
+    /// a texture ends it ([`Recorder::textures_written`]).
+    equal: AtomicBool,
+    /// The depth textures and twins the list's copies made equal (`super::twins`).
+    twins: Mutex<TwinSyncTracker>,
 }
 
 /// [`Recorder::mesh`]: the pipeline last set is no mesh pipeline, or the list
@@ -514,6 +520,7 @@ macro_rules! work {
             pub(crate) unsafe fn $name(&self, $($arg: $kind),*) {
                 self.settle();
                 self.leave_mesh();
+                self.textures_written();
                 if self.note(|$chunk| $command) {
                     return;
                 }
@@ -638,6 +645,8 @@ impl Recorder {
             rest: crate::meshrest::pipeline(),
             mesh: AtomicU8::new(NO_MESH),
             mesh_pipeline: Mutex::default(),
+            equal: AtomicBool::new(false),
+            twins: Mutex::default(),
         }
     }
 
@@ -769,6 +778,7 @@ impl Recorder {
     #[track_caller]
     pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
         self.leave_mesh();
+        self.textures_written();
         if let Some(stream) = &self.stream {
             stream.native(Location::caller());
         }
@@ -778,6 +788,7 @@ impl Recorder {
     /// One `Barrier` call, made or noted.
     fn emit(&self, globals: &[Global], textures: &[Texture]) {
         self.leave_mesh();
+        self.discarded(textures);
         let noted = self.note(|_| match (globals, textures) {
             ([one], []) => Command::Global(*one),
             _ => Command::Barriers(Box::new(deferrec::Enhanced::new(globals, textures))),
@@ -798,6 +809,7 @@ impl Recorder {
             self.pending().clear();
         }
         self.no_mesh();
+        self.textures_written();
         if let Some(stream) = &self.stream {
             self.joined(stream.clear());
         }
@@ -898,6 +910,7 @@ impl Recorder {
         count_at: u64,
     ) {
         self.settle();
+        self.textures_written();
         let noted = self.note(|_| Command::Indirect {
             signature: signature.clone(),
             most,
@@ -909,6 +922,70 @@ impl Recorder {
         if !noted {
             // SAFETY: the caller's.
             unsafe { self.raw.ExecuteIndirect(signature, most, args, at, count, count_at) }
+        }
+    }
+
+    /// A command that may write a texture is recorded: no depth texture is known
+    /// to equal its twin from here (`super::twins`).
+    #[inline]
+    pub(super) fn textures_written(&self) {
+        if self.equal.load(Ordering::Relaxed) {
+            self.equal.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The barriers `textures` are recorded, or put off: as for a write, where one of them
+    /// leaves a texture with nothing known in it.
+    #[inline]
+    pub(super) fn discarded(&self, textures: &[Texture]) {
+        if self.twins_equal() && textures.iter().any(super::discards) {
+            self.textures_written();
+        }
+    }
+
+    /// Runs `f`, whose commands write no texture: what was equal stays so.
+    #[inline]
+    pub(crate) fn keeping<R>(&self, f: impl FnOnce() -> R) -> R {
+        let equal = self.equal.load(Ordering::Relaxed);
+        let result = f();
+        self.equal.store(equal, Ordering::Relaxed);
+        result
+    }
+
+    /// Whether any pair is known to be equal here.
+    #[inline]
+    pub(crate) fn twins_equal(&self) -> bool {
+        self.equal.load(Ordering::Relaxed)
+    }
+
+    /// The commands since [`Recorder::twins_equal`] said so wrote no texture.
+    #[inline]
+    pub(crate) fn twins_kept(&self) {
+        self.equal.store(true, Ordering::Relaxed);
+    }
+
+    /// The pairs that are equal at this point, to be looked at or changed;
+    /// [`Recorder::twins_are`] follows a change.
+    pub(crate) fn twins(&self) -> MutexGuard<'_, TwinSyncTracker> {
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.twins_equal() {
+            twins.clear();
+        }
+        twins
+    }
+
+    /// The pairs that are equal now, behind the commands that made them so.
+    pub(crate) fn twins_are(&self, twins: &TwinSyncTracker) {
+        self.equal.store(!twins.is_empty(), Ordering::Relaxed);
+    }
+
+    /// The title's command that follows writes the texture `raw`.
+    #[inline]
+    pub(crate) fn texture_written(&self, raw: usize) {
+        if self.twins_equal() {
+            let mut twins = self.twins();
+            twins.invalidate_resource(raw);
+            self.twins_are(&twins);
         }
     }
 
@@ -940,6 +1017,7 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn Dispatch(&self, x: u32, y: u32, z: u32) {
         self.leave_mesh();
+        self.textures_written();
         if self.armed.load(Ordering::Relaxed) {
             if crate::perf_flags::dispatch_scopes() {
                 self.settle_for_dispatch();
@@ -975,6 +1053,7 @@ impl Recorder {
     /// may not be one call ([`Pending::joins`]), and at once where a texture
     /// barrier is not [`plain`].
     pub(super) fn owe(&self, globals: &[Global], textures: &[Texture]) {
+        self.discarded(textures);
         if !textures.iter().all(plain) {
             self.barrier(globals, textures);
             return;
@@ -1172,6 +1251,7 @@ impl Recorder {
     pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
         self.settle();
         self.back_to_mesh();
+        self.textures_written();
         if !self.note(|_| Command::Mesh(x, y, z)) {
             // SAFETY: the caller's.
             unsafe { self.list7.DispatchMesh(x, y, z) }
@@ -1182,6 +1262,7 @@ impl Recorder {
     pub(crate) unsafe fn write_immediate(&self, writes: &[D3D12_WRITEBUFFERIMMEDIATE_PARAMETER]) {
         self.settle();
         self.leave_mesh();
+        self.textures_written();
         if !self.note(|c| Command::Immediate(c.stash(writes))) {
             // SAFETY: the caller's.
             unsafe { self.list7.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None) }
@@ -1227,6 +1308,7 @@ impl Recorder {
     pub(crate) fn note_clear_colour(&self, clear: impl FnOnce() -> deferrec::ClearColour) -> bool {
         self.settle();
         self.leave_mesh();
+        self.textures_written();
         self.note(|_| Command::ClearColour(Box::new(clear())))
     }
 
@@ -1234,6 +1316,7 @@ impl Recorder {
     pub(crate) fn note_clear_depth(&self, clear: impl FnOnce() -> deferrec::ClearDepth) -> bool {
         self.settle();
         self.leave_mesh();
+        self.textures_written();
         self.note(|_| Command::ClearDepth(Box::new(clear())))
     }
 }
