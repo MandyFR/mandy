@@ -405,6 +405,9 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Whether the title took it into use, for the line of the card's memory
+    /// (`crate::cardsave::account::Taken`).
+    used: std::sync::atomic::AtomicU32,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -415,6 +418,16 @@ pub(crate) struct Twin {
 }
 
 impl Twin {
+    fn bytes(&self) -> u64 {
+        self.colour.bytes + self.plane.as_ref().map_or(0, |plane| plane.bytes)
+    }
+
+    /// An entry of the title's takes its depth texture into unordered access: what
+    /// shaders do with it from there, they do with the twin.
+    pub(crate) fn taken_into_use(&self) {
+        crate::cardsave::account::TWINS.used(&self.used, || self.bytes());
+    }
+
     /// The title released its depth texture (`crate::roomfirst`).
     fn note_released(&self) {
         for texture in [Some(&self.colour), self.plane.as_ref()].into_iter().flatten() {
@@ -431,6 +444,7 @@ impl Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        crate::cardsave::account::TWINS.gone(&self.used, || self.bytes());
     }
 }
 
@@ -618,6 +632,7 @@ fn twin_texture(
         through,
         through_rows,
         plane,
+        used: Default::default(),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     })))
@@ -1606,6 +1621,12 @@ pub(crate) fn evented(this: This) -> bool {
     !this.is_null() && resource(this).host.evented.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The title address `this` was made at; none for an object of other memory.
+pub(crate) fn address_of(this: This) -> Option<usize> {
+    let at = |r: &Resource| if let Backing::Address(at) = r.backing { Some(at as usize) } else { None };
+    (!this.is_null()).then(|| resource(this)).and_then(at)
+}
+
 /// Whether `this` is one of the title's own texture objects at an address
 /// ([`ADDRESSED`]): the textures [`textures_at`] its memory gives are those
 /// its events reach.
@@ -2391,9 +2412,6 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
-        if self.pooled && crate::poolheap::watch::on() {
-            crate::poolheap::watch::stated(&self.texture, layout);
-        }
     }
 
     /// The layout of subresource `index` once the barriers `then` (their range, the layout each

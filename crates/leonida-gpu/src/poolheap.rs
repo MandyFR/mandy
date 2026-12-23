@@ -81,8 +81,9 @@
 //! of one scrambles the whole shared tile of the other (seen as a fringe at
 //! the water's edge). Overlapping whole on every page they share, nothing
 //! of either is kept there on the console either, and they share as the
-//! title has them. (Whether so many must be is [`part`]'s, `LEONIDA_ALIAS_PART`,
-//! and what the title has in use at once is looked at by [`watch`].)
+//! title has them. Two textures with a byte in common are not kept apart any
+//! more: the title cannot have both in use, and takes each anew ([`part`],
+//! `LEONIDA_ALIAS_PART`; [`watch`] looks at what it has in use at once).
 //!
 //! **Formats kept apart** ([`kept_apart_by`], in both layouts).
 //! Overlapping whole on every page they share is not enough for the HDR
@@ -100,8 +101,9 @@
 //!   RGBA16F and RGBA32F, written as targets or unordered views, share no
 //!   tile unless they cover the same title bytes, all of them;
 //! - a member `LEONIDA_ALIAS_OWN` names shares with no other member. By
-//!   default the word `half`: the `R11G11B10_FLOAT` textures shaders write of
-//!   half the size of another ([`light_of_half_a_size`]). The title traces the
+//!   default the word `read`: the few kinds the title reads before it writes
+//!   them ([`read_first`]), first the `R11G11B10_FLOAT` textures shaders write of
+//!   half the size of another, the word `half` ([`light_of_half_a_size`]). The title traces the
 //!   water's reflections into such a one, only where there is water, and its
 //!   temporal resolve looks for light around a texel in it: with the memory
 //!   shared it took what another member had left there, as vivid outlines at
@@ -1480,8 +1482,8 @@ fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
 
 /// The formats whose members share with no other (module comment, "Formats
 /// kept apart"): `LEONIDA_ALIAS_OWN`, DXGI format numbers above 0 or `half`
-/// ([`Own::HALF`]) separated by commas or spaces; not set, `half`; empty or an
-/// off word, none. Adapted from
+/// ([`Own::HALF`]) or `read` ([`Own::READ`]) separated by commas or spaces; not
+/// set, `read`, or `half` with `LEONIDA_ALIAS_PART=0`; empty or an off word, none. Adapted from
 /// skuza-oss/vodka 0585b40 (GPL-3.0-or-later, its `AliasPolicy`; see the
 /// README's credits).
 #[derive(Clone, Debug, PartialEq)]
@@ -1501,7 +1503,7 @@ impl Own {
     /// ([`light_of_half_a_size`]).
     const HALF: i32 = -1;
     /// The word `read`: those, and the other kinds the title reads before it
-    /// writes them ([`read_first`]). The default with `LEONIDA_ALIAS_PART`.
+    /// writes them ([`read_first`]). The default, but with `LEONIDA_ALIAS_PART=0`.
     const READ: i32 = -2;
 
     fn parse(value: Option<&str>, unset: i32) -> Self {
@@ -1587,13 +1589,14 @@ fn half_the_size(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 /// The kinds the title's shaders read before they write them, beside the light
 /// targets of half a size (`half`, one of which `trace` is): the chains of four
-/// mips of RGBA16F shaders write at that size or that size on 8, and the
-/// R8G8_UNORM targets of twice it. By the same tour as those of
+/// mips of RGBA16F shaders write at that size or that size on 8 or on 16 (half of
+/// the render size on 32: 864x480 beside the 856x480 of a render at 1712x960), and
+/// the R8G8_UNORM targets of twice it. By the same tour as those of
 /// `barriers/zeros/kinds.txt` marked `read`, which are given zeros instead with
 /// `LEONIDA_DISCARD_ZERO=need`: here nothing is known of the pictures' sizes, so
 /// they go by the light targets'.
 fn read_first(desc: &D3D12_RESOURCE_DESC, trace: &D3D12_RESOURCE_DESC) -> bool {
-    let on_8 = |side: u64, of: u64| side == of || side == of.next_multiple_of(8);
+    let on_8 = |side: u64, of: u64| [of, of.next_multiple_of(8), of.next_multiple_of(16)].contains(&side);
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 {
         return false;
     }
@@ -2028,8 +2031,8 @@ fn lay_out_with(
     // In tiles, a pair that overlaps only in part on a page it shares is
     // kept apart ([`kept_apart`]): no heap tile in common. (The placed
     // layout is left as it was by this rule: its image is the reference;
-    // the format rules below hold in both.) With `LEONIDA_ALIAS_PART` textures
-    // are not, where they have bytes in common ([`part`]). For the first
+    // the format rules below hold in both.) Textures are not, where they have
+    // bytes in common (`LEONIDA_ALIAS_PART`, [`part`]). For the first
     // layout's line, and with `LEONIDA_CARD_TIMES`, the layout is made without
     // the rule too, for what it costs, and at each level.
     let first_line = !FORMAT_SAID.load(Relaxed);
@@ -4271,6 +4274,9 @@ mod format_tests {
         // The chain on 8 where the half is not.
         let odd = [sized(1706, 960, 1, light), sized(853, 480, 1, light), sized(856, 480, 4, hdr), sized(1706, 960, 1, two)];
         assert_eq!(kept(&odd, Own::READ), [false, true, true, true]);
+        // And on 16 where that is not the size on 8: both are there at 1712x960.
+        let both = [of[0], of[1], of[2], sized(864, 480, 4, hdr), sized(872, 480, 4, hdr)];
+        assert_eq!(kept(&both, Own::READ), [false, true, true, true, false]);
         // No light of half a size: the whole format, and nothing to go by for the others.
         assert_eq!(kept(&of[2..4], Own::READ), [false, false]);
         for format in [DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8_UNORM] {

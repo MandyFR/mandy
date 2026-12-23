@@ -14890,6 +14890,9 @@ impl HostList {
         for (copy, sub, layout) in entries.iter() {
             copy.stated(*sub, *layout);
         }
+        if crate::poolheap::watch::on() {
+            crate::poolheap::watch::submitted(self.id());
+        }
     }
 
     /// The host layout the list's own barriers so far leave `copy` in; none

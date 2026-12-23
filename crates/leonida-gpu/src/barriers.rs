@@ -799,6 +799,9 @@ pub(crate) struct Read {
     let_go: Vec<(usize, usize, usize, u32)>,
     /// The level of `LEONIDA_DEEP_BARRIERS`, 0 off.
     deep: u8,
+    /// With `crate::poolheap::watch`: the title addresses of the buffers the call
+    /// names, with the accesses before and after.
+    buffers: Vec<(usize, [u32; 2])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -827,6 +830,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.zeroed.clear();
     read.twins.clear();
+    read.buffers.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -869,6 +873,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                         {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
+                        }
+                        if crate::poolheap::watch::on() {
+                            let at = crate::resource::address_of(r.resource as crate::object::This);
+                            read.buffers.extend(at.map(|at| (at, r.access)));
                         }
                         read.take(g);
                     }
@@ -1066,6 +1074,9 @@ impl Read {
                 self.take(Global { sync: r.sync, access: r.access });
             }
             let [from, to] = r.layout;
+            if any_queue_unordered(to) {
+                twin.taken_into_use();
+            }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin.clone(), r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
@@ -1360,6 +1371,12 @@ fn refine(textures: &mut Vec<Texture>, level: u8) -> [u32; 2] {
     [(before - textures.len()) as u32, narrowed]
 }
 
+/// Whether shaders may write a texture in `layout`: UNORDERED_ACCESS, or a queue's
+/// own of that or of any use.
+fn any_queue_unordered(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26)
+}
+
 /// Whether an entry `r` of a depth texture with a colour twin needs the
 /// global barrier that orders the twin's uses (the module's notes): shaders
 /// use the twin as unordered access, in that layout, and the copies between
@@ -1367,9 +1384,8 @@ fn refine(textures: &mut Vec<Texture>, level: u8) -> [u32; 2] {
 /// depth texture's other layouts names all it orders itself.
 fn twin_used(r: &TextureRecord) -> bool {
     const SHADERS: u32 = SYNC_ALL | SYNC_DRAW | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING;
-    let unordered = |l: u32| matches!(l, LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26);
     (0..2).any(|i| {
-        unordered(r.layout[i])
+        any_queue_unordered(r.layout[i])
             || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0
             || r.layout[i] == LAYOUT_COMMON && r.access[i] == ACCESS_COMMON && r.sync[i] & SHADERS != 0
     })
@@ -1685,10 +1701,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::rr::gbuffer::copy_let_go(list, slot, resource, &read.copies[at], layout);
         }
         if crate::poolheap::watch::on() {
-            // What the call is done with and what it takes anew, ahead of the rest.
-            for (texture, &(at, _)) in read.textures.iter().zip(&read.says).filter(|(t, _)| t.layout.contains(&LAYOUT_UNDEFINED)) {
-                list.stated(&read.copies[at], texture.sub, LAYOUT_UNDEFINED, false);
-            }
+            watched(list.id(), read);
         }
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
@@ -1727,6 +1740,23 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// Tells `crate::poolheap::watch` what a call recorded in list `list` says of the
+/// alias pool's members: ahead of the rest, what it is done with and what it takes
+/// anew.
+fn watched(list: u64, read: &Read) {
+    use crate::poolheap::watch;
+    let textures = || read.textures.iter().zip(&read.says).map(|(t, &(at, _))| (t, &read.copies[at])).filter(|(_, copy)| copy.pooled());
+    for (_, copy) in textures().filter(|(t, _)| t.layout.contains(&LAYOUT_UNDEFINED)) {
+        watch::texture(list, &copy.texture, LAYOUT_UNDEFINED);
+    }
+    for &(at, access) in &read.buffers {
+        watch::buffer(list, at, access);
+    }
+    for (t, copy) in textures() {
+        watch::texture(list, &copy.texture, t.layout[1]);
+    }
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture

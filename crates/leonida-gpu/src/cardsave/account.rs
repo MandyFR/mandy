@@ -11,9 +11,14 @@
 //! memory, the rest; and the texture objects that take the most, by shape. Two
 //! runs then compare part by part.
 //!
+//! Of the depth textures' twins it says how many the title ever took into use, and
+//! how many in the last minute: a twin is made with every depth texture shaders may
+//! write, and holds nothing outside of that use.
+//!
 //! It reads counts kept anyway, and the texture objects by shape under their own
 //! lock, once a minute.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +31,53 @@ const SHAPES: usize = 8;
 fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_CARD_ACCOUNT"))
+}
+
+/// The bytes of a kind of object that were ever used, of those alive, and those
+/// used since the last look.
+pub(crate) struct Taken {
+    ever: AtomicU64,
+    lately: AtomicU64,
+    /// The look to come, from 1: what an object used is marked with.
+    look: AtomicU32,
+}
+
+/// The depth textures' twins, used where the title takes the texture into
+/// unordered access.
+pub(crate) static TWINS: Taken = Taken::new();
+
+impl Taken {
+    const fn new() -> Self {
+        Self { ever: AtomicU64::new(0), lately: AtomicU64::new(0), look: AtomicU32::new(1) }
+    }
+
+    /// The object of `mark` (0 when it is made), of `bytes`, is used.
+    pub(crate) fn used(&self, mark: &AtomicU32, bytes: impl Fn() -> u64) {
+        let now = self.look.load(Relaxed);
+        if mark.load(Relaxed) == now {
+            return;
+        }
+        let before = mark.swap(now, Relaxed);
+        if before == 0 {
+            self.ever.fetch_add(bytes(), Relaxed);
+        }
+        if before != now {
+            self.lately.fetch_add(bytes(), Relaxed);
+        }
+    }
+
+    /// It is let go.
+    pub(crate) fn gone(&self, mark: &AtomicU32, bytes: impl Fn() -> u64) {
+        if mark.load(Relaxed) != 0 {
+            self.ever.fetch_sub(bytes(), Relaxed);
+        }
+    }
+
+    /// The bytes used since they were made, and since the last look.
+    fn look(&self) -> [u64; 2] {
+        self.look.fetch_add(1, Relaxed);
+        [self.ever.load(Relaxed), self.lately.swap(0, Relaxed)]
+    }
 }
 
 /// Once a second (`crate::hostmem::second`): the line, where a minute went by
@@ -46,6 +98,8 @@ pub(crate) fn second() {
         title_pages: crate::poolheap::title_pages(),
         upscaler: crate::dlss::card_bytes(),
         shapes: crate::hostmem::shapes(),
+        twins: TWINS.look(),
+        heaps: crate::heaps::card_heaps().map(|[_, bytes, taken]| bytes.saturating_sub(taken)),
     };
     tracing::info!("{}", crate::hostmem::continued(&text(&seen)));
 }
@@ -76,6 +130,11 @@ struct Seen {
     /// By NGX's count, where it gives one.
     upscaler: Option<u64>,
     shapes: Vec<(Shape, [u64; 2])>,
+    /// Of the twins, those used since they were made and since the last line.
+    twins: [u64; 2],
+    /// The free space of `crate::heaps`' card heaps: any buffer's, ray tracing's,
+    /// geometry's.
+    heaps: [u64; 3],
 }
 
 fn mb(bytes: u64) -> u64 {
@@ -92,7 +151,7 @@ fn text(seen: &Seen) -> String {
     } else {
         format!("{} in the shared pool for {} of the title's pages, ", mb(pool), mb(seen.title_pages))
     };
-    let free = seen.account.free[Place::Card as usize];
+    let free = seen.account.free[Place::Card as usize].saturating_sub(seen.account.streamed_free);
     let others = [Pool::FrameGen, Pool::Sharpen, Pool::Upload, Pool::ReadBack, Pool::Diagnostics].map(card);
     let parts = [
         format!(
@@ -103,8 +162,10 @@ fn text(seen: &Seen) -> String {
         ),
         format!("targets {}: {shared}{} on their own", mb(pool + targets), mb(targets)),
         format!(
-            "depth textures' twins {}, buffers to copy through {}",
+            "depth textures' twins {} ({} of it ever used, {} since the last line), buffers to copy through {}",
             mb(twins),
+            mb(seen.twins[0]),
+            mb(seen.twins[1]),
             mb(card(Pool::Textures).saturating_sub(targets + twins + pictures))
         ),
         format!(
@@ -119,11 +180,14 @@ fn text(seen: &Seen) -> String {
         format!("geometry {}, ray tracing {}", mb(card(Pool::Geometry)), mb(card(Pool::RayTracing))),
         format!(
             "copies of title memory {}, the title's graphics heap {}, tables and lists' scratch {}, unused in the buffers' \
-             heaps {}",
+             heaps {} ({} geometry's, {} ray tracing's, {} the copies')",
             mb(card(Pool::Copies)),
             mb(card(Pool::FedHeap)),
             mb(card(Pool::Bind)),
-            mb(free.saturating_sub(seen.account.streamed_free))
+            mb(free),
+            mb(seen.heaps[2]),
+            mb(seen.heaps[1]),
+            mb(free.saturating_sub(seen.heaps.iter().sum()))
         ),
         format!("frame generation, sharpening, transfers and timing {}", mb(others.iter().sum())),
         format!(
@@ -199,6 +263,8 @@ mod tests {
                 (shape(Use::Picture, 4_096, 4_096, 98), [12, 400 * MB]),
                 (shape(Use::Twin, 1_707, 960, 39), [2, 200 * MB]),
             ],
+            twins: [30 * MB, 9 * MB],
+            heaps: [5 * MB, 20 * MB, 40 * MB],
         }
     }
 
@@ -213,13 +279,15 @@ mod tests {
         let parts: Vec<&str> = said.split("; ").collect();
         assert_eq!(parts[0], "where the card's memory is, MB (LEONIDA_CARD_ACCOUNT): in use 7110 of the system's 7099, the layer aims at 6175");
         assert_eq!(parts[1], "targets 1539: 939 in the shared pool for 397 of the title's pages, 600 on their own");
-        assert_eq!(parts[2], "depth textures' twins 200, buffers to copy through 65");
+        assert_eq!(parts[2], "depth textures' twins 200 (30 of it ever used, 9 since the last line), buffers to copy through 65");
         assert_eq!(parts[3], "textures 1679: 1128 streamed (4 of it shown by nothing), 151 unused in their 40 heaps, 400 made as objects");
+        assert!(parts[5].ends_with("unused in the buffers' heaps 75 (40 geometry's, 20 ray tracing's, 10 the copies')"), "{said}");
         assert_eq!(parts[7], "in no pool 878, 148 of it the upscaler's (the driver, pipelines, the swap chain, the upscaler)");
         assert_eq!(parts[8], "the largest texture objects outside the pools: 1 target 2048x2048x6 3 mips f40 600, 12 pictures 4096x4096 f98 400, 2 twins 1707x960 f39 200");
         // Every MB of the use is in one part.
         let sum: u64 = [1, 3, 6, 7].map(|i| number(parts[i])).iter().sum::<u64>()
-            + parts[2].split(", ").chain(parts[4].split(", ")).chain(parts[5].split(", ")).map(number).sum::<u64>();
+            + [number(parts[2]), 65].iter().sum::<u64>()
+            + parts[4].split(", ").chain(parts[5].split(", ").take(4)).map(number).sum::<u64>();
         assert_eq!(sum, 7_110);
         assert!(crate::hostmem::continued(&said).lines().all(|line| line.len() <= 200), "{said}");
     }
@@ -232,6 +300,23 @@ mod tests {
         let said = text(&seen);
         assert!(said.contains("; targets 600: 600 on their own;"), "{said}");
         assert!(said.contains("in no pool 1817 (the driver"), "{said}");
+    }
+
+    #[test]
+    fn what_was_ever_used_and_what_lately_are_counted_once_each() {
+        let taken = Taken::new();
+        let [a, b, c] = [0; 3].map(AtomicU32::new);
+        taken.used(&a, || 5);
+        taken.used(&a, || 5);
+        taken.used(&b, || 7);
+        assert_eq!(taken.look(), [12, 12]);
+        assert_eq!(taken.look(), [12, 0]);
+        taken.used(&a, || 5);
+        assert_eq!(taken.look(), [12, 5]);
+        // One let go is not alive any more; one never used never counted.
+        taken.gone(&b, || 7);
+        taken.gone(&c, || 100);
+        assert_eq!(taken.look(), [5, 0]);
     }
 
     #[test]

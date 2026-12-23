@@ -5731,9 +5731,14 @@ impl State {
             }
             None => (None, picks.published_spans_with(cached_spans)),
         };
+        let watched = crate::poolheap::watch::on();
+        if watched {
+            crate::poolheap::watch::by_index(picks.spans.values().map(|span| span.shadow.span().0 as usize));
+        }
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
+        crate::poolheap::watch::quiet(watched);
         if let Some((asks, left)) = made {
             list.take_heap_asks(asks, &left);
         }
@@ -5749,6 +5754,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        crate::poolheap::watch::quiet(false);
         parts.asked(copies);
         if let Some(expected) = expected {
             crate::viewahead::compare(&expected, &list.asked());

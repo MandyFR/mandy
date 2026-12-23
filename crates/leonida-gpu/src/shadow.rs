@@ -2062,6 +2062,9 @@ impl Shadow {
     /// two uses).
     pub(crate) fn used_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         self.used_again();
+        if crate::poolheap::watch::on() && self.owned && !self.window {
+            crate::poolheap::watch::used(list.id(), self.start as usize, false);
+        }
         if let Some(object) = &self.uploaded
             && object.lock_open()
             && list.note_open_use(object)
@@ -2142,6 +2145,9 @@ impl Shadow {
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        if crate::poolheap::watch::on() && !self.window {
+            crate::poolheap::watch::used(list.id(), self.start as usize, false);
+        }
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2660,6 +2666,9 @@ impl Shadow {
                 crate::pieces::gpu_written(address, len);
             }
             list.hold_copy(self);
+            if crate::poolheap::watch::on() && !self.window {
+                crate::poolheap::watch::used(list.id(), self.start as usize, true);
+            }
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
