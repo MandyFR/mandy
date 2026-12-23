@@ -167,6 +167,7 @@ pub fn leonida_over() {
     LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Release);
     crate::meter::forget();
     forget_named();
+    crate::hook::leonida_forget_shocks();
     crate::hook::leonida_forget_faces();
     COOP_PASSIVE_MODE.store(false, Ordering::Release);
     COOP_FRIENDLY_FIRE.store(false, Ordering::Release);

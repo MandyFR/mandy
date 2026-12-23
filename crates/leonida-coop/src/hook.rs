@@ -42384,6 +42384,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Leonida: what of the host's people and cars they may have harmed (`leonida_deeds.rs`).
     let drives = cur_veh.filter(|_| seat_idx <= 0).map(|veh| (veh, veh_pos, read_entity_velocity_direct(base, rvas, veh).unwrap_or([0.0; 3])));
     note_what_they_do(is_melee.then_some((pos, fwd)), drives, now_mono_ms);
+    let my_vehicle = drives; // Leonida: for `leonida_shocks.rs`, further down.
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
     say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), weapon_hash, weapon_said); // Leonida.
@@ -47334,6 +47335,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             driven: &driven,
         };
         step_far_streets(base, rvas, pos, &not);
+        look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
         && let Some(midpoint) = crate::coop::proximity_world_sync_midpoint(pos)
@@ -48998,6 +49000,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             }
                         }
                     }
+                    look_for_a_shock(base, rvas, slot, pos, my_vehicle, now_mono_ms); // Leonida: measured, no more.
                     let lean = turned_as_theirs(rvas, slot, now_mono_ms); // Leonida: if the ground does not have it so.
                     if put_aircraft(base, rvas, slot.ent_ptr, pos, (pred_pos, pred_hdg, pred_vel), lean)
                         || stands_up_again(base, rvas, slot, (pred_pos, pred_hdg, pred_vel), now_mono_ms)
@@ -49072,6 +49075,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             if !spins {
                                 set_entity_velocity_native(base, rvas, slot.ent_ptr, goes);
                             }
+                            note_speed_given(rvas, slot.ent_ptr, goes, now_mono_ms); // Leonida.
                             continue;
                         }
                     }
@@ -49176,6 +49180,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     streets_took(now_ws); // Leonida.
+    if crate::coop::leonida_named_by_the_host() {
+        step_shocks_of_a_guest(my_vehicle, now_mono_ms);
+    }
     // Leonida: a car of the host's own that their traffic never named (`leonida_streets.rs`), and what is there now.
     let too_long = left_too_long(base, rvas, local_veh);
     if !too_long.is_empty() {
@@ -57607,6 +57614,7 @@ include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_drivers.rs");
+include!("../leonida_shocks.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

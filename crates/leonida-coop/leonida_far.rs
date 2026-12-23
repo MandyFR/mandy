@@ -695,6 +695,7 @@ fn step_far_streets(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_
     let began = Instant::now();
     views.step(base, rvas, host, not, &guests, now_ms);
     views.weigh(began.elapsed().as_micros() as f32, now_ms);
+    step_shocks_of_the_host(|| views.in_the_physics(host), now_ms);
 }
 
 // ---- A guest's side ----

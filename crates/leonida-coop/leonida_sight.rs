@@ -313,6 +313,13 @@ pub(crate) fn leonida_colours_of(net_id: u32) -> Option<[Option<[u8; 3]>; 2]> {
     car_colours().get(&net_id).copied()
 }
 
+/// For a guest: where the host is.
+pub(crate) fn leonida_hosts_place() -> Option<[f32; 3]> {
+    let rt = COOP_RUNTIME.try_lock().ok()?;
+    let host = rt.peers.iter().find(|p| p.peer_id == rt.host_peer_id && p.has_valid_pose)?;
+    Some(if host.in_vehicle { host.interp_veh_pos } else { host.interp_pos })
+}
+
 /// For a guest: whether the host sends them a list of their own.
 pub(crate) fn leonida_named_by_the_host() -> bool {
     current_mode() == COOP_MODE_CLIENT
