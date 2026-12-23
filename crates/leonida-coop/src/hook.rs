@@ -42267,7 +42267,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             0.0
         };
         // Leonida: as the title has it, if it does (`leonida_turns.rs`).
-        let yaw_rate = own_turning(read_entity_ang_vel_native(base, rvas, v).map(|w| w[2].to_degrees()), yaw_rate);
+        let is = (entity_number(rvas, v), read_vehicle_type(v, rvas).is_some_and(is_vehicle_aircraft_type_byte));
+        let yaw_rate = own_turning(is, read_entity_ang_vel_native(base, rvas, v).map(|w| w[2].to_degrees()), yaw_rate);
         (st, tb, vf, yaw_rate)
     } else {
         if let Ok(mut py) = COOP_PREV_VEH_YAW.try_lock() {

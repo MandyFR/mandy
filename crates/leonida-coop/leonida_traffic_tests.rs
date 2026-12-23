@@ -1,0 +1,107 @@
+// The bench of two engines (`leonida_duo_tests.rs`), for the cars of the host's streets as a guest has them, when the host's
+// game reads them as a game does: where the picture before put them. Included into that module. Written for Leonida.
+//
+//     cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_traffic
+//
+// (`LEONIDA_ONLINE_MOMENT=0`: their places said with the time of the update, as before.)
+
+/// One goes around the players at 50 km/h, 100 m away; one from light to light.
+fn town_car(id: u32, ms: u64) -> Car {
+    if id == 3 {
+        return street_car(3, ms);
+    }
+    let (sin, cos) = (ms as f32 / 1000.0 * 0.139).sin_cos();
+    let vel = [-13.9 * sin, 13.9 * cos, 0.0];
+    (1, [lane(0)[0] + 100.0 * cos, lane(0)[1] + 100.0 * sin, 18.0], vel, heading_of(vel))
+}
+
+/// How a guest has the car at 50 km/h, and the other: metres off at that moment, in the mean and at the worst but for one
+/// picture in twenty; and the change of its speed from one picture to the next, in m/s, at the worst but for one in twenty,
+/// drawn and its own. `drives`: the host does, beside standing about.
+fn traffic(s: &mut Session, net: Net, fps: [f64; 2], drives: bool) -> [([f32; 2], [f32; 2]); 2] {
+    s.net = net;
+    s.frames(&fps);
+    let from = s.t;
+    let (mut before, mut busy) = (0u64, Dice(5));
+    let mut looks: [Vec<(u64, [f32; 3])>; 2] = [Vec::new(), Vec::new()];
+    s.run(
+        24_000,
+        |i, t| {
+            let t = t - from;
+            let mut me = standing(i);
+            if i == 0 {
+                let began = t.saturating_sub((busy.part() * 3.0) as u64);
+                me.title_ms = (began + 400_000) as u32;
+                me.cars = [1, 3].map(|id| town_car(id, before)).to_vec();
+                if drives {
+                    // (Around the block: from too far away the guest has streets of their own.)
+                    (me.in_vehicle, me.seat, me.flags) = (true, 0, ACT_IN_VEH);
+                    let (sin, cos) = (before as f32 * 0.012 / 30.0).sin_cos();
+                    me.pos = add(me.pos, [30.0 * cos, 30.0 * sin, 0.0]);
+                    me.vel = [-12.0 * sin, 12.0 * cos, 0.0];
+                    me.yaw = heading_of(me.vel);
+                }
+                before = began;
+            }
+            Some(me)
+        },
+        |i, t, seen| {
+            // (The first seconds it is learnt.)
+            if i == 1 && t - from > 6_000 {
+                // (The second is taken back to where it began every nine seconds: not that.)
+                let there = |id: u32| id == 1 || (1_500..8_900).contains(&((t - from) % 9_000));
+                for (id, is, _) in seen.cars.iter().filter(|c| there(c.0)) {
+                    looks[usize::from(*id == 3)].push((t - from, *is));
+                }
+            }
+        },
+    );
+    [(1, &looks[0]), (3, &looks[1])].map(|(id, looks)| {
+        assert!(looks.len() > 200, "car {id}: {} looks", looks.len());
+        let right = |t: u64| town_car(id, t).1;
+        let one_way = |i: &usize| looks[*i + 2].0 - looks[*i].0 < 1_000;
+        let mut off: Vec<f32> = looks.iter().map(|l| dist3(l.1, right(l.0))).collect();
+        let jerk = |at: &dyn Fn(usize) -> [f32; 3]| {
+            let speeds: Vec<[f32; 3]> = (1..looks.len())
+                .map(|i| {
+                    let s = (looks[i].0 - looks[i - 1].0).max(1) as f32 / 1000.0;
+                    let (a, b) = (at(i - 1), at(i));
+                    std::array::from_fn(|c| (b[c] - a[c]) / s)
+                })
+                .collect();
+            let changes = (0..speeds.len() - 1).filter(one_way).map(|i| dist3(speeds[i], speeds[i + 1]));
+            worst_but(&mut changes.collect::<Vec<_>>(), 0.95)
+        };
+        let mean = off.iter().sum::<f32>() / off.len() as f32;
+        ([mean, worst_but(&mut off, 0.95)], [jerk(&|i| looks[i].1), jerk(&|i| right(looks[i].0))])
+    })
+}
+
+/// The host stands about on foot.
+#[test]
+fn the_hosts_cars_go_as_smoothly_as_they_do_there() {
+    let mut s = Session::new(1, 7);
+    let [(off, jerk), (light_off, light_jerk)] = traffic(&mut s, LINES[0], [60.0, 60.0], false);
+    // (Before: a third of a metre, and three times the jerk.)
+    assert!(off[1] < 0.12 && jerk[0] < 1.5 * jerk[1] + 0.05, "at 50 km/h: {off:?} m, {jerk:?} m/s");
+    assert!(light_off[1] < 0.2 && light_jerk[0] < 1.3 * light_jerk[1] + 0.05, "from light to light: {light_off:?} m, {light_jerk:?} m/s");
+}
+
+#[test]
+#[ignore = "half a minute: the table of the host's traffic"]
+fn duo_the_traffic() {
+    println!("trafic de l'hote chez l'invite : ecart en m (moyenne / pire de 20), a-coup de vitesse d'une image a la suivante en m/s, pire de 20 (la vraie voiture)");
+    for net in LINES {
+        for fps in [[60.0, 60.0], [60.0, 30.0], [30.0, 60.0]] {
+            for drives in [false, true] {
+                let mut s = Session::new(1, 7);
+                let [(off, jerk), (l_off, l_jerk)] = traffic(&mut s, net, fps, drives);
+                println!(
+                    "{:3} ms gigue {:2} perte {} %, hote {}/s invite {}/s, hote {} : 50 km/h {:.2} / {:.2} m  {:.2} ({:.2})   feu a feu {:.2} / {:.2} m  {:.2} ({:.2})",
+                    net.ping_ms, net.jitter_ms, net.loss_pct, fps[0], fps[1], if drives { "conduit" } else { "a pied " },
+                    off[0], off[1], jerk[0], jerk[1], l_off[0], l_off[1], l_jerk[0], l_jerk[1]
+                );
+            }
+        }
+    }
+}

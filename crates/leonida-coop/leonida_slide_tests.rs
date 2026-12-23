@@ -203,10 +203,13 @@ const LINES: [Net; 2] = [Net { ping_ms: 25, jitter_ms: 8, loss_pct: 0 }, Net { p
 fn duo_the_slides() {
     let road = Skid::new();
     let mut all = Vec::new();
+    // (`MANDY_DUO_HOST=12`: of a host with so many pictures a second.)
+    let host = std::env::var("MANDY_DUO_HOST").ok().and_then(|v| v.parse::<f64>().ok());
+    let frames = host.map_or(vec![[60.0, 60.0], [60.0, 30.0], [30.0, 60.0]], |host| vec![[host, 60.0]]);
     std::thread::scope(|on| {
         let runs: Vec<_> = LINES
             .into_iter()
-            .flat_map(|net| [[60.0, 60.0], [60.0, 30.0], [30.0, 60.0]].map(|fps| (net, fps)))
+            .flat_map(|net| frames.iter().map(move |fps| (net, *fps)))
             .map(|(net, fps)| {
                 let road = &road;
                 on.spawn(move || {
