@@ -958,11 +958,10 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     slot.record.as_mut().ok_or(STALE)
 }
 
-/// Opens a change of `r` to the levels from `first` on, bringing `new`:
-/// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    let shape = crate::texevents::handle_shape(&r.key, first);
+/// Opens a change of `r` to the levels from `first` on (of `shape`,
+/// `crate::texevents::handle_shape`), bringing `new`: with the store's texture
+/// of its name if it has one (no read), else a texture of its own.
+fn open_change(store: &mut Store, r: &mut Record, shape: Option<Arc<Shape>>, first: u32, new: (u32, u32)) {
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -1000,11 +999,6 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
-}
-
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
@@ -1028,9 +1022,12 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    // Its layout is the full description's, whatever its first level: the
+    // levels there are. Looked up once, before the handles' lock.
+    let shape = crate::texevents::handle_shape(&record.key, range.first);
+    let mips = shape.as_deref().map_or(0, |s| s.layout().desc.mips);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, shape, range.first, (range.first, mips.max(range.first)));
         insert(m, record)
     })
 }
@@ -1275,7 +1272,8 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let shape = crate::texevents::handle_shape(&r.key, first);
+        open_change(&mut m.store, r, shape, first, (first, before.max(first)));
     });
 }
 

@@ -93,7 +93,8 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -373,7 +374,7 @@ const SHAPES_KEPT: usize = 4096;
 /// again if asked for. A texture has its shape by an `Arc` of its own, which
 /// this does not take away. (Source: docs/credits.md.)
 struct Shapes {
-    kept: BTreeMap<ShapeKey, Option<Arc<Shape>>>,
+    kept: HashMap<ShapeKey, Option<Arc<Shape>>, BuildHasherDefault<ShapeHasher>>,
     /// `kept`'s keys, the first kept in front.
     order: VecDeque<ShapeKey>,
 }
@@ -382,7 +383,39 @@ static SHAPES: Mutex<Shapes> = Mutex::new(Shapes::new());
 
 impl Shapes {
     const fn new() -> Self {
-        Self { kept: BTreeMap::new(), order: VecDeque::new() }
+        Self { kept: HashMap::with_hasher(BuildHasherDefault::new()), order: VecDeque::new() }
+    }
+}
+
+/// Hashes a [`ShapeKey`], a description's 14 words and two more, eight bytes a
+/// step. In a sorted map each look compared some twenty descriptions, most
+/// alike in their first words, each on a cache line of its own; the title asks
+/// at every texture it hands out.
+#[derive(Default)]
+struct ShapeHasher(u64);
+
+impl Hasher for ShapeHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for eight in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..eight.len()].copy_from_slice(eight);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0 ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x.into());
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.write_u64(x.into());
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
     }
 }
 
