@@ -1745,11 +1745,11 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// kept.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
+        crate::counts::card_constants(10);
         return None;
     };
     let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
+        crate::counts::card_constants(11);
         return None;
     };
     // SAFETY: `size` bytes of the list's scratch memory, which it holds
@@ -1809,7 +1809,7 @@ fn table_constants(
             .filter(|&units| !leonida_shader::emit::constants_cbv_views() || host.window_whole(units))
         {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::Of::ConstantsInPlace);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -1839,25 +1839,25 @@ fn table_constants(
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
             if address.is_multiple_of(256) {
-                crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
+                crate::counts::card_constants(7);
             }
             // Inside a piece: its system copy's bytes, read on the CPU with
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
-                crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
+                crate::counts::card_constants(8);
                 if let Some(at) = piece_constants(list, address, size) {
-                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
+                    crate::counts::card_constants(9);
                     return Some(at);
                 }
             }
-            crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
+            crate::counts::card_constants(which + 1);
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
-            crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
+            crate::counts::card_constants(which + 2);
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+            crate::counts::card_constants(which);
             return Some(Constants::At(shadow.buffer.clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
@@ -1929,7 +1929,7 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 }
 
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -2759,7 +2759,7 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
@@ -2819,8 +2819,8 @@ fn root_constants(list: &HostList, memo: &mut Memo, address: u64, size: u64, mos
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
-            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
+            crate::counts::card_constants(6);
             return Some(RootConstants::At(gpu));
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
@@ -6045,7 +6045,7 @@ impl State {
         list.first_use_end(x != 0 && y != 0 && z != 0);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::counts::add(crate::counts::Of::Dispatched);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6865,7 +6865,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::counts::add(crate::counts::Of::Drawn);
                     true
                 }
             };
@@ -8342,7 +8342,7 @@ impl State {
             Some((words, view)) => {
                 if let Some(&index) = self.byte_views.get(&(heap_key, words)) {
                     readable(list, kind, &view, None);
-                    BYTE_VIEWS_AGAIN.fetch_add(1, Ordering::Relaxed);
+                    crate::counts::add(crate::counts::Of::ByteViewsAgain);
                     return Some(index);
                 }
                 (Some((heap_key, words)), view)
@@ -8654,7 +8654,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::Of::Drawn);
         }
         #[cfg(feature = "diagnostics")]
         list.first_use_end(ran && vertices != 0 && instances != 0 && (!rects || vertices >= 3));
@@ -8965,7 +8965,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::Of::Drawn);
         }
         #[cfg(feature = "diagnostics")]
         list.first_use_end(ran && indices != 0 && instances != 0);
@@ -9238,9 +9238,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::Of::Dispatched);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::Of::Drawn);
         }
         true
     }
@@ -9452,7 +9452,7 @@ fn slot_views(how: crate::perf_flags::Short, built: &Built, every: bool, bits: &
 
 /// Views of the fed heap's bytes a list's later binds used again since the
 /// last line (`LEONIDA_LIST_BYTE_VIEWS`); those made are `N::ByteViews`.
-static BYTE_VIEWS_AGAIN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BYTE_VIEWS_AGAIN: AtomicU64 = AtomicU64::new(0);
 
 /// [`BYTE_VIEWS_AGAIN`] a frame, with the logged report.
 pub(crate) fn byte_views_line(frames: f64) {

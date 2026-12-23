@@ -1598,10 +1598,10 @@ impl HostHeap {
         // view of a texture object.
         match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::counts::add(crate::counts::Of::PlacedTextureSlots);
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::counts::add(crate::counts::Of::ObjectTextureSlots);
             }
             _ => {}
         }

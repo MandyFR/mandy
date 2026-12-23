@@ -12,15 +12,15 @@ use windows::core::Interface;
 
 use super::{HeldResource, State};
 
-static TABLE_CONST_RAW_HITS: AtomicU64 = AtomicU64::new(0);
-static TABLE_CONST_RAW_MADE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TABLE_CONST_RAW_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TABLE_CONST_RAW_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// Constants of the title's tables a list fills on the processor.
-static CONSTANTS_FILLED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONSTANTS_FILLED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(super) fn constants_filled() {
-    CONSTANTS_FILLED.fetch_add(1, Ordering::Relaxed);
+    crate::counts::add(crate::counts::Of::ConstantsFilled);
 }
 
 /// Where the constants of the title's tables were read, a frame: every copy the
@@ -132,11 +132,11 @@ impl State {
         make: impl FnOnce(&mut Self) -> Option<u32>,
     ) -> Option<(u32, bool)> {
         if let Some(&slot) = self.table_const_raw_srv.get(&key) {
-            TABLE_CONST_RAW_HITS.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::Of::RawAgain);
             return Some((slot, false));
         }
         let slot = make(self)?;
-        TABLE_CONST_RAW_MADE.fetch_add(1, Ordering::Relaxed);
+        crate::counts::add(crate::counts::Of::RawMade);
         self.table_const_raw_srv.insert(key, slot);
         Some((slot, true))
     }
