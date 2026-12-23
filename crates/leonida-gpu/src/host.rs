@@ -13086,6 +13086,7 @@ impl Host {
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
         with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
             crate::reflex::queue_turn();
+            let _noted = crate::stall::in_driver();
             f(&self.queues[queue])
         })
     }
@@ -13118,6 +13119,7 @@ impl Host {
             );
         }
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            let _noted = crate::stall::in_driver();
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(interval, flags) }
         })
