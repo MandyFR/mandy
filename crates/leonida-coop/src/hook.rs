@@ -42641,7 +42641,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     if crate::coop::is_active() {
         if let Some(lv) = cur_veh {
             let (occ_mask, _max_s) = read_veh_occupied_seats_mask(base, rvas, lv, &[]);
-            crate::coop::report_local_veh_occupied_seats(occ_mask);
+            crate::coop::report_local_veh_occupied_seats(seats_of_strangers(base, rvas, lv));
             if seat_idx <= 0 {
                 let prev_claimed = COOP_CLAIMED_LOCAL_VEH.load(Ordering::Acquire);
                 let last_claim_t = COOP_CLAIMED_LOCAL_VEH_TICK.load(Ordering::Relaxed);
@@ -45597,7 +45597,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                 }
             }
-            if (peer.action_flags & (crate::coop::ACT_AIM | crate::coop::ACT_FIRE)) != 0 {
+            // Leonida: once they sit: given on the way through the door, this task takes the place of that one.
+            if sits && (peer.action_flags & (crate::coop::ACT_AIM | crate::coop::ACT_FIRE)) != 0 {
                 let remote_fire = (peer.action_flags & crate::coop::ACT_FIRE) != 0;
                 let cur_p_pos = trainer::read_entity_basis_and_pos(p_ptr, rvas)
                     .map(|(_, _, _, p)| p)

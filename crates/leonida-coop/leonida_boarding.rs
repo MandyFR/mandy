@@ -75,6 +75,15 @@ fn updates_to_ms(updates: u64, update_s: f32) -> u64 {
     (updates as f32 * update_s.max(0.0) * 1000.0) as u64
 }
 
+/// The seats of the vehicle this PC's player is in that somebody else than the other players' characters has. The engine
+/// gives those the next free one, and counted the characters themselves: in its own seat each was in the way of itself, was
+/// sent to the next one, found the first free again and went back, at every update of the game. Seen on a sports car, where
+/// the next place is on the rear deck, lying.
+fn seats_of_strangers(base: u64, rvas: &RvaTable, veh: u64) -> u16 {
+    let players = COOP_ACTIVE_PEER_PROXIES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    read_veh_occupied_seats_mask(base, rvas, veh, &players).0
+}
+
 /// The door of a seat, as one of the engine's marks: the front two, then the rear two.
 fn door_of_seat(seat: i32) -> u8 {
     if (0..4).contains(&seat) { 1 << seat } else { 0 }
@@ -480,6 +489,7 @@ fn gets_out_by_the_door(
 #[cfg(test)]
 mod leonida_boarding_tests {
     use super::*;
+    use super::fake_title::{Kind, title};
     use crate::coop::{ACT_AIM, ACT_FIRE, ACT_IN_INTERIOR, ACT_IN_VEH, ACT_PASSENGER, ACT_RAGDOLL, ACT_RUN, LocalCoopFrame};
 
     #[test]
@@ -491,6 +501,37 @@ mod leonida_boarding_tests {
         assert_eq!(free_passenger_seat(0b0001, 1, 1), None, "one seat, the driver's");
         assert_eq!(free_passenger_seat(0, 0, 1), None);
         assert_eq!(free_passenger_seat(0b0001, 4, 9), Some(1), "no such seat");
+    }
+
+    /// What the engine makes of it, in `coop.rs` and in `hook.rs`: the seat of a player who says they are in `said`.
+    fn seat_given(t: &fake_title::Title, car: u64, character: u64, said: i8) -> usize {
+        let base = fake_title::BASE;
+        let preferred = crate::coop::resolve_conflict_free_passenger_seat(said, seats_of_strangers(base, &t.table, car) | 1, 8);
+        let (others, seats) = read_veh_occupied_seats_mask(base, &t.table, car, &[character]);
+        crate::coop::resolve_conflict_free_passenger_seat(preferred, others, seats) as usize
+    }
+
+    #[test]
+    fn a_passenger_stays_in_their_seat() {
+        let t = title();
+        let me = t.player([0.0; 3]);
+        let car = t.make(Kind::Vehicle, [0.0; 3]);
+        let (friend, stranger) = (t.make(Kind::Ped, [0.0; 3]), t.make(Kind::Ped, [0.0; 3]));
+        *COOP_ACTIVE_PEER_PROXIES.lock().unwrap_or_else(|e| e.into_inner()) = vec![friend];
+        t.sit(me, car, 0);
+        t.seats(car, 4);
+        assert_eq!(read_veh_occupied_seats_mask(fake_title::BASE, &t.table, car, &[friend]).1, 4, "it has a next one");
+        for update in 0..4 {
+            assert_eq!(seat_given(&t, car, friend, 1), 1, "update {update}");
+            t.sit(friend, car, 1);
+        }
+        // Next to somebody of the story, in the one behind, and there they stay too.
+        t.sit(stranger, car, 1);
+        for update in 0..4 {
+            assert_eq!(seat_given(&t, car, friend, 1), 2, "update {update}");
+            t.sit(friend, car, 2);
+        }
+        COOP_ACTIVE_PEER_PROXIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     #[test]
