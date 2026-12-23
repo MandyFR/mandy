@@ -57689,5 +57689,6 @@ include!("../leonida_lamps.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
+include!("../leonida_census.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
