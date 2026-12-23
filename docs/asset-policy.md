@@ -17,7 +17,9 @@ In any form (files, string literals, fixtures, snapshots, docs, issues, pull req
 
 * our own code that understands formats;
 * taking the title's code apart to understand it, and a function written anew from that, by us or by another project
-  whose licence allows it, that does the work of one of the title's functions (project owner's decision, 2026-12-23);
+  whose licence allows it, that does the work of one of the title's functions, also where it follows the same logic
+  and gives exactly the same result (project owner's decision, 2026-12-23). What the decompiler or the disassembler
+  prints is not pasted;
 * build identities: the hash of an executable, CodeView GUID and age;
 * per-build offsets of functions we hook, under names we choose;
 * byte-pattern signatures that locate functions or data in the executable;
