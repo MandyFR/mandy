@@ -40,8 +40,12 @@ enum Moment {
 const MOMENTS: [Moment; 4] = [Moment::Update, Moment::Title, Moment::TitleBefore, Moment::UpdateBefore];
 /// The title's clock is never believed to be farther than this from this PC's, in ms.
 const TITLE_STRAYS_MS: f32 = 25.0;
-/// An update that took longer was a halt: nothing is learnt from it.
-const NO_HALT_MS: u32 = 90;
+/// An update that took longer than this was a halt, for a game whose updates take `takes_ms` as a rule (the rule of
+/// `is_a_halt`): nothing is learnt from it, and it is said as it is. With 90 ms for every game, one of 12 pictures a second
+/// had a halt at every other one, and its car went back and forth by a picture.
+fn halt_from_ms(takes_ms: f32) -> u32 {
+    (1.8 * takes_ms + 12.0).max(90.0) as u32
+}
 /// Slower than this, in m/s, a way says nothing of a time.
 const TELLS_MPS: f32 = 4.0;
 
@@ -116,15 +120,16 @@ impl OwnMoments {
     }
 
     /// The time of what is read at the update of `now`, with the title's clock at `title` (0: not known), of a player at
-    /// `pos` who goes at `vel`.
-    fn of(&mut self, now: u32, title: u32, pos: [f32; 3], vel: [f32; 3]) -> u32 {
+    /// `pos` who goes at `vel`, in a game whose updates take `takes_ms` as a rule.
+    fn of(&mut self, now: u32, title: u32, pos: [f32; 3], vel: [f32; 3], takes_ms: f32) -> u32 {
+        let halt_ms = halt_from_ms(takes_ms);
         let since = |a: u32, b: u32| a.wrapping_sub(b) as i32;
         let before = self.last.replace((now, title, pos, vel));
         let known = title != 0 && before.is_some_and(|b| b.1 != 0 && (0..=200).contains(&since(title, b.1)));
         let is_ahead = since(now, title) as f32;
         let gap = before.map_or(u32::MAX, |b| now.wrapping_sub(b.0));
         let ahead = match self.ahead_ms {
-            Some(was) if known && gap < NO_HALT_MS => {
+            Some(was) if known && gap < halt_ms => {
                 (was + (is_ahead - was) * 0.05).clamp(is_ahead - TITLE_STRAYS_MS, is_ahead + TITLE_STRAYS_MS)
             }
             _ => is_ahead,
@@ -134,7 +139,7 @@ impl OwnMoments {
         let (was_now, was_title) = before.map_or((now, title), |b| (b.0, b.1));
         let are = [now, by_title(title), by_title(was_title), was_now];
         let were = std::mem::replace(&mut self.were, are);
-        if gap >= NO_HALT_MS {
+        if gap >= halt_ms {
             return self.say(now);
         }
         if let Some((_, _, from, was)) = before
@@ -162,7 +167,7 @@ impl OwnMoments {
                 self.cars.push((id, self.were, pos, vel));
             }
         }
-        self.said.filter(|said| (-20..150).contains(&age(*said)))
+        self.said.filter(|said| (-20..250).contains(&age(*said)))
     }
 
     /// Never before what was said already, or the others take it for an old one.
@@ -185,7 +190,7 @@ fn way_in_ms(from: [f32; 3], was: [f32; 3], pos: [f32; 3], vel: [f32; 3]) -> Opt
     }
     let way: f32 = (0..3).map(|i| (pos[i] - from[i]) * mean[i] / speed).sum();
     let ms = way / speed * 1000.0;
-    (0.5..150.0).contains(&ms).then_some(ms)
+    (0.5..250.0).contains(&ms).then_some(ms)
 }
 
 /// The time this update's place is said with.
@@ -195,7 +200,8 @@ fn moment_of_own_place(rt: &mut CoopRuntime, now_ms: u64, local: &LocalCoopFrame
     if !says_its_moment() {
         return now_ms as u32;
     }
-    rt.moments.of(now_ms as u32, title, pos, local.vel)
+    let takes_ms = UPDATE_TAKES.load(Ordering::Relaxed) as f32 / 16.0;
+    rt.moments.of(now_ms as u32, title, pos, local.vel, takes_ms)
 }
 
 /// The time the places of the host's cars and people are said with, which this update read.
@@ -211,22 +217,22 @@ fn moment_of_the_streets(rt: &mut CoopRuntime, now_ms: u32, vehs: &[WorldSyncEnt
 mod leonida_moment_tests {
     use super::*;
 
-    /// A car at 28 m/s; a picture takes 13 to 21 ms, and the update comes up to 3 ms after it began. What each update reads
+    /// A car at 28 m/s; a picture takes `least` ms to half as much again, and the update comes up to 3 ms after it began. What each update reads
     /// is the place of `reads` pictures before. `title`: the clock is known. Gives how far the times said are from those of
     /// the places, in ms: in the mean, and at most from that; and which it is taken for.
-    fn drive(reads: usize, title: bool, slow: f32) -> (f32, f32, Moment) {
+    fn drive_at(least: f32, reads: usize, title: bool, slow: f32) -> (f32, f32, Moment) {
         let mut own = OwnMoments::new();
         let (mut now, mut clock, mut dice) = (10_000.0f32, 77_000.0f32, 9u64);
         let mut part = || (crate::coop::splitmix64_next(&mut dice) >> 40) as f32 / (1u64 << 24) as f32;
         let (mut pictures, mut off, mut was) = (vec![], vec![], 0u32);
         for i in 0..900 {
-            let took = 13.0 + 8.0 * part();
+            let took = least * (1.0 + 0.6 * part());
             (now, clock) = (now + took, clock + took * slow);
             pictures.push((now, clock));
             let update = (now + 3.0 * part()) as u32;
             let (at, title_at) = pictures[i - reads.min(i)];
             let place = [title_at * 0.028, 0.0, 0.0];
-            let said = own.of(update, if title { clock as u32 } else { 0 }, place, [28.0, 0.0, 0.0]);
+            let said = own.of(update, if title { clock as u32 } else { 0 }, place, [28.0, 0.0, 0.0], least * 1.3);
             assert!(said > was, "{said} after {was}");
             was = said;
             if i > 300 {
@@ -236,6 +242,24 @@ mod leonida_moment_tests {
         let mean = off.iter().sum::<f32>() / off.len() as f32;
         let most = off.iter().map(|o| (o - mean).abs()).fold(0.0, f32::max);
         (mean, most, MOMENTS[own.is()])
+    }
+
+    fn drive(reads: usize, title: bool, slow: f32) -> (f32, f32, Moment) {
+        drive_at(13.0, reads, title, slow)
+    }
+
+    #[test]
+    fn a_slow_game_has_no_halt_at_every_picture() {
+        // From 22 pictures a second to 6: 70 ms and more each, some over 90.
+        for least in [35.0, 50.0, 60.0, 70.0, 80.0, 100.0] {
+            for title in [true, false] {
+                let (mean, most, is) = drive_at(least, 1, title, 1.0);
+                assert_eq!(is, if title { Moment::TitleBefore } else { Moment::UpdateBefore }, "{least} ms");
+                assert!(mean.abs() < 4.0 && most < 6.0, "{least} ms: {mean} ms off, and up to {most} to and fro");
+            }
+        }
+        // A quick one has one from 90 ms on, as before.
+        assert_eq!([16.7, 40.0, 43.0, 80.0].map(halt_from_ms), [90, 90, 90, 156]);
     }
 
     #[test]
@@ -271,13 +295,13 @@ mod leonida_moment_tests {
         let mut t = 5_000;
         for _ in 0..200 {
             t += 17;
-            own.of(t, t + 9, [t as f32 * 0.02, 0.0, 0.0], [20.0, 0.0, 0.0]);
+            own.of(t, t + 9, [t as f32 * 0.02, 0.0, 0.0], [20.0, 0.0, 0.0], 17.0);
         }
         // The title makes up for 50 ms of 400.
-        assert_eq!(own.of(t + 400, t + 59, [t as f32 * 0.02, 0.0, 0.0], [20.0, 0.0, 0.0]), t + 400);
+        assert_eq!(own.of(t + 400, t + 59, [t as f32 * 0.02, 0.0, 0.0], [20.0, 0.0, 0.0], 17.0), t + 400);
         // Nor before what was said of them meanwhile.
         own.said = Some(t + 420);
-        assert_eq!(own.of(t + 417, t + 76, [0.0; 3], [20.0, 0.0, 0.0]), t + 421);
+        assert_eq!(own.of(t + 417, t + 76, [0.0; 3], [20.0, 0.0, 0.0], 17.0), t + 421);
     }
 
     #[test]
@@ -291,7 +315,7 @@ mod leonida_moment_tests {
             pictures.push(now);
             let update = (now + 3.0 * part()) as u32;
             // The title's clock is not known: harder still.
-            own.of(update, 0, [0.0; 3], [0.0; 3]);
+            own.of(update, 0, [0.0; 3], [0.0; 3], 17.0);
             if update - said_ms < 70 {
                 continue;
             }
