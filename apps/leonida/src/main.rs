@@ -28,6 +28,7 @@ mod join_wake;
 mod launcher_contract;
 mod mips;
 mod mods;
+mod occlusion_stats;
 mod out;
 mod phasesample;
 mod pool_take;
