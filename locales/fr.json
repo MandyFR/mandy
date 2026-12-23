@@ -846,6 +846,7 @@
         "status.sharpen_title_unsupported": "L'upscaler du jeu n'est pas affiné.",
         "status.taken_next_start": "Pris en compte au prochain démarrage.",
         "status.texture_drop_inactive": "inactif : choix de bande du jeu non remplacé dans cette version",
+        "status.upscaler_makes_room": "Fait de la place sur la carte graphique pour cette taille : quelques secondes.",
         "status.upscaler_missing": "{0} indisponible : {1}.",
         "status.upscaler_no_room": "Il ne reste pas assez de mémoire vidéo pour cette taille : elle sera prise au prochain démarrage.",
         "status.waits_frame_reset": "En attente de réinitialisation d'image du jeu.",

@@ -152,6 +152,13 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
+    /// These with the target brought down to `most`, where it is higher ([`aim`]):
+    /// by the budget, which all that gives memory back goes by.
+    fn aimed(self, most: u64) -> Figures {
+        let budget = most.saturating_add((most / 15).max(MARGIN_LEAST));
+        Figures { budget: self.budget.min(budget), ..self }
+    }
+
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -367,6 +374,22 @@ fn margin_said(system: u64, physical: u64, small: bool, margin: u64) -> String {
     }
 }
 
+/// The use of the card the layer is asked to come down to, in bytes; `u64::MAX`: none
+/// asked.
+static AIM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Asks the layer to come down to `most` bytes of the card, where it aims for more, so
+/// that something larger finds room (`crate::roomfirst::ask`); `None`: its own aim
+/// again. From the next frame's figures on.
+pub(crate) fn aim(most: Option<u64>) {
+    AIM.store(most.unwrap_or(u64::MAX), Relaxed);
+}
+
+/// Whether [`aim`] asks for room now.
+pub(crate) fn aims_lower() -> bool {
+    AIM.load(Relaxed) != u64::MAX
+}
+
 /// The figures for the system's `system` budget and `used` bytes, with the
 /// launch's `asked` budget (0: none), on a card found `small` with a margin
 /// of `margin` bytes: the planned budget ([`planned`]), or the launch's
@@ -428,6 +451,7 @@ fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
             small(system, || host.adapter_memory()),
             margin(),
         )
+        .aimed(AIM.load(Relaxed))
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -860,7 +884,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 /// Why the line's budget is not the system's: the launch's, or a small
 /// card's margin; nothing where it is the system's.
 fn budget_why(f: &Figures) -> String {
-    if f.budget < f.system.saturating_sub(f.margin) {
+    if aims_lower() {
+        " (asked down for a larger render size)".to_owned()
+    } else if f.budget < f.system.saturating_sub(f.margin) {
         " (--card-budget)".to_owned()
     } else if f.margin > 0 {
         format!(
@@ -1434,6 +1460,20 @@ mod margin_tests {
             margin_said(2000 * MB, 3 << 30, true, 512 * MB)
                 .starts_with("card memory margin: none, the system's budget of 2000 MB is at")
         );
+    }
+
+    /// Asked down for something larger, the layer aims for that and no less, and for no
+    /// more than it did.
+    #[test]
+    fn an_aim_brings_the_target_down_to_it_and_never_up() {
+        let own = figures_of(7_189 * MB, 6_602 * MB, 0, true, 512 * MB);
+        assert_eq!(own.target() / MB, 6_259);
+        for most in [6_200, 5_556, 3_000, 1_000] {
+            let f = own.aimed(most * MB);
+            assert!(f.target().abs_diff(most * MB) <= MB, "{most}: {}", f.target() / MB);
+            assert_eq!((f.unplanned, f.system, f.margin, f.used), (own.unplanned, own.system, own.margin, own.used));
+        }
+        assert_eq!([6_300 * MB, u64::MAX].map(|most| own.aimed(most).target()), [own.target(); 2]);
     }
 
     #[test]

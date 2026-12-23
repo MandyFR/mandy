@@ -844,6 +844,7 @@
         "status.sharpen_title_unsupported": "El escalador del juego no recibe nitidez.",
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
+        "status.upscaler_makes_room": "Haciendo sitio en la tarjeta gráfica para este tamaño: unos segundos.",
         "status.upscaler_missing": "{0} no está: {1}.",
         "status.upscaler_no_room": "No queda memoria gráfica suficiente para este tamaño: se aplicará en el próximo inicio.",
         "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",

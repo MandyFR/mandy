@@ -846,6 +846,7 @@
         "status.sharpen_title_unsupported": "Der eigene Upscaler des Spiels wird nicht geschärft.",
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Spiels in diesem Build nicht ersetzt",
+        "status.upscaler_makes_room": "Schafft Platz im Grafikspeicher für diese Größe: einige Sekunden.",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
         "status.upscaler_no_room": "Zu wenig freier Grafikspeicher für diese Größe: Sie wird beim nächsten Start übernommen.",
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Spiels.",

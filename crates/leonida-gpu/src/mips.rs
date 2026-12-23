@@ -3606,7 +3606,12 @@ fn compaction_places(mode: Compact) -> bool {
     let guarded = guarded();
     if guarded {
         let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
-        if !guard_lets_from(pooled, taken, card_over(figures), guard_free_bytes(), guard_part()) {
+        // (Room asked for something larger, `crate::roomfirst::ask`: down to one heap.)
+        let (least, over) = match crate::cardmem::aims_lower() {
+            true => (GUARD_HEAP, true),
+            false => (guard_free_bytes(), card_over(figures)),
+        };
+        if !guard_lets_from(pooled, taken, over, least, guard_part()) {
             COMPACTED[6].fetch_add(1, Relaxed);
             return false;
         }

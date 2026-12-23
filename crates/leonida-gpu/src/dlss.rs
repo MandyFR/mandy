@@ -54,6 +54,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use crate::object::This;
+use crate::roomfirst::ask::Room;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -302,7 +303,8 @@ fn never_later() -> bool {
 
 /// The choice that is not what the title was answered with, as last looked at,
 /// and since when it stands.
-static LOOKED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+/// Last: the card has room for it.
+static LOOKED: Mutex<Option<(u64, Instant, bool)>> = Mutex::new(None);
 /// That choice, where the card has no room for its surfaces ([`no_room`]);
 /// [`NOT_TAKEN`]: none.
 static NO_ROOM: AtomicU64 = AtomicU64::new(NOT_TAKEN);
@@ -330,22 +332,42 @@ fn waits_in(asked: u64, taken: u64, no_room: impl FnOnce(u64) -> bool) -> Option
 
 /// Whether the title's frame reset is to be asked for at `now`, for the choice
 /// `asked` where the title was answered with `taken`: once the choice stands for
-/// [`STANDS`], and never while the card has no room for it (`fits`, asked once).
-fn due(asked: u64, taken: u64, now: Instant, fits: impl FnOnce() -> bool) -> bool {
+/// [`STANDS`], and never while the card has no room for it. `room` says whether it
+/// has, as the choice is made; where it has to be asked for, that is done once the
+/// choice stands (`room(true)`), at every frame until it is there or refused.
+fn due(asked: u64, taken: u64, now: Instant, mut room: impl FnMut(bool) -> Room) -> bool {
     let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
     if asked == taken {
         *looked = None;
         NO_ROOM.store(NOT_TAKEN, Relaxed);
         return false;
     }
-    match *looked {
-        Some((of, since)) if of == asked => !no_room(asked) && now.saturating_duration_since(since) >= STANDS,
+    match &mut *looked {
+        Some((of, since, there)) if *of == asked => {
+            if no_room(asked) || now.saturating_duration_since(*since) < STANDS {
+                return false;
+            }
+            if !*there {
+                match room(true) {
+                    Room::There => *there = true,
+                    Room::Coming => {}
+                    Room::No => NO_ROOM.store(asked, Relaxed),
+                }
+            }
+            *there
+        }
         _ => {
-            *looked = Some((asked, now));
-            NO_ROOM.store(if fits() { NOT_TAKEN } else { asked }, Relaxed);
+            let found = room(false);
+            *looked = Some((asked, now, found == Room::There));
+            NO_ROOM.store(if found == Room::No { asked } else { NOT_TAKEN }, Relaxed);
             false
         }
     }
+}
+
+/// Whether the card was found to have room for the choice `asked` ([`due`]).
+fn room_is_there(asked: u64) -> bool {
+    LOOKED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(of, _, there)| of == asked && there)
 }
 
 /// The share of the output's sides the title renders at with `choice`; none
@@ -400,6 +422,7 @@ pub fn status() -> String {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
             let key = match waits_for_room() {
                 Some(_) => "status.upscaler_no_room",
+                None if crate::roomfirst::ask::coming(asked_for()) => "status.upscaler_makes_room",
                 None if live() => "status.waits_frame_reset",
                 None => "status.taken_next_start",
             };
@@ -447,13 +470,18 @@ pub fn render_frame_begins() {
         return;
     }
     let asked = asked_for();
-    let fits = || {
+    // (What was asked of the textures for another choice, or for one taken back.)
+    crate::roomfirst::ask::frame((asked != taken).then_some(asked));
+    let room = |asks: bool| {
+        if never_later() {
+            return Room::There;
+        }
         // (The title's own upscaler picks its size: the change that takes most.)
         let (from, to) = (scale_of(taken).unwrap_or(0.5), scale_of(asked).unwrap_or(1.0));
-        let feature = feature_needs(taken, asked, crate::host::output_size(), FEATURE_COST.load(Relaxed));
-        never_later() || crate::roomfirst::fits(from, to, feature)
+        let besides = feature_needs(taken, asked, crate::host::output_size(), FEATURE_COST.load(Relaxed));
+        crate::roomfirst::room(crate::roomfirst::Choice { id: asked, from, to, besides }, asks)
     };
-    if due(asked, taken, Instant::now(), fits) {
+    if due(asked, taken, Instant::now(), room) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -497,8 +525,8 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     let mut asked = asked_for();
     // A reset of the title's own while it runs keeps what was taken where a
-    // change waits for the next start ([`reset_later`], [`no_room`]).
-    if (reset_later() || no_room(asked))
+    // change waits for the next start ([`reset_later`], [`no_room`]) or for room.
+    if (reset_later() || no_room(asked) || crate::roomfirst::ask::coming(asked) && !room_is_there(asked))
         && let was = TAKEN.load(Relaxed)
         && was != NOT_TAKEN
     {
@@ -506,6 +534,7 @@ pub fn resetting() {
     }
     // (Of an unknown size, as if it grew.)
     let sides = scale_of(TAKEN.load(Relaxed)).zip(scale_of(asked));
+    crate::roomfirst::ask::taken(asked, scale_of(asked));
     crate::roomfirst::reset_begins(sides.is_none_or(|(from, to)| to > from));
     tell_mip_bias(asked);
     crate::rr::rebuilt();
@@ -3394,7 +3423,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod reset_later_tests {
-    use super::{AMD, DLSS, FSR, NOT_TAKEN, OWN, STANDS, due, feature_needs, no_room, reset_later_for, scale_of, waits_in};
+    use super::{AMD, DLSS, FSR, NOT_TAKEN, OWN, Room, STANDS, due, feature_needs, no_room, reset_later_for, scale_of, waits_in};
     use std::ffi::OsStr;
 
     const NVIDIA: u32 = 0x10DE;
@@ -3435,10 +3464,11 @@ mod reset_later_tests {
         let of = |scale: f32| u64::from(DLSS) << super::UPSCALER_SHIFT | u64::from(scale.to_bits());
         let (quality, balanced, performance, native) = (of(0.667), of(0.58), of(0.5), of(1.0));
         let (looks, began) = (std::cell::Cell::new(0), std::time::Instant::now());
-        let at = |stands: u32, asked, fits| {
-            due(asked, quality, began + STANDS * stands, || {
+        let at = |stands: u32, asked, fits: bool| {
+            due(asked, quality, began + STANDS * stands, |asks| {
+                assert!(!asks, "there at once, or refused at once");
                 looks.set(looks.get() + 1);
-                fits
+                if fits { Room::There } else { Room::No }
             })
         };
         assert!(!at(0, balanced, true), "on the way to another");
@@ -3448,6 +3478,20 @@ mod reset_later_tests {
         assert!(!at(9, quality, true) && !no_room(native) && looks.get() == 3, "what was taken needs no look");
         assert!(!at(10, native, true) && at(11, native, true) && looks.get() == 4, "chosen again, looked at again");
         assert!(!at(12, quality, false));
+        // Room that has to come is asked for once the choice stands, until it is there or refused.
+        let asks = std::cell::Cell::new(0);
+        let coming = |stands: u32, asked, then: Room| {
+            due(asked, quality, began + STANDS * stands, |ask| {
+                asks.set(asks.get() + u32::from(ask));
+                if ask { then } else { Room::Coming }
+            })
+        };
+        assert!(!coming(20, native, Room::There) && !no_room(native) && asks.get() == 0);
+        assert!(!coming(21, native, Room::Coming) && !coming(22, native, Room::Coming) && !no_room(native) && asks.get() == 2);
+        assert!(coming(23, native, Room::There) && coming(24, native, Room::No) && asks.get() == 3, "found is found");
+        assert!(!coming(30, balanced, Room::No) && !coming(31, balanced, Room::No) && no_room(balanced));
+        assert!(!coming(32, balanced, Room::There) && asks.get() == 4, "refused once");
+        assert!(!at(33, quality, false));
         assert_eq!(scale_of(quality), Some(0.667));
         assert_eq!(scale_of(u64::from(OWN) << super::UPSCALER_SHIFT | 7), None);
     }

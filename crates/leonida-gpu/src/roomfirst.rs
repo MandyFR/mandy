@@ -41,8 +41,9 @@
 //! commit to its end.) What something else holds is evicted where the card has no
 //! room for both sizes ([`take_off`]).
 //!
-//! **No room.** A change whose surfaces would not fit even so waits for the next
-//! start (`crate::dlss`, [`fits`]).
+//! **No room.** A change whose surfaces would not fit even so first asks the
+//! streamed textures for the room ([`ask`]), and waits for the next start where that
+//! is not enough either (`crate::dlss`, [`room`]).
 //!
 //! **Why nothing reads what goes.** Only what the title released is
 //! touched: by its own rule no list of its own that has not finished names it,
@@ -81,6 +82,8 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_DESC, ID3D12Heap, ID3D12Pa
 use windows::core::Interface;
 
 use crate::demoted::Group;
+
+pub(crate) mod ask;
 
 /// The least bytes of a released texture worth evicting by name.
 const LEAST: u64 = 1 << 20;
@@ -322,22 +325,65 @@ fn needs(now: u64, from: f32, to: f32, besides: u64, in_place: bool) -> u64 {
 
 /// Whether `more` bytes find room beside the `used` of `budget`, and in the
 /// commit left. A change that needs nothing more always does.
+#[cfg(test)]
 fn has_room(more: u64, used: u64, budget: u64, commit: Option<u64>) -> bool {
-    more == 0 || (used + more + SPARE <= budget && commit.is_none_or(|left| more + SPARE <= left))
+    short_of(more, used, budget, commit) == Some(0)
 }
 
-/// Whether the card has room for the surfaces of the render scale `to` in place
-/// of those of `from` and for `besides` more, by the system's figures, and
-/// Windows' commit too, which what is made on the card counts in. By what is
-/// left, on a card of any size: an RTX 5080 16 GB in 4K went from 13 GB to 20
-/// for a budget of 14.6 at a change, and allocations failed. True where nothing
-/// is known.
-pub(crate) fn fits(from: f32, to: f32, besides: u64) -> bool {
-    let Some(f) = crate::cardmem::figures() else { return true };
+/// What is missing on the card for `more` bytes beside the `used` of `budget`; 0 too
+/// for a change that needs nothing more. `None`: it is the commit left that is short,
+/// which nothing on the card gives.
+fn short_of(more: u64, used: u64, budget: u64, commit: Option<u64>) -> Option<u64> {
+    if more == 0 {
+        return Some(0);
+    }
+    commit.is_none_or(|left| more + SPARE <= left).then(|| (used + more + SPARE).saturating_sub(budget))
+}
+
+/// The choice of render size a room is for: the number `crate::dlss` knows it by,
+/// the scale before it and its own, and what it takes `besides` its surfaces.
+#[derive(Clone, Copy)]
+pub(crate) struct Choice {
+    pub(crate) id: u64,
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+    pub(crate) besides: u64,
+}
+
+/// Whether the card has room for the surfaces of the choice `c` in place of those
+/// before, by the system's figures, and Windows' commit too, which what is made on
+/// the card counts in. By what is left, on a card of any size: an RTX 5080 16 GB in
+/// 4K went from 13 GB to 20 for a budget of 14.6 at a change, and allocations failed.
+/// There is where nothing is known. With `asks`, the room that is short is asked for
+/// ([`ask`]), and this is called again until it answers.
+pub(crate) fn room(c: Choice, asks: bool) -> ask::Room {
+    if asks && ask::looked_just_now(c.id, Instant::now()) {
+        return ask::Room::Coming;
+    }
+    let Some(f) = crate::cardmem::figures() else { return ask::Room::There };
+    let (from, to) = (c.from, c.to);
     let now = crate::poolheap::held_now() + crate::resource::own_targets();
-    let more = needs(now, from, to, besides, crate::perf_flags::resize_room_first());
+    let more = needs(now, from, to, c.besides, crate::perf_flags::resize_room_first());
     let commit = crate::ram::commit_free();
-    let fits = has_room(more, f.used, f.unplanned, commit);
+    let card = || {
+        let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+        let [budget, shown] = crate::pager::textures();
+        short_of(more, f.used, f.unplanned, commit).map(|short| ask::Card {
+            short,
+            aim: f.unplanned.saturating_sub(more + SPARE),
+            heaps,
+            taken,
+            kept: crate::mips::kept_bytes(),
+            budget,
+            shown,
+        })
+    };
+    if asks {
+        // (Where the commit is short, nothing on the card would help.)
+        let none = || ask::Card { short: u64::MAX, ..ask::Card::default() };
+        return ask::asked(c.id, from, card().unwrap_or_else(none), Instant::now());
+    }
+    let found = card().map_or(ask::Room::No, ask::judged);
     let mb = |b: u64| b >> 20;
     tracing::info!(
         from,
@@ -348,9 +394,13 @@ pub(crate) fn fits(from: f32, to: f32, besides: u64) -> bool {
         budget_mb = mb(f.unplanned),
         commit_free_mb = commit.map(mb),
         "render size: {}",
-        if fits { "the card has room for the next one's surfaces" } else { "no room on the card for the next one's surfaces: the change waits for the next start" }
+        match found {
+            ask::Room::There => "the card has room for the next one's surfaces",
+            ask::Room::Coming => "no room on the card for the next one's surfaces: it is asked of the streamed textures (LEONIDA_RESIZE_ASK_ROOM)",
+            ask::Room::No => "no room on the card for the next one's surfaces: the change waits for the next start",
+        }
     );
-    fits
+    found
 }
 
 /// The title's frame reset sets its sizes, the first thing it makes again

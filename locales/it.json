@@ -843,6 +843,7 @@
         "status.sharpen_title_unsupported": "L'upscaler del gioco non viene reso nitido.",
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
+        "status.upscaler_makes_room": "Libera spazio sulla scheda grafica per questa dimensione: qualche secondo.",
         "status.upscaler_missing": "{0} non presente: {1}.",
         "status.upscaler_no_room": "Memoria grafica libera insufficiente per questa dimensione: sarà applicata al prossimo avvio.",
         "status.waits_frame_reset": "Attende il reset dei frame del gioco.",

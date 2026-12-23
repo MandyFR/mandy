@@ -873,8 +873,11 @@ pub struct StreamPager {
     pub starved: usize,
     pub peak: usize,
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
-    /// set with the pool's by `xmem_set_stream_budgets`.
+    /// set with the pool's by `xmem_set_stream_budgets`; and what each category
+    /// uses, eight bytes each. The stream tick reads both every frame: an owner in a
+    /// category that uses more than its budget goes to a coarser band.
     pub categories: usize,
+    pub categories_used: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -2009,6 +2012,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        categories_used: 0x9C3_E120,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,

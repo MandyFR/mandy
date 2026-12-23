@@ -1007,6 +1007,14 @@ pub(crate) fn resize_again() -> bool {
     env_default_on(&ON, "LEONIDA_RESIZE_AGAIN", "after a change of the render size, targets left in the PC's memory are made once more")
 }
 
+/// Whether a larger render size asked for in play with no room on the card has the
+/// streamed textures give it first (`LEONIDA_RESIZE_ASK_ROOM`,
+/// `crate::roomfirst::ask`; on by default).
+pub(crate) fn resize_ask_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_ASK_ROOM", "a larger render size with no room on the card is asked of the streamed textures")
+}
+
 /// Whether two members of the shared alias pool overlap in its heap by no more
 /// than the title bytes they have in common (`LEONIDA_ALIAS_OVERLAP_LIMIT`,
 /// `crate::poolheap`; off unless asked for).
@@ -1666,7 +1674,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 66] = [
+        let flags: [(&str, fn() -> bool); 67] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1705,6 +1713,7 @@ mod tests {
             ("LEONIDA_RESIZE_ROOM_FIRST", super::resize_room_first),
             ("LEONIDA_RESIZE_KEEP_POOL", super::resize_keep_pool),
             ("LEONIDA_RESIZE_AGAIN", super::resize_again),
+            ("LEONIDA_RESIZE_ASK_ROOM", super::resize_ask_room),
             ("LEONIDA_LIST_TAKE_GUARD", super::list_take_guard),
             ("LEONIDA_STAGE_EXITED_THREADS", super::stage_exited_threads),
             ("LEONIDA_PIECES_ROOM_SPLIT", super::pieces_room_split),

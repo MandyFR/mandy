@@ -843,6 +843,7 @@
         "status.sharpen_title_unsupported": "The game's own upscaler is not sharpened.",
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the game's band choice is not Mandy's on this build",
+        "status.upscaler_makes_room": "Making room on the graphics card for this size: a few seconds.",
         "status.upscaler_missing": "{0} not there: {1}.",
         "status.upscaler_no_room": "Too little graphics memory is free for this size: it is taken at the next start.",
         "status.waits_frame_reset": "Waits for the game's frame reset.",

@@ -273,7 +273,8 @@ fn a_series_of_modes_leaves_no_surface_in_the_pcs_memory() {
     for next in others {
         std::thread::sleep(Duration::from_millis(1100));
         let commit_before = commit();
-        if !fits(taken.1, next.1, 0) && std::env::var_os("SERIES_FORCE").is_none() {
+        let choice = Choice { id: 0, from: taken.1, to: next.1, besides: 0 };
+        if super::room(choice, false) != ask::Room::There && std::env::var_os("SERIES_FORCE").is_none() {
             eprintln!("{:>13} -> {:<13} no room: waits for the next start", taken.0, next.0);
             continue;
         }

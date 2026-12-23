@@ -136,8 +136,9 @@ pub struct Title {
     pub starved: usize,
     pub peak: usize,
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
-    /// bytes each.
+    /// bytes each; and what each category uses, eight bytes each.
     pub categories: usize,
+    pub categories_used: usize,
 }
 
 /// The title's streaming categories, each with a budget of its own.
@@ -1808,6 +1809,69 @@ static ELASTIC_FRAMES: Mutex<Elastic> = Mutex::new(Elastic {
     landing: Landing { card: 0, pool: 0, frames: 0 },
 });
 
+// ---------------------------------------------------------------------------
+// The textures' budget lowered in play (`crate::roomfirst::ask`).
+//
+// The title's own means to stream less is its stream tick: every frame it reads each
+// category's budget and use, and has the owners in a category over its budget go to
+// a coarser band. The first category, by far the largest (1,190 of 1,680 MB on an 8 GB
+// card), alone goes down here: the others are kinds of their own, of which some hold
+// little more than what is on screen. What its textures leave must not go to the loads
+// the pool refused before, so the pool's budget follows its use down by as much, never
+// under it.
+
+/// The first category's budget and the pool's before anything was taken off them, once
+/// something was.
+static WHOLE: Mutex<Option<[u64; 2]>> = Mutex::new(None);
+
+/// The title's budget for its first category of textures, whole, and what they use of it;
+/// 0 where the allocator does not serve the title.
+pub(crate) fn textures() -> [u64; 2] {
+    let Some(t) = TITLE.get().filter(|t| t.categories != 0 && ARENA[1].load(Relaxed) != 0) else { return [0; 2] };
+    // SAFETY: the title's first category budget and use, eight bytes each in its mapped
+    // image; the use is a counter it adds to from any thread.
+    let [budget, used] = unsafe { [t.categories, t.categories_used].map(|at| (at as *const u64).read_volatile()) };
+    let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).map_or(budget, |[textures, _]| textures);
+    // (Under zero between two threads' counts.)
+    [whole, if used > i64::MAX as u64 { 0 } else { used }]
+}
+
+/// `off` bytes off the textures' budget, and `less` off the pool's as its use goes
+/// down; 0 of both: whole again. To be called again while the use goes down.
+pub(crate) fn thin(off: u64, less: u64) {
+    let [textures, _] = textures();
+    let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+    if textures == 0 || off == 0 && whole.is_none() {
+        return;
+    }
+    let t = title();
+    let (used, now) = title_use();
+    let [textures, pool] = *whole.get_or_insert([textures, now]);
+    // SAFETY: the title's first category budget, an aligned write of eight bytes in its
+    // image, which its stream tick reads once a frame.
+    unsafe { (t.categories as *mut u64).write_volatile(textures.saturating_sub(off) & !0xFFFF) };
+    // (The elastic budget moves the pool's by the card's room, which is asked down too.)
+    if elastic_armed(&ELASTIC).is_none() {
+        let next = pool_thinned(pool, less, used);
+        if next > now {
+            // SAFETY: the title's pool budget, as in [`frame_begins`]: a higher one
+            // needs no lock.
+            unsafe { (t.budget as *mut u64).write_volatile(next) };
+            park::freed();
+        } else if next < now {
+            elastic_apply(&Locked::take(), |used, _| pool_thinned(pool, less, used));
+        }
+    }
+    if off == 0 {
+        *whole = None;
+    }
+}
+
+/// The pool's budget `pool` with `less` taken off it, no lower than its use `used`.
+fn pool_thinned(pool: u64, less: u64, used: u64) -> u64 {
+    pool.saturating_sub(less).max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP).min(pool)
+}
+
 /// Free space in the placed textures' heaps less the one heap the allocator
 /// keeps: room under the card's target the pool's next textures take first.
 /// Adapted from skuza-oss/vodka 3fa131b (GPL-3.0-or-later).
@@ -2467,7 +2531,19 @@ mod tests {
             starved: std::ptr::from_mut(starved) as usize,
             peak: std::ptr::from_mut(peak) as usize,
             categories: 0,
+            categories_used: 0,
         }))
+    }
+
+    #[test]
+    fn a_thinned_pool_follows_its_use_down_and_never_goes_under_it() {
+        let mb = |n: u64| n << 20;
+        // 171 MB off a pool of 4,000 that is full: nothing yet, then as its use goes down.
+        assert_eq!(pool_thinned(mb(4_000), mb(171), mb(4_000)), mb(4_000));
+        assert_eq!(pool_thinned(mb(4_000), mb(171), mb(3_900)), mb(3_904));
+        assert_eq!(pool_thinned(mb(4_000), mb(171), mb(3_000)), mb(3_829));
+        assert_eq!(pool_thinned(mb(4_000), 0, mb(3_000)), mb(4_000), "whole again");
+        assert_eq!(pool_thinned(mb(100), mb(200), 0), 0);
     }
 
     #[test]
@@ -2527,6 +2603,7 @@ mod tests {
             starved: std::ptr::from_mut(starved) as usize,
             peak: std::ptr::from_mut(peak) as usize,
             categories: 0,
+            categories_used: 0,
         }));
         let l = Locked(t);
         let card = Card { used: 4000 * MB, ahead: 4000 * MB, target: TARGET };

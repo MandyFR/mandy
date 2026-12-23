@@ -842,6 +842,7 @@
         "status.sharpen_title_unsupported": "O upscaler próprio do jogo não tem nitidez aplicada.",
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
+        "status.upscaler_makes_room": "Abrindo espaço na placa de vídeo para este tamanho: alguns segundos.",
         "status.upscaler_missing": "{0} ausente: {1}.",
         "status.upscaler_no_room": "Há pouca memória de vídeo livre para este tamanho: ele será aplicado na próxima inicialização.",
         "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",

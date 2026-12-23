@@ -842,6 +842,7 @@
         "status.sharpen_title_unsupported": "Obraz z własnego skalera gry nie jest wyostrzany.",
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
+        "status.upscaler_makes_room": "Robi miejsce na karcie graficznej dla tego rozmiaru: kilka sekund.",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
         "status.upscaler_no_room": "Za mało wolnej pamięci karty na ten rozmiar: zadziała od następnego uruchomienia.",
         "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
