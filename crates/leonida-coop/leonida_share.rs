@@ -240,6 +240,9 @@ fn copy_made(base: u64, rvas: &RvaTable, key: u64, entity: u64) -> bool {
     ensure_coop_vehicle_visible_and_lod0(base, rvas, entity, false);
     let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, entity, false);
     paint_later(entity, entity_number(rvas, entity), &thing);
+    if thing.flags & (THING_COLOUR | THING_COLOUR_2) != 0 {
+        made_unpainted(base, rvas, entity);
+    }
     tracing::debug!("online: another player's vehicle is here");
     true
 }
@@ -299,6 +302,7 @@ fn paint_copies(base: u64, rvas: &RvaTable) {
                 apply_vehicle_body_paint_rgb(base, rvas, entity, at, rgb, 0, true);
             }
         }
+        has_its_paint(entity);
     }
 }
 

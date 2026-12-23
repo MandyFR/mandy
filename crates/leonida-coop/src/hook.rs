@@ -43409,6 +43409,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     veh_ptr,
                     proxy_full_model(spawn_dist) != Some(false),
                 );
+                if peer.has_veh_rgb {
+                    made_unpainted(base, rvas, veh_ptr); // Leonida.
+                }
                 let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, veh_ptr, false);
                 peer.spawned_veh_ptr = veh_ptr;
                 peer.spawned_veh_model = eff_model;
@@ -46402,6 +46405,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // Live primary paint RGB sync (Tier-1/cache-only, keyed by `(peer_id, v_ptr)`):
                 // ONLY cache once HD composite LOD0 loaded AND a paint swatch was actually applied (`#1031`)!
+                if peer.has_veh_rgb {
+                    paint_fresh(base, rvas, v_ptr, peer.veh_rgb); // Leonida.
+                }
                 if peer.has_veh_rgb
                     && tick % 10 == 0
                     && let Ok(mut applied) = COOP_PEER_APPLIED_RGB.try_lock()
@@ -46451,7 +46457,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         // `#1120`: Keep nearby friend proxy cars unlocked so normal `F` / `Y` passenger entry never hits a lock!
                         ensure_warped_vehicle_ready(base, rvas, v_ptr);
                     }
-                    if let Some(hold) = proxy_full_model(peer_dist) {
+                    // (Leonida: not one that waits for its paint.)
+                    if let Some(hold) = proxy_full_model(peer_dist).filter(|_| !is_unpainted(v_ptr)) {
                         ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, hold);
                     }
                 }
@@ -57636,6 +57643,7 @@ include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_lamps.rs");
+include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 #[cfg(test)]

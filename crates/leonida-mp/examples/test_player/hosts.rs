@@ -25,6 +25,10 @@ const ON_FOOT_M: f32 = BY_CAR_M - 1.8;
 /// A car's middle is lower than a standing person's.
 const CAR_DROP_M: f32 = 0.35;
 const CAR_RGB: [u8; 3] = [255, 64, 160];
+/// The host's car comes no nearer to a guest than this.
+const CLEAR_M: f32 = 6.0;
+/// How hard it brakes, in m/s².
+const BRAKES: f32 = 7.0;
 /// How far the key that gets into a car reaches.
 const KEY_REACHES_M: f32 = 8.0;
 
@@ -151,9 +155,28 @@ impl Me {
         (at, yaw)
     }
 
-    fn step(&mut self, doing: Doing, wanted: f32, dt: f32) {
+    /// Whether one of `guests` is where the car would come too near before it stood.
+    fn is_in_the_way(&self, guests: &[[f32; 3]]) -> bool {
+        let to =
+            |m: f32, guest: &[f32; 3]| vec3_dist(on_circle(self.middle, BY_CAR_M, m).0, *guest);
+        let stands_in = self.speed * self.speed / (2.0 * BRAKES) + 1.0;
+        guests.iter().any(|g| {
+            let now = to(self.car_m, g);
+            // (One it drives away from does not hold it up.)
+            (1..=(stands_in * 2.0).ceil() as u32)
+                .map(|half| to(self.car_m + half as f32 * 0.5, g))
+                .any(|then| then < CLEAR_M && then < now)
+        })
+    }
+
+    fn step(&mut self, doing: Doing, wanted: f32, dt: f32, guests: &[[f32; 3]]) {
         if doing == Doing::Drives {
-            let pull = if wanted > self.speed { 4.0 } else { 7.0 };
+            let wanted = if self.is_in_the_way(guests) {
+                0.0
+            } else {
+                wanted
+            };
+            let pull = if wanted > self.speed { 4.0 } else { BRAKES };
             self.speed += (wanted - self.speed).clamp(-pull * dt, pull * dt);
             self.car_m += self.speed * dt;
         } else if doing == Doing::ToTheCar {
@@ -516,7 +539,8 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             say(&format!("l'hôte : {doing:?}"));
             doing_was = doing;
         }
-        who.step(doing, wanted, dt);
+        let guests: Vec<_> = host.guests.iter().map(|g| g.pos).collect();
+        who.step(doing, wanted, dt, &guests);
         // Beside the guest, on their side of the host: a round that comes near, and hurts nobody.
         let target = host
             .guests
@@ -611,6 +635,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_car_stops_before_a_guest_and_drives_away_from_one() {
+        let me = || Me::new([0.0; 3]);
+        let nearest = |guest: [f32; 3]| {
+            let (mut me, mut nearest) = (me(), f32::MAX);
+            for _ in 0..600 {
+                me.step(Doing::Drives, 11.0, 0.033, &[guest]);
+                nearest = nearest.min(vec3_dist(me.car().0, guest));
+            }
+            (nearest, me.car_m, me.speed)
+        };
+        // On its way, a third of the way round; and beside it.
+        for m in [25.0, 40.0] {
+            let guest = on_circle([0.0; 3], BY_CAR_M + 1.0, m).0;
+            let (near, went, speed) = nearest(guest);
+            assert!((CLEAR_M - 0.1..CLEAR_M + 2.5).contains(&near), "{near} m");
+            assert!(went < m && speed < 0.1, "{went} m, {speed} m/s");
+        }
+        // Right behind it: it leaves, and stops when it comes round again.
+        let (_, went, _) = nearest(on_circle([0.0; 3], BY_CAR_M, -2.0).0);
+        assert!(went > 50.0, "{went} m");
+    }
+
+    #[test]
     fn the_round_has_no_jump_from_one_place_to_another() {
         let mut me = Me::new([0.0; 3]);
         let mut was = me.state(Doing::Stands, [0.0; 3]);
@@ -620,7 +667,7 @@ mod tests {
             let (doing, speed) = round(i as f32 * step);
             let sits_down = before == Doing::ToTheCar && doing != before;
             before = doing;
-            me.step(doing, speed, step);
+            me.step(doing, speed, step, &[]);
             let now = me.state(doing, [0.0; 3]);
             // (Into the car and out of it is a way on foot that nobody shows.)
             if now.seat_idx == was.seat_idx && !sits_down {

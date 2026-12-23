@@ -28,6 +28,7 @@ fn player(id: u32, name: &str, head: [f32; 3], health_pct: u8) -> HudPlayer {
         head: Some(head),
         health_pct,
         dead: health_pct == 0,
+        silent_ms: 0,
     }
 }
 
@@ -354,6 +355,21 @@ fn names_are_placed_over_the_heads_and_not_over_a_menu_or_an_old_picture() {
     assert_eq!(at(&s, Over::default(), now + FRESH).len(), 1);
     s.covered = true;
     assert_eq!(at(&s, Over::default(), now).len(), 1);
+    s.covered = false;
+    // One who says nothing any more: their name fades, and is gone long before they leave the session.
+    let silent = |ms: u32| {
+        let mut v = v.clone();
+        v.players[0].silent_ms = ms;
+        place(&s, Some(&v), Over::default(), OUT, now)
+    };
+    let whole = all[0].opacity;
+    let left = [0, 1_900, 2_750, 3_600].map(|ms| {
+        let names = silent(ms);
+        names.iter().find(|p| Arc::ptr_eq(&p.picture, &s.tags[0].name)).map_or(0.0, |p| p.opacity)
+    });
+    assert_eq!((left[0], left[1], left[3]), (whole, whole, 0.0));
+    assert!(left[2] > 0.3 * whole && left[2] < 0.7 * whole, "{left:?}");
+    assert_eq!(silent(3_600).len(), 4, "the others stay");
     // Painted for another size: nothing, until it is painted again.
     assert!(place(&s, Some(&v), Over::default(), (2560, 1440), now).is_empty());
 }

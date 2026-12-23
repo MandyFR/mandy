@@ -44,13 +44,13 @@ struct Agreed {
     waits: HostWait,
 }
 
-/// A guest who is in a room, or knocks at a host's, and has not heard the host yet: the relay's word says that there is a
-/// room, not that its host is still there. Only the time of this PC's own updates counts.
+/// A guest who is in a room, or knocks at a host's, and does not hear the host: not yet, or no more. The relay's word says
+/// that there is a room, not that its host is still there, and a direct session has nobody to say it. Only the time of
+/// this PC's own updates counts.
 #[derive(Clone, Copy, Default)]
 struct HostWait {
     at_ms: u64,
     waited_ms: u64,
-    heard: bool,
     told: bool,
 }
 
@@ -64,8 +64,9 @@ static HOST_IS_SLOW: AtomicBool = AtomicBool::new(false);
 impl HostWait {
     /// Whether the host was waited for in vain.
     fn look(&mut self, heard: bool, now_ms: u64) -> bool {
-        self.heard |= heard;
-        if self.heard {
+        if heard {
+            // (They leave the players there twenty seconds after their last word.)
+            *self = Self::default();
             return false;
         }
         let since = if self.at_ms == 0 { 0 } else { now_ms.saturating_sub(self.at_ms) };
@@ -78,12 +79,12 @@ impl HostWait {
     }
 }
 
-/// Whether to tell this guest that a host who loads may take a minute: once a session.
+/// Whether to tell this guest that a host who loads may take a minute: once each time they are waited for.
 pub fn leonida_host_is_slow() -> bool {
     HOST_IS_SLOW.swap(false, Ordering::AcqRel) && is_active()
 }
 
-/// The end of a session whose host never said a word to this guest, who is not left to wait for ever.
+/// The end of a session whose host this guest does not hear, who is not left to wait for ever.
 fn host_never_came(rt: &mut CoopRuntime, now_ms: u64) -> Option<Why> {
     if rt.mode != COOP_MODE_CLIENT || !guard::on() {
         return None;
@@ -108,7 +109,7 @@ impl Agreed {
         said_ms: 0,
         race_again: 0,
         stop_again_ms: 0,
-        waits: HostWait { at_ms: 0, waited_ms: 0, heard: false, told: false },
+        waits: HostWait { at_ms: 0, waited_ms: 0, told: false },
     };
 }
 
@@ -619,10 +620,86 @@ mod leonida_session_tests {
         let mut waits = HostWait::default();
         assert!(!waits.look(false, 1_000) && !waits.look(false, 301_000));
         assert_eq!(waits.waited_ms, RELAY_STEP_MS);
-        // Heard once, and silent since: that is the engine's own affair.
-        waits.look(true, 301_040);
-        assert!((0..10_000).all(|i| !waits.look(false, 301_080 + 40 * i)));
+        // Heard, and gone later: from then on, and as long.
+        assert!(!waits.look(true, 301_040) && waits.waited_ms == 0);
+        let gone = (0..10_000).find(|i| waits.look(false, 301_080 + 40 * i));
+        assert_eq!(gone, Some(HOST_IS_GONE_MS / 40));
         HOST_IS_SLOW.store(false, Ordering::Release);
+    }
+
+    /// What a guest goes through whose host speaks for `talks_ms` and then no more, with a clock set by hand: when they are
+    /// told that it may take a minute, and when the session ended, in seconds.
+    fn waits_for_a_host(at: SocketAddr, talks_ms: u64) -> (Option<u64>, Option<u64>) {
+        use crate::clock::by_hand;
+        by_hand::set(1_000);
+        by_hand::carry();
+        leonida_begin(None, false);
+        join_lobby(&at.to_string(), "Guest").expect("join");
+        COOP_RUNTIME.lock().unwrap().receiver = Some(crate::receive::Receiver::by_hand());
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        let (mut told, mut ended) = (None, None);
+        for ms in (0..200_000u64).step_by(40) {
+            by_hand::set(1_000 + ms);
+            if ms < talks_ms {
+                let state = CoopPacket {
+                    kind: PKT_STATE,
+                    flags: FLAG_IS_HOST,
+                    peer_id: 0x5349_4C01,
+                    name: "Host".into(),
+                    pos: [100.0, 205.0, 10.0],
+                    health_pct: 100,
+                    seq: (ms / 40 + 1) as u16,
+                    tx_stamp_ms: ms as u32,
+                    ..CoopPacket::default()
+                };
+                let rt = COOP_RUNTIME.lock().unwrap();
+                rt.receiver.as_ref().unwrap().give(at, coop_now_ms(), &state.encode());
+            }
+            let _ = leonida_session_step();
+            let _ = tick_network_and_peers(&local);
+            by_hand::take();
+            if leonida_host_is_slow() {
+                assert_eq!(told.replace(ms / 1_000), None, "told once");
+            }
+            if !is_active() {
+                ended = Some(ms / 1_000);
+                break;
+            }
+        }
+        (told, ended)
+    }
+
+    /// In a process of its own ([`a_host_who_says_nothing_is_not_waited_for`]).
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_a_guest_of_a_host_who_says_nothing() {
+        crate::guard::set(true);
+        DOORS.store(true, Ordering::Relaxed);
+        // An address where nobody listens, with an invitation and without.
+        let nobody = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        for carried in [leonida_invite::Secret::parse("4HTQ-XB7P"), None] {
+            let door = carried.is_some();
+            leonida_carry(carried);
+            assert_eq!(waits_for_a_host(nobody, 0), (Some(20), Some(90)), "door: {door}");
+            assert_eq!(leonida_refused(), Some(Why::Silent));
+        }
+        // One who was there for a minute, and stops without a goodbye: gone from the players twenty seconds later.
+        leonida_carry(None);
+        let (told, ended) = waits_for_a_host(nobody, 60_000);
+        assert!(told.is_some_and(|s| (98..=102).contains(&s)), "{told:?}");
+        assert!(ended.is_some_and(|s| (168..=172).contains(&s)), "{ended:?}");
+        assert_eq!(leonida_refused(), Some(Why::Silent));
+    }
+
+    #[test]
+    fn a_host_who_says_nothing_is_not_waited_for() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored"])
+            .arg("coop::leonida_session_tests::alone_a_guest_of_a_host_who_says_nothing")
+            .output()
+            .expect("run");
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
     }
 
     /// Over this PC's own loopback: the relay of a room this PC hosts stops, and the host is told.

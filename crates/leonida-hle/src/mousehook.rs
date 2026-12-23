@@ -53,6 +53,9 @@ const SCREEN_FADE: usize = 0x098c_1444;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+/// The pages that hide the world: the title asks for the first four at one place (one whose name is not known,
+/// `help_menu` and `progress` beside `pause_menu`), and for `map` beside them wherever it asks for those.
+const HUD_PAGES: [u32; 5] = [HUD_PAUSE_MENU, 0x7b28_cd27, 0xd18a_333e, 0x40f5_7733, 0x8646_b488];
 const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone"): the player's phone, held up
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
@@ -291,9 +294,9 @@ pub fn camera_asked_lately() -> bool {
     BASE.load(Ordering::Relaxed) != 0 && last != 0 && now_us().saturating_sub(last) < LIVE_US
 }
 
-/// Whether the HUD component `hash` is shown, from the HUD manager's sorted
-/// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+/// The HUD component `hash`, from the HUD manager's sorted table (`count` entries at `entries`), when it keeps its state
+/// where the standard ones do.
+unsafe fn hud_comp(base: usize, entries: u64, count: usize, hash: u32) -> Option<u64> {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -305,30 +308,36 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
                 // SAFETY: each pointer is checked before it is read through.
-                unsafe {
+                return unsafe {
                     let comp = ((entry + 8) as *const u64).read_unaligned();
-                    if !ptr_ok(comp) {
-                        return false;
-                    }
-                    let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
-                    {
-                        return false;
-                    }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                    {
-                        return false;
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
-                }
+                    let vtbl = if ptr_ok(comp) { (comp as *const u64).read_unaligned() } else { 0 };
+                    let standard = ptr_ok(vtbl)
+                        && ((vtbl + 0x28) as *const u64).read_unaligned() == (base + HUD_STD_STATE_VFN) as u64;
+                    standard.then_some(comp)
+                };
             }
         }
     }
-    false
+    None
+}
+
+/// Whether the HUD component `hash` is shown.
+unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+    // SAFETY: the caller's table; the component was checked by `hud_comp`.
+    unsafe {
+        hud_comp(base, entries, count, hash).is_some_and(|comp| {
+            let vis = ((comp + 0x34) as *const u32).read_unaligned();
+            ((comp + 0x3a) as *const u8).read() == 2
+                && ((comp + 0x38) as *const u16).read_unaligned() == 0
+                && ((vis & 2) != 0 || (vis & 1) == 0)
+        })
+    }
+}
+
+/// Whether the page `hash` is open or on its way out, as the title asks it of its pages: its state is 2 or more.
+unsafe fn hud_page_up(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+    // SAFETY: as above.
+    unsafe { hud_comp(base, entries, count, hash).is_some_and(|comp| ((comp + 0x3a) as *const u8).read() >= 2) }
 }
 
 /// The HUD table, when it is there: `(entries, count)`.
@@ -388,8 +397,9 @@ pub fn is_world_covered() -> bool {
         [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE]
             .into_iter()
             .any(|at| *((base + at) as *const u8) != 0)
+            // (The map and the menu do not pause the title in a session: `leonida_pause.rs`.)
             || hud_table(base)
-                .is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU))
+                .is_some_and(|(entries, count)| HUD_PAGES.iter().any(|page| hud_page_up(base, entries, count, *page)))
     }
 }
 
@@ -505,7 +515,8 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        HUD_PAUSE_MENU, HUD_SHOP_MENU, HUD_STD_STATE_VFN, hud_comp_visible, parse_direct_camera,
+        HUD_PAGES, HUD_PAUSE_MENU, HUD_SHOP_MENU, HUD_STD_STATE_VFN, hud_comp_visible, hud_page_up,
+        parse_direct_camera,
     };
 
     #[test]
@@ -540,6 +551,23 @@ mod tests {
         };
         assert!(shown(2));
         assert!(!shown(1));
+    }
+
+    #[test]
+    fn a_page_is_up_from_when_it_is_open_until_it_is_gone() {
+        let base = super::PREFERRED;
+        let mut vtbl = [0u64; 6];
+        vtbl[5] = (base + HUD_STD_STATE_VFN) as u64;
+        for page in HUD_PAGES {
+            let up = [0u64, 1, 2, 3].map(|state| {
+                let mut comp = [0u64; 8];
+                (comp[0], comp[7]) = (vtbl.as_ptr() as u64, state << 16);
+                let table = [u64::from(page), comp.as_ptr() as u64];
+                // SAFETY: a table of one entry, whose component and vtable live here.
+                unsafe { hud_page_up(base, table.as_ptr() as u64, 1, page) }
+            });
+            assert_eq!(up, [false, false, true, true]);
+        }
     }
 
     #[test]
