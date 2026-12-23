@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use leonida_invite::{Door, News, Way, Why};
 use leonida_mp::*;
 
+use crate::burning::Burning;
 use crate::doors::{Doors, drives_until};
 use crate::line::Line;
 use crate::race::Race;
@@ -232,6 +233,7 @@ pub struct Player {
     placed: Option<[f32; 3]>,
     pub wears: Wears,
     throws: Throws,
+    burning: Burning,
     spoken: Spoken,
     news: Vec<String>,
     /// The model of the car driven.
@@ -307,6 +309,7 @@ impl Player {
             placed: None,
             wears: Wears::new(config.outfit),
             throws: Throws::new(config.object),
+            burning: Burning::default(),
             spoken: Spoken::default(),
             news: Vec::new(),
             car: CAR,
@@ -546,7 +549,7 @@ impl Player {
             }
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
-            Scenario::Skid | Scenario::Ride | Scenario::Throw => Doing::Stand,
+            Scenario::Skid | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
             Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
@@ -693,6 +696,17 @@ impl Player {
             for bytes in self.throws.due(t, (self.id, state.pos), (host_pos, host_looks), ms, &mut self.news) {
                 self.send(&bytes);
             }
+        }
+        let ms = self.clock_ms(now) as u32;
+        let burns = match self.scenario {
+            Scenario::Burn => self.burning.alight(t, self.id, ms, &mut self.news),
+            Scenario::Cloud(kind) => {
+                self.burning.cloud(kind, t, self.id, (host_pos, host_looks), ms, &mut self.news)
+            }
+            _ => None,
+        };
+        if let Some(packet) = burns {
+            self.send(&packet);
         }
         if doing == (Doing::Aim { trigger: true }) && self.shots <= (t / SHOT_EVERY) as u32 {
             self.shots += 1;
@@ -941,6 +955,7 @@ impl Player {
             Scenario::Ride => line.push_str(&format!(" | {}", self.ride.says())),
             Scenario::Doors => line.push_str(&format!(" | {}", self.doors.says())),
             Scenario::Throw => line.push_str(&format!(" | {}", self.throws.says())),
+            Scenario::Burn | Scenario::Cloud(_) => line.push_str(&format!(" | {}", self.burning.says())),
             _ => {}
         }
         line.push_str(&self.wears.says());

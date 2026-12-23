@@ -39129,6 +39129,9 @@ fn scan_local_active_explosions_for_coop(
             continue;
         }
         if !is_syncable_coop_explosion_tag(tag) {
+            if by == MadeBy::Me {
+                note_a_kind_not_told(tag); // Leonida.
+            }
             continue;
         }
         let d2 = (epos4[0] - local_pos[0]).powi(2)
@@ -57592,6 +57595,8 @@ include!("../leonida_blasts.rs");
 include!("../leonida_air.rs");
 include!("../leonida_thrown.rs");
 include!("../leonida_flames.rs");
+include!("../leonida_alight.rs");
+include!("../leonida_smoke.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_through.rs");
