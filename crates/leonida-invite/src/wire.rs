@@ -320,8 +320,10 @@ mod tests {
                 b[at] ^= 0x40;
                 Packet::decode(&b)
             };
-            // The frame, the kind, the mark and the version; a kind of packet nobody has.
-            assert!((0..9).all(|at| changed(at).is_none()));
+            // The frame, the kind, the mark and the version; a kind of packet nobody has. (Another version's refusal is
+            // read: it says so.)
+            let refuses = matches!(p.say, Say::Refuse { .. });
+            assert!((0..9).all(|at| changed(at).is_none() != (refuses && at == 7)));
         }
         assert_eq!(
             Packet::decode(
