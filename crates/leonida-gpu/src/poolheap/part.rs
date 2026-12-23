@@ -27,9 +27,11 @@
 //! looked at in game by `super::watch` (`LEONIDA_ALIAS_WATCH=1`): over a million
 //! textures taken into use, in a house, the city, a drive, by day and by night,
 //! and 2.8 million times one that overlapped it in part had been given up by then,
-//! none still in use. A buffer has no layout to say so with, and the watch did not
-//! follow them: the pairs with one stay apart but at [`Level::Buffers`]. (888
-//! pairs with a buffer overlap whole, and share their tiles in every layout.)
+//! none still in use. A buffer has no layout, but the title says as much of it by its
+//! barriers, out of no access and into it: 278,513 times and 278,499 in eight minutes
+//! at night, in fog, rain and thunder, and no pair with a buffer used at once either.
+//! They stay apart but at [`Level::Buffers`] until pictures were looked at with it.
+//! (888 pairs with a buffer overlap whole, and share their tiles in every layout.)
 //!
 //! The first layout's line says how many pairs of each kind there are and what the
 //! pool would take at each level, whatever the level is.

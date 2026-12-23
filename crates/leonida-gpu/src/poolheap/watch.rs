@@ -29,6 +29,11 @@
 //! with no barrier of its own, is not seen. Nor are the views shaders pick by
 //! index: how many buffers of the pool have one is said.
 //!
+//! A member never taken into use yet is no witness for those it overlaps: such pairs
+//! are counted in none of the ways above, and the line says how many members there are
+//! and names the largest buffers. One of those that is in use all the same, by an
+//! index and with no barrier, would be seen by nothing here.
+//!
 //! A line a minute has the counts, apart for the pairs that overlap in part and
 //! for those that overlap whole, which share memory in every layout, and in both
 //! for textures and for pairs with a buffer: what is seen of those that share says
@@ -89,6 +94,10 @@ struct One {
     /// The members with bytes in common, and whether they overlap in part.
     with: Vec<(usize, bool)>,
     in_use: bool,
+    /// It was taken into use at least once.
+    ever: bool,
+    /// A buffer's bytes on the host.
+    bytes: u64,
     /// Another was taken into use while this one still was, by the title's word:
     /// which, and whether the two overlap in part.
     under: Option<(usize, bool)>,
@@ -151,7 +160,8 @@ pub(super) fn laid(members: impl Iterator<Item = (usize, D3D12_RESOURCE_DESC)>, 
                 d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, d.Flags.0
             )
         };
-        watch.ones.push(One { says, buffer, ..One::default() });
+        let bytes = if buffer { d.Width } else { 0 };
+        watch.ones.push(One { says, buffer, bytes, ..One::default() });
     }
     for &(i, j, part) in pairs {
         watch.ones[i].with.push((j, part));
@@ -353,12 +363,12 @@ impl Watch {
         for at in 0..self.ones[i].with.len() {
             let (j, part) = self.ones[i].with[at];
             if !self.ones[j].in_use {
-                self.seen[usize::from(part)][self.kind(i, j)][0] += 1;
+                self.seen[usize::from(part)][self.kind(i, j)][0] += u64::from(self.ones[j].ever);
             } else if self.ones[j].under.is_none() {
                 self.ones[j].under = Some((i, part));
             }
         }
-        self.ones[i].in_use = true;
+        (self.ones[i].in_use, self.ones[i].ever) = (true, true);
     }
 
     /// 1 for a pair with a buffer.
@@ -374,12 +384,24 @@ impl Watch {
         let [whole, part] = self.seen;
         let mut most: Vec<(&usize, &u64)> = self.unsaid.iter().collect();
         most.sort_unstable_by_key(|(i, n)| (std::cmp::Reverse(**n), **i));
+        let mut never: Vec<&One> = self.ones.iter().filter(|o| !o.ever).collect();
+        never.sort_by_key(|o| std::cmp::Reverse(o.bytes));
+        let buffers: Vec<&&One> = never.iter().filter(|o| o.buffer).collect();
+        let largest: Vec<&str> = buffers.iter().take(6).map(|o| o.says.as_str()).collect();
+        let never = format!(
+            "; never taken into use since this layout: {} textures and {} buffers of {} MB{}{}",
+            never.len() - buffers.len(),
+            buffers.len(),
+            buffers.iter().map(|o| o.bytes).sum::<u64>() >> 20,
+            if largest.is_empty() { "" } else { ", the largest " },
+            largest.join(", ")
+        );
         let most: Vec<String> = most.iter().take(6).map(|(i, n)| format!("{} {n} times", self.ones[**i].says)).collect();
         format!(
             "alias pool watch (LEONIDA_ALIAS_WATCH): {} times a member was taken into use since the start; textures that \
              overlap whole: {}; textures that overlap in part: {}; whole, with a buffer: {}; in part, with a buffer: {}; {} \
              pairs used after; barriers of the pool's buffers: {} out of no access, {} into it, {} neither; {} of its \
-             buffers have a view shaders may pick by index{}{}",
+             buffers have a view shaders may pick by index{never}{}{}",
             self.taken,
             of(whole[0], false),
             of(part[0], false),
@@ -437,20 +459,26 @@ mod tests {
         let mut w = four();
         let said = [(1, Layout(3)), (1, Layout(6)), (1, GONE), (0, Layout(3)), (0, Layout(6)), (0, GONE), (2, Layout(2))];
         quietly(&mut w, &said);
-        // 0 found 1, 2 and the buffer done with, 1 and 2 found 0 so.
-        assert_eq!((w.taken, w.seen), (3, [[[2, 0, 0, 0], [0; 4]], [[2, 0, 0, 0], [1, 0, 0, 0]]]));
+        // 0 found 1 done with, and 2 found 0 so. What was never taken says nothing.
+        assert_eq!((w.taken, w.seen), (3, [[[1, 0, 0, 0], [0; 4]], [[1, 0, 0, 0], [0; 4]]]));
+        w.ones[3].bytes = 64 << 20;
+        w.ones[3].says = "a buffer of 65536 KiB at 0x1".into();
+        let never = "; never taken into use since this layout: 0 textures and 1 buffers of 64 MB, the largest a buffer of 65536 KiB at 0x1";
+        assert!(w.text().ends_with(never), "{}", w.text());
+        quietly(&mut w, &[(3, Anew)]);
+        assert!(w.text().ends_with(": 0 textures and 0 buffers of 0 MB"), "{}", w.text());
     }
 
     #[test]
     fn one_taken_anew_after_the_other_was_done_with_without_a_word() {
         let mut w = four();
         quietly(&mut w, &[(1, Layout(3)), (0, Layout(3)), (1, GONE), (1, Layout(3))]);
-        assert_eq!(w.seen[1][0], [1, 1, 0, 0]);
+        assert_eq!(w.seen[1][0], [0, 1, 0, 0]);
         // 1 taken again finds 0 in use, and so on.
         assert_eq!(w.ones[0].under, Some((1, true)));
         // What 1 was under before it was taken again is over.
         quietly(&mut w, &[(1, Layout(6))]);
-        assert_eq!((w.seen[1][0], w.pairs.len()), ([1, 1, 0, 0], 0));
+        assert_eq!((w.seen[1][0], w.pairs.len()), ([0, 1, 0, 0], 0));
     }
 
     #[test]
@@ -459,16 +487,16 @@ mod tests {
         quietly(&mut w, &[(1, Layout(3)), (0, Layout(3))]);
         assert_eq!(w.says(1, Layout(6)), Some((0, 1)));
         assert_eq!(w.says(1, Layout(7)), Some((0, 2)));
-        assert_eq!((w.seen[1][0], w.pairs.len()), ([1, 0, 0, 2], 1));
+        assert_eq!((w.seen[1][0], w.pairs.len()), ([0, 0, 0, 2], 1));
         // Overlapping whole as well: those share already.
         let mut w = four();
         quietly(&mut w, &[(2, Layout(3)), (0, Layout(3))]);
         assert_eq!(w.says(2, Layout(6)), Some((0, 1)));
-        assert_eq!((w.seen[0][0], w.seen[1][0]), ([1, 0, 0, 1], [1, 0, 0, 0]));
+        assert_eq!((w.seen[0][0], w.seen[1][0]), ([0, 0, 0, 1], [0; 4]));
         let said = w.text();
         assert!(said.contains("2 times a member was taken into use"), "{said}");
-        assert!(said.contains("whole: 1 done with when the other was taken into use, 0 taken anew after it, 1 used after it; "), "{said}");
-        assert!(said.contains("in part: 1 done with when the other was taken into use, 0 taken anew after it, 0 used after it; "), "{said}");
+        assert!(said.contains("whole: 0 done with when the other was taken into use, 0 taken anew after it, 1 used after it; "), "{said}");
+        assert!(said.contains("in part: 0 done with when the other was taken into use, 0 taken anew after it, 0 used after it; "), "{said}");
         assert!(said.contains("; 1 pairs used after; "), "{said}");
     }
 
@@ -478,19 +506,19 @@ mod tests {
         // Written, read and read again; the texture takes its memory; read.
         quietly(&mut w, &[(3, Read), (3, Write), (3, ToWrite), (3, Read), (0, Layout(3))]);
         assert_eq!(w.says(3, Read), Some((0, 1)));
-        assert_eq!(w.seen[1][1], [1, 0, 0, 1]);
+        assert_eq!(w.seen[1][1], [0, 0, 0, 1]);
         // Written before it is read: taken anew, and the texture is under it.
         let mut w = four();
         quietly(&mut w, &[(3, Write), (0, Layout(3)), (3, ToWrite), (3, Write), (3, Read)]);
-        assert_eq!((w.seen[1][1], w.unsaid.get(&3)), ([1, 0, 1, 0], Some(&1)));
+        assert_eq!((w.seen[1][1], w.unsaid.get(&3)), ([0, 0, 1, 0], Some(&1)));
         assert_eq!(w.says(0, Layout(6)), Some((3, 1)));
         // By the title's word: given up, or taken out of no access.
         let mut w = four();
         quietly(&mut w, &[(3, Anew), (3, Write), (3, Done), (0, Layout(3)), (0, GONE), (3, Anew), (3, Read)]);
         quietly(&mut w, &[(0, Layout(3)), (0, GONE), (3, Anew), (3, Read)]);
-        assert_eq!((w.seen[1][1], w.unsaid.len()), ([4, 1, 0, 0], 0));
+        assert_eq!((w.seen[1][1], w.unsaid.len()), ([3, 1, 0, 0], 0));
         let said = w.text();
-        assert!(said.contains("in part, with a buffer: 4 done with when the other was taken into use, 1 taken anew after it, 0 written after it without a word, 0 used after it"), "{said}");
+        assert!(said.contains("in part, with a buffer: 3 done with when the other was taken into use, 1 taken anew after it, 0 written after it without a word, 0 used after it"), "{said}");
     }
 
     #[test]
