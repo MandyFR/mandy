@@ -42402,22 +42402,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         // `#1159`: While on-foot near our last driven vehicle (`<= 20 m`), keep mirroring hood/trunk/
         // door open states so opening your trunk or doors outside the car syncs live to friends!
-        let mut nearby_door_mask: Option<u8> = None;
+        // Leonida: and further away they stay as they were.
         if let Ok(lv) = COOP_LAST_LOCAL_VEH.try_lock() {
-            let (last_v, _, _) = *lv;
-            if last_v > 0x10000
-                && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, last_v)
-                && let Some((_, _, _, vpos)) = trainer::read_entity_basis_and_pos(last_v, rvas)
-            {
-                let d2 = (vpos[0] - pos[0]).powi(2)
-                    + (vpos[1] - pos[1]).powi(2)
-                    + (vpos[2] - pos[2]).powi(2);
-                if d2 <= 20.0 * 20.0 {
-                    nearby_door_mask = Some(read_vehicle_doors_open_mask(base, rvas, last_v));
-                }
-            }
+            crate::coop::set_local_veh_door_mask(doors_of_the_vehicle_left(base, rvas, lv.0, pos));
         }
-        crate::coop::set_local_veh_door_mask(nearby_door_mask);
         (0.0, 0, 0, 0.0)
     };
 
