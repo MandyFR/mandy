@@ -291,28 +291,36 @@ fn landing_buffer() -> Option<Arc<ID3D12Resource>> {
     Some(made)
 }
 
-/// The host copy the program reads the constants `[address, address + len)` in, where that is on
-/// the card, as `crate::draw`'s `table_constants` finds it for the program's own view of them.
-/// None: they are in title memory. An error where a write on its way goes elsewhere.
-fn on_the_card(address: u64, len: u64) -> Result<Option<Arc<crate::shadow::Shadow>>, ()> {
+/// Where a program reads the constants its view names.
+enum Constants {
+    /// Title memory has them.
+    Title,
+    /// This host copy, on the card.
+    Card(Arc<crate::shadow::Shadow>),
+    /// On the card, in no copy that can be told (a write on its way goes elsewhere).
+    Unknown,
+}
+
+/// Where that is for `[address, address + len)`, as `crate::draw`'s `table_constants` finds it for
+/// the program's own view of them.
+fn constants_of(address: u64, len: u64) -> Constants {
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-        return Ok(Some(fed.clone()));
+        return Constants::Card(fed.clone());
     }
     let (at, bytes) = (address as usize, len as usize);
-    let end = at.checked_add(bytes).ok_or(())?;
+    let Some(end) = at.checked_add(bytes) else { return Constants::Unknown };
     let in_flight = crate::host::late() && crate::host::flights_write(at, end);
     if !in_flight
         && !crate::regions::touches_taken(at, bytes)
         && !crate::regions::owned(at, bytes)
         && !crate::pieces::holds(address, len)
     {
-        return Ok(None);
+        return Constants::Title;
     }
-    let copy = crate::shadow::find(address, len).ok_or(())?;
-    if in_flight && !crate::host::flights_write_only(&copy, at, end) {
-        return Err(());
+    match crate::shadow::find(address, len) {
+        Some(copy) if !in_flight || crate::host::flights_write_only(&copy, at, end) => Constants::Card(copy),
+        _ => Constants::Unknown,
     }
-    Ok(Some(copy))
 }
 
 /// The size the rays of `source` filled of a texture of `texture` texels, by the title's constants
@@ -332,16 +340,20 @@ fn filled_size(
     if address == 0 || len < LEN as u64 {
         return None;
     }
-    let Some(copy) = on_the_card(address, len).ok()? else {
-        let mut bytes = [0u8; LEN];
-        if !crate::host::read_into(address as *const u8, &mut bytes) {
-            return None;
+    let copy = match constants_of(address, len) {
+        Constants::Title => {
+            let mut bytes = [0u8; LEN];
+            if !crate::host::read_into(address as *const u8, &mut bytes) {
+                return None;
+            }
+            let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            return size_in(&std::array::from_fn::<_, WORDS, _>(|i| word(i * 4)), source, texture);
         }
-        let words: [u32; WORDS] =
-            std::array::from_fn(|i| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]));
-        return size_in(&words, source, texture);
+        Constants::Card(copy) => Some(copy),
+        Constants::Unknown => None,
     };
-    if let Some(offset) = copy.offset_in(address)
+    if let Some(copy) = copy
+        && let Some(offset) = copy.offset_in(address)
         && copy.left(address) >= LEN as u64
         && let Some(buffer) = landing_buffer()
     {
@@ -510,6 +522,10 @@ fn copy(
         // A texture no bigger than half the screen is the reflections' own, and all of it filled.
         .or_else(|| (0..2).all(|i| found.size[i] <= render[i].div_ceil(2)).then_some(found.size))
         .ok_or(NotCopied::Size)?;
+    // (A mirror's or a portrait's: it must not take the place of the scene's own.)
+    if !plausible(size, render) {
+        return Err(NotCopied::Texture("they are of a view of another size than the scene's"));
+    }
     let host = crate::host::host().ok_or(NotCopied::Texture("no host device"))?;
     let i = source.index();
     let mut copies = copies();
