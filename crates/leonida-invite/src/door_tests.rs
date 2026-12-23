@@ -1311,3 +1311,47 @@ fn hostile_packets_change_nothing() {
     }
     assert_eq!(net.door(HOST).members().count(), 0);
 }
+
+/// A packet with somebody else's address on it must not have more sent there than it is long.
+#[test]
+fn who_is_not_in_gets_no_more_bytes_than_they_sent() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.calls(EVE, wrong());
+    net.run(2_000);
+    let caught: Vec<Vec<u8>> = net.said.iter().map(|s| s.3.clone()).collect();
+    net.pcs.truncate(1);
+    net.door(HOST).gone(ANA);
+    let mut seed = 0x0DDB_1A5E_5BAD_5EEDu64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut answered = 0;
+    for n in 0..40_000u64 {
+        let mut bytes = caught[random() as usize % caught.len()].clone();
+        for _ in 0..random() % 3 {
+            // The first bytes say what it is.
+            let at = random() as usize % bytes.len().min(if n % 2 == 0 { 18 } else { 400 });
+            bytes[at] = random() as u8;
+        }
+        if n % 4 == 0 {
+            bytes.truncate(random() as usize % (bytes.len() + 1));
+        }
+        let from = SocketAddr::from((Ipv4Addr::from(random() as u32), 4_000));
+        let now = net.now_ms + 60_000 + 20 * n;
+        let door = net.door(HOST);
+        door.step(now);
+        assert!(
+            door.take_out().is_empty(),
+            "nobody is spoken to who does not speak"
+        );
+        door.hear(Way::Straight(from), false, &bytes, now);
+        let said: usize = door.take_out().iter().map(|(_, b)| b.len()).sum();
+        assert!(said <= bytes.len(), "{said} for {}", bytes.len());
+        answered += usize::from(said > 0);
+    }
+    assert!(answered > 2_000, "only {answered} were answered at all");
+}

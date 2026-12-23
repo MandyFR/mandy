@@ -452,10 +452,10 @@ fn go(pals: &mut [&mut Pal], ms: u64) -> Vec<CoopTickActions> {
     all
 }
 
-/// Until `done`, ten seconds at most.
+/// Until `done`, half a minute at most: on a PC that builds at the same time a wrong secret takes its host seconds.
 fn until(pals: &mut [&mut Pal], mut done: impl FnMut(&[&mut Pal]) -> bool) -> bool {
     let from = Instant::now();
-    while from.elapsed() < Duration::from_secs(10) {
+    while from.elapsed() < Duration::from_secs(30) {
         go(pals, 20);
         if done(pals) {
             return true;
@@ -1385,7 +1385,15 @@ fn a_friends_new_port_is_seen_in_a_crowd() {
             assert!(!door_lets_in(&rt, from, &mut buf, &mut n, &mut seen));
             seen
         };
-        let sealed = door.seals(rt.local_peer_id, b"MYCP\x03\x02 here").unwrap();
+        // (As long as a player's place.)
+        let state = [b"MYCP\x03\x02".as_slice(), &[0; 154]].concat();
+        let sealed = door.seals(rt.local_peer_id, &state).unwrap();
+        let short = door.seals(rt.local_peer_id, b"MYCP\x03\x02 here").unwrap();
+        let from = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 4_000));
+        assert!(
+            look(from, &short).is_empty(),
+            "less than the question would be"
+        );
         let mut torn = sealed.clone();
         torn[20] ^= 1;
         let mut asked = 0;
@@ -1472,4 +1480,177 @@ fn an_invitation_leads_to_its_room_and_to_no_server_with_the_same_code() {
     let with = find_cached_dedicated_addr_by_code("K7M-9P2");
     *held(&PUBLIC_ROOMS_CACHE) = before;
     assert!(without.is_some() && with.is_none());
+}
+
+/// A friend's PC that sends anything at all: words with bytes changed, cut short, of every kind, in others' names, sealed
+/// as they should be. Nobody is moved but them, nothing is where no place is, and the session goes on.
+#[test]
+fn direct_a_friend_who_sends_anything_breaks_nothing() {
+    use menyoo_mp_proto::{looks::LooksPacket, sure::Sure, time::TimePacket};
+    let (_shut, host, secret) = Shut::direct();
+    let mut friend = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut other = Pal::comes(OTHER, host, Some(secret));
+    let mut all = [&mut friend, &mut other];
+    assert!(until(&mut all, |p| p[0].hears_us()
+        && p[1].hears_us()
+        && there().len() == 2));
+    set_friendly_fire(true);
+    let us = COOP_RUNTIME.lock().unwrap().local_peer_id;
+    let mut seed = 0x5EED_0F_A11_0F_7E57u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let hit = |who: u32, damage: f32| CoopEvent {
+        peer_id: FRIEND,
+        kind: CoopEventKind::DamageHit {
+            target_peer_id: who,
+            damage,
+            weapon_hash: 1,
+            bone_tag: 0,
+            lethal: true,
+        },
+    };
+    let far = CoopPacket {
+        peer_id: FRIEND,
+        pos: [99_999.0, -99_999.0, 99_999.0],
+        vel: [999.0, -999.0, 999.0],
+        ..CoopPacket::default()
+    };
+    let cars = vec![
+        WorldSyncEntity {
+            net_id: 5,
+            is_veh: true,
+            model_hash: 7,
+            pos: SPOT,
+            ..Default::default()
+        };
+        30
+    ];
+    let mut words: Vec<Vec<u8>> = vec![
+        far.encode().to_vec(),
+        hit(us, 9_999.0).encode(),
+        hit(OTHER, f32::MAX).encode(),
+        ChatPacket {
+            sender_peer_id: FRIEND,
+            name: "Pal".into(),
+            text: "hello".into(),
+            platform: PlatformTag::PcWindows,
+            flags: 0,
+            seq: 1,
+        }
+        .encode(),
+        LooksPacket {
+            peer_id: FRIEND,
+            away: 7,
+            seq: 3,
+            lamps: 3,
+        }
+        .encode(),
+        TimePacket {
+            peer_id: FRIEND,
+            to: us,
+            asked_ms: u32::MAX,
+            answer: Some((u32::MAX, 1)),
+        }
+        .encode(),
+        TimePacket {
+            peer_id: FRIEND,
+            to: OTHER,
+            asked_ms: 1,
+            answer: None,
+        }
+        .encode(),
+        menyoo_mp_proto::streets::encode(FRIEND, &cars, &[], u32::MAX).remove(0),
+        menyoo_mp_proto::streets::encode(us, &cars, &[], 1).remove(0),
+    ];
+    // And each of them as one that must arrive, to us and to the other.
+    for word in words.clone() {
+        for to in [us, OTHER] {
+            words.extend(Sure::default().say((FRIEND, to), &word, 77, 5_000));
+        }
+    }
+    let (mut hits, mut said) = (0, 0);
+    for round in 0..160 {
+        for _ in 0..40 {
+            let mut word = words[random() as usize % words.len()].clone();
+            for _ in 0..random() % 4 {
+                let at = random() as usize % word.len();
+                word[at] = match random() % 3 {
+                    0 => 0xFF,
+                    1 => 0x7F,
+                    _ => random() as u8,
+                };
+            }
+            if random() % 8 == 0 {
+                word.truncate(random() as usize % (word.len() + 1));
+            }
+            friend.send(Way::Straight(host), &word);
+            said += 1;
+        }
+        for did in go(&mut [&mut friend, &mut other], 6) {
+            for e in &did.events {
+                assert_eq!(e.peer_id, FRIEND, "in nobody else's name");
+                if let CoopEventKind::DamageHit { damage, .. } = e.kind {
+                    assert!((0.0..=10_000.0).contains(&damage), "{damage}");
+                    hits += 1;
+                }
+            }
+            assert!(
+                did.world_sync_entities.is_none(),
+                "the streets are the host's"
+            );
+            for p in &did.peers {
+                let all = [p.interp_pos, p.interp_veh_pos, p.vel];
+                assert!(
+                    all.iter().flatten().all(|v| v.is_finite()),
+                    "{all:?} in round {round}"
+                );
+                assert!(p.peer_id == FRIEND || p.peer_id == OTHER);
+            }
+        }
+    }
+    set_friendly_fire(false);
+    assert!(said > 6_000 && hits > 0, "{hits} hits of {said} words");
+    let rt = COOP_RUNTIME.lock().unwrap();
+    let theirs = rt
+        .peers
+        .iter()
+        .find(|p| p.peer_id == OTHER)
+        .map(|p| p.last_pos[0]);
+    assert_eq!(theirs, Some(SPOT[0] + 3.0), "nobody moved the other");
+    drop(rt);
+    other.heard.clear();
+    assert!(
+        until(&mut [&mut other], |p| p[0].hears_us()),
+        "the session goes on"
+    );
+}
+
+#[test]
+fn direct_only_players_of_the_session_are_in_a_race() {
+    let (_shut, host, secret) = Shut::direct();
+    let mut friend = Pal::comes(FRIEND, host, Some(secret));
+    assert!(until(&mut [&mut friend], |p| p[0].hears_us() && there() == [FRIEND]));
+    let at = |peer_id: u32, finished: bool| RacePeerProgress {
+        peer_id,
+        name: String::new(),
+        finished,
+        elapsed_ms: 5,
+        dist_to_finish_m: 70.0,
+    };
+    let mut rt = COOP_RUNTIME.lock().unwrap();
+    rt.race.peer_progress.clear();
+    rt.race_first_finish_ms = 0;
+    for id in 1..5_000 {
+        note_race_progress(&mut rt, at(EVE + 100 + id, true), 9);
+    }
+    assert!(rt.race.peer_progress.is_empty() && rt.race_first_finish_ms == 0);
+    note_race_progress(&mut rt, at(FRIEND, false), 10);
+    note_race_progress(&mut rt, at(FRIEND, true), 11);
+    let all = std::mem::take(&mut rt.race.peer_progress);
+    assert!(all.len() == 1 && all[0].finished && all[0].name == "Pal");
+    assert_eq!(std::mem::take(&mut rt.race_first_finish_ms), 11);
 }

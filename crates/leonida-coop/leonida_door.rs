@@ -286,7 +286,9 @@ fn door_lets_in(
     }
     // Asked for the invitation: whoever knocks at a host's port, and the others only from where
     // the player they speak for may be.
-    if rt.direct_banned_ips.contains(&src.ip()) {
+    // (Not for less than the question is long: whoever forged that address would have more sent there than they send.
+    // A player who is there says where they are thirty times a second, which is longer.)
+    if rt.direct_banned_ips.contains(&src.ip()) || bytes.len() < leonida_invite::ASKING {
         return false;
     }
     // (All that a guest of a direct session hears comes from its host.)

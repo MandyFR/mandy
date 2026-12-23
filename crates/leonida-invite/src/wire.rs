@@ -27,6 +27,9 @@ pub(crate) const ECHO: usize = 8;
 /// What an `Ask` gives back of the `Open` it answers (zeros when it answers none). An `Ask` is as
 /// long as an `Open`.
 pub(crate) const BACK: usize = SHARE - SALT;
+/// How long an `Ask` is. Who sent less than that from an address nobody knows is not asked who they are: the address may
+/// be somebody else's, and they would get more than was sent.
+pub const ASKING: usize = HEAD + COOKIE + SHARE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Say {
@@ -287,6 +290,15 @@ mod tests {
                 epoch: [17; EPOCH],
             }),
         ]
+    }
+
+    #[test]
+    fn a_question_is_as_long_as_is_said() {
+        for p in all() {
+            if matches!(p.say, Say::Ask { .. } | Say::Open { .. }) {
+                assert_eq!(p.encode().len(), ASKING);
+            }
+        }
     }
 
     #[test]
