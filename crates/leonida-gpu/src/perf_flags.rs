@@ -1323,6 +1323,21 @@ pub(crate) fn sends_with_lists() -> bool {
         && env_default_on(&ON, "LEONIDA_SENDS_WITH_LISTS", "the layer's texture uploads go to the queue in one call with the title's lists")
 }
 
+/// Whether the bytes of a large buffer object are staged by a thread beside the
+/// one that closed its write lock (`crate::shadow`, `crate::buswrite::STAGED`;
+/// off by default). Not in diagnostics builds, whose check hashes the bytes at
+/// the close.
+#[inline]
+pub(crate) fn closes_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_CLOSES_BESIDE");
+            tracing::info!(on, "perf: a large buffer's bytes are staged beside the thread that closed its lock (LEONIDA_CLOSES_BESIDE)");
+            on
+        })
+}
+
 /// Whether a closed write lock on a buffer object sends up the pages written
 /// since the last one only (`crate::shadow::object_written`; on by default, `0`
 /// turns it off), not the whole object. Not in diagnostics builds, whose check

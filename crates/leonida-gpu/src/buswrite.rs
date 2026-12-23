@@ -913,6 +913,12 @@ impl Writer {
 /// most.
 pub(crate) static HOST_COPIES: Writer = Writer::new(64 << 20);
 
+/// The writer of the large closes staged beside the title's thread
+/// (`LEONIDA_CLOSES_BESIDE`, `crate::shadow`): its jobs write upload memory,
+/// which the submission that takes their copies waits for as it takes them
+/// (`crate::shadow::owned_sends`).
+pub(crate) static STAGED: Writer = Writer::new(64 << 20);
+
 /// Before a host submission's lists go (`Host::submit`, after the fed
 /// heap's writes in flight are met): every job pushed to [`HOST_COPIES`]
 /// before now is on the bus ([`Writer::before_lists`]), or, where it waits
