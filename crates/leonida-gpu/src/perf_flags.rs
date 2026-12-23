@@ -1948,7 +1948,11 @@ mod tests {
     fn the_bus_writers_start_up_line_says_on_or_off_set_or_default_why_and_the_card() {
         use super::{WriterAway, writer_away};
         let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // While a single subscriber lives, tracing caches a line's interest from the default of the thread that reaches
+        // it first: a test without one would turn the line off for this one. With two it asks them all.
+        let _second = tracing::Dispatch::new(Fields(Default::default()));
         tracing::subscriber::with_default(Fields(logged.clone()), || {
+            std::thread::spawn(|| writer_decided(&OnceLock::new(), || None, || None)).join().unwrap();
             let cases: [(Option<&str>, Option<CardMemory>); 6] =
                 [(None, discrete(24576)), (None, discrete(8192)), (None, uma(16384)), (None, None), (Some("0"), discrete(24576)), (Some("1"), discrete(8192))];
             for (raw, card) in cases {
