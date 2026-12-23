@@ -3205,7 +3205,8 @@ pub(crate) fn submission() {
 // unset, never where it is set to `0`): past the same pressure, a pass runs
 // only while the pools' heaps hold at least [`GUARD_FREE_BYTES`] of free
 // space (192 MB, whatever the heaps' size), and, while the card's use alone is not past its
-// target, a quarter of their bytes free ([`guard_lets`]); a pass then moves
+// target, a quarter of their bytes free, an eighth on a small card
+// ([`guard_lets_from`], `LEONIDA_TEX_COMPACT_FREE_PART`); a pass then moves
 // at most [`COMPACT_BYTES`] (a texture that would take it past is passed
 // over, its piece's real size checked again once placed),
 // [`GUARDED_TEXTURES`], and ends after [`GUARDED_REFUSED`] refusals. Without
@@ -3236,11 +3237,20 @@ const GUARDED_REFUSED: u32 = 4;
 /// `crate::cardmem::heap_defaults`) makes the heaps; counted in heaps, 32 MB
 /// ones would let a pass run with half the room, nearer the unguarded
 /// compaction that cost an RTX 4060 its fps.
+#[cfg(test)]
 const GUARD_FREE_BYTES: u64 = GUARD_FREE_HEAPS * GUARD_HEAP;
 /// The heaps of [`GUARD_FREE_BYTES`], and their size. Where
 /// `LEONIDA_TEXHEAP_COMPACT_SLACK` says another number of heaps, the guard
 /// waits for that many instead ([`guard_free_bytes`]).
 const GUARD_FREE_HEAPS: u64 = 3;
+/// On a small card ([`crate::cardmem::small_host_card`]), whose target an eighth of
+/// the textures' heaps left empty is a good part of the room under: two heaps, and one
+/// part in eight. In a drive on an 8 GB card at 1440p the heaps stood at 190 to 300 MB
+/// empty of 1,000, held there by the quarter. In the model of `holes`, 27 to 72 MB
+/// less for 7 to 14 MB more moved a second, and no texture read again more.
+const GUARD_FREE_HEAPS_SMALL: u64 = 2;
+const GUARD_PART: u64 = 4;
+const GUARD_PART_SMALL: u64 = 8;
 const GUARD_HEAP: u64 = 64 << 20;
 /// The most heaps `LEONIDA_TEXHEAP_COMPACT_SLACK` takes (1 GB free).
 const GUARD_FREE_HEAPS_MOST: u64 = 16;
@@ -3387,26 +3397,51 @@ pub(crate) fn compaction_on() -> bool {
 /// The guard of the guarded compaction: whether the pools' heaps, of
 /// `pooled` bytes with `taken` of them in pieces, hold free space enough
 /// for a pass to be worth it. At least `least` ([`guard_free_bytes`]:
-/// [`GUARD_FREE_BYTES`] unless set), whatever the heaps' size, and a
-/// quarter of the heaps' bytes, the quarter not waited for while the card's
-/// use is past its target (`card_over`): the streaming thins the textures
-/// then.
+/// [`GUARD_FREE_BYTES`] unless set), whatever the heaps' size, and one
+/// part in `part` of the heaps' bytes ([`guard_part`]: a quarter, an eighth on
+/// a small card), that not waited for while the card's use is past its target
+/// (`card_over`): the streaming thins the textures then.
 /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
 /// `compaction_wanted`.
-fn guard_lets_from(pooled: u64, taken: u64, card_over: bool, least: u64) -> bool {
+fn guard_lets_from(pooled: u64, taken: u64, card_over: bool, least: u64, part: u64) -> bool {
     let free = pooled.saturating_sub(taken);
-    free >= least && (card_over || free.saturating_mul(4) >= pooled)
+    free >= least && (card_over || free.saturating_mul(part) >= pooled)
 }
 
-/// [`guard_lets_from`] at the default free space, [`GUARD_FREE_BYTES`].
+/// [`guard_lets_from`] at the defaults of a card that is not small.
 #[cfg(test)]
 fn guard_lets(pooled: u64, taken: u64, card_over: bool) -> bool {
-    guard_lets_from(pooled, taken, card_over, GUARD_FREE_BYTES)
+    guard_lets_from(pooled, taken, card_over, GUARD_FREE_BYTES, GUARD_PART)
+}
+
+/// The part of the heaps' bytes the guard waits for: one in this many
+/// (`LEONIDA_TEX_COMPACT_FREE_PART`), else [`GUARD_PART_SMALL`] on a small card and
+/// [`GUARD_PART`] on others. Read once.
+fn guard_part() -> u64 {
+    static PART: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PART.get_or_init(|| {
+        let asked = parse_part(std::env::var("LEONIDA_TEX_COMPACT_FREE_PART").ok().as_deref());
+        let small = crate::cardmem::small_host_card();
+        let part = asked.unwrap_or(if small { GUARD_PART_SMALL } else { GUARD_PART });
+        tracing::info!(
+            part,
+            asked = asked.is_some(),
+            small,
+            "streamed textures: the guarded compaction runs with one part in this many of their heaps empty \
+             (LEONIDA_TEX_COMPACT_FREE_PART)"
+        );
+        part
+    })
+}
+
+/// `LEONIDA_TEX_COMPACT_FREE_PART`: a whole number from 2 to 32; `None` for anything else.
+fn parse_part(value: Option<&str>) -> Option<u64> {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (2..=32).contains(n))
 }
 
 /// The free space under which the guard lets no pass run: the heaps of
 /// 64 MB that `LEONIDA_TEXHEAP_COMPACT_SLACK` says ([`parse_slack`]), else
-/// [`GUARD_FREE_BYTES`] as before. Read once; an INFO line says a number
+/// [`GUARD_FREE_HEAPS_SMALL`] on a small card and [`GUARD_FREE_BYTES`] on others. Read once; an INFO line says a number
 /// other than the default, a WARN line a value it does not take (the
 /// default is kept).
 fn guard_free_bytes() -> u64 {
@@ -3415,23 +3450,24 @@ fn guard_free_bytes() -> u64 {
         let raw = std::env::var_os("LEONIDA_TEXHEAP_COMPACT_SLACK");
         let said = raw.as_deref().map(|v| v.to_string_lossy());
         let heaps = parse_slack(said.as_deref());
+        let default_heaps = if crate::cardmem::small_host_card() { GUARD_FREE_HEAPS_SMALL } else { GUARD_FREE_HEAPS };
         match heaps {
-            Some(n) if n != GUARD_FREE_HEAPS => tracing::info!(
+            Some(n) if n != default_heaps => tracing::info!(
                 heaps = n,
                 mb = n * (GUARD_HEAP >> 20),
-                default_heaps = GUARD_FREE_HEAPS,
+                default_heaps,
                 "streamed textures: the guarded compaction waits for this many free heaps of 64 MB \
                  (LEONIDA_TEXHEAP_COMPACT_SLACK)"
             ),
             None if said.as_deref().is_some_and(|v| !v.trim().is_empty()) => tracing::warn!(
                 value = %said.as_deref().unwrap_or_default(),
-                default_heaps = GUARD_FREE_HEAPS,
+                default_heaps,
                 "LEONIDA_TEXHEAP_COMPACT_SLACK takes a whole number of heaps from 1 to {GUARD_FREE_HEAPS_MOST}; \
                  the default is kept"
             ),
             _ => {}
         }
-        heaps.unwrap_or(GUARD_FREE_HEAPS) * GUARD_HEAP
+        heaps.unwrap_or(default_heaps) * GUARD_HEAP
     })
 }
 
@@ -3570,7 +3606,7 @@ fn compaction_places(mode: Compact) -> bool {
     let guarded = guarded();
     if guarded {
         let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
-        if !guard_lets_from(pooled, taken, card_over(figures), guard_free_bytes()) {
+        if !guard_lets_from(pooled, taken, card_over(figures), guard_free_bytes(), guard_part()) {
             COMPACTED[6].fetch_add(1, Relaxed);
             return false;
         }
@@ -4277,9 +4313,9 @@ mod refused_tests {
 #[cfg(test)]
 mod compact_tests {
     use super::{
-        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARD_FREE_HEAPS_MOST, GUARD_HEAP, GUARDED_DEFAULT, GUARDED_REFUSED,
+        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARD_FREE_HEAPS_MOST, GUARD_FREE_HEAPS_SMALL, GUARD_HEAP, GUARD_PART_SMALL, GUARDED_DEFAULT, GUARDED_REFUSED,
         GUARDED_TEXTURES, Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets, guard_lets_from,
-        member_still, parse_compact, parse_guarded, parse_slack, publish_each, read_listing, ready_expired, run_moves,
+        member_still, parse_compact, parse_guarded, parse_part, parse_slack, publish_each, read_listing, ready_expired, run_moves,
         single_plane_subresources, slot_window, take_window, window_step, window_text, with_guard,
     };
     use windows::Win32::Graphics::Direct3D12::*;
@@ -4611,15 +4647,20 @@ mod compact_tests {
         let b = GUARD_HEAP;
         let two = 2 * GUARD_HEAP;
         for over in [false, true] {
-            assert!(guard_lets_from(8 * b, 6 * b, over, two), "2 heaps free of 8, a quarter");
-            assert!(!guard_lets_from(8 * b, 6 * b + 1, over, two), "a byte short of 2");
+            assert!(guard_lets_from(8 * b, 6 * b, over, two, 4), "2 heaps free of 8, a quarter");
+            assert!(!guard_lets_from(8 * b, 6 * b + 1, over, two, 4), "a byte short of 2");
             assert!(!guard_lets(8 * b, 6 * b, over), "the default waits for 3");
         }
-        assert!(!guard_lets_from(21 * b, 19 * b, false, two), "2 of 21: the quarter still asked");
-        assert!(guard_lets_from(21 * b, 19 * b, true, two), "2 of 21 with the card over");
+        assert!(!guard_lets_from(21 * b, 19 * b, false, two, 4), "2 of 21: the quarter still asked");
+        assert!(guard_lets_from(21 * b, 19 * b, true, two, 4), "2 of 21 with the card over");
+        // A small card's defaults: two heaps, an eighth.
+        let small = |pooled: u64, taken: u64| guard_lets_from(pooled, taken, false, GUARD_FREE_HEAPS_SMALL * b, GUARD_PART_SMALL);
+        assert!(small(16 * b, 14 * b) && !small(17 * b, 15 * b) && small(8 * b, 6 * b) && !small(8 * b, 6 * b + 1));
+        let parts = [None, Some("8"), Some(" 4 "), Some("1"), Some("33"), Some("x")].map(parse_part);
+        assert_eq!(parts, [None, Some(8), Some(4), None, None, None]);
         // The default is the same rule as before.
         for (pooled, taken, over) in [(21 * b, 18 * b, true), (21 * b, 18 * b, false), (20 * b, 15 * b, false), (0, 0, true)] {
-            assert_eq!(guard_lets_from(pooled, taken, over, GUARD_FREE_BYTES), guard_lets(pooled, taken, over));
+            assert_eq!(guard_lets_from(pooled, taken, over, GUARD_FREE_BYTES, 4), guard_lets(pooled, taken, over));
         }
     }
 

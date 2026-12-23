@@ -12,7 +12,8 @@
 //! runs, not counting them reads 9 % more textures again and the use past the
 //! target stays what it was; so it does in heaps thinned past the reserve, with
 //! the holes counted up to it. What does give room is fewer holes: the compaction
-//! from fewer free heaps (`LEONIDA_TEXHEAP_COMPACT_SLACK`).
+//! from fewer free heaps (`LEONIDA_TEXHEAP_COMPACT_SLACK`,
+//! `LEONIDA_TEX_COMPACT_FREE_PART`).
 
 /// The bytes still to drop, with `used` on the card, `reserve` kept for the next
 /// textures, `holes` inside the heaps and `going` dropped already that the system
@@ -132,14 +133,21 @@ mod tests {
         /// The mean of the card's use over the frames past the target.
         use_past: u64,
         past: u32,
+        /// The mean of the holes over all frames, and what the compaction moved.
+        mean_holes: u64,
+        moved: u64,
     }
+
+    /// When the compaction runs a pass (`super::super::guard_lets_from`): the least
+    /// MB of holes, and one part in how many of the heaps, not asked past the target.
+    type Guard = (u64, u64);
 
     /// A drive in heaps of `heap_mb`: 600 frames in which the title lets textures
     /// go and asks for others, two in five of them ones it let go lately, while the
     /// other pools' use goes from the first of `others` (MB) to the second and
     /// back. The title shows the first of `shows` MB, then the second. The budget
     /// is our 8 GB card's.
-    fn drive(rule: Rule, heap_mb: usize, shows: [u64; 2], others: [u64; 2], compacts: Option<u64>) -> Told {
+    fn drive(rule: Rule, heap_mb: usize, shows: [u64; 2], others: [u64; 2], compacts: Option<Guard>) -> Told {
         let (target, reserve) = (6_175 * MB, 411 * MB);
         let (frames, each) = (600u32, 24);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -221,7 +229,10 @@ mod tests {
                 shown.push(Texture { name, pages, at: heaps.place(pages) });
             }
             told.most_holes = told.most_holes.max(heaps.holes());
-            if compacts.is_some_and(|mb| heaps.holes() >= mb * MB) && others + heaps.bytes() + reserve > target {
+            told.mean_holes += heaps.holes();
+            let past = others + heaps.bytes() > target;
+            let lets = |(mb, part): Guard| heaps.holes() >= mb * MB && (past || heaps.holes() * part >= heaps.bytes());
+            if compacts.is_some_and(lets) && others + heaps.bytes() + reserve > target {
                 let mut by_fill: Vec<usize> = (0..heaps.maps.len()).filter(|&i| heaps.maps[i].is_some()).collect();
                 by_fill.sort_by_key(|&i| heaps.taken_of(i));
                 let from = by_fill[0];
@@ -229,6 +240,7 @@ mod tests {
                     for t in shown.iter_mut().filter(|t| t.at.0 == from) {
                         if let Some(to) = heaps.take(t.pages, by_fill[1..].iter().rev().copied()) {
                             heaps.give(std::mem::replace(&mut t.at, to), t.pages);
+                            told.moved += t.pages as u64 * PAGE;
                         }
                     }
                 }
@@ -241,6 +253,7 @@ mod tests {
             }
         }
         told.use_past /= u64::from(told.past.max(1));
+        told.mean_holes /= u64::from(frames);
         assert_eq!(on_show.len(), shown.len(), "a texture is shown once");
         told
     }
@@ -250,7 +263,7 @@ mod tests {
     #[test]
     fn at_our_sizes_leaving_the_holes_out_only_reads_textures_again() {
         let [whole, to_reserve, not] = [Rule::Whole, Rule::ToReserve, Rule::NotAtAll]
-            .map(|rule| drive(rule, 32, [1_128, 1_128], [4_300, 5_900], Some(192)));
+            .map(|rule| drive(rule, 32, [1_128, 1_128], [4_300, 5_900], Some((192, 1_000))));
         println!("whole {whole:?}\nto the reserve {to_reserve:?}\nnot at all {not:?}");
         assert!(whole.past > 100 && whole.most_holes < 411 * MB, "{whole:?}");
         assert_eq!(whole, to_reserve);
@@ -273,9 +286,26 @@ mod tests {
     #[test]
     fn compacting_from_fewer_holes_gives_heaps_back_and_reads_nothing_more() {
         let [three, two, one] =
-            [192, 128, 64].map(|mb| drive(Rule::Whole, 32, [1_128, 1_128], [4_300, 5_900], Some(mb)));
+            [192, 128, 64].map(|mb| drive(Rule::Whole, 32, [1_128, 1_128], [4_300, 5_900], Some((mb, 1_000))));
         println!("192 {three:?}\n128 {two:?}\n64 {one:?}");
         assert!(two.use_past + 24 * MB < three.use_past && one.use_past + 40 * MB < three.use_past);
         assert_eq!([two.read_again, one.read_again], [three.read_again; 2]);
+    }
+
+    /// A small card's guard, two heaps of 64 MB and an eighth, against three and a
+    /// quarter, over 20 s of a drive: the card under its target but not by the
+    /// reserve, where the quarter lets no pass run, and on both sides of it.
+    #[test]
+    fn an_eighth_holds_less_than_a_quarter_for_some_mb_moved_a_second() {
+        for shows in [[1_128, 1_128], [1_128, 770], [770, 770]] {
+            for others in [[4_700, 4_900], [4_300, 5_900]] {
+                let [quarter, eighth] =
+                    [(192, 4), (128, 8)].map(|guard| drive(Rule::Whole, 32, shows, others, Some(guard)));
+                let [less, moved] = [(quarter.mean_holes - eighth.mean_holes) / MB, (eighth.moved - quarter.moved) / MB];
+                println!("shown {shows:?}, others {others:?}: holes {} MB less, {moved} MB more moved", less);
+                assert!((25..=80).contains(&less) && moved < 300, "{quarter:?} {eighth:?}");
+                assert_eq!(quarter.read_again, eighth.read_again);
+            }
+        }
     }
 }
