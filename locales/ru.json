@@ -846,6 +846,7 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
+    "status.upscaler_no_room": "Для этого размера не хватает свободной видеопамяти: он применится при следующем запуске.",
     "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
     "status.xefg_active": "Генерация кадров Intel XeSS {0}: {1}x (выбрана при запуске).",
     "status.xefg_capped": "Запрошено {0}x; эта карта получает {1}x (3x и 4x требуют GPU Intel Arc).",

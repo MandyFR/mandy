@@ -844,6 +844,7 @@
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
         "status.upscaler_missing": "{0} non presente: {1}.",
+        "status.upscaler_no_room": "Memoria grafica libera insufficiente per questa dimensione: sarà applicata al prossimo avvio.",
         "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
         "status.xefg_active": "Generazione di frame Intel XeSS {0}: {1}x (scelta all'avvio).",
         "status.xefg_capped": "Chiesto {0}x; questa scheda ottiene {1}x (3x e 4x richiedono una GPU Intel Arc).",

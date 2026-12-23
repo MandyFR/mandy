@@ -847,6 +847,7 @@
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Spiels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
+        "status.upscaler_no_room": "Zu wenig freier Grafikspeicher für diese Größe: Sie wird beim nächsten Start übernommen.",
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Spiels.",
         "status.xefg_active": "Intel XeSS {0} Frame Generation: {1}x (beim Start gewählt).",
         "status.xefg_capped": "{0}x gewünscht; diese Karte bekommt {1}x (3x und 4x brauchen eine Intel-Arc-GPU).",

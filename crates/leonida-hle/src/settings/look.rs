@@ -864,12 +864,21 @@ fn about(s: &State, item: Item) -> String {
 /// row that has no value.
 fn at_next_start(s: &State, item: Item) -> Option<bool> {
     Some(match item {
-        Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)),
+        Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || waits_for_room(s.opts[o].def.target),
         Item::Start(i) => !start_is_live(super::extra::STARTS[i].key),
         Item::Console | Item::Heap | Item::KeyboardDriving => true,
         Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
     })
+}
+
+/// Whether the card has no room for what this row asks of the upscaler: it is
+/// taken at the next start.
+fn waits_for_room(target: Target) -> bool {
+    match leonida_gpu::dlss::waits_for_room() {
+        Some(upscaler) => target == if upscaler { Target::Upscaler } else { Target::UpscalerScale },
+        None => false,
+    }
 }
 
 /// Whether the row's value is not the one this run has: it waits for the next
@@ -878,7 +887,9 @@ fn waits(s: &State, item: Item) -> bool {
     match item {
         Item::Opt(o) => {
             let opt = &s.opts[o];
-            opt.env.is_none() && opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_))
+            opt.env.is_none()
+                && (opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_))
+                    || waits_for_room(opt.def.target))
         }
         Item::Start(i) => s.menu.look.started_with.get(&i).is_some_and(|&was| was != super::extra::current(s, i)),
         Item::Console => {
@@ -943,6 +954,9 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             }
             if s.manager.is_none() && opt.def.target.in_block() && !cfg!(test) {
                 say(t("menu.status.no_hooks").to_owned(), Tone::Warn);
+            }
+            if opt.def.target == Target::UpscalerScale && waits_for_room(opt.def.target) {
+                say(t("status.upscaler_no_room").to_owned(), Tone::Warn);
             }
             if says_how_it_runs(opt.def.target) {
                 say(super::ours_status(opt.def.target), Tone::Info);

@@ -317,6 +317,17 @@ fn no_room(asked: u64) -> bool {
     NO_ROOM.load(Relaxed) == asked
 }
 
+/// What waits for the next start for want of room on the card, for the settings
+/// menu: `Some(true)` the upscaler picked, `Some(false)` its mode alone.
+pub fn waits_for_room() -> Option<bool> {
+    waits_in(asked_for(), TAKEN.load(Relaxed), no_room)
+}
+
+/// [`waits_for_room`] for the choice `asked` where the title was answered with `taken`.
+fn waits_in(asked: u64, taken: u64, no_room: impl FnOnce(u64) -> bool) -> Option<bool> {
+    (taken != NOT_TAKEN && asked != taken && no_room(asked)).then(|| upscaler_of(asked) != upscaler_of(taken))
+}
+
 /// Whether the title's frame reset is to be asked for at `now`, for the choice
 /// `asked` where the title was answered with `taken`: once the choice stands for
 /// [`STANDS`], and never while the card has no room for it (`fits`, asked once).
@@ -387,7 +398,11 @@ pub fn status() -> String {
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
-            let key = if live() && !no_room(asked_for()) { "status.waits_frame_reset" } else { "status.taken_next_start" };
+            let key = match waits_for_room() {
+                Some(_) => "status.upscaler_no_room",
+                None if live() => "status.waits_frame_reset",
+                None => "status.taken_next_start",
+            };
             said.push(leonida_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
@@ -3400,6 +3415,19 @@ mod reset_later_tests {
         assert_eq!([mb(DLSS, size(2560, 1440), 0), mb(FSR, size(3840, 2160), 0)], [400, 901]);
         assert_eq!(mb(DLSS, size(2560, 1440), 700 << 20), 700);
         assert_eq!([mb(OWN, size(2560, 1440), 0), feature_needs(of(DLSS), of(DLSS), size(2560, 1440), 1)], [0, 0]);
+    }
+
+    /// The menu says which row waits for room: the upscaler's when it changes, else its mode's; and nothing of a
+    /// choice taken, of one the card has room for, or before the title's first question.
+    #[test]
+    fn the_row_that_waits_for_room_is_the_one_that_changed() {
+        let of = |upscaler: u32, scale: f32| u64::from(upscaler) << super::UPSCALER_SHIFT | u64::from(scale.to_bits());
+        let (quality, native) = (of(DLSS, 0.667), of(DLSS, 1.0));
+        assert_eq!(waits_in(native, quality, |_| true), Some(false));
+        assert_eq!(waits_in(of(FSR, 1.0), quality, |_| true), Some(true));
+        assert_eq!(waits_in(native, quality, |_| false), None);
+        assert_eq!(waits_in(quality, quality, |_| true), None);
+        assert_eq!(waits_in(native, NOT_TAKEN, |_| true), None);
     }
 
     #[test]

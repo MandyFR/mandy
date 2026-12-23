@@ -843,6 +843,7 @@
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
+        "status.upscaler_no_room": "Za mało wolnej pamięci karty na ten rozmiar: zadziała od następnego uruchomienia.",
         "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
         "status.xefg_active": "Generowanie klatek Intel XeSS {0}: {1}x (wybrane przy starcie).",
         "status.xefg_capped": "Wybrano {0}x; ta karta dostaje {1}x (3x i 4x wymagają karty Intel Arc).",

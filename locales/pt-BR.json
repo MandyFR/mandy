@@ -843,6 +843,7 @@
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
+        "status.upscaler_no_room": "Há pouca memória de vídeo livre para este tamanho: ele será aplicado na próxima inicialização.",
         "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
         "status.xefg_active": "Geração de quadros Intel XeSS {0}: {1}x (escolhida ao iniciar).",
         "status.xefg_capped": "{0}x pedido; esta placa recebe {1}x (3x e 4x exigem uma GPU Intel Arc).",

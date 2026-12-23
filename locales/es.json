@@ -845,6 +845,7 @@
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
+        "status.upscaler_no_room": "No queda memoria gráfica suficiente para este tamaño: se aplicará en el próximo inicio.",
         "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
         "status.xefg_active": "Generación de fotogramas Intel XeSS {0}: {1}x (elegida al iniciar).",
         "status.xefg_capped": "Se pidió {0}x; esta tarjeta obtiene {1}x (3x y 4x requieren una GPU Intel Arc).",

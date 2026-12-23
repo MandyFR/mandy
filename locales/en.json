@@ -844,6 +844,7 @@
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the game's band choice is not Mandy's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
+        "status.upscaler_no_room": "Too little graphics memory is free for this size: it is taken at the next start.",
         "status.waits_frame_reset": "Waits for the game's frame reset.",
         "status.xefg_active": "Intel XeSS {0} frame generation: {1}x (chosen at start).",
         "status.xefg_capped": "{0}x asked; this card gets {1}x (3x and 4x need an Intel Arc GPU).",

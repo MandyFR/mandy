@@ -847,6 +847,7 @@
         "status.taken_next_start": "Pris en compte au prochain démarrage.",
         "status.texture_drop_inactive": "inactif : choix de bande du jeu non remplacé dans cette version",
         "status.upscaler_missing": "{0} indisponible : {1}.",
+        "status.upscaler_no_room": "Il ne reste pas assez de mémoire vidéo pour cette taille : elle sera prise au prochain démarrage.",
         "status.waits_frame_reset": "En attente de réinitialisation d'image du jeu.",
         "status.xefg_active": "Génération d'images Intel XeSS {0} : {1}x (choisie au démarrage).",
         "status.xefg_capped": "{0}x demandé ; cette carte reçoit {1}x (le 3x et le 4x demandent un GPU Intel Arc).",

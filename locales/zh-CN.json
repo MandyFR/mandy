@@ -847,6 +847,7 @@
         "status.taken_next_start": "将在下次启动时生效。",
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
+        "status.upscaler_no_room": "空闲显存不足以使用此尺寸：将在下次启动时生效。",
         "status.waits_frame_reset": "等待游戏帧重置。",
         "status.xefg_active": "Intel XeSS {0} 帧生成：{1}x（启动时选择）。",
         "status.xefg_capped": "请求 {0}x；此显卡获得 {1}x（3x 和 4x 需要 Intel Arc 显卡）。",
