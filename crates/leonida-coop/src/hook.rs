@@ -31700,6 +31700,7 @@ fn despawn_any_entities(
                 if peer_ped > 0x10000
                     && peer_ped != local_ped
                     && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, peer_ped)
+                    && !is_ped_destroying_or_missing_ecs_comp(base, rvas, peer_ped)
                     && read_ped_vehicle_ptr(base, rvas, peer_ped) == Some(ptr)
                 {
                     detach_ped_from_vehicle(base, rvas, peer_ped);

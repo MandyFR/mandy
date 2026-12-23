@@ -87,7 +87,9 @@ fn put_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) {
     for one in all {
         let known = (one, entity_number(rvas, one));
         let mut hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if hidden.contains(&known) || !has_a_body(rvas, one) || is_torn(base, rvas, one) {
+        let going = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, one)
+            && matches!(standing(base, rvas, one, known.1), Standing::Going | Standing::Gone);
+        if hidden.contains(&known) || going || !has_a_body(rvas, one) || is_torn(base, rvas, one) {
             continue;
         }
         hidden.push(known);
