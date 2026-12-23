@@ -6,8 +6,8 @@
 //! what is missing). One the player closed or that was cut short (a crash, the PC off) is taken up again at the next
 //! start, whatever the number of times. One that failed twice for the same list with an error (a driver that cannot
 //! make the pipelines) is not tried a third time: the game starts, and says so. A drive without the room is no such
-//! failure (`crate::room`): the making stops, the player is told how much is missing, in the step's lines and on the game's
-//! screen ([`tell_the_game`]), and the first start with the room goes on.
+//! failure (`crate::room`): it is looked at before anything is made, the player is told how much is missing, in the
+//! step's lines and on the game's screen ([`tell_the_game`]), and the list is made at the first start with the room.
 //!
 //! RTX 4070, empty cache (2026-12-09): about 33 min, then 23.6 frames a second against 12.8 and no pipeline made in
 //! the game.
@@ -144,6 +144,11 @@ pub(crate) trait Steps {
     /// Whether what was made for this fingerprint (`identity`) in `pipelines` is kept: this device's blobs folder
     /// holds blobs, or none is to be kept ([`crate::warm::no_blobs_to_keep`]).
     fn kept(&mut self, pipelines: &Path, identity: &str) -> bool;
+    /// After the identity, with the list `list` to make, or only the `met` pipelines the game met since: whether the
+    /// drives have the room for it. Taken as there by default (the tests' steps).
+    fn room(&mut self, _pipelines: &Path, _list: &Path, _identity: &str, _met: Option<usize>) -> Result<(), NoRoom> {
+        Ok(())
+    }
     /// The shaders of `from` translated, then the pipelines made (`leonida warm`, which puts the shipped list into
     /// the book first: `LEONIDA_PIPELINE_RECIPES`, [`warm_env`]).
     fn make(&mut self, from: PathBuf) -> anyhow::Result<()>;
@@ -207,6 +212,34 @@ impl Steps for Real {
         // (Asked first: no device needed for it.)
         crate::warm::no_blobs_to_keep(pipelines, identity)
             || leonida_gpu::pipeline::precompile::blobs_kept() == Some(true)
+    }
+
+    fn room(&mut self, pipelines: &Path, list: &Path, identity: &str, met: Option<usize>) -> Result<(), NoRoom> {
+        use leonida_gpu::pipeline::precompile;
+        let shaders = leonida_core::Config::load().and_then(|cfg| cfg.cache_subdir("shaders"));
+        let shaders = shaders.unwrap_or_else(|_| pipelines.to_path_buf());
+        let translations = room::SHADERS.saturating_sub(precompile::translations_kept() as u64) * room::SHADER;
+        let book = if pipelines.join("known-shaders.bin").is_file() { 0 } else { room::BOOK };
+        let each = room::pipeline_bytes();
+        if let Some(met) = met {
+            return room::check(&[(pipelines, met as u64 * each)]);
+        }
+        let made = room::compiled_of(crate::warm::to_make(pipelines, list, identity)) * each;
+        let whole = room::check_settled(&[(&shaders, translations), (pipelines, book + made)]);
+        // An earlier version's pipelines may serve again: how many is known once the shaders are translated, and the
+        // precompile looks at the room then.
+        if let Err(may) = &whole
+            && crate::warm::some_by_content(pipelines)
+        {
+            room::check(&[(&shaders, translations), (pipelines, book)]).map_err(|_| may.clone())?;
+            say!(
+                "The pipeline list's precompile may need up to {} GB more on drive {}: it looks once the shaders are translated.",
+                may.gigabytes(),
+                may.drive
+            );
+            return Ok(());
+        }
+        whole
     }
 
     fn make(&mut self, from: PathBuf) -> anyhow::Result<()> {
@@ -324,6 +357,15 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
             return;
         }
         _ => {}
+    }
+    if let Err(no_room) = steps.room(&pipelines, list, &identity, met) {
+        say!(
+            "The pipeline list's precompile could not be set up ({no_room}): the game starts without it and makes some pipelines while playing. Free {} GB on drive {}, then start the game again: they are then made before it.",
+            no_room.gigabytes(),
+            no_room.drive
+        );
+        note_unprepared(&pipelines, Some(&no_room.into()));
+        return;
     }
     note_unprepared(&pipelines, None);
     match (due, met) {
@@ -1385,14 +1427,14 @@ mod tests {
     }
 
     /// A drive without the room is no failure of the PC's: two of them gave the list up for good, room made or not.
-    /// The game is told how much is missing, and the first start with it goes on.
+    /// Nothing is begun without the room, the game is told how much is missing, and the first start with it goes on.
     #[test]
     fn a_full_disk_gives_nothing_up_and_the_list_is_made_once_there_is_room() {
         let root = sides_root("room");
         let said = side(&root, "room", "starts", &[]);
         let _ = std::fs::remove_dir_all(&root);
         let (starts, note) = said.split_once('#').unwrap();
-        assert_eq!(starts, "made Q:3.0,made here,made here,made -");
+        assert_eq!(starts, "Q:5.0,made Q:3.0,made here,made here,made -");
         let begun = "started L-B1-N1;".repeat(4);
         assert_eq!(note, format!("{begun}done L-B1-N1;seen L-B1-N1 0 0"));
     }
@@ -1874,8 +1916,8 @@ mod tests {
             return;
         }
         if mode == "room" {
-            // `ensure` at four starts: the drive full in the middle three times (more than a failure may come), then
-            // with the room. After each, whether the list was begun, what the game
+            // `ensure` at five starts: the drive without the room for the list, then full in the middle three times
+            // (more than a failure may come), then with the room. After each, whether the list was begun, what the game
             // is told, and the note.
             struct Drive(u8, bool);
             impl Steps for Drive {
@@ -1891,6 +1933,9 @@ mod tests {
                 fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
                     true
                 }
+                fn room(&mut self, _: &Path, _: &Path, _: &str, _: Option<usize>) -> Result<(), NoRoom> {
+                    if self.0 == 0 { Err(NoRoom { drive: "Q:".to_owned(), missing: 5 << 30 }) } else { Ok(()) }
+                }
                 fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
                     self.1 = true;
                     crate::warm::note_interrupted(false);
@@ -1905,7 +1950,7 @@ mod tests {
             let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
             let path = note_path(&game).unwrap();
             let mut said = Vec::new();
-            for start in 1..5 {
+            for start in 0..5 {
                 let mut drive = Drive(start, false);
                 ensure_with(&game, &list, &mut drive);
                 let told = match unprepared_noted(path.parent().unwrap()) {

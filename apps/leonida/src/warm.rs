@@ -573,6 +573,11 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    // Each is a file of its own (but those with no name, which have no pipeline here): none is begun on a drive that
+    // cannot take them all.
+    let blob_bytes = crate::room::pipeline_bytes();
+    let files = if names.is_empty() { all.len() } else { all.iter().filter(|&n| names.contains_key(n)).count() };
+    crate::room::check(&[(&dir, files as u64 * blob_bytes)])?;
     let no_room = AtomicBool::new(false);
     if !suspect.is_empty() {
         say!(
@@ -725,7 +730,7 @@ pub fn run(
     let struck = settle_strikes(&bad_file, bad_fp, &keys, &learned_out, &answered, &struck, &made_now);
     // What was made is noted: the next precompile goes on from there.
     if no_room.into_inner() {
-        return Err(crate::room::stopped(&dir, unmade as u64 * crate::room::PIPELINE).into());
+        return Err(crate::room::stopped(&dir, unmade.min(files) as u64 * blob_bytes).into());
     }
     // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
     if interrupted.into_inner() {
@@ -775,6 +780,34 @@ fn planned(
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all
+}
+
+/// How many pipelines a precompile for the translation `fingerprint` would make: those of the shipped list `list` and of
+/// the book in `dir` not marked made for it, nor kept out by `warm-bad.txt`. (As [`run`] plans them, but for those it
+/// then finds made by what is in them, which it knows once their shaders are translated.)
+pub(crate) fn to_make(dir: &Path, list: &Path, fingerprint: &str) -> usize {
+    let learn = known::learn_on();
+    let shipped = std::fs::read(list).ok().and_then(|bytes| known::recipes::read(&bytes).ok()).unwrap_or_default();
+    let mut keys: HashSet<String> = known::keys(dir).into_iter().collect();
+    keys.extend(
+        shipped
+            .iter()
+            .filter(|r| (learn || !r.learned) && r.matches(leonida_hle::pipeline_tags::current()))
+            .map(|r| r.key.iter().map(|b| format!("{b:02x}")).collect()),
+    );
+    let done = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+    let trusted = leonida_gpu::pipeline::precompile::blobs_kept() != Some(false);
+    let done = if trusted { marked(&done, &driver_mark(fingerprint)) } else { HashSet::new() };
+    let bad = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
+    let (bad, _) = strikes(&bad, known::bad_fp_on().then_some(fingerprint));
+    keys.iter().filter(|key| !done.contains(key.as_str()) && !bad.contains(key.as_str())).count()
+}
+
+/// Whether pipelines of another translation were made here for this driver, some of which this one may find made by what
+/// is in them ([`run`]).
+pub(crate) fn some_by_content(dir: &Path) -> bool {
+    let done = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+    !marked(&done, &driver_mark(&known::made_for(dir))).is_empty()
 }
 
 /// Leonida (this base): how a precompile that was not interrupted ends: with an error when pipelines it planned are

@@ -46,6 +46,17 @@ fn cache() -> Option<&'static Cache> {
     CACHE.get_or_init(|| crate::cache_generations::open(root, build)).as_ref()
 }
 
+/// How many translations this translator has in the cache.
+pub(crate) fn kept() -> usize {
+    ROOT.get().map_or(0, |root| entries(&root.join(crate::cache_generations::folder_name(build()))))
+}
+
+/// The files in the folders of `dir`.
+fn entries(dir: &std::path::Path) -> usize {
+    let list = |dir: &std::path::Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    list(dir).filter(|e| e.path().is_dir()).map(|e| list(&e.path()).count()).sum()
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))

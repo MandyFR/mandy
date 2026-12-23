@@ -39,9 +39,9 @@ any of them makes the first start due again:
 
 A first start the player closed, or one cut short (a crash, the PC turned off), is taken up again at the next start.
 One that failed twice for the same list with an error (a driver that cannot make the pipelines) is not tried a third
-time: the game starts, says so, and compiles what is missing while playing. A drive that fills up is no such
-failure: the making stops before it is full, the game says on its screen how much is missing, and the first start with
-the room goes on. A pipeline whose process ends badly is
+time: the game starts, says so, and compiles what is missing while playing. A drive without the room (about 5 GB at a
+first start) is no such failure: nothing is begun, or the making stops before the drive is full, the game says on its
+screen how much is missing, and the first start with the room goes on. A pipeline whose process ends badly is
 listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out for good.
 
 The launcher shows the progress under PLAY (`MANDY_LAUNCHER=1` makes `leonida.exe` write `@progress` lines for it)

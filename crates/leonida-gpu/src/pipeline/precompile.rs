@@ -33,6 +33,26 @@ pub fn blobs_kept() -> Option<bool> {
     blobs_dir().map(|dir| holds_blobs(&dir))
 }
 
+/// Leonida: what one of this device's blobs takes on the disk (after the device), by those of one folder of them; `None`
+/// with fewer than a hundred there.
+pub fn blob_bytes() -> Option<u64> {
+    mean_bytes(&blobs_dir()?)
+}
+
+fn mean_bytes(dir: &Path) -> Option<u64> {
+    /// The disk gives whole clusters.
+    const CLUSTER: u64 = 4096;
+    let folder = std::fs::read_dir(dir).ok()?.flatten().find(|e| e.path().is_dir())?;
+    let sizes = std::fs::read_dir(folder.path()).ok()?.flatten().filter_map(|e| Some(e.metadata().ok()?.len()));
+    let (files, bytes) = sizes.fold((0, 0), |(files, bytes), len| (files + 1, bytes + len.next_multiple_of(CLUSTER)));
+    (files >= 100).then(|| bytes / files)
+}
+
+/// Leonida: how many translations this translator has in the cache (after the device).
+pub fn translations_kept() -> usize {
+    crate::shader_cache::kept()
+}
+
 /// Before the precompile of a new version, begun at `since` (seconds since 1970): this process and its processes date
 /// the blobs they look at, for [`remove_unnamed_blobs`]. Nothing with `LEONIDA_CACHE_CLEANUP=0`.
 pub fn date_blobs_looked_at(since: u64) -> bool {
@@ -122,6 +142,18 @@ mod tests {
         std::fs::create_dir_all(blobs.join("0f")).unwrap();
         std::fs::write(blobs.join("0f").join("0f1e2d3c4b5a69788796a5b4c3d2e1f0.pso"), b"LEONPSO1").unwrap();
         assert!(holds_blobs(&blobs));
+    }
+
+    #[test]
+    fn a_blobs_size_is_that_of_those_there() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(mean_bytes(dir.path()), None);
+        let fan = dir.path().join("0f");
+        std::fs::create_dir_all(&fan).unwrap();
+        (0..99).for_each(|n| std::fs::write(fan.join(format!("{n}.pso")), [0; 5000]).unwrap());
+        assert_eq!(mean_bytes(dir.path()), None, "too few to say");
+        std::fs::write(fan.join("99.pso"), [0; 5000]).unwrap();
+        assert_eq!(mean_bytes(dir.path()), Some(8192));
     }
 
     /// The naming hash is the hash of the source files that name the blobs besides the translation, as they are on

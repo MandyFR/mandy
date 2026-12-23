@@ -92,7 +92,8 @@ source and let each player supply their own copy.
 
 - **16 GB of RAM or more, and a Windows page file.** The game commits far more memory than most PCs have; with the
   page file turned off it crashes. The PC Setup page checks both.
-- **Disk space** for the shader cache and the compiled pipelines, which the first start writes.
+- **Disk space** for the shader cache and the compiled pipelines, which the first start writes: about 5 GB on the
+  drive of the shader cache. With less, the game says how much is missing and starts without them, with stutters.
 
 ### Installing with the Mandy launcher
 
