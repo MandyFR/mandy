@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
-use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket, RoomPacket};
+use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket, RoomPacket, WHOLE};
 use leonida_mp::*;
 
 /// Room for so many things.
@@ -22,6 +22,10 @@ pub struct Streets {
     named: Option<NamedPacket>,
     /// By number: whether a vehicle, and where.
     seen: BTreeMap<u32, (bool, [f32; 3])>,
+}
+
+fn until(metres: u16) -> String {
+    if metres == WHOLE { "tout".to_owned() } else { metres.to_string() }
 }
 
 impl Streets {
@@ -60,10 +64,14 @@ impl Streets {
         };
         let list = match &self.named {
             Some(n) => format!(
-                "{} véhicules et {} passants, rues {}",
+                "{} véhicules et {} passants, rues {}, complètes jusqu'à (m) : avions {}, bateaux {}, voitures {}, passants {}",
                 n.vehicles.len(),
                 n.people.len(),
-                if n.shares { "partagées" } else { "à chacun" }
+                if n.shares { "partagées" } else { "à chacun" },
+                until(n.reach[0]),
+                until(n.reach[1]),
+                until(n.reach[2]),
+                until(n.reach[3])
             ),
             None => format!("{} choses, sans liste (comme un jeu plus ancien)", self.seen.len()),
         };
@@ -132,7 +140,7 @@ pub fn colours(host: u32, all: &[WorldSyncEntity]) -> ColoursPacket {
 /// Everything a guest is to have of `all`, by number.
 pub fn names(host: u32, seq: u16, all: &[WorldSyncEntity]) -> NamedPacket {
     let of = |vehicle: bool| all.iter().filter(|e| e.is_veh == vehicle).map(|e| e.net_id).collect();
-    NamedPacket { host_peer_id: host, seq, shares: true, vehicles: of(true), people: of(false) }
+    NamedPacket { host_peer_id: host, seq, shares: true, reach: [WHOLE; 4], vehicles: of(true), people: of(false) }
 }
 
 #[cfg(test)]
