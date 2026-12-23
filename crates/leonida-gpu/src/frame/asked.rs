@@ -33,7 +33,7 @@ pub(super) struct Asked {
 
 /// The interval of a cap of `fps` frames a second (not 0), to the nearest
 /// microsecond: 8 333 at 120.
-fn interval_of(fps: u32) -> Duration {
+pub(super) fn interval_of(fps: u32) -> Duration {
     let fps = u64::from(fps.min(MAX_CAP));
     Duration::from_micros((1_000_000 + fps / 2) / fps)
 }
@@ -87,19 +87,23 @@ impl Asked {
             let asked = Duration::from_micros(u64::from(asked_us));
             let own = live.interval < SIXTIETH
                 && asked > live.interval
-                && asked_us != 16_667
+                && !matches!(asked_us, 16_666 | 16_667)
                 && live.stale.is_some_and(|old| old != asked);
             if !own {
                 return live.interval;
             }
         }
-        // The title can ask for 60 under a cap of 40, or of more than 60, at
-        // its start and at later commits of its display's settings.
-        match (asked_us, self.configured) {
-            (16_667, Some(40)) => Duration::from_micros(25_000),
-            (16_667, Some(fps)) if fps > 60 => interval_of(fps),
-            (0, _) => SIXTIETH,
-            (us, _) => Duration::from_micros(u64::from(us)),
+        // The title asks for 60 (rounded or truncated) at each commit of its
+        // display's settings, under any cap: the cap stays. A slower request
+        // is its own, a cutscene's 30 with it; a faster one is held to the cap.
+        let asked = match asked_us {
+            0 => SIXTIETH,
+            us => Duration::from_micros(u64::from(us)),
+        };
+        match self.configured.filter(|&fps| fps != 0) {
+            Some(fps) if matches!(asked_us, 16_666 | 16_667) => interval_of(fps),
+            Some(fps) => asked.max(interval_of(fps)),
+            None => asked,
         }
     }
 }
@@ -152,19 +156,28 @@ mod tests {
         a.cap(Some(30), 30, true, 100);
         assert_eq!(a.interval(), Some(CUTSCENE));
         assert_eq!(after(&mut a, 16_667, 104), CUTSCENE);
-        assert_eq!(after(&mut a, 25_000, 105), Duration::from_millis(25));
+        assert_eq!(after(&mut a, 25_000, 105), CUTSCENE);
     }
 
     #[test]
-    fn a_cap_of_40_corrects_only_the_60_the_title_asks_for() {
-        let mut a = asked(16_667, 0);
-        a.cap(Some(40), 40, false, 0);
-        for us in [8_333, 16_666, 20_000, 25_000, 33_333, 50_000] {
-            assert_eq!(after(&mut a, us, 100), Duration::from_micros(u64::from(us)));
+    fn display_commits_cannot_raise_a_configured_ceiling_or_drop_120_to_60() {
+        for fps in [20, 30, 40, 45, 60, 120] {
+            let mut a = Asked::new();
+            a.cap(Some(fps), fps, true, 0);
+            for us in [16_666, 16_667] {
+                assert_eq!(after(&mut a, us, 0), interval_of(fps));
+                a.cap(Some(fps), fps, true, 100);
+                for frame in [104, 105, 200] {
+                    assert_eq!(after(&mut a, us, frame), interval_of(fps));
+                }
+            }
+            for us in [8_333, 20_000, 25_000, 33_333, 50_000] {
+                let asked = Duration::from_micros(u64::from(us));
+                assert_eq!(after(&mut a, us, 300), asked.max(interval_of(fps)));
+            }
+            assert_eq!(after(&mut a, 0, 300), SIXTIETH.max(interval_of(fps)));
         }
-        assert_eq!(after(&mut a, 16_667, 200), Duration::from_millis(25));
-        assert_eq!(after(&mut a, 0, 200), SIXTIETH);
-        for configured in [None, Some(20), Some(30), Some(45), Some(60)] {
+        for configured in [None, Some(0)] {
             let mut a = asked(16_667, 0);
             a.cap(configured, 60, false, 0);
             assert_eq!(after(&mut a, 16_667, 1), SIXTIETH);
