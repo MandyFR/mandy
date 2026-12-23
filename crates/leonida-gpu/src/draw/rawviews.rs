@@ -62,6 +62,7 @@ pub(crate) fn line(frames: f64) {
             made as f64 / frames,
         );
     }
+    crate::descriptor::host::memo_line(frames);
     crate::shadow::asks_line(frames);
 }
 

@@ -5569,6 +5569,24 @@ fn holding_from<S>(map: &BTreeMap<(u64, usize), Entry<S>>, address: u64, end: u6
     None
 }
 
+/// For the benchmark of the lists' memo (`crate::descriptor::host`): a table
+/// of `n` title buffers of 16 KiB, asked as [`lookup`] asks it for a copy that
+/// is made; with `span`, as every ask was before the end of a kept answer's
+/// span was left to the asks that keep one.
+#[cfg(test)]
+pub(crate) fn table_asked(n: u64) -> impl Fn(u64, u64, bool) -> Option<Arc<u64>> + Sync {
+    let entry = |i: u64| Entry { end: (i + 1) << 14, shadow: Some(Arc::new(i)), taken: false, upload: false, object: None };
+    let table: RwLock<BTreeMap<(u64, usize), Entry<Arc<u64>>>> = RwLock::new((0..n).map(|i| ((i << 14, 1), entry(i))).collect());
+    move |address, len, span| {
+        let map = table.read().unwrap_or_else(|e| e.into_inner());
+        let (key, from) = holding_from(&map, address, address + len)?;
+        if span {
+            std::hint::black_box((from, next_above(&map, address)));
+        }
+        map[&key].shadow.clone()
+    }
+}
+
 /// The start of the next buffer above `address` (`u64::MAX`: none).
 fn next_above<S>(map: &BTreeMap<(u64, usize), Entry<S>>, address: u64) -> u64 {
     map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))

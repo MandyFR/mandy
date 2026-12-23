@@ -3272,8 +3272,17 @@ pub(crate) fn copy_memo() -> bool {
 const LIST_MEMO_SLOTS: usize = 64;
 
 /// Direct-mapped per-list shadow lookup cache invalidated whenever the active
-/// list, shadow stage sequence (`crate::descriptor::stage::seq`), or frame
-/// counter (`crate::frame::current`) advances.
+/// list, the count of changes of title memory's copies
+/// (`crate::descriptor::stage::memory_seq`), or frame counter
+/// (`crate::frame::current`) advances.
+///
+/// Why the count is enough: whatever makes a lookup answer another copy (a
+/// buffer registered, released or let go, a buffer object that leaves its
+/// class, a window made or let go) counts a change of its range after it
+/// made it (`crate::shadow`, `crate::bufobj` `Object::leave`), and an answer
+/// is given only where the count is the same before the memo is read and
+/// after the copy is held. A mip handle that shows another texture is
+/// counted apart: no lookup by address meets one.
 ///
 /// Stores `Weak<T>` rather than `Arc<T>` so thread-local slots never elevate
 /// `Arc::strong_count` above 1 or pin idle streaming windows across threads
@@ -3284,11 +3293,14 @@ struct CopyMemo<T> {
     frame: u64,
     slots: Vec<Option<(u64, u64, std::sync::Weak<T>)>>,
     filled: usize,
+    /// Asks answered, and asks passed on, since they were last given to
+    /// [`MEMO_ASKS`].
+    asks: [u32; 2],
 }
 
 impl<T> Default for CopyMemo<T> {
     fn default() -> Self {
-        Self { list: 0, seq: 0, frame: 0, slots: Vec::new(), filled: 0 }
+        Self { list: 0, seq: 0, frame: 0, slots: Vec::new(), filled: 0, asks: [0; 2] }
     }
 }
 
@@ -3299,6 +3311,15 @@ impl<T> CopyMemo<T> {
             self.filled = 0;
         }
         self.list = 0;
+    }
+
+    /// Gives the asks counted here to [`MEMO_ASKS`].
+    fn count(&mut self) {
+        for (all, asks) in MEMO_ASKS.iter().zip(&mut self.asks) {
+            if *asks != 0 {
+                all.fetch_add(u64::from(std::mem::take(asks)), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     fn clear_for(&mut self, list: usize) {
@@ -3325,6 +3346,7 @@ impl<T> CopyMemo<T> {
         lookup: impl FnOnce(u64, u64) -> Option<std::sync::Arc<T>>,
     ) -> Option<std::sync::Arc<T>> {
         if self.list != list || self.seq != seq_before || self.frame != frame_before {
+            self.count();
             self.clear();
             self.list = list;
             self.seq = seq_before;
@@ -3345,6 +3367,7 @@ impl<T> CopyMemo<T> {
                 // another list, so Weak::upgrade() alone cannot prove freshness.
                 if read_seq() == seq_before && read_frame() == frame_before {
                     on_hit(&arc);
+                    self.asks[0] += 1;
                     return Some(arc);
                 }
                 self.clear_for(list);
@@ -3356,6 +3379,7 @@ impl<T> CopyMemo<T> {
             self.slots[i] = None;
             self.filled -= 1;
         }
+        self.asks[1] += 1;
         let found = lookup(address, len)?;
         // Only populate the cache if neither the stage sequence nor the frame
         // advanced while `lookup` ran; otherwise discard stale entries for this
@@ -3377,9 +3401,29 @@ thread_local! {
     /// (`draw::State::bind`), or 0 outside a bind scope.
     static MEMO_LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Per-thread weak memo of `crate::shadow::find` lookups scoped to a single
-    /// list, stage sequence, and frame.
-    static COPY_MEMO: std::cell::RefCell<CopyMemo<crate::shadow::Shadow>> =
-        std::cell::RefCell::new(CopyMemo::default());
+    /// list, stage sequence, and frame. (Never dropped: a thread-local with
+    /// something to drop has the thread's end call into us. What a thread
+    /// that ends leaves is one table, which holds no copy alive.)
+    static COPY_MEMO: std::cell::RefCell<std::mem::ManuallyDrop<CopyMemo<crate::shadow::Shadow>>> =
+        std::cell::RefCell::new(std::mem::ManuallyDrop::new(CopyMemo::default()));
+}
+
+/// The asks of [`find_in_list`] past the thread's own answers that a list's
+/// memo answered, and those it passed on to the table of title buffers,
+/// since [`memo_line`] last said them.
+static MEMO_ASKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The log's line of [`MEMO_ASKS`], with the memo on.
+pub(crate) fn memo_line(frames: f64) {
+    let [found, asked] = [0, 1].map(|i| MEMO_ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    if frames > 0.0 && found + asked != 0.0 {
+        tracing::info!(
+            "host copies a list asks for again (LEONIDA_COPY_MEMO), per frame over {frames:.0} frames: {:.1} answered by \
+             the list's memo, {:.1} by the table of title buffers",
+            found / frames,
+            asked / frames
+        );
+    }
 }
 
 /// RAII guard restoring [`MEMO_LIST`] when a bind scope exits.
@@ -3422,37 +3466,37 @@ pub(crate) fn clear_list_memo(list: usize) {
     COPY_MEMO.with(|m| m.borrow_mut().clear_for(list));
 }
 
-/// Looks up a title-memory shadow copy via the fed-heap fast path and this
-/// thread's per-list weak [`CopyMemo`] while inside [`memo_scope`] and
-/// `LEONIDA_COPY_MEMO=1`; falls back directly to [`crate::shadow::find`] without
-/// touching TLS when `LEONIDA_COPY_MEMO` is off (default) or outside a bind scope.
+/// The host copy of title memory for an ask of the list being bound
+/// ([`crate::shadow::found`]): with `LEONIDA_COPY_MEMO`, inside [`memo_scope`],
+/// from this thread's per-list weak [`CopyMemo`] where neither a piece nor an
+/// answer the thread keeps already (the fed heap's copy, counted on the
+/// thread alone) gives it. Without it no TLS of the memo's is touched.
 #[track_caller]
-pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
-    if !copy_memo() {
-        return crate::shadow::find(address, len);
+pub(crate) fn find_in_list(address: u64, len: u64) -> Option<crate::shadow::Found> {
+    let list = if copy_memo() { MEMO_LIST.get() } else { 0 };
+    if list == 0 || crate::pieces::holds(address, len) {
+        return crate::shadow::found(address, len);
     }
-    let list = MEMO_LIST.get();
-    if list == 0 {
-        return crate::shadow::find(address, len);
+    if let Some(kept) = crate::shadow::found_kept(address, len) {
+        return Some(kept);
     }
-    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-        return Some(fed.clone());
-    }
-    let seq_before = crate::descriptor::stage::seq();
+    let seq_before = crate::descriptor::stage::memory_seq();
     let frame_before = crate::frame::current();
-    COPY_MEMO.with(|m| {
-        m.borrow_mut().get_or_insert_with(
-            list,
-            seq_before,
-            frame_before,
-            address,
-            len,
-            crate::descriptor::stage::seq,
-            crate::frame::current,
-            |shadow| shadow.used_again(),
-            crate::shadow::find,
-        )
-    })
+    COPY_MEMO
+        .with(|m| {
+            m.borrow_mut().get_or_insert_with(
+                list,
+                seq_before,
+                frame_before,
+                address,
+                len,
+                crate::descriptor::stage::memory_seq,
+                crate::frame::current,
+                |shadow| shadow.used_again(),
+                crate::shadow::find,
+            )
+        })
+        .map(crate::shadow::Found::Shared)
 }
 
 fn buffer_srv(
@@ -3461,11 +3505,7 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
+    let Some(shadow) = find_in_list(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
@@ -3691,11 +3731,7 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
+    let Some(shadow) = find_in_list(address, len) else {
         null_buffer(w::NO_COPY);
         return None;
     };
@@ -5490,6 +5526,44 @@ mod tests {
         assert!(parse_copy_memo(Some("on")));
         assert!(parse_copy_memo(Some("TRUE")));
         assert!(parse_copy_memo(Some(" yes ")));
+    }
+
+    /// What an ask of the table of title buffers costs, and one a list's memo
+    /// answers: 12 buffers asked for in turn by the draws of a list, among as
+    /// many as the title has.
+    /// `cargo test --release -p leonida-gpu --lib bench_a_copy_asked_for_again -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_a_copy_asked_for_again() {
+        use std::cell::RefCell;
+        const BUFFERS: u64 = 40_000;
+        let table = crate::shadow::table_asked(BUFFERS);
+        // (Each thread its own list, with buffers of its own but for four all of them read.)
+        let address = |thread: usize, i: usize| {
+            let k = (i % 12) as u64;
+            let buffer = if k < 4 { k * 7919 } else { (thread as u64 + 1) * 4001 + k * 613 };
+            (buffer % BUFFERS << 14) + 256
+        };
+        let asked = |span: bool| {
+            let table = &table;
+            move |thread: usize, i: usize| {
+                std::hint::black_box(table(address(thread, i), 1024, span));
+            }
+        };
+        crate::benchtool::compare("a copy the table gives, its span searched for or not", 60_000, asked(true), asked(false));
+        thread_local! {
+            static MEMO: RefCell<CopyMemo<u64>> = RefCell::new(CopyMemo::default());
+        }
+        crate::benchtool::compare("a copy the table gives, or the list's memo", 60_000, asked(false), |thread, i| {
+            // (`clear_for` at a list's end: a list of 600 asks.)
+            let list = thread + 1 + (i / 600) * 64;
+            let (seq, frame) = (crate::descriptor::stage::memory_seq, crate::frame::current);
+            std::hint::black_box(MEMO.with(|m| {
+                m.borrow_mut().get_or_insert_with(list, seq(), frame(), address(thread, i), 1024, seq, frame, |_| {}, |a, len| {
+                    table(a, len, false)
+                })
+            }));
+        });
     }
 
     #[test]

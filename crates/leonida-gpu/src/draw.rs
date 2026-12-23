@@ -4209,7 +4209,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::descriptor::host::find_in_list(a, 1)
+                crate::descriptor::host::find_in_list(a, 1).map(crate::shadow::Found::shared)
             });
         }
         if kind.wrapping_sub(leonida_shader::emit::sites::USER_RTAS) < u32::from(leonida_shader::emit::sites::RTAS_VIEWS) {
@@ -5204,7 +5204,8 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
-            let s = crate::descriptor::host::find_in_list(a, 1)?;
+            // (The state keeps it: counted on itself.)
+            let s = crate::descriptor::host::find_in_list(a, 1)?.shared();
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
                 once!("root UAV: of a buffer whose host copy shaders cannot write");
