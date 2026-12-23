@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use leonida_invite::{Door, News, Way, Why};
 use leonida_mp::*;
 
+use crate::doors::{Doors, drives_until};
 use crate::line::Line;
 use crate::race::Race;
 use crate::ride::{Ride, Riding};
@@ -173,6 +174,7 @@ pub struct Player {
     pub visit: Visit,
     pub borrowed: Borrowed,
     pub ride: Ride,
+    pub doors: Doors,
     riding: Option<Riding>,
     /// Where the player is instead of on the circle.
     placed: Option<[f32; 3]>,
@@ -243,6 +245,7 @@ impl Player {
             visit: Visit::default(),
             borrowed: Borrowed::default(),
             ride: Ride::new(index, config.places, config.ride),
+            doors: Doors::default(),
             riding: None,
             placed: None,
             wears: Wears::new(config.outfit),
@@ -451,6 +454,9 @@ impl Player {
                 });
             }
             MycpPacket::Share(p) => self.share.heard(&p, self.id, self.host_id),
+            MycpPacket::Doors(p) if self.scenario == Scenario::Doors && self.host_id == Some(p.peer_id) => {
+                self.news.extend(self.doors.heard(&p, now));
+            }
             // Only the host starts and stops a race.
             MycpPacket::PartySync(p) if self.host_id == Some(p.peer_id) => {
                 self.race.told(&p.msg, now);
@@ -471,6 +477,8 @@ impl Player {
             Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Fly
             }
+            Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
+            Scenario::Doors => Doing::Walk,
             Scenario::Ride => Doing::Stand,
             Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
@@ -521,6 +529,7 @@ impl Player {
         let doing = self.doing(t);
         (self.radius, self.height) = match self.scenario {
             Scenario::Drive => (RADIUS_WITH_CAR, 0.0),
+            Scenario::Doors if doing == Doing::Drive => (RADIUS_WITH_CAR, 0.0),
             Scenario::Fly => flight(t, self.seconds),
             Scenario::Heights => (RADIUS_WITH_CAR, heights(t).height),
             _ => (RADIUS_ON_FOOT, 0.0),
@@ -583,6 +592,13 @@ impl Player {
             self.say_goodbye();
             self.out = Some("parti avec la voiture de l'hôte");
             return;
+        }
+        if self.scenario == Scenario::Doors && t >= drives_until(self.seconds) {
+            let (packet, news) = self.doors.due(self.id, now);
+            self.news.extend(news);
+            if let Some(packet) = packet {
+                self.send(&packet);
+            }
         }
         for bytes in self.share.due(self.scenario, (t, self.seconds), (self.id, host_id), host_pos, now) {
             self.send(&bytes);
@@ -750,6 +766,9 @@ impl Player {
                     s.veh_rgb = [255, 64, 160];
                     s.has_veh_rgb = true;
                 }
+                if self.scenario == Scenario::Doors {
+                    s.door_mask = DOOR_BIT_TRUNK;
+                }
                 s.veh_steer_rad = 0.24;
                 s.veh_throttle_brake = 72;
                 s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
@@ -817,6 +836,7 @@ impl Player {
             Scenario::Borrow if self.index == 0 => line.push_str(&format!(" | {}", self.borrowed.says())),
             Scenario::Borrow => line.push_str(&format!(" | {}", self.share.says_cars())),
             Scenario::Ride => line.push_str(&format!(" | {}", self.ride.says())),
+            Scenario::Doors => line.push_str(&format!(" | {}", self.doors.says())),
             _ => {}
         }
         line.push_str(&self.wears.says());
@@ -847,6 +867,7 @@ impl Player {
             Scenario::Borrow if self.index == 0 => format!(" ; {}", self.borrowed.says()),
             Scenario::Borrow => format!(" ; {}", self.share.says_cars()),
             Scenario::Ride => format!(" ; {}", self.ride.says()),
+            Scenario::Doors => format!(" ; {}", self.doors.says()),
             _ => String::new(),
         };
         let seen = seen + &self.wears.says();

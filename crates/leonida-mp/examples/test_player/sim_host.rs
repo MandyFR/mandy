@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use leonida_invite::{Door, Secret, Way};
+use leonida_mp::doors::{DoorSaid, DoorsPacket};
 use leonida_mp::*;
 
 const HOST_ID: u32 = 0x00C0_FFEE;
@@ -65,6 +66,10 @@ pub struct Guest {
     pub biggest_step: f32,
     /// The longest wait between two states, in seconds.
     pub longest_wait: f32,
+    /// How each door it said stood: its number, how far open, whether at rest.
+    pub doors: Vec<(u64, f32, bool)>,
+    /// The states of a driver whose boot stands open.
+    pub boot_open: u32,
     last_pos: Option<[f32; 3]>,
     pub said_bye: bool,
     pub timed_out: bool,
@@ -94,11 +99,15 @@ pub enum Plays {
     Visits,
     /// Gets in a car, stands, drives, stands, gets out and in again ([`rides`]).
     Rides,
+    /// Says once a second, for [`DOOR_SAID_FOR`], that it opened a door.
+    Door,
 }
 
 const IN_CAR: Duration = Duration::from_secs(2);
 const VISITS_AFTER: Duration = Duration::from_secs(2);
+const DOOR_SAID_FOR: Duration = Duration::from_secs(4);
 pub const HOST_CAR: u64 = 0x0CA2;
+pub const HOSTS_DOOR: u64 = 0xD00F_0001;
 /// How far the host's car goes, and when the host changes clothes.
 pub const DRIVES: f32 = 16.0;
 const CHANGES_AFTER: Duration = Duration::from_secs(5);
@@ -296,6 +305,12 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                         g.race.push((dist_to_finish_m, finished, elapsed_ms));
                     }
                 }
+                MycpPacket::Doors(p) => {
+                    pass_on(sock, &door, &guests, p.peer_id, bytes);
+                    if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id) {
+                        g.doors.extend(p.doors.iter().map(|d| (d.key, d.open, p.still)));
+                    }
+                }
                 MycpPacket::Share(p) => {
                     pass_on(sock, &door, &guests, p.peer_id, bytes);
                     if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id && g.addr == src) {
@@ -346,6 +361,11 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                 let car = Thing { id: 1, model: HOST_CAR, pos, ..Thing::default() };
                 let msg = ShareMsg::Things { kind: ThingKind::Vehicle, things: vec![car] };
                 pass_on(sock, &door, &guests, HOST_ID, &SharePacket { peer_id: HOST_ID, seq, msg }.encode());
+            }
+            if plays == Plays::Door && seq.is_multiple_of(30) && since.is_some_and(|s| s < DOOR_SAID_FOR) {
+                let doors = vec![DoorSaid { key: HOSTS_DOOR, open: 0.8 }];
+                let said = DoorsPacket { peer_id: HOST_ID, seq, still: true, doors };
+                pass_on(sock, &door, &guests, HOST_ID, &said.encode());
             }
             if seq % 30 == 1 {
                 let bag = clothes(since.is_some_and(|s| s > CHANGES_AFTER));
@@ -429,6 +449,8 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         top_speed: 0.0,
         biggest_step: 0.0,
         longest_wait: 0.0,
+        doors: Vec::new(),
+        boot_open: 0,
         last_pos: None,
         said_bye: false,
         timed_out: false,
@@ -477,6 +499,7 @@ fn note_state(g: &mut Guest, s: &CoopStatePacket, host: [f32; 3], now: Instant) 
     g.jumping += is(ACT_JUMP);
     if s.flags & FLAG_IN_VEHICLE != 0 && s.seat_idx == 0 {
         g.driving += 1;
+        g.boot_open += u32::from(s.door_mask == DOOR_BIT_TRUNK);
         note(&mut g.cars, s.veh_model);
     }
     if g.seats.last() != Some(&s.seat_idx) {
