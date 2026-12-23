@@ -422,6 +422,7 @@ pub fn resetting() {
         asked = was;
     }
     tell_mip_bias(asked);
+    crate::rr::rebuilt();
     let was = TAKEN.swap(asked, Relaxed);
     if upscaler_of(asked) != DLSS {
         // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
@@ -2258,6 +2259,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    let upscale_no = crate::rr::begin_upscale();
+    if reset {
+        crate::rr::hit::cut(upscale_no);
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -2425,20 +2430,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
         // The guides decoded for the frame, where the feature is there.
         let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, camera, [there, back]))| {
-            // The reflections' hit distance of this frame, with `LEONIDA_RR_HIT_DISTANCE` and where
-            // the title's reflection resolve left one (`crate::rr::hit`): a frame without goes
-            // on without, as ray reconstruction does.
             // SAFETY: the host texture of the title's depth, alive while the title's resource is,
             // through this call.
             let depth_view = unsafe { ID3D12Resource::from_raw_borrowed(&depth) };
-            let hit = crate::rr::hit::for_dispatch(
-                depth_view,
-                render,
-                [read(desc, 0x19C), read(desc, 0x1A0)],
-                ctx.flags & FFX_DEPTH_INVERTED != 0,
-            );
+            // How far the reflections' rays went, with `LEONIDA_RR_HIT_DISTANCE` and where the title
+            // left it (`crate::rr::hit`): a frame without goes on without.
+            let given = crate::rr::hit::for_upscale(upscale_no, render);
             crate::barriers::record_textures(&list.list, &there);
-            let decoded = crate::rr::record(list, targets, albedo_srgb, render, &camera, hit);
+            let decoded = crate::rr::record(list, targets, albedo_srgb, render, &camera, given);
             crate::barriers::record_textures(&list.list, &back);
             match decoded {
                 Ok(outputs) => {
@@ -2514,7 +2513,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     // earlier evaluation set.
                     map.set_resource(
                         c"DLSSD.SpecularHitDistance",
-                        outputs.hit.as_ref().map_or(std::ptr::null_mut(), crate::rr::hit::Used::as_raw),
+                        outputs.hit.as_ref().map_or(std::ptr::null_mut(), |target| target.texture.as_raw()),
                     );
                 }
             }
@@ -2556,7 +2555,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(RrPicture { dispatch, present: crate::queue::presented(), output: out as usize });
                 crate::rr::evaluated();
-                crate::rr::hit::evaluated(decoded.hit.as_ref());
+                crate::rr::hit::evaluated(&decoded.given);
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();

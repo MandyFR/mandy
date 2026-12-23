@@ -11,8 +11,9 @@
 //! the frame their memory may be another texture's). After the decode, [`overlay`] writes a
 //! surface of water into the guides of every pixel where water stands in front of what the depth
 //! holds: no colour of its own, two percent of specular over the view's angle, its normal and its
-//! roughness, and no hit distance (the one there is the ground's). The pass and its textures are
-//! ours: no shader or pipeline of the title's changes.
+//! roughness, and how far its own rays went ([`super::hit`]), none where that is not known (the one
+//! there is the ground's). The pass and its textures are ours: no shader or pipeline of the title's
+//! changes.
 //!
 //! What is left out: a frame in which two views of the scene's size had water (which is the
 //! player's cannot be told), water of a view of another size, and water whose textures share memory
@@ -45,21 +46,22 @@ const SURFACE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 /// The colour format a plane of depth is copied into, and read as.
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 
-/// Views in a heap of the overlay: the water's two textures and the scene's depth, then the four
-/// outputs (the hit distance's null without one).
-pub(super) const VIEWS: u32 = 7;
+/// Views in a heap of the overlay: the water's two textures, the scene's depth and the copy of the
+/// water's rays, then the four outputs (null ones for no copy and no distance).
+const VIEWS: u32 = 8;
 
 /// The overlay's entry point, behind the decode pass's own functions ([`source`]).
 const ENTRY: &str = r#"
 Texture2D<float4> w_surface : register(t0);
 Texture2D<float> w_depth : register(t1);
 Texture2D<float> g_depth : register(t2);
+Texture2D<float4> w_rays : register(t3);
 RWTexture2D<float4> o_albedo : register(u0);
 RWTexture2D<float4> o_normal_roughness : register(u1);
 RWTexture2D<float4> o_specular : register(u2);
 RWTexture2D<float> o_hit : register(u3);
 
-[RootSignature("RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=4))")]
+[RootSignature("RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=4))")]
 [numthreads(8, 8, 1)]
 void water_guides(uint3 id : SV_DispatchThreadID)
 {
@@ -81,7 +83,7 @@ void water_guides(uint3 id : SV_DispatchThreadID)
     o_albedo[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
     o_normal_roughness[id.xy] = float4(normal, roughness);
     o_specular[id.xy] = float4(saturate(environment_brdf(float3(0.02, 0.02, 0.02), roughness, n_dot_v)), 1.0);
-    o_hit[id.xy] = 0.0;
+    o_hit[id.xy] = ray_distance(w_rays, id.xy, true);
 }
 "#;
 
@@ -95,7 +97,7 @@ pub(super) fn source() -> Option<String> {
     };
     let constants = part("cbuffer Frame", "Texture2D<float4> g_albedo")?;
     let functions = part("// 24-bit octahedral normal", "[RootSignature(ROOT)]")?;
-    Some(format!("{constants}{functions}{ENTRY}"))
+    Some(format!("{constants}{functions}{}{ENTRY}", decode::DISTANCE_HLSL))
 }
 
 /// `LEONIDA_RR_WATER`: on unless `0`, `off`, `false` or `no`. Read once.
@@ -237,6 +239,11 @@ fn readable(surface: &D3D12_RESOURCE_DESC, depth: &D3D12_RESOURCE_DESC) -> Optio
     (plain(surface) && plain(depth) && packed && deep && same).then_some([u32::try_from(surface.Width).ok()?, surface.Height])
 }
 
+/// The frame being recorded.
+fn frame() -> u64 {
+    crate::queue::presented() + 1
+}
+
 /// At the dispatch of the title's ray pass for water on `list` (its views bound): copies the
 /// title's surface and depth it reads for the frame. Where it cannot, the frame has no water.
 /// Water of a view of another size than the scene's is no concern of the guides.
@@ -246,7 +253,7 @@ pub(crate) fn keep(list: &HostList, bound: Option<[usize; 2]>) {
     }
     // Before the first dispatch of the upscaler there is no frame to guide.
     let Some(render) = crate::dlss::last_render_size() else { return };
-    let frame = hit::current_frame();
+    let frame = frame();
     let found = bound.ok_or("its views cannot be told").and_then(|bound| look(list, bound));
     if found.as_ref().is_ok_and(|found| found.size != render) {
         return left_out("it is not of the scene's size");
@@ -371,7 +378,7 @@ pub(crate) fn overlay(
         return;
     }
     // (Its reason is said where it was looked for.)
-    let Some(water) = copies().of(hit::current_frame()).cloned() else { return };
+    let Some(water) = copies().of(frame()).cloned() else { return };
     if let Err(why) = record(list, guides, &water, depth, inverted, camera) {
         left_out(why);
     }
@@ -402,8 +409,14 @@ fn record(
     let device = &host.device;
     let heap = decode::take_heap(device, &HEAPS, &NEXT_HEAP, VIEWS)?;
     let words = decode::constants(size, camera);
-    let distance = guides.hit.as_ref().map(|used| &used.distance.texture);
-    let inputs = [(&water.of.surface, SURFACE_FORMAT), (&water.of.depth, DEPTH_FORMAT), (depth, view)];
+    let distance = guides.hit.as_ref().map(|target| &target.texture);
+    let rays = guides.given.water().map(|copied| (&copied.of, copied.kind.format));
+    let inputs = [
+        (Some(&water.of.surface), SURFACE_FORMAT),
+        (Some(&water.of.depth), DEPTH_FORMAT),
+        (Some(depth), view),
+        (rays.map(|r| r.0), rays.map_or(DXGI_FORMAT_R16G16_FLOAT, |r| r.1)),
+    ];
     let outputs = [Some(&guides.albedo), Some(&guides.normal_roughness), Some(&guides.specular), distance];
     write_views(device, &heap, inputs, outputs);
     let writes: Vec<&ID3D12Resource> = outputs.into_iter().flatten().collect();
@@ -430,14 +443,14 @@ fn record(
     Ok(())
 }
 
-/// The overlay's views in `heap`, a null one for no hit distance (writes to it go nowhere).
-pub(super) fn write_views(
+/// The overlay's views in `heap`, a null one for no texture (writes to it go nowhere).
+fn write_views(
     device: &ID3D12Device,
     heap: &ID3D12DescriptorHeap,
-    inputs: [(&ID3D12Resource, DXGI_FORMAT); 3],
+    inputs: [(Option<&ID3D12Resource>, DXGI_FORMAT); 4],
     outputs: [Option<&ID3D12Resource>; 4],
 ) {
-    // SAFETY: views of live textures at the seven places of a heap of ours.
+    // SAFETY: views of live textures at the eight places of a heap of ours.
     unsafe {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let cpu = heap.GetCPUDescriptorHandleForHeapStart();
@@ -447,7 +460,7 @@ pub(super) fn write_views(
         }
         for (i, output) in outputs.into_iter().enumerate() {
             let format = if i == 3 { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
-            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&decode::uav(format)), at(3 + i));
+            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&decode::uav(format)), at(4 + i));
         }
     }
 }
@@ -472,7 +485,7 @@ mod tests {
     fn a_frame_has_the_water_of_its_only_pass_and_of_no_other_frame() {
         let kind = Kind { size: [1712, 960], format: SURFACE_FORMAT };
         let mut copies = Copies::<u32>::new();
-        let mut keep = |copies: &mut Copies<u32>, frame, of| {
+        let keep = |copies: &mut Copies<u32>, frame, of| {
             let first = copies.first_of(frame);
             if first {
                 copies.newest = Some((frame, copies.pool.take(kind, 0, || Some(of)).unwrap()));
@@ -496,7 +509,7 @@ mod tests {
     #[test]
     fn the_overlay_is_built_from_the_decode_pass_and_compiles() {
         let text = source().expect("the decode pass's parts");
-        for once in ["cbuffer Frame", "float3 unpack_normal", "float3 environment_brdf", "void water_guides"] {
+        for once in ["cbuffer Frame", "float3 unpack_normal", "float3 environment_brdf", "float ray_distance", "void water_guides"] {
             assert_eq!(text.matches(once).count(), 1, "{once}");
         }
         assert!(!text.contains("g_albedo"), "none of the decode's own bindings");

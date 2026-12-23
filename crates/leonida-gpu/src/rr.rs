@@ -18,16 +18,17 @@
 //! off, car windows showed red reflection artefacts and the card's time grew.
 //! Nothing of the title's shaders or pipelines changes.
 //!
-//! With `LEONIDA_RR_HIT_DISTANCE` ([`hit`], off by default) the distance the
-//! reflections' rays went, which the title's reflection resolve holds for a
-//! moment, is copied, filtered by the decode pass and given to NGX
-//! (`DLSSD.SpecularHitDistance`). With `LEONIDA_RR_WATER` ([`water`], on by default) the title's
+//! With `LEONIDA_RR_HIT_DISTANCE` ([`hit`], on by default) how far the reflections' rays went,
+//! which the title holds for a moment, is copied and given to NGX (`DLSSD.SpecularHitDistance`).
+//! With `LEONIDA_RR_WATER` ([`water`], on by default) the title's
 //! water, drawn after its G-buffer, has its own surface in the guides.
 
 mod decode;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
 mod pool;
+#[cfg(test)]
+mod software;
 pub(crate) mod water;
 
 use std::sync::Mutex;
@@ -48,6 +49,28 @@ static FELL_BACK: Mutex<Option<&'static str>> = Mutex::new(None);
 /// or fell back: the first frame may already reconstruct, which changes
 /// nothing in [`FELL_BACK`].
 static SAID_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The number the next upscale of the title's gets: what is recorded now is recorded ahead of it. It
+/// counts the title's own calls, on the thread that makes them, and not its presents, which another
+/// thread makes, or a generated frame adds to.
+static NEXT_UPSCALE: AtomicU64 = AtomicU64::new(1);
+/// Upscales what was copied ahead of one stays good for behind it.
+const FRESH_UPSCALES: u64 = 4;
+
+/// [`NEXT_UPSCALE`].
+fn next_upscale() -> u64 {
+    NEXT_UPSCALE.load(Relaxed)
+}
+
+/// The title calls for an upscale: its number.
+pub(crate) fn begin_upscale() -> u64 {
+    NEXT_UPSCALE.fetch_add(1, Relaxed)
+}
+
+/// The title makes its targets anew (its frame reset, before a change of size or of upscaler).
+pub(crate) fn rebuilt() {
+    hit::rebuilt();
+}
+
 /// Evaluations of ray reconstruction since the last report.
 static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
 
