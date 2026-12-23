@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! cargo run -p leonida-mp --example test_player -- --invite 127.0.0.1:7788#4HTQ-XB7P --name Testeur
+//! cargo run -p leonida-mp --example test_player -- --heberge 4HTQ-XB7P
 //! cargo run -p leonida-mp --example test_player -- --self-test
 //! ```
 //!
@@ -12,6 +13,10 @@
 //! does, which a host of today turns away. The invitation is not in what it prints.
 //! Only 127.0.0.1 and private IPv4 addresses are accepted. Its texts are French, like its options.
 
+#[path = "test_player/hosts.rs"]
+mod hosts;
+#[path = "test_player/line.rs"]
+mod line;
 #[path = "test_player/player.rs"]
 mod player;
 #[path = "test_player/race.rs"]
@@ -33,8 +38,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime};
 
+use hosts::Hosting;
 use leonida_invite::{Found, Secret};
 use leonida_mp::{DEFAULT_COOP_PORT, truncate_utf8_bytes};
+use line::Quality;
 use player::Player;
 
 /// Between two states of a player: 30 a second.
@@ -46,6 +53,8 @@ const MAX_NAME_BYTES: usize = 12;
 /// The driver's place included.
 const PLACES: u8 = 4;
 const MAX_PLACES: u8 = 16;
+/// Another than the game's own, which may host on this PC too.
+const HOSTING_PORT: u16 = 7790;
 
 const USAGE: &str = "\
 Faux joueur de test pour le multijoueur.
@@ -55,11 +64,26 @@ Faux joueur de test pour le multijoueur.
   test_player --to ADRESSE[:PORT] [options]    la même chose avec --invite 4HTQ-XB7P à part ; sans
                                                --invite, comme un jeu plus ancien : l'hôte refuse
                                                (port 7788 par défaut)
+  test_player --heberge SECRET [options]       ouvre une partie que le VRAI JEU rejoint, pour voir ce que voit
+                                               un invité : dans le jeu, online join:127.0.0.1:7790#SECRET
+                                               (SECRET : huit lettres au choix comme 4HTQ-XB7P, ou « neuf »).
+                                               L'hôte attend que le jeu dise où il est, puis joue à côté de
+                                               lui, un tour de 60 s recommencé : 0 debout, 3 marche, 9 court,
+                                               14 s'arrête, 15 repart, 16 s'arrête, 18 va à SA voiture, 22 y
+                                               monte, 24 roule, 37 freine, 41 descend, 44 vise, 46 tire à 3 m
+                                               de l'invité, 51 saute, 54 marche. Autour : 4 voitures qui roulent,
+                                               3 garées. Chaque chose est dite avec son heure.
+    --port N          port de cette partie (7790)
+    --images N        images par seconde du faux hôte : autant de positions envoyées (28)
+    --passants 0xCLE  six passants de ce modèle, par sa clé de 64 bits
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)
   --seconds N         durée avant de partir (60)
   --players N         nombre de faux joueurs en même temps, 1 à 7 (1)
+  --ping N            mauvaise ligne, aussi avec --heberge : N ms aller et retour de plus,
+  --gigue N           jusqu'à N ms de plus par paquet, qui peuvent se doubler,
+  --perte N           et N paquets sur cent qui n'arrivent jamais
   --objet 0xCLE       modèle de l'objet du scénario objets, par sa clé de 64 bits ; sans elle, celui
                       du premier objet que l'hôte partage
   --tenue NOM         hote : porte ce que porte l'hôte, et prend son personnage ; nue : ne porte rien.
@@ -175,11 +199,13 @@ pub struct Config {
     /// Those of the host's vehicle, for [`Scenario::Ride`], and how long a ride is.
     pub places: u8,
     pub ride: Option<Duration>,
+    pub line: Quality,
 }
 
 #[derive(Debug, PartialEq)]
 enum Command {
     Join(Config),
+    Host(Hosting),
     SelfTest,
     Help,
 }
@@ -218,6 +244,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut outfit = Outfit::Own;
     let mut places = PLACES;
     let mut ride = None;
+    let mut line = Quality::default();
+    let (mut hosts, mut port, mut frames, mut people) = (None, HOSTING_PORT, 28, None);
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -233,6 +261,17 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                 (place, secret) = invited(&v)?;
                 to = place.or(to);
             }
+            "--heberge" => {
+                let v = value()?;
+                let new = v.eq_ignore_ascii_case("neuf");
+                let secret = if new { Secret::random() } else { Secret::parse(&v) };
+                hosts = Some(secret.ok_or("--heberge : huit lettres comme 4HTQ-XB7P, ou neuf")?);
+            }
+            "--port" => port = number(&arg, &value()?, 1, 65_535)? as u16,
+            "--images" => frames = number(&arg, &value()?, 5, 120)?,
+            "--ping" => line.ping_ms = number(&arg, &value()?, 0, 2_000)?,
+            "--gigue" => line.jitter_ms = number(&arg, &value()?, 0, 1_000)?,
+            "--perte" => line.loss_pct = number(&arg, &value()?, 0, 90)?,
             "--name" => {
                 name = value()?.trim().to_owned();
                 if name.is_empty() {
@@ -253,11 +292,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                     .filter(|n| (1..=MAX_PLAYERS).contains(n))
                     .ok_or("--players : un nombre de 1 à 7")?;
             }
-            "--objet" => {
-                let v = value()?;
-                let key = v.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok());
-                object = Some(key.ok_or_else(|| format!("--objet : {v} n'est pas une clé 0x..."))?);
-            }
+            "--objet" => object = Some(model(&arg, &value()?)?),
+            "--passants" => people = Some(model(&arg, &value()?)?),
             "--tenue" => {
                 outfit = match value()?.as_str() {
                     "hote" | "hôte" => Outfit::Host,
@@ -283,6 +319,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             _ => return Err(format!("option inconnue : {arg}")),
         }
     }
+    if let Some(secret) = hosts {
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people }));
+    }
     let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {
         to,
@@ -295,7 +334,18 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         outfit,
         places,
         ride,
+        line,
     }))
+}
+
+fn number(of: &str, v: &str, least: u32, most: u32) -> Result<u32, String> {
+    v.parse().ok().filter(|n| (least..=most).contains(n)).ok_or_else(|| format!("{of} : un nombre de {least} à {most}"))
+}
+
+/// A model's 64-bit key.
+fn model(of: &str, v: &str) -> Result<u64, String> {
+    let key = v.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok());
+    key.ok_or_else(|| format!("{of} : {v} n'est pas une clé 0x..."))
 }
 
 /// Where an invitation leads, and its secret; or a secret alone, for `--to`. What is wrong with it
@@ -434,6 +484,17 @@ fn main() -> ExitCode {
             }
         }
         Ok(Command::Join(config)) => join(&config),
+        Ok(Command::Host(with)) => match hosts::run(&with) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => {
+                println!("Personne n'est venu dire où il est.");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("impossible d'ouvrir le port {} : {e}", with.port);
+                ExitCode::FAILURE
+            }
+        },
         Err(why) => {
             eprintln!("{why}\n\n{USAGE}");
             ExitCode::from(2)
@@ -537,10 +598,26 @@ mod tests {
             "--to 127.0.0.1 --places 1",
             "--to 127.0.0.1 --trajet 0",
             "--to 127.0.0.1 --what",
+            "--to 127.0.0.1 --perte 95",
+            "--heberge ZZ99",
+            "--heberge 4HTQ-XB7P --port 0",
             "--to",
         ] {
             assert!(parse(no).is_err(), "{no}");
         }
+    }
+
+    #[test]
+    fn a_game_can_be_hosted_and_the_line_be_bad() {
+        let Ok(Command::Host(h)) = parse("--heberge 4htqxb7p --seconds 300 --ping 80 --gigue 20 --perte 2") else {
+            panic!("a host must be read");
+        };
+        assert_eq!((h.port, h.seconds, h.frames), (HOSTING_PORT, 300, 28));
+        assert_eq!(h.line, Quality { ping_ms: 80, jitter_ms: 20, loss_pct: 2 });
+        assert_eq!(hosts::invitation(h.port, &h.secret), "127.0.0.1:7790#4HTQ-XB7P");
+        assert!(!format!("{h:?}").contains("4HTQ"));
+        let Ok(Command::Join(c)) = parse("--to 127.0.0.1 --perte 5") else { panic!("a bad line must be read") };
+        assert_eq!(c.line, Quality { loss_pct: 5, ..Quality::default() });
     }
 
     #[test]

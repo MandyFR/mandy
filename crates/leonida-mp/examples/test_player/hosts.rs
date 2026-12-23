@@ -1,0 +1,690 @@
+//! A pretend host that a real game joins, to see on one PC what a **guest** sees: `--heberge`.
+//!
+//! It opens a direct session on this PC, waits for the first guest's place and plays beside it, the same round of a
+//! minute again and again ([`round`]): on foot, by car, at the trigger, with cars and passers-by of its streets around.
+//! Its frames are those of a game: as many states a second as `--images` says, and a hitch now and then.
+
+use std::f32::consts::TAU;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant, SystemTime};
+
+use leonida_invite::{Door, News, Secret, Way};
+use leonida_mp::*;
+
+use crate::line::{Line, Quality};
+use crate::player::{CAR, PISTOL, PROTAGONISTS};
+
+const HOST_ID: u32 = 0x00C0_FFEE;
+const SILENCE: Duration = Duration::from_secs(25);
+/// The middle of the host's round is this far from where the first guest was met.
+const ASIDE_M: f32 = 17.0;
+const BY_CAR_M: f32 = 12.0;
+/// On foot it walks around as the car drives, at the door on its inner side.
+const ON_FOOT_M: f32 = BY_CAR_M - 1.8;
+/// A car's middle is lower than a standing person's.
+const CAR_DROP_M: f32 = 0.35;
+
+#[derive(Debug, PartialEq)]
+pub struct Hosting {
+    pub port: u16,
+    pub secret: Secret,
+    pub seconds: u64,
+    pub frames: u32,
+    pub line: Quality,
+    /// The model of the passers-by, by its key; without one there are only cars.
+    pub people: Option<u64>,
+}
+
+/// What the host does at a moment of its round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Doing {
+    Stands,
+    Walks,
+    Runs,
+    Jumps,
+    /// Straight to the door of its car.
+    ToTheCar,
+    Aims {
+        trigger: bool,
+    },
+    Drives,
+}
+
+/// How long the round is.
+const ROUND_S: f32 = 60.0;
+/// (From when on, what, and how fast: on foot in m/s at once, by car what it speeds up or brakes to.)
+const ROUND: [(f32, Doing, f32); 17] = [
+    (0.0, Doing::Stands, 0.0),
+    (3.0, Doing::Walks, 1.4),
+    (9.0, Doing::Runs, 4.5),
+    (14.0, Doing::Stands, 0.0),
+    (15.0, Doing::Runs, 4.5),
+    (16.0, Doing::Stands, 0.0),
+    (18.0, Doing::ToTheCar, 0.0),
+    (22.0, Doing::Drives, 0.0),
+    (24.0, Doing::Drives, 11.0),
+    (37.0, Doing::Drives, 0.0),
+    (41.0, Doing::Stands, 0.0),
+    (44.0, Doing::Aims { trigger: false }, 0.0),
+    (46.0, Doing::Aims { trigger: true }, 0.0),
+    (49.0, Doing::Stands, 0.0),
+    (51.0, Doing::Jumps, 0.0),
+    (51.95, Doing::Stands, 0.0),
+    (54.0, Doing::Walks, 1.4),
+];
+const TO_THE_CAR_S: f32 = 4.0;
+
+fn round(t: f32) -> (Doing, f32) {
+    let t = t % ROUND_S;
+    let (_, doing, speed) = ROUND.iter().rev().find(|r| t >= r.0).unwrap_or(&ROUND[0]);
+    (*doing, *speed)
+}
+
+struct Guest {
+    id: u32,
+    addr: SocketAddr,
+    heard: Instant,
+    pos: [f32; 3],
+    /// What was said of them last: on foot, driving, in the host's car.
+    said: &'static str,
+    states: u32,
+    shots: u32,
+    hits: u32,
+}
+
+/// The host as it moves.
+struct Me {
+    middle: [f32; 3],
+    /// Along the circle, in metres, and the car's place on its own.
+    way_m: f32,
+    car_m: f32,
+    speed: f32,
+    height: f32,
+    rising: f32,
+    was: Doing,
+    /// On the way to the car: from where, how far it got, and the speed.
+    leaves: Option<([f32; 3], f32)>,
+}
+
+/// A place on a circle around `middle`, `m` metres along it, with the way ahead in degrees.
+fn on_circle(middle: [f32; 3], radius: f32, m: f32) -> ([f32; 3], f32) {
+    let angle = m / radius;
+    let (sin, cos) = angle.sin_cos();
+    (
+        [
+            middle[0] + cos * radius,
+            middle[1] + sin * radius,
+            middle[2],
+        ],
+        (angle.to_degrees()).rem_euclid(360.0),
+    )
+}
+
+fn ahead(yaw: f32, speed: f32) -> [f32; 3] {
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    [-sin * speed, cos * speed, 0.0]
+}
+
+impl Me {
+    fn new(middle: [f32; 3]) -> Self {
+        let (way_m, car_m) = (0.0, 0.0);
+        Self {
+            middle,
+            way_m,
+            car_m,
+            speed: 0.0,
+            height: 0.0,
+            rising: 0.0,
+            was: Doing::Stands,
+            leaves: None,
+        }
+    }
+
+    /// Where the host's own car is, whoever sits in it.
+    fn car(&self) -> ([f32; 3], f32) {
+        let (mut at, yaw) = on_circle(self.middle, BY_CAR_M, self.car_m);
+        at[2] -= CAR_DROP_M;
+        (at, yaw)
+    }
+
+    fn step(&mut self, doing: Doing, wanted: f32, dt: f32) {
+        if doing == Doing::Drives {
+            let pull = if wanted > self.speed { 4.0 } else { 7.0 };
+            self.speed += (wanted - self.speed).clamp(-pull * dt, pull * dt);
+            self.car_m += self.speed * dt;
+        } else if doing == Doing::ToTheCar {
+            let from = on_circle(self.middle, ON_FOOT_M, self.way_m).0;
+            let (from, s) = self.leaves.unwrap_or((from, 0.0));
+            self.leaves = Some((from, (s + dt).min(TO_THE_CAR_S)));
+            self.speed = 0.0;
+        } else {
+            self.speed = wanted;
+            self.way_m += self.speed * dt;
+        }
+        if self.was == Doing::ToTheCar && doing != Doing::ToTheCar || doing == Doing::Drives {
+            // Beside the car, wherever it is.
+            (self.way_m, self.leaves) = (self.car_m * ON_FOOT_M / BY_CAR_M, None);
+        }
+        if doing == Doing::Jumps && self.was != Doing::Jumps {
+            self.rising = 4.6;
+        }
+        if self.rising != 0.0 || self.height > 0.0 {
+            self.height = (self.height + self.rising * dt).max(0.0);
+            self.rising = if self.height > 0.0 {
+                self.rising - 9.81 * dt
+            } else {
+                0.0
+            };
+        }
+        self.was = doing;
+    }
+
+    fn state(&self, doing: Doing, target: [f32; 3]) -> CoopStatePacket {
+        let (mut pos, mut yaw) = on_circle(self.middle, ON_FOOT_M, self.way_m);
+        let mut vel = ahead(yaw, self.speed);
+        if let Some((from, s)) = self.leaves {
+            let door = on_circle(self.middle, ON_FOOT_M, self.car_m * ON_FOOT_M / BY_CAR_M).0;
+            let way = vec3_sub(door, from);
+            pos = vec3_add(from, vec3_scale(way, s / TO_THE_CAR_S));
+            if s < TO_THE_CAR_S && vec3_len(way) > 0.5 {
+                vel = vec3_scale(way, 1.0 / TO_THE_CAR_S);
+                yaw = (-way[0]).atan2(way[1]).to_degrees().rem_euclid(360.0);
+            }
+        }
+        pos[2] += self.height;
+        vel[2] = self.rising;
+        let mut s = CoopStatePacket {
+            flags: FLAG_IS_HOST | FLAG_WORLD_POLICY_AUTH | FLAG_SYNC_WORLD,
+            peer_id: HOST_ID,
+            name: "Hote".to_owned(),
+            ped_model: PROTAGONISTS[0],
+            pos,
+            vel,
+            heading_deg: yaw,
+            seat_idx: -1,
+            weather_id: 1,
+            hour: 14,
+            aim_pos: [pos[0], pos[1], pos[2] + 1.0],
+            ..CoopStatePacket::default()
+        };
+        match doing {
+            Doing::Walks => s.action_flags = ACT_WALK,
+            Doing::Runs => s.action_flags = ACT_RUN,
+            Doing::ToTheCar => {
+                s.action_flags = if vec3_len(vel) > 2.2 {
+                    ACT_RUN
+                } else {
+                    ACT_WALK
+                };
+            }
+            Doing::Jumps => s.action_flags = ACT_RUN | ACT_JUMP,
+            Doing::Aims { trigger } => {
+                s.weapon_hash = PISTOL;
+                s.action_flags = ACT_AIM | if trigger { ACT_FIRE } else { 0 };
+                s.aim_pos = target;
+                s.heading_deg = (pos[0] - target[0]).atan2(target[1] - pos[1]).to_degrees();
+            }
+            Doing::Drives => {
+                let (at, yaw) = self.car();
+                s.flags |= FLAG_IN_VEHICLE;
+                (s.action_flags, s.seat_idx, s.veh_model) = (ACT_IN_VEH, 0, CAR);
+                (s.veh_pos, s.veh_heading_deg, s.heading_deg) = (at, yaw, yaw);
+                (s.pos, s.vel) = ([at[0], at[1], at[2] + CAR_DROP_M], ahead(yaw, self.speed));
+                s.veh_yaw_rate_deg_s = (self.speed / BY_CAR_M).to_degrees();
+                (s.veh_rgb, s.has_veh_rgb) = ([255, 64, 160], true);
+                s.veh_steer_rad = if self.speed > 0.1 { 0.24 } else { 0.0 };
+                s.veh_throttle_brake = if self.speed > 0.1 { 72 } else { 0 };
+                s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
+            }
+            Doing::Stands => {}
+        }
+        s
+    }
+}
+
+/// The cars and passers-by of the host's streets, `t` seconds after the start: four cars that drive one behind the
+/// other, three that stand, and people who walk around.
+fn streets(middle: [f32; 3], t: f32, people: Option<u64>) -> Vec<WorldSyncEntity> {
+    const LOOP_M: f32 = 26.0;
+    let mut all = Vec::new();
+    let low = [middle[0], middle[1], middle[2] - CAR_DROP_M];
+    for i in 0..4u32 {
+        let (pos, heading_deg) = on_circle(low, LOOP_M, 7.0 * t + i as f32 * LOOP_M * TAU / 4.0);
+        all.push(WorldSyncEntity {
+            net_id: 100 + i,
+            is_veh: true,
+            model_hash: CAR,
+            pos,
+            heading_deg,
+            vel: ahead(heading_deg, 7.0),
+            flags: WORLD_ENT_FLAG_HAS_DRIVER,
+        });
+    }
+    for i in 0..3u32 {
+        let pos = [low[0] - 34.0, low[1] + 6.0 * i as f32, low[2]];
+        all.push(WorldSyncEntity {
+            net_id: 200 + i,
+            is_veh: true,
+            model_hash: CAR,
+            pos,
+            ..Default::default()
+        });
+    }
+    for i in 0..6u32 {
+        let Some(model_hash) = people else { break };
+        let (pos, heading_deg) = on_circle(middle, 20.0, 1.3 * t + i as f32 * 20.0 * TAU / 6.0);
+        let vel = ahead(heading_deg, 1.3);
+        all.push(WorldSyncEntity {
+            net_id: 300 + i,
+            model_hash,
+            pos,
+            heading_deg,
+            vel,
+            ..Default::default()
+        });
+    }
+    all
+}
+
+struct Host {
+    line: Line,
+    door: Door,
+    guests: Vec<Guest>,
+    born: Instant,
+}
+
+impl Host {
+    /// To a guest who is in, sealed; to nobody else.
+    fn send(&mut self, to: SocketAddr, bytes: &[u8], now: Instant) {
+        if let Some(sealed) = self.door.at(to).and_then(|id| self.door.seals(id, bytes)) {
+            let _ = self.line.send_to(&sealed, to, now);
+        }
+    }
+
+    /// To every guest but the one it comes from.
+    fn pass_on(&mut self, from: u32, bytes: &[u8], now: Instant) {
+        let all: Vec<_> = self
+            .guests
+            .iter()
+            .filter(|g| g.id != from)
+            .map(|g| g.addr)
+            .collect();
+        for to in all {
+            self.send(to, bytes, now);
+        }
+    }
+
+    fn ms(&self, now: Instant) -> u64 {
+        now.duration_since(self.born).as_millis() as u64 + 1_000
+    }
+
+    fn receive(&mut self, now: Instant) {
+        let ms = self.ms(now);
+        for _ in 0..256 {
+            let (bytes, src) = match self.line.recv_from(now) {
+                Ok(got) => got,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // (A guest that closed its port makes Windows fail a receive.)
+                Err(_) => continue,
+            };
+            let way = Way::Straight(src);
+            if leonida_invite::is_ours(&bytes) {
+                self.door.hear(way, false, &bytes, ms);
+            } else if self.door.at(src).is_none() {
+                if let Some(MycpPacket::State(s)) = MycpPacket::decode(&bytes) {
+                    self.door.stranger(way, s.peer_id, ms);
+                }
+            } else if let Some(opened) = self.door.opens(way, &bytes, ms) {
+                self.hear(&opened, src, now);
+            }
+        }
+        self.door.step(ms);
+        for (way, bytes) in self.door.take_out() {
+            if let Way::Straight(to) = way {
+                let _ = self.line.send_to(&bytes, to, now);
+            }
+        }
+        for news in self.door.take_news() {
+            if matches!(news, News::In { new: true, .. }) {
+                say("un invité a montré l'invitation");
+            }
+        }
+        let _ = self.line.step(now);
+    }
+
+    fn hear(&mut self, bytes: &[u8], src: SocketAddr, now: Instant) {
+        if let Some(RelayMessage::Ping { nonce, client_ms }) = RelayMessage::decode(bytes) {
+            return self.send(src, &RelayMessage::Pong { nonce, client_ms }.encode(), now);
+        }
+        let Some(packet) = MycpPacket::decode(bytes) else {
+            return;
+        };
+        let who = self.guests.iter().position(|g| g.addr == src);
+        match packet {
+            MycpPacket::State(s) if s.kind == PKT_BYE => {
+                if let Some(i) = who {
+                    self.guests.remove(i);
+                    say("un invité est parti");
+                }
+            }
+            MycpPacket::State(s) if s.peer_id != 0 && s.peer_id != HOST_ID => {
+                let real = s.pos.iter().any(|v| v.abs() > 0.25);
+                let i = who.unwrap_or_else(|| {
+                    let (id, addr, pos) = (s.peer_id, src, [0.0; 3]);
+                    self.guests.push(Guest {
+                        id,
+                        addr,
+                        heard: now,
+                        pos,
+                        said: "",
+                        states: 0,
+                        shots: 0,
+                        hits: 0,
+                    });
+                    self.guests.len() - 1
+                });
+                let g = &mut self.guests[i];
+                (g.id, g.heard) = (s.peer_id, now);
+                if s.kind == PKT_STATE && real {
+                    (g.pos, g.states) = (s.pos, g.states + 1);
+                    let is = match s.seat_idx {
+                        _ if s.flags & FLAG_IN_VEHICLE == 0 => "à pied",
+                        _ if s.ride_host_peer_id == HOST_ID => "dans la voiture de l'hôte",
+                        0 => "au volant",
+                        _ => "passager",
+                    };
+                    if std::mem::replace(&mut g.said, is) != is {
+                        say(&format!("l'invité {} est {is}", i + 1));
+                    }
+                }
+                self.pass_on(s.peer_id, bytes, now);
+            }
+            MycpPacket::Event(e) => {
+                if let Some(i) = who {
+                    let g = &mut self.guests[i];
+                    match e.kind {
+                        CoopEventKind::Gunshot { .. } => g.shots += 1,
+                        CoopEventKind::DamageHit {
+                            target_peer_id: HOST_ID,
+                            ..
+                        } => g.hits += 1,
+                        _ => {}
+                    }
+                }
+                self.pass_on(e.peer_id, bytes, now);
+            }
+            MycpPacket::StateBag(b) => self.pass_on(b.peer_id, bytes, now),
+            MycpPacket::Chat(c) => self.pass_on(c.sender_peer_id, bytes, now),
+            MycpPacket::Share(p) => self.pass_on(p.peer_id, bytes, now),
+            _ => {}
+        }
+    }
+}
+
+fn say(what: &str) {
+    println!("[{} UTC] {what}", crate::time_of_day(SystemTime::now()));
+}
+
+/// The address and invitation a game joins with.
+pub fn invitation(port: u16, secret: &Secret) -> String {
+    leonida_invite::whole(&format!("127.0.0.1:{port}"), secret)
+}
+
+/// Hosts until its time is over. Whether a guest came and said where they are.
+pub fn run(with: &Hosting) -> std::io::Result<bool> {
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, with.port))?;
+    sock.set_nonblocking(true)?;
+    let port = sock.local_addr()?.port();
+    let door = Door::host(with.secret.clone(), &[], HOST_ID).ok_or(std::io::ErrorKind::Other)?;
+    let born = Instant::now();
+    let mut host = Host {
+        line: Line::new(sock, with.line),
+        door,
+        guests: Vec::new(),
+        born,
+    };
+    println!(
+        "Partie ouverte sur ce PC. Dans le jeu : online join:{}",
+        invitation(port, &with.secret)
+    );
+    let frame = Duration::from_secs_f32(1.0 / with.frames as f32);
+    let (mut next, mut last, mut line_at) = (born, born, born);
+    let (mut seq, mut sent, mut doing_was) = (0u16, 0u32, Doing::Stands);
+    let mut me: Option<(Me, Instant)> = None;
+    let (mut shot, mut met) = (0u32, false);
+    while born.elapsed() < Duration::from_secs(with.seconds) {
+        std::thread::sleep(Duration::from_millis(1));
+        let now = Instant::now();
+        host.receive(now);
+        if now < next {
+            continue;
+        }
+        next = (next + frame).max(now);
+        let dt = now.duration_since(last).as_secs_f32().min(0.1);
+        last = now;
+        host.guests
+            .retain(|g| now.duration_since(g.heard) < SILENCE);
+        if me.is_none()
+            && let Some(at) = host.guests.iter().find(|g| g.states > 0).map(|g| g.pos)
+        {
+            say("l'invité a dit où il est : l'hôte joue à côté de lui");
+            me = Some((Me::new([at[0] + ASIDE_M, at[1], at[2]]), now));
+            met = true;
+        }
+        let Some((who, since)) = &mut me else {
+            continue;
+        };
+        let t = now.duration_since(*since).as_secs_f32();
+        let (doing, wanted) = round(t);
+        if doing != doing_was {
+            say(&format!("l'hôte : {doing:?}"));
+            doing_was = doing;
+        }
+        who.step(doing, wanted, dt);
+        // Beside the guest, on their side of the host: a round that comes near, and hurts nobody.
+        let target = host
+            .guests
+            .first()
+            .map_or(who.middle, |g| [g.pos[0], g.pos[1] + 3.0, g.pos[2] - 0.9]);
+        seq = seq.wrapping_add(1);
+        let state = CoopStatePacket {
+            seq,
+            tx_stamp_ms: host.ms(now) as u32,
+            ..who.state(doing, target)
+        };
+        host.pass_on(HOST_ID, &state.encode(), now);
+        sent += 1;
+        if doing == (Doing::Aims { trigger: true }) && (t * 4.0) as u32 != shot {
+            shot = (t * 4.0) as u32;
+            let origin = [state.pos[0], state.pos[1], state.pos[2] + 0.6];
+            let kind = CoopEventKind::Gunshot {
+                origin,
+                target,
+                weapon_hash: PISTOL,
+                damage: 1.0,
+            };
+            host.pass_on(
+                HOST_ID,
+                &CoopEvent {
+                    peer_id: HOST_ID,
+                    kind,
+                }
+                .encode(),
+                now,
+            );
+        }
+        let around = streets(who.middle, t, with.people);
+        let (car_at, car_yaw) = who.car();
+        if seq.is_multiple_of((with.frames / 10).max(1) as u16) {
+            let (cars, people): (Vec<_>, Vec<_>) = around.iter().partition(|e| e.is_veh);
+            for chunk in encode_world_sync_chunks(HOST_ID, &cars, &people) {
+                host.pass_on(HOST_ID, &chunk, now);
+            }
+        }
+        // The car it drives is one it made appear: there before it gets in and after it is out.
+        if seq.is_multiple_of(with.frames.max(1) as u16) {
+            let car = Thing {
+                id: 1,
+                model: CAR,
+                pos: car_at,
+                turn: [car_yaw, 0.0, 0.0],
+                ..Thing::default()
+            };
+            let msg = ShareMsg::Things {
+                kind: ThingKind::Vehicle,
+                things: vec![car],
+            };
+            host.pass_on(
+                HOST_ID,
+                &SharePacket {
+                    peer_id: HOST_ID,
+                    seq,
+                    msg,
+                }
+                .encode(),
+                now,
+            );
+        }
+        if now >= line_at {
+            line_at = now + Duration::from_secs(5);
+            for (i, g) in host.guests.iter().enumerate() {
+                println!(
+                    "[{:3} s] invité {} : {} | positions reçues {} | tirs {} | coups sur l'hôte {} | envoyés {sent}",
+                    born.elapsed().as_secs(),
+                    i + 1,
+                    g.said,
+                    g.states,
+                    g.shots,
+                    g.hits
+                );
+            }
+        }
+    }
+    let bye = CoopStatePacket {
+        kind: PKT_BYE,
+        peer_id: HOST_ID,
+        flags: FLAG_IS_HOST,
+        ..Default::default()
+    };
+    host.pass_on(HOST_ID, &bye.encode(), Instant::now());
+    Ok(met)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_round_has_no_jump_from_one_place_to_another() {
+        let mut me = Me::new([0.0; 3]);
+        let mut was = me.state(Doing::Stands, [0.0; 3]);
+        let step = 0.033;
+        let (mut top, mut high) = (0.0f32, 0.0f32);
+        for i in 1..(2.0 * ROUND_S / step) as u32 {
+            let (doing, speed) = round(i as f32 * step);
+            me.step(doing, speed, step);
+            let now = me.state(doing, [0.0; 3]);
+            // (Into the car and out of it is a way on foot that nobody shows.)
+            if now.seat_idx == was.seat_idx {
+                let went = vec3_dist(now.pos, was.pos);
+                assert!(
+                    went <= vec3_len(now.vel).max(vec3_len(was.vel)) * step + 0.05,
+                    "{went} m, {doing:?}"
+                );
+            } else {
+                assert!(
+                    vec3_dist(now.pos, was.pos) < 2.5,
+                    "beside the car: {doing:?}"
+                );
+            }
+            (top, high) = (top.max(vec3_len(now.vel)), high.max(now.pos[2]));
+            was = now;
+        }
+        assert!(
+            (10.9..11.1).contains(&top) && (0.9..1.2).contains(&high),
+            "{top} m/s, {high} m up"
+        );
+    }
+
+    #[test]
+    fn the_streets_go_on_and_fit_a_packet() {
+        let now = streets([100.0, 200.0, 30.0], 5.0, Some(1));
+        let then = streets([100.0, 200.0, 30.0], 5.1, Some(1));
+        assert_eq!(
+            (
+                now.len(),
+                encode_world_sync_chunks(HOST_ID, &now, &[]).len()
+            ),
+            (13, 1)
+        );
+        for (a, b) in now.iter().zip(&then) {
+            let went = vec3_scale(vec3_sub(b.pos, a.pos), 10.0);
+            assert_eq!(a.net_id, b.net_id);
+            assert!(
+                vec3_dist(went, a.vel) < 0.2,
+                "{went:?} m/s, {:?} said",
+                a.vel
+            );
+        }
+    }
+
+    #[test]
+    fn a_player_with_the_invitation_meets_the_host() {
+        // The host waits for the guest's place before it says its own: the pretend player says theirs only once they
+        // know the host's, so a bare socket plays the guest here.
+        let secret = Secret::random().unwrap();
+        let hosting = Hosting {
+            port: 0,
+            secret: secret.clone(),
+            seconds: 6,
+            frames: 28,
+            line: Quality {
+                ping_ms: 20,
+                jitter_ms: 5,
+                loss_pct: 2,
+            },
+            people: None,
+        };
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let host = std::thread::spawn(move || run(&Hosting { port, ..hosting }).unwrap());
+        let to = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let mut door = Door::guest(secret, &[], 7, Way::Straight(to), 0).unwrap();
+        let (began, mut states, mut cars, mut buf) = (Instant::now(), 0, 0, [0; 2048]);
+        while began.elapsed() < Duration::from_secs(7) && (states < 30 || cars == 0) {
+            let ms = began.elapsed().as_millis() as u64 + 1;
+            while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if leonida_invite::is_ours(&buf[..n]) {
+                    door.hear(Way::Straight(to), false, &buf[..n], ms);
+                } else if let Some(p) = door.opens(Way::Straight(to), &buf[..n], ms) {
+                    match MycpPacket::decode(&p) {
+                        Some(MycpPacket::State(s)) if s.flags & FLAG_IS_HOST != 0 => states += 1,
+                        Some(MycpPacket::WorldSync(w)) => cars = w.entities.len(),
+                        _ => {}
+                    }
+                }
+            }
+            door.step(ms);
+            for (_, bytes) in door.take_out() {
+                sock.send_to(&bytes, to).unwrap();
+            }
+            if let Some(id) = door.at(to) {
+                let state = CoopStatePacket {
+                    peer_id: 7,
+                    pos: [50.0, 60.0, 20.0],
+                    ..Default::default()
+                };
+                sock.send_to(&door.seals(id, &state.encode()).unwrap(), to)
+                    .unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(states >= 30 && cars == 7, "{states} states, {cars} cars");
+        assert!(host.join().unwrap());
+    }
+}

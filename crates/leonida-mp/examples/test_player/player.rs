@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use leonida_invite::{Door, News, Way, Why};
 use leonida_mp::*;
 
+use crate::line::Line;
 use crate::race::Race;
 use crate::ride::{Ride, Riding};
 use crate::share::Share;
@@ -138,7 +139,7 @@ pub struct Player {
     index: usize,
     scenario: Scenario,
     seconds: f32,
-    sock: UdpSocket,
+    line: Line,
     /// The host's address, and the door it is shown the invitation at; without one, an older game.
     to: SocketAddr,
     door: Option<Door>,
@@ -209,7 +210,7 @@ impl Player {
             index,
             scenario: config.scenario,
             seconds: config.seconds as f32,
-            sock,
+            line: Line::new(sock, config.line),
             to: config.to,
             door: config
                 .secret
@@ -293,8 +294,8 @@ impl Player {
     }
 
     fn send_as_it_is(&mut self, bytes: &[u8]) {
-        match self.sock.send(bytes) {
-            Ok(_) => self.sent += 1,
+        match self.line.send_to(bytes, self.to, Instant::now()) {
+            Ok(()) => self.sent += 1,
             Err(e) => self.note_error(e.kind()),
         }
     }
@@ -310,10 +311,12 @@ impl Player {
     }
 
     pub fn receive(&mut self, now: Instant) {
-        let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
+        if let Err(e) = self.line.step(now) {
+            self.note_error(e.kind());
+        }
         for _ in 0..256 {
-            match self.sock.recv(&mut buf) {
-                Ok(n) => self.take(&buf[..n], now),
+            match self.line.recv_from(now) {
+                Ok((bytes, _)) => self.take(&bytes, now),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => self.note_error(e.kind()),
             }

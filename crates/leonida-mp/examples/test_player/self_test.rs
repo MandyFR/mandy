@@ -224,6 +224,7 @@ fn run_case(case: &Case) -> Result<String, String> {
         },
         places: if case.title == SHORT_RIDE { 2 } else { 4 },
         ride: (case.title == SHORT_RIDE).then_some(Duration::from_secs(2)),
+        line: Default::default(),
     };
     let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
     let players_ports_closed = case.scenario == Scenario::Vanish;
@@ -588,6 +589,7 @@ fn turned_away(secret: Option<Secret>) -> Result<String, String> {
         outfit: Outfit::Own,
         places: 4,
         ride: None,
+        line: Default::default(),
     };
     let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
     ensure(host.finish().is_empty(), "l'hôte l'a laissé entrer")?;
@@ -611,6 +613,7 @@ fn no_host() -> Result<String, String> {
         outfit: Outfit::Own,
         places: 4,
         ride: None,
+        line: Default::default(),
     };
     let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
     ensure(!players[0].met_host(), "succès annoncé sans hôte")?;
