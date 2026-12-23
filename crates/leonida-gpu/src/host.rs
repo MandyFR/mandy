@@ -18141,6 +18141,8 @@ impl Meter {
             busy,
         );
         crate::hostmem::second();
+        // What a long session changes, a line a minute.
+        crate::longsession::second(elapsed.as_secs_f64(), fps, gpu, draws);
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         // Why frame generation, asked for, shows nothing.
