@@ -39,6 +39,8 @@ struct Net {
     said: Vec<Said>,
     /// What is lost on the way.
     lose: Box<dyn FnMut(&Said) -> bool>,
+    /// Each hears the others as games of this version.
+    version: Option<u8>,
 }
 
 impl Net {
@@ -66,6 +68,7 @@ impl Net {
             pcs: vec![host],
             said: vec![],
             lose: Box::new(|_| false),
+            version: None,
         }
     }
 
@@ -136,7 +139,10 @@ impl Net {
         }
         // In a room the relay says where each one is; the host of a direct session knows nobody.
         let room = self.pcs.iter().any(|p| !p.door.place.is_empty());
-        for (from, at, way, bytes) in out {
+        for (from, at, way, mut bytes) in out {
+            if let Some(version) = self.version {
+                bytes[7] = version;
+            }
             let known = room && at == addr(from);
             let there = |p: &&mut Pc| match way {
                 Way::Straight(to) => p.at == to,
@@ -225,6 +231,49 @@ fn a_guest_with_another_secret_is_refused_and_stays_out() {
     assert!(!net.door(EVE).is_in() && net.door(HOST).at(addr(EVE)).is_none());
     assert_eq!(net.door(EVE).take_news()[0], News::Refused(Why::Wrong));
     assert!(net.door(HOST).take_news().is_empty() && net.door(HOST).members().count() == 0);
+}
+
+#[test]
+fn a_game_of_another_version_is_told_so_and_is_not_in() {
+    for room in [false, true] {
+        let mut net = if room { Net::room() } else { Net::direct() };
+        net.version = Some(9);
+        if room {
+            net.enters(ANA, secret());
+        } else {
+            net.calls(ANA, secret());
+        }
+        net.run(1_000);
+        let news = net.door(ANA).take_news();
+        assert_eq!(news.first(), Some(&News::Refused(Why::Version)), "{room}");
+        assert!(!net.door(ANA).is_in() && net.door(HOST).members().count() == 0);
+        assert!(net.door(HOST).take_news().is_empty());
+        // The host said no more than it was sent.
+        let most = |who| {
+            let said = net.said.iter().filter(|s| s.0 == who);
+            said.map(|s| s.3.len()).max().unwrap()
+        };
+        assert!(most(HOST) <= most(ANA));
+    }
+    // Nobody else ends it: they do not know what this player said.
+    let mut guest = Door::guest(secret(), &[], ANA, Way::Straight(addr(HOST)), 0).unwrap();
+    guest.step(1_000);
+    for version in [4, 9] {
+        let say = Say::Refuse {
+            echo: [0; ECHO],
+            why: Why::Version.number(),
+        };
+        let mut forged = Packet {
+            from: HOST,
+            to: ANA,
+            say,
+        }
+        .encode();
+        forged[7] = version;
+        guest.hear(Way::Straight(addr(HOST)), false, &forged, 1_016);
+        guest.hear(Way::Straight(addr(HOST)), false, &forged[..16], 1_016);
+        assert!(guest.take_news().is_empty());
+    }
 }
 
 /// They answer the question, from their own address, as anybody can: it was all it took.

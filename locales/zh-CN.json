@@ -343,6 +343,7 @@
         "online.err.join_text": "这不是邀请。例如：K7M-9P2-4HTQ-XB7P。",
         "online.err.invite_short": "请复制完整的邀请：代码或地址后面还有八个字符。",
         "online.err.invite_wrong": "这个邀请不是此会话的。请向朋友要现在的邀请。",
+        "online.err.version": "此会话由另一个版本的 Mandy 开启。请在每台电脑上更新后再试。",
         "online.invite_old": "请复制完整的邀请 (Mandy 2.2.0+)",
         "online.err.not_said": "消息未发送。",
         "online.warning": "其他玩家、代码服务器、Cloudflare 和 Google 能看到你的 IP 地址：只和你认识的人一起玩。",

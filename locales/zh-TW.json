@@ -342,6 +342,7 @@
         "online.err.join_text": "這不是邀請。例如：K7M-9P2-4HTQ-XB7P。",
         "online.err.invite_short": "請複製完整的邀請：代碼或位址後面還有八個字元。",
         "online.err.invite_wrong": "這個邀請不是此連線場次的。請向朋友要現在的邀請。",
+        "online.err.version": "此連線場次由另一個版本的 Mandy 開啟。請在每台電腦上更新後再試。",
         "online.invite_old": "請複製完整的邀請 (Mandy 2.2.0+)",
         "online.err.not_said": "訊息未傳送。",
         "online.warning": "其他玩家、代碼伺服器、Cloudflare 和 Google 看得到你的 IP 位址：只和你認識的人一起玩。",

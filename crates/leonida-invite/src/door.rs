@@ -14,7 +14,9 @@ use std::sync::mpsc::{Receiver, channel};
 use crate::crypto::{About, Agreed, COOKIE, Came, Cookies, EPOCH, Half, PROOF, RoomKey, SALT};
 use crate::crypto::{SEALED, SHARE, Secret, Strong, Voice, random};
 use crate::limits::{Limits, Source};
-use crate::wire::{BACK, ECHO, Packet, SEALED_HEAD, Say, is_sealed, number, opened, to_seal};
+use crate::wire::{
+    BACK, ECHO, Packet, SEALED_HEAD, Say, another, is_sealed, number, opened, to_seal,
+};
 
 /// How a packet came or goes: straight from an address, or through the room's relay, which says
 /// which of its players sent it.
@@ -49,6 +51,8 @@ pub enum Why {
     Full,
     /// Another session is at this address now.
     Over,
+    /// The game there has another version, and says other things in a session.
+    Version,
 }
 
 impl Why {
@@ -58,11 +62,12 @@ impl Why {
             Why::Wrong => 2,
             Why::Full => 3,
             Why::Over => 4,
+            Why::Version => 5,
         }
     }
 
     fn of(number: u8) -> Option<Self> {
-        [Why::Short, Why::Wrong, Why::Full, Why::Over]
+        [Why::Short, Why::Wrong, Why::Full, Why::Over, Why::Version]
             .into_iter()
             .find(|w| w.number() == number)
     }
@@ -607,6 +612,7 @@ impl Door {
     /// address; nobody is shown anything anywhere else.
     pub fn hear(&mut self, way: Way, known: bool, bytes: &[u8], now_ms: u64) {
         let Some(Packet { from, to, say }) = Packet::decode(bytes) else {
+            self.hear_another(way, bytes);
             return;
         };
         // (The relay says who sent what it brings.)
@@ -644,6 +650,25 @@ impl Door {
                 proof,
                 epoch,
             } => self.here(way, known, from, cookie, (proof, epoch), now_ms),
+        }
+    }
+
+    /// A packet of a game of another version. Who knocks at a host is told, in a packet every version reads; a guest
+    /// learns it as well from a host that says anything back.
+    fn hear_another(&mut self, way: Way, bytes: &[u8]) {
+        let Some((from, echo)) = another(bytes) else {
+            return;
+        };
+        if self.hosts {
+            if let Some(echo) = echo {
+                let why = Why::Version.number();
+                self.send(way, from, Say::Refuse { echo, why });
+            }
+        } else if !self.is_in()
+            && self.is_host(way, from)
+            && bytes.windows(BACK).any(|said| *said == self.knock)
+        {
+            self.news.push(News::Refused(Why::Version));
         }
     }
 
@@ -1013,12 +1038,17 @@ impl Door {
     }
 
     fn refused(&mut self, way: Way, from: u32, of: [u8; ECHO], why: u8) {
-        let Call::Proved { echo, .. } = &self.call else {
-            return;
+        let why = Why::of(why);
+        let said = match &self.call {
+            Call::Proved { echo, .. } => *echo == of,
+            // Before anything was proved a host says only that it has another version, to what this player sent it.
+            Call::Opened { half, .. } if why == Some(Why::Version) => half.share[..ECHO] == of,
+            Call::Knocks if why == Some(Why::Version) => self.knock[..ECHO] == of,
+            _ => false,
         };
         if self.is_host(way, from)
-            && *echo == of
-            && let Some(why) = Why::of(why)
+            && said
+            && let Some(why) = why
         {
             self.call = Call::Knocks;
             self.news.push(News::Refused(why));

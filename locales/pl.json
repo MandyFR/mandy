@@ -339,6 +339,7 @@
         "online.err.join_text": "To nie jest zaproszenie. Przykład: K7M-9P2-4HTQ-XB7P.",
         "online.err.invite_short": "Skopiuj całe zaproszenie: po kodzie lub adresie jest osiem znaków.",
         "online.err.invite_wrong": "To zaproszenie nie jest do tej sesji. Poproś znajomego o obecne.",
+        "online.err.version": "Sesję otwarto w innej wersji Mandy niż Twoja. Zaktualizujcie ją na każdym komputerze i spróbuj ponownie.",
         "online.invite_old": "Skopiuj całe zaproszenie (Mandy 2.2.0+)",
         "online.err.not_said": "Wiadomość nie została wysłana.",
         "online.warning": "Twój adres IP widzą inni gracze, serwer kodów, Cloudflare i Google: graj tylko z ludźmi, których znasz.",

@@ -15,8 +15,12 @@ pub const KIND: u8 = 0xA8;
 /// one of any other kind, whole.
 const SEALED_KIND: u8 = 0xA9;
 const SEALED_WHOLE: u8 = 0xAA;
-/// Leonida's mark, then the version of these packets; another version is not read.
-const MARK: [u8; 2] = [b'M', 3];
+/// Leonida's mark, then the version of all that is said in a session, these packets and those sealed after them: one
+/// more each time one of them changes. Nobody is in a session of another version: what comes from there is not read but
+/// for a refusal, which every version from 4 on has as it is here, and so has it the start of a knock ([`another`]).
+const MARK: [u8; 2] = [b'M', 4];
+const OPENS: u8 = 2;
+const REFUSES: u8 = 6;
 const HEAD: usize = 17;
 /// The start of the guest's half: which exchange an answer is for.
 pub(crate) const ECHO: usize = 8;
@@ -92,6 +96,18 @@ pub fn who_asks(bytes: &[u8]) -> Option<u32> {
     }
 }
 
+/// Of one of these packets of a game of another version, who it says it is from and the start of what it holds: of a
+/// knock, what a refusal gives back.
+pub(crate) fn another(bytes: &[u8]) -> Option<(u32, Option<[u8; ECHO]>)> {
+    if !is_ours(bytes) || bytes[6] != MARK[0] || bytes[7] == MARK[1] {
+        return None;
+    }
+    let from = u32::from_le_bytes(bytes[9..13].try_into().ok()?);
+    let share = bytes.get(HEAD + COOKIE..HEAD + COOKIE + ECHO);
+    let echo = share.filter(|_| bytes[8] == OPENS);
+    (from != 0).then_some((from, echo.and_then(|s| s.try_into().ok())))
+}
+
 /// The readable start of a sealed packet: the frame, the kind and the packet's number.
 pub(crate) const SEALED_HEAD: usize = 6 + 6;
 /// What sealing adds to a packet of the protocol.
@@ -140,7 +156,7 @@ impl Packet {
             Say::Ask { cookie, salt, back } => {
                 (1, [cookie.as_slice(), salt.as_slice(), back].concat())
             }
-            Say::Open { cookie, share } => (2, [*cookie, *share].concat()),
+            Say::Open { cookie, share } => (OPENS, [*cookie, *share].concat()),
             Say::Reply { echo, share } => (3, [echo.as_slice(), share.as_slice()].concat()),
             Say::Proof { echo, proof, epoch } => {
                 (4, [echo.as_slice(), proof.as_slice(), epoch].concat())
@@ -153,7 +169,7 @@ impl Packet {
                 5,
                 [echo.as_slice(), proof.as_slice(), sealed.as_slice()].concat(),
             ),
-            Say::Refuse { echo, why } => (6, [echo.as_slice(), &[*why]].concat()),
+            Say::Refuse { echo, why } => (REFUSES, [echo.as_slice(), &[*why]].concat()),
             Say::Here {
                 cookie,
                 proof,
@@ -172,7 +188,7 @@ impl Packet {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        if !is_ours(bytes) || bytes[6..8] != MARK {
+        if !is_ours(bytes) || bytes[6] != MARK[0] || (bytes[7] != MARK[1] && bytes[8] != REFUSES) {
             return None;
         }
         let number = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -184,7 +200,7 @@ impl Packet {
                 salt: rest.take()?,
                 back: rest.take()?,
             },
-            2 => Say::Open {
+            OPENS => Say::Open {
                 cookie: rest.take()?,
                 share: rest.take()?,
             },
@@ -202,7 +218,7 @@ impl Packet {
                 proof: rest.take()?,
                 sealed: rest.take()?,
             },
-            6 => Say::Refuse {
+            REFUSES => Say::Refuse {
                 echo: rest.take()?,
                 why: rest.take::<1>()?[0],
             },

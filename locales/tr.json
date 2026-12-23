@@ -340,6 +340,7 @@
         "online.err.join_text": "Bu bir davet değil. Örnek: K7M-9P2-4HTQ-XB7P.",
         "online.err.invite_short": "Davetin tamamını kopyalayın: kodun ya da adresin ardından sekiz harf daha var.",
         "online.err.invite_wrong": "Bu davet bu oturumun değil. Arkadaşınızdan şimdikini isteyin.",
+        "online.err.version": "Oturum, sizinkinden farklı bir Mandy sürümüyle açılmış. Her bilgisayarda güncelleyin, sonra yeniden deneyin.",
         "online.invite_old": "Davetin tamamını kopyalayın (Mandy 2.2.0+)",
         "online.err.not_said": "Mesaj gönderilmedi.",
         "online.warning": "IP adresinizi diğer oyuncular, kod sunucusu, Cloudflare ve Google görür: yalnızca tanıdığınız kişilerle oynayın.",

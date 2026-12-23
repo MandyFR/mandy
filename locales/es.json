@@ -341,6 +341,7 @@
         "online.err.join_text": "No es una invitación. Ejemplo: K7M-9P2-4HTQ-XB7P.",
         "online.err.invite_short": "Copia la invitación entera: hay ocho letras después del código o la dirección.",
         "online.err.invite_wrong": "Esta invitación no es la de esta partida. Pide a tu amigo la que tiene ahora.",
+        "online.err.version": "La partida se abrió con otra versión de Mandy distinta de la tuya. Actualizadla en todos los PC y vuelve a intentarlo.",
         "online.invite_old": "Copia la invitación entera (Mandy 2.2.0+)",
         "online.err.not_said": "El mensaje no se envió.",
         "online.warning": "Tu dirección IP la ven los demás jugadores, el servidor de los códigos, Cloudflare y Google: juega solo con gente que conozcas.",

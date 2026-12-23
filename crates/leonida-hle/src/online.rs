@@ -432,6 +432,7 @@ fn turned_away() -> Option<String> {
         Why::Wrong => "online.err.invite_wrong",
         Why::Full => "online.err.full",
         Why::Over => "online.done.ended",
+        Why::Version => "online.err.version",
     };
     Some(t(key).to_owned())
 }

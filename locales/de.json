@@ -343,6 +343,7 @@
         "online.err.join_text": "Das ist keine Einladung. Beispiel: K7M-9P2-4HTQ-XB7P.",
         "online.err.invite_short": "Kopieren Sie die ganze Einladung: Nach dem Code oder der Adresse kommen acht Zeichen.",
         "online.err.invite_wrong": "Diese Einladung gehört nicht zu dieser Sitzung. Fragen Sie Ihren Freund nach der aktuellen.",
+        "online.err.version": "Die Sitzung läuft mit einer anderen Version von Mandy als Ihre. Aktualisieren Sie sie auf jedem PC und versuchen Sie es erneut.",
         "online.invite_old": "Die ganze Einladung kopieren (Mandy 2.2.0+)",
         "online.err.not_said": "Die Nachricht wurde nicht gesendet.",
         "online.warning": "Ihre IP-Adresse sehen die anderen Spieler, der Server für die Codes, Cloudflare und Google: Spielen Sie nur mit Leuten, die Sie kennen.",

@@ -339,6 +339,7 @@
         "online.err.join_text": "Isto não é um convite. Exemplo: K7M-9P2-4HTQ-XB7P.",
         "online.err.invite_short": "Copie o convite inteiro: há oito letras depois do código ou do endereço.",
         "online.err.invite_wrong": "Este convite não é desta sessão. Peça ao seu amigo o que ele tem agora.",
+        "online.err.version": "A sessão foi aberta com uma versão do Mandy diferente da sua. Atualizem em todos os PCs e tente de novo.",
         "online.invite_old": "Copie o convite inteiro (Mandy 2.2.0+)",
         "online.err.not_said": "A mensagem não foi enviada.",
         "online.warning": "Seu endereço IP é visto pelos outros jogadores, pelo servidor dos códigos, pela Cloudflare e pelo Google: jogue só com pessoas que você conhece.",
