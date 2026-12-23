@@ -94,7 +94,7 @@
 //! tells; a record that carries no entry, or one that ended) are kept in
 //! maps by the record's words ([`SHARED`]), and a change finds those it
 //! meets by their range ([`RANGED_PLACED`]) and says so on the view. All
-//! let a view go that no list used for [`IDLE_FRAMES`] frames ([`sweep`]).
+//! let a view go that no list used for [`IDLE_FRAMES`] frames or a few more ([`sweep`]).
 //!
 //! **Views of per-frame memory** are not kept so. A placed buffer view
 //! whose memory lies in the title's graphics heap (the transient pool and
@@ -139,13 +139,24 @@ const BLOCK: u32 = 256;
 /// the submitting thread looks.
 const IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
+/// How often a kept view's last use is written, in frames, with
+/// `LEONIDA_STAGE_TOUCH_SELDOM` ([`touch`]).
+const TOUCH_FRAMES: u64 = 4;
 /// The part of the tables' pages one sweep looks at: a quarter.
 const SWEEP_PARTS: usize = 4;
 /// Frames after the title placed its alias pool anew in which each frame's
 /// sweep looks at the whole tables ([`Pace`]): the three the title may have
-/// recorded ahead, [`IDLE_FRAMES`] for the views nothing ends but their
-/// disuse, and as many again for objects it releases later.
+/// recorded ahead, [`idle_frames`] for the views nothing ends but their
+/// disuse, and some for objects it releases later.
 const RESET_FRAMES: u64 = 12;
+const _: () = assert!(RESET_FRAMES >= 3 + idle_frames(true));
+
+/// Frames after the last use *written* of a kept view at which it is let go:
+/// [`IDLE_FRAMES`], and with uses written `seldom` ([`touch`]) the frames the
+/// one written may be behind the last.
+const fn idle_frames(seldom: bool) -> u64 {
+    if seldom { IDLE_FRAMES + TOUCH_FRAMES - 1 } else { IDLE_FRAMES }
+}
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -1596,9 +1607,23 @@ fn now() -> u64 {
 }
 
 /// A use at frame `now` noted in `used`: written only if it is another
-/// frame's, so a view's word is written once a frame, not at every use.
+/// frame's, so a view's word is written once a frame, not at every use; with
+/// `LEONIDA_STAGE_TOUCH_SELDOM`, once in [`TOUCH_FRAMES`]. The word lies in the
+/// line of memory every thread that names the view reads its slot from, and
+/// each write takes that line from all of them. (From a GPL-3.0 port, see
+/// docs/credits.md; there views are let go by the same count as before, so one
+/// used now and then goes sooner: here never sooner, [`idle_frames`].)
+#[inline]
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) != now {
+    touch_every(used, now, if crate::perf_flags::stage_touch_seldom() { TOUCH_FRAMES } else { 1 });
+}
+
+/// [`touch`], written if the use written last is `every` frames old or older
+/// (or none is: 0).
+#[inline]
+fn touch_every(used: &AtomicU64, now: u64, every: u64) {
+    let last = used.load(Relaxed);
+    if last == 0 || now.wrapping_sub(last) >= every {
         used.store(now, Relaxed);
     }
 }
@@ -2431,6 +2456,7 @@ fn sweep_table_incremental(
     now: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
+    let idle = idle_frames(crate::perf_flags::stage_touch_seldom());
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
     if alloc_count == 0 {
         return 0;
@@ -2449,7 +2475,7 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2485,7 +2511,7 @@ fn sweep_table_incremental(
 
 /// Every [`SWEEP_FRAMES`] frames, and at every frame after a change of the
 /// render size ([`Pace`]): lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
+/// for [`idle_frames`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
@@ -2497,6 +2523,7 @@ pub(crate) fn sweep() {
     let Some(whole) = PACE.lock().unwrap_or_else(|e| e.into_inner()).due(frame, placements) else { return };
     let parts = if whole { 1 } else { SWEEP_PARTS };
     let now = frame + 1;
+    let idle_for = idle_frames(crate::perf_flags::stage_touch_seldom());
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
@@ -2519,7 +2546,7 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle_for < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
@@ -2883,7 +2910,7 @@ pub(crate) fn line(frames: f64) {
          kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory), {:.1} staged views \
          they cleared at the event and {:.1} kept by address they met at the event, {:.1} met by one while made, {:.1} \
          kept by address found met at a use; let go {:.1} \
-         kept views of table entries and {:.1} kept by address (idle {IDLE_FRAMES} frames, or cleared); now {kept} kept \
+         kept views of table entries and {:.1} kept by address (idle {} frames, or cleared); now {kept} kept \
          views of table entries ({ranged} with a range), {placed} kept by address ({ranged_placed} with a range), {taken} of \
          {slots} staging slots handed out ({back} given back)",
         per(N::Made + 0) + per(N::Made + 1) + per(N::Made + 2) + per(N::Made + 3) + per(N::Nulls.into()),
@@ -2915,6 +2942,7 @@ pub(crate) fn line(frames: f64) {
         per(N::Stale.into()),
         per(N::LetGo.into()),
         per(N::LetGoPlaced.into()),
+        idle_frames(crate::perf_flags::stage_touch_seldom()),
     );
     let [alive, _, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
     let held: usize = {
@@ -3364,6 +3392,101 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    /// Uses written seldom let no view go sooner than uses written each
+    /// frame, whatever frames it is used in, and at most
+    /// [`TOUCH_FRAMES`] - 1 frames later.
+    #[test]
+    fn a_view_whose_uses_are_written_seldom_goes_no_sooner() {
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..4000u64 {
+            let (each, seldom) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut gone = [None, None];
+            for now in 1000..1040u64 {
+                // The sweep looks before the frame's lists or after them.
+                let sweep = |gone: &mut [Option<u64>; 2]| {
+                    for (gone, (used, idle)) in gone.iter_mut().zip([(&each, idle_frames(false)), (&seldom, idle_frames(true))]) {
+                        let used = used.load(Relaxed);
+                        if used != 0 && used + idle < now {
+                            gone.get_or_insert(now);
+                        }
+                    }
+                };
+                if round % 2 == 0 {
+                    sweep(&mut gone);
+                }
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                // (Used in one frame of 1 to 8, until frame 1025.)
+                if gone == [None, None] && now < 1025 && random % (1 + round % 8) == 0 {
+                    touch_every(&each, now, 1);
+                    touch_every(&seldom, now, TOUCH_FRAMES);
+                    assert!(now - seldom.load(Relaxed) < TOUCH_FRAMES);
+                }
+                if round % 2 == 1 {
+                    sweep(&mut gone);
+                }
+                if gone[1].is_some() {
+                    assert!(gone[0].is_some(), "let go at {now}, still kept with its uses written each frame");
+                }
+            }
+            let used = each.load(Relaxed);
+            if used != 0 {
+                let [each, seldom] = gone.map(|g| g.expect("let go in the end"));
+                assert!(each <= seldom && seldom < each + TOUCH_FRAMES, "{each} {seldom}, last used {used}");
+            }
+        }
+    }
+
+    /// What a recording thread pays to find a view others name too: 6,000 of
+    /// 80,000 views, all of them named by every thread in every frame.
+    /// `cargo test --release -p leonida-gpu --lib bench_a_view_every_thread_names -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench; run alone"]
+    fn bench_a_view_every_thread_names() {
+        const VIEWS: u32 = 80_000;
+        const NAMED: usize = 6_000;
+        const FRAMES: u64 = 200;
+        make_pages(VIEWS);
+        let named: Vec<u32> = (0..NAMED as u32).map(|n| n.wrapping_mul(0x9e37_79b1) % VIEWS).collect();
+        for threads in [1usize, 4, 8] {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..6 {
+                for (best, every) in best.iter_mut().zip([1, TOUCH_FRAMES]) {
+                    let frame = std::sync::Barrier::new(threads);
+                    let took: u64 = std::thread::scope(|s| {
+                        let all: Vec<_> = (0..threads)
+                            .map(|t| {
+                                let (frame, named) = (&frame, &named);
+                                s.spawn(move || {
+                                    let (mut took, mut found) = (0u64, 0u64);
+                                    for now in 1..=FRAMES {
+                                        frame.wait();
+                                        let began = std::time::Instant::now();
+                                        for n in 0..NAMED {
+                                            // (Each from a place of its own.)
+                                            let i = named[(n + t * NAMED / threads) % NAMED];
+                                            let e = entry(i).expect("its page is made");
+                                            found += e.key.load(Acquire) + e.view.load(Acquire) as u64;
+                                            touch_every(&e.used, now, every);
+                                        }
+                                        took += began.elapsed().as_nanos() as u64;
+                                    }
+                                    std::hint::black_box(found);
+                                    took
+                                })
+                            })
+                            .collect();
+                        all.into_iter().map(|t| t.join().unwrap()).sum()
+                    });
+                    named.iter().for_each(|&i| entry(i).unwrap().used.store(0, Relaxed));
+                    *best = best.min(took as f64 / (threads as u64 * FRAMES * NAMED as u64) as f64);
+                }
+            }
+            println!("a view found that {threads} threads name in a frame: {:.1} -> {:.1} ns", best[0], best[1]);
+        }
     }
 
     #[test]
