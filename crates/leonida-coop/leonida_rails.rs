@@ -74,7 +74,9 @@ fn hide_own_trains(base: u64, rvas: &RvaTable, player: [f32; 3], mine: u64) {
     let mut comes = Vec::new();
     unseen.retain(|u| {
         let there = still_stands(base, rvas, u.0, u.1);
-        if there && (theirs.contains(&u.0) || rides_in(base, rvas, u.0).is_some_and(|w| theirs.contains(&w))) {
+        // (One the title is done with, or still at, is looked at again the next time.)
+        let whole = || has_a_body(rvas, u.0) && !is_torn(base, rvas, u.0);
+        if there && (theirs.contains(&u.0) || rides_in(base, rvas, u.0).is_some_and(|w| theirs.contains(&w))) && whole() {
             comes.push(u.0);
             return false;
         }
