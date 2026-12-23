@@ -13371,6 +13371,7 @@ impl Host {
                 tracing::info!(views = keys.len(), slots, "alias pool: slots of a past placement made null (LEONIDA_ALIAS_LET_GO)");
             }
         }
+        crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());

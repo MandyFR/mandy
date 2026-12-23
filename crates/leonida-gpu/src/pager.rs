@@ -1746,6 +1746,12 @@ static ELASTIC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// takes differences.
 static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
+/// [`BUDGET_REFUSALS`] now: another count than before says the title's
+/// streaming wants room (`crate::cardmem::placeline`).
+pub(crate) fn budget_refusals() -> u64 {
+    BUDGET_REFUSALS.load(Relaxed)
+}
+
 /// The bounds of the elastic budget, if it is armed: with the budget
 /// automatic for a small card (`from`, [`BUDGET_AUTO`]) and the switch `on`,
 /// the automatic budget `floor` to the title's own `own`, both in bytes. A
