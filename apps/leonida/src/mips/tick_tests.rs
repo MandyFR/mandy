@@ -913,15 +913,20 @@ fn the_same_jobs_give_the_same_writes_in_the_same_order() {
         r.frame.set(r.frame.get() + 1);
     }
     let trace = r.trace.borrow_mut().take().expect("noted");
-    // Every texture let go: nothing of a handle stays anywhere.
+    // Every texture let go (once no job has it): nothing of a handle stays
+    // anywhere.
     assert!(leonida_gpu::tickrig::held()[0] > 100);
+    let ticks = || {
+        for _ in 0..4 {
+            r.tick();
+            wait_landed(r);
+            settle();
+            r.frame.set(r.frame.get() + 1);
+        }
+    };
+    ticks();
     r.ask_none();
-    for _ in 0..8 {
-        r.tick();
-        wait_landed(r);
-        settle();
-        r.frame.set(r.frame.get() + 1);
-    }
+    ticks();
     // (With the releases made beside, they are a moment later.)
     let since = Instant::now();
     while leonida_gpu::tickrig::held() != [0; 4] && since.elapsed().as_secs() < 5 {
@@ -932,7 +937,7 @@ fn the_same_jobs_give_the_same_writes_in_the_same_order() {
     assert_eq!(trace.hash.finalize().to_hex()[..32], *BEFORE);
 }
 
-const BEFORE: &str = "3c99465ef98f38313b7d44f8fff9b814";
+const BEFORE: &str = "a27ef3aca6e2f91647a1aa90d0cc11f3";
 
 /// A timed tick runs; the measure is over.
 static TICKS: AtomicBool = AtomicBool::new(false);

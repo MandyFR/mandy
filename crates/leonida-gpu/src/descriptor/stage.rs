@@ -3130,6 +3130,30 @@ mod tests {
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
     }
 
+    /// The views of a mip handle are given an entry each, once, whatever their
+    /// number, and all end with the handle; those of another handle and of
+    /// title memory stand.
+    #[test]
+    fn a_handles_views_are_named_once_until_it_is_let_go() {
+        let handle = crate::mips::HANDLE | 0x0BAD_0021;
+        let (other, memory) = (handle + 1, 0x7FF1_2345_6000u64);
+        let key = |n: u64| 0x5EED_0000_0000_0000 | n;
+        let all = || (0..4).map(|n| named(key(n), handle).expect("room")).collect::<Vec<_>>();
+        let first = all();
+        let beside = [(key(10), other), (key(20), memory)].map(|(key, place)| (key, place, named(key, place)));
+        assert_eq!(all(), first, "found again");
+        assert_eq!(first.iter().map(|e| e.0).collect::<BTreeSet<_>>().len(), 4, "an entry each");
+        left(handle, handle + 1);
+        for &(i, generation) in &first {
+            assert!(PLACED_TABLE.made(i).unwrap().generation.load(Acquire) > generation, "ended");
+        }
+        for (key, place, entry) in beside {
+            assert_eq!(named(key, place), entry, "stands");
+        }
+        assert!(!first.contains(&named(key(0), handle).unwrap()), "given out anew");
+        [handle, other, memory].into_iter().for_each(|place| left(place, place + 1));
+    }
+
     /// A change meets the ranges a look at every one of them finds, of memory
     /// and of mip handles; one told of a handle asks the handles' class alone,
     /// or all of them once a handle's range was of another.
