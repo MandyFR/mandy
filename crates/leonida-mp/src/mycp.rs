@@ -4017,6 +4017,8 @@ pub enum MycpPacket {
     Share(crate::share::SharePacket),
     /// Leonida's own too (`time.rs`).
     Time(crate::time::TimePacket),
+    /// And `sure.rs`.
+    Sure(crate::sure::SurePacket),
 }
 
 impl MycpPacket {
@@ -4033,6 +4035,7 @@ impl MycpPacket {
             Self::KillNotice(p) => p.encode(),
             Self::Share(p) => p.encode(),
             Self::Time(p) => p.encode(),
+            Self::Sure(p) => p.encode(),
         }
     }
 
@@ -4054,6 +4057,7 @@ impl MycpPacket {
             PKT_PARTY_SYNC => PartySyncPacket::decode(buf).map(Self::PartySync),
             PKT_CHAT => ChatPacket::decode(buf).map(Self::Chat),
             PKT_KILL_NOTICE => KillNoticePacket::decode(buf).map(Self::KillNotice),
+            crate::sure::PKT_SURE => crate::sure::SurePacket::decode(buf).map(Self::Sure),
             crate::time::PKT_TIME => crate::time::TimePacket::decode(buf).map(Self::Time),
             crate::share::PKT_SHARE => crate::share::SharePacket::decode(buf).map(Self::Share),
             _ => None,

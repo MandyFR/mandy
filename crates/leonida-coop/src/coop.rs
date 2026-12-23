@@ -1558,6 +1558,7 @@ struct RemotePeer {
     ragdoll_vel: [f32; 3],
     state_bag_rev: u16,
     ways: Ways, // Leonida: `leonida_course.rs`.
+    sure: std::cell::RefCell<Sure>, // Leonida: `leonida_sure.rs`.
     clock_mapper: SenderClockMapper,
     /// `v4.1.5`: Live peer Passive Mode, typing indicator & Driver-Is-Always-Owner vehicle net ID.
     is_passive: bool,
@@ -7258,6 +7259,10 @@ fn udp_out_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
 
 /// Transmits an encoded `MYCP` v3 datagram cleanly across direct UDP AND/OR transparent `MYRL` relay.
 fn send_raw_to_all_locked(rt: &CoopRuntime, bytes: &[u8]) -> bool {
+    // Leonida: what is said once goes until it is there.
+    if let Some(sent) = say_surely(rt, bytes) {
+        return sent;
+    }
     // 1. Relay room mode: send direct to peers with proven UDP hole-punch; forward through relay for others!
     //    When >=1 peer is direct_verified and ONLY 1 peer needs relay, unicast `target_peer_id` so the
     //    relay NEVER echoes duplicate packets onto direct_verified peers!
@@ -17272,6 +17277,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         world_npc_damage_seq: Option<u16>,
         cutscene_sync_ext: Option<(u32, [f32; 3], f32)>,
         veh_type_icon: u8,
+        /// Leonida: said to this player alone, and passed on already (`leonida_sure.rs`).
+        surely: bool,
     }
     let extract_rx_ext = |raw: &[u8]| -> RxPacketExt {
         RxPacketExt {
@@ -17279,6 +17286,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             world_npc_damage_seq: CoopEvent::peek_world_npc_damage_seq(raw),
             cutscene_sync_ext: CoopEvent::peek_cutscene_sync_ext(raw),
             veh_type_icon: StateBagPacket::peek_veh_type_icon(raw),
+            surely: false,
         }
     };
     let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket, u64)> = Vec::new();
@@ -17945,6 +17953,18 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         if !blast_ok(&rt, &packet, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
             continue;
         }
+        // Leonida: and what is inside of one that must arrive, as if it had come alone.
+        let (rx_ext, packet) = match packet {
+            MycpPacket::Sure(said) => {
+                let Some((bytes, inside)) = hear_surely(&rt, said) else { continue };
+                if !blast_ok(&rt, &inside, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &inside, now_ms) {
+                    continue;
+                }
+                (RxPacketExt { surely: true, ..extract_rx_ext(&bytes) }, inside)
+            }
+            packet => (rx_ext, packet),
+        };
+        let is_direct_host_relay = is_direct_host_relay && !rx_ext.surely;
         match packet {
             MycpPacket::State(pkt) => {
                 if pkt.peer_id == 0 || pkt.peer_id == rt.local_peer_id {
@@ -18726,6 +18746,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         ragdoll_vel: pkt.ragdoll_vel,
                         state_bag_rev: pkt.state_bag_rev,
                         ways,
+                        sure: Default::default(),
                         clock_mapper,
                         is_passive: (pkt.flags & FLAG_PASSIVE_MODE) != 0,
                         is_typing: (pkt.flags & FLAG_TYPING_CHAT) != 0,
@@ -20397,6 +20418,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     }
                 }
             }
+            MycpPacket::Sure(_) => {}
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -20946,6 +20968,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     // 1b. Drain queued internal toasts, pump bounded 2x `DamageHit` UDP retransmissions (dropping PvP hits
     //     immediately if Friendly Fire turned OFF!), and pump 2x `EVT_VEH_RADIO` station-change retransmits.
     actions.toasts.append(&mut rt.pending_toasts);
+    no_second_copies(&mut rt); // Leonida.
     if !rt.pending_damage_hits.is_empty() {
         let ff_ok = effective_friendly_fire();
         rt.pending_damage_hits.retain(|h| !h.is_pvp || ff_ok);
@@ -21687,6 +21710,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     }
 
     ask_the_time(&mut rt, now_ms); // Leonida.
+    say_again(&rt, now_ms);
 
     // 3a. 5 s Relay Heartbeat keeps room & NAT mapping alive + 2 s `RLY_PING` measures live solo/CGNAT RTT & jitter
     //     + seamless `< 2.5 s` direct-UDP failover back to zero-copy `RLY_RELAY_FORWARD` & periodic 3-path re-punch!
@@ -22274,6 +22298,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
 include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
+include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
@@ -30451,6 +30476,7 @@ mod tests {
             ragdoll_vel: [0.0; 3],
             state_bag_rev: 0,
             ways: Ways::default(),
+            sure: Default::default(),
             clock_mapper: SenderClockMapper::new(),
             is_passive: false,
             is_typing: false,

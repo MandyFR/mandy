@@ -38,6 +38,7 @@ fn packet_speaker(packet: &MycpPacket) -> Option<u32> {
         MycpPacket::Chat(p) => Some(p.sender_peer_id),
         MycpPacket::Share(p) => Some(p.peer_id),
         MycpPacket::Time(p) => Some(p.peer_id),
+        MycpPacket::Sure(p) => Some(p.peer_id),
         MycpPacket::KillNotice(_) => None,
     }
 }

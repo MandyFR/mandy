@@ -1071,6 +1071,187 @@ const FRAMES: [[f64; 2]; 7] = [
     [5.0, 28.0],
 ];
 
+// ------------------------------------------------------------------------------------------------ what is not to come back
+
+/// Friends far apart on an ordinary line: 80 ms there and back, uneven, two packets of a hundred lost.
+const FRIENDS: Net = Net {
+    ping_ms: 80,
+    jitter_ms: 30,
+    loss_pct: 2,
+};
+
+/// At 28 frames a second, as most play it.
+#[test]
+fn friends_see_each_other_where_they_are_and_nothing_done_is_missed() {
+    let (road, mut s) = (Road::new(), Session::new(1, 3));
+    let sheet = play(&mut s, &road, FRIENDS, [28.0, 28.0]);
+    // (Metres off at that moment, in the mean and at the worst of twenty; it was 0.17 on foot and 3.2 at 23 m/s.)
+    let most = [
+        (Phase::Walk, 0.12, 0.25),
+        (Phase::Zigzag, 0.2, 0.4),
+        (Phase::StopAndGo, 0.2, 0.4),
+        (Phase::Leaps, 0.25, 0.5),
+        (Phase::Straight, 0.4, 0.8),
+        (Phase::Braking, 0.4, 0.8),
+        (Phase::Bends, 0.4, 0.8),
+    ];
+    for (phase, mean, worst) in most {
+        let at = MEASURED.iter().position(|m| m.0 == phase).unwrap();
+        let mark = &sheet.marks[at];
+        assert!(
+            mark.now_m < mean && mark.now_95 < worst && mark.jumps < 1.0,
+            "{}: {:.2} / {:.2} m, {} jumps a minute",
+            MEASURED[at].1,
+            mark.now_m,
+            mark.now_95,
+            mark.jumps
+        );
+    }
+    for (what, waits, usual, worst) in [
+        ("gets in", &sheet.gets_in, 140, 250),
+        ("gets out", &sheet.gets_out, 140, 250),
+        ("in and out at once", &sheet.again, 140, 250),
+        ("another weapon", &sheet.weapon, 140, 250),
+        ("a shot", &sheet.shots, 160, 300),
+        ("a hit", &sheet.hits, 140, 250),
+    ] {
+        assert!(
+            waits.at(0.5) < usual && waits.at(0.95) < worst && waits.twice == 0,
+            "{what}: {}",
+            waits.text()
+        );
+    }
+    assert_eq!((sheet.shots.lost, sheet.hits.lost), (0, 0));
+}
+
+/// Three friends, the second and the third through the first, who hosts, on a line that loses one packet of ten.
+#[test]
+fn what_one_guest_does_to_another_arrives_once_through_the_host() {
+    let mut s = Session::new(2, 5);
+    (s.net, s.dice) = (
+        Net {
+            loss_pct: 10,
+            ..FRIENDS
+        },
+        Dice(5),
+    );
+    s.frames(&[28.0, 15.0, 60.0]);
+    let ids = [s.engines[1].id, s.engines[2].id];
+    let (from, mut said) = (s.t + 500, 0u32);
+    let last = std::cell::Cell::new(0u32);
+    let mut came = std::collections::HashMap::new();
+    s.run(
+        12_000,
+        |i, t| {
+            let mut me = standing(i);
+            if i == 1 && said < 40 && t >= from + 200 * u64::from(said) {
+                said += 1;
+                last.set(said);
+                me.hits.push((ids[1], said as f32));
+            }
+            Some(me)
+        },
+        |i, _, seen| {
+            for (who, to, n) in &seen.hits {
+                assert_eq!((*who, *to), (ids[0], ids[1]));
+                *came.entry((i, *n as u32)).or_insert(0) += 1;
+            }
+        },
+    );
+    assert_eq!(last.get(), 40);
+    let mut whole: Vec<_> = came.into_iter().collect();
+    whole.sort_unstable();
+    let once: Vec<_> = (1..=40).map(|n| ((2, n), 1)).collect();
+    assert_eq!(whole, once, "each once, and only to the one it was for");
+}
+
+/// A loading, the map, another window in front: the game of one of them stands still, and their line does not.
+#[test]
+fn a_friend_whose_game_stands_still_is_still_there_and_stands() {
+    let mut s = Session::new(1, 9);
+    s.net = FRIENDS;
+    s.frames(&[28.0, 28.0]);
+    let from = s.t;
+    // Walks north at 4 m/s; stands still from the 3rd second to the 28th.
+    let way = |t: u64| 4.0 * (t.min(3_000) + t.max(28_000) - 28_000) as f32 / 1000.0;
+    let mut most = 0.0f32;
+    s.run(
+        32_000,
+        |i, t| {
+            let t = t - from;
+            if i == 1 && (3_000..28_000).contains(&t) {
+                return None;
+            }
+            let mut me = standing(i);
+            if i == 1 {
+                me.pos[1] += way(t);
+                me.vel = [0.0, 4.0, 0.0];
+                me.flags = ACT_RUN;
+            }
+            Some(me)
+        },
+        |i, t, seen| {
+            let t = t - from;
+            if i != 0 || t < 1_000 {
+                return;
+            }
+            let [p] = &seen.peers[..] else {
+                panic!("nobody is there at {t} ms");
+            };
+            // (What a halt is takes 77 ms to know at 28 frames a second, and the line its own time.)
+            let settles = (3_000..3_600).contains(&t) || (28_000..28_600).contains(&t);
+            let off = dist3(p.shown, add(lane(1), [0.0, way(t), 0.0]));
+            most = most.max(off);
+            assert!(off < if settles { 1.2 } else { 0.4 }, "{off} m at {t} ms");
+        },
+    );
+    assert!(most > 0.05, "they were looked at");
+}
+
+/// A slow PC among three, and one that is cut off for a while: the two others see each other as if they were alone.
+#[test]
+fn neither_a_slow_friend_nor_one_who_is_cut_off_is_felt_by_the_others() {
+    let mut s = Session::new(2, 11);
+    s.net = FRIENDS;
+    s.frames(&[28.0, 28.0, 5.0]);
+    let from = s.t;
+    let ids: Vec<_> = s.engines.iter().map(|e| e.id).collect();
+    let drives = |i: usize, t: u64| {
+        let mut me = standing(i);
+        me.vel = [0.0, 20.0, 0.0];
+        me.pos[1] += 20.0 * (t - from) as f32 / 1000.0;
+        (me.in_vehicle, me.seat, me.flags) = (true, 0, ACT_IN_VEH);
+        Some(me)
+    };
+    let mut third_back = false;
+    for (cut, ms) in [(None, 5_000), (Some(2), 8_000), (None, 6_000)] {
+        s.cut = cut;
+        let began = s.t;
+        s.run(ms, drives, |i, t, seen| {
+            if i == 2 || t < from + 1_500 {
+                return;
+            }
+            let of = |id: u32| seen.peers.iter().find(|p| p.id == id);
+            let p = of(ids[1 - i]).expect("the other of the two");
+            let off = dist3(
+                p.shown,
+                add(lane(1 - i), [0.0, 20.0 * (t - from) as f32 / 1000.0, 0.0]),
+            );
+            assert!(off < 1.0, "{off} m at {} ms", t - from);
+            if cut.is_none() && began > from && t > began + 4_000 {
+                let p = of(ids[2]).expect("who was cut off is back");
+                let off = dist3(
+                    p.shown,
+                    add(lane(2), [0.0, 20.0 * (t - from) as f32 / 1000.0, 0.0]),
+                );
+                assert!(off < 8.0, "{off} m");
+                third_back = true;
+            }
+        });
+    }
+    assert!(third_back);
+}
+
 /// The table, on several pairs of engines at once.
 #[test]
 #[ignore = "a minute or two: the table of what each sees of the other"]
