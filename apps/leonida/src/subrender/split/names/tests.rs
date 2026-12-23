@@ -427,7 +427,7 @@ struct Thread<'a> {
     frame: u32,
     delays: Option<Delays>,
     /// What the title applied to its list: the key of the pipeline, and the stencil value.
-    applied: Cell<[u64; 4]>,
+    applied: Cell<[u64; 5]>,
     out: Vec<Recorded>,
 }
 
@@ -448,7 +448,10 @@ fn world_of(n: u64) -> [u64; VIEWPORT] {
 impl Thread<'_> {
     /// As the title ahead of a draw: what changed of the draw state is applied to
     /// the list. A pipeline that is set needs no key; every third pipeline has
-    /// stencil. What the card has then: `None` for what it does not look at.
+    /// stencil, every fifth blends by the factor. A state is looked up by its number,
+    /// which must be one the title made; the blend state whatever the pipeline, for
+    /// whether the factor applied is the context's (of every other state) or none.
+    /// What the card has then: `None` for what it does not look at.
     ///
     /// # Safety
     /// As [`Thread::run`].
@@ -456,19 +459,29 @@ impl Thread<'_> {
         const NOT_LOOKED_AT: u64 = u64::MAX;
         let context = self.context;
         let of = names.iter().sum::<usize>();
-        let (set, has_stencil) = (of % 4 == 0, of % 3 == 0);
+        let (set, has_stencil, by_factor) = (of % 4 == 0, of % 3 == 0, of % 5 == 1);
         // SAFETY: by contract.
         unsafe {
             let field = |i: usize| field(context, STATE[i].at, STATE[i].len);
+            let looked_up = |i: usize| {
+                let number = field(i);
+                assert_ne!(Some(number), mark_of(i), "the title looks up a {} it never made", STATE[i].name);
+                number
+            };
             word(context + PIPELINE_AT).write(usize::from(set));
             let changed = (context + STATE_CHANGED_AT) as *mut u64;
             let changes = changed.replace(0);
             let apply = |changes: u64| {
                 let mut applied = self.applied.get();
                 if changes & KEY_CHANGES != 0 && !set {
-                    [applied[0], applied[1], applied[2]] = [DEPTH_STATE, BLEND_STATE, RASTER_STATE].map(field);
+                    [applied[0], applied[1], applied[2]] = [DEPTH_STATE, BLEND_STATE, RASTER_STATE].map(looked_up);
                 }
-                word(context + APPLIED_PIPELINE_AT).write(2 + usize::from(has_stencil));
+                word(context + APPLIED_PIPELINE_AT).write(4 | usize::from(has_stencil) | usize::from(by_factor) << 1);
+                // (That another pipeline is applied it finds on the way.)
+                if (changes | 1 << 22) & 0x4050_0000 != 0 {
+                    applied[4] = if looked_up(BLEND_STATE) % 2 == 1 { field(0) } else { 1 };
+                    ((context + STATE[BLEND_STATE].at + APPLIED) as *mut u16).write(field(BLEND_STATE) as u16);
+                }
                 if changes & STENCIL_CHANGE != 0 {
                     applied[3] = field(STENCIL_VALUE);
                     // (As the title: this one's applied copy is the function's own to write.)
@@ -480,13 +493,14 @@ impl Thread<'_> {
             // (Another pipeline is a change by itself.)
             let changes = changes | 0x1_0000;
             match steps::here().filter(|here| here.from != 0) {
-                Some(here) => state_applied(&here, context, changes, apply, |at| at == 3),
+                Some(here) => state_applied(&here, context, changes, apply, |at| Takes { stencil: at & 1 != 0, factor: at & 2 != 0 }),
                 None => apply(changes),
             };
-            let [depth, blend, raster, stencil] = self.applied.get();
+            let [depth, blend, raster, stencil, factor] = self.applied.get();
             let key = if set { [NOT_LOOKED_AT; 3] } else { [depth, blend, raster] };
             let rest = (0..FIELDS - 2).filter(|&i| mark_of(i).is_none()).map(field);
-            rest.chain(key).chain([if has_stencil { stencil } else { NOT_LOOKED_AT }]).collect()
+            let taken = [(has_stencil, stencil), (by_factor, factor)].map(|(is, value)| if is { value } else { NOT_LOOKED_AT });
+            rest.chain(key).chain(taken).collect()
         }
     }
 
@@ -673,7 +687,7 @@ impl Thread<'_> {
 fn record(program: &Program, here: Option<Here>, context: &Context, blocks: &Blocks, frame: u32, seed: u64) -> Vec<Recorded> {
     context.cleared();
     let delays = (seed != 0).then_some(Delays(seed));
-    let mut thread = Thread { context: context.at(), blocks, frame, delays, applied: Cell::new([0; 4]), out: Vec::new() };
+    let mut thread = Thread { context: context.at(), blocks, frame, delays, applied: Cell::new([0; 5]), out: Vec::new() };
     // (On a new list nothing is applied yet: all of it changed.)
     // SAFETY: the context is this thread's.
     unsafe { ((thread.context + STATE_CHANGED_AT) as *mut u64).write(u64::MAX) };
@@ -993,6 +1007,35 @@ fn a_piece_does_not_wait_for_a_state_that_no_draw_of_its_own_reads() {
     }
     let taken = |of: Count| known.counts[of as usize].swap(0, Relaxed);
     assert_eq!((taken(Count::States), taken(Count::Worlds)), (200 * 4, 200));
+}
+
+/// A draw with a pipeline of its own needs no blend state, but the title looks up the
+/// one there is all the same: it finds one, and nobody waits for the right one unless
+/// the pipeline blends by the factor that comes of it.
+#[test]
+fn a_draw_with_its_own_pipeline_finds_a_blend_state_and_waits_for_none() {
+    let _one = one_at_a_time();
+    let own = some_names()[2];
+    let of = |rest: usize| (0..).map(|n| vec![own, some_names()[n]]).find(|names| names.iter().sum::<usize>() % 60 == rest).unwrap();
+    // (20: a pipeline set, neither stencil nor factor; 16: a pipeline set, the factor.)
+    for (names, asks) in [(of(20), 0), (of(16), 1)] {
+        let known = forget(0);
+        held::forget();
+        let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+        for (n, step) in program.iter_mut().enumerate().skip(2) {
+            // The factor is the same everywhere; the state that takes it or not is set to the end of each piece.
+            step.extend([Op::State(0, 9), Op::Bind(own, 3), Op::State(BLEND_STATE, 1 + (n % 4) as u8)].map(Pass::always));
+        }
+        let later = usize::from(steps::CUT_C);
+        program[later] = vec![Pass::always(Op::Bind(own, 3)), Pass::always(Op::Draw(names))];
+        let mut frames = Frames::new(0, &program);
+        (0..LEARN).for_each(|_| frames.whole());
+        for pieces in [5, 4, 3] {
+            (0..60).for_each(|n| assert_eq!(frames.pieces(pieces, n), (true, 0), "frame {n} in {pieces}"));
+        }
+        assert_eq!(known.counts[Count::States as usize].swap(0, Relaxed), asks * 180);
+        assert_eq!(held::says(0, 180.0, called_why).contains("blend state"), asks != 0);
+    }
 }
 
 /// The viewport behind the prologue says that it has the identity; the first piece

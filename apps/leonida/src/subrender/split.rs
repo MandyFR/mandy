@@ -183,7 +183,7 @@ const LIGHT_C: usize = 0x15B_63AB;
 
 /// The functions of the title's that are called or stood in for, and the places
 /// that say where a context keeps what is read and written here.
-const CALLED_CHECKS: [ByteCheck; 30] = [
+const CALLED_CHECKS: [ByteCheck; 31] = [
     ByteCheck { name: "mark", rva: 0x36_9A50, expected: Code::new(6, 0x8f01_0f00_e3b4_ee83) },
     ByteCheck { name: "begin the list", rva: 0x18_8430, expected: Code::new(9, 0x1c97_65a5_486c_d103) },
     ByteCheck { name: "note a binding", rva: NOTE_BINDING, expected: Code::new(9, 0xddfa_5418_928a_1ff7) },
@@ -220,10 +220,12 @@ const CALLED_CHECKS: [ByteCheck; 30] = [
     ByteCheck { name: "the sample mask set", rva: 0x13C_07D3, expected: Code::new(19, 0x76f1_d25a_fe0b_f59a) },
     ByteCheck { name: "+0x12350 set", rva: 0x15B_6E3E, expected: Code::new(64, 0x3d59_bc50_eef2_7bb6) },
     // How it is applied to a list (`names::state_applied`): a pipeline that is set;
-    // else the key of one, the raster, blend and depth state in it; the stencil value.
+    // else the key of one, the raster, blend and depth state in it; the stencil value;
+    // and, whatever the pipeline, the blend state again, for its blend factor.
     ByteCheck { name: "a pipeline applied", rva: 0x3_2645, expected: Code::new(24, 0x31c6_8000_13c8_8ad9) },
     ByteCheck { name: "a pipeline's key", rva: 0x3_26AE, expected: Code::new(88, 0xe4eb_dfdc_18fb_3c45) },
     ByteCheck { name: "the stencil value applied", rva: 0x3_2966, expected: Code::new(12, 0x0fad_c94c_6431_52a3) },
+    ByteCheck { name: "the blend factor applied", rva: 0x3_3317, expected: Code::new(65, 0x0084_c866_58ea_0455) },
     // A world matrix set is not the identity (`mov byte ptr [rsi + 0x715], 0`), and the
     // identity is set where that says so, and then says it is (`names::WORLD`).
     ByteCheck { name: "a world matrix set", rva: 0x4E3_D896, expected: Code::new(7, 0xb675_8185_ca67_2c3f) },
@@ -953,7 +955,8 @@ extern "system" fn apply_state(context: usize, changes: u64) -> u64 {
         // SAFETY: the function's own arguments; the pipeline applied is one the
         // layer gave the title.
         Some(here) if here.from != 0 => unsafe {
-            names::state_applied(&here, context, changes, |changes| original(context, changes), |at| leonida_gpu::uses_stencil(at))
+            let takes = |at: usize| names::Takes { stencil: leonida_gpu::uses_stencil(at), factor: leonida_gpu::uses_blend_factor(at) };
+            names::state_applied(&here, context, changes, |changes| original(context, changes), takes)
         },
         _ => original(context, changes),
     }

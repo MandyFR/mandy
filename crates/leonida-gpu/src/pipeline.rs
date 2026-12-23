@@ -699,6 +699,24 @@ pub unsafe fn uses_stencil(at: usize) -> bool {
     pipeline(at as This).host.graphics.as_ref().is_some_and(|g| g.depth.StencilEnable.as_bool())
 }
 
+/// Whether the title's pipeline at `at` blends by the list's blend factor, by the
+/// description the title made it of. False for a compute pipeline.
+///
+/// # Safety
+/// As [`uses_stencil`].
+pub unsafe fn uses_blend_factor(at: usize) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BLEND_ALPHA_FACTOR, D3D12_BLEND_BLEND_FACTOR, D3D12_BLEND_INV_ALPHA_FACTOR, D3D12_BLEND_INV_BLEND_FACTOR,
+    };
+    const FACTORS: [i32; 4] =
+        [D3D12_BLEND_BLEND_FACTOR.0, D3D12_BLEND_INV_BLEND_FACTOR.0, D3D12_BLEND_ALPHA_FACTOR.0, D3D12_BLEND_INV_ALPHA_FACTOR.0];
+    pipeline(at as This).host.graphics.as_ref().is_some_and(|g| {
+        g.blend.RenderTarget.iter().any(|t| {
+            t.BlendEnable.as_bool() && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha].iter().any(|b| FACTORS.contains(&b.0))
+        })
+    })
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
