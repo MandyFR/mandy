@@ -249,9 +249,12 @@ for a round trip first. The game uses Menyoo's public relays.
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.
-  Every half a minute another line, « online, what is alive around », counts what the title has around this player at that
-  moment, by sort and by how far it is, and the room its tables have (`crates/leonida-coop/leonida_census.rs`): what a
-  host's game could show a guest, and what a guest's could take.
+  With `LEONIDA_ONLINE_CENSUS=1` another line, « online, what is alive around », counts every half a minute what the title
+  has around this player, by sort and by how far it is, and the room its tables have
+  (`crates/leonida-coop/leonida_census.rs`): what a host's game could show a guest, and what a guest's could take.
+- **What a session asks of the title.** A script's handle of an entity is one of a few hundred the title has; one it
+  cannot give stops the game. The speeds of the cars and people of the streets are read without one, and no more are asked
+  for once three quarters are taken; the log says so, once (`crates/leonida-coop/leonida_handles.rs`).
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save

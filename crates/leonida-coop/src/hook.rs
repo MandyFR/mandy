@@ -7186,19 +7186,9 @@ fn read_entity_velocity_direct(base: u64, rvas: &RvaTable, ent_ptr: u64) -> Opti
             return None;
         }
     }
-    if rvas.fn_get_entity_velocity_inner != 0
-        && let Some(ent_h) = get_entity_script_handle(base, rvas, ent_ptr)
-    {
-        #[repr(C, align(16))]
-        struct Align16Vel([f32; 4]);
-        let mut out = Align16Vel([0.0; 4]);
-        let get_vel: extern "system" fn(*mut [f32; 4], *const trainer::ScriptHandle, i32) =
-            unsafe { std::mem::transmute((base + rvas.fn_get_entity_velocity_inner) as usize) };
-        get_vel(&mut out.0, &ent_h, -1);
-        let v = [out.0[0], out.0[1], out.0[2]];
-        if v.iter().all(|c| c.is_finite() && c.abs() < 500.0) {
-            return Some(v);
-        }
+    // Leonida: as the title's getter does, but without a script's handle, of which it has so many (`leonida_handles.rs`).
+    if let Some(v) = speed_of(base, rvas, ent_ptr) {
+        return Some(v);
     }
     if rvas.fn_get_phys_vel_comp == 0 {
         return None;
@@ -16596,15 +16586,7 @@ fn apply_vehicle_neon_enabled(base: u64, rvas: &RvaTable, enable: bool) {
 
 /// Resolves a 16-byte-aligned engine `ScriptHandle` for any `CPed*`, `CVehicle*`, or `CObject*`.
 fn get_entity_script_handle(base: u64, rvas: &RvaTable, ent: u64) -> Option<trainer::ScriptHandle> {
-    if ent < 0x10000 || rvas.fn_get_script_handle_for_entity == 0 {
-        return None;
-    }
-    let mut handle = trainer::ScriptHandle::default();
-    // SAFETY: verified 3-arg `GetScriptHandleForEntity(CEntity*, *mut ScriptHandle, mode=2)`.
-    let get_h: extern "system" fn(u64, *mut trainer::ScriptHandle, u32) =
-        unsafe { std::mem::transmute((base + rvas.fn_get_script_handle_for_entity) as usize) };
-    get_h(ent, &mut handle, 2);
-    handle.is_valid().then_some(handle)
+    script_handle_of(base, rvas, ent) // Leonida: the one there is, or a new one while there is room.
 }
 
 /// Arms ANY `CPed*` (bodyguard, attacker, or riot NPC) with a firearm + ammo & equips it in hand!
@@ -47520,6 +47502,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if goes_on_rails(rvas, vp) && !is_mission_entity(base, rvas, vp) {
                     continue;
                 }
+                // Leonida: one the title is taking away is not looked into.
+                if matches!(standing(base, rvas, vp, entity_number(rvas, vp)), Standing::Gone | Standing::Going) {
+                    continue;
+                }
                 next_host_net_map.push((net_id, true, vp));
                 if claimed_ws_veh_ids.contains(&net_id) {
                     continue;
@@ -47554,11 +47540,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         }
                     }
                     // `v4.3.0` WorldSync cop sirens (bits 2/3) so synced police cars flash & wail on Guests!
-                    if rvas.fn_veh_is_siren_on != 0 {
-                        let is_sir: extern "system" fn(u64) -> u8 = unsafe {
-                            std::mem::transmute((base + rvas.fn_veh_is_siren_on) as usize)
-                        };
-                        if is_sir(vp) != 0 {
+                    // Leonida: by the car's own mark. The title's call takes a script's handle, and was given the car.
+                    if rvas.veh_siren_flags != 0 {
+                        let marks = trainer::safe_read::<u32>((vp + rvas.veh_siren_flags) as usize).unwrap_or(0);
+                        if marks & 0x01 != 0 {
                             vflags |= WS_VEH_FLAG_SIREN_ON
                                 | WS_VEH_FLAG_SIREN_ACTIVE_AUDIO
                                 | crate::coop::WORLD_ENT_FLAG_COP_DRIVER;
@@ -57688,5 +57673,6 @@ include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 include!("../leonida_census.rs");
+include!("../leonida_handles.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
