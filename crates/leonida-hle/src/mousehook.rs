@@ -178,14 +178,14 @@ pub fn clear_motion() {
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+/// title asked for the camera lately, and no weapon / radio wheel, pause
+/// menu or map is open. Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active() && !is_title_menu_open()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -224,6 +224,17 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // The world goes on behind its menu ([`is_title_menu_open`]). The camera it asks for is not told of the mouse, and
+    // counts as not asked for: Frame Warp then holds the picture still under the mouse and the pad's stick.
+    if is_title_menu_open() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("controls: the world goes on behind the title's menu; the mouse and the keys are the menu's (said once)");
+        }
+        clear_motion();
+        leonida_gpu::framewarp::discard_mouse();
+        return;
+    }
     if !mouse::mouse_captured() {
         clear_motion();
         leonida_gpu::framewarp::discard_mouse();
@@ -382,6 +393,15 @@ pub fn is_radial_wheel_active() -> bool {
         }
     }
     false
+}
+
+/// Whether the title's pause menu or its map is on the screen. Not told by a
+/// pause: with a friend in the session neither stops the world
+/// (`leonida-coop`, `leonida_pause.rs`), so that none of the pause bytes is set
+/// and the camera goes on being asked for. Always false on a build the HUD
+/// table is not known for.
+pub fn is_title_menu_open() -> bool {
+    known_hud_comp_visible(HUD_PAUSE_MENU) || crate::mapmouse::is_map_active()
 }
 
 /// Whether the title is paused or shows its own menu over the world (the map
@@ -583,5 +603,71 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+}
+
+/// The memory of a title whose pause menu is on the screen while its world goes on: every pause byte is 0, and only the
+/// interface says that there is a menu.
+#[cfg(test)]
+pub(crate) mod a_menu_without_a_stop {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+    /// `f` with that title, whose menu is `shown`. One at a time, and none beside the mouse's own tests.
+    pub(crate) fn with<R>(shown: bool, f: impl FnOnce(usize) -> R) -> R {
+        let _one = mouse::tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, bits) = title();
+        // SAFETY: the menu's component, made for the run in [`title`]; its bits are read by the known title's readers alone.
+        unsafe { (bits as *mut u64).write_volatile(if shown { 2 << 32 } else { 1 << 32 }) };
+        KNOWN.store(base, Ordering::Release);
+        BASE.store(base, Ordering::Release);
+        let done = f(base);
+        BASE.store(0, Ordering::Release);
+        KNOWN.store(0, Ordering::Release);
+        LAST_LOOK_US.store(0, Ordering::Relaxed);
+        done
+    }
+
+    /// Its base, and where its menu's visible bits are (`hud_comp_visible`, +0x30).
+    fn title() -> (usize, usize) {
+        static TITLE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        *TITLE.get_or_init(|| {
+            const SIZE: usize = 0x0ac0_0000;
+            // SAFETY: addresses reserved, of which the pages the globals lie on are given memory, zeroed; what is written
+            // lies in them, and what they point to is never freed.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert_ne!(base, 0);
+                for at in [
+                    UI_FRONTEND_ACTIVE, USER_PAUSE, SYS_PAUSE, LOCAL_PLAYER, UI_HUD_MGR, TIME_SCALE, CUTSCENE, CUTSCENE_CAMERA,
+                    SCREEN_FADE,
+                ] {
+                    assert!(!VirtualAlloc((base + at) as *const _, 8, MEM_COMMIT, PAGE_READWRITE).is_null());
+                }
+                let vtable = Box::leak(Box::new([0u64; 6]));
+                vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+                let menu = Box::leak(Box::new([0u64; 8]));
+                (menu[0], menu[7]) = (vtable.as_ptr() as u64, 2 << 16);
+                let table = Box::leak(Box::new([u64::from(HUD_PAUSE_MENU), menu.as_ptr() as u64]));
+                let manager = Box::leak(Box::new([0u64; 8]));
+                (manager[4], manager[5]) = (table.as_ptr() as u64, 1);
+                ((base + UI_HUD_MGR) as *mut u64).write_unaligned(manager.as_ptr() as u64);
+                ((base + LOCAL_PLAYER) as *mut u64).write_unaligned(table.as_ptr() as u64);
+                ((base + TIME_SCALE) as *mut f32).write(1.0);
+                ((base + SCREEN_FADE) as *mut u32).write(4);
+                (base, menu.as_mut_ptr() as usize + 0x30)
+            }
+        })
+    }
+
+    #[test]
+    fn the_mouse_is_the_menus_and_not_the_cameras() {
+        for menu in [false, true] {
+            with(menu, |_| {
+                // The world goes on: its camera asked for the mouse just now.
+                LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+                assert_eq!((is_title_menu_open(), is_world_covered(), camera_live()), (menu, menu, !menu));
+            });
+        }
     }
 }

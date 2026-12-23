@@ -1487,9 +1487,9 @@ impl HostHeap {
         (cleared, left)
     }
 
-    /// Notes in `out` the slots that hold a resource lying in the heap at address
-    /// `heap` ([`super::holders`]).
-    pub(super) fn holders(&self, heap: usize, out: &mut super::Holders) {
+    /// Notes in `out` the slots that hold a resource lying in one of the heaps at
+    /// the addresses `of` ([`super::holders`]).
+    pub(super) fn holders(&self, of: &std::collections::HashSet<usize>, out: &mut super::Holders) {
         for (i, kept) in self.kept.iter().enumerate() {
             let resource = match kept.try_lock() {
                 Ok(kept) => kept.clone(),
@@ -1500,7 +1500,7 @@ impl HostHeap {
                 }
             };
             // (Asked of the host with the slot's lock let go.)
-            if resource.is_some_and(|r| crate::poolheap::held_heap(&r) == Some(heap)) {
+            if resource.is_some_and(|r| crate::poolheap::held_heap(&r).is_some_and(|heap| of.contains(&heap))) {
                 let key = self.made.get(i).map_or(0, |made| made.load(std::sync::atomic::Ordering::Acquire));
                 out.note(key, |i, generation| view_at(i, generation).is_none());
             }

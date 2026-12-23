@@ -968,6 +968,37 @@ pub(crate) fn resize_keep_pool() -> bool {
     env_default_on(&ON, "LEONIDA_RESIZE_KEEP_POOL", "at a change of the render size, the alias pool keeps its memory where it is enough")
 }
 
+/// What the heaps the pool keeps so are filled with before its next layout's
+/// textures are made ([`zero_pool`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ZeroPool {
+    /// Nothing: what the past layout left.
+    Off,
+    On,
+    /// A loud colour, to see what is read before it is written.
+    Look,
+}
+
+/// `LEONIDA_RESIZE_ZERO_POOL` (`crate::roomfirst`, its `zeros`; on by default):
+/// an off word, or `look`.
+pub(crate) fn zero_pool() -> ZeroPool {
+    static HOW: OnceLock<ZeroPool> = OnceLock::new();
+    *HOW.get_or_init(|| {
+        const VAR: &str = "LEONIDA_RESIZE_ZERO_POOL";
+        let how = zero_pool_of(std::env::var_os(VAR).as_deref());
+        tracing::info!(?how, "perf: at a change of the render size, zeros in the memory the alias pool keeps ({VAR})");
+        how
+    })
+}
+
+fn zero_pool_of(value: Option<&std::ffi::OsStr>) -> ZeroPool {
+    match value.and_then(|v| v.to_str()) {
+        Some(v) if v.trim().eq_ignore_ascii_case("look") => ZeroPool::Look,
+        _ if default_on_value(value).0 => ZeroPool::On,
+        _ => ZeroPool::Off,
+    }
+}
+
 /// Whether the title is asked to make its surfaces once more where some stayed
 /// in the PC's memory after a change (`LEONIDA_RESIZE_AGAIN`,
 /// `crate::roomfirst`; on by default).
@@ -1584,6 +1615,15 @@ mod tests {
         }
         assert_eq!(source(false), "default");
         assert_eq!(source(true), "set");
+    }
+
+    #[test]
+    fn the_memory_a_pool_keeps_is_given_zeros_unless_turned_off() {
+        use super::{ZeroPool, zero_pool_of};
+        let of = |v: &str| zero_pool_of(Some(OsStr::new(v)));
+        assert_eq!((zero_pool_of(None), of(""), of("1")), (ZeroPool::On, ZeroPool::On, ZeroPool::On));
+        assert_eq!((of("0"), of(" off ")), (ZeroPool::Off, ZeroPool::Off));
+        assert_eq!((of("look"), of(" Look\r\n")), (ZeroPool::Look, ZeroPool::Look));
     }
 
     /// The switches measured useful are on when their variable is not set,

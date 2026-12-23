@@ -147,6 +147,15 @@ pub(crate) fn idle<T>(
     Ok(done)
 }
 
+/// `f` with the graphics queue, under its lock: for a list of the layer's own beside the submissions
+/// (`crate::roomfirst`, `zeros`), behind all that was sent there and ahead of what comes after.
+pub(crate) fn on_graphics<R>(
+    host: &super::Host,
+    f: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> R,
+) -> R {
+    host.with_queue(crate::queues::GRAPHICS, f)
+}
+
 /// `f` with the graphics queue, for a test's own work behind what the layer sent.
 #[cfg(test)]
 pub(crate) fn test_graphics<R>(f: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> R) -> R {
