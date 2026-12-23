@@ -76,25 +76,47 @@ pub fn find(id: &str) -> Option<&'static Vehicle> {
     all().find(|v| v.id == id)
 }
 
-/// The categories whose vehicles are stood ahead of the player once spawned: road vehicles of a car's size or
-/// less. The others (buses, trucks, planes, boats, trains, trailers...) keep the place the title's spawn gives.
-const STANDING: [&str; 3] = ["go.spawn.bicycles", "go.spawn.cars", "go.spawn.motorcycles"];
+/// How far ahead of the player the middle of a vehicle is stood once spawned, in metres, by the start of its
+/// category's or group's id (the first that fits): half its length, and room to walk around it. Boats and trains
+/// are in none: they keep the place the title's spawn gives, water and rails being the title's to find.
+const ROOM: [(&str, f32); 13] = [
+    ("go.spawn.bicycles", 4.0),
+    ("go.spawn.motorcycles", 4.0),
+    ("go.spawn.cars.motorhomes", 7.0),
+    ("go.spawn.cars", 4.0),
+    ("go.spawn.utility", 4.0),
+    ("go.spawn.emergency", 8.0),
+    ("go.spawn.military", 8.0),
+    ("go.spawn.buses", 10.0),
+    ("go.spawn.trucks", 10.0),
+    ("go.spawn.trailers", 10.0),
+    ("go.spawn.helicopters.drones", 4.0),
+    ("go.spawn.helicopters", 11.0),
+    ("go.spawn.planes", 14.0),
+];
 
-/// The groups of those categories too long to stand 4 m ahead (7 to 8 m): they keep the title's place.
-const TOO_LONG: [&str; 1] = ["go.spawn.cars.motorhomes"];
+/// The models unlike the others of their group: long vans (a camper, a box van, a food van), and those that keep
+/// the title's place (a boat among the emergency vehicles, the two airliners, some 70 m long).
+const ROOM_OF_MODEL: [(&str, Option<f32>); 6] = [
+    ("journey", Some(7.0)),
+    ("boxville", Some(7.0)),
+    ("taco", Some(7.0)),
+    ("coastguard", None),
+    ("jet", None),
+    ("jet2", None),
+];
 
-/// The models of other groups as long (Vans: a camper, a box van, a food van): they keep the title's place too.
-const TOO_LONG_MODELS: [&str; 3] = ["journey", "boxville", "taco"];
-
-/// Whether the vehicle behind a menu item's id is stood ahead of the player once spawned.
-pub fn stands(id: &str) -> bool {
-    CATEGORIES
+/// How far ahead of the player the vehicle behind a menu item's id is stood once spawned, in metres; `None` to
+/// leave it where the title puts it.
+pub fn room(id: &str) -> Option<f32> {
+    let (group, vehicle) = CATEGORIES
         .iter()
-        .filter(|c| STANDING.contains(&c.id))
         .flat_map(|c| c.groups)
-        .filter(|g| !TOO_LONG.contains(&g.id))
-        .flat_map(|g| g.vehicles)
-        .any(|v| v.id == id && !TOO_LONG_MODELS.contains(&v.model))
+        .find_map(|g| Some((g.id, g.vehicles.iter().find(|v| v.id == id)?)))?;
+    match ROOM_OF_MODEL.iter().find(|(model, _)| *model == vehicle.model) {
+        Some((_, room)) => *room,
+        None => ROOM.iter().find(|(start, _)| group.starts_with(start)).map(|(_, room)| *room),
+    }
 }
 
 /// The pages the categories take in the menu: one each, and one a group where there are several.
@@ -879,25 +901,22 @@ mod tests {
     }
 
     #[test]
-    fn only_small_road_vehicles_are_stood() {
-        let first = |cat: &str| CATEGORIES.iter().find(|c| c.id == cat).unwrap().groups[0].vehicles[0].id;
-        for cat in STANDING {
-            assert!(CATEGORIES.iter().any(|c| c.id == cat), "{cat}");
-            assert!(stands(first(cat)), "{cat}");
+    fn every_vehicle_is_stood_but_those_the_title_finds_a_place_for() {
+        for c in CATEGORIES {
+            for v in c.groups.iter().flat_map(|g| g.vehicles) {
+                let own = ["go.spawn.boats", "go.spawn.trains"].contains(&c.id) || ["coastguard", "jet", "jet2"].contains(&v.model);
+                assert_eq!(room(v.id).is_none(), own, "{}", v.id);
+            }
         }
-        for cat in ["go.spawn.buses", "go.spawn.planes", "go.spawn.trains", "go.spawn.trailers", "go.spawn.boats"] {
-            assert!(!stands(first(cat)), "{cat}");
+        for (id, metres) in [("devanity", 4.0), ("speedo", 4.0), ("journey", 7.0), ("coach", 10.0), ("rhino", 8.0), ("dzy80", 4.0), ("cargobob", 11.0), ("lazer", 14.0)] {
+            assert_eq!(room(&format!("spawn.v.{id}")), Some(metres), "{id}");
         }
-        assert!(!stands("spawn.v.nothing") && !stands("go.spawn.cars"));
-        let group = |id: &str| CATEGORIES.iter().flat_map(|c| c.groups).find(|g| g.id == id).unwrap();
-        for g in TOO_LONG {
-            assert!(group(g).vehicles.iter().all(|v| !stands(v.id)), "{g} is too long");
+        assert!(room("spawn.v.nothing").is_none() && room("go.spawn.cars").is_none());
+        for (start, _) in ROOM {
+            assert!(CATEGORIES.iter().flat_map(|c| c.groups).any(|g| g.id.starts_with(start)), "{start}");
         }
-        for model in TOO_LONG_MODELS {
+        for (model, _) in ROOM_OF_MODEL {
             assert!(all().any(|v| v.model == model), "{model} is a model of the menu");
-            assert!(!stands(&format!("spawn.v.{model}")), "{model} is too long");
         }
-        assert!(stands("spawn.v.speedo"), "the other vans are stood");
-        assert!(stands("spawn.v.devanity"));
     }
 }

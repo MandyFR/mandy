@@ -25,6 +25,7 @@ mod console_insn;
 mod crash;
 mod detour;
 mod hooks;
+pub mod last_steps;
 mod live_patch;
 pub mod prepare;
 pub mod ps5_rumble;

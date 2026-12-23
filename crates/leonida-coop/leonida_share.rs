@@ -239,13 +239,67 @@ fn copy_made(base: u64, rvas: &RvaTable, key: u64, entity: u64) -> bool {
     ensure_warped_vehicle_ready(base, rvas, entity);
     ensure_coop_vehicle_visible_and_lod0(base, rvas, entity, false);
     let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, entity, false);
-    for (at, flag) in [(0u8, THING_COLOUR), (1, THING_COLOUR_2)] {
-        if thing.flags & flag != 0 {
-            apply_vehicle_body_paint_rgb(base, rvas, entity, at, thing.colours[usize::from(at)], 0, true);
-        }
-    }
+    paint_later(entity, entity_number(rvas, entity), &thing);
     tracing::debug!("online: another player's vehicle is here");
     true
+}
+
+/// A copy whose colours are still to be put on, with the title's number of it and the updates it has waited.
+struct ToPaint {
+    entity: u64,
+    number: u32,
+    colours: [Option<[u8; 3]>; 2],
+    waited: u32,
+}
+
+/// The title gives a vehicle the part its paint is kept in some updates after it made it: painted before, it took the game
+/// down with it. So a copy is painted once it has that part, and not at all if it never gets one.
+static COPIES_TO_PAINT: Mutex<Vec<ToPaint>> = Mutex::new(Vec::new());
+/// In updates: the least a copy waits, whatever it has, and the most.
+const PAINT_WAITS: u32 = 5;
+const PAINT_GIVEN_UP: u32 = 600;
+
+fn paint_later(entity: u64, number: u32, thing: &Thing) {
+    let colour = |at: usize, flag| (thing.flags & flag != 0).then_some(thing.colours[at]);
+    let colours = [colour(0, THING_COLOUR), colour(1, THING_COLOUR_2)];
+    let mut waiting = COPIES_TO_PAINT.lock().unwrap_or_else(|e| e.into_inner());
+    waiting.retain(|w| w.entity != entity);
+    if colours.iter().any(Option::is_some) {
+        waiting.push(ToPaint { entity, number, colours, waited: 0 });
+    }
+}
+
+/// Whether the title has given this vehicle the part its paint and its items are kept in.
+fn takes_paint(base: u64, rvas: &RvaTable, number: u32) -> bool {
+    if number == 0 || rvas.fn_get_veh_mod_comp == 0 {
+        return false;
+    }
+    // SAFETY: the title's own look-up by an entity's number, which answers 0 for none, on its thread.
+    let part: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_comp) as usize) };
+    part(number) != 0
+}
+
+/// Paints the copies that can be by now.
+fn paint_copies(base: u64, rvas: &RvaTable) {
+    let mut ready = Vec::new();
+    COPIES_TO_PAINT.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|w| {
+        w.waited += 1;
+        if w.waited > PAINT_GIVEN_UP || !still_stands(base, rvas, w.entity, w.number) {
+            return false;
+        }
+        let now = w.waited >= PAINT_WAITS && takes_paint(base, rvas, w.number);
+        if now {
+            ready.push((w.entity, w.colours));
+        }
+        !now
+    });
+    for (entity, colours) in ready {
+        for (at, colour) in (0u8..).zip(colours) {
+            if let Some(rgb) = colour {
+                apply_vehicle_body_paint_rgb(base, rvas, entity, at, rgb, 0, true);
+            }
+        }
+    }
 }
 
 /// The share's part of an update, after the engine's: what the others said was taken in it
@@ -281,6 +335,9 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     WEAPON_IN_HAND.store(weapon_in_hand(base, rvas, local_ped), Ordering::Relaxed);
     let settled = !is_world_transition_or_loading_live(base, rvas)
         && (!session || COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed) == 0);
+    if settled {
+        paint_copies(base, rvas);
+    }
     // One entity asked of the title in an update, the players' own before the copies.
     let free = settled && !crate::creation::queued() && no_vehicle_asked();
     if settled {
@@ -367,5 +424,78 @@ fn take_shared(shared: Vec<crate::share::SharedCmd>) {
             menyoo_mp_proto::ShareMsg::Things { .. } => {}
             msg => crate::gifts::hear(peer_id, &msg),
         }
+    }
+}
+
+#[cfg(test)]
+mod leonida_paint_tests {
+    use super::fake_title::{BASE, Kind, title};
+    use super::*;
+
+    const RED: u32 = 0x4ED;
+    /// The part the paint is kept in, 0 until the title makes it, and what was put on a vehicle that had none, or one.
+    static PART: AtomicU64 = AtomicU64::new(0);
+    static PUT_ON: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+    extern "system" fn part_of(_number: u32) -> u64 {
+        PART.load(Ordering::SeqCst)
+    }
+
+    extern "system" fn put_on(_: *const trainer::ScriptHandle, item: u32) {
+        assert_eq!(item, RED);
+        PUT_ON[usize::from(PART.load(Ordering::SeqCst) != 0)].fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "system" fn handle_of(entity: u64, to: *mut trainer::ScriptHandle, _: u32) {
+        // SAFETY: what the engine gives the title.
+        unsafe { *to = trainer::ScriptHandle([entity, 0]) };
+    }
+
+    #[test]
+    fn a_copy_is_painted_once_the_title_has_given_it_what_its_paint_is_kept_in() {
+        let mut t = title();
+        let of = |f: *const ()| f as u64 - BASE;
+        t.table.fn_get_veh_mod_comp = of(part_of as *const ());
+        t.table.fn_veh_add_mod_item_native = of(put_on as *const ());
+        t.table.fn_get_script_handle_for_entity = of(handle_of as *const ());
+        let car = t.make(Kind::Vehicle, [100.0, 100.0, 20.0]);
+        let model = read_ped_model_hash64(car).unwrap_or(0);
+        let known = |list: Option<(u8, Vec<(u32, u8, u8, u8)>)>| {
+            let mut all = VEH_PAINT_ITEM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let all = all.get_or_insert_with(std::collections::HashMap::new);
+            match list {
+                Some(list) => drop(all.insert((model, 0), list)),
+                None => drop(all.remove(&(model, 0))),
+            }
+        };
+        known(Some((1, vec![(RED, 200, 0, 0)])));
+        let put = || PUT_ON.each_ref().map(|n| n.load(Ordering::SeqCst));
+        PART.store(0, Ordering::SeqCst);
+
+        // Whoever asks: nothing is put on a vehicle without the part, where the title would read at 0x304.
+        apply_vehicle_body_paint_rgb(BASE, &t.table, car, 0, [200, 0, 0], 0, true);
+        assert_eq!(put(), [0, 0]);
+
+        let thing = Thing { flags: THING_COLOUR, colours: [[200, 0, 0], [0; 3]], ..Thing::default() };
+        paint_later(car, entity_number(&t.table, car), &thing);
+        (0..40).for_each(|_| paint_copies(BASE, &t.table));
+        assert_eq!(put(), [0, 0], "it waits");
+        PART.store(0x5_0000, Ordering::SeqCst);
+        (0..3).for_each(|_| paint_copies(BASE, &t.table));
+        assert_eq!(put(), [0, 1], "once");
+
+        // One that goes meanwhile, or never gets the part, is let be.
+        PART.store(0, Ordering::SeqCst);
+        paint_later(car, entity_number(&t.table, car) + 1, &thing);
+        paint_copies(BASE, &t.table);
+        assert!(COPIES_TO_PAINT.lock().unwrap().is_empty());
+        paint_later(car, entity_number(&t.table, car), &thing);
+        (0..=PAINT_GIVEN_UP).for_each(|_| paint_copies(BASE, &t.table));
+        assert!(COPIES_TO_PAINT.lock().unwrap().is_empty());
+        // Without colours there is nothing to wait for.
+        paint_later(car, entity_number(&t.table, car), &Thing::default());
+        assert!(COPIES_TO_PAINT.lock().unwrap().is_empty());
+        assert_eq!(put(), [0, 1]);
+        known(None);
     }
 }

@@ -4555,6 +4555,7 @@ fn patch_tail_jump_callsite(
         return None;
     }
     redirect_callsite(callsite, expected_target, wrapper_addr)
+        .inspect(|_| leonida_loader::last_steps::said(format_args!("online: the hook {name} is in")))
         .inspect_err(|why| refuse_hook(callsite, name, why))
         .ok()
 }
@@ -6360,24 +6361,22 @@ pub(crate) fn is_coop_pvp_proxy_ped_in_slice(ped: u64, proxies: &[u64]) -> bool 
     ped > 0x10000 && proxies.contains(&ped)
 }
 
-/// Pure `v4.2.6` (`GH #101`) Co-Op PvP bypass gate for `can_attacker_damage_victim`:
-/// allows damage strictly between `local_ped` and active non-passive Co-Op proxy peds when
-/// `Friendly Fire` is enabled (never self-damage, never ambient NPCs!).
+/// Whether `attacker` may hurt `victim`, where a player and another's character are concerned (`GH #101`): `None` for
+/// everybody else, whom the title answers for.
+/// Leonida: this player may hurt the others' characters, which is how their hits are found and sent
+/// (`send_damage_hit`). A character of theirs does this player no harm: its rounds and blasts are those already seen on
+/// the shooter's PC, whose word takes the life. Both were counted, and each round took twice what it should.
 #[inline]
-pub(crate) fn should_bypass_can_attacker_damage_victim_coop_pvp(
-    coop_pvp_on: bool,
-    attacker: u64,
-    victim: u64,
-    local_ped: u64,
-    proxies: &[u64],
-) -> bool {
-    coop_pvp_on
-        && attacker > 0x10000
-        && victim > 0x10000
-        && local_ped > 0x10000
-        && attacker != victim
-        && ((attacker == local_ped && is_coop_pvp_proxy_ped_in_slice(victim, proxies))
-            || (is_coop_pvp_proxy_ped_in_slice(attacker, proxies) && victim == local_ped))
+pub(crate) fn may_hurt_between_players(attacker: u64, victim: u64, local_ped: u64, proxies: &[u64]) -> Option<bool> {
+    if local_ped <= 0x10000 || attacker == victim {
+        None
+    } else if attacker == local_ped && is_coop_pvp_proxy_ped_in_slice(victim, proxies) {
+        Some(true)
+    } else if victim == local_ped && is_coop_pvp_proxy_ped_in_slice(attacker, proxies) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn clear_coop_pvp_ped_table() {
@@ -6642,14 +6641,8 @@ extern "system" fn can_attacker_damage_victim_detour(
             for (dst, src) in proxies.iter_mut().zip(COOP_PVP_PROXY_PEDS.iter()) {
                 *dst = src.load(Ordering::Relaxed);
             }
-            if should_bypass_can_attacker_damage_victim_coop_pvp(
-                true,
-                attacker,
-                victim,
-                coop_local,
-                &proxies,
-            ) {
-                return 1;
+            if let Some(may) = may_hurt_between_players(attacker, victim, coop_local, &proxies) {
+                return u8::from(may);
             }
         }
     }
@@ -27327,6 +27320,11 @@ fn apply_vehicle_body_paint_rgb(
         } else {
             0
         };
+        // Leonida: the title's call that puts an item on reads this part of the vehicle without looking whether it is
+        // there, and a vehicle just made has none for some updates.
+        if rvas.fn_get_veh_mod_comp != 0 && mc_ptr == 0 {
+            return;
+        }
         if slot_idx == 3 {
             // Switch `respray_wheel_rim{1,2,3}_type` from raw bare alloy to Painted Finish
             // (when supported on this vehicle) so Black & Vivid colours render rich & opaque
@@ -31409,6 +31407,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     }
     forget_shots_waiting();
     *boarding() = None;
+    *sitting() = Sitting::default();
     getting_in().clear();
     COOP_LAST_LOCAL_ATTACK_MS.store(0, Ordering::Relaxed);
     COOP_LOCAL_FIRING_FLAG_PREV.store(false, Ordering::Relaxed);
@@ -31594,6 +31593,9 @@ fn despawn_any_entities(
     local_veh: u64,
     active_peer_peds: &[u64],
 ) {
+    if !ptrs.is_empty() {
+        now_in("online: characters and vehicles taken away");
+    }
     purge_coop_entity_pointer_caches(ptrs);
     crate::share::taken_away(ptrs);
     if ptrs.is_empty()
@@ -33042,6 +33044,12 @@ fn apply_remote_veh_controls_and_flags(
     };
     if ent_id == 0 {
         return;
+    }
+
+    // Leonida: at rest nothing below is told, and what was told last goes on: with the foot down when it came to rest, the
+    // copy stood there with its wheels spinning in their smoke.
+    if veh_settled && rvas.fn_get_veh_perf_mod_comp != 0 && vehicle_supports_tire_grip(veh, rvas) {
+        hold_at_rest(base, rvas, ent_id);
     }
 
     // 1. Live steering, signed throttle (forward + reverse + rolling cruise audio floor), brake & handbrake
@@ -38936,7 +38944,7 @@ fn try_task_enter_vehicle_natural(
     enter(
         &ped_h16,
         &veh_h16,
-        4000,
+        ENTER_TASK_MS,
         coop_seat_to_task_enter_seat(coop_seat_idx),
         2.0,
         1,
@@ -42195,18 +42203,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     } else {
         weapon_hash
     };
-    let local_wep_group = if weapon_hash != 0 && rvas.fn_get_weapon_info != 0 {
-        let get_wi: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
-        let wd = get_wi(weapon_hash);
-        resolve_inner_weapon_info_ptr(wd)
-            .and_then(|wi| trainer::safe_read::<u32>((wi + 0x2c) as usize))
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let local_wep_group = weapon_group(base, rvas, weapon_hash);
     let is_melee_wep_local =
         is_local_melee_weapon_or_unarmed(weapon_hash, rvas.weapon_unarmed_human, local_wep_group);
+    // Leonida: that is the weapon chosen, in their hand or put away.
+    let in_hand = weapon_is_in_hand(base, rvas, ped, weapon_hash);
     let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
         let is_aim: extern "system" fn(u64) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_ped_aiming) as usize) };
@@ -42218,7 +42219,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     });
     // `v4.3.2` (`GH #197`): Gate `ACT_AIM` on `!is_melee_wep_local` so unarmed LT/RMB lock-on NEVER
     // broadcasts firearm aiming IK to remote peers!
-    let aiming_now = !is_melee_wep_local && (native_aiming || is_player_aiming_firearm(base, rvas, ped));
+    let aiming_now = in_hand && !is_melee_wep_local && (native_aiming || is_player_aiming_firearm(base, rvas, ped));
     if aiming_now {
         action_flags |= crate::coop::ACT_AIM;
     }
@@ -42391,12 +42392,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let fire_state_edge = firing_flag_now && !prev_firing_flag;
     let inf_clip_cadence = firing_flag_now
         && tick.saturating_sub(COOP_LOCAL_LAST_GUNSHOT_EMIT_TICK.load(Ordering::Relaxed)) >= 4;
-    // Leonida: a held trigger is not a round, where the weapon counts its own.
-    let fired_now = round_fired(
-        COOP_SHOT_LAST_CLIP_WEP.load(Ordering::Relaxed),
-        fired_timer || clip_shot_edge,
-        fire_state_edge || inf_clip_cadence,
-    );
+    // Leonida: a held trigger is not a round, where the weapon counts its own, nor where there is none in the hand.
+    let seen = Signs { clip: clip_shot_edge, timer: fired_timer, marks: fire_state_edge || inf_clip_cadence };
+    let signs = signs_that_count(seen, !is_melee_wep_local, in_hand);
+    let native_shooting = native_shooting && in_hand && !is_melee_wep_local;
+    let fired_now = round_fired(COOP_SHOT_LAST_CLIP_WEP.load(Ordering::Relaxed), signs.clip || signs.timer, signs.marks);
+    if signs.clip {
+        round_left_the_magazine();
+    }
+    if !fired_now && (seen.timer || fire_state_edge) && (is_melee_wep_local || !in_hand) {
+        NO_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    }
     let now_mono_ms = hook_monotonic_ms();
     if fired_now || native_shooting {
         LAST_ROUND_MS.store(now_mono_ms, Ordering::Relaxed);
@@ -42437,6 +42443,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     log_shots(now_mono_ms);
+    let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
+    let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
@@ -42592,7 +42600,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
-    let local_frame = crate::coop::LocalCoopFrame {
+    let mut local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
         vel,
@@ -42610,7 +42618,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         action_flags,
         health_pct,
         aim_pos,
-        weapon_hash,
+        weapon_hash: weapon_said,
         weather_id,
         hour,
         minute,
@@ -42633,13 +42641,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         is_melee,
         aim_target: aim_pos,
     };
+    say_in_time(base, rvas, ped, cur_veh, &mut local_frame);
     // Report live occupied seats, Driver-Is-Always-Owner claims, & per-vehicle radio station BEFORE
     // `tick_network_and_peers` so conflict-free passenger seat resolution, vehicle theft handoffs,
     // and `EVT_VEH_RADIO` broadcasts stay frame-accurate!
     if crate::coop::is_active() {
         if let Some(lv) = cur_veh {
             let (occ_mask, _max_s) = read_veh_occupied_seats_mask(base, rvas, lv, &[]);
-            crate::coop::report_local_veh_occupied_seats(occ_mask);
+            crate::coop::report_local_veh_occupied_seats(seats_of_strangers(base, rvas, lv));
             if seat_idx <= 0 {
                 let prev_claimed = COOP_CLAIMED_LOCAL_VEH.load(Ordering::Acquire);
                 let last_claim_t = COOP_CLAIMED_LOCAL_VEH_TICK.load(Ordering::Relaxed);
@@ -42710,7 +42719,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
+    now_in("online: the packets"); // Leonida: so below, before each part.
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
+    now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
     take_shared(std::mem::take(&mut actions.shared));
     forget_what_another_has(
@@ -43654,6 +43665,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
 
     // Apply received discrete `PKT_EVENT` actions (explosions, remote gunshots, PvP DamageHit, SummonAll!).
+    now_in("online: hits, shots and explosions");
     for evt in actions.events {
         COOP_DIAG_EVENTS_RX.fetch_add(1, Ordering::Relaxed);
         match evt.kind {
@@ -43754,6 +43766,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         .iter()
                         .find(|p| p.peer_id == evt.peer_id)
                         .map(|p| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos });
+                    say_a_hit(base, rvas, ped, damage, lethal); // Leonida.
                     let applied = apply_network_damage_to_ped(base, rvas, ped, damage, lethal);
                     let killed_now = applied
                         && (lethal
@@ -44264,6 +44277,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 .map_or(0.0, |v| v[0].hypot(v[1]));
             crate::coop::set_ride_along_peer(0);
             if v_spd < 3.0 && try_task_leave_vehicle_natural(base, rvas, ped, local_veh) {
+                leaves_by_the_door(local_veh);
                 local_veh = 0;
             } else {
                 let exit_basis = trainer::read_entity_basis_and_pos(local_veh, rvas);
@@ -44355,6 +44369,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         last_local_veh_opt.map_or(0, |(p, _)| if theirs(p) { 0 } else { p })
     };
     let decks = decks_of_this_step(base, rvas, own_boat, &actions.peers);
+    now_in("online: the other players' characters");
     for mut peer in actions.peers {
         // Never spawn/move proxy entities at `[0,0,0]` before the peer's first real `StateV4` pose!
         if !peer.has_valid_pose {
@@ -45454,6 +45469,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         had
                     })
                     .unwrap_or(false);
+                if finished_natural {
+                    log_boarding("another player's character", format_args!("in seat {target_seat} by the door"));
+                }
                 if finished_natural || !seat_cached {
                     set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
                     set_ped_config_flag(base, rvas, p_ptr, 368, true);
@@ -45487,6 +45505,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let is_bound_story_partner =
                     p_ptr > 0x10000 && p_ptr == COOP_STORY_PARTNER_BOUND_PED.load(Ordering::Acquire);
                 let mut natural_entering = false;
+                let mut through_the_door = false;
                 if !wrong_seat
                     && rvas.fn_task_enter_vehicle != 0
                     && let (Some((_, _, _, p_pos)), Some((_, _, _, sv_pos))) = (
@@ -45514,10 +45533,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             if passenger_still_gets_in(
                                 sv_dist,
                                 sv_speed,
+                                seated_shared,
                                 updates_to_ms(tick.saturating_sub(start_t), tick_dt_s),
                             ) {
                                 natural_entering = true;
                             } else {
+                                through_the_door = seated_shared;
+                                log_boarding(
+                                    "another player's character",
+                                    format_args!("not in seat {target_seat} by the door, put there: {sv_dist:.1} m away, {sv_speed:.1} m/s"),
+                                );
                                 bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
                             }
                         } else if !seated_shared && should_use_natural_passenger_entry(sv_dist, sv_speed, 0) {
@@ -45561,6 +45586,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     let attached = warp_any_ped_into_vehicle(base, rvas, p_ptr, shared_veh, target_seat)
                         || seat_ped_in_any_passenger_seat(base, rvas, p_ptr, shared_veh);
+                    if through_the_door {
+                        shut_door_of_seat(base, rvas, shared_veh, target_seat);
+                    }
                     if attached && read_ped_vehicle_ptr(base, rvas, p_ptr) == Some(shared_veh) {
                         set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
                         set_ped_config_flag(base, rvas, p_ptr, 368, true);
@@ -45581,7 +45609,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                 }
             }
-            if (peer.action_flags & (crate::coop::ACT_AIM | crate::coop::ACT_FIRE)) != 0 {
+            // Leonida: once they sit: given on the way through the door, this task takes the place of that one.
+            if sits && (peer.action_flags & (crate::coop::ACT_AIM | crate::coop::ACT_FIRE)) != 0 {
                 let remote_fire = (peer.action_flags & crate::coop::ACT_FIRE) != 0;
                 let cur_p_pos = trainer::read_entity_basis_and_pos(p_ptr, rvas)
                     .map(|(_, _, _, p)| p)
@@ -46486,14 +46515,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 m.retain(|(id, _, _, _)| *id != peer.peer_id);
             }
             forget_getting_in(peer.peer_id);
+            // Leonida: nor on its way out any more once it is out: the next time from the same vehicle was over at once.
+            let rides = read_ped_vehicle_ptr(base, rvas, p_ptr);
             if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
-                bs.retain(|(id, _, _, _, ent)| *id != peer.peer_id || !*ent);
+                bs.retain(|(id, _, _, _, ent)| *id != peer.peer_id || (!*ent && rides.is_some()));
             }
             // `#1127` Parked Vehicle Persistence (`#1128` contract with `coop.rs`):
             // `coop.rs` moved `spawned_veh_ptr -> peer.parked_veh_ptr` when the peer stepped out!
             // Keep `peer.parked_veh_ptr` alive, unlocked, and unfrozen in the world (NEVER despawn
             // it here!) — only detach `p_ptr` and clear the handle if the pool recycled it!
-            let mut natural_exiting = false;
+            // Leonida: out of another player's vehicle too, which is nothing of theirs that was left behind.
+            let mut natural_exiting = peer.parked_veh_ptr <= 0x10000
+                && rides.is_some_and(|veh| gets_out_by_the_door(base, rvas, &peer, p_ptr, veh, peer_dist, tick, tick_dt_s));
             if peer.parked_veh_ptr > 0x10000 {
                 if !trainer::is_entity_live_in_pool(
                     base,
@@ -46508,24 +46541,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     if let Some(cur_seated_v) = read_ped_vehicle_ptr(base, rvas, p_ptr) {
                         set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, false);
-                        if peer.allow_natural_veh_boarding
-                            && should_use_natural_veh_boarding(peer_dist, peer.vel[0].hypot(peer.vel[1]))
-                            && let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock()
-                        {
-                            if let Some(e) = bs
-                                .iter_mut()
-                                .find(|(id, pp, vp, _, ent)| *id == peer.peer_id && *pp == p_ptr && *vp == cur_seated_v && !*ent)
-                            {
-                                if tick.saturating_sub(e.3) < 90 {
-                                    natural_exiting = true;
-                                }
-                            } else if try_task_leave_vehicle_natural(base, rvas, p_ptr, cur_seated_v)
-                            {
-                                bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
-                                bs.push((peer.peer_id, p_ptr, cur_seated_v, tick, false));
-                                natural_exiting = true;
-                            }
-                        }
+                        natural_exiting =
+                            gets_out_by_the_door(base, rvas, &peer, p_ptr, cur_seated_v, peer_dist, tick, tick_dt_s);
                         if !natural_exiting {
                             if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
                                 bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
@@ -47053,6 +47070,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     crate::coop::update_peer_live_world_positions(&live_anchors);
 
+    now_in("online: the other players' rounds");
     // `v4.2.8` (`P1-3`): Dispatch `actions.incoming_gunshots` AFTER the peer weapon-equip pass,
     // deferring up to 4 ticks while a peer's freshly-granted weapon completes `PENDING_NPC_EQUIPS`
     // so weapon audio banks are loaded before `fire_coop_remote_bullet_ex` fires!
@@ -47305,6 +47323,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     let ws_protected_pts: Vec<[f32; 3]> = ws_protected_zones.iter().map(|&(p, _)| p).collect();
 
+    now_in("online: the world around, told and heard");
     // Host-Authoritative Proximity NPC & Traffic Sync (user-configurable `0..=64` vehs + `0..=64` NPCs!):
     // Enumerates Story partner/deuteragonist + named Story companions (`PedSkinGroup::StoryMission`) +
     // active `CScriptEntityExtension` mission actors/vehicles FIRST with Priority 0 (`WORLD_ENT_FLAG_MISSION`).
@@ -49693,6 +49712,7 @@ fn refuse_hook(target: usize, name: &'static str, why: &dyn std::fmt::Display) {
     }
     refused.push((target, name));
     drop(refused);
+    leonida_loader::last_steps::said(format_args!("online: the hook {name} is left out"));
     tracing::warn!("online: the hook {name} is left out: {why}");
 }
 
@@ -49709,9 +49729,9 @@ fn install_inline_hook_n<const N: usize>(
     if is_refused(target) {
         return Err("refused before");
     }
-    place_inline_hook_n(target, expected_prologue, detour, slot, trampoline_out).inspect_err(
-        |why| refuse_hook(target, expected_prologue.name, why),
-    )
+    place_inline_hook_n(target, expected_prologue, detour, slot, trampoline_out)
+        .inspect(|()| leonida_loader::last_steps::said(format_args!("online: the hook {} is in", expected_prologue.name)))
+        .inspect_err(|why| refuse_hook(target, expected_prologue.name, why))
 }
 
 fn place_inline_hook_n<const N: usize>(
@@ -57553,6 +57573,8 @@ include!("../leonida_made.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
+include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
+include!("../leonida_steps.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
