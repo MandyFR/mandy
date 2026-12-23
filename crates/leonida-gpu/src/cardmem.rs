@@ -468,6 +468,7 @@ fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
     looked
 }
 
+pub(crate) mod placeline;
 mod reserve;
 
 /// Whether a look made in frame `looked` at `at` still holds in `frame` at
@@ -667,11 +668,7 @@ fn a_growth_counts_the_copies_placed_since_the_look() {
 /// as they are past the line without it, and hold the same bytes.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let cap = f.budget / 10 * 8;
-    let cap = copy_reserve().map_or(cap, |asked| {
-        copy_placement_cap(f.unplanned, crate::dlssfg::generated_each() > 0, asked).min(cap)
-    });
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= copies_line(&f);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -679,6 +676,20 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     ADMITTED[i].fetch_add(1, Relaxed);
     ADMITTED[i + 1].fetch_add(bytes, Relaxed);
     may
+}
+
+/// The use [`may_place`] lets copies take the card to, by `f`.
+fn copies_line(f: &Figures) -> u64 {
+    let cap = f.budget / 10 * 8;
+    copy_reserve().map_or(cap, |asked| {
+        copy_placement_cap(f.unplanned, crate::dlssfg::generated_each() > 0, asked).min(cap)
+    })
+}
+
+/// The bytes [`may_place`] would let onto the card now; none with no figures
+/// (nothing is refused then).
+fn placement_room() -> u64 {
+    figures().map_or(0, |f| copies_line(&f).saturating_sub(f.used + PLACED_SINCE.load(Relaxed)))
 }
 
 /// Copies admitted in the card's memory since the start and their bytes, then
@@ -861,7 +872,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{}{}",
         mb(f.target()),
         mb(f.budget),
         budget_why(&f),
@@ -884,6 +895,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         } else {
             String::new()
         },
+        placeline::said(),
     )
 }
 

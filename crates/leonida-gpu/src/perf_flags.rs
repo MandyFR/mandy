@@ -873,6 +873,15 @@ pub(crate) fn shadow_slab_reuse() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLAB_REUSE", "ranges of small host copies placed again")
 }
 
+/// Whether the streaming allocator's pages stay committed between a release
+/// and the next hand-out while the PC has the memory
+/// (`LEONIDA_STREAM_KEEP_COMMIT`, `crate::pager`; on by default, `0` turns it
+/// off).
+pub(crate) fn stream_keep_commit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STREAM_KEEP_COMMIT", "streamed memory kept committed for the next hand-outs")
+}
+
 /// Whether the card's memory for placed buffers and chunks comes from heaps by
 /// use, small ones on a small card, instead of one pool of 128 MiB heaps
 /// (`LEONIDA_CARD_HEAP_KINDS`, `crate::heaps`; on by default, `0` turns it
@@ -1691,7 +1700,8 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 68] = [
+        let flags: [(&str, fn() -> bool); 69] = [
+            ("LEONIDA_STREAM_KEEP_COMMIT", super::stream_keep_commit),
             ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),

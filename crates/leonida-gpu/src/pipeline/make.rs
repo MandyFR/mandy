@@ -37,8 +37,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::{Shader, admission};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -3128,6 +3128,14 @@ impl Queue {
         }
     }
 
+    /// Whether a pipeline may be queued (one claimed since counts until it is passed over).
+    fn has_jobs(&self) -> bool {
+        !(self.starved.is_empty()
+            && self.requested.is_empty()
+            && self.compute_queued.is_empty()
+            && self.queued.is_empty())
+    }
+
     /// Worker `worker` made what it popped last, or left ([`Leaving`]).
     fn done(&mut self, worker: usize) {
         self.compiling.retain(|&(w, _)| w != worker);
@@ -3240,6 +3248,11 @@ struct Leaving<'a> {
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).done(self.worker);
+        if self.worker == 0 {
+            // The one that always goes on ([`admission::Gate::holds`]) is gone: the memory holds back none of the
+            // others any more.
+            *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 static AVAILABLE: Condvar = Condvar::new();
@@ -3321,46 +3334,108 @@ static ASKED_ONLY: Condvar = Condvar::new();
 /// no call of ours ([`in_play`]), and the workers past the cap then take every pipeline again.
 const ASKED_ONLY_LOOK: Duration = Duration::from_secs(1);
 
+/// What a worker takes from the queue now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takes {
+    /// Every pipeline.
+    All,
+    /// Those a draw asks for ([`works_now`]).
+    Asked,
+    /// None, for want of memory while the title loads ([`admission`]).
+    Nothing,
+}
+
 fn next(worker: usize) -> Arc<Pending> {
-    next_in(&QUEUE, &AVAILABLE, &ASKED_ONLY, ASKED_ONLY_LOOK, worker, || {
-        works_now(worker, in_play(), in_game_worker_cap())
+    next_in(&QUEUE, &AVAILABLE, &ASKED_ONLY, ASKED_ONLY_LOOK, worker, |waiting| {
+        let playing = in_play();
+        match works_now(worker, playing, in_game_worker_cap()) {
+            Takes::All if waiting && !playing && memory_holds(worker) => Takes::Nothing,
+            takes => {
+                if playing {
+                    memory_rests();
+                }
+                takes
+            }
+        }
     })
 }
 
-/// The next pipeline for worker `worker` from `queue`. While it may take every pipeline (`works`) it waits on
-/// `available`; past the cap in play it takes only those a draw asks for ([`Queue::pop_asked`]: the cap never
-/// keeps a draw from its pipeline, whatever the workers under it are doing), and waits for one on `asked`, or
-/// `look` at most. A worker that finds itself past the cap after a wake on `available` passes the wake on: the
-/// queued pipeline it was for goes to a worker that may take it (one `notify_one` from [`start`] is otherwise
-/// lost on a sleeper that cannot).
+/// The memory's say over the workers while the title loads ([`admission`]); `None` until they are started, and with
+/// `LEONIDA_PIPELINE_RECOVERY=0`.
+static MEMORY: Mutex<Option<admission::Gate>> = Mutex::new(None);
+/// A loading asked [`MEMORY`] since the last play.
+static MEMORY_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the memory keeps worker `worker` from another pipeline now. Asked under the queue's lock, right before it
+/// takes one: one look at the memory every 100 ms, whoever asks.
+fn memory_holds(worker: usize) -> bool {
+    let mut memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gate) = memory.as_mut() else { return false };
+    MEMORY_ASKED.store(true, Ordering::Relaxed);
+    let (holds, change) = gate.holds(worker, || super::headroom::sample(super::headroom::MAX_AGE), Instant::now());
+    if let Some(c) = change {
+        tracing::info!(
+            workers = c.workers,
+            of = c.of,
+            why = c.cause.name(),
+            commit_free_mb = ?c.commit_mb,
+            ram_free_mb = ?c.phys_mb,
+            "host pipeline workers: this many make pipelines now, by the memory free (LEONIDA_PIPELINE_RECOVERY)"
+        );
+    }
+    holds
+}
+
+/// The title plays: its next loading is looked at anew.
+fn memory_rests() {
+    if MEMORY_ASKED.swap(false, Ordering::Relaxed)
+        && let Some(gate) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        gate.rest();
+    }
+}
+
+/// The next pipeline for worker `worker` from `queue`. While it may take every pipeline (`takes`, told whether any is
+/// queued) it waits on `available`; past the cap in play it takes only those a draw asks for ([`Queue::pop_asked`]:
+/// the cap never keeps a draw from its pipeline, whatever the workers under it are doing), and waits for one on
+/// `asked`, or `look` at most; held back by the memory, it looks again a moment later. A worker that finds itself set
+/// aside after a wake on `available` passes the wake on: the queued pipeline it was for goes to a worker that may take
+/// it (one `notify_one` from [`start`] is otherwise lost on a sleeper that cannot).
 fn next_in(
     queue: &Mutex<Queue>,
     available: &Condvar,
     asked: &Condvar,
     look: Duration,
     worker: usize,
-    works: impl Fn() -> bool,
+    takes: impl Fn(bool) -> Takes,
 ) -> Arc<Pending> {
+    /// Where the workers the memory holds back wait: nothing wakes them but the time.
+    static HELD: Condvar = Condvar::new();
     let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-    // Whether it waited on `asked` last: a wake there is not one meant for the whole queue, and is not passed on.
-    let mut waited_asked = false;
+    // Whether it waited elsewhere than on `available` last: a wake there is not one meant for the whole queue, and is
+    // not passed on.
+    let mut set_aside = false;
     loop {
-        if works() {
-            waited_asked = false;
+        let takes = takes(queue.has_jobs());
+        if takes == Takes::All {
+            set_aside = false;
             if let Some(p) = queue.pop(worker) {
                 return p;
             }
             queue = available.wait(queue).unwrap_or_else(|e| e.into_inner());
             continue;
         }
-        if let Some(p) = queue.pop_asked(worker) {
+        if takes == Takes::Nothing {
+            queue.done(worker);
+        } else if let Some(p) = queue.pop_asked(worker) {
             return p;
         }
-        if !waited_asked {
+        if !set_aside {
             available.notify_one();
         }
-        waited_asked = true;
-        queue = asked.wait_timeout(queue, look).unwrap_or_else(|e| e.into_inner()).0;
+        set_aside = true;
+        let (elsewhere, long) = if takes == Takes::Nothing { (&HELD, admission::LOOK) } else { (asked, look) };
+        queue = elsewhere.wait_timeout(queue, long).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -3370,8 +3445,8 @@ fn next_in(
 ///
 /// Adapted from skuza-oss/vodka `a89d025` (GPL-3.0-or-later): `Work::for_worker`; here a worker past the cap still takes
 /// the pipelines asked for, whichever it is.
-fn works_now(worker: usize, in_play: bool, cap: usize) -> bool {
-    !in_play || worker < cap
+fn works_now(worker: usize, in_play: bool, cap: usize) -> Takes {
+    if !in_play || worker < cap { Takes::All } else { Takes::Asked }
 }
 
 /// How many workers make the pipelines no draw asks for in play ([`works_now`]), by the PC: a sixth of the
@@ -3432,7 +3507,10 @@ fn in_game_workers_for(logical: usize, raw: Option<&str>) -> (usize, bool) {
 /// Fewer on a PC with less memory ([`default_workers_for`]).
 /// `LEONIDA_PRELOAD_THREADS` (or `LEONIDA_PRELOAD_CPU`) sets the count:
 /// `low`, `medium`, `high`, `max` or a number.
-fn worker_count() -> usize {
+///
+/// Also returns the memory free now, by which fewer of them work while there is not enough of it ([`admission`]): none
+/// with a count asked for.
+fn worker_count() -> (usize, Option<admission::Fit>) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let card = compiling_for();
@@ -3450,7 +3528,7 @@ fn worker_count() -> usize {
     };
     let workers = asked.unwrap_or(default);
     tracing::info!(workers, logical, ram_gib = ?ram_gib, ?card, "host pipeline workers: started");
-    workers
+    (workers, asked.is_none().then(admission::Fit::now))
 }
 
 /// The most driver compiles at once on an AMD card: AMD's compiler (`amdxc64.dll`) has
@@ -3595,7 +3673,9 @@ fn workers() -> bool {
         let mut running = false;
         // Read and said here, not first under the queue's lock where the workers look at it ([`next`]).
         let _ = in_game_worker_cap();
-        for i in 0..worker_count() {
+        let (count, fit) = worker_count();
+        let mut started = 0;
+        for i in 0..count {
             let mut builder = std::thread::Builder::new().name(format!("leonida-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
@@ -3677,7 +3757,19 @@ fn workers() -> bool {
             } else {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
+                started += 1;
             }
+        }
+        if admission::on() {
+            let mut gate = admission::Gate::new();
+            let working = gate.opened(fit, started);
+            tracing::info!(
+                workers = working,
+                of = started,
+                "host pipeline workers: while the title loads, this many at first by the memory free \
+                 (LEONIDA_PIPELINE_RECOVERY)"
+            );
+            *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
         }
         running
     })
@@ -5783,7 +5875,7 @@ mod tests {
         // A worker past the cap (worker 5, cap 1), waiting for one asked for only: woken by the push.
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 5, || works_now(5, true, 1));
+            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 5, |_| works_now(5, true, 1));
             let _ = taken.made.set(None);
             let _ = tx.send(());
         });
@@ -5811,7 +5903,7 @@ mod tests {
         static ASKED_T: Condvar = Condvar::new();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 3, || works_now(3, true, 1));
+            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 3, |_| works_now(3, true, 1));
             let _ = tx.send(taken.shaders[0].hash.clone());
         });
         std::thread::sleep(Duration::from_millis(100));
@@ -6062,8 +6154,8 @@ mod tests {
         assert_eq!(in_game_workers_for(22, Some("")), (3, false));
         // Every worker while loading, the first `cap` in play.
         for worker in 0..16 {
-            assert!(works_now(worker, false, 3));
-            assert_eq!(works_now(worker, true, 3), worker < 3);
+            assert_eq!(works_now(worker, false, 3), Takes::All);
+            assert_eq!(works_now(worker, true, 3), if worker < 3 { Takes::All } else { Takes::Asked });
         }
         assert!(worker_normal_priority(false), "loading: normal");
         assert!(!worker_normal_priority(true), "in play: below normal");
@@ -6105,7 +6197,7 @@ mod tests {
         // Worker 0 (under the cap of 1) is not here: busy elsewhere. Worker 1 is past it, in play.
         let w1 = std::thread::spawn(move || {
             for _ in 0..2 {
-                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), 1, || works_now(1, true, 1));
+                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), 1, |_| works_now(1, true, 1));
                 let _ = tx.send(p.shaders[0].hash.clone());
             }
         });
@@ -6130,6 +6222,48 @@ mod tests {
         w1.join().unwrap();
     }
 
+    /// A worker the memory holds back takes nothing, asked for or not, passes the wake it took on to one that works,
+    /// and goes on by itself once there is memory again.
+    #[test]
+    fn a_worker_held_back_by_the_memory_leaves_its_wake_to_another_and_comes_back_by_itself() {
+        use std::sync::mpsc;
+        static Q: Mutex<Queue> = Mutex::new(Queue::new());
+        static AVAILABLE_T: Condvar = Condvar::new();
+        static ASKED_T: Condvar = Condvar::new();
+        static SHORT_T: AtomicBool = AtomicBool::new(false);
+        let spawn = |worker: usize, tx: mpsc::Sender<(usize, String)>| {
+            std::thread::spawn(move || {
+                let takes = move |waiting: bool| {
+                    if waiting && worker != 0 && SHORT_T.load(Ordering::SeqCst) { Takes::Nothing } else { Takes::All }
+                };
+                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), worker, takes);
+                let _ = tx.send((worker, p.shaders[0].hash.clone()));
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        let w1 = spawn(1, tx.clone());
+        std::thread::sleep(Duration::from_millis(50));
+        let w0 = spawn(0, tx.clone());
+        std::thread::sleep(Duration::from_millis(50));
+        SHORT_T.store(true, Ordering::SeqCst);
+        {
+            // One wake: worker 1 waited first.
+            let mut q = Q.lock().unwrap();
+            q.push(&pending("pixel", "first"), QUEUED);
+            AVAILABLE_T.notify_one();
+        }
+        let (worker, name) = rx.recv_timeout(Duration::from_secs(5)).expect("the first worker takes it");
+        assert_eq!((worker, name.as_str()), (0, "first"));
+        w0.join().unwrap();
+        push_and_wake(&mut Q.lock().unwrap(), &AVAILABLE_T, &ASKED_T, &pending("pixel", "second"), REQUESTED);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "held back, asked for or not");
+        SHORT_T.store(false, Ordering::SeqCst);
+        let (worker, name) = rx.recv_timeout(Duration::from_secs(5)).expect("it goes on by itself");
+        assert_eq!((worker, name.as_str()), (1, "second"));
+        w1.join().unwrap();
+        assert!(!Q.lock().unwrap().has_jobs());
+    }
+
     /// A wake meant for the whole queue that lands on a worker past the cap is passed on to one under it; a
     /// worker past the cap takes every pipeline again once play ends, within its look.
     #[test]
@@ -6141,7 +6275,7 @@ mod tests {
         static IN_PLAY_T: AtomicBool = AtomicBool::new(false);
         let spawn = |worker: usize, tx: mpsc::Sender<(usize, String)>| {
             std::thread::spawn(move || {
-                let works = move || works_now(worker, IN_PLAY_T.load(Ordering::SeqCst), 1);
+                let works = move |_| works_now(worker, IN_PLAY_T.load(Ordering::SeqCst), 1);
                 let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), worker, works);
                 let _ = tx.send((worker, p.shaders[0].hash.clone()));
             })

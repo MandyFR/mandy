@@ -12,6 +12,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use leonida_gpu::pipeline::precompile::{Memory, Worker};
 use leonida_hle::known_pipelines as known;
 
 use crate::out::say;
@@ -521,6 +522,7 @@ pub fn run(
         let b = slow_first(tail, |&n| ms.get(keys[n].as_str()).copied());
         say!("LEONIDA_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
     }
+    let jobs_asked = jobs.is_some();
     let jobs = default_jobs(jobs);
     // Leonida: the marks above follow the whole translation, so a change of the translator made every pipeline
     // again, and each new set went into the driver's cache on top of the old ones until it was full. Those not
@@ -628,10 +630,26 @@ pub fn run(
     for round in 1..=rounds {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
         let next = AtomicUsize::new(0);
+        // Fewer processes are started while the PC is short of memory (`LEONIDA_PIPELINE_RECOVERY`).
+        let at_once = jobs.min(chunks.len());
+        let (memory, first) = Memory::new(at_once, jobs_asked);
+        if first < at_once {
+            say!("{first} of {at_once} processes at first, by the memory free (LEONIDA_PIPELINE_RECOVERY)");
+        }
+        let left = || {
+            next.load(Ordering::Relaxed) < chunks.len()
+                && !interrupted.load(Ordering::Relaxed)
+                && !no_room.load(Ordering::Relaxed)
+        };
+        let take = |worker: &Worker| {
+            worker.wait(left, |said| say!("{said}"));
+            chunks.get(next.fetch_add(1, Ordering::Relaxed))
+        };
         std::thread::scope(|s| {
-            for _ in 0..jobs.min(chunks.len()) {
+            for _ in 0..at_once {
                 s.spawn(|| {
-                    'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let worker = memory.worker();
+                    'chunks: while let Some(&chunk) = take(&worker) {
                         if no_room.load(Ordering::Relaxed) || leonida_gpu::disk::gone(&dir) {
                             no_room.store(true, Ordering::Relaxed);
                             break;
