@@ -47,6 +47,7 @@ mod room;
 mod record_sets;
 mod run;
 mod shader;
+mod stream_speed;
 mod subrender;
 mod translate;
 #[cfg(windows)]

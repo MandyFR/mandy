@@ -492,7 +492,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         // One of the option's own values, by its text or its number.
-        Target::PerfAlerts => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::PerfAlerts | Target::SharpAtSpeed => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
         Target::NvapiCvv
         | Target::Trainer
@@ -618,8 +618,14 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`full_reflections`], [`effects_kept`]).
-        Target::NoVignette | Target::NoLetterbox | Target::FullReflections | Target::DepthOfField | Target::HeatHaze => {}
+        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`full_reflections`], [`effects_kept`],
+        // [`sharp_at_speed`]).
+        Target::NoVignette
+        | Target::NoLetterbox
+        | Target::FullReflections
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::SharpAtSpeed => {}
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PerfAlerts => {
@@ -727,6 +733,7 @@ fn ours_status(target: Target) -> String {
         | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
+        | Target::SharpAtSpeed
         | Target::TextureSharpness
         | Target::Anisotropic16
         | Target::Trainer
@@ -892,6 +899,34 @@ pub fn no_letterbox() -> bool {
 pub fn full_reflections() -> bool {
     let guard = state();
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::FullReflections))
+}
+
+/// Whether this PC's card has more than 8 GB of its own (they report a little less or more than their name): where
+/// finer textures at speed have room.
+fn large_card() -> bool {
+    recommend::hardware().vram_mb > SMALL_CARD_MB
+}
+
+/// 8.5 GiB, in MiB, as the reads' workers count a small card (`crate::modules::dstorage`).
+const SMALL_CARD_MB: u64 = 8704;
+
+/// How textures are loaded at high speed in this run (the `sharp_at_speed` option, `LEONIDA_SHARP_AT_SPEED`): 0 as the
+/// title does, 1 finer while there is room, 2 finer. The file's on a large card alone, for it may come from another
+/// PC; the variable's on any.
+pub fn sharp_at_speed() -> u32 {
+    let guard = state();
+    let (value, by_variable) = guard.as_ref().map_or((0, false), |s| sharp_at_speed_in(&s.opts));
+    drop(guard);
+    if value != 0 && !by_variable && !large_card() {
+        tracing::info!("settings: sharp_at_speed is left aside: the card has 8 GB of memory or less, or is not known");
+        return 0;
+    }
+    value
+}
+
+fn sharp_at_speed_in(opts: &[Opt]) -> (u32, bool) {
+    let o = opts.iter().find(|o| o.def.target == Target::SharpAtSpeed);
+    o.map_or((0, false), |o| (o.written().unwrap_or(0.0) as u32, o.env.is_some()))
 }
 
 /// Whether this run keeps the title's depth of field and its heat haze (the `depth_of_field` and
@@ -1516,6 +1551,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PerfAlerts
+            | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -1583,6 +1619,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PerfAlerts
+            | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -1864,7 +1901,7 @@ mod tests {
     use super::{allows_taa_off, jitter_kept};
     use super::{
         Opt, Pick, Preset, State, apply_to, applying, effects_kept_in, env, file, get, legacy_ui_size, lod_hold,
-        lod_say, menu, on_in, parse, parse_scale_env, put, state, take_preset,
+        lod_say, menu, on_in, parse, parse_scale_env, put, sharp_at_speed_in, state, take_preset,
     };
 
     #[test]
@@ -2198,6 +2235,21 @@ mod tests {
             assert_eq!((def.env, def.target.layer_default(), def.target.in_block()), (Some(variable), Some("on"), false));
             assert!(matches!(def.when, leonida_game::settings::When::Start(_)), "before the first translation");
         }
+    }
+
+    /// Off by itself, the file's, and the variable's over it, told apart: a file may come from a PC with a larger card.
+    #[test]
+    fn textures_at_speed_are_the_titles_unless_asked() {
+        assert_eq!(sharp_at_speed_in(&options()), (0, false));
+        for (text, value) in [("off", 0), ("default", 0), ("auto", 1), ("ALWAYS", 2)] {
+            assert_eq!(sharp_at_speed_in(&options_with(&[("sharp_at_speed", text)])), (value, false), "{text}");
+        }
+        let mut env = options_with(&[("sharp_at_speed", "always")]);
+        let i = at(&env, "sharp_at_speed");
+        env[i].env = Some(("auto".to_owned(), 1.0));
+        assert_eq!(sharp_at_speed_in(&env), (1, true));
+        let def = SETTINGS.iter().find(|s| s.key == "sharp_at_speed").expect("the option");
+        assert_eq!((def.env, def.target.layer_default()), (Some("LEONIDA_SHARP_AT_SPEED"), Some("off")));
     }
 
     /// The streets' factors by a variable: a percentage or a number, none out of what the menu offers.

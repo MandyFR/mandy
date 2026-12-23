@@ -790,6 +790,8 @@
         "setting.heat_haze.about": "O ar que treme com o calor, ao longe e sobre o chão quente.",
         "setting.full_reflections.label": "Reflexos com todo o detalhe",
         "setting.full_reflections.about": "Reflexos mais finos na água, nos vidros e no chão molhado, em qualquer qualidade. Custa quadros.",
+        "setting.sharp_at_speed.label": "Texturas nítidas em alta velocidade",
+        "setting.sharp_at_speed.about": "Em alta velocidade, o jogo carrega texturas menos finas. Automático: mais finas quando a placa tem espaço. Sempre: o tempo todo. Usa memória da placa.",
         "setting.nvapi_cvv.about": "Deixa o processador escrever direto na memória da placa onde o Windows não oferece isso (RTX 20 ou Windows anterior ao 24H2). Nos outros casos não muda nada. Precisa de Resizable BAR.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",
         "setting.object_detail_distance.about": "Até que distância os objetos mantêm os detalhes.",

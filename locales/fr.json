@@ -794,6 +794,8 @@
         "setting.heat_haze.about": "L’air qui ondule sous la chaleur, au loin et au-dessus d’un sol brûlant.",
         "setting.full_reflections.label": "Reflets en plein détail",
         "setting.full_reflections.about": "Des reflets plus fins sur l’eau, les vitres et le sol mouillé, quelle que soit la qualité. Coûte des images par seconde.",
+        "setting.sharp_at_speed.label": "Textures nettes à grande vitesse",
+        "setting.sharp_at_speed.about": "Quand tu roules vite, le jeu charge des textures moins fines. Auto : plus fines quand la carte a de la place. Toujours : tout le temps. Prend de la mémoire de la carte.",
         "setting.nvapi_cvv.about": "Laisse le processeur écrire directement dans la mémoire de la carte quand Windows ne le permet pas (RTX 20, ou Windows avant 24H2). Ne change rien ailleurs. Demande Resizable BAR.",
         "setting.nvapi_cvv.label": "Mémoire vidéo NVIDIA visible par le processeur",
         "setting.object_detail_distance.about": "Jusqu’où les objets gardent leurs détails.",

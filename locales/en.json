@@ -791,6 +791,8 @@
         "setting.heat_haze.about": "The air that shimmers in the heat, far away and above hot ground.",
         "setting.full_reflections.label": "Reflections in full detail",
         "setting.full_reflections.about": "Finer reflections on water, glass and wet ground, whatever the quality. Costs frames a second.",
+        "setting.sharp_at_speed.label": "Sharp textures at high speed",
+        "setting.sharp_at_speed.about": "When you drive fast, the game loads coarser textures. Auto: finer ones when the card has room. Always: all the time. Takes card memory.",
         "setting.nvapi_cvv.about": "Lets the processor write straight into the card’s memory where Windows does not offer it (RTX 20, or Windows before 24H2). Changes nothing elsewhere. Needs Resizable BAR.",
         "setting.nvapi_cvv.label": "NVIDIA CPU-visible video memory",
         "setting.object_detail_distance.about": "How far away objects keep their detail.",

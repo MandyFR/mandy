@@ -165,6 +165,9 @@ pub enum Target {
     /// When a performance problem, or what holds the frame rate, is said on the picture
     /// (`leonida_gpu::overlay::advisor`): 0 never, 1 a problem that lasts, 2 at all times.
     PerfAlerts,
+    /// The title's limit on how fine a texture is loaded while the player drives fast (`apps/leonida`
+    /// `stream_speed.rs`): 0 kept, 1 let go while the card has room, 2 let go. Applied once, before the title runs.
+    SharpAtSpeed,
     /// The title's bias for its upscaler, which makes its textures as fine as the picture calls for
     /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Read with the title's first sampler.
     TextureSharpness,
@@ -231,7 +234,7 @@ impl Target {
             Target::NoVignette | Target::NoLetterbox => Some("off"),
             Target::FullReflections => Some("off"),
             Target::DepthOfField | Target::HeatHaze => Some("on"),
-            Target::PerfAlerts => Some("off"),
+            Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
@@ -274,6 +277,7 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PerfAlerts
+            | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -1245,6 +1249,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
         when: When::Now,
         env: Some("LEONIDA_PERF_ALERTS"),
+    },
+    Setting {
+        key: "sharp_at_speed",
+        page: Page::Picture,
+        label: "Sharp textures at high speed",
+        about: "While you drive fast the game loads its textures coarser than it wants them. Auto: that is let go while the card's memory and the reads have room. Always: at all times. Off, the default: the game's own. Takes memory of the card: offered on a card of more than 8 GB alone, and left aside on another. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::SharpAtSpeed,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_SHARP_AT_SPEED"),
     },
     Setting {
         key: "texture_sharpness",

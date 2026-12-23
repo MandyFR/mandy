@@ -133,7 +133,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
             (
                 "look.section.detail",
-                &["texture_detail", "texture_sharpness", "anisotropic_16", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
+                &["texture_detail", "texture_sharpness", "sharp_at_speed", "anisotropic_16", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
             ),
             (
                 "look.section.light",
@@ -282,10 +282,14 @@ const UNTESTED: [&str; 4] =
     ["look.section.untested_other", "look.section.untested_shadows", "look.section.untested_textures", "look.section.untested_water"];
 
 /// Whether the title does not look at option `o` as the others stand, so that it has no row: the screen refreshes a frame
-/// lasts count only while the frame-rate cap is 0, which the menu itself does not offer.
+/// lasts count only while the frame-rate cap is 0, which the menu itself does not offer. Nor has the one that is not for
+/// this PC's card: finer textures at speed, on one of 8 GB or less.
 fn without_row(s: &State, o: usize) -> bool {
-    s.opts[o].def.key == "sync_interval"
-        && opt_of(s, "frame_rate").and_then(value_of) != Some(0.0)
+    match s.opts[o].def.key {
+        "sync_interval" => opt_of(s, "frame_rate").and_then(value_of) != Some(0.0),
+        "sharp_at_speed" => !super::large_card(),
+        _ => false,
+    }
 }
 
 fn untested_tab(key: &str) -> usize {
@@ -1396,6 +1400,9 @@ mod tests {
             tabs.iter().flat_map(rows).filter(|i| !matches!(i, Item::Online(_))).map(|i| notation(&s, i)).collect();
         now.push("picture_preset".to_owned());
         assert!(!now.iter().any(|k| k == "sync_interval"), "it does nothing under a frame-rate cap");
+        // (By the card of the PC the tests run on.)
+        assert_eq!(now.iter().any(|k| k == "sharp_at_speed"), super::super::large_card());
+        now.retain(|k| k != "sharp_at_speed");
         let untested = s.opts.iter().filter(|o| o.def.page == Page::Untested).map(|o| o.def.key.to_owned());
         let buttons = super::super::extra::STARTS.iter().filter(|s| s.key.starts_with("pad_")).map(|s| format!("+{}", s.key));
         let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key)).chain(buttons);

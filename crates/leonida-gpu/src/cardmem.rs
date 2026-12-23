@@ -542,6 +542,12 @@ pub(crate) fn figures_last() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
+/// Whether the card is under its target, by a look of less than a second ago and without waiting: no where that is
+/// not known just now. For a choice that may ask for more of its memory (`apps/leonida` `stream_speed.rs`).
+pub fn has_room() -> bool {
+    figures_held().is_some_and(|f| f.used <= f.target())
+}
+
 /// The texture detail the player asked for (`leonida_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
