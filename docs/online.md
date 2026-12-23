@@ -220,7 +220,8 @@ What is said once - a hit, a word in the chat, who has a vehicle, the start of a
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
 the key, and not once the title has its player in the seat: the others see the way to the door as it is walked.
 
-**Nobody is thrown out of their vehicle** by a friend. The key sends a player who stands by a vehicle a friend drives, or is
+**Nobody is thrown out of their vehicle** by a friend, and of two who sat down in one at the same moment one alone drives,
+whatever packet is lost: who claimed it from the other asks again until they have the other's word, and gives way to it. The key sends a player who stands by a vehicle a friend drives, or is
 just getting into, to a free seat beside them, from as far as it sends them to the wheel of an empty one; when no seat is
 free nothing comes of it. Who sits at a wheel keeps it, whatever another game made of it meanwhile, and who sat down there
 too goes on beside them; of two who sit down at the same moment one alone drives, the same on both PCs

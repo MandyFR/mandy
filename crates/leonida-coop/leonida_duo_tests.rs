@@ -724,6 +724,8 @@ impl Dice {
 /// A packet on the way: when it is there, for which engine, from where.
 type OnTheWay = (u64, usize, SocketAddr, Vec<u8>);
 
+type Loses = Box<dyn Fn(usize, u64, usize) -> bool>;
+
 /// The host and its guests, and what is on the way between them.
 struct Session {
     engines: Vec<Engine>,
@@ -731,6 +733,8 @@ struct Session {
     net: Net,
     /// Nothing goes either way between this one and the others.
     cut: Option<usize>,
+    /// These are lost besides: from whom, when, and how long the packet is.
+    loses: Option<Loses>,
     dice: Dice,
     t: u64,
     on_the_way: Vec<OnTheWay>,
@@ -751,6 +755,7 @@ impl Session {
             invite,
             net: PERFECT,
             cut: None,
+            loses: None,
             dice: Dice(seed),
             t: 0,
             on_the_way: Vec::new(),
@@ -851,7 +856,8 @@ impl Session {
                 continue;
             };
             let cut = self.cut.is_some_and(|c| c == i || c == to);
-            if cut || self.dice.part() * 100.0 < self.net.loss_pct as f64 {
+            let lost = self.loses.as_ref().is_some_and(|lost| lost(i, t, bytes.len()));
+            if cut || self.dice.part() * 100.0 < self.net.loss_pct as f64 || lost {
                 continue;
             }
             let way = self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.part();
