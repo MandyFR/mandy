@@ -402,6 +402,9 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Whether the title took it into use, for the line of the card's memory
+    /// (`crate::cardsave::account::Taken`).
+    used: std::sync::atomic::AtomicU32,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -412,6 +415,16 @@ pub(crate) struct Twin {
 }
 
 impl Twin {
+    fn bytes(&self) -> u64 {
+        self.colour.bytes + self.plane.as_ref().map_or(0, |plane| plane.bytes)
+    }
+
+    /// An entry of the title's takes its depth texture into unordered access: what
+    /// shaders do with it from there, they do with the twin.
+    pub(crate) fn taken_into_use(&self) {
+        crate::cardsave::account::TWINS.used(&self.used, || self.bytes());
+    }
+
     /// The title released its depth texture (`crate::roomfirst`).
     fn note_released(&self) {
         for texture in [Some(&self.colour), self.plane.as_ref()].into_iter().flatten() {
@@ -428,6 +441,7 @@ impl Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        crate::cardsave::account::TWINS.gone(&self.used, || self.bytes());
     }
 }
 
@@ -613,6 +627,7 @@ fn twin_texture(
         through,
         through_rows,
         plane,
+        used: Default::default(),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))

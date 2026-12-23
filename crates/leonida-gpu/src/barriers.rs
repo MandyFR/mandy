@@ -1074,6 +1074,9 @@ impl Read {
                 self.take(Global { sync: r.sync, access: r.access });
             }
             let [from, to] = r.layout;
+            if any_queue_unordered(to) {
+                twin.taken_into_use();
+            }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin.clone(), r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
@@ -1368,6 +1371,12 @@ fn refine(textures: &mut Vec<Texture>, level: u8) -> [u32; 2] {
     [(before - textures.len()) as u32, narrowed]
 }
 
+/// Whether shaders may write a texture in `layout`: UNORDERED_ACCESS, or a queue's
+/// own of that or of any use.
+fn any_queue_unordered(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26)
+}
+
 /// Whether an entry `r` of a depth texture with a colour twin needs the
 /// global barrier that orders the twin's uses (the module's notes): shaders
 /// use the twin as unordered access, in that layout, and the copies between
@@ -1375,9 +1384,8 @@ fn refine(textures: &mut Vec<Texture>, level: u8) -> [u32; 2] {
 /// depth texture's other layouts names all it orders itself.
 fn twin_used(r: &TextureRecord) -> bool {
     const SHADERS: u32 = SYNC_ALL | SYNC_DRAW | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING;
-    let unordered = |l: u32| matches!(l, LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26);
     (0..2).any(|i| {
-        unordered(r.layout[i])
+        any_queue_unordered(r.layout[i])
             || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0
             || r.layout[i] == LAYOUT_COMMON && r.access[i] == ACCESS_COMMON && r.sync[i] & SHADERS != 0
     })
