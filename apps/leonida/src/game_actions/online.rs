@@ -222,6 +222,7 @@ extern "win64" fn update_hook() {
     unsafe { (title.cheats_update)() };
     static UPDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     leonida_loader::last_steps::update(UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+    leonida_hle::online::each_update();
     if leonida_hle::online::wants_step() {
         let closure = Closure {
             data: TICKET.as_ptr().cast(),

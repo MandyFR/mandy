@@ -1839,6 +1839,8 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// How many people and cars the title asks for its streets (`leonida_hle::population`).
+    pub population: Option<Population>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2845,6 +2847,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         setup: Function { rva: 0x1EE_A9E0, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
         slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function { rva: 0x4_0580, entry: Code::new(10, 0xc9e9_5edb_8475_6634), rip_relative: &[] },
+        // vmovss xmm0, [rip+disp32]: a leaf that returns the factor, as the three below.
+        ped_density: Function { rva: 0x4ED_4F00, entry: Code::new(8, 0x107f_b64b_63c7_b0a5), rip_relative: &[4] },
+        ped_scenario_density: Function { rva: 0xE_9F40, entry: Code::new(8, 0x3960_9512_0648_8552), rip_relative: &[4] },
+        vehicle_density: Function { rva: 0x513_F300, entry: Code::new(8, 0x6694_3f9c_9d08_cc56), rip_relative: &[4] },
+        vehicle_parked_density: Function { rva: 0x4F5_66A0, entry: Code::new(8, 0xb4b1_4d4b_c0ab_e27d), rip_relative: &[4] },
+    }),
 }];
 
 /// The dark edges the title gives the picture while the player aims and
@@ -2978,6 +2989,22 @@ pub struct FirstPersonLens {
     pub view_state: usize,
     pub view_table: usize,
     pub view_mode_at: usize,
+}
+
+/// Population density getter functions in the title executable (`leonida_hle::population`),
+/// scaled on return to adjust ambient pedestrian crowds and road/parked traffic live.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// `CPedPopulation` desired active ped count fraction (`0..=1.0` returned in `xmm0`).
+    pub ped_desired_scale: Function,
+    /// `CPedPopulation` ambient/zone ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_density: Function,
+    /// `CPedPopulation` scenario cluster ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_scenario_density: Function,
+    /// `CVehiclePopulation` road vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_density: Function,
+    /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_parked_density: Function,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

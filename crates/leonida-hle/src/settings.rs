@@ -482,6 +482,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "ps5-pro" => Some(1.0),
             _ => None,
         },
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
         Target::NvapiCvv | Target::Trainer | Target::NoVignette | Target::NoLetterbox | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
@@ -506,6 +507,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             None
         }
     }
+}
+
+/// A factor as a variable gives it, between `min` and `max`: `75%` or `0.75`.
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
 /// The layer's filter a colour option sets.
@@ -591,6 +603,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
         // Taken before the title runs ([`no_vignette`], [`no_letterbox`]).
         Target::NoVignette | Target::NoLetterbox => {}
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
@@ -679,6 +693,8 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => leonida_gpu::dlssfg::status(),
         Target::TextureDetail => leonida_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => leonida_gpu::nvapi::status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::PicturePreset
         | Target::Language
         | Target::FirstPerson
@@ -1386,6 +1402,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -1447,6 +1465,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
