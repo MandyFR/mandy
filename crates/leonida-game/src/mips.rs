@@ -59,6 +59,41 @@ pub struct Mips {
     pub ramp_layout: CallSite,
     pub calls: Calls,
     pub globals: Globals,
+    pub tick: Tick,
+}
+
+/// The tick of the textures' levels, for `apps/leonida` `mips/beside.rs`: where
+/// the title's last render phase ends in it, what it calls that the
+/// replacements do not, and the title's globals it goes by.
+#[derive(Debug, Clone, Copy)]
+pub struct Tick {
+    /// The last instruction of the phase (`0x14011FD60`): a jump to `tick`.
+    pub phase_end: usize,
+    /// `tex_mip_tick_q(all) -> bool`: whether a list has a job left.
+    pub tick: usize,
+    /// The title's recursive lock and its release, `(lock)`.
+    pub lock: usize,
+    pub unlock: usize,
+    /// `xmem_pager_guard_begin_q(guard, count, bytes, 0, wait)`: the guard's
+    /// byte +4, taken. `xmem_pager_guard_end_q(guard)`: the batch goes.
+    pub guard_begin: usize,
+    pub guard_end: usize,
+    /// `xmem_stream_completed_seq() -> seq`.
+    pub completed: usize,
+    /// The lock of the jobs' lists; the 64 locks of the texinfos dropped to
+    /// none, 32 bytes each.
+    pub lock_at: usize,
+    pub slot_locks: usize,
+    /// `g_tex_mip_jobs_releasing` with its tail, and the free jobs.
+    pub releasing: usize,
+    pub releasing_tail: usize,
+    pub free: usize,
+    /// The number of the frame (u32).
+    pub frame: usize,
+    /// The thread's allocator in its static TLS block, and the title's own,
+    /// which its code gives a thread that has none there.
+    pub tls_allocator: usize,
+    pub allocator: usize,
 }
 
 /// A direct call (`call rel32`) in title code: where it is and what it calls.
@@ -72,6 +107,12 @@ impl CallSite {
     /// Its five bytes: a call that names its target from where it stands.
     pub const fn bytes(&self) -> [u8; 5] {
         call_bytes(self.rva, self.target)
+    }
+
+    /// The five bytes of a jump there in place of the call.
+    pub const fn jump_bytes(&self) -> [u8; 5] {
+        let [_, a, b, c, d] = self.bytes();
+        [0xE9, a, b, c, d]
     }
 
     /// Whether that call is at its place in the image mapped at `base`.
@@ -463,6 +504,23 @@ const MIPS: &[Mips] = &[Mips {
         layout_vtable: 0x61E_CEF0,
         default_view: 0x999_E9E0,
         files: 0x929_CF20,
+    },
+    tick: Tick {
+        phase_end: 0x11_FDC3,
+        tick: 0x4FD_22D0,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        guard_begin: 0x5_4DF0,
+        guard_end: 0x504_98A0,
+        completed: 0x4DA_86D0,
+        lock_at: 0x9C3_E040,
+        slot_locks: 0x9C3_D840,
+        releasing: 0x9C3_D828,
+        releasing_tail: 0x9C3_D830,
+        free: 0x9C3_E110,
+        frame: 0xA94_37AC,
+        tls_allocator: 0x13A8,
+        allocator: 0xAAD_45B0,
     },
 }];
 

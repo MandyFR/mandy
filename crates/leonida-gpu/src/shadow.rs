@@ -4409,9 +4409,16 @@ struct Pages {
     /// An upload did not go up for want of upload memory ([`no_upload`]):
     /// the next close sends the whole object.
     missed: std::sync::atomic::AtomicBool,
+    /// The closes in a row that sent the whole object because it was written,
+    /// whole or near it ([`Pages::unasked`]).
+    whole: std::sync::atomic::AtomicU32,
 }
 
 const NOT_ASKED: u64 = u64::MAX;
+/// After this many closes in a row that found the object written, the closes
+/// send it unasked, but for one in [`ASKED_AGAIN`].
+const WRITTEN_WHOLE: u32 = 4;
+const ASKED_AGAIN: u32 = 16;
 
 /// What a close sends of an object of `len` bytes: all of it, or spans.
 #[derive(Debug, PartialEq, Eq)]
@@ -4423,6 +4430,21 @@ enum Closing {
 }
 
 impl Pages {
+    /// Whether this close sends the whole object with nothing asked: one the
+    /// title fills at every close. An asking names each of its pages and takes
+    /// them off Windows' list, so that the title's next write of each faults to
+    /// be put there again, all to learn that nothing is spared. `since` stays
+    /// where it is: the next asking names what was written from there on, no
+    /// less than the copy lacks.
+    fn unasked(&self) -> bool {
+        let row = self.whole.load(Ordering::Relaxed);
+        let unasked = row >= WRITTEN_WHOLE && !row.is_multiple_of(ASKED_AGAIN);
+        if unasked {
+            self.whole.store(row.wrapping_add(1), Ordering::Relaxed);
+        }
+        unasked
+    }
+
     /// What the close under way sends, `since` this copy's under its lock
     /// and `ask` the asking from it. The spans only while they are under
     /// three quarters of the object: past that one copy of it costs less.
@@ -4435,7 +4457,7 @@ impl Pages {
         if self.missed.swap(false, Ordering::AcqRel) && *since != NOT_ASKED {
             *since = 0;
         }
-        if *since == NOT_ASKED {
+        if *since == NOT_ASKED || (*since != 0 && self.unasked()) {
             return Closing::Whole;
         }
         let Some((now, spans)) = ask(*since) else {
@@ -4446,9 +4468,11 @@ impl Pages {
             return Closing::Whole;
         }
         let bytes: u64 = spans.iter().map(|&(a, b)| (b - a) as u64).sum();
+        let whole = bytes * 4 >= len * 3;
+        self.whole.store(if whole { self.whole.load(Ordering::Relaxed).wrapping_add(1) } else { 0 }, Ordering::Relaxed);
         if bytes == 0 {
             Closing::Nothing
-        } else if bytes * 4 >= len * 3 {
+        } else if whole {
             Closing::Whole
         } else {
             Closing::Spans(spans, bytes)
@@ -5225,10 +5249,16 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
+                if matches!(why, crate::bufobj::Sent::Close)
+                    && staged_beside(&sends, &upload, data, shadow.start as usize, len as usize)
+                {
+                    crate::bufobj::counted(why, len);
+                } else {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, why, into);
                 }
-                crate::bufobj::sent(object, why, into);
             }
         }
         None => {
@@ -5241,6 +5271,10 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
                 }
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
+            } else if matches!(why, Upload::Written)
+                && staged_beside(&sends, &upload, data, shadow.start as usize, len as usize)
+            {
+                // (Staged by the writer beside.)
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
@@ -5254,6 +5288,78 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
     }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len: sent, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The least bytes of a close staged beside the closing thread: less costs
+/// about what handing it over does.
+const BESIDE_LEAST: usize = 256 << 10;
+
+/// Upload memory as a writer's destination (`crate::buswrite::STAGED`): its
+/// buffer, held, keeps it mapped.
+struct Staged {
+    data: *mut u8,
+    len: usize,
+    _upload: ID3D12Resource,
+}
+// SAFETY: a mapped upload buffer, free-threaded; the piece is written by the
+// one job it was cut for.
+unsafe impl Send for Staged {}
+// SAFETY: as above.
+unsafe impl Sync for Staged {}
+
+impl crate::buswrite::Dest for Staged {
+    fn put(&self, at: usize, src: usize, len: usize) -> bool {
+        if at.checked_add(len).is_none_or(|end| end > self.len) {
+            return false;
+        }
+        // SAFETY: inside the piece, which nothing else writes or reads until
+        // the submission that waits for this job has it.
+        let into = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), len) };
+        if !crate::host::read_title(src as *const u8, into) {
+            into.fill(0);
+        }
+        true
+    }
+}
+
+/// `len` bytes of title memory at `src` handed to the writer beside for upload
+/// memory at `data`, a piece of `upload` (`LEONIDA_CLOSES_BESIDE`); false: the
+/// caller stages them. The thread that closes a lock goes on; the submission
+/// that takes the copy out of `held` waits for the writer first
+/// ([`owned_sends`]). The bytes are read a little after the close, so at least
+/// as recent, as the console's GPU reads them where its list runs. A
+/// submission's own upload would be waited for at once: not handed over.
+fn staged_beside(held: &Sends, upload: &ID3D12Resource, data: *mut u8, src: usize, len: usize) -> bool {
+    len >= BESIDE_LEAST && crate::perf_flags::closes_beside() && staged_by_writer(held, upload, data, src, len)
+}
+
+fn staged_by_writer(_held: &Sends, upload: &ID3D12Resource, data: *mut u8, src: usize, len: usize) -> bool {
+    if AT_SUBMISSION.get() {
+        return false;
+    }
+    let dest = Arc::new(Staged { data, len, _upload: upload.clone() });
+    crate::buswrite::STAGED.push(crate::buswrite::Job { dest, at: 0, src, len }).is_ok()
+}
+
+/// The bytes handed to the writer beside are in the upload memory once a
+/// submission has taken the copies waiting; a submission's own upload is not
+/// handed over.
+#[test]
+fn a_close_staged_beside_is_there_before_its_copy_is_sent() {
+    let Some(host) = crate::host::host() else { return };
+    let title: Vec<u8> = (0..3 << 20).map(|i: u32| (i.wrapping_mul(0x9E37_79B9) >> 24) as u8).collect();
+    for from in [0usize, 13, 4096] {
+        let len = title.len() - from;
+        let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len as u64).expect("upload memory");
+        let src = title.as_ptr() as usize + from;
+        at_submission_after(None, || {
+            assert!(!staged_by_writer(&owned_sends_lock(false), &upload, data, src, len), "a submission stages its own")
+        });
+        assert!(staged_by_writer(&owned_sends_lock(false), &upload, data, src, len));
+        let _ = owned_sends(0);
+        // SAFETY: the upload memory's mapping, which the writer is done with.
+        assert!(unsafe { std::slice::from_raw_parts(data, len) } == &title[from..]);
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -5274,6 +5380,10 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     for send in &sends {
         s.staging.taken(send.arena, number);
     }
+    drop(s);
+    // The bytes handed to the writer beside ([`staged_beside`]), each before its
+    // copy came into the list just taken: there before the card copies them.
+    crate::buswrite::STAGED.wait_for_pushed();
     sends
 }
 
@@ -7369,6 +7479,38 @@ mod tests {
         assert_eq!(since, NOT_ASKED);
         pages.missed.store(true, Ordering::Release);
         assert_eq!(pages.closing(&mut since, 65536, |_| unreachable!("not asked again")), Closing::Whole);
+    }
+
+    /// An object found written whole at four closes in a row goes up whole
+    /// unasked, and is asked again at one close in sixteen, from the asking
+    /// before: what was written since is still named. One found less written
+    /// is asked at every close again.
+    #[test]
+    fn an_object_filled_at_every_close_is_seldom_asked() {
+        let pages = Pages::default();
+        let (mut since, mut now) = (0u64, 0u64);
+        let asked = std::cell::Cell::new(0u64);
+        let mut close = |spans: &[(usize, usize)]| {
+            asked.set(0);
+            now += 1;
+            let closing = pages.closing(&mut since, 65536, |from| {
+                asked.set(from.max(1));
+                Some((now, spans.to_vec()))
+            });
+            (closing, asked.get())
+        };
+        assert_eq!(close(&[]), (Closing::Whole, 1), "the first close");
+        for n in 1..=4 {
+            assert_eq!(close(&[(0, 65536)]), (Closing::Whole, n), "asked from the close before");
+        }
+        for _ in 5..=16 {
+            assert_eq!(close(&[(0, 65536)]), (Closing::Whole, 0), "not asked");
+        }
+        // Then asked again, from the fifth close's asking.
+        assert_eq!(close(&[(0, 4096)]), (Closing::Spans(vec![(0, 4096)], 4096), 5));
+        for n in 18..=22 {
+            assert_eq!(close(&[]), (Closing::Nothing, n), "asked at every close again");
+        }
     }
 
     /// Spans written in place take title memory's bytes where they lie and

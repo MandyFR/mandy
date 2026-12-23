@@ -235,7 +235,7 @@ extern "system" fn create_queue(
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue::new(id)),
     )
 }
 
@@ -505,11 +505,51 @@ static STATUS_VTABLE: Methods<5> = Methods([
 /// A queue object: its lane in the scheduler.
 struct Queue {
     id: u64,
+    ahead: Mutex<Ahead>,
+}
+
+/// The reads into mip handles' buffers the title enqueued since the last look at
+/// the queue's lane ([`queue`]), behind everything in it: they wait for the
+/// title's Submit there or here alike, and nobody asks for them before it. So
+/// the title's thread puts a batch on its queue without the scheduler's lock,
+/// which every worker takes twice a read.
+#[derive(Default)]
+struct Ahead {
+    commands: Vec<Command>,
+    /// How many may wait here before the lane is looked at again: the room it
+    /// had at the last look. (The workers only make more.)
+    room: usize,
+}
+
+// SAFETY: as for `Lane`.
+unsafe impl Send for Ahead {}
+
+impl Queue {
+    fn new(id: u64) -> Queue {
+        Queue { id, ahead: Mutex::default() }
+    }
+
+    fn ahead(&self) -> MutexGuard<'_, Ahead> {
+        self.ahead.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends the queue ([`close_lane`]), what waits ahead of its lane first put
+    /// into it.
+    fn close(&self) {
+        let mut ahead = self.ahead();
+        if let Some(scheduler) = scheduler() {
+            let unrun = scheduler.lock().take_ahead(self.id, &mut ahead);
+            unrun.into_iter().for_each(drop_unrun);
+        }
+        ahead.room = 0;
+        drop(ahead);
+        close_lane(self.id);
+    }
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        close_lane(self.id);
+        self.close();
     }
 }
 
@@ -1333,7 +1373,7 @@ impl Lanes {
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
-        lane.running.insert(seq, request.address_destination());
+        lane.running.insert(seq, title_range(&request, into.as_ref()));
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         if class == REAL_TIME {
@@ -1378,6 +1418,24 @@ impl Lanes {
             lane.flush(Some(&mut self.batches));
         }
         job.staging != 0
+    }
+
+    /// Puts what waits ahead of queue `id`'s lane ([`Ahead`]) into it, behind
+    /// what it has; what a closed lane does not take, for the caller to drop
+    /// ([`drop_unrun`]) once the lanes are let go.
+    fn take_ahead(&mut self, id: u64, ahead: &mut Ahead) -> Vec<Command> {
+        match self.lanes.get_mut(&id).filter(|l| !l.closed) {
+            Some(lane) => {
+                lane.unsubmitted.append(&mut ahead.commands);
+                Vec::new()
+            }
+            None => std::mem::take(&mut ahead.commands),
+        }
+    }
+
+    /// The commands queue `id` takes before it is full ([`queue`]).
+    fn room(&self, id: u64) -> usize {
+        self.lanes.get(&id).filter(|l| !l.closed).map_or(0, |l| (l.capacity.max(2) - 1).saturating_sub(l.entries()))
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -1513,7 +1571,7 @@ fn close_lane(id: u64) {
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
-            destinations.remove(r.address_destination());
+            destinations.remove(title_range(&r, into.as_ref()));
             dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
@@ -1521,7 +1579,7 @@ fn close_lane(id: u64) {
         }
     }
     for (_, r, _, into) in lane.reads.drain(..) {
-        destinations.remove(r.address_destination());
+        destinations.remove(title_range(&r, into.as_ref()));
         dropped_requests.push(r);
         if let Some(into) = into {
             dropped.push(into);
@@ -1622,6 +1680,13 @@ impl std::ops::Deref for QueuedRequest {
     fn deref(&self) -> &Request {
         &self.request
     }
+}
+
+/// The range of title memory a read of `request` writes, for
+/// [`destination_in_flight`]: none into a mip handle's buffer (`into`), memory of
+/// the layer's own that no block of the title's lies in.
+fn title_range(request: &Request, into: Option<&Destination>) -> Option<(usize, usize)> {
+    if matches!(into, Some(Destination::Buffer(_))) { None } else { request.address_destination() }
 }
 
 /// Whether a read the layer serves, enqueued and not finished or dropped,
@@ -1747,17 +1812,29 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// A queue submits on its own only when it is full and the title could
 /// otherwise wait for room forever (never with the title's batches, which
 /// fit).
+///
+/// A read into a mip handle's buffer waits ahead of the lane while there is
+/// room ([`Ahead`]): any other command, and the submit, put it into the lane
+/// first, so the queue's order is the title's.
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
-    let id = unsafe { &*this }.state.id;
+    let state = &unsafe { &*this }.state;
+    let id = state.id;
+    let mut ahead = state.ahead();
+    if matches!(command, Command::Read(_, Some(Destination::Buffer(_)))) && ahead.commands.len() < ahead.room {
+        ahead.commands.push(command);
+        return;
+    }
     let Some(scheduler) = scheduler() else {
         drop_unrun(command);
         return;
     };
     let mut lanes = scheduler.lock();
+    let unrun = lanes.take_ahead(id, &mut ahead);
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
+            unrun.into_iter().for_each(drop_unrun);
             drop_unrun(command);
             return; // closed: dropped (a status releases its array; mip reads land failed)
         };
@@ -1785,22 +1862,31 @@ fn queue(this: QueueRef, command: Command) {
         drop_unrun(command);
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
+    if let Command::Read(r, into) = &command { destinations.add(title_range(r, into.as_ref())); }
     lane.unsubmitted.push(command);
+    ahead.room = lanes.room(id);
 }
 
 extern "system" fn submit(this: QueueRef) {
     let _zone = leonida_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
-    let id = unsafe { &*this }.state.id;
+    let state = &unsafe { &*this }.state;
+    let id = state.id;
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let mut ahead = state.ahead();
     let mut lanes = scheduler.lock();
+    let unrun = lanes.take_ahead(id, &mut ahead);
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
+    ahead.room = lanes.room(id);
+    // The lanes are let go first: a worker woken takes them at once, and this
+    // thread has no waiter to wake at its unlock.
+    drop(lanes);
     scheduler.work.notify_all();
+    unrun.into_iter().for_each(drop_unrun);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1808,7 +1894,7 @@ extern "system" fn submit(this: QueueRef) {
 /// finished. The title calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
-    close_lane(unsafe { &*this }.state.id);
+    unsafe { &*this }.state.close();
 }
 
 /// A short actionable hint for common source-data failures.
@@ -3705,6 +3791,98 @@ mod queue_tests {
         }
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Reads into mip buffers wait ahead of the lane only while it has room,
+    /// and go into it, in the order they were enqueued, before any other
+    /// command and at the submit: the lane takes the title's order, and is as
+    /// full as before when it stops the title.
+    #[test]
+    fn reads_ahead_of_the_lane_keep_the_queues_order_and_its_room() {
+        let _alone = alone_on_the_scheduler();
+        let _one = mip_buffers();
+        let scheduler = scheduler().unwrap();
+        let q = queue_for_test();
+        // SAFETY: the test holds its queue until `release`.
+        let state = unsafe { &(*q).state };
+        let source = [3u8; 64];
+        let mut plain = [0u8; 64];
+        let request = |tag: u64, destination: *mut u8| Request {
+            options: MEMORY_SOURCE,
+            destination: destination.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: source.as_ptr().cast(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag,
+            name: std::ptr::null(),
+        };
+        let (handles, buffers): (Vec<u64>, Vec<*mut u8>) = (0..6)
+            .map(|_| {
+                let handle = leonida_gpu::mips::hand_out(&leonida_gpu::mips::Range {
+                    kind: leonida_gpu::mips::Kind::Whole,
+                    texinfo: 0x1000,
+                    class: 0,
+                    desc: [0; 14],
+                    first: 0,
+                    size: 64,
+                    cpu_read: true,
+                    shifted: false,
+                    content: None,
+                });
+                (handle, leonida_gpu::mips::read_last_into(handle, 0, 64))
+            })
+            .unzip();
+        let tags = || {
+            let lanes = scheduler.lock();
+            let lane = &lanes.lanes[&state.id];
+            let waiting: Vec<u64> = lane
+                .unsubmitted
+                .iter()
+                .map(|c| match c {
+                    Command::Read(r, _) => r.tag,
+                    Command::Status(_) => 0,
+                })
+                .collect();
+            (waiting, state.ahead().commands.len())
+        };
+        // The first looks at the lane, of 8: 7 commands, of which it is one.
+        enqueue_request(q, &request(1, buffers[0]));
+        assert_eq!((tags(), state.ahead().room), ((vec![1], 0), 6));
+        enqueue_request(q, &request(2, buffers[1]));
+        enqueue_request(q, &request(3, buffers[2]));
+        assert_eq!(tags(), (vec![1], 2), "the lane is not looked at");
+        // A read of the title's memory goes behind them, and is said in flight;
+        // a mip buffer is none of the title's memory.
+        enqueue_request(q, &request(4, plain.as_mut_ptr()));
+        assert_eq!((tags(), state.ahead().room), ((vec![1, 2, 3, 4], 0), 3));
+        assert!(destination_in_flight(plain.as_ptr() as usize, 64));
+        assert!(!destination_in_flight(buffers[1] as usize, 64));
+        for (tag, &buffer) in (5..).zip(&buffers[3..]) {
+            enqueue_request(q, &request(tag, buffer));
+        }
+        assert_eq!(tags(), (vec![1, 2, 3, 4], 3), "as many as there is room for, and no more");
+        let array = status_array_for_test(1);
+        // Full: the lane's commands go to the workers first, as before.
+        enqueue_status(q, array, 0);
+        submit(q);
+        for _ in 0..2000 {
+            if is_complete(array, 0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(status_result(array, 0), S_OK);
+        assert_eq!(plain, source);
+        assert!(!destination_in_flight(plain.as_ptr() as usize, 64));
+        for handle in handles {
+            assert!(!leonida_gpu::mips::reads_pending(handle), "every read landed before the status was written");
+            leonida_gpu::mips::release(handle);
+        }
+        release(q);
+        release(array);
     }
 
     #[test]

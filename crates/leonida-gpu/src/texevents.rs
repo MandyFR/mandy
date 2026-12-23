@@ -93,13 +93,16 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::byplace::ByPlace;
 use crate::descriptor::View;
+use crate::host::FastMap;
 
 /// (Its levels' names are `crate::texlevels`' too.)
 pub(crate) mod filled;
@@ -373,7 +376,7 @@ const SHAPES_KEPT: usize = 4096;
 /// again if asked for. A texture has its shape by an `Arc` of its own, which
 /// this does not take away. (Source: docs/credits.md.)
 struct Shapes {
-    kept: BTreeMap<ShapeKey, Option<Arc<Shape>>>,
+    kept: HashMap<ShapeKey, Option<Arc<Shape>>, BuildHasherDefault<ShapeHasher>>,
     /// `kept`'s keys, the first kept in front.
     order: VecDeque<ShapeKey>,
 }
@@ -382,7 +385,39 @@ static SHAPES: Mutex<Shapes> = Mutex::new(Shapes::new());
 
 impl Shapes {
     const fn new() -> Self {
-        Self { kept: BTreeMap::new(), order: VecDeque::new() }
+        Self { kept: HashMap::with_hasher(BuildHasherDefault::new()), order: VecDeque::new() }
+    }
+}
+
+/// Hashes a [`ShapeKey`], a description's 14 words and two more, eight bytes a
+/// step. In a sorted map each look compared some twenty descriptions, most
+/// alike in their first words, each on a cache line of its own; the title asks
+/// at every texture it hands out.
+#[derive(Default)]
+struct ShapeHasher(u64);
+
+impl Hasher for ShapeHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for eight in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..eight.len()].copy_from_slice(eight);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0 ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x.into());
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.write_u64(x.into());
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
     }
 }
 
@@ -863,22 +898,22 @@ struct Entry {
 
 #[derive(Default)]
 struct Registry {
-    entries: BTreeMap<u64, Entry>,
+    entries: ByPlace<Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    by_handle: FastMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
-    by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
+    written: FastMap<u64, u64>,
+    by_address: ByPlace<Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: FastMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
@@ -904,7 +939,7 @@ impl Registry {
             // (`forget_slot` above took it out: never.)
             SLOTS_KNOWN.lower(handle);
         }
-        self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+        self.by_address.at(at).push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
@@ -3212,11 +3247,16 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     true
 }
 
+/// The registry's entries at a mip handle (`crate::tickrig`).
+pub(crate) fn handles_held() -> usize {
+    with_registry(|r| r.entries.handles() + r.by_address.handles())
+}
+
 /// Collects every distinct title slot showing a texture at any of `addresses`,
 /// preserving first-seen order without repeating duplicate addresses or slots.
 fn collect_slots_showing<T>(
     addresses: &[u64],
-    by_address: &BTreeMap<u64, Vec<(u64, T)>>,
+    by_address: &ByPlace<Vec<(u64, T)>>,
 ) -> Vec<u64> {
     let mut seen_addrs = crate::host::FastSet::default();
     let mut seen_slots = crate::host::FastSet::default();
@@ -3267,18 +3307,21 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
     with_registry(|r| {
-        let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
-        for a in &gone {
-            r.remove_entry(*a);
-            told(*a);
+        let mut gone = 0;
+        for a in r.entries.places(start, end) {
+            r.remove_entry(a);
+            told(a);
+            gone += 1;
         }
-        add(REMOVED, gone.len() as u64);
-        if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
+        add(REMOVED, gone);
+        // (Looked for where it is counted.)
+        if cfg!(feature = "diagnostics")
+            && r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end))
+        {
             add(OVERLAP_LEFT, 1);
         }
-        let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
         let mut unbind = Vec::new();
-        for a in addresses {
+        for a in r.by_address.places(start, end) {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
                 if let Some(shown) = r.by_handle.remove(&handle) {
                     // (Its count moves with it from one map to the other.)
@@ -3307,7 +3350,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
-        gone.len() as u64
+        gone
     })
 }
 
@@ -5860,13 +5903,11 @@ mod settles_a_miss_tests {
 
 #[cfg(test)]
 mod slots_showing_batch_tests {
-    use std::collections::BTreeMap;
-
-    use super::collect_slots_showing;
+    use super::{ByPlace, collect_slots_showing};
 
     #[test]
     fn collects_distinct_slots_across_addresses_and_skips_duplicates() {
-        let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+        let mut by_address: ByPlace<Vec<(u64, ())>> = ByPlace::default();
         by_address.insert(0x1000, vec![(11, ()), (12, ())]);
         by_address.insert(0x2000, vec![(12, ()), (13, ())]);
         by_address.insert(0x3000, vec![(14, ())]);

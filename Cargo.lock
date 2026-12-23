@@ -333,6 +333,7 @@ dependencies = [
  "clap",
  "iced-x86",
  "leonida-core",
+ "leonida-formats",
  "leonida-game",
  "leonida-gpu",
  "leonida-hle",

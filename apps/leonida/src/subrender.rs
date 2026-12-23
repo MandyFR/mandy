@@ -459,6 +459,8 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         leonida_loader::replay_for(live.added);
     });
+    // (With `LEONIDA_MIP_TICK_BESIDE`: the textures' tick is over.)
+    crate::mips::tick_over();
     split::run_started(list);
     longfirst::run_started();
     // SAFETY: the address the detour stored, of the function's moved start.

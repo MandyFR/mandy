@@ -1031,11 +1031,18 @@ struct Ranged<K, T> {
     /// most changes meet nothing, and a search of every class at each was
     /// what a change cost.
     near: HashMap<(usize, u64), u32, BuildHasherDefault<KeyHasher>>,
+    /// Whether a range that begins at a mip handle was ever of another class
+    /// than [`HANDLE_CLASS`] ([`Ranged::classes`]).
+    odd_handle: bool,
 }
+
+/// The class of the range of a mip handle's view: the handle alone
+/// ([`range`]).
+const HANDLE_CLASS: usize = 1;
 
 impl<K, T> Default for Ranged<K, T> {
     fn default() -> Self {
-        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default(), odd_handle: false }
     }
 }
 
@@ -1059,6 +1066,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             self.by_start.resize_with(class + 1, BTreeSet::new);
         }
         self.by_start[class].insert((from, id));
+        self.odd_handle |= class != HANDLE_CLASS && crate::mips::is_handle(from);
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             *self.near.entry((class, block)).or_default() += 1;
@@ -1084,6 +1092,19 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         Some(with)
     }
 
+    /// The classes a range that meets `[start, _)` may be in: all, or for a
+    /// change told of a mip handle the one class of the handles' views. No
+    /// range of title memory reaches a handle's bit: the other classes, some
+    /// twenty, were each asked in vain at every texture shown or let go.
+    fn classes(&self, start: u64) -> std::ops::Range<usize> {
+        let all = self.by_start.len();
+        if crate::mips::is_handle(start) && !self.odd_handle {
+            HANDLE_CLASS.min(all)..(HANDLE_CLASS + 1).min(all)
+        } else {
+            0..all
+        }
+    }
+
     /// `f` for the ids whose range meets `[start, end)`, with what is kept
     /// with them; the number of ids looked at, and of classes searched.
     fn meeting(&self, start: u64, end: u64, mut f: impl FnMut(K, &T)) -> (u64, u64) {
@@ -1091,7 +1112,8 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         /// block by block: the class's starts are searched.
         const FEW: u64 = 4;
         let (mut looked, mut searched) = (0, 0);
-        for (class, starts) in self.by_start.iter().enumerate() {
+        for class in self.classes(start) {
+            let starts = &self.by_start[class];
             if starts.is_empty() {
                 continue;
             }
@@ -1130,11 +1152,13 @@ static RANGED_ENTRIES: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
 #[derive(Default)]
 struct Named {
     /// By the record's words (generation above, `i` below): the entry and
-    /// the generation it was given out at.
+    /// the generation it was given out at. Not of a mip handle's views, which
+    /// are few and found among the handle's own.
     by_record: Map<(u32, u32)>,
     /// By the address the view names (a mip handle's value, for a view of
-    /// one): the entries given out there, with their records' words.
-    by_place: std::collections::BTreeMap<u64, Vec<(u32, u64)>>,
+    /// one): the entries given out there, with the generations they were given
+    /// out at and their records' words.
+    by_place: crate::byplace::ByPlace<crate::byplace::Few<(u32, u32, u64)>>,
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
@@ -1149,9 +1173,16 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
-    if let Some(&found) = named.by_record.get(&key) {
+    // (A handle is in its record's words: a record is of one handle.)
+    let handle = crate::mips::is_handle(place);
+    let found = if handle {
+        named.by_place.get(&place).and_then(|its| its.iter().find(|its| its.2 == key)).map(|&(i, generation, _)| (i, generation))
+    } else {
+        named.by_record.get(&key).copied()
+    };
+    if found.is_some() {
         count(N::NamedAgain);
-        return Some(found);
+        return found;
     }
     let i = match named.free.pop() {
         Some(i) => i,
@@ -1166,8 +1197,10 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     // (Moved under this lock alone, here and in [`left`]: 1 at the first.)
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
-    named.by_record.insert(key, (i, generation));
-    named.by_place.entry(place).or_default().push((i, key));
+    if !handle {
+        named.by_record.insert(key, (i, generation));
+    }
+    named.by_place.at(place).push((i, generation, key));
     count(N::Named);
     Some((i, generation))
 }
@@ -1183,10 +1216,11 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
+    for place in named.by_place.places(start, end) {
+        for &(i, _, key) in named.by_place.remove(&place).unwrap_or_default().iter() {
+            if !crate::mips::is_handle(place) {
+                named.by_record.remove(&key);
+            }
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after
                 // this looks at it again and clears what it stored
@@ -1201,6 +1235,11 @@ pub(crate) fn left(start: u64, end: u64) {
             count(N::NamedEnded);
         }
     }
+}
+
+/// The mip handles with entries given out (`crate::tickrig`).
+pub(crate) fn handles_named() -> usize {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_place.handles())
 }
 
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
@@ -2836,7 +2875,7 @@ pub(crate) fn line(frames: f64) {
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
         kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
-    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
+    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.next as usize - n.free.len());
     tracing::debug!(
         "  entries of views of placed memory whose end is told (placed textures, mip handles, pieces of streamed \
          buffers) per frame: {:.1} given at a view's write and {:.1} writes of a record that had one ({:.1} of both \
@@ -3141,6 +3180,80 @@ mod tests {
         live.end();
         assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
+    }
+
+    /// The views of a mip handle are given an entry each, once, whatever their
+    /// number, and all end with the handle; those of another handle and of
+    /// title memory stand.
+    #[test]
+    fn a_handles_views_are_named_once_until_it_is_let_go() {
+        let handle = crate::mips::HANDLE | 0x0BAD_0021;
+        let (other, memory) = (handle + 1, 0x7FF1_2345_6000u64);
+        let key = |n: u64| 0x5EED_0000_0000_0000 | n;
+        let all = || (0..4).map(|n| named(key(n), handle).expect("room")).collect::<Vec<_>>();
+        let first = all();
+        let beside = [(key(10), other), (key(20), memory)].map(|(key, place)| (key, place, named(key, place)));
+        assert_eq!(all(), first, "found again");
+        assert_eq!(first.iter().map(|e| e.0).collect::<BTreeSet<_>>().len(), 4, "an entry each");
+        left(handle, handle + 1);
+        for &(i, generation) in &first {
+            assert!(PLACED_TABLE.made(i).unwrap().generation.load(Acquire) > generation, "ended");
+        }
+        for (key, place, entry) in beside {
+            assert_eq!(named(key, place), entry, "stands");
+        }
+        assert!(!first.contains(&named(key(0), handle).unwrap()), "given out anew");
+        [handle, other, memory].into_iter().for_each(|place| left(place, place + 1));
+    }
+
+    /// A change meets the ranges a look at every one of them finds, of memory
+    /// and of mip handles; one told of a handle asks the handles' class alone,
+    /// or all of them once a handle's range was of another.
+    #[test]
+    fn a_change_meets_what_a_look_at_every_range_finds() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let handle = |n: u64| crate::mips::HANDLE | 7 << 24 | n;
+        for odd in [false, true] {
+            let mut ranged = Ranged::<u32, u32>::default();
+            let mut all: HashMap<u32, (u64, u64)> = HashMap::new();
+            for id in 0..4000 {
+                let (from, len) = match next(3) {
+                    0 => (0x1_0000_0000 + (next(1 << 20) << 8), 1 << next(20)),
+                    1 => (0x1_0000_0000 + (next(1 << 20) << 8), 1),
+                    _ => (handle(next(500)), if odd && next(50) == 0 { 1 + next(8) } else { 1 }),
+                };
+                ranged.insert(id, id, from, from + len);
+                all.insert(id, (from, from + len));
+                if next(4) == 0 {
+                    let gone = next(u64::from(id) + 1) as u32;
+                    assert_eq!(ranged.remove(gone).is_some(), all.remove(&gone).is_some());
+                }
+            }
+            assert_eq!(ranged.odd_handle, odd);
+            for _ in 0..4000 {
+                let (from, len) = match next(2) {
+                    0 => (0x1_0000_0000 + next(1 << 28), 1 << next(16)),
+                    _ => (handle(next(500)), 1),
+                };
+                let mut met = Vec::new();
+                let (_, searched) = ranged.meeting(from, from + len, |id, &with| {
+                    assert_eq!(id, with);
+                    met.push(id);
+                });
+                met.sort_unstable();
+                let mut looked: Vec<u32> =
+                    all.iter().filter(|(_, r)| r.0 < from + len && from < r.1).map(|(&id, _)| id).collect();
+                looked.sort_unstable();
+                assert_eq!(met, looked);
+                assert!(odd || !crate::mips::is_handle(from) || searched <= 1);
+            }
+        }
     }
 
     /// What a change for a mip handle is to the kept answers for memory:

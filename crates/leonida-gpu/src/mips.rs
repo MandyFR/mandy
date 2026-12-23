@@ -430,15 +430,6 @@ struct Buffer {
     /// in `landed`. Once every request has landed, the bytes none brought
     /// are zeroed ([`zero_unbrought`]): those a zeroed buffer held there.
     brought: BTreeMap<usize, usize>,
-    /// The holds of some bytes on it ([`destination`]; one of none is not
-    /// counted, as [`landed`] ends it at once) whose request has not landed
-    /// yet.
-    /// A pooled buffer is complete only at 0 as well: a request that
-    /// overlaps bytes already covered may still be writing, and the bytes
-    /// none brought are zeroed at completion. Every request's hold ends in
-    /// [`landed`] (`leonida_hle` dstorage: the worker, `drop_unrun`,
-    /// `close_lane`), failed when it never ran.
-    unlanded: usize,
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
@@ -464,6 +455,17 @@ struct Memory {
     /// The class's block size of a pooled block; 0 for zeroed bytes of its
     /// own.
     block: usize,
+    /// The holds of some bytes on it ([`destination`]; one of none is not
+    /// counted, as [`landed`] ends it at once) whose request has not landed
+    /// yet.
+    /// A pooled buffer is complete only at 0 as well: a request that
+    /// overlaps bytes already covered may still be writing, and the bytes
+    /// none brought are zeroed at completion. Every request's hold ends in
+    /// [`landed`] (`leonida_hle` dstorage: the worker, `drop_unrun`,
+    /// `close_lane`), failed when it never ran.
+    /// Beside the bytes, not in the buffer's entry: the thread that made the
+    /// buffer counts its requests without the handles' lock ([`Asked`]).
+    unlanded: AtomicUsize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -476,7 +478,7 @@ impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len, block: 0 })
+        Arc::new(Memory { at, len, block: 0, unlanded: AtomicUsize::new(0) })
     }
 
     /// `len` bytes (not 0) for a read: a block of the pool with
@@ -495,15 +497,19 @@ impl Memory {
                 None => {
                     READ_POOL_COUNTS[1].fetch_add(1, Relaxed);
                     let layout = ReadPool::layout(block);
+                    // Not zeroed, as a block used again: the bytes no request
+                    // brings are zeroed once all have landed
+                    // ([`zero_unbrought`]). Zeroing them here, a few MB a
+                    // frame, was the title's thread's.
                     // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    let at = unsafe { std::alloc::alloc(layout) };
                     if at.is_null() {
                         std::alloc::handle_alloc_error(layout);
                     }
                     at
                 }
             };
-            return Arc::new(Memory { at, len, block });
+            return Arc::new(Memory { at, len, block, unlanded: AtomicUsize::new(0) });
         }
         Memory::zeroed(len)
     }
@@ -803,6 +809,66 @@ fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
     }
 }
 
+/// The buffer a thread's last [`read_into`] made, while bytes of it are left
+/// to ask a destination for: the title cuts a read into its file's chunks and
+/// puts a request for each on the storage queue, on the thread that made the
+/// buffer and before it makes another, so [`destination`] knows the buffer
+/// with no look at the handles' map, whose lock the storage workers hold while
+/// a texture is swapped. Plain data, with no destructor: a count on the memory
+/// is kept by hand while `left` is not 0, given to the hold of the last bytes,
+/// or given up at the next buffer.
+#[derive(Clone, Copy)]
+struct Asked {
+    memory: *const Memory,
+    left: usize,
+}
+
+thread_local! {
+    static ASKED: std::cell::Cell<Asked> = const { std::cell::Cell::new(Asked { memory: std::ptr::null(), left: 0 }) };
+}
+
+/// The thread's buffer is `memory`, all its bytes to be asked for.
+fn asks_for(memory: &Arc<Memory>) {
+    let before = ASKED.replace(Asked { memory: Arc::into_raw(memory.clone()), left: memory.len });
+    if before.left > 0 {
+        // SAFETY: the count kept for it ([`Asked`]).
+        drop(unsafe { Arc::from_raw(before.memory) });
+    }
+}
+
+/// The hold of `[at, at + len)` where that lies in the thread's buffer
+/// ([`Asked`]) and is no more than is left of it: none of a buffer that could
+/// have landed whole, as each byte is asked for once.
+fn asked(at: usize, len: usize) -> Option<Hold> {
+    let Asked { memory, left } = ASKED.get();
+    if len == 0 || len > left {
+        return None;
+    }
+    // SAFETY: `left` is not 0: a count is kept on it.
+    let (start, size) = unsafe { ((*memory).at as usize, (*memory).len) };
+    let from = at.checked_sub(start).filter(|from| *from <= size && len <= size - from)?;
+    ASKED.set(Asked { memory, left: left - len });
+    // SAFETY: as above; the last bytes' hold takes that count, another its own.
+    let memory = unsafe {
+        if left > len {
+            Arc::increment_strong_count(memory);
+        }
+        Arc::from_raw(memory)
+    };
+    memory.unlanded.fetch_add(1, Relaxed);
+    Some(Hold { memory, from, len, brought: AtomicUsize::new(usize::MAX) })
+}
+
+/// `f` with the handles as [`with_mips_read`], if no other thread changes them
+/// now; not run else.
+fn with_mips_free(f: impl FnOnce(Option<&Mips>)) {
+    match MIPS.try_read() {
+        Ok(g) => f(g.as_ref()),
+        Err(std::sync::TryLockError::Poisoned(e)) => f(e.into_inner().as_ref()),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+}
+
 /// Buffers registered and not landed: with none, a request's destination
 /// is title memory, with no look at the map ([`destination`]).
 static BUFFERS: AtomicU64 = AtomicU64::new(0);
@@ -828,6 +894,15 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+}
+
+/// Mip handles with a record, and read buffers not landed (`crate::tickrig`).
+pub(crate) fn held() -> [usize; 2] {
+    with_mips_read(|m| {
+        m.map_or([0; 2], |m| {
+            [m.slots.iter().filter(|s| s.record.as_ref().is_some_and(|r| r.loaded.is_none())).count(), m.buffers.len()]
+        })
+    })
 }
 
 /// What waits for the submission about to start, in order.
@@ -904,11 +979,10 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     slot.record.as_mut().ok_or(STALE)
 }
 
-/// Opens a change of `r` to the levels from `first` on, bringing `new`:
-/// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    let shape = crate::texevents::handle_shape(&r.key, first);
+/// Opens a change of `r` to the levels from `first` on (of `shape`,
+/// `crate::texevents::handle_shape`), bringing `new`: with the store's texture
+/// of its name if it has one (no read), else a texture of its own.
+fn open_change(store: &mut Store, r: &mut Record, shape: Option<Arc<Shape>>, first: u32, new: (u32, u32)) {
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -946,14 +1020,15 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
-}
-
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
+    hand_out_asking(range).0
+}
+
+/// [`hand_out`], and what [`wants_reads`] says of the handle's change: known
+/// where it is opened, not asked again under the handles' lock.
+pub fn hand_out_asking(range: &Range) -> (u64, bool) {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
     let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
@@ -968,16 +1043,22 @@ pub fn hand_out(range: &Range) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: range.first,
-        changes: VecDeque::new(),
+        // (Room for the one opened here: most handles have no other. The room
+        // for four asked for at the first is near a KiB.)
+        changes: VecDeque::with_capacity(1),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    // Its layout is the full description's, whatever its first level: the
+    // levels there are. Looked up once, before the handles' lock.
+    let shape = crate::texevents::handle_shape(&record.key, range.first);
+    let mips = shape.as_deref().map_or(0, |s| s.layout().desc.mips);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
+        open_change(&mut m.store, &mut record, shape, range.first, (range.first, mips.max(range.first)));
+        let wants = wants_in(&record);
+        (insert(m, record), wants)
     })
 }
 
@@ -1013,12 +1094,21 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 /// that completes on a worker finds the record gone, and shows nothing at
 /// the handle again).
 fn free(m: &mut Mips, handle: u64) {
-    let Some((index, _)) = parts(handle) else { return };
-    let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+    if let Some(record) = take_out(m, handle) {
+        drop(record);
+        crate::texevents::handle_released(handle);
+    }
+}
+
+/// [`free`] but for the registry and the record's own drop, which the caller
+/// sees to: none, with nothing done, for no handle's index.
+fn take_out(m: &mut Mips, handle: u64) -> Option<Option<Record>> {
+    let (index, _) = parts(handle)?;
+    let slot = m.slots.get_mut(index as usize)?;
+    let record = slot.record.take();
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
-    crate::texevents::handle_released(handle);
+    Some(record)
 }
 
 /// Whether the texture shown (its first level `base`, none before the first;
@@ -1213,16 +1303,20 @@ mod repair_tests {
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+/// What [`wants_reads`] says of the handle from then on.
+pub fn set_levels(handle: u64, first: u32) -> bool {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return true;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return true };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
-    });
+        let shape = crate::texevents::handle_shape(&r.key, first);
+        open_change(&mut m.store, r, shape, first, (first, before.max(first)));
+        wants_in(r)
+    })
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1231,9 +1325,14 @@ pub fn set_levels(handle: u64, first: u32) {
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => wants_in(r),
         Err(_) => true,
     })
+}
+
+/// [`wants_reads`] of the handle of record `r`.
+fn wants_in(r: &Record) -> bool {
+    kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found)
 }
 
 /// The front end made no read of `len` bytes for a change answered from
@@ -1250,7 +1349,22 @@ pub fn not_read(len: u64) {
 /// handle not known, or with no open change, the bytes are dropped when they
 /// have landed (counted, said once).
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    read_for(handle, offset, len, false)
+}
+
+/// [`read_into`] for the last read of the change, which is [`issued`] with it,
+/// under one lock of the handles where that took another once the read was put
+/// on its queue. Nothing lies between the two: the change waits for this read's
+/// bytes either way.
+pub fn read_last_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    read_for(handle, offset, len, true)
+}
+
+fn read_for(handle: u64, offset: u64, len: u64, last: bool) -> *mut u8 {
     if len == 0 {
+        if last {
+            issued(handle);
+        }
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
     add(READS, 1);
@@ -1311,6 +1425,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
             }
         };
         let memory = early.unwrap_or_else(|| Memory::zeroed(len as usize));
+        asks_for(&memory);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1323,11 +1438,13 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 covered: 0,
                 failed: false,
                 brought: BTreeMap::new(),
-                unlanded: 0,
                 check,
             },
         );
         BUFFERS.fetch_add(1, Relaxed);
+        if last {
+            issue(m, handle);
+        }
         at
     });
     crate::stallcost::add(crate::stallcost::Kind::MipRead, start.elapsed());
@@ -1338,17 +1455,20 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
-    with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("issued({handle:#x})"));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        match r.changes.iter_mut().rev().find(|c| !c.issued) {
-            Some(c) => c.issued = true,
-            None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
-        }
-        advance(&mut m.store, handle, r);
-    });
+    with_mips(|m| issue(m, handle));
+}
+
+/// [`issued`], the handles locked.
+fn issue(m: &mut Mips, handle: u64) {
+    if let Err(kind) = mip_record(m, handle).map(|_| ()) {
+        return premise(kind, || format!("issued({handle:#x})"));
+    }
+    let Ok(r) = record_in(&mut m.slots, handle) else { return };
+    match r.changes.iter_mut().rev().find(|c| !c.issued) {
+        Some(c) => c.issued = true,
+        None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
+    }
+    advance(&mut m.store, handle, r);
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -1366,11 +1486,91 @@ pub fn reads_pending(handle: u64) -> bool {
 
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
+///
+/// With `LEONIDA_MIPS_RELEASE_BESIDE` a thread of its own does it ([`going`]):
+/// the title asks for nothing more of the handle, and nothing it does next
+/// waits for what the release undoes. Later than the title's call, never
+/// earlier: the handle's number is no other's until then, its texture is in
+/// the store as a shown one (a change that wants it finds it there), and the
+/// slots that show it still are told released a little later, or show
+/// another by then.
 pub fn release(handle: u64) {
-    with_mips(|m| {
+    if !going::beside(handle) {
+        release_now(handle);
+    }
+}
+
+/// The releases made beside the title's thread (`LEONIDA_MIPS_RELEASE_BESIDE`,
+/// off by default), in the order asked.
+mod going {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Going {
+        handles: Vec<u64>,
+        /// The thread waits for the next: it is to be woken.
+        idle: bool,
+    }
+
+    static GOING: Mutex<Going> = Mutex::new(Going { handles: Vec::new(), idle: false });
+    static ASKED: Condvar = Condvar::new();
+
+    /// Whether the thread runs: asked for, and started at the first release.
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_MIPS_RELEASE_BESIDE")
+                && std::thread::Builder::new().name("leonida-mips-release".into()).spawn(serve).is_ok();
+            if on {
+                tracing::info!("mip handles: released by a thread beside the title's (LEONIDA_MIPS_RELEASE_BESIDE)");
+            }
+            on
+        })
+    }
+
+    /// `handle` left to the thread; false: the caller releases it.
+    pub(super) fn beside(handle: u64) -> bool {
+        if !on() {
+            return false;
+        }
+        let wake = {
+            let mut g = GOING.lock().unwrap_or_else(|e| e.into_inner());
+            g.handles.push(handle);
+            std::mem::take(&mut g.idle)
+        };
+        if wake {
+            ASKED.notify_one();
+        }
+        true
+    }
+
+    fn serve() {
+        let mut batch = Vec::new();
+        loop {
+            {
+                let mut g = GOING.lock().unwrap_or_else(|e| e.into_inner());
+                while g.handles.is_empty() {
+                    g.idle = true;
+                    g = ASKED.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.idle = false;
+                std::mem::swap(&mut g.handles, &mut batch);
+            }
+            for handle in batch.drain(..) {
+                super::release_now(handle);
+            }
+        }
+    }
+}
+
+/// [`release`], now.
+fn release_now(handle: u64) {
+    let gone = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -1379,8 +1579,15 @@ pub fn release(handle: u64) {
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
-        free(m, handle);
+        take_out(m, handle)
     });
+    // Behind the handles' lock, for which the storage workers wait: the record
+    // is out, so no change shows anything at the handle again, and its number,
+    // generation and all, is no other handle's.
+    if let Some(record) = gone {
+        crate::texevents::handle_released(handle);
+        drop(record);
+    }
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -1423,7 +1630,10 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
+    // The premises' check alone: the view is written the same whatever it
+    // finds. Not made while another thread has the handles, for which the
+    // title's thread would wait, twice a texture it swaps.
+    with_mips_free(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
@@ -1475,6 +1685,9 @@ pub fn destination(at: usize, len: usize) -> Destination {
         premise(OUTSIDE, || format!("a read names {at:#x}+{len:#x}: a handle, as its destination"));
         return Destination::Refused;
     }
+    if let Some(hold) = asked(at, len) {
+        return Destination::Buffer(hold);
+    }
     if BUFFERS.load(Relaxed) == 0 {
         return Destination::Title;
     }
@@ -1484,14 +1697,14 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let after = m.buffers.range(at..end).next().is_some_and(|(&a, _)| a > at);
         match (before, after) {
             (Some(a), false) => {
-                let b = m.buffers.get_mut(&a)?;
+                let b = m.buffers.get(&a)?;
                 if end > a + b.memory.len {
                     return None;
                 }
                 // A hold of no bytes is not counted: [`landed`] returns
                 // at once for it (`hold.len == 0`), on the same test.
                 if len > 0 {
-                    b.unlanded += 1;
+                    b.memory.unlanded.fetch_add(1, Relaxed);
                 }
                 Some(Destination::Buffer(Hold {
                     memory: b.memory.clone(),
@@ -1543,7 +1756,7 @@ fn note_brought(brought: &mut BTreeMap<usize, usize>, from: usize, len: usize, n
 /// pooled block is not zeroed when taken, and a request zeroing past what it
 /// brought could overwrite what another request that overlaps it brought
 /// there; this runs once every request into the buffer has landed
-/// ([`Buffer::unlanded`] at 0, not only every byte covered), so it zeroes
+/// ([`Memory::unlanded`] at 0, not only every byte covered), so it zeroes
 /// only what none wrote and none writes after.
 ///
 /// # Safety
@@ -1595,7 +1808,8 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         };
-        b.unlanded = b.unlanded.saturating_sub(1);
+        // (Counted by its hold; the lock orders the landings.)
+        let unlanded = b.memory.unlanded.fetch_sub(1, Relaxed).saturating_sub(1);
         let size = b.memory.len;
         if from + len > size {
             // (Not by `destination`, which refuses it: its bytes are not
@@ -1621,7 +1835,7 @@ pub fn landed(into: Destination, ok: bool) {
                 )
             });
         }
-        if b.covered < size || (b.memory.block != 0 && b.unlanded > 0) {
+        if b.covered < size || (b.memory.block != 0 && unlanded > 0) {
             return None;
         }
         let mut b = m.buffers.remove(&start)?;
@@ -2381,7 +2595,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                // (The device's answer, asked for the count alone: not where
+                                // nothing counts, and the handles' lock is held here.)
+                                if cfg!(feature = "diagnostics") {
+                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -2564,7 +2782,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: crate::host::FastMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -5735,7 +5953,7 @@ mod read_pool_tests {
     #[test]
     fn only_the_bytes_no_request_brought_are_zeroed() {
         let mut bytes = vec![0xEEu8; 32];
-        let memory = Memory { at: bytes.as_mut_ptr(), len: bytes.len(), block: 0 };
+        let memory = Memory { at: bytes.as_mut_ptr(), len: bytes.len(), block: 0, unlanded: Default::default() };
         let mut brought = BTreeMap::new();
         // Request B: [8, 16) of the buffer, brought whole.
         // SAFETY: our own bytes.
@@ -5761,7 +5979,7 @@ mod read_pool_tests {
         note_brought(&mut none, 0, 16, 0);
         assert!(none.is_empty());
         let mut stale = vec![0x77u8; 8];
-        let memory = Memory { at: stale.as_mut_ptr(), len: stale.len(), block: 0 };
+        let memory = Memory { at: stale.as_mut_ptr(), len: stale.len(), block: 0, unlanded: Default::default() };
         // SAFETY: as above.
         unsafe { zero_unbrought(&memory, &none) };
         std::mem::forget(memory);
@@ -5870,7 +6088,7 @@ mod read_pool_tests {
         let layout = ReadPool::layout(block);
         // SAFETY: a layout of non-zero size.
         let at = unsafe { std::alloc::alloc_zeroed(layout) };
-        let memory = std::sync::Arc::new(Memory { at, len: 10_000, block });
+        let memory = std::sync::Arc::new(Memory { at, len: 10_000, block, unlanded: Default::default() });
         let held = memory.clone();
         drop(memory);
         // SAFETY: the held reference keeps the block; ours to write.
@@ -5883,6 +6101,52 @@ mod read_pool_tests {
         // SAFETY: the block given back above, of `block` bytes, ours again.
         assert_eq!(unsafe { *at }, 0x5A, "taken again as it was, not zeroed");
         unsafe { std::alloc::dealloc(at, layout) };
+    }
+
+    /// The requests of a read, asked for on the thread that made its buffer,
+    /// name the buffer's bytes with no look at the handles' map, each byte
+    /// once: what is asked again, or lies past the buffer, or is another
+    /// thread's question, is looked up. The buffer completes at the last
+    /// landing, and nothing keeps its memory after it.
+    #[test]
+    fn the_requests_of_a_read_are_counted_on_its_memory() {
+        let _one = pool_tests();
+        let size = 5 * 4096usize;
+        let at = super::read_into(super::HANDLE | 0xFF_FFFF, 0, size as u64) as usize;
+        let registered = || super::with_mips(|m| m.buffers.contains_key(&at));
+        let on_memory = || super::with_mips(|m| m.buffers[&at].memory.unlanded.load(Relaxed));
+        assert!(super::asked(at + size - 8, 16).is_none(), "past the buffer");
+        assert!(super::asked(at - 8, 16).is_none(), "before it");
+        assert!(super::asked(at, 0).is_none(), "nothing asked");
+        // Under the handles' lock: the question takes it not.
+        let first = super::with_mips(|_| super::destination(at, 4096));
+        assert_eq!(on_memory(), 1);
+        // Another thread's question is looked up, and counted beside it.
+        let second = std::thread::spawn(move || super::destination(at + 4096, 4096)).join().unwrap();
+        assert_eq!(on_memory(), 2);
+        let rest = super::with_mips(|_| super::destination(at + 2 * 4096, 3 * 4096));
+        assert_eq!(on_memory(), 3);
+        for hold in [&first, &second, &rest] {
+            let super::Destination::Buffer(h) = hold else { panic!("a buffer destination") };
+            assert_eq!(h.memory.at as usize, at);
+        }
+        super::landed(rest, true);
+        super::landed(first, true);
+        assert!(registered(), "bytes left to land");
+        let super::Destination::Buffer(held) = &second else { unreachable!() };
+        let memory = held.memory.clone();
+        super::landed(second, true);
+        assert!(!registered());
+        // (The thread's own count goes with the bytes left to ask for: 4096,
+        // which the other thread asked for, until its next buffer.)
+        assert_eq!(super::ASKED.get().left, 4096);
+        let next = super::read_into(super::HANDLE | 0xFF_FFFF, 0, 64) as usize;
+        assert_eq!(Arc::strong_count(&memory), 1, "no hold left on the memory");
+        let whole = super::with_mips(|_| super::destination(next, 64));
+        assert_eq!(super::ASKED.get().left, 0);
+        assert!(super::asked(next, 64).is_none(), "asked for once");
+        super::landed(whole, true);
+        assert!(matches!(super::destination(next, 64), super::Destination::Title), "landed whole");
     }
 
     /// A request of no bytes beside a whole one: it holds no byte the
@@ -5899,7 +6163,7 @@ mod read_pool_tests {
             let at = unsafe { std::alloc::alloc(layout) };
             // SAFETY: the block's bytes, ours; stale bytes of an earlier read.
             unsafe { std::ptr::write_bytes(at, 0xEE, 64) };
-            let memory = Arc::new(Memory { at, len: 64, block });
+            let memory = Arc::new(Memory { at, len: 64, block, unlanded: Default::default() });
             super::with_mips(|m| {
                 m.buffers.insert(
                     at as usize,
@@ -5912,7 +6176,6 @@ mod read_pool_tests {
                         covered: 0,
                         failed: false,
                         brought: BTreeMap::new(),
-                        unlanded: 0,
                         check: None,
                     },
                 )
@@ -5961,7 +6224,7 @@ mod read_pool_tests {
         let at = unsafe { std::alloc::alloc(layout) };
         // SAFETY: the block's bytes, ours; stale bytes of an earlier read.
         unsafe { std::ptr::write_bytes(at, 0xEE, 64) };
-        let memory = Arc::new(Memory { at, len: 64, block });
+        let memory = Arc::new(Memory { at, len: 64, block, unlanded: Default::default() });
         super::with_mips(|m| {
             m.buffers.insert(
                 at as usize,
@@ -5975,7 +6238,6 @@ mod read_pool_tests {
                     covered: 0,
                     failed: false,
                     brought: BTreeMap::new(),
-                    unlanded: 0,
                     check: None,
                 },
             )

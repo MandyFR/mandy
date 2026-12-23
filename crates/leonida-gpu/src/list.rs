@@ -1633,6 +1633,10 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// The most bytes of a buffer-to-texture copy that go through a list's scratch
+/// memory; more take an upload buffer of their own.
+const FOOTPRINT_SCRATCH_MOST: u64 = 64 << 10;
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission; texture to buffer is [`read_back`]'s.
 extern "system" fn copy_texture_region(
@@ -1710,7 +1714,14 @@ extern "system" fn copy_texture_region(
             };
             placed
         } else {
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
+            // A few rows go in the list's scratch: a buffer made for each
+            // cost the recording thread some 30 us.
+            let made = if bytes <= FOOTPRINT_SCRATCH_MOST {
+                list.scratch_texels(bytes).map(|(buffer, at, staging)| (buffer.to_owned(), at, staging))
+            } else {
+                list.upload(host, bytes).map(|(buffer, staging)| (buffer, 0, staging))
+            };
+            let Some((buffer, at, staging)) = made else {
                 return;
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
@@ -1721,7 +1732,7 @@ extern "system" fn copy_texture_region(
             } else {
                 list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
             }
-            (buffer, 0)
+            (buffer, at)
         };
         from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;
