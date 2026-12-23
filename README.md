@@ -184,7 +184,7 @@ Five pages, in the order of the top bar:
   and for the touchpad click (which is View too). Menu first, then View: the game gets Menu at once, as before, and
   may open its pause menu behind F1.
 - **F3**: under the game's own bars, the frame rate, then the panel (what holds the frame rate, frame times, memory,
-  the upscaler and frame generation in use), then nothing.
+  the upscaler and frame generation in use), then nothing. The next start shows what it was left at.
 - **F4** (or on a pad LB + RB held, then Menu held about 0.4 s; L1 + R1, then Options held on a PlayStation pad):
   the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)). A short press of Menu stays the
   game's pause. It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher

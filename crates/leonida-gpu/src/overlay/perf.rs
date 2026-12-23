@@ -1,7 +1,8 @@
 //! F3's sizes, at the upper left: small (the fps pill, [`super::pill`], over
 //! the title's own bars: the rate, the upscaler and frame generation, pipelines
 //! compiling), medium (the panel, [`super::panel`], under them) and off. The pill
-//! shows from the start; F3 goes to the panel, then off, then the pill again.
+//! shows at a first start; F3 goes to the panel, then off, then the pill again,
+//! and the next start begins with the one it was left at ([`kept_by`]).
 //! The settings menu, in the middle, shows beside it.
 //!
 //! Off, a present reads one atomic here (and, at most every 50 ms, F3:
@@ -28,9 +29,27 @@ impl Size {
             _ => Size::Off,
         }
     }
+
+    /// Its name in the menu's file and in `LEONIDA_FPS_PANEL`.
+    pub fn text(self) -> &'static str {
+        match self {
+            Size::Off => "off",
+            Size::Small => "small",
+            Size::Medium => "full",
+        }
+    }
+
+    pub fn from_text(text: &str) -> Option<Size> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => Some(Size::Off),
+            "small" | "1" => Some(Size::Small),
+            "full" | "2" => Some(Size::Medium),
+            _ => None,
+        }
+    }
 }
 
-/// The size at the start: the pill.
+/// The size at a first start: the pill.
 const START: Size = Size::Small;
 
 /// Presses of F3 so far, from [`START`] (the size is this modulo 3,
@@ -91,11 +110,32 @@ fn poll_key() {
 /// The time between two readings of F3 by [`poll_key`].
 const POLL_EVERY_MS: u64 = 50;
 
+/// What is told each size F3 changes to ([`kept_by`]).
+static KEPT_BY: std::sync::OnceLock<fn(Size)> = std::sync::OnceLock::new();
+
+/// Has `keep` told each size F3 changes to. It is called at a present: it may not wait.
+pub fn kept_by(keep: fn(Size)) {
+    let _ = KEPT_BY.set(keep);
+}
+
+/// The size a run begins with, in place of a first start's.
+pub fn start_at(size: Size) {
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    TOGGLES.store(size as u32, Ordering::Release);
+    sized(size);
+}
+
 /// The next size: medium after small, off, and small again.
 pub fn toggle() {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
-    sized(now);
+    let now = {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+        sized(now);
+        now
+    };
+    if let Some(keep) = KEPT_BY.get() {
+        keep(now);
+    }
 }
 
 /// The size changed to `size`: the record of the size left lets its painter
@@ -141,5 +181,15 @@ mod tests {
         assert_eq!(Size::of(Size::Small as u32 + 1), Size::Medium);
         assert_eq!(Size::of(Size::Small as u32 + 2), Size::Off);
         assert_eq!(Size::of(Size::Small as u32 + 3), Size::Small);
+    }
+
+    #[test]
+    fn a_size_is_read_back_by_its_name() {
+        for size in [Size::Off, Size::Small, Size::Medium] {
+            assert_eq!(Size::from_text(size.text()), Some(size));
+            assert_eq!(Size::from_text(&(size as u32).to_string()), Some(size), "and by its number");
+        }
+        assert_eq!(Size::from_text(" FULL "), Some(Size::Medium));
+        assert_eq!(Size::from_text(""), None);
     }
 }

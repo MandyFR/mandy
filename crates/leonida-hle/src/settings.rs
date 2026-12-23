@@ -22,6 +22,7 @@ mod cards;
 mod choices;
 mod extra;
 mod file;
+mod fps_panel;
 mod look;
 mod menu;
 mod online;
@@ -1066,6 +1067,7 @@ pub fn load(path: PathBuf) {
             }
         }
     }
+    fps_panel::begin(&loaded.path);
     *state() = Some(loaded);
     leonida_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
