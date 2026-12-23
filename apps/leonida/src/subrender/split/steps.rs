@@ -300,8 +300,11 @@ pub(super) fn waited_us() -> u64 {
 static STEP_US: [[AtomicU64; STEPS]; 2] = [const { [const { AtomicU64::new(0) }; STEPS] }; 2];
 static STEP_TIMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Longer than any step takes, a title that loads included.
-const PATIENCE: Duration = Duration::from_secs(1);
+/// Longer than any step takes, one that waits for a pipeline to be compiled on a
+/// loaded processor included: who gives up reads what the frame before left.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// The waits given up.
+pub(super) static GIVEN_UP: AtomicU32 = AtomicU32::new(0);
 
 /// How far a phase's pieces are this frame.
 struct Progress {
@@ -377,6 +380,7 @@ pub(super) fn wait(here: &Here, steps: u64) -> bool {
     }
     let start = now_us();
     if !p.wait(here.epoch, steps) {
+        GIVEN_UP.fetch_add(1, Relaxed);
         tracing::warn!("phase split: piece {} of phase {} went on without steps {steps:#x} (done: {:#x})", here.piece, here.phase, p.done.load(SeqCst));
         names::PHASES[usize::from(here.phase)].lost_one();
     }

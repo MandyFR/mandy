@@ -1756,7 +1756,7 @@ fn report_line(phase: usize, split: &Split) -> String {
     format!(
         "{} in {pieces} pieces in {:.0} frames, {}; pieces start + work (waits), ms: {}\n  whole in {kept} frames ({}), {}\n  {}\n  \
          draw state at the cuts: {}; {} shared tables a later piece was first to bind; {} pieces without their barrier (no context \
-         {no_context}, no list {no_list}), expected 0\n  longest steps, ms: {}",
+         {no_context}, no list {no_list}), expected 0; {} waits given up, expected 0\n  longest steps, ms: {}",
         split.name,
         cut[0],
         times(cut),
@@ -1767,6 +1767,7 @@ fn report_line(phase: usize, split: &Split) -> String {
         names::PHASES[phase].state_says(),
         REPLAYED.swap(0, Relaxed),
         no_context + no_list,
+        steps::GIVEN_UP.swap(0, Relaxed),
         steps::says(phase as u8),
     )
 }

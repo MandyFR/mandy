@@ -611,7 +611,8 @@ fn in_every_order(programs: &[(u64, bool)], orders: u64) {
             assert_eq!(known.stays_whole(phase, 1..usize::from(pieces)), None);
             for n in 0..orders {
                 let (same, wrong) = frames.pieces(pieces, seed * 1000 + n);
-                assert!(same && wrong == 0, "phase {phase} in {pieces}, program {seed}, frame {n}: same {same}, wrong {wrong}");
+                let given_up = steps::GIVEN_UP.load(Relaxed);
+                assert!(same && wrong == 0, "phase {phase} in {pieces}, program {seed}, frame {n}: same {same}, wrong {wrong}, waits given up {given_up}");
             }
             assert!(known.counts[Count::Given as usize].load(Relaxed) > orders, "the pieces did ask for names");
         }
