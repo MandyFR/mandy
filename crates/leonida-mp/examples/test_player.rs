@@ -133,7 +133,8 @@ Faux joueur de test pour le multijoueur.
                                      arrêté, même si l'hôte reste au volant
                       portes     roule coffre ouvert (12 s), puis à pied : 4 s après que l'hôte a
                                  ouvert ou fermé une porte du jeu, la referme ou la rouvre, et
-                                 recommence, d'un côté puis de l'autre
+                                 recommence, d'un côté puis de l'autre. Sans manette, dans le jeu de
+                                 l'hôte : online share:door pousse la porte libre la plus proche
                       hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
                                  trop, trop loin, trop souvent, faux modèles, paquets abîmés
                       chat       envoie un message

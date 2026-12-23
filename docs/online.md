@@ -276,7 +276,10 @@ is as it was last said once it is there (the last 128). **No lock is touched**: 
 is not moved, whatever a friend does to it in theirs, and so does one whose lock cannot be read for sure. In a story the
 doors are the host's (above). The game's objects are not all gone through at each update: a sixtieth of them is, only
 those within 60 m are asked whether they are doors, and those that are, 64 at most, are read fifteen times a second.
-`LEONIDA_ONLINE_DOORS=0`: your doors are your own. An earlier version leaves the doors out and goes on as before.
+`LEONIDA_ONLINE_DOORS=0`: your doors are your own. An earlier version leaves the doors out and goes on as before. To try
+them with no hand on the game: the test command `online share:door` pushes the free door nearest to the player as if they
+had, the pretend player of `--scenario portes` moves it back four seconds later, and the log says where each one was to be
+and is.
 
 **A vehicle belongs to who drives it, and after that to who left it.** What it suffers - a door, a tyre, fire, that it blows
 up - is found in their game alone and told to the others, whose games show it and find nothing of their own
