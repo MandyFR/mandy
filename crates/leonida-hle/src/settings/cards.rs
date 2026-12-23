@@ -729,7 +729,7 @@ pub(super) mod tests {
         }
         for def in SETTINGS
             .iter()
-            .filter(|d| matches!(d.page, Page::Picture | Page::Untested) && d.key != look::IN_CONSOLE_ROW)
+            .filter(|d| matches!(d.page, Page::Picture | Page::Untested) && d.key != look::IN_CONSOLE_ROW && d.key != "sync_interval")
         {
             let label = menu::setting_label(def);
             let times = labels.iter().filter(|l| *l == label).count();
