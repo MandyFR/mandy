@@ -1718,6 +1718,7 @@
   "ground_fires": "0xab83ed0",
   "light_ground_fire": "0x3a11dd0",
   "put_out_ground_fire": "0x3a12360",
-  "end_ground_fire": "0x10ce880"
+  "end_ground_fire": "0x10ce880",
+  "thrown_pool": "0x99aaf70"
  }
 }

@@ -199,8 +199,9 @@ fn plausible_lan_addr(addr: WireAddr, public: Option<SocketAddr>) -> Option<Sock
         .then_some(sa)
 }
 
-/// How far from a player's character its explosions may be: a rocket's or a grenade's way.
-const BLAST_REACH_M: f32 = 100.0;
+/// How far from a player's character its explosions may be: a rocket's way, from the air. (It was a hundred metres when what
+/// they did to a friend was sent on its own.)
+const BLAST_REACH_M: f32 = 500.0;
 /// How far a vehicle may be from who says to be in it.
 const IN_VEHICLE_M: f32 = 30.0;
 /// After a jump, a player's explosions count again once they have been there this long, for all to
@@ -766,12 +767,13 @@ mod leonida_rx_tests {
         {
             let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
             let ok = |e| blast_ok(&rt, &MycpPacket::Event(e), coop_now_ms());
-            assert!(ok(boom(GUEST, 60.0, 0)) && !ok(boom(GUEST, 150.0, 0)));
+            assert!(ok(boom(GUEST, 60.0, 0)) && ok(boom(GUEST, 300.0, 0)) && !ok(boom(GUEST, 650.0, 0)));
             assert!(!ok(boom(STRANGER, 2.0, 0)), "nobody's");
-            let old = CoopEventKind::Explosion { pos: [SPOT[0] + 150.0, SPOT[1], SPOT[2]], tag: 0 };
+            let old = CoopEventKind::Explosion { pos: [SPOT[0] + 650.0, SPOT[1], SPOT[2]], tag: 0 };
             assert!(!ok(CoopEvent { peer_id: GUEST, kind: old }));
         }
-        assert!(hosted.hear(&guest, &boom(GUEST, 150.0, 0).encode()).incoming_explosions.is_empty());
+        assert!(hosted.hear(&guest, &boom(GUEST, 650.0, 0).encode()).incoming_explosions.is_empty());
+        assert_eq!(hosted.hear(&guest, &boom(GUEST, 220.0, 1).encode()).incoming_explosions.len(), 1, "a rocket from the air");
         assert_eq!(hosted.hear(&guest, &boom(GUEST, 9.0, 0).encode()).incoming_explosions.len(), 1);
         let (mut budget, e) = (Vec::new(), MycpPacket::Event(boom(GUEST, 9.0, 0)));
         let passed = (0..200).filter(|_| within_rx_budget(&mut budget, &e, 5_000)).count();

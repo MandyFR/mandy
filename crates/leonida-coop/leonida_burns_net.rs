@@ -128,6 +128,12 @@ pub(crate) fn leonida_heard_fires(peer_id: u32, fires: Vec<Fire>) {
     burns.others.push(TheirBurns { peer_id, fires, fires_stamp, thrown, thrown_stamp: None, thrown_ms: 0 });
 }
 
+/// How many explosions of this game's were told lately.
+#[cfg(test)]
+pub(crate) fn leonida_blasts_told() -> usize {
+    COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).recent_local_explosions.len()
+}
+
 #[cfg(test)]
 pub(crate) fn leonida_own_fires() -> Vec<Fire> {
     burns().fires.clone()

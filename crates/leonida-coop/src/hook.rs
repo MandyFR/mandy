@@ -6672,7 +6672,8 @@ extern "system" fn can_attacker_damage_victim_detour(
                 *dst = src.load(Ordering::Relaxed);
             }
             // Leonida: an explosion or a fire is found by who stands in it (`leonida_blasts.rs`).
-            if let Some(may) = may_blast_between_players(attacker, weapon_info, victim, coop_local, &proxies) {
+            let told = || is_told_blast(attacker, hook_monotonic_ms());
+            if let Some(may) = may_blast_between_players((attacker, weapon_info, victim), coop_local, &proxies, told) {
                 return u8::from(may);
             }
             if let Some(may) = may_hurt_between_players(attacker, victim, coop_local, &proxies) {
@@ -39043,6 +39044,7 @@ fn spawn_coop_explosion_ex(
     // `v4.2.6`: Record spawned remote explosion BEFORE spawning so `scan_local_active_explosions_for_coop`
     // can NEVER bounce it back to the sender!
     crate::coop::record_remote_explosion_guard(pos, tag);
+    note_a_told_blast(base, rvas, owner_ped, pos); // Leonida.
     let pos4 = Align16F32x4([pos[0], pos[1], pos[2], 0.0]);
     if owner_ped > 0x10000
         && rvas.fn_add_owned_explosion != 0
@@ -39136,8 +39138,12 @@ fn scan_local_active_explosions_for_coop(
             continue;
         }
         seen.push((id, now));
-        // Leonida: one made in a friend's name is theirs to tell.
-        if is_a_friends_blast(base, rvas, &mut reader, e_ptr, [epos4[0], epos4[1], epos4[2]]) {
+        // Leonida: one made in a friend's name is theirs to tell, but for what became of this player's own vehicle by their
+        // doing; that of another player's vehicle is theirs too, and one of this player's own is told as its wreck.
+        let at = [epos4[0], epos4[1], epos4[2]];
+        let whose = whose_blast(base, rvas, e_ptr, crate::coop::leonida_tells_harm_of());
+        let by = made_by(base, rvas, &mut reader, e_ptr, at);
+        if by == MadeBy::Friend && !matches!(whose, Blast::OwnVehicle(_)) {
             continue;
         }
         if !is_syncable_coop_explosion_tag(tag) {
@@ -39149,15 +39155,14 @@ fn scan_local_active_explosions_for_coop(
         if d2 <= 15.0 * 15.0 {
             COOP_LAST_NEARBY_EXPLOSION_MS.store(hook_monotonic_ms(), Ordering::Relaxed);
         }
-        // Leonida: that of another player's vehicle is theirs to tell, and one of this player's own is told as its wreck.
-        let at = [epos4[0], epos4[1], epos4[2]];
-        match whose_blast(base, rvas, e_ptr, crate::coop::leonida_tells_harm_of()) {
+        match whose {
             Blast::Theirs => {}
             Blast::OwnVehicle(veh) => note_own_blast(veh, at, tag, hook_monotonic_ms()),
             Blast::OfAnother => {
                 let _ = crate::coop::report_local_explosion(at, tag | OF_A_VEHICLE, 1.0);
             }
-            Blast::Here if d2 <= 160.0 * 160.0 => {
+            // (This player's own however far it is: a rocket from the air bursts beside a friend.)
+            Blast::Here if by == MadeBy::Me || d2 <= 160.0 * 160.0 => {
                 let _ = crate::coop::report_local_explosion(at, tag, 1.0);
             }
             Blast::Here => {}
@@ -43772,6 +43777,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let owner_info = actions.peers.iter().find(|p| p.peer_id == cmd.peer_id);
                 let owner_ped = owner_info.map_or(0, |p| p.spawned_ped_ptr);
                 let owner_passive = owner_info.is_some_and(|p| p.is_passive);
+                if let Some(owner) = owner_info.filter(|_| ff_enabled && !local_passive && !owner_passive) {
+                    credit_a_blast(owner.peer_id, &owner.name, owner.weapon_hash, d2.sqrt()); // Leonida.
+                }
                 let (exp_scale, protect_local) = compute_coop_explosion_effective_scale(
                     ff_enabled,
                     local_passive,
@@ -47036,6 +47044,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
         .collect();
     note_who_stands_for_the_others(others.iter().map(|o| o.character));
+    step_the_air(base, rvas, pos, now_mono_ms);
     let drives = if seat_idx <= 0 { local_veh } else { 0 };
     let now = FlamesNow { me: [ped, drives], at: pos, others: &others, may_burn_me: !blocked(false), now_ms: now_mono_ms };
     step_flames(base, rvas, &now);
@@ -57520,6 +57529,7 @@ include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");
+include!("../leonida_air.rs");
 include!("../leonida_flames.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
