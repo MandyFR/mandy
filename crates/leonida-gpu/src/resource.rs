@@ -581,7 +581,7 @@ fn twin_texture(
         )
     };
     #[cfg(test)]
-    let made = if askagain::NO_TWINS.get() { Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()) } else { made };
+    let made = if askagain::NO_ROOM_FOR.get() == askagain::TWIN { Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()) } else { made };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
         TWINS[1].fetch_add(1, Relaxed);
@@ -619,9 +619,14 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Textures, bytes);
+        #[cfg(test)]
+        let buffer = buffer.filter(|_| askagain::NO_ROOM_FOR.get() != askagain::THROUGH);
+        // Without it the twin would hold what no copy brings back: the two are asked for
+        // again together (a committed buffer is refused for want of room alone).
+        let Some(buffer) = buffer else {
             TWINS[1].fetch_add(1, Relaxed);
-            return Ok(None);
+            return Err(NotMade::ForRoom);
         };
         (Some(buffer), rows.into_boxed_slice())
     } else {
@@ -648,8 +653,14 @@ fn twin_texture(
                 &mut texture,
             )
         };
+        #[cfg(test)]
+        let made = if askagain::NO_ROOM_FOR.get() == askagain::PLANE { Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()) } else { made };
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+            if NotMade::of(Some(&e)) == NotMade::ForRoom {
+                TWINS[1].fetch_add(1, Relaxed);
+                return Err(NotMade::ForRoom);
+            }
         }
         texture.map(|texture| {
             crate::hostmem::twin(&heap, &texture);
@@ -2610,7 +2621,7 @@ fn a_depth_texture_whose_twin_never_finds_room_is_there_without_it() {
     let title = new_resource(desc, on_card, 0, Backing::Address(memory.as_ptr().cast_mut()), UNORDERED_ACCESS, std::ptr::null(), &[]);
     let this: This = std::ptr::from_ref::<Resource>(&title).cast();
     textures().insert(this as usize);
-    askagain::NO_TWINS.set(true);
+    askagain::NO_ROOM_FOR.set(askagain::TWIN);
     let began = std::time::Instant::now();
     assert!(host_resource(this).is_none(), "it waits for its twin");
     while host_resource(this).is_none() {
@@ -3238,6 +3249,7 @@ impl Drop for Resource {
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            askagain::given_back(std::ptr::from_ref::<Resource>(self) as usize, &self.host.refused);
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
