@@ -80,6 +80,8 @@ pub(crate) fn on_windows() -> Option<Card> {
 /// background work is switched off where [`background_off`] says so.
 pub(crate) fn device_made(device: &ID3D12Device, vendor: u32, id: u32) {
     let card = of_ids(vendor, id).filter(|_| !crate::host::on_wine());
+    // Before any program is translated, and before the translation cache's key is made.
+    leonida_shader::emit::set_host_intel(card.is_some());
     if let Some(card) = card {
         let line = line(card);
         tracing::info!("{line}");

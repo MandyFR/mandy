@@ -5,9 +5,14 @@
 //! The host device sets both (`leonida_gpu::host`) before its first program is
 //! translated; offline translation takes them from `LEONIDA_HOST_AMD` and
 //! `LEONIDA_HOST_RDNA2` (`leonida translate`). Every form here is on by default on
-//! an AMD host and off on every other, so that an NVIDIA or Intel host translates
-//! each program to the same bytes as without this module. Its switch turns a form
+//! an AMD host and off on every other, so that an NVIDIA host translates each
+//! program to the same bytes as without this module. Its switch turns a form
 //! off on an AMD host (`0`) or on elsewhere (`1`), to compare the two.
+//!
+//! An Intel card under Windows ([`host_intel`]) has a few forms too, under the same
+//! rule: those made for its compiler ([`AmdForm::on_intel`]), and one of the AMD
+//! ones ([`NO_LIVE_QUADS`]). On an NVIDIA host none is on, on an AMD one the first
+//! are not.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,12 +20,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static HOST_AMD: AtomicBool = AtomicBool::new(false);
 static HOST_RDNA2: AtomicBool = AtomicBool::new(false);
 static HOST_RX_9000: AtomicBool = AtomicBool::new(false);
+static HOST_INTEL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: the host's vendor as [`host_amd`] answers it, whatever
     /// [`set_host_amd`] said.
     pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The same for [`host_intel`].
+    pub(crate) static TEST_HOST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// The same for [`host_rx_9000`].
     pub(crate) static TEST_HOST_RX_9000: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -61,6 +69,21 @@ pub fn host_rx_9000() -> bool {
         return rx_9000;
     }
     HOST_RX_9000.load(Ordering::Relaxed)
+}
+
+/// Tells the translation whether the host GPU is an Intel card whose Direct3D 12 driver is
+/// Intel's own: not under Wine or Proton, whose programs another compiler takes.
+pub fn set_host_intel(intel: bool) {
+    HOST_INTEL.store(intel, Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an Intel card under Windows ([`set_host_intel`]).
+pub fn host_intel() -> bool {
+    #[cfg(test)]
+    if let Some(intel) = TEST_HOST_INTEL.get() {
+        return intel;
+    }
+    HOST_INTEL.load(Ordering::Relaxed)
 }
 
 /// Whether the PCI device id of an AMD adapter is an RDNA 4 chip fast maths
@@ -104,22 +127,35 @@ pub struct AmdForm {
     /// Off by default under Wine or Proton ([`super::hpairs::wine`]) too: a form around a fault
     /// of AMD's own compiler, which does not run there.
     not_wine: bool,
+    /// On by default on an AMD host, and on an Intel one ([`host_intel`]).
+    amd: bool,
+    intel: bool,
     asked: OnceLock<Option<bool>>,
 }
 
 impl AmdForm {
     pub const fn new(name: &'static str) -> Self {
-        AmdForm { name, not_rdna2: false, not_wine: false, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: false, not_wine: false, amd: true, intel: false, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on AMD cards and on Intel ones under Windows.
+    pub const fn and_intel(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: false, amd: true, intel: true, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on Intel cards under Windows alone.
+    pub const fn on_intel(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: false, amd: false, intel: true, asked: OnceLock::new() }
     }
 
     /// A form on by default on AMD cards but RX 6000 ones.
     pub const fn beside_rdna2(name: &'static str) -> Self {
-        AmdForm { name, not_rdna2: true, not_wine: false, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: true, not_wine: false, amd: true, intel: false, asked: OnceLock::new() }
     }
 
     /// A form on by default on AMD cards under Windows.
     pub const fn on_windows(name: &'static str) -> Self {
-        AmdForm { name, not_rdna2: false, not_wine: true, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: false, not_wine: true, amd: true, intel: false, asked: OnceLock::new() }
     }
 
     /// The switch's name.
@@ -134,13 +170,13 @@ impl AmdForm {
 
     /// Whether the form is on for this host.
     pub fn on(&self) -> bool {
-        form_on(self.asked(), self.default_on(host_amd(), host_rdna2(), super::hpairs::wine()))
+        form_on(self.asked(), self.default_on(host_amd(), host_rdna2(), super::hpairs::wine()) || self.intel && host_intel())
     }
 
     /// The form's default on a host that is AMD's (`amd`), an RX 6000 card or not (`rdna2`), under
     /// Wine or not.
     fn default_on(&self, amd: bool, rdna2: bool, wine: bool) -> bool {
-        default_on(amd, rdna2, self.not_rdna2) && !(self.not_wine && wine)
+        self.amd && default_on(amd, rdna2, self.not_rdna2) && !(self.not_wine && wine)
     }
 }
 
@@ -200,8 +236,12 @@ pub static WAVE32_RETRY: AmdForm = AmdForm::new("LEONIDA_WAVE32_RETRY");
 /// (the form that keeps a quad's partners by asking the quad, `isHelperLane` and quad
 /// reads at the kill, `crate::structure::live_quad_sources`): they leave at the kill, or
 /// every lane goes on past it where [`KILLS_GO_ON`] says. With the first form AMD's
-/// Windows driver removed the device seconds into the world, other ports found.
-pub static NO_LIVE_QUADS: AmdForm = AmdForm::new("LEONIDA_NO_LIVE_QUADS");
+/// Windows driver removed the device seconds into the world, other ports found. So on an Intel
+/// card under Windows, where the lanes leave at the kill: Intel's compiler read a null pointer
+/// making pixel pipelines of the first form on an Arc B580, which ends the process, and made
+/// every pipeline of the title without it.
+// (On Intel cards adapted: see docs/credits.md.)
+pub static NO_LIVE_QUADS: AmdForm = AmdForm::and_intel("LEONIDA_NO_LIVE_QUADS");
 
 /// `LEONIDA_KILLS_GO_ON`: of the pixel programs [`NO_LIVE_QUADS`] takes that kill lanes
 /// in a quad, every lane goes on past the kill, the killed ones until the export, which
@@ -323,8 +363,37 @@ pub static HEAP_KINDS: AmdForm = AmdForm::new("LEONIDA_HEAP_KINDS");
 // Adapted: see docs/credits.md.
 pub static OWN_FLOATS: AmdForm = AmdForm::new("LEONIDA_OWN_FLOATS");
 
+/// `LEONIDA_LDS_WAVE_FENCE`: a fence of the thread group's memory, with no wait for its
+/// threads, before each access to that memory in a compute program whose console wave runs as
+/// one host wave (`lower.rs`, `Lower::inst`). The console runs a wave's lanes in step, so that a
+/// lane reads what another stored by an instruction before with no barrier; the host promises no
+/// such thing, and Intel's compiler moves the read ahead: tiles of 8 x 8 shadows lit or dark at
+/// random, indoors and at night, on an Arc B580. On Intel cards under Windows alone.
+// Adapted: see docs/credits.md.
+pub static LDS_WAVE_FENCE: AmdForm = AmdForm::on_intel("LEONIDA_LDS_WAVE_FENCE");
+
+/// `LEONIDA_BYTES_APART`: a `v_perm_b32` that puts bytes together from more than one distance
+/// (a swap of a dword's bytes among them) takes each by itself, as a field of eight bits
+/// (`lower.rs` `Lower::bytes_apart`), not by shifts and masks of the whole. Intel's compiler
+/// knows a byte swap in the second and made a wrong one of it, the low byte twice, on the
+/// B series. The same value on every card. On Intel cards under Windows alone.
+// Adapted: see docs/credits.md.
+pub static BYTES_APART: AmdForm = AmdForm::on_intel("LEONIDA_BYTES_APART");
+
+/// `LEONIDA_TABLE_ATOMICS`: the additions of the exposure's histograms ([`HISTOGRAMS`]) are atomics
+/// of a typed view, as the title's are (`RWBuffer<uint>`), not raw ones through that view's
+/// descriptor (`lower.rs`, `Lower::buffer`). The second is not defined in Direct3D 12; NVIDIA's
+/// and AMD's cards do it, and an Arc B580 lost every bin from the 64th on. On Intel cards under
+/// Windows alone.
+// Adapted: see docs/credits.md.
+pub static TABLE_ATOMICS: AmdForm = AmdForm::on_intel("LEONIDA_TABLE_ATOMICS");
+
+/// The program that adds up the exposure's histograms ([`TABLE_ATOMICS`]): both its buffers of 256
+/// dwords are views of a table, and its atomics go to no other.
+pub(super) const HISTOGRAMS: u64 = 0x214c_ae4f_6e1e_f745;
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 16] = [
+static FORMS: [&AmdForm; 19] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -341,6 +410,9 @@ static FORMS: [&AmdForm; 16] = [
     &LOOP_EXIT,
     &HEAP_KINDS,
     &OWN_FLOATS,
+    &LDS_WAVE_FENCE,
+    &BYTES_APART,
+    &TABLE_ATOMICS,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.
@@ -360,8 +432,8 @@ const KEY_LINE: &str = "// amd-key: ";
 /// The translator's sources as the translation cache's key takes them (`leonida_shader::sources`,
 /// hashed by `leonida-gpu` `shader_cache`) from `all`, every core source as it is on disk.
 ///
-/// On a host where no AMD form is on (every host but an AMD one, unless a form's switch says
-/// `1`), each source without its [`ONLY_BEGIN`] .. [`ONLY_END`] parts and with its
+/// On a host where no form is on (every host but an AMD one, or an Intel one under Windows, unless
+/// a form's switch says `1`), each source without its [`ONLY_BEGIN`] .. [`ONLY_END`] parts and with its
 /// [`KEY_LINE`] lines as the lines they name, and without this file: the text the
 /// translator had before the AMD forms, byte for byte. Such a host makes the same programs
 /// as before (every form off), so it keeps the same key, and with it every translation and
@@ -400,6 +472,9 @@ fn keyed_with_forms() -> bool {
 /// The host and the forms, as the key takes them on an AMD host ([`key_sources`]).
 fn key_state() -> String {
     let mut state = format!("amd host {} rx 6000 {}", u8::from(host_amd()), u8::from(host_rdna2()));
+    if host_intel() {
+        state.push_str(" intel host 1");
+    }
     for form in forms() {
         state.push_str(&format!("; {} {}", form.name(), u8::from(form.on())));
     }
@@ -482,6 +557,37 @@ mod tests {
             assert!(form_on(Some(true), amd));
             assert!(!form_on(Some(false), amd));
         }
+    }
+
+    /// An Intel card has its own forms and the one it shares, an AMD card none of the first, and another host none.
+    #[test]
+    fn the_intel_forms_are_the_default_on_intel_cards_alone() {
+        let on = |amd: bool, intel: bool| {
+            (TEST_HOST_AMD.set(Some(amd)), TEST_HOST_INTEL.set(Some(intel)));
+            let on: Vec<&str> = forms().iter().filter(|f| f.asked().is_none() && f.on()).map(|f| f.name()).collect();
+            (TEST_HOST_AMD.set(None), TEST_HOST_INTEL.set(None));
+            on
+        };
+        if forms().iter().any(|f| f.asked().is_some()) {
+            return; // (a form's switch set where the tests run)
+        }
+        assert_eq!(on(false, true), ["LEONIDA_NO_LIVE_QUADS", "LEONIDA_LDS_WAVE_FENCE", "LEONIDA_BYTES_APART", "LEONIDA_TABLE_ATOMICS"]);
+        assert_eq!(on(false, false), [""; 0], "an NVIDIA card, or an Intel one under Wine");
+        let amd = on(true, false);
+        assert!(amd.contains(&"LEONIDA_NO_LIVE_QUADS") && amd.contains(&"LEONIDA_HEAP_KINDS"), "{amd:?}");
+        assert!(!amd.contains(&"LEONIDA_LDS_WAVE_FENCE") && !amd.contains(&"LEONIDA_BYTES_APART"), "{amd:?}");
+    }
+
+    /// The key of an Intel host's translations is its own, and another host's says nothing of it.
+    #[test]
+    fn an_intel_host_has_a_key_of_its_own() {
+        TEST_HOST_INTEL.set(Some(true));
+        let (keyed, intel) = (keyed_with_forms(), key_state());
+        TEST_HOST_INTEL.set(Some(false));
+        let other = key_state();
+        TEST_HOST_INTEL.set(None);
+        assert!(keyed && intel.contains("intel host 1"), "{intel}");
+        assert!(!other.contains("intel"), "{other}");
     }
 
     /// A form beside RX 6000 cards is off there by default, on other AMD cards, and its

@@ -2764,6 +2764,45 @@ mod heap_kind_tests {
 
 /// `dx.op.barrier`'s mode for a fence of device memory (UAVs, global), no wait for the group.
 const DEVICE_FENCE_MODE: u32 = 2;
+/// That for a fence of the group's memory, no wait for the group ([`super::amd::LDS_WAVE_FENCE`]).
+const GROUP_FENCE_MODE: u32 = 8;
+
+impl Lower<'_> {
+    /// `v_perm_b32` of `a` and `b` by the selector `sel`, each byte taken as a field of its own
+    /// ([`super::amd::BYTES_APART`]); `None` where they all move by one distance, or one is a sign:
+    /// no byte swap is seen in those.
+    fn bytes_apart(&mut self, a: V, b: V, sel: u32) -> Option<V> {
+        let picks: Vec<(u32, u32)> = (0..4).map(|at| (at, sel >> (8 * at) & 0xff)).collect();
+        // (The source and the way moved, in bytes.)
+        let moved = |&(at, pick): &(u32, u32)| (pick < 8).then_some((pick / 4, at as i32 - (pick % 4) as i32));
+        let mut moves: Vec<(u32, i32)> = picks.iter().filter_map(moved).collect();
+        moves.dedup();
+        if moves.len() < 2 || picks.iter().any(|&(_, pick)| (8..12).contains(&pick)) {
+            return None;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let eight = self.s.m.i32(8);
+        // 12 is a byte of zeros, any higher one of ones.
+        let ones = picks.iter().filter(|p| p.1 > 12).fold(0, |ones, &(at, _)| ones | 0xff_u32 << (8 * at));
+        let mut sum = (ones != 0).then(|| self.s.m.i32(ones));
+        for (at, pick) in picks.into_iter().filter(|p| p.1 < 8) {
+            let from = if pick >= 4 { a } else { b };
+            let offset = self.s.m.i32(8 * (pick % 4));
+            // Ubfe(width, offset, value)
+            let mut byte = self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, 52, &[eight, offset, from]);
+            if at > 0 {
+                let up = self.s.m.i32(8 * at);
+                byte = self.s.m.bin(c, Bin::Shl, byte, up);
+            }
+            sum = Some(match sum {
+                Some(sum) => self.s.m.bin(c, Bin::Or, sum, byte),
+                None => byte,
+            });
+        }
+        sum
+    }
+}
 
 /// Whether the instruction `name` gets a device memory fence before it
 /// ([`super::amd::BVH_FENCES`], `on`): a buffer or global atomic of the structure builder
@@ -10178,6 +10217,20 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         // amd-only: begin
+        // (Where the halves of a wave meet before each access, the fence is in the meeting.)
+        if !self.split_lds
+            && self.x.native.stage == HwStage::Cs
+            && self.s.threads.is_some()
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && super::amd::LDS_WAVE_FENCE.on()
+        {
+            self.close_span();
+            let mode = self.s.m.i32(GROUP_FENCE_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
         if fence_before_atomic(name, crate::spill::is_spilled(self.x.native), super::amd::BVH_FENCES.on()) {
             // the structure builder's writes before its atomic, seen by every group first
             let mode = self.s.m.i32(DEVICE_FENCE_MODE);
@@ -15560,6 +15613,14 @@ impl<'a> Lower<'a> {
                         }
                     }
                 };
+                // amd-only: begin
+                if let Ok(x) = sel
+                    && super::amd::BYTES_APART.on()
+                    && let Some(v) = self.bytes_apart(a, b, x)
+                {
+                    return Ok(v);
+                }
+                // amd-only: end
                 match sel {
                     Ok(x) => self.perm_constant(a, b, x),
                     Err(sv) => self.perm_dynamic(a, b, sv),
@@ -17821,6 +17882,23 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // amd-only: begin
+            // The title's typed atomics through a table's views, of 32-bit unsigned integers.
+            if super::by_hash::current_hash() == super::amd::HISTOGRAMS
+                && super::amd::TABLE_ATOMICS.on()
+                && self.table_place(src).is_some()
+            {
+                let two = self.s.m.i32(2);
+                let element = self.s.m.bin(self.cur, Bin::LShr, off, two);
+                let th = self.handle(site, src, false, (10 | 0x1000, 0x105))?;
+                let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
+                let r = self.end_guarded(at, &[(r, old)])[0];
+                if returns {
+                    self.write(inst, Reg::V(reg), r, None);
+                }
+                return Ok(());
+            }
+            // amd-only: end
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
