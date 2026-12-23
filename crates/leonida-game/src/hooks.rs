@@ -1841,6 +1841,9 @@ pub struct Hooks {
     pub constant_alignments: &'static [usize],
     /// How many people and cars the title asks for its streets (`leonida_hle::population`).
     pub population: Option<Population>,
+    /// The title's limit on a streamed texture's rising level while the player drives fast (wanted, current, an object
+    /// or null; the level in eax), replaced whole (`apps/leonida` `stream_speed.rs`).
+    pub stream_speed: Option<Function>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2847,6 +2850,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         setup: Function { rva: 0x1EE_A9E0, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
         slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
+    // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
+    // short branch lands inside.)
+    stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
     population: Some(Population {
         // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
         ped_desired_scale: Function { rva: 0x4_0580, entry: Code::new(10, 0xc9e9_5edb_8475_6634), rip_relative: &[] },

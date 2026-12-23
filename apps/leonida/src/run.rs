@@ -272,6 +272,7 @@ pub fn run(
     crate::hooks::no_vignette(&hash, image.base());
     crate::hooks::no_letterbox(&hash, image.base());
     crate::hooks::screen_effects();
+    crate::stream_speed::install(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::hair_sun_shadows(&hash, image.base());

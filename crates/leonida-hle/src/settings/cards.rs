@@ -742,7 +742,9 @@ pub(super) mod tests {
         {
             let label = menu::setting_label(def);
             let times = labels.iter().filter(|l| **l == label).count();
-            assert_eq!(times, 1, "{}: {times} cards", def.key);
+            // (One is for a card of more than 8 GB, which the PC the tests run on has or not.)
+            let there = def.key != "sharp_at_speed" || super::super::large_card();
+            assert_eq!(times, usize::from(there), "{}: {times} cards", def.key);
         }
     }
 

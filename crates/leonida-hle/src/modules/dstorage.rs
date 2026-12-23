@@ -39,6 +39,7 @@ use leonida_gpu::mips::Destination;
 
 mod destinations;
 mod inflate_cache;
+pub mod oldest;
 mod realtime;
 mod scratch;
 mod shield;
@@ -1386,6 +1387,7 @@ impl Lanes {
         lane.clock += size;
         let age = if priorities() { queued.at.elapsed() } else { Duration::ZERO };
         let wanted = class >= HIGH || age >= shield::WAITED || matches!(into, Some(Destination::Buffer(_)));
+        self.say_oldest();
         Some(Job {
             lane: id,
             seq,
@@ -1478,6 +1480,12 @@ impl Lanes {
         }
         lane.flush(None);
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        self.say_oldest();
+    }
+
+    /// How long the oldest read has waited, for who asked to have it kept ([`oldest`]).
+    fn say_oldest(&self) {
+        oldest::publish(|| self.lanes.values().filter_map(|l| l.reads.front()).map(|(_, _, queued, _)| queued.at).min());
     }
 }
 
@@ -1595,6 +1603,7 @@ fn close_lane(id: u64) {
         lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
+    lanes.say_oldest();
     if lanes.finished_waiters > 0 {
         scheduler.finished.notify_all();
     }

@@ -1,7 +1,7 @@
 //! What the title keeps for each quality level of its global illumination, and what a change of
 //! level leaves behind (build 1.0.2.1 only). Three things, all off by default:
 //!
-//! - **Full-detail reflections** (`LEONIDA_FULL_REFLECTIONS=1`). The title's table of levels says,
+//! - **Full-detail reflections** (F1's `full_reflections`, `LEONIDA_FULL_REFLECTIONS=1`). The title's table of levels says,
 //!   for each of its three kinds of reflecting surface, whether reflections are traced on half the
 //!   grid. They are at every level but Ultra. The switch takes that one choice of Ultra's for the
 //!   levels below it ([`full_grids`]): none of Ultra's other costs, no code of the title's and no
@@ -38,7 +38,7 @@ type Slots = [AtomicUsize; ReflectionLists::KINDS];
 
 /// Places what the switches ask for in the image at `base`. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    let full = leonida_core::switch::on("LEONIDA_FULL_REFLECTIONS");
+    let full = leonida_hle::settings::full_reflections();
     // (Read as the settings read it, which hold the level at High without it.)
     let ultra = std::env::var("LEONIDA_RT_GI_ULTRA").is_ok_and(|v| v.trim() == "1");
     if !full && !ultra {
