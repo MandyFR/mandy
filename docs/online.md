@@ -84,9 +84,12 @@ Chosen before hosting, in *Create a session*:
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
   the tab while it is on and are told when it changes.
 
-**When the host never answers.** A relay says that there is a room, not that its host is still there. A guest who has not
-heard the host after 20 s is told that a game that loads may take a minute, and after 90 s the session ends with a word on
-what to ask the host. Only the time of the guest's own updates counts: a game that loads itself gives nobody up.
+**When the host does not answer.** A relay says that there is a room, not that its host is still there, and a direct
+session has nobody to say it. A guest who has not heard the host for 20 s is told that a game that loads may take a minute,
+and after 90 s the session ends with a word on what to ask the host; a host who was there and stops without a goodbye is
+waited for as long, from when they are taken from the players (20 s after their last word). Only the time of the guest's
+own updates counts: a game that loads itself gives nobody up. The name over a player goes sooner: it fades two seconds
+after their last word and is gone a second and a half later.
 
 **When the relay stops answering.** A session with a code lives on its relay. After 15 s without a word from it (of the
 game's running: a loading does not count) the game says so, over the picture and in the tab, the code is shown as not
@@ -96,12 +99,15 @@ other go on playing, the others stop moving and go after 20 s.
 In a session, everybody has **Do not get hit** in *More options* (the engine's passive mode: this player neither hurts nor is hurt by the
 others, until the session ends). It does not depend on the story, and neither does the race.
 
-**The map and the pause menu** do not stop the game while somebody else is in a free roam session: the host's traffic and
-passers-by are everybody's, and the title sends nothing while it is stopped. The player is told so the first time; they can
-be hurt meanwhile. In a mission, in a scene, in a story and alone it stops as ever (`crates/leonida-coop/leonida_pause.rs`;
-`LEONIDA_ONLINE_PAUSE=1` stops it always). What stops it all the same (a loading, a hitch, another window in front) is
-spoken for by the thread that reads the packets: the player stands at the others', and a host who is joined by address goes
-on passing its guests' packets from one to the other.
+**The map and the pause menu** do not stop the game while somebody else is in a free roam session: the host's traffic
+and passers-by are everybody's, and the title sends nothing while it is stopped. The player is told so the first time;
+they can be hurt meanwhile. In a mission, in a scene, in a story and alone it stops as ever
+(`crates/leonida-coop/leonida_pause.rs`; `LEONIDA_ONLINE_PAUSE=1` stops it always). While one of them is open, and while
+a line is typed in the chat, the layer makes nothing of the mouse, the keys and the pad for the character: no turn of
+the camera, no driving, no punch at the others', no getting in or out of a friend's vehicle (`is_title_menu_open` in
+`crates/leonida-hle/src/mousehook.rs`). What stops it all the same (a loading, a hitch, another window in front) is
+spoken for by the thread that reads the packets: the player stands at the others', and a host who is joined by address
+goes on passing its guests' packets from one to the other.
 
 **The race.** The host places a point on the game's map, at least 50 m away, and starts: 3, 2, 1, then the way to the
 finish, who is where and the times at the top right, and a mark on the finish. A player within 18 m of the point has

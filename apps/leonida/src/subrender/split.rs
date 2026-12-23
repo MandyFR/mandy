@@ -1,5 +1,5 @@
 //! `LEONIDA_PHASE_SPLIT` (off): the title's lighting phase is recorded in
-//! two to four pieces at the same time, and with `LEONIDA_PHASE_SPLIT_11=1`
+//! two to five pieces at the same time, and with `LEONIDA_PHASE_SPLIT_11=1`
 //! phase 11 in two.
 //!
 //! The title records a render phase as one task. Lighting (phase 1, one task
@@ -14,12 +14,16 @@
 //! cut lies where no render target is bound, no global block's table is, and no
 //! branch crosses:
 //!
-//! | piece | passes (the title's marks) | of 2 | of 3 | of 4 |
-//! |---|---|---|---|---|
-//! | first | prologue, 3F to the depth copy behind 46 | A | A | A1 |
-//! | | from `title+0x15b5120`, 47, 48 | A | A | A2 |
-//! | | 49 to 4B | B | B | B |
-//! | last | from `title+0x15b63ab`, 4E to 53 | B | C | C |
+//! | piece | passes (the title's marks) | of 2 | of 3 | of 4 | of 5 |
+//! |---|---|---|---|---|---|
+//! | first | prologue, 3F to the shadows ahead of the nested scene | A | A | A | A |
+//! | | from `title+0x15b4e75`, the nested scene, 46, the depth copy | A | A | A | A1 |
+//! | | from `title+0x15b5120`, 47, 48 | A | A | A2 | A2 |
+//! | | 49 to 4B | B | B | B | B |
+//! | last | from `title+0x15b63ab`, 4E to 53 | B | C | C | C |
+//!
+//! The nested scene (`title+0xfe46e0`) is what grows the most in driving: with what
+//! is ahead of it the first of four pieces takes 11 to 14 ms there, the others 7 to 9.
 //!
 //! Phase 11: marks 58 to 6C, and 6D to 6F.
 //!
@@ -59,6 +63,9 @@
 //! - *The context's draw state* (blend factor, masks, the depth, raster and
 //!   blend states, the shared tables bound). A piece begins with what the whole
 //!   phase has at its cut ([`names`] too).
+//! - *The constants a thread keeps* for its shaders, which passes set value by value
+//!   and draws send whole: a piece begins with what the phase left at its cut the last
+//!   time ([`constants`]).
 //! - *The viewport.* The phase keeps one viewport object, at `this + 0x780`, and
 //!   its passes write matrices into it and upload it. Each piece has a copy of
 //!   its own ([`on_light_vp`]).
@@ -111,7 +118,9 @@ use std::sync::OnceLock;
 use leonida_core::title_code::{Code, call_bytes};
 use leonida_game::subrender::Subrender;
 
+mod constants;
 pub(super) mod found;
+mod held;
 mod names;
 mod steps;
 
@@ -156,6 +165,7 @@ const FREE_PHASE_CHECKS: [ByteCheck; 2] = [
 
 const SITE_LIGHT_VP: CallSitePatch = CallSitePatch { name: "light_vp", rva: 0x15B_4B3A, target: 0x500_3EE0 };
 const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x15B_4B71, target: 0x36_9A50 };
+const SITE_LIGHT_4E70: CallSitePatch = CallSitePatch { name: "light_at_4e70", rva: 0x15B_4E70, target: 0x4FA_7AB0 };
 const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x15B_5120, target: 0x50C_CB70 };
 const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x15B_5C66, target: 0x36_9A50 };
 /// Where the mirrors' pass of the third piece begins, which not every path takes.
@@ -165,13 +175,15 @@ const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rv
 const LIGHT_FN: usize = 0x15B_4AA0;
 const LIGHT_BODY: usize = 0x15B_4AB0;
 const LIGHT_EPILOG: usize = 0x15B_6D84;
+/// Behind the call at [`SITE_LIGHT_4E70`].
+const LIGHT_A1: usize = 0x15B_4E75;
 const LIGHT_A2: usize = 0x15B_5120;
 const LIGHT_B: usize = 0x15B_5C3C;
 const LIGHT_C: usize = 0x15B_63AB;
 
 /// The functions of the title's that are called or stood in for, and the places
 /// that say where a context keeps what is read and written here.
-const CALLED_CHECKS: [ByteCheck; 25] = [
+const CALLED_CHECKS: [ByteCheck; 30] = [
     ByteCheck { name: "mark", rva: 0x36_9A50, expected: Code::new(6, 0x8f01_0f00_e3b4_ee83) },
     ByteCheck { name: "begin the list", rva: 0x18_8430, expected: Code::new(9, 0x1c97_65a5_486c_d103) },
     ByteCheck { name: "note a binding", rva: NOTE_BINDING, expected: Code::new(9, 0xddfa_5418_928a_1ff7) },
@@ -207,7 +219,41 @@ const CALLED_CHECKS: [ByteCheck; 25] = [
     ByteCheck { name: "the blend factor set", rva: 0x13C_078B, expected: Code::new(59, 0xaee6_ce6a_09a1_cf59) },
     ByteCheck { name: "the sample mask set", rva: 0x13C_07D3, expected: Code::new(19, 0x76f1_d25a_fe0b_f59a) },
     ByteCheck { name: "+0x12350 set", rva: 0x15B_6E3E, expected: Code::new(64, 0x3d59_bc50_eef2_7bb6) },
+    // How it is applied to a list (`names::state_applied`): a pipeline that is set;
+    // else the key of one, the raster, blend and depth state in it; the stencil value.
+    ByteCheck { name: "a pipeline applied", rva: 0x3_2645, expected: Code::new(24, 0x31c6_8000_13c8_8ad9) },
+    ByteCheck { name: "a pipeline's key", rva: 0x3_26AE, expected: Code::new(88, 0xe4eb_dfdc_18fb_3c45) },
+    ByteCheck { name: "the stencil value applied", rva: 0x3_2966, expected: Code::new(12, 0x0fad_c94c_6431_52a3) },
+    // A world matrix set is not the identity (`mov byte ptr [rsi + 0x715], 0`), and the
+    // identity is set where that says so, and then says it is (`names::WORLD`).
+    ByteCheck { name: "a world matrix set", rva: 0x4E3_D896, expected: Code::new(7, 0xb675_8185_ca67_2c3f) },
+    ByteCheck { name: "the identity asked for", rva: 0x35C_DF1B, expected: Code::new(20, 0x7d97_ae05_cf80_18f4) },
 ];
+/// The title's application of a context's draw state to its list, ahead of every
+/// draw: `(context, changes)`. And its making of a viewport's composites of its
+/// matrices: `(viewport)`.
+const APPLY_STATE: (usize, Code) = (0x3_2520, Code::new(8, 0x1d8c_6e68_bc55_19d1));
+const MAKE_COMPOSITES: (usize, Code) = (0x4FA_2370, Code::new(9, 0x259c_0d76_14ae_4097));
+
+/// Where two passes load the stencil value of a context to put it back later: the
+/// place, whether the register is one of the upper eight, and the registers' byte.
+/// They load its low byte alone (`movzx r32, byte ptr [r + 0x12368]`), which is all of
+/// any value the title has and not of the mark ([`names::INHERITED`]).
+const STENCIL_LOADS: [(usize, bool, u8); 5] =
+    [(0x13C_013D, true, 0x80), (0x13C_0909, false, 0x90), (0x13C_092C, false, 0x88), (0x35A_617D, true, 0xA8), (0x35A_6439, true, 0xA8)];
+
+/// The load at one of [`STENCIL_LOADS`], and the same of all four bytes
+/// (`mov r32, dword ptr [r + 0x12368]`).
+fn stencil_load(upper: bool, registers: u8) -> [Vec<u8>; 2] {
+    let at = (names::STENCIL_VALUE_AT as u32).to_le_bytes();
+    let load = |opcode: &[u8]| {
+        let prefix: &[u8] = if upper { &[0x44] } else { &[] };
+        [prefix, opcode, &[registers], &at].concat()
+    };
+    let (byte, mut whole) = (load(&[0x0F, 0xB6]), load(&[0x8B]));
+    whole.resize(byte.len(), 0x90);
+    [byte, whole]
+}
 const NOTE_BINDING: usize = 0x4DA_8E20;
 const UPLOAD_CONSTANTS: usize = 0x4E3_D460;
 const TAKE_UPLOAD: usize = 0x4D9_F3E0;
@@ -216,7 +262,14 @@ const TAKE_UPLOAD: usize = 0x4D9_F3E0;
 #[cfg_attr(test, allow(dead_code))]
 const UPLOADS: [usize; 3] = [0x75D_F138, 0x75D_F1B8, 0x75D_F1D0];
 
-const LIGHT_TARGET_CHECKS: [ByteCheck; 13] = [
+/// What the title asks for the registers A1 is entered with
+/// ([`light_a1_registers`]): the two lowest bits of the frame's word for the nested
+/// scene, and whether the pass at `0x15b4e7c` is left out.
+const NESTED_SCENE: usize = 0x7C_AD20;
+const NESTED_SCENE_2: usize = 0x329_51F0;
+const LEAVES_4E7C_OUT: usize = 0x6B_6D50;
+
+const LIGHT_TARGET_CHECKS: [ByteCheck; 19] = [
     // `lea rcx, [rbx + 0x780]; mov [rsp + 0x98], rcx`, ahead of `SITE_LIGHT_VP`.
     ByteCheck { name: "lighting viewport", rva: 0x15B_4B2B, expected: Code::new(15, 0xe843_552c_9a51_0be1) },
     ByteCheck { name: "lighting entry", rva: LIGHT_FN, expected: Code::new(5, 0x0a97_e4ec_9849_6a1f) },
@@ -228,6 +281,14 @@ const LIGHT_TARGET_CHECKS: [ByteCheck; 13] = [
     ByteCheck { name: "reflections' quality", rva: 0x358_F5C3, expected: Code::new(6, 0xaece_a032_325f_ac97) },
     ByteCheck { name: "reflections' words", rva: 0x359_8F09, expected: Code::new(14, 0x46a2_8f20_ef51_554d) },
     ByteCheck { name: "lighting 0x63ab target", rva: LIGHT_C, expected: Code::new(9, 0xaca9_6dec_d42d_dc6f) },
+    // How the title works out `dil`, `sil`, `bpl` and `r14b` from there up to the call at
+    // `0x15b4e46`, all they are used for behind A1's entry, and the three it asks.
+    ByteCheck { name: "lighting registers of A1", rva: 0x15B_4DD8, expected: Code::new(115, 0xb80b_d381_1a37_b1f7) },
+    ByteCheck { name: "lighting 0x4e75 target", rva: LIGHT_A1, expected: Code::new(37, 0x45b5_15f6_5440_aa18) },
+    ByteCheck { name: "lighting test bpl", rva: 0x15B_4EC9, expected: Code::new(5, 0x5d13_9c27_ef57_e20f) },
+    ByteCheck { name: "a nested scene", rva: NESTED_SCENE, expected: Code::new(10, 0x305b_3420_4fe8_f9a9) },
+    ByteCheck { name: "a nested scene, second bit", rva: NESTED_SCENE_2, expected: Code::new(10, 0xd3c4_648d_acc5_dfc3) },
+    ByteCheck { name: "what leaves 0x4e7c out", rva: LEAVES_4E7C_OUT, expected: Code::new(49, 0x4287_de7a_9311_0801) },
     // `0x15b4dd8`: `mov rax, [rip + 0x7a27791]` (`0x08fd_c570`), `cmp qword ptr [rax + 0x248], 0`,
     // `setne dil`, `cmp dword ptr [rax + 0x8], 0`, `setne sil`. The final AND and
     // all three uses of the value `on_light_at_3f` gives A2 are looked at too.
@@ -488,8 +549,9 @@ fn pieces(text: Option<&str>) -> u8 {
         "1" | "on" | "true" | "yes" | "2" => 2,
         "3" => 3,
         "4" => 4,
+        "5" => 5,
         _ => {
-            tracing::warn!("phase split: LEONIDA_PHASE_SPLIT={text} is not 0, 1 or a count from 2 to 4; the phase stays whole");
+            tracing::warn!("phase split: LEONIDA_PHASE_SPLIT={text} is not 0, 1 or a count from 2 to 5; the phase stays whole");
             0
         }
     }
@@ -631,14 +693,18 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The title's image is at [`BASE`] (a test puts other things there).
 static PLACED: AtomicBool = AtomicBool::new(false);
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_APPLY_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MAKE_COMPOSITES: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_SET_VP_TARGET: AtomicUsize = AtomicUsize::new(0);
+static LIGHT_4E70_TARGET: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_5120_TARGET: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_63B4_TARGET: AtomicUsize = AtomicUsize::new(0);
 // Where each jumped-to split stub resumes the title after it has made the
 // call it stands in for (the patched call site + 5).
 static LIGHT_3F_RESUME: AtomicUsize = AtomicUsize::new(0);
+static LIGHT_4E70_RESUME: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_5120_RESUME: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_49_RESUME: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_63B4_RESUME: AtomicUsize = AtomicUsize::new(0);
@@ -738,6 +804,15 @@ struct Counts {
     frames: [[AtomicU64; 4]; 2],
     /// By piece: its start, its length without the waits, and the waits.
     piece: [[AtomicU64; 3]; PIECES],
+    /// By piece but the last: from its last step to its end, where the title closes
+    /// its lists.
+    closed: [AtomicU64; PIECES],
+    /// When a thread first saw the first piece in the title's list this frame (0: not
+    /// yet), and the sum of it behind the start of the render phases.
+    seen: AtomicU64,
+    first_seen: AtomicU64,
+    /// Frames split in one piece fewer than asked.
+    fewer: AtomicU64,
     /// Later pieces without their barrier: no context, no list.
     no_barrier: [AtomicU64; 2],
 }
@@ -751,11 +826,26 @@ impl Counts {
             worked: AtomicU64::new(0),
             frames: [const { [const { AtomicU64::new(0) }; 4] }; 2],
             piece: [const { [const { AtomicU64::new(0) }; 3] }; PIECES],
+            closed: [const { AtomicU64::new(0) }; PIECES],
+            seen: AtomicU64::new(0),
+            first_seen: AtomicU64::new(0),
+            fewer: AtomicU64::new(0),
             no_barrier: [const { AtomicU64::new(0) }; 2],
         }
     }
 
+    /// A thread looks for a phase to record and sees the first piece.
+    fn first_is_there(&self) {
+        if self.seen.load(Relaxed) == 0 {
+            let now = now_us();
+            if self.seen.compare_exchange(0, now.max(1), Relaxed, Relaxed).is_ok() {
+                self.first_seen.fetch_add(now.saturating_sub(RUN_AT_US.load(Relaxed)), Relaxed);
+            }
+        }
+    }
+
     fn frame_started(&self) {
+        self.seen.store(0, Relaxed);
         self.began.store(u64::MAX, Relaxed);
         self.ended.store(0, Relaxed);
         self.worked.store(0, Relaxed);
@@ -794,7 +884,7 @@ fn call_body(body: usize, this_ptr: usize, arg_u32: u32) -> u64 {
 
 /// Calls of the later pieces' functions: each counts in a word of its own, or
 /// the linker would make one function of them.
-static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 // The later pieces' functions: the phase's own body, so that its prologue runs
 // on the piece's thread; the stub at mark 3F (58) then goes on where the piece
@@ -818,6 +908,12 @@ extern "system" fn lighting_piece_3(this_ptr: usize, arg_u32: u32) -> u64 {
 }
 
 #[inline(never)]
+extern "system" fn lighting_piece_4(this_ptr: usize, arg_u32: u32) -> u64 {
+    CALLS[4].fetch_add(1, Relaxed);
+    call_body(LIGHT_BODY, this_ptr, arg_u32)
+}
+
+#[inline(never)]
 extern "system" fn p11_piece_1(this_ptr: usize, arg_u32: u32) -> u64 {
     CALLS[3].fetch_add(1, Relaxed);
     call_body(P11_BODY, this_ptr, arg_u32)
@@ -828,7 +924,8 @@ fn entry(phase: usize, piece: usize) -> usize {
     match (phase, piece) {
         (0, 1) => lighting_piece_1 as *const () as usize,
         (0, 2) => lighting_piece_2 as *const () as usize,
-        (0, _) => lighting_piece_3 as *const () as usize,
+        (0, 3) => lighting_piece_3 as *const () as usize,
+        (0, _) => lighting_piece_4 as *const () as usize,
         _ => p11_piece_1 as *const () as usize,
     }
 }
@@ -845,6 +942,32 @@ extern "system" fn safe_free_phase(list: usize, phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let orig: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(ORIG_FREE_PHASE.load(Ordering::Acquire)) };
     orig(list, phase)
+}
+
+/// In place of [`APPLY_STATE`]: in a later piece, what the draw reads of the state
+/// and the piece has not set is there first.
+extern "system" fn apply_state(context: usize, changes: u64) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, u64) -> u64 = unsafe { std::mem::transmute(ORIG_APPLY_STATE.load(Ordering::Acquire)) };
+    match steps::here() {
+        // SAFETY: the function's own arguments; the pipeline applied is one the
+        // layer gave the title.
+        Some(here) if here.from != 0 => unsafe {
+            names::state_applied(&here, context, changes, |changes| original(context, changes), |at| leonida_gpu::uses_stencil(at))
+        },
+        _ => original(context, changes),
+    }
+}
+
+/// In place of [`MAKE_COMPOSITES`], as [`apply_state`] for the world matrix.
+extern "system" fn make_composites(viewport: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(ORIG_MAKE_COMPOSITES.load(Ordering::Acquire)) };
+    if let Some(here) = steps::here().filter(|here| here.from != 0 && viewport != 0) {
+        // SAFETY: the viewport the title is about to read and write.
+        unsafe { names::world_read(&here, viewport) };
+    }
+    original(viewport)
 }
 
 /// The title's ring of phases to record this frame: 128 places from `+0x50`,
@@ -991,11 +1114,20 @@ pub(super) fn run_started(list: usize) {
     for (phase, split) in SPLITS.iter().enumerate() {
         split.counts.frame_started();
         split.pieces.store(0, Ordering::Release);
-        let pieces = split.placed.load(Ordering::Acquire);
+        let mut pieces = split.placed.load(Ordering::Acquire);
         if pieces < 2 {
             continue;
         }
-        let whole = stays_whole(phase, pieces, whole_turn).or_else(|| inject(phase, list, base, pieces).err());
+        let mut whole = stays_whole(phase, pieces, whole_turn);
+        if pieces as usize == PIECES && whole == Some(Whole::State) {
+            // The cut that five have and four have not is no place to begin at.
+            pieces -= 1;
+            whole = stays_whole(phase, pieces, whole_turn);
+        }
+        let whole = whole.or_else(|| inject(phase, list, base, pieces).err());
+        if whole.is_none() && pieces < split.placed.load(Relaxed) {
+            split.counts.fewer.fetch_add(1, Relaxed);
+        }
         if let Some(why) = whole {
             split.counts.whole[why as usize].fetch_add(1, Relaxed);
         }
@@ -1056,6 +1188,9 @@ const PIECE_GUESS_US: u32 = 6_000;
 pub(super) fn rank(record: usize, function: usize) -> Option<Rank> {
     let (phase, piece) = piece_at(record, function)?;
     let split = &SPLITS[phase];
+    if piece == 0 {
+        split.counts.first_is_there();
+    }
     let pieces = usize::from(split.pieces.load(Ordering::Acquire));
     let takes = |piece: usize| match split.takes[piece].load(Relaxed) {
         0 => PIECE_GUESS_US,
@@ -1144,10 +1279,11 @@ pub(super) fn begin(record: usize, fn_rva: usize, context: usize, compute: usize
     // `Part`'s end.
     unsafe { names::begin(&here, context) };
     if !here.whole {
+        held::begun(here.phase, here.piece, names::PHASES[phase].early(here.piece));
         split.begun.fetch_or(1 << here.piece, Ordering::AcqRel);
         if phase == 1 && here.piece != 0 {
             // What phase 11 waits for: the first piece's thread waited for it.
-            names::needs(&here, 1);
+            names::needs(&here, 1, held::Why::Memory);
         }
     }
     Some(Part { here, began: now_us(), waited: steps::waited_us() })
@@ -1172,6 +1308,7 @@ impl Drop for Part {
             return;
         }
         let piece = usize::from(here.piece);
+        split.counts.closed[piece].fetch_add(steps::closing_us(), Relaxed);
         for (sum, us) in split.counts.piece[piece].iter().zip([began, work, waited]) {
             sum.fetch_add(us, Relaxed);
         }
@@ -1221,6 +1358,27 @@ unsafe fn clear_p11_rt_active_flag(gctx: usize) {
             flag.write(0);
         }
     }
+}
+
+/// The registers of the title's that a stub keeps, which its helper may change where
+/// it sends a piece elsewhere.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Registers {
+    rdi: usize,
+    rsi: usize,
+    rbp: usize,
+    r14: usize,
+}
+
+/// The registers A1 is entered with, as the title works them out at
+/// `0x15b4dd8..0x15b4e4b`: `dil` as A2's ([`read_light_a2_dil`]), `sil` its contrary,
+/// `bpl` the nested scene's second bit (0 without the first), `r14b` whether the pass at
+/// `0x15b4e7c` is left out. Only their low bytes are looked at. Each is a question
+/// that changes nothing, and the first piece asks the same ones.
+fn light_a1_registers(dil: usize, asks: [impl Fn() -> u8; 3]) -> Registers {
+    let [nested, second, leaves_out] = asks;
+    Registers { rdi: dil, rsi: dil ^ 1, rbp: if nested() != 0 { second().into() } else { 0 }, r14: leaves_out().into() }
 }
 
 /// The context of this thread's task.
@@ -1297,8 +1455,8 @@ unsafe fn start(base: usize, here: &Here) {
 
 /// At mark 3F, behind the prologue. The first piece and a whole phase go on (0).
 /// For the later pieces: what the passes before them leave on the thread, the
-/// value of `rdi` their first instruction expects, and where they begin.
-extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
+/// registers their first instructions expect, and where they begin.
+extern "C" fn on_light_at_3f(this_ptr: usize, registers: *mut Registers) -> usize {
     let Some(here) = steps::here().filter(|here| here.phase == 0) else { return 0 };
     if here.from == 0 {
         names::prologue_ended(&here);
@@ -1306,15 +1464,17 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
         return 0;
     }
     let base = BASE.load(Relaxed);
-    let a2 = here.from == steps::CUT_A2;
     // SAFETY: on the piece's recording thread after the prologue set up the
-    // thread's words and context; `out_rdi` is the stub's.
+    // thread's words and context; `registers` are the stub's.
     unsafe {
         let tls = read_tls_base();
-        // The depth copy (`0x11018c0`) is Part A's, submitted before.
-        *((tls + 0x973) as *mut u8) = 1;
-        *((tls + 0x974) as *mut u32) = 0;
-        if !a2 {
+        if here.from > steps::CUT_A1 {
+            // The depth copy (`0x11018c0`) is Part A's, submitted before; A1 makes it, and
+            // sets both words itself ahead of it.
+            *((tls + 0x973) as *mut u8) = 1;
+            *((tls + 0x974) as *mut u32) = 0;
+        }
+        if here.from > steps::CUT_A2 {
             // The reflections' words, set in A (`0x15b5723`, `0x15b5728`) and
             // read by B and C.
             *((tls + 0x9A0) as *mut u32) = 0;
@@ -1325,9 +1485,18 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
         // Part A2 (`0x15b5120..0x15b59ea`) tests `dil` worked out in A1
         // three times before `0x15b59ed: mov rdi, rbx`; B and C sit after
         // it and expect `rdi == rbx` (`this_ptr`).
-        out_rdi.write(if a2 { read_light_a2_dil((base + 0x8FD_C570) as *const usize) } else { this_ptr });
+        let dil = || read_light_a2_dil((base + 0x8FD_C570) as *const usize);
+        match here.from {
+            steps::CUT_A1 => {
+                let ask = |rva: usize| move || std::mem::transmute::<usize, extern "system" fn() -> u8>(base + rva)();
+                *registers = light_a1_registers(dil(), [NESTED_SCENE, NESTED_SCENE_2, LEAVES_4E7C_OUT].map(ask));
+            }
+            steps::CUT_A2 => (*registers).rdi = dil(),
+            _ => (*registers).rdi = this_ptr,
+        }
     }
     base + match here.from {
+        steps::CUT_A1 => LIGHT_A1,
         steps::CUT_A2 => LIGHT_A2,
         steps::CUT_B => LIGHT_B,
         _ => LIGHT_C,
@@ -1353,18 +1522,36 @@ fn light_cut(step: u8) -> usize {
     if ends_at(0, step) { BASE.load(Relaxed) + LIGHT_EPILOG } else { 0 }
 }
 
+/// At `0x15b4e70`, where the title ends a block's table: in five pieces Part A ends
+/// behind that call. So the call is made here, ahead of what is noted of the cut, and
+/// the title goes on behind it.
+extern "C" fn on_light_at_4e70() -> usize {
+    if steps::here().is_none_or(|here| here.phase != 0) {
+        return 0;
+    }
+    // SAFETY: what the title calls here, with the argument it has in `rcx`.
+    unsafe {
+        let end_block: extern "system" fn(usize) = std::mem::transmute(LIGHT_4E70_TARGET.load(Relaxed));
+        end_block(context());
+    }
+    match light_cut(steps::CUT_A1) {
+        0 => LIGHT_4E70_RESUME.load(Relaxed),
+        epilog => epilog,
+    }
+}
+
 /// At `0x15b5120`, right after the depth copy with no render target bound: in
-/// four pieces Part A1 ends here.
+/// four and five pieces the one before Part A2 ends here.
 extern "C" fn on_light_at_5120() -> usize {
     light_cut(steps::CUT_A2)
 }
 
-/// At mark 49: Part A (A2 of four) ends here.
+/// At mark 49: Part A (A2 of four and more) ends here.
 extern "C" fn on_light_at_49() -> usize {
     light_cut(steps::CUT_B)
 }
 
-/// At `0x15b63b4`, before mark 4E: of three and four pieces Part B ends here.
+/// At `0x15b63b4`, before mark 4E: of three pieces and more Part B ends here.
 extern "C" fn on_light_at_63b4() -> usize {
     light_cut(steps::CUT_C)
 }
@@ -1556,7 +1743,7 @@ pub(crate) fn block_bound(gctx: usize, block: usize, written: bool, original: im
 
 pub(crate) use names::{table_filled, table_read};
 
-// The six stubs at the cuts and behind the prologues are entered by a `jmp`
+// The seven stubs at the cuts and behind the prologues are entered by a `jmp`
 // written over a title `call` (`install_sites`, `SiteHook::Jump`), so no return
 // address is pushed on either the stack or a CET shadow stack. Each stub keeps the call's
 // integer and float argument registers, asks its Rust helper (a normal
@@ -1567,11 +1754,11 @@ pub(crate) use names::{table_filled, table_read};
 // instruction after the patched call.
 //
 // Stack: the title's call site has rsp 16-aligned; four pushes keep it so,
-// and `sub rsp, 0x70` reserves the 32-byte shadow space, xmm0..xmm3 and the
-// word a helper may write (`rdi` at mark 3F). The helpers' first argument is
-// `this`: `rbx` in lighting, `rdi` in phase 11.
+// and `sub rsp, 0x80` reserves the 32-byte shadow space, xmm0..xmm3 and the
+// registers a helper may change (`Registers`; at mark 3F). The helpers' first
+// argument is `this`: `rbx` in lighting, `rdi` in phase 11.
 macro_rules! split_stub {
-    ($name:literal, $this:literal, $on:ident, $target:ident, $resume:ident, $rdi:literal) => {
+    ($name:literal, $this:literal, $on:ident, $target:ident, $resume:ident) => {
         std::arch::global_asm!(
             concat!(".globl ", $name),
             concat!($name, ":"),
@@ -1579,11 +1766,15 @@ macro_rules! split_stub {
             "push rdx",
             "push r8",
             "push r9",
-            "sub rsp, 0x70",
+            "sub rsp, 0x80",
             "movups [rsp + 0x20], xmm0",
             "movups [rsp + 0x30], xmm1",
             "movups [rsp + 0x40], xmm2",
             "movups [rsp + 0x50], xmm3",
+            "mov [rsp + 0x60], rdi",
+            "mov [rsp + 0x68], rsi",
+            "mov [rsp + 0x70], rbp",
+            "mov [rsp + 0x78], r14",
             concat!("mov rcx, ", $this),
             "lea rdx, [rsp + 0x60]",
             "call {on}",
@@ -1591,8 +1782,11 @@ macro_rules! split_stub {
             "movups xmm1, [rsp + 0x30]",
             "movups xmm2, [rsp + 0x40]",
             "movups xmm3, [rsp + 0x50]",
-            "mov r10, [rsp + 0x60]",
-            "add rsp, 0x70",
+            "mov rdi, [rsp + 0x60]",
+            "mov rsi, [rsp + 0x68]",
+            "mov rbp, [rsp + 0x70]",
+            "mov r14, [rsp + 0x78]",
+            "add rsp, 0x80",
             "pop r9",
             "pop r8",
             "pop rdx",
@@ -1602,7 +1796,6 @@ macro_rules! split_stub {
             "call qword ptr [rip + {target}]",
             "jmp qword ptr [rip + {resume}]",
             "2:",
-            $rdi,
             "jmp rax",
             on = sym $on,
             target = sym $target,
@@ -1610,12 +1803,13 @@ macro_rules! split_stub {
         );
     };
 }
-split_stub!("leonida_light_at_3f", "rbx", on_light_at_3f, LIGHT_MARKER_TARGET, LIGHT_3F_RESUME, "mov rdi, r10");
-split_stub!("leonida_light_at_5120", "rbx", on_light_at_5120, LIGHT_5120_TARGET, LIGHT_5120_RESUME, "");
-split_stub!("leonida_light_at_49", "rbx", on_light_at_49, LIGHT_MARKER_TARGET, LIGHT_49_RESUME, "");
-split_stub!("leonida_light_at_63b4", "rbx", on_light_at_63b4, LIGHT_63B4_TARGET, LIGHT_63B4_RESUME, "");
-split_stub!("leonida_p11_at_58", "rdi", on_p11_at_58, LIGHT_MARKER_TARGET, P11_58_RESUME, "");
-split_stub!("leonida_p11_at_6d", "rdi", on_p11_at_6d, LIGHT_MARKER_TARGET, P11_6D_RESUME, "");
+split_stub!("leonida_light_at_3f", "rbx", on_light_at_3f, LIGHT_MARKER_TARGET, LIGHT_3F_RESUME);
+split_stub!("leonida_light_at_4e70", "rbx", on_light_at_4e70, LIGHT_4E70_TARGET, LIGHT_4E70_RESUME);
+split_stub!("leonida_light_at_5120", "rbx", on_light_at_5120, LIGHT_5120_TARGET, LIGHT_5120_RESUME);
+split_stub!("leonida_light_at_49", "rbx", on_light_at_49, LIGHT_MARKER_TARGET, LIGHT_49_RESUME);
+split_stub!("leonida_light_at_63b4", "rbx", on_light_at_63b4, LIGHT_63B4_TARGET, LIGHT_63B4_RESUME);
+split_stub!("leonida_p11_at_58", "rdi", on_p11_at_58, LIGHT_MARKER_TARGET, P11_58_RESUME);
+split_stub!("leonida_p11_at_6d", "rdi", on_p11_at_6d, LIGHT_MARKER_TARGET, P11_6D_RESUME);
 
 // Called in place of `0x15b4b3a: call 0x5003ee0`. The title has the viewport
 // at `[rsp + 0x98]` too, for later (`+ 0xa0` behind the call's return address):
@@ -1654,7 +1848,7 @@ fn stub(phase: u8, step: u8) -> usize {
 extern "C" fn on_step(number: usize) {
     if number == STUB_MIRRORS {
         if let Some(here) = steps::here().filter(|here| here.phase == 0) {
-            names::needs(&here, steps::MIRRORS_NEED);
+            names::needs(&here, steps::MIRRORS_NEED, held::Why::Memory);
         }
     } else {
         steps::at((number >> 6) as u8, (number & 63) as u8);
@@ -1710,6 +1904,7 @@ unsafe extern "C" {
     fn leonida_step_stubs();
     fn leonida_light_vp();
     fn leonida_light_at_3f();
+    fn leonida_light_at_4e70();
     fn leonida_light_at_5120();
     fn leonida_light_at_49();
     fn leonida_light_at_63b4();
@@ -1749,18 +1944,26 @@ fn report_line(phase: usize, split: &Split) -> String {
             format!("{began:.1}+{worked:.1} ({waited:.1})")
         })
         .collect();
+    let ms = |sum: &AtomicU64| take(sum) / 1e3 / cut[0].max(1.0);
+    let closed: Vec<String> = c.closed[..usize::from(pieces) - 1].iter().map(|sum| format!("{:.1}", ms(sum))).collect();
     let why = c.whole.each_ref().map(|n| n.swap(0, Relaxed));
     let kept: u64 = why.iter().sum();
     let why: Vec<String> = why.iter().zip(WHOLES).filter(|(n, _)| **n != 0).map(|(n, (_, says))| format!("{n} {says}")).collect();
     let [no_context, no_list] = c.no_barrier.each_ref().map(|n| n.swap(0, Relaxed));
     format!(
-        "{} in {pieces} pieces in {:.0} frames, {}; pieces start + work (waits), ms: {}\n  whole in {kept} frames ({}), {}\n  {}\n  \
+        "{} in {pieces} pieces in {:.0} frames, {}; pieces start + work (waits), ms: {}\n  the first in the title's list \
+         from {:.1} ms on; from their last step to their end: {}; {} frames in one piece fewer\n  held longest, ms a frame: {}\n  whole in \
+         {kept} frames ({}), {}\n  {}\n  \
          draw state at the cuts: {}; {} shared tables a later piece was first to bind; {} pieces without their barrier (no context \
-         {no_context}, no list {no_list}), expected 0; {} waits given up, expected 0\n  longest steps, ms: {}",
+         {no_context}, no list {no_list}), expected 0; {} waits given up, expected 0\n  a thread's constants at the cuts as in the frame before: {}\n  longest steps, ms: {}",
         split.name,
         cut[0],
         times(cut),
         parts.join(", "),
+        ms(&c.first_seen),
+        closed.join(", "),
+        c.fewer.swap(0, Relaxed),
+        held::says(phase as u8, cut[0], names::called_why),
         if why.is_empty() { "none".to_string() } else { why.join(", ") },
         times(whole),
         names::PHASES[phase].says(phase as u8, cut[0]),
@@ -1768,6 +1971,7 @@ fn report_line(phase: usize, split: &Split) -> String {
         REPLAYED.swap(0, Relaxed),
         no_context + no_list,
         steps::GIVEN_UP.swap(0, Relaxed),
+        constants::says(phase as u8),
         steps::says(phase as u8),
     )
 }
@@ -1817,6 +2021,16 @@ fn prepare(s: &Subrender, base: usize, exec: bool) -> Result<(), String> {
         verify_byte_checks(base, &FREE_PHASE_CHECKS)?;
         leonida_loader::detour(base + FREE_PHASE_RVA, &FREE_PHASE_ENTRY, &[], safe_free_phase as *const () as usize, &ORIG_FREE_PHASE)
             .map_err(|e| format!("the freeing of a phase not detoured: {e}"))?;
+        for ((rva, entry), ours, original) in [
+            (&APPLY_STATE, apply_state as *const () as usize, &ORIG_APPLY_STATE),
+            (&MAKE_COMPOSITES, make_composites as *const () as usize, &ORIG_MAKE_COMPOSITES),
+        ] {
+            leonida_loader::detour(base + rva, entry, &[], ours, original).map_err(|e| format!("title+{rva:#x} not detoured: {e}"))?;
+        }
+        for (rva, upper, registers) in STENCIL_LOADS {
+            let [byte, whole] = stencil_load(upper, registers);
+            leonida_loader::patch(base + rva, &byte[..], &whole).map_err(|e| format!("title+{rva:#x} not patched: {e}"))?;
+        }
     }
     TITLE_TLS_INDEX.store(index as usize, Ordering::Release);
     BASE.store(base, Ordering::Release);
@@ -1824,6 +2038,7 @@ fn prepare(s: &Subrender, base: usize, exec: bool) -> Result<(), String> {
     for (target, rva) in [
         (&LIGHT_MARKER_TARGET, 0x36_9A50),
         (&LIGHT_SET_VP_TARGET, SITE_LIGHT_VP.target),
+        (&LIGHT_4E70_TARGET, SITE_LIGHT_4E70.target),
         (&LIGHT_5120_TARGET, SITE_LIGHT_5120.target),
         (&LIGHT_63B4_TARGET, SITE_LIGHT_63B4.target),
         (&STEP_TARGETS[STUB_MIRRORS], SITE_LIGHT_49B.target),
@@ -1832,6 +2047,7 @@ fn prepare(s: &Subrender, base: usize, exec: bool) -> Result<(), String> {
     }
     for (resume, site) in [
         (&LIGHT_3F_RESUME, SITE_LIGHT_3F),
+        (&LIGHT_4E70_RESUME, SITE_LIGHT_4E70),
         (&LIGHT_5120_RESUME, SITE_LIGHT_5120),
         (&LIGHT_49_RESUME, SITE_LIGHT_49),
         (&LIGHT_63B4_RESUME, SITE_LIGHT_63B4),
@@ -1850,6 +2066,7 @@ fn hooks(phase: u8) -> Vec<(CallSitePatch, SiteHook)> {
     let own: Vec<(CallSitePatch, unsafe extern "C" fn())> = if phase == 0 {
         vec![
             (SITE_LIGHT_3F, leonida_light_at_3f),
+            (SITE_LIGHT_4E70, leonida_light_at_4e70),
             (SITE_LIGHT_5120, leonida_light_at_5120),
             (SITE_LIGHT_49, leonida_light_at_49),
             (SITE_LIGHT_63B4, leonida_light_at_63b4),

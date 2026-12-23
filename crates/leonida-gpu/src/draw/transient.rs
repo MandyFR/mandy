@@ -6,6 +6,7 @@
 //! and forth between a few materials. Ported from a GPL-3.0 port (see
 //! docs/credits.md).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::stagedmemo::StagedScope;
@@ -17,8 +18,9 @@ const TRANSIENT_MAX_ENTRIES: usize = 32;
 const TRANSIENT_MAX_SLOTS: u32 = 256;
 const TABLE_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
 
-pub(super) static TRANSIENT_TABLE_HITS: AtomicU64 = AtomicU64::new(0);
-pub(super) static TRANSIENT_TABLE_MISSES: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_TABLE_HITS: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_TABLE_MISSES: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_TABLE_PASSED: AtomicU64 = AtomicU64::new(0);
 static TRANSIENT_TABLE_DIFFERENT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,13 +66,16 @@ fn mode_of(value: Option<&str>, diagnostics: bool) -> TransientMode {
 pub(crate) fn line(frames: f64) {
     let hits = TRANSIENT_TABLE_HITS.swap(0, Ordering::Relaxed);
     let misses = TRANSIENT_TABLE_MISSES.swap(0, Ordering::Relaxed);
+    let passed = TRANSIENT_TABLE_PASSED.swap(0, Ordering::Relaxed);
     let different = TRANSIENT_TABLE_DIFFERENT.swap(0, Ordering::Relaxed);
-    if frames > 0.0 && hits + misses != 0 {
+    if frames > 0.0 && hits + misses + passed != 0 {
         tracing::info!(
             "transient tables' lists (LEONIDA_TRANSIENT_TABLES), per frame over {frames:.0} frames: {:.1} found again, \
-             {:.1} built; {different} found with other words than a build",
+             {:.1} looked for and built, {:.1} built without a look (LEONIDA_TRANSIENT_LEARN); {different} found with other \
+             words than a build",
             hits as f64 / frames,
             misses as f64 / frames,
+            passed as f64 / frames,
         );
     }
 }
@@ -88,22 +93,113 @@ struct TransientSet {
     mru: usize,
 }
 
+/// Tables of one layout looked for in vain in a row before they are no longer
+/// looked for, and how many are then built without a look before the next ones
+/// are looked for again. A look that finds nothing and keeps the list costs a
+/// table some 0.1 us, one that finds it saves 3 to 4: looking pays from one
+/// found in 30 or 40 on, and a layout with as many is rarely 64 in vain.
+const TRIES: u16 = 64;
+const PASSED: u16 = 448;
+const LAYOUTS: usize = 256;
+
+/// What a thread knows of the tables of a layout ([`worth`]).
+#[derive(Clone, Copy)]
+struct Learnt {
+    layout: u64,
+    /// In vain in a row; from [`TRIES`] on, how many were built without a
+    /// look since.
+    vain: u16,
+}
+
+thread_local! {
+    /// By layout (as many as the title has root signatures: some hundreds;
+    /// two at one place put each other out). Plain data: nothing to drop.
+    static LEARNT: [Cell<Learnt>; LAYOUTS] = const { [const { Cell::new(Learnt { layout: 0, vain: 0 }) }; LAYOUTS] };
+}
+
+fn learnt_at(layout: u64) -> usize {
+    (layout.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+}
+
+/// Whether a table of `layout` is looked for (`LEONIDA_TRANSIENT_LEARN`): most
+/// layouts' tables are never bound twice alike within a list.
+#[inline]
+pub(super) fn worth(layout: u64) -> bool {
+    LEARNT.with(|l| {
+        let at = &l[learnt_at(layout)];
+        let mut known = at.get();
+        if known.layout != layout {
+            at.set(Learnt { layout, vain: 0 });
+            return true;
+        }
+        if known.vain < TRIES {
+            return true;
+        }
+        known.vain += 1;
+        let again = known.vain > TRIES + PASSED;
+        if again {
+            known.vain = 0;
+        }
+        at.set(known);
+        again
+    })
+}
+
+/// A table of `layout` was looked for: whether it was `found`.
+#[inline]
+pub(super) fn looked(layout: u64, found: bool) {
+    LEARNT.with(|l| {
+        let at = &l[learnt_at(layout)];
+        let vain = if found { 0 } else { (at.get().vain + 1).min(TRIES) };
+        at.set(Learnt { layout, vain });
+    });
+}
+
 #[derive(Default)]
 pub(super) struct TransientTableCache {
     /// The part of the title's list, and what staged slots stand under.
     scope: Option<(u64, StagedScope)>,
     pub(super) generation: u32,
     sets: Vec<TransientSet>,
+    /// Tables found, not found, not looked for since they were last told
+    /// ([`TransientTableCache::tell`]).
+    counts: [u32; 3],
 }
 
 impl TransientTableCache {
     pub(super) fn invalidate(&mut self) {
         self.scope = None;
+        self.tell();
+    }
+
+    /// Adds what this list counted to the totals: at a list's end, not at each
+    /// table, whose count every recording thread would pass on to the next.
+    fn tell(&mut self) {
+        for (n, total) in std::mem::take(&mut self.counts).into_iter().zip([
+            &TRANSIENT_TABLE_HITS,
+            &TRANSIENT_TABLE_MISSES,
+            &TRANSIENT_TABLE_PASSED,
+        ]) {
+            if n != 0 {
+                total.fetch_add(n.into(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether a table of `layout` is looked for ([`worth`]), or built without.
+    #[inline]
+    pub(super) fn worth(&mut self, layout: u64) -> bool {
+        let worth = worth(layout);
+        self.counts[2] += u32::from(!worth);
+        worth
     }
 
     #[inline]
     pub(super) fn sync(&mut self, part: u64, scope: StagedScope) {
         if self.scope != Some((part, scope)) {
+            if self.scope.is_none_or(|(_, before)| before.list_id != scope.list_id) {
+                self.tell();
+            }
             self.scope = Some((part, scope));
             self.generation = self.generation.wrapping_add(1);
             if self.generation == 0 {
@@ -113,24 +209,46 @@ impl TransientTableCache {
         }
     }
 
+    /// Where a table is kept. The records are mixed apart, 16 bytes a
+    /// multiplication, and joined in order: one word after the other, each
+    /// waited for the multiplication of the one before, 95 times for a table of
+    /// 19 entries. (A hash two tables share costs a comparison: the table found
+    /// is compared whole.)
     #[inline]
     pub(super) fn hash(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
+        const K: [u64; 4] = [0x9e37_79b9_7f4a_7c15, 0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db, 0x8ebc_6af0_9c88_c6e3];
+        let fold = |a: u64, b: u64| {
+            let both = u128::from(a) * u128::from(b);
+            both as u64 ^ (both >> 64) as u64
+        };
         let mut h = layout ^ u64::from(count);
-        for (&entry, record) in entries.iter().zip(records) {
-            for word in [u64::from(entry & TABLE_SHAPE), record[0], record[1], record[2], record[3]] {
-                h = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            }
+        for (&entry, r) in entries.iter().zip(records) {
+            let shape = u64::from(entry & TABLE_SHAPE) << 32;
+            let mixed = fold(r[0] ^ K[0] ^ shape, r[1] ^ K[1]) ^ fold(r[2] ^ K[2], r[3] ^ K[3]).rotate_left(17);
+            h = h.rotate_left(23).wrapping_add(mixed);
         }
+        let h = h.wrapping_mul(K[0]);
         h ^ (h >> 32)
     }
 
+    /// The list kept of a table with these records, if there is one; counted,
+    /// and learnt of the layout ([`worth`]).
     pub(super) fn lookup(&mut self, hash: u64, layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> Option<&Built> {
-        self.scope?;
+        let found = self.find(hash, layout, count, entries, records);
+        self.counts[usize::from(found.is_none())] += 1;
+        looked(layout, found.is_some());
         let set = self.sets.get_mut(hash as usize & (TRANSIENT_SETS - 1))?;
-        for i in [set.mru, set.mru ^ 1] {
+        set.mru = found?;
+        Some(&set.ways[set.mru].built)
+    }
+
+    fn find(&self, hash: u64, layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> Option<usize> {
+        self.scope?;
+        let set = self.sets.get(hash as usize & (TRANSIENT_SETS - 1))?;
+        [set.mru, set.mru ^ 1].into_iter().find(|&i| {
             let way = &set.ways[i];
             let b = &way.built;
-            if way.generation == self.generation
+            way.generation == self.generation
                 && way.hash == hash
                 && b.layout == layout
                 && b.count == count
@@ -138,12 +256,7 @@ impl TransientTableCache {
                 && b.records.len() == records.len()
                 && b.entries.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
                 && b.records.iter().zip(records).all(|(a, b)| a.as_ref().is_some_and(|a| records_eq_nonzero(a, b)))
-            {
-                set.mru = i;
-                return Some(&set.ways[i].built);
-            }
-        }
-        None
+        })
     }
 
     pub(super) fn remember(&mut self, hash: u64, built: &Built, region: (u32, u32), null: u32, seen: &Seen) {
@@ -383,6 +496,80 @@ mod tests {
         assert!(!eligible(&b, &seen));
     }
 
+    /// A layout whose tables are never found is soon built without a look,
+    /// looked for again now and then, and always once one of its tables was
+    /// found; other layouts do not mind.
+    #[test]
+    fn a_layout_never_found_is_looked_for_now_and_then() {
+        // (A thread of its own: what is learnt is the thread's.)
+        std::thread::spawn(|| {
+            let (never, often) = (0x1234_5670, 0x7777_0010);
+            assert_ne!(learnt_at(never), learnt_at(often));
+            let mut looks = Vec::new();
+            for n in 0..u32::from(3 * (TRIES + PASSED)) {
+                if worth(never) {
+                    looks.push(n);
+                    looked(never, false);
+                }
+                assert!(worth(often), "one in {TRIES} found: looked for each time");
+                looked(often, n % u32::from(TRIES) == 0);
+            }
+            let round = u32::from(TRIES + PASSED);
+            assert!(looks[..usize::from(TRIES)].iter().zip(0..).all(|(&a, b)| a == b));
+            assert_eq!(looks[usize::from(TRIES)], round, "then {PASSED} without a look");
+            assert!(looks.len() <= 3 * usize::from(TRIES) + 3, "{}", looks.len());
+            // Found at a look: looked for from then on.
+            while !worth(never) {}
+            looked(never, true);
+            for _ in 1..TRIES {
+                assert!(worth(never));
+                looked(never, false);
+            }
+            assert!(worth(never));
+            // Another layout at the same place begins anew, whatever was learnt of the one before.
+            let other = (0u64..).map(|n| n << 4).find(|&l| l != never && learnt_at(l) == learnt_at(never)).unwrap();
+            looked(never, false);
+            assert!(!worth(never), "in vain {TRIES} times again");
+            assert!(worth(other), "another layout, never looked for");
+            assert!(worth(never), "which took the place of what was known of it");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The hash tells apart what a table is told by: the layout, the count,
+    /// each word of each record, each entry's place and class, the order; not
+    /// the bits of an entry that say what is owed.
+    #[test]
+    fn a_tables_hash_goes_by_all_it_is_told_by() {
+        let entries: Vec<u32> = (0..19).map(|k| k * 3 | (k % 3) << crate::tablefill::CLASS_SHIFT).collect();
+        let records: Vec<[u64; 4]> = (0..19u64).map(|k| [0x4549_5676, k << 32 | 7, 0, k % 2]).collect();
+        let base = TransientTableCache::hash(5, 64, &entries, &records);
+        let mut seen = std::collections::HashSet::from([base]);
+        let mut fresh = |h: u64| assert!(seen.insert(h));
+        fresh(TransientTableCache::hash(6, 64, &entries, &records));
+        fresh(TransientTableCache::hash(5, 65, &entries, &records));
+        for i in 0..entries.len() {
+            for bit in (0..64).step_by(3) {
+                for word in 0..4 {
+                    let mut other = records.clone();
+                    other[i][word] ^= 1 << bit;
+                    fresh(TransientTableCache::hash(5, 64, &entries, &other));
+                }
+            }
+            let mut other = entries.clone();
+            other[i] ^= 1;
+            fresh(TransientTableCache::hash(5, 64, &other, &records));
+            other[i] = entries[i] | OWED | 3 << OWN_SHIFT;
+            assert_eq!(TransientTableCache::hash(5, 64, &other, &records), base);
+        }
+        for i in 1..entries.len() {
+            let mut other = records.clone();
+            other.swap(i - 1, i);
+            fresh(TransientTableCache::hash(5, 64, &entries, &other));
+        }
+    }
+
     /// What the cache costs a table it does not have and saves one it has,
     /// with tables as a driving scene's lighting binds them (19 entries of 64
     /// slots, in 300 different tables).
@@ -453,6 +640,19 @@ mod tests {
         };
         let (kept, most) = run(16);
         let (not_kept, none) = run(TABLES);
+        // (Built without a look, as the tables of a layout never found.)
+        let mut passed = f64::MAX;
+        for _ in 0..200 {
+            let began = Instant::now();
+            for n in 0..TABLES as u64 {
+                let layout = 0x1000 + (n % 40) * 0x40;
+                if worth(layout) {
+                    looked(layout, false);
+                }
+            }
+            passed = passed.min(began.elapsed().as_nanos() as f64 / TABLES as f64);
+        }
+        println!("transient tables: {passed:.1} ns a table of a layout never found");
         println!("transient tables: {not_kept:.0} ns a table not kept ({none} hits), {kept:.0} ns a table kept ({most} hits)");
     }
 

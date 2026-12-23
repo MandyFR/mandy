@@ -99,6 +99,7 @@ pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
+mod counts;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
@@ -108,6 +109,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub use list::order_behind_earlier;
+pub use pipeline::uses_stencil;
 pub mod descriptor;
 pub mod device;
 mod draw;

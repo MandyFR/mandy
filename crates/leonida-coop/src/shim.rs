@@ -19,11 +19,13 @@ pub mod render {
 
 /// The few live inputs the multiplayer reads from Menyoo's menu bridge: the pad's buttons
 /// (Menyoo's masks: MENU=0x1 VIEW=0x2 A=0x4 B=0x8 X=0x10 Y=0x20 UP=0x40 DOWN=0x80 LEFT=0x100
-/// RIGHT=0x200 LB=0x400 RB=0x800 L3=0x1000 R3=0x2000), the triggers and whether a menu is open.
+/// RIGHT=0x200 LB=0x400 RB=0x800 L3=0x1000 R3=0x2000), the triggers, whether a menu is open or a line is typed, and
+/// whether another window than the game's is in front, whose keys and clicks Windows tells of too.
 pub mod menu {
     use std::sync::atomic::{AtomicBool, AtomicU32};
     pub struct LiveBridge {
         pub menu_open: AtomicBool,
+        pub window_behind: AtomicBool,
         pub pad_buttons: AtomicU32,
         pub pad_lt_u8: AtomicU32,
         pub pad_rt_u8: AtomicU32,
@@ -31,6 +33,7 @@ pub mod menu {
     }
     pub static BRIDGE: LiveBridge = LiveBridge {
         menu_open: AtomicBool::new(false),
+        window_behind: AtomicBool::new(false),
         pad_buttons: AtomicU32::new(0),
         pad_lt_u8: AtomicU32::new(0),
         pad_rt_u8: AtomicU32::new(0),

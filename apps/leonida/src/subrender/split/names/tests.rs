@@ -3,7 +3,7 @@
 //! compared with the same phase recorded whole: every draw's table, what its
 //! constants say, the draw state and the shared tables, in order.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
@@ -121,8 +121,38 @@ pub(in crate::subrender::split) fn thread_block() -> usize {
     0
 }
 
+/// In a context of this model's: the constants of the thread that records in it, each
+/// block a kibibyte behind the one before or two, and its word of what changed; and the
+/// one block that was sent last.
+const OWN_AT: usize = 0x3_1000;
+const OWN_CHANGED_AT: usize = OWN_AT + 0x1000;
+const SENT_AT: usize = OWN_AT + 0x1020;
+/// The block a program sets values of, and how many.
+const OWN_BLOCK: usize = 4;
+const OWN_WORDS: usize = 8;
+
 pub(in crate::subrender::split) fn own_elements() -> Vec<found::Element> {
-    Vec::new()
+    let context = CONTEXT.get();
+    if context == 0 {
+        return Vec::new();
+    }
+    let mut at = context + OWN_AT;
+    let blocks = constants::BLOCKS.iter().map(|&(array, len, _)| {
+        at += len;
+        found::Element { array, at: at - len, len }
+    });
+    blocks.chain([found::Element { array: constants::CHANGED, at: context + OWN_CHANGED_AT, len: 4 }]).collect()
+}
+/// Where the thread that records in `context` has [`OWN_BLOCK`].
+fn own_block(context: usize) -> *mut u32 {
+    (context + OWN_AT + constants::BLOCKS[..OWN_BLOCK].iter().map(|b| b.1).sum::<usize>()) as *mut u32
+}
+
+/// # Safety
+/// `context` is one of this model's, on the thread that records in it.
+unsafe fn viewport_words(context: usize, to: &mut [u64; VIEWPORT]) {
+    // SAFETY: by contract.
+    unsafe { std::ptr::copy_nonoverlapping((context + VIEWPORT_AT) as *const u64, to.as_mut_ptr(), VIEWPORT) };
 }
 
 /// A context of the title's.
@@ -259,10 +289,23 @@ enum Op {
     State(usize, u8),
     /// Binds a shared table of a kind.
     Table(usize, usize),
-    /// Writes a word of the thread's viewport.
+    /// Writes a word of the thread's viewport that is not its world matrix's.
     Viewport(usize, u8),
+    /// Sets a world matrix of the pass's own; or the identity, unless the viewport
+    /// says that it has it.
+    World(u8),
+    Identity,
+    /// Makes the composites of the viewport anew, of its world matrix.
+    Composites,
+    /// Sets a field of the draw state for a draw, and puts back what was there.
+    StateForADraw(usize, u8, Vec<usize>),
     /// Holds the thread up, for so many microseconds.
     Pause(u64),
+    /// Sets one of the constants the thread keeps, if it is not that; what it says with
+    /// the frame's number in it, or without.
+    Constant(usize, u32, bool),
+    /// A draw that reads them: the block is sent if it changed.
+    Constants,
 }
 
 /// A pass, in the frames whose number leaves `rest` by `every`.
@@ -318,9 +361,18 @@ fn program(phase: u8, seed: u64, sometimes: bool) -> Program {
                                 5 | 6 => Op::Upload(name, of(seed, 256) as u8),
                                 7 if uploaded(name) => Op::Bytes(name, of(seed, 64)),
                                 8 => Op::Block(of(seed, MODEL_BLOCKS)),
+                                9 if of(seed, 2) == 0 => {
+                                    let names = (0..2).map(|_| names[of(seed, names.len())]).collect();
+                                    Op::StateForADraw(STENCIL_VALUE + of(seed, 4), of(seed, 5) as u8, names)
+                                }
                                 9 => Op::State(of(seed, FIELDS - 2), of(seed, 5) as u8),
                                 10 if of(seed, 3) == 0 => Op::Table(of(seed, TABLES), of(seed, 3)),
-                                11 if phase == 0 && of(seed, 3) == 0 => Op::Viewport(of(seed, VIEWPORT), of(seed, 3) as u8),
+                                11 if phase == 0 => match of(seed, 9) {
+                                    0 => Op::Viewport(of(seed, VIEWPORT), of(seed, 3) as u8),
+                                    1 | 2 => Op::World(of(seed, 5) as u8),
+                                    3..=5 => Op::Identity,
+                                    _ => Op::Composites,
+                                },
                                 _ => Op::Draw((0..1 + of(seed, 6)).map(|_| names[of(seed, names.len())]).collect()),
                             }
                         })
@@ -332,11 +384,14 @@ fn program(phase: u8, seed: u64, sometimes: bool) -> Program {
         .collect()
 }
 
-/// What is recorded: a draw's table, the draw state it is made with, the shared
-/// tables bound and the viewport; or a block's table.
+/// What is recorded: a draw's table, the draw state the card has for it, the shared
+/// tables bound and the viewport but for its world matrix; composites, by the world
+/// matrix they are made of; or a block's table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Recorded {
     Draw(Vec<Entry>, Vec<u64>, [usize; TABLES], Vec<u64>),
+    Composites(Vec<u64>),
+    Constants(Vec<u32>),
     Block(usize, Vec<Entry>),
 }
 
@@ -371,10 +426,110 @@ struct Thread<'a> {
     blocks: &'a Blocks,
     frame: u32,
     delays: Option<Delays>,
+    /// What the title applied to its list: the key of the pipeline, and the stencil value.
+    applied: Cell<[u64; 4]>,
     out: Vec<Recorded>,
 }
 
+/// The name the constants of a world matrix are bound under, by what sets one; no
+/// other pass binds it.
+const WORLD_NAME: usize = SRVS + UAVS + 200;
+
+/// A viewport's world matrix in this model: rows whose last word is 0, as any the
+/// title sets, and what it makes of it.
+fn world_of(n: u64) -> [u64; VIEWPORT] {
+    let mut words = [0; VIEWPORT];
+    for (w, word) in words.iter_mut().enumerate().filter(|(w, _)| WORLD_BITS[*w] == u64::MAX) {
+        *word = if w < 8 && w % 2 == 1 { n } else { n << 32 | (w as u64) << 8 };
+    }
+    words
+}
+
 impl Thread<'_> {
+    /// As the title ahead of a draw: what changed of the draw state is applied to
+    /// the list. A pipeline that is set needs no key; every third pipeline has
+    /// stencil. What the card has then: `None` for what it does not look at.
+    ///
+    /// # Safety
+    /// As [`Thread::run`].
+    unsafe fn draw_state(&self, names: &[usize]) -> Vec<u64> {
+        const NOT_LOOKED_AT: u64 = u64::MAX;
+        let context = self.context;
+        let of = names.iter().sum::<usize>();
+        let (set, has_stencil) = (of % 4 == 0, of % 3 == 0);
+        // SAFETY: by contract.
+        unsafe {
+            let field = |i: usize| field(context, STATE[i].at, STATE[i].len);
+            word(context + PIPELINE_AT).write(usize::from(set));
+            let changed = (context + STATE_CHANGED_AT) as *mut u64;
+            let changes = changed.replace(0);
+            let apply = |changes: u64| {
+                let mut applied = self.applied.get();
+                if changes & KEY_CHANGES != 0 && !set {
+                    [applied[0], applied[1], applied[2]] = [DEPTH_STATE, BLEND_STATE, RASTER_STATE].map(field);
+                }
+                word(context + APPLIED_PIPELINE_AT).write(2 + usize::from(has_stencil));
+                if changes & STENCIL_CHANGE != 0 {
+                    applied[3] = field(STENCIL_VALUE);
+                    // (As the title: this one's applied copy is the function's own to write.)
+                    ((context + STATE[STENCIL_VALUE].at + APPLIED) as *mut u32).write(applied[3] as u32);
+                }
+                self.applied.set(applied);
+                0
+            };
+            // (Another pipeline is a change by itself.)
+            let changes = changes | 0x1_0000;
+            match steps::here().filter(|here| here.from != 0) {
+                Some(here) => state_applied(&here, context, changes, apply, |at| at == 3),
+                None => apply(changes),
+            };
+            let [depth, blend, raster, stencil] = self.applied.get();
+            let key = if set { [NOT_LOOKED_AT; 3] } else { [depth, blend, raster] };
+            let rest = (0..FIELDS - 2).filter(|&i| mark_of(i).is_none()).map(field);
+            rest.chain(key).chain([if has_stencil { stencil } else { NOT_LOOKED_AT }]).collect()
+        }
+    }
+
+    /// # Safety
+    /// As [`Thread::run`].
+    unsafe fn draw(&mut self, names: &[usize]) {
+        let context = self.context;
+        // SAFETY: by contract.
+        unsafe {
+            let mut read = names.to_vec();
+            if names.iter().sum::<usize>() % 5 == 0 {
+                read.push(WORLD_NAME);
+            }
+            let (layout, counts) = layout(&read);
+            let given = table_read(context + FILL_AT, layout.as_ptr() as usize);
+            let table = fill(context, layout.as_ptr() as usize, counts);
+            if given {
+                table_filled();
+            }
+            let state = self.draw_state(names);
+            let mut seen = [0; VIEWPORT];
+            viewport_words(context, &mut seen);
+            let rest = seen.iter().enumerate().map(|(w, word)| word & Part::Rest.of(w)).collect();
+            self.out.push(Recorded::Draw(table, state, tables_of(context), rest));
+        }
+    }
+
+    /// # Safety
+    /// As [`Thread::run`].
+    unsafe fn set_world(&self, n: u64, identity: bool) {
+        let at = self.context + VIEWPORT_AT;
+        // SAFETY: by contract.
+        unsafe {
+            for (w, word) in world_of(n).into_iter().enumerate().filter(|(w, _)| WORLD_BITS[*w] == u64::MAX) {
+                ((at + w * 8) as *mut u64).write(word);
+            }
+            ((at + IS_IDENTITY_AT) as *mut u8).write(identity.into());
+            // (A draw reads it by name: what set one bound it.)
+            let bytes = [n as u8; 64];
+            upload(self.context, WORLD_NAME, bytes.as_ptr(), bytes.len(), 16);
+        }
+    }
+
     fn run(&mut self, op: &Op) {
         let context = self.context;
         if let Some(delays) = &mut self.delays {
@@ -401,17 +556,32 @@ impl Thread<'_> {
                     slot(context, *name).write(title_bytes(*n).as_ptr() as usize);
                     length_at(context, *name).unwrap().write(64);
                 }
-                Op::Draw(names) => {
-                    let (layout, counts) = layout(names);
-                    let given = table_read(context + FILL_AT, layout.as_ptr() as usize);
-                    let table = fill(context, layout.as_ptr() as usize, counts);
-                    if given {
-                        table_filled();
+                Op::Draw(names) => self.draw(names),
+                Op::StateForADraw(i, value, names) => {
+                    let before = state_of(context);
+                    let mut to = before;
+                    to[*i] = u64::from(*value);
+                    set_state(context, &to);
+                    self.draw(names);
+                    let mut to = state_of(context);
+                    to[*i] = before[*i];
+                    set_state(context, &to);
+                }
+                // (1: the identity's.)
+                Op::World(n) => self.set_world(2 + u64::from(*n) + u64::from(self.frame) * 8, false),
+                Op::Identity => {
+                    if ((context + VIEWPORT_AT + IS_IDENTITY_AT) as *const u8).read() == 0 {
+                        self.set_world(1, true);
+                    }
+                }
+                Op::Composites => {
+                    if let Some(here) = steps::here().filter(|here| here.from != 0) {
+                        world_read(&here, context + VIEWPORT_AT);
                     }
                     let mut seen = [0; VIEWPORT];
-                    std::ptr::copy_nonoverlapping((context + VIEWPORT_AT) as *const u64, seen.as_mut_ptr(), VIEWPORT);
-                    let state = state_of(context)[..FIELDS - 2].to_vec();
-                    self.out.push(Recorded::Draw(table, state, tables_of(context), seen.to_vec()));
+                    viewport_words(context, &mut seen);
+                    // (The byte is not the matrix.)
+                    self.out.push(Recorded::Composites((0..VIEWPORT).filter(|&w| WORLD_BITS[w] == u64::MAX).map(|w| seen[w]).collect()));
                 }
                 Op::Block(block) => self.block(*block),
                 Op::State(field, value) => {
@@ -421,7 +591,26 @@ impl Thread<'_> {
                 }
                 Op::Pause(us) if self.delays.is_some() => std::thread::sleep(std::time::Duration::from_micros(*us)),
                 Op::Pause(_) => {}
-                Op::Viewport(at, n) => word(context + VIEWPORT_AT + at * 8).write(0x9000 + usize::from(*n) + self.frame as usize),
+                Op::Constant(i, value, moves) => {
+                    let (to, value) = (own_block(context).add(*i), value + if *moves { self.frame << 8 } else { 0 });
+                    if to.read() != value {
+                        to.write(value);
+                        *((context + OWN_CHANGED_AT) as *mut u32) |= constants::BLOCKS[OWN_BLOCK].2;
+                    }
+                }
+                Op::Constants => {
+                    let (changed, sent) = ((context + OWN_CHANGED_AT) as *mut u32, (context + SENT_AT) as *mut u32);
+                    if changed.read() & constants::BLOCKS[OWN_BLOCK].2 != 0 {
+                        std::ptr::copy_nonoverlapping(own_block(context), sent, OWN_WORDS);
+                        changed.write(0);
+                    }
+                    self.out.push(Recorded::Constants((0..OWN_WORDS).map(|i| sent.add(i).read()).collect()));
+                }
+                Op::Viewport(at, n) => {
+                    let word = word(context + VIEWPORT_AT + at * 8).cast::<u64>();
+                    let to = 0x9000 + u64::from(*n) + u64::from(self.frame);
+                    word.write(word.read() & WORLD_BITS[*at] | to & Part::Rest.of(*at));
+                }
                 // (The title has two of each, taken in turn.)
                 Op::Table(k, n) => word(context + TABLES_AT + k * 8).write(0x5000 + n * 64 + (self.frame as usize & 1) * 8),
             }
@@ -483,15 +672,29 @@ impl Thread<'_> {
 /// the delays (0: none).
 fn record(program: &Program, here: Option<Here>, context: &Context, blocks: &Blocks, frame: u32, seed: u64) -> Vec<Recorded> {
     context.cleared();
-    let mut thread = Thread { context: context.at(), blocks, frame, delays: (seed != 0).then_some(Delays(seed)), out: Vec::new() };
+    let delays = (seed != 0).then_some(Delays(seed));
+    let mut thread = Thread { context: context.at(), blocks, frame, delays, applied: Cell::new([0; 4]), out: Vec::new() };
+    // (On a new list nothing is applied yet: all of it changed.)
+    // SAFETY: the context is this thread's.
+    unsafe { ((thread.context + STATE_CHANGED_AT) as *mut u64).write(u64::MAX) };
     if let Some(here) = here {
         steps::begin(here);
         // SAFETY: the context is this thread's until `left`.
         unsafe { begin(&here, thread.context) };
     }
+    // What the phase before left on this thread, and nothing sent on the new list.
+    // SAFETY: as above.
+    unsafe {
+        for i in 0..OWN_WORDS {
+            own_block(thread.context).add(i).write(0xBAD0_0000 + frame * 16 + i as u32 + (seed as u32 & 0xFF00));
+            ((thread.context + SENT_AT) as *mut u32).add(i).write(0xDEAD);
+        }
+        ((thread.context + OWN_CHANGED_AT) as *mut u32).write(0);
+    }
     // The prologue, which every piece runs: it draws nothing.
     thread.run(&Op::Bind(some_names()[3], 9));
     thread.run(&Op::Upload(some_names()[4], 200));
+    thread.run(&Op::Identity);
     let (phase, from) = here.map_or((0, 0), |here| (here.phase, usize::from(here.from)));
     match here {
         Some(here) if from != 0 => {
@@ -522,11 +725,15 @@ fn record(program: &Program, here: Option<Here>, context: &Context, blocks: &Blo
 fn forget(phase: u8) -> &'static Phase {
     let p = &PHASES[usize::from(phase)];
     let zero = |words: &[AtomicU64]| words.iter().for_each(|w| w.store(0, Relaxed));
-    for words in [&p.bound[..], &p.tables, &p.blocks, &p.early, &p.early_now, &p.counts, &p.states, std::slice::from_ref(&p.viewport)] {
+    for words in [&p.bound[..], &p.tables, &p.blocks, &p.early, &p.early_now, &p.counts, &p.states, std::slice::from_ref(&p.viewport), std::slice::from_ref(&p.world)] {
         zero(words);
     }
+    constants::forget(phase);
     p.nothing.iter().for_each(|bits| zero(bits));
     p.state.iter().for_each(|state| zero(state));
+    p.viewport_moves.iter().for_each(|words| zero(words));
+    p.last.iter().for_each(|names| zero(names));
+    p.again_same.iter().flatten().for_each(|n| n.store(0, Relaxed));
     p.state_seen.iter().for_each(|seen| seen.store(false, Relaxed));
     p.state_moves.iter().chain(&p.state_varies).chain(&p.tables_move).chain(&p.waits).for_each(|bits| bits.store(0, Relaxed));
     p.left.store(LEARN, Relaxed);
@@ -591,24 +798,34 @@ impl<'a> Frames<'a> {
         let same = recorded == whole;
         if !same {
             let at = recorded.iter().zip(&whole).position(|(piece, whole)| piece != whole);
-            println!("frame {} differs at {at:?} of {}: {:?}", self.frame, whole.len(), at.map(|at| (&recorded[at], &whole[at])));
+            let short = |of: &Recorded| match of {
+                Recorded::Draw(table, state, tables, _) => format!("{table:?} state {state:x?} tables {tables:x?}").chars().take(900).collect(),
+                other => format!("{other:x?}"),
+            };
+            println!("frame {} differs at {at:?} of {}: {:?}", self.frame, whole.len(), at.map(|at| [short(&recorded[at]), short(&whole[at])]));
         }
         self.frame += 1;
         (same, wrong)
     }
 }
 
+/// The cuts of `phase` in `pieces`, by their numbers.
+fn cuts(phase: u8, pieces: u8) -> Vec<usize> {
+    let (bounds, n) = steps::bounds(phase, pieces);
+    bounds[1..n].iter().map(|&step| steps::cut_of(phase, step)).collect()
+}
+
 /// Phases of `programs` kinds in every way they are split, in as many orders of
-/// the threads as `orders` says for four pieces: each as the whole phase.
+/// the threads as `orders` says for five pieces: each as the whole phase.
 fn in_every_order(programs: &[(u64, bool)], orders: u64) {
-    // Lighting in four, three and two pieces, phase 11 in two.
-    for (phase, pieces, orders) in [(0, 4, orders), (0, 3, orders / 3), (0, 2, orders / 3), (1, 2, orders / 3)] {
+    // Lighting in five to two pieces, phase 11 in two.
+    for (phase, pieces, orders) in [(0, 5, orders), (0, 4, orders / 3), (0, 3, orders / 3), (0, 2, orders / 3), (1, 2, orders / 3)] {
         for &(seed, sometimes) in programs {
             let known = forget(phase);
             let program = program(phase, seed * 0x1234_5677 + u64::from(phase), sometimes);
             let mut frames = Frames::new(phase, &program);
             (0..LEARN).for_each(|_| frames.whole());
-            assert_eq!(known.stays_whole(phase, 1..usize::from(pieces)), None);
+            assert_eq!(known.stays_whole(phase, cuts(phase, pieces)), None);
             for n in 0..orders {
                 let (same, wrong) = frames.pieces(pieces, seed * 1000 + n);
                 let given_up = steps::GIVEN_UP.load(Relaxed);
@@ -663,10 +880,10 @@ fn a_pass_never_seen_before_is_waited_for_or_seen_to_have_been_missed() {
         }
     }
     assert!(missed > 0, "the reader is ahead of a pass it does not know");
-    assert_eq!(known.stays_whole(0, 1..4), Some(Whole::Again));
+    assert_eq!(known.stays_whole(0, cuts(0, 4)), Some(Whole::Again));
     assert_ne!(known.bound[name].load(Relaxed) & 1 << 30, 0, "from now on it is waited for");
     (0..AGAIN).for_each(|_| frames.whole());
-    assert_eq!(known.stays_whole(0, 1..4), None);
+    assert_eq!(known.stays_whole(0, cuts(0, 4)), None);
     for n in 0..50 {
         frames.frame = 40;
         assert_eq!(frames.pieces(4, 7000 + n), (true, 0));
@@ -708,7 +925,7 @@ fn with_the_waits_off_the_pieces_go_through_and_what_is_wrong_is_counted() {
     }
     WAITS.store(true, Relaxed);
     assert!(wrong > 10, "{wrong} of 60");
-    assert_eq!(known.stays_whole(0, 1..4), None, "it is for measuring");
+    assert_eq!(known.stays_whole(0, cuts(0, 4)), None, "it is for measuring");
 }
 
 #[test]
@@ -730,13 +947,147 @@ fn what_a_pass_binds_for_a_moment_is_read_by_no_other_piece() {
     program[later].push(Pass::always(Op::Draw(vec![view, bytes])));
     let mut frames = Frames::new(0, &program);
     (0..LEARN).for_each(|_| frames.whole());
-    assert_eq!(known.stays_whole(0, 1..4), None);
+    assert_eq!(known.stays_whole(0, cuts(0, 4)), None);
     // No step's end shows it. (The title's own bytes are uploaded where they are read.)
     assert_eq!(known.bound[view].load(Relaxed), 1 << 2);
     assert_eq!(known.bound[bytes].load(Relaxed), 1 << 2 | 1 << later);
     for n in 0..400 {
         assert_eq!(frames.pieces(4, n), (true, 0), "frame {n}");
     }
+}
+
+/// The marks are asked for by what reads them, and by that alone: a phase whose
+/// passes set the draw state and the world matrix to the very end of each piece.
+#[test]
+fn a_piece_does_not_wait_for_a_state_that_no_draw_of_its_own_reads() {
+    let _one = one_at_a_time();
+    let known = forget(0);
+    held::forget();
+    let (own, other) = (some_names()[2], some_names()[6]);
+    let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+    for (n, step) in program.iter_mut().enumerate().skip(2) {
+        let n = (n % 5) as u8;
+        // Each step ends with another state and another matrix than it began with.
+        let mut ops: Vec<Op> = [DEPTH_STATE, BLEND_STATE, RASTER_STATE, STENCIL_VALUE].map(|i| Op::State(i, 1 + n)).into();
+        ops.extend([Op::Identity, Op::Composites, Op::Bind(own, 3), Op::Draw(vec![own]), Op::World(n), Op::Composites]);
+        step.push(Pass { ops, every: 1, rest: 0 });
+    }
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    for n in 0..200 {
+        assert_eq!(frames.pieces(4, n), (true, 0), "frame {n}");
+    }
+    let taken = |of: Count| known.counts[of as usize].swap(0, Relaxed);
+    assert_eq!((taken(Count::States), taken(Count::Worlds)), (0, 0), "nobody asks");
+    let held = held::says(0, 200.0, called_why);
+    assert!(!["state", "stencil", "matrix", "viewport"].iter().any(|what| held.contains(what)), "{held}");
+    // The same, but one step of the last piece draws with what it finds, all of it.
+    let later = usize::from(steps::CUT_C);
+    let names = (0..).map(|n| vec![own, other, some_names()[n]]).find(|names| names.iter().sum::<usize>() % 12 == 3).unwrap();
+    program[later] = vec![Pass::always(Op::Bind(own, 3)), Pass::always(Op::Draw(names)), Pass::always(Op::Composites)];
+    let known = forget(0);
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    for n in 0..200 {
+        assert_eq!(frames.pieces(4, n), (true, 0), "frame {n}");
+    }
+    let taken = |of: Count| known.counts[of as usize].swap(0, Relaxed);
+    assert_eq!((taken(Count::States), taken(Count::Worlds)), (200 * 4, 200));
+}
+
+/// The viewport behind the prologue says that it has the identity; the first piece
+/// leaves another matrix, and the last wants the identity. The whole phase sets it
+/// there, and so must the piece, by whose own viewport nothing is to be done.
+#[test]
+fn a_world_matrix_is_not_taken_for_the_identity() {
+    let _one = one_at_a_time();
+    forget(0);
+    let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+    let read = some_names().into_iter().find(|name| name % 5 == 0).unwrap();
+    program[2].push(Pass::always(Op::World(3)));
+    program[usize::from(steps::CUT_C)].extend([Op::Identity, Op::Composites, Op::Draw(vec![read])].map(Pass::always));
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    (0..100).for_each(|n| assert_eq!(frames.pieces(4, n), (true, 0), "frame {n}"));
+    let mut words = [7; VIEWPORT];
+    let at = (&raw mut words) as usize;
+    // SAFETY: this test's own words.
+    unsafe {
+        ((at + IS_IDENTITY_AT) as *mut u8).write(1);
+        let before = words;
+        assert!(!world_marked(&words));
+        mark_world(at);
+        let marked = (at as *const [u64; VIEWPORT]).read();
+        assert!(world_marked(&marked) && ((at + IS_IDENTITY_AT) as *const u8).read() == 0);
+        assert!(!differ(&marked, &before, Part::Rest), "nothing else is touched");
+        give_viewport(at, &before, Part::World);
+        assert_eq!((at as *const [u64; VIEWPORT]).read(), before);
+    }
+    // The two parts are all of it, and share nothing.
+    assert!((0..VIEWPORT).all(|w| Part::World.of(w) ^ Part::Rest.of(w) == u64::MAX));
+}
+
+/// Every value the title may have for these is another than the mark, and a mark
+/// fits its field.
+/// The values the thread keeps for its shaders: a draw reads some that no pass of its
+/// piece set, and some that one did, to what another phase had left there or not.
+#[test]
+fn a_piece_begins_with_the_constants_the_phase_has_at_its_cut() {
+    let _one = one_at_a_time();
+    let known = forget(0);
+    let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+    program[2].extend((0..OWN_WORDS).map(|i| Pass::always(Op::Constant(i, 10 + i as u32, false))));
+    let [a1, a2, b, c] = [steps::CUT_A1, steps::CUT_A2, steps::CUT_B, steps::CUT_C].map(usize::from);
+    program[a1].extend([Op::Constants, Op::Constant(1, 50, false), Op::Constants].map(Pass::always));
+    program[a2 + 1].extend([Op::Constant(1, 11, false), Op::Constant(2, 60, false), Op::Constants].map(Pass::always));
+    // One that changes in every frame, set again by the piece that reads it.
+    program[a2 + 2].push(Pass::always(Op::Constant(3, 1, true)));
+    program[b].extend([Op::Constant(3, 7, false), Op::Constants].map(Pass::always));
+    program[c + 1].push(Pass::always(Op::Constants));
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    assert_eq!(known.stays_whole(0, cuts(0, 5)), None);
+    constants::says(0);
+    for pieces in [5, 4, 3, 2] {
+        (0..60).for_each(|n| assert_eq!(frames.pieces(pieces, n), (true, 0), "frame {n} in {pieces}"));
+    }
+    // It is said where one was not as in the frame before, and of that one alone.
+    let line = constants::says(0);
+    assert!(line.contains("cut 3: 1 of 901 words, in 240 times 8fcdeb0+0xc 240") && line.matches("cut").count() == 1, "{line}");
+    assert_eq!(constants::says(0), "all");
+}
+
+/// Without that, a draw sends what another phase left on the thread.
+#[test]
+fn a_piece_not_given_them_draws_with_another_phases_constants() {
+    let _one = one_at_a_time();
+    forget(0);
+    let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+    // (Late, so that every other piece has begun.)
+    program[2].push(Pass::always(Op::Pause(30_000)));
+    program[2].extend((0..OWN_WORDS).map(|i| Pass::always(Op::Constant(i, 10 + i as u32, false))));
+    program[usize::from(steps::CUT_C)].extend([Op::Constant(1, 50, false), Op::Constants].map(Pass::always));
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    constants::forget(0);
+    assert!(!frames.pieces(5, 1).0, "nothing was there to give");
+    // Each piece passes on what it was given: from cut to cut in a frame each.
+    (2..6).for_each(|n| {
+        frames.pieces(5, n);
+    });
+    assert!(frames.pieces(5, 6).0, "it was left there since");
+}
+
+#[test]
+fn the_marks_are_no_values_of_the_titles() {
+    for (i, mark) in INHERITED {
+        let field = &STATE[i];
+        assert!(matches!(field.set, Set::Compared(_) | Set::Stored(_)), "{}", field.name);
+        assert!(field.len == 8 || mark < 1 << (field.len * 8), "{}", field.name);
+        assert_ne!(mark, 0x1FF, "the title's own for none applied");
+        assert_ne!(mark, 0xFF, "as above");
+    }
+    assert_eq!(INHERITED.map(|(i, _)| STATE[i].name), ["stencil value", "depth state", "blend state", "raster state"]);
 }
 
 #[test]
@@ -756,6 +1107,25 @@ fn another_view_of_the_same_memory_is_bound_anew() {
     for n in 0..200 {
         assert_eq!(frames.pieces(4, n), (true, 0), "frame {n}");
     }
+}
+
+#[test]
+fn the_line_says_how_often_a_name_is_what_it_was_the_frame_before() {
+    let _one = one_at_a_time();
+    let known = forget(0);
+    let (view, constants) = (some_names()[2], WORLD_NAME);
+    let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+    // Late in the first piece, so that the second waits; what the constants say changes with the frame.
+    let first_cut = usize::from(steps::CUT_A2);
+    program[first_cut - 1].extend([Op::Pause(2_000), Op::Bind(view, 3), Op::Upload(constants, 5)].map(Pass::always));
+    program[first_cut].push(Pass::always(Op::Draw(vec![view, constants])));
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    (0..5).for_each(|n| assert_eq!(frames.pieces(4, n), (true, 0)));
+    let line = known.says(0, 5.0);
+    // (The first of the five has nothing before it.)
+    assert!(line.contains("as the frame before 4 of 5"), "{line}");
+    assert!(!known.says(0, 1.0).contains("4 of 5"), "each line is about its own time");
 }
 
 #[test]
@@ -852,7 +1222,7 @@ fn a_name_nobody_was_seen_to_bind_is_waited_for_until_it_is_certain() {
     let mut frames = Frames::new(0, &program);
     known.bound[name].store(0, Relaxed);
     assert_eq!(frames.pieces(4, 1), (true, 0));
-    assert!(has(&known.nothing[2], name));
+    assert!(has(&known.nothing[steps::stretch_of(0, steps::CUT_B)], name));
 }
 
 const STEPS_IN_LIGHTING: usize = 64;
@@ -893,7 +1263,7 @@ fn a_piece_that_leaves_without_its_names_ends_the_split_for_a_while() {
         });
     });
     known.frame_ended(0, 2, "test");
-    assert_eq!(known.stays_whole(0, [2]), Some(Whole::Again));
+    assert_eq!(known.stays_whole(0, [3]), Some(Whole::Again));
     // Longer each time.
     assert_eq!((known.left.load(Relaxed), known.again.load(Relaxed)), (AGAIN, AGAIN * 2));
 }

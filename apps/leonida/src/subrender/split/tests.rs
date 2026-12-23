@@ -4,9 +4,9 @@ use super::*;
 
 #[test]
 fn the_switch_is_off_unless_asked() {
-    assert_eq!([pieces(None), pieces(Some("")), pieces(Some(" 0 ")), pieces(Some("off")), pieces(Some("lots")), pieces(Some("5"))], [0; 6]);
+    assert_eq!([pieces(None), pieces(Some("")), pieces(Some(" 0 ")), pieces(Some("off")), pieces(Some("lots")), pieces(Some("6"))], [0; 6]);
     assert_eq!([pieces(Some("1")), pieces(Some(" On ")), pieces(Some("2"))], [2; 3]);
-    assert_eq!([pieces(Some("3")), pieces(Some("4"))], [3, 4]);
+    assert_eq!([pieces(Some("3")), pieces(Some("4")), pieces(Some("5"))], [3, 4, 5]);
 }
 
 // The places in the title.
@@ -52,6 +52,7 @@ fn the_steps_of_a_phase_are_in_its_order_and_the_cuts_among_them() {
     }
     let at = |phase: u8, step: u8| steps::places(phase)[usize::from(step) - 1];
     for (phase, step, site, begins) in [
+        (0, steps::CUT_A1, SITE_LIGHT_4E70, SITE_LIGHT_4E70.rva),
         (0, steps::CUT_A2, SITE_LIGHT_5120, LIGHT_A2),
         (0, steps::CUT_B, SITE_LIGHT_49, LIGHT_B),
         (0, steps::CUT_C, SITE_LIGHT_63B4, LIGHT_C),
@@ -61,6 +62,8 @@ fn the_steps_of_a_phase_are_in_its_order_and_the_cuts_among_them() {
         // A piece is entered at or ahead of the place that ends the one before it, behind that one's last.
         assert!(begins <= site.rva && begins > at(phase, step - 1).rva, "{}", site.name);
     }
+    // A1 is entered behind that call, which the first piece makes.
+    assert_eq!(LIGHT_A1, SITE_LIGHT_4E70.rva + 5);
     for (phase, site) in [(0, SITE_LIGHT_3F), (1, SITE_P11_58)] {
         assert_eq!((at(phase, 1).rva, at(phase, 1).target), (site.rva, site.target));
     }
@@ -68,7 +71,7 @@ fn the_steps_of_a_phase_are_in_its_order_and_the_cuts_among_them() {
     let inside = steps::places(0).iter().filter(|place| place.rva < SITE_LIGHT_49B.rva).count() as u8;
     assert_eq!((at(0, inside).rva, at(0, inside + 1).rva), (0x15B_61ED, 0x15B_62DC));
     // Every step is in one piece, whatever the pieces.
-    for (phase, pieces) in [(0, 1), (0, 2), (0, 3), (0, 4), (1, 1), (1, 2)] {
+    for (phase, pieces) in [(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (1, 1), (1, 2)] {
         let (bounds, n) = steps::bounds(phase, pieces);
         assert_eq!(n, usize::from(pieces));
         assert_eq!((bounds[0], bounds[n]), (0, steps::steps_of(phase)));
@@ -77,7 +80,7 @@ fn the_steps_of_a_phase_are_in_its_order_and_the_cuts_among_them() {
             assert_ne!(steps::cut_of(phase, cut), 0);
         }
     }
-    assert_eq!([1, steps::CUT_A2, steps::CUT_B, 63].map(|step| steps::stretch_of(0, step)), [0, 1, 2, 3]);
+    assert_eq!([1, steps::CUT_A1, steps::CUT_A2, steps::CUT_B, 63].map(|step| steps::stretch_of(0, step)), [0, 1, 2, 3, 4]);
 }
 
 #[test]
@@ -164,12 +167,18 @@ fn every_place_is_the_builds() {
     for check in [&CALLED_CHECKS[..], &FREE_PHASE_CHECKS, &LIGHT_TARGET_CHECKS, &P11_TARGET_CHECKS].concat() {
         is(check.name, check.rva, check.expected);
     }
+    for (rva, entry) in [APPLY_STATE, MAKE_COMPOSITES] {
+        is("a function stood in for", rva, entry);
+    }
+    for (rva, upper, registers) in STENCIL_LOADS {
+        is("a load of the stencil value", rva, Code::of(&stencil_load(upper, registers)[0]));
+    }
     for (site, _) in [hooks(0), hooks(1)].concat() {
         is(site.name, site.rva, Code::of(&site.expected()));
     }
     is(LIGHT_49_TARGET_CHECK.name, LIGHT_49_TARGET_CHECK.rva, LIGHT_49_TARGET_CHECK.prefix);
     is("its load", LIGHT_49_TARGET_CHECK.rva + LIGHT_49_TARGET_CHECK.prefix.length(), Code::of(&TLS_RCX_LOAD));
-    assert_eq!(looked, 25 + 2 + 13 + 9 + (63 + 2) + 30 + 2);
+    assert_eq!(looked, 30 + 2 + 19 + 9 + 2 + 5 + (63 + 2) + 30 + 2);
 }
 
 /// The word the nested scene of the first piece clears, `0x9dd8f64`, is never
@@ -318,7 +327,7 @@ fn done(phase: u8) -> u64 {
 #[test]
 fn a_split_takes_the_exact_record_and_waits_until_the_frame_before_is_done() {
     let _one = nothing_in_flight();
-    for (phase, pieces, id) in [(0usize, 2u8, 1), (0, 4, 1), (1, 2, 0x0B)] {
+    for (phase, pieces, id) in [(0usize, 2u8, 1), (0, 4, 1), (0, 5, 1), (1, 2, 0x0B)] {
         let split = &SPLITS[phase];
         split.placed.store(pieces, SeqCst);
         let others = fake_others(IMAGE, 3);
@@ -510,10 +519,10 @@ fn a_piece_waits_for_steps_ahead_of_it_and_the_wait_is_no_work_of_its_own() {
         let waits = s.spawn(|| {
             let here = Here::of(0, 3, 4);
             steps::begin(here);
-            assert!(!steps::wait(&here, 0));
-            assert!(steps::wait(&here, 0b11));
+            assert!(!steps::wait(&here, 0, held::Why::Memory));
+            assert!(steps::wait(&here, 0b11, held::Why::Memory));
             // Its own steps are not waited for.
-            names::needs(&here, steps::between(here.from, here.to));
+            names::needs(&here, steps::between(here.from, here.to), held::Why::Memory);
             assert!(steps::worked_us() < 20_000);
             steps::waited_us()
         });
@@ -533,6 +542,43 @@ fn a_piece_waits_for_steps_ahead_of_it_and_the_wait_is_no_work_of_its_own() {
     steps::forget();
 }
 
+/// The loads that are changed give the same for each value the title has, which is a
+/// byte, and keep a mark whole: run as they are, and as they were.
+#[test]
+fn a_stencil_value_kept_by_a_pass_keeps_its_mark() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+    let mut context = vec![0u32; (names::STENCIL_VALUE_AT + 4) / 4];
+    // SAFETY: plain memory of our own, written before it is run and freed behind it.
+    let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) }.cast::<u8>();
+    assert!(!page.is_null());
+    // `mov rax, rcx`; the load, of `[rax + ..]` in all five; the register it loads to `eax`; `ret`.
+    let run = |load: &[u8], upper: bool, registers: u8, context: usize| {
+        assert_eq!(registers & 0xC7, 0x80, "of rax");
+        let to = registers >> 3 & 7;
+        let back = if upper { vec![0x44, 0x89, 0xC0 | to << 3] } else { vec![0x89, 0xC0 | to << 3] };
+        // (r13 is its caller's: kept around it.)
+        let code = [&[0x41, 0x55, 0x48, 0x89, 0xC8][..], load, &back, &[0x41, 0x5D, 0xC3]].concat();
+        // SAFETY: this code as described, at its start; the context is as long as it reads.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            std::mem::transmute::<*mut u8, extern "system" fn(usize) -> u32>(page)(context)
+        }
+    };
+    let mark = 0xFEFE_FEFE;
+    for (rva, upper, registers) in STENCIL_LOADS {
+        let [byte, whole] = stencil_load(upper, registers);
+        assert_eq!(byte.len(), whole.len());
+        for value in (0..=0xFF).chain([mark]) {
+            *context.last_mut().unwrap() = value;
+            let at = context.as_ptr() as usize;
+            assert_eq!(run(&whole, upper, registers, at), value, "title+{rva:#x}");
+            assert_eq!(run(&byte, upper, registers, at), value & 0xFF, "title+{rva:#x}, as it was");
+        }
+    }
+    // SAFETY: the page taken above.
+    unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
+}
+
 #[test]
 fn a_waiter_of_an_older_frame_goes() {
     let _one = nothing_in_flight();
@@ -541,7 +587,7 @@ fn a_waiter_of_an_older_frame_goes() {
         let waits = s.spawn(|| {
             let here = Here::of(0, 1, 2);
             steps::begin(here);
-            steps::wait(&here, 1)
+            steps::wait(&here, 1, held::Why::Memory)
         });
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!waits.is_finished());
@@ -555,22 +601,40 @@ fn each_piece_ends_at_its_cut_and_says_so() {
     let _one = nothing_in_flight();
     let base = BASE.swap(0x7000_0000, SeqCst);
     let epilog = 0x7000_0000 + LIGHT_EPILOG;
-    // (piece, pieces) -> where it goes at 5120, 49 and 63B4.
+    // At 4E70 the title's call is made there, and the title goes on behind it.
+    static ENDED: AtomicU32 = AtomicU32::new(0);
+    // (The thread's context, ahead of what is noted of the cut: else it does not count.)
+    extern "system" fn end_block(of: usize) {
+        let ahead = steps::here().is_none_or(|here| here.from >= steps::CUT_A1 || here.step < steps::CUT_A1);
+        ENDED.fetch_add(u32::from(of == context() && ahead), SeqCst);
+    }
+    LIGHT_4E70_TARGET.store(end_block as *const () as usize, SeqCst);
+    LIGHT_4E70_RESUME.store(0x7000_0000 + LIGHT_A1, SeqCst);
+    let on = 0x7000_0000 + LIGHT_A1;
+    // (piece, pieces) -> where it goes at 4E70, 5120, 49 and 63B4.
     for (piece, pieces, ends) in [
-        (0, 1, [0, 0, 0]),
-        (0, 2, [0, epilog, 0]),
-        (1, 2, [0, 0, 0]),
-        (0, 3, [0, epilog, 0]),
-        (1, 3, [0, 0, epilog]),
-        (2, 3, [0, 0, 0]),
-        (0, 4, [epilog, 0, 0]),
-        (1, 4, [0, epilog, 0]),
-        (2, 4, [0, 0, epilog]),
-        (3, 4, [0, 0, 0]),
+        (0, 1, [on, 0, 0, 0]),
+        (0, 2, [on, 0, epilog, 0]),
+        (1, 2, [on, 0, 0, 0]),
+        (0, 3, [on, 0, epilog, 0]),
+        (1, 3, [on, 0, 0, epilog]),
+        (2, 3, [on, 0, 0, 0]),
+        (0, 4, [on, epilog, 0, 0]),
+        (1, 4, [on, 0, epilog, 0]),
+        (2, 4, [on, 0, 0, epilog]),
+        (3, 4, [on, 0, 0, 0]),
+        (0, 5, [epilog, 0, 0, 0]),
+        (1, 5, [on, epilog, 0, 0]),
+        (2, 5, [on, 0, epilog, 0]),
+        (3, 5, [on, 0, 0, epilog]),
+        (4, 5, [on, 0, 0, 0]),
     ] {
         let here = as_piece(0, piece, pieces);
-        assert_eq!([on_light_at_5120(), on_light_at_49(), on_light_at_63b4()], ends, "piece {piece} of {pieces}");
-        if ends != [0; 3] {
+        let calls = ENDED.load(SeqCst);
+        let first = on_light_at_4e70();
+        assert_eq!(ENDED.load(SeqCst), calls + 1);
+        assert_eq!([first, on_light_at_5120(), on_light_at_49(), on_light_at_63b4()], ends, "piece {piece} of {pieces}");
+        if ends != [on, 0, 0, 0] {
             assert_eq!(done(0), steps::between(here.from, here.to), "piece {piece} of {pieces}");
             assert!(steps::here().is_none(), "the title's epilogue is no piece's");
         }
@@ -579,7 +643,29 @@ fn each_piece_ends_at_its_cut_and_says_so() {
     as_piece(1, 1, 2);
     assert_eq!(on_p11_at_6d(), 0, "phase 11's second piece goes on");
     steps::forget();
+    let calls = ENDED.load(SeqCst);
+    assert_eq!((on_light_at_4e70(), ENDED.load(SeqCst)), (0, calls), "who is not looked at calls it as the title does");
     BASE.store(base, SeqCst);
+}
+
+#[test]
+fn the_nested_scenes_piece_has_the_registers_the_title_works_out() {
+    // As `0x15b4dd8..0x15b4e4b` does, for what is asked in each case.
+    for bits in 0..16u8 {
+        let [dil, nested, second, leaves_out] = [0, 1, 2, 3].map(|n| bits >> n & 1);
+        let asked = Cell::new(0u8);
+        let ask = |n: u8, says: u8| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() | 1 << n);
+                says
+            }
+        };
+        let made = light_a1_registers(dil.into(), [ask(0, nested), ask(1, second), ask(2, leaves_out)]);
+        let bpl = if nested != 0 { second } else { 0 };
+        assert_eq!(made, Registers { rdi: dil.into(), rsi: (dil ^ 1).into(), rbp: bpl.into(), r14: leaves_out.into() });
+        assert_eq!(asked.get(), if nested != 0 { 0b111 } else { 0b101 }, "the second bit is asked for behind the first alone");
+    }
 }
 
 #[test]
@@ -604,7 +690,7 @@ fn a_piece_that_ends_by_any_path_lets_the_others_go() {
     assert_eq!(SPLITS[0].in_flight.load(SeqCst), 0);
     // Its names went with it: the phase is looked at again.
     names::PHASES[0].frame_ended(0, 3, "lighting");
-    assert!(matches!(names::PHASES[0].stays_whole(0, [2, 3]), Some(names::Whole::Again)));
+    assert!(matches!(names::PHASES[0].stays_whole(0, [3, 4]), Some(names::Whole::Again)));
 }
 
 // What the pieces share, in every order their steps can come in.
@@ -881,11 +967,15 @@ leonida_test_site_3f:
     push rdi
     push rbp
     push r12
-    sub rsp, 0x28
+    push r15
+    sub rsp, 0x30
     mov rbp, rsp
     mov rbx, r8
     mov rdi, r9
     mov r12, r9
+    mov [rsp + 0x20], r14
+    mov r14, r9
+    mov r15, rsi
     jmp leonida_light_at_3f
     .globl leonida_test_resume_3f
 leonida_test_resume_3f:
@@ -893,7 +983,13 @@ leonida_test_resume_3f:
     jne 2f
     cmp rdi, r12
     jne 2f
-    add rsp, 0x28
+    cmp r14, r12
+    jne 2f
+    cmp rsi, r15
+    jne 2f
+    mov r14, [rsp + 0x20]
+    add rsp, 0x30
+    pop r15
     pop r12
     pop rbp
     pop rdi
@@ -958,14 +1054,14 @@ fn each_piece_writes_its_own_viewport_and_the_whole_phase_the_titles() {
     // place of the stack; a whole viewport to copy.
     let mut site = |piece: Option<u8>| unsafe {
         if let Some(piece) = piece {
-            as_piece(0, piece, 4);
+            as_piece(0, piece, 5);
         }
         let set = leonida_test_site_vp(original, &raw mut kept);
         steps::forget();
         (set, kept)
     };
     assert_eq!(site(None), (original, original));
-    let copies: Vec<usize> = (0..4)
+    let copies: Vec<usize> = (0..5)
         .map(|piece| {
             let (set, kept) = site(Some(piece));
             assert_eq!(set, kept);
@@ -1030,7 +1126,7 @@ fn jumped_split_stub_makes_the_original_call_and_resumes_after_the_site() {
 }
 
 #[test]
-fn light_3f_stub_passthrough_preserves_stack_and_rdi() {
+fn light_3f_stub_passthrough_preserves_stack_and_registers() {
     let _one = nothing_in_flight();
     LIGHT_MARKER_TARGET.store(callee as *const () as usize, Ordering::Release);
     LIGHT_3F_RESUME.store(leonida_test_resume_3f as *const () as usize, Ordering::Release);

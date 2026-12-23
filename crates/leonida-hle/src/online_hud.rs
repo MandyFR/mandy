@@ -526,6 +526,16 @@ fn seen(camera: &HudCamera, head: [f32; 3], (w, h): (u32, u32), edge: f32) -> Se
     }
 }
 
+/// A name fades from when its player has said nothing for so long, and is gone after so long, in ms: they go from the
+/// session much later. Who loads still says that they stand.
+const SILENT_MS: (f32, f32) = (2_000.0, 3_500.0);
+
+/// How much is left of the name of a player who has said nothing for `silent_ms`.
+fn heard(silent_ms: u32) -> f32 {
+    let (from, to) = SILENT_MS;
+    1.0 - ((silent_ms as f32 - from) / (to - from)).clamp(0.0, 1.0)
+}
+
 /// How solid a name `metres` away is.
 fn solid(metres: f32) -> f32 {
     let far =
@@ -609,7 +619,7 @@ fn place(
             && !scene.covered
             && let Some(camera) = &view.camera
         {
-            place_tags(scene, view, camera, size, kept, &mut out);
+            place_tags(scene, view, camera, size, kept, now.saturating_duration_since(view.at), &mut out);
         }
         if let Some(big) = &scene.big {
             let x = (size.0 as i32 - big.width as i32) / 2;
@@ -646,26 +656,30 @@ fn place_tags(
     size: (u32, u32),
     // The place of the race and the player card: names go under it.
     kept: Option<Area>,
+    // How long ago the view was taken.
+    since: Duration,
     out: &mut Vec<Placed>,
 ) {
     let s = scale(size.1);
-    let mut there: Vec<(&Tag, Seen)> = scene
+    let mut there: Vec<(&Tag, Seen, f32)> = scene
         .tags
         .iter()
         .filter_map(|tag| {
-            let head = if tag.id == FINISH {
-                view.race.as_ref()?.finish
+            let (head, left) = if tag.id == FINISH {
+                (view.race.as_ref()?.finish, 1.0)
             } else {
-                view.players.iter().find(|p| p.id == tag.id)?.head?
+                let player = view.players.iter().find(|p| p.id == tag.id)?;
+                let silent = since.as_millis().min(60_000) as u32 + player.silent_ms;
+                (player.head?, heard(silent))
             };
-            Some((tag, seen(camera, head, size, size::EDGE * s)))
+            (left > 0.0).then(|| (tag, seen(camera, head, size, size::EDGE * s), left))
         })
-        .filter(|(_, seen)| seen.at.0.is_finite() && seen.at.1.is_finite())
+        .filter(|(_, seen, _)| seen.at.0.is_finite() && seen.at.1.is_finite())
         .collect();
     // The nearest keeps its place, the others make way.
     there.sort_by(|a, b| a.1.metres.total_cmp(&b.1.metres));
     let mut taken: Vec<Area> = Vec::with_capacity(there.len());
-    for (tag, seen) in &there {
+    for (tag, seen, left) in &there {
         let near = seen.in_view && seen.metres < size::MARK_FROM;
         let picture = if near { &tag.name } else { &tag.mark };
         let (w, h) = (picture.width as f32, picture.height as f32);
@@ -697,7 +711,7 @@ fn place_tags(
         out.push(Placed {
             picture: picture.clone(),
             at: (area.0, area.1),
-            opacity: match (near, seen.in_view) {
+            opacity: left * match (near, seen.in_view) {
                 // Where everybody is going: plain to see from afar.
                 _ if tag.id == FINISH => 1.0,
                 (true, _) => solid(seen.metres),
@@ -716,7 +730,7 @@ fn place_tags(
             out.push(Placed {
                 picture: arrow.clone(),
                 at,
-                opacity: 1.0,
+                opacity: *left,
             });
         }
     }

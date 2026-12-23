@@ -9,15 +9,21 @@ the player supplies. The same applies to other titles used for testing, and to a
 In any form (files, string literals, fixtures, snapshots, docs, issues, pull requests):
 
 * assets: models, textures, shaders, audio, video, text, archives;
-* the executable or any part of it: data sections, strings, tables, resources, code beyond the signatures below;
-* anything derived from those: converted assets, decompiled or disassembled code, shader dumps (DXBC, DXIL, GFX10
-  code, translations), compiled pipelines, extracted tables, saves, screenshots, and logs that quote any of them.
+* the executable or any part of it: data sections, strings, tables, resources, machine code beyond the signatures
+  below;
+* anything derived from those: converted assets, shader dumps (DXBC, DXIL, GFX10 machine code, and translations but
+  for the second exception below), compiled pipelines, extracted tables, saves, screenshots, and logs that quote any
+  of them.
 
 ## Allowed
 
 * our own code that understands formats;
+* taking the title's code apart to understand it, and quoting its disassembled or decompiled code, everywhere: in
+  comments, docs, issues and pull requests (project owner's decision, 2026-12-23);
+* a function written anew from that, by us or by another project whose licence allows it, that does the work of one of
+  the title's functions, also where it follows the same logic and gives exactly the same result (the same decision);
 * build identities: the hash of an executable, CodeView GUID and age;
-* per-build offsets of functions we hook, under names we choose;
+* hooking the title's own functions, and the per-build offsets of the functions we hook, under names we choose;
 * what locates or checks a function or data in the executable without a byte of it: a length and a hash
   (`leonida_core::title_code::Code`), and for code looked for in the image, where its fixed bytes are and their hash
   (`Shape`). A place added now is one of these. The byte-pattern signatures from before 2.2.0 stay until they are
@@ -28,12 +34,19 @@ In any form (files, string literals, fixtures, snapshots, docs, issues, pull req
   containers they name, never a shader or a compiled pipeline. The exporter refuses a record that holds anything else
   and a file that holds the start of a shader container anywhere ([pipeline-recipes.md](pipeline-recipes.md)).
 
-## The one exception
+## The two exceptions
 
 `crates/leonida-formats/src/bcpack-tables.bin` (about 78 KB): the constant tables of the BCPack format (entropy
 models, index rank tables, control codes, per-format dictionaries). A BCPack stream cannot be decoded without exactly
 these tables and they cannot be derived, so they ship by the project owner's decision (2026-11-23). They are part of
-the format, not our work, and the repository's licence does not cover them. Nothing else of this kind is accepted.
+the format, not our work, and the repository's licence does not cover them.
+
+`shaders/replace/`: the replacement shaders. Some of them began as the layer's translation of one of the title's
+programs, turned into HLSL, and some have little changed but their bindings; their headers and
+[the folder's README](../shaders/replace/README.md) ("From a translation") say so. They stay by the
+project owner's decision (2026-12-23).
+
+Nothing else of this kind is accepted.
 
 ## Where data lives
 

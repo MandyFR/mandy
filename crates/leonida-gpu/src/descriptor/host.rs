@@ -638,10 +638,7 @@ impl HostHeap {
             }
             pool
         });
-        let mode = std::env::var("LEONIDA_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = stripes::mode_of(std::env::var("LEONIDA_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -1487,9 +1484,9 @@ impl HostHeap {
         (cleared, left)
     }
 
-    /// Notes in `out` the slots that hold a resource lying in the heap at address
-    /// `heap` ([`super::holders`]).
-    pub(super) fn holders(&self, heap: usize, out: &mut super::Holders) {
+    /// Notes in `out` the slots that hold a resource lying in one of the heaps at
+    /// the addresses `of` ([`super::holders`]).
+    pub(super) fn holders(&self, of: &std::collections::HashSet<usize>, out: &mut super::Holders) {
         for (i, kept) in self.kept.iter().enumerate() {
             let resource = match kept.try_lock() {
                 Ok(kept) => kept.clone(),
@@ -1500,7 +1497,7 @@ impl HostHeap {
                 }
             };
             // (Asked of the host with the slot's lock let go.)
-            if resource.is_some_and(|r| crate::poolheap::held_heap(&r) == Some(heap)) {
+            if resource.is_some_and(|r| crate::poolheap::held_heap(&r).is_some_and(|heap| of.contains(&heap))) {
                 let key = self.made.get(i).map_or(0, |made| made.load(std::sync::atomic::Ordering::Acquire));
                 out.note(key, |i, generation| view_at(i, generation).is_none());
             }
@@ -1620,10 +1617,10 @@ impl HostHeap {
         // view of a texture object.
         match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::counts::add(crate::counts::Of::PlacedTextureSlots);
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::counts::add(crate::counts::Of::ObjectTextureSlots);
             }
             _ => {}
         }
@@ -5539,6 +5536,101 @@ mod tests {
         assert!(parse_copy_memo(Some("on")));
         assert!(parse_copy_memo(Some("TRUE")));
         assert!(parse_copy_memo(Some(" yes ")));
+    }
+
+    /// What the host's own calls that write a descriptor cost, each alone, on
+    /// 1, 4 and 8 threads at once with slots of their own: views made in a
+    /// heap the card does not see (one shared, one of each thread's) and in
+    /// one it sees, and views copied from the one to the other, one by one and
+    /// in runs.
+    /// `cargo test --release -p leonida-gpu --lib bench_what_a_descriptor_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench; requires D3D12; run alone"]
+    fn bench_what_a_descriptor_costs() {
+        const SLOTS: usize = 1 << 16;
+        const OF_ONE: usize = 8192;
+        const KIND: D3D12_DESCRIPTOR_HEAP_TYPE = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let host = host().expect("a D3D12 host");
+        let device = &host.device;
+        // SAFETY: a plain query of a live device.
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(KIND) } as usize;
+        let heap = |slots: usize, seen: bool| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: KIND,
+                NumDescriptors: slots as u32,
+                Flags: if seen { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE },
+                NodeMask: 0,
+            };
+            // SAFETY: a plain creation, and the start of the heap it made.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).expect("a heap");
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                (heap, start)
+            }
+        };
+        let (seen, unseen) = (heap(SLOTS, true), heap(SLOTS, false));
+        let own: Vec<_> = (0..8).map(|_| heap(OF_ONE, false)).collect();
+        let (buffer, _) = host.upload_buffer(crate::hostmem::Pool::Bind, 1 << 20).expect("a buffer");
+        let raw = |i: usize| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: (i as u64 % 1024) * 16,
+                    NumElements: 256,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let place = |start: usize, thread: usize, i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start + (thread * OF_ONE + i.wrapping_mul(37) % OF_ONE) * step,
+        };
+        // (Runs of slots in a row, as the title's tables are.)
+        let row = |start: usize, thread: usize, i: usize, run: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start + (thread * OF_ONE + i * run % (OF_ONE - run)) * step,
+        };
+        // SAFETY: (all of them) a live device and buffer, and slots of heaps
+        // made here that the calling thread alone writes.
+        let null = |at| unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_buffer_view_desc()), at) };
+        let view = |i, at| unsafe { device.CreateShaderResourceView(&buffer, Some(&raw(i)), at) };
+        let copy = |n, to, from| unsafe { device.CopyDescriptorsSimple(n, to, from, KIND) };
+        let locked = std::sync::atomic::AtomicU64::new(0);
+        let flush = || {
+            // (An instruction with a lock on a word of the thread's own: what the next lock taken is.)
+            let word = std::sync::atomic::AtomicU64::new(0);
+            std::hint::black_box(&word).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        type Call<'a> = (&'a str, usize, Box<dyn Fn(usize, usize) + Sync + 'a>);
+        let calls: Vec<Call> = vec![
+            ("a null view, heap the card does not see, one for all", 1, Box::new(|t, i| null(place(unseen.1, t, i)))),
+            ("a null view, heap of the thread's own", 1, Box::new(|t, i| null(place(own[t].1, 0, i)))),
+            ("a null view, heap the card sees", 1, Box::new(|t, i| null(place(seen.1, t, i)))),
+            ("a buffer's view, heap the card does not see, one for all", 1, Box::new(|t, i| view(i, place(unseen.1, t, i)))),
+            ("a buffer's view, heap of the thread's own", 1, Box::new(|t, i| view(i, place(own[t].1, 0, i)))),
+            ("a buffer's view, heap the card sees", 1, Box::new(|t, i| view(i, place(seen.1, t, i)))),
+            ("a buffer's view, heap the card sees, then a lock taken", 1, Box::new(|t, i| {
+                view(i, place(seen.1, t, i));
+                flush();
+            })),
+            ("one view copied to the heap the card sees", 1, Box::new(|t, i| copy(1, place(seen.1, t, i), place(own[t].1, 0, i)))),
+            ("one view copied, then a lock taken", 1, Box::new(|t, i| {
+                copy(1, place(seen.1, t, i), place(own[t].1, 0, i));
+                flush();
+            })),
+            ("4 views in a row copied, a view", 4, Box::new(|t, i| copy(4, row(seen.1, t, i, 4), row(own[t].1, 0, i, 4)))),
+            ("19 views in a row copied, a view", 19, Box::new(|t, i| copy(19, row(seen.1, t, i, 19), row(own[t].1, 0, i, 19)))),
+            ("64 views in a row copied, a view", 64, Box::new(|t, i| copy(64, row(seen.1, t, i, 64), row(own[t].1, 0, i, 64)))),
+            ("a lock taken alone", 1, Box::new(|_, _| flush())),
+            ("a count every thread adds to", 1, Box::new(|_, _| {
+                locked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+        ];
+        for (what, n, call) in &calls {
+            let ns = [1, 4, 8].map(|threads| crate::benchtool::best_ns(threads, 4096, 16, call) / *n as f64);
+            println!("{what}: {:.1} ns alone, {:.1} on 4 threads, {:.1} on 8", ns[0], ns[1], ns[2]);
+        }
     }
 
     /// What an ask of the table of title buffers costs, and one a list's memo

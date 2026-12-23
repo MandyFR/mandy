@@ -23,6 +23,8 @@ pub struct HudPlayer {
     pub head: Option<[f32; 3]>,
     pub health_pct: u8,
     pub dead: bool,
+    /// How long nothing has come from them, in ms.
+    pub silent_ms: u32,
 }
 
 /// A chat line. `number` grows by one a line, over the whole run.
@@ -109,6 +111,7 @@ fn hud_view_of(rt: &CoopRuntime, now_ms: u64) -> HudView {
         up: c.up,
         vfov_deg: c.vfov_deg,
     });
+    let now = crate::clock::now();
     let players = rt
         .peers
         .iter()
@@ -123,6 +126,7 @@ fn hud_view_of(rt: &CoopRuntime, now_ms: u64) -> HudView {
                     .then_some([at[0], at[1], at[2] + lift]),
                 health_pct: p.health_pct.min(100),
                 dead: p.has_valid_pose && ((p.action_flags & ACT_DEAD) != 0 || p.health_pct == 0),
+                silent_ms: now.saturating_duration_since(p.last_rx).as_millis().min(60_000) as u32,
             }
         })
         .collect();

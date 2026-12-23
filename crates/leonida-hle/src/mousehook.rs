@@ -53,6 +53,9 @@ const SCREEN_FADE: usize = 0x098c_1444;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+/// The pages that hide the world: the title asks for the first four at one place (one whose name is not known,
+/// `help_menu` and `progress` beside `pause_menu`), and for `map` beside them wherever it asks for those.
+const HUD_PAGES: [u32; 5] = [HUD_PAUSE_MENU, 0x7b28_cd27, 0xd18a_333e, 0x40f5_7733, 0x8646_b488];
 const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone"): the player's phone, held up
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
@@ -175,14 +178,14 @@ pub fn clear_motion() {
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+/// title asked for the camera lately, and no weapon / radio wheel, pause
+/// menu or map is open. Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active() && !is_title_menu_open()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -221,6 +224,17 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // The world goes on behind its menu ([`is_title_menu_open`]). The camera it asks for is not told of the mouse, and
+    // counts as not asked for: Frame Warp then holds the picture still under the mouse and the pad's stick.
+    if is_title_menu_open() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("controls: the world goes on behind the title's menu; the mouse and the keys are the menu's (said once)");
+        }
+        clear_motion();
+        leonida_gpu::framewarp::discard_mouse();
+        return;
+    }
     if !mouse::mouse_captured() {
         clear_motion();
         leonida_gpu::framewarp::discard_mouse();
@@ -291,9 +305,9 @@ pub fn camera_asked_lately() -> bool {
     BASE.load(Ordering::Relaxed) != 0 && last != 0 && now_us().saturating_sub(last) < LIVE_US
 }
 
-/// Whether the HUD component `hash` is shown, from the HUD manager's sorted
-/// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+/// The HUD component `hash`, from the HUD manager's sorted table (`count` entries at `entries`), when it keeps its state
+/// where the standard ones do.
+unsafe fn hud_comp(base: usize, entries: u64, count: usize, hash: u32) -> Option<u64> {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -305,30 +319,36 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
                 // SAFETY: each pointer is checked before it is read through.
-                unsafe {
+                return unsafe {
                     let comp = ((entry + 8) as *const u64).read_unaligned();
-                    if !ptr_ok(comp) {
-                        return false;
-                    }
-                    let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
-                    {
-                        return false;
-                    }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                    {
-                        return false;
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
-                }
+                    let vtbl = if ptr_ok(comp) { (comp as *const u64).read_unaligned() } else { 0 };
+                    let standard = ptr_ok(vtbl)
+                        && ((vtbl + 0x28) as *const u64).read_unaligned() == (base + HUD_STD_STATE_VFN) as u64;
+                    standard.then_some(comp)
+                };
             }
         }
     }
-    false
+    None
+}
+
+/// Whether the HUD component `hash` is shown.
+unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+    // SAFETY: the caller's table; the component was checked by `hud_comp`.
+    unsafe {
+        hud_comp(base, entries, count, hash).is_some_and(|comp| {
+            let vis = ((comp + 0x34) as *const u32).read_unaligned();
+            ((comp + 0x3a) as *const u8).read() == 2
+                && ((comp + 0x38) as *const u16).read_unaligned() == 0
+                && ((vis & 2) != 0 || (vis & 1) == 0)
+        })
+    }
+}
+
+/// Whether the page `hash` is open or on its way out, as the title asks it of its pages: its state is 2 or more.
+unsafe fn hud_page_up(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+    // SAFETY: as above.
+    unsafe { hud_comp(base, entries, count, hash).is_some_and(|comp| ((comp + 0x3a) as *const u8).read() >= 2) }
 }
 
 /// The HUD table, when it is there: `(entries, count)`.
@@ -375,6 +395,15 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title's pause menu or its map is on the screen. Not told by a
+/// pause: with a friend in the session neither stops the world
+/// (`leonida-coop`, `leonida_pause.rs`), so that none of the pause bytes is set
+/// and the camera goes on being asked for. Always false on a build the HUD
+/// table is not known for.
+pub fn is_title_menu_open() -> bool {
+    known_hud_comp_visible(HUD_PAUSE_MENU) || crate::mapmouse::is_map_active()
+}
+
 /// Whether the title is paused or shows its own menu over the world (the map
 /// among them): no name of a player belongs over that. Always false on a
 /// build these are not known for.
@@ -388,8 +417,9 @@ pub fn is_world_covered() -> bool {
         [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE]
             .into_iter()
             .any(|at| *((base + at) as *const u8) != 0)
+            // (The map and the menu do not pause the title in a session: `leonida_pause.rs`.)
             || hud_table(base)
-                .is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU))
+                .is_some_and(|(entries, count)| HUD_PAGES.iter().any(|page| hud_page_up(base, entries, count, *page)))
     }
 }
 
@@ -505,7 +535,8 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        HUD_PAUSE_MENU, HUD_SHOP_MENU, HUD_STD_STATE_VFN, hud_comp_visible, parse_direct_camera,
+        HUD_PAGES, HUD_PAUSE_MENU, HUD_SHOP_MENU, HUD_STD_STATE_VFN, hud_comp_visible, hud_page_up,
+        parse_direct_camera,
     };
 
     #[test]
@@ -543,6 +574,23 @@ mod tests {
     }
 
     #[test]
+    fn a_page_is_up_from_when_it_is_open_until_it_is_gone() {
+        let base = super::PREFERRED;
+        let mut vtbl = [0u64; 6];
+        vtbl[5] = (base + HUD_STD_STATE_VFN) as u64;
+        for page in HUD_PAGES {
+            let up = [0u64, 1, 2, 3].map(|state| {
+                let mut comp = [0u64; 8];
+                (comp[0], comp[7]) = (vtbl.as_ptr() as u64, state << 16);
+                let table = [u64::from(page), comp.as_ptr() as u64];
+                // SAFETY: a table of one entry, whose component and vtable live here.
+                unsafe { hud_page_up(base, table.as_ptr() as u64, 1, page) }
+            });
+            assert_eq!(up, [false, false, true, true]);
+        }
+    }
+
+    #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
         assert!(parse_direct_camera(None));
         assert!(parse_direct_camera(Some("")));
@@ -555,5 +603,75 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+}
+
+/// The memory of a title whose pause menu is on the screen while its world goes on: every pause byte is 0, and only the
+/// interface says that there is a menu.
+#[cfg(test)]
+pub(crate) mod a_menu_without_a_stop {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+    /// `f` with that title, whose menu is `shown`. One at a time, and none beside the mouse's own tests.
+    pub(crate) fn with<R>(shown: bool, f: impl FnOnce(usize) -> R) -> R {
+        let _one = mouse::tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, bits) = title();
+        // SAFETY: the menu's component, made for the run in [`title`]; its bits and its state, 2 for a page that is open,
+        // are read by the known title's readers alone.
+        unsafe {
+            (bits as *mut u64).write_volatile(if shown { 2 << 32 } else { 1 << 32 });
+            ((bits + 8) as *mut u64).write_volatile(if shown { 2 << 16 } else { 0 });
+        }
+        KNOWN.store(base, Ordering::Release);
+        BASE.store(base, Ordering::Release);
+        let done = f(base);
+        BASE.store(0, Ordering::Release);
+        KNOWN.store(0, Ordering::Release);
+        LAST_LOOK_US.store(0, Ordering::Relaxed);
+        done
+    }
+
+    /// Its base, and where its menu's visible bits are (`hud_comp_visible`, +0x30).
+    fn title() -> (usize, usize) {
+        static TITLE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        *TITLE.get_or_init(|| {
+            const SIZE: usize = 0x0ac0_0000;
+            // SAFETY: addresses reserved, of which the pages the globals lie on are given memory, zeroed; what is written
+            // lies in them, and what they point to is never freed.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert_ne!(base, 0);
+                for at in [
+                    UI_FRONTEND_ACTIVE, USER_PAUSE, SYS_PAUSE, LOCAL_PLAYER, UI_HUD_MGR, TIME_SCALE, CUTSCENE, CUTSCENE_CAMERA,
+                    SCREEN_FADE,
+                ] {
+                    assert!(!VirtualAlloc((base + at) as *const _, 8, MEM_COMMIT, PAGE_READWRITE).is_null());
+                }
+                let vtable = Box::leak(Box::new([0u64; 6]));
+                vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+                let menu = Box::leak(Box::new([0u64; 8]));
+                (menu[0], menu[7]) = (vtable.as_ptr() as u64, 2 << 16);
+                let table = Box::leak(Box::new([u64::from(HUD_PAUSE_MENU), menu.as_ptr() as u64]));
+                let manager = Box::leak(Box::new([0u64; 8]));
+                (manager[4], manager[5]) = (table.as_ptr() as u64, 1);
+                ((base + UI_HUD_MGR) as *mut u64).write_unaligned(manager.as_ptr() as u64);
+                ((base + LOCAL_PLAYER) as *mut u64).write_unaligned(table.as_ptr() as u64);
+                ((base + TIME_SCALE) as *mut f32).write(1.0);
+                ((base + SCREEN_FADE) as *mut u32).write(4);
+                (base, menu.as_mut_ptr() as usize + 0x30)
+            }
+        })
+    }
+
+    #[test]
+    fn the_mouse_is_the_menus_and_not_the_cameras() {
+        for menu in [false, true] {
+            with(menu, |_| {
+                // The world goes on: its camera asked for the mouse just now.
+                LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+                assert_eq!((is_title_menu_open(), is_world_covered(), camera_live()), (menu, menu, !menu));
+            });
+        }
     }
 }

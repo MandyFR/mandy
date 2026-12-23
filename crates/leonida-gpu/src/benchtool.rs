@@ -40,6 +40,21 @@ pub(crate) fn best_ns(
     best.as_nanos() as f64 / each as f64
 }
 
+/// `len` bytes of memory of the test's own, never freed, where the title's
+/// lies: below 1 TiB. A view of memory above cannot be named whole in its
+/// record (`crate::descriptor`, `PLACED_ADDRESS_BITS`) and is an entry of the
+/// table of all views, under its one lock: some 20 times the time on eight
+/// threads, which no view of the title's takes.
+pub(crate) fn title_memory(len: usize) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let at = (1usize..250).map(|n| n << 32).find_map(|hint| {
+        // SAFETY: new memory at an address nothing has, or none.
+        let at = unsafe { VirtualAlloc(hint as *const _, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        (!at.is_null()).then_some(at as u64)
+    });
+    at.filter(|&at| at + len as u64 <= 1 << 40).expect("memory below 1 TiB")
+}
+
 /// Prints `before` and `after` side by side for 1, 4 and 8 threads.
 pub(crate) fn compare(
     what: &str,

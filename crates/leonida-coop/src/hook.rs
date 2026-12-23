@@ -4740,7 +4740,7 @@ fn uninstall_skin_mtx_hook() {
 #[inline]
 fn key_down(vk: i32) -> bool {
     // SAFETY: plain Win32 async key state query.
-    unsafe { GetAsyncKeyState(vk) < 0 }
+    !BRIDGE.window_behind.load(Ordering::Relaxed) && unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
 // Verified `gameinput.rs` `BRIDGE.pad_buttons` masks:
@@ -4790,20 +4790,48 @@ fn pad_rt() -> bool {
         || BRIDGE.pad_rt_u8.load(Ordering::Relaxed) >= 48
 }
 
+/// Leonida: a menu or a line being typed has the keys, the mouse and the pad (`leonida-hle`, `online::step`): a click
+/// there was a punch at the others', and an F typed, or Y in the pause menu, got in and out of a friend's vehicle.
+#[inline]
+fn input_is_a_menus() -> bool {
+    BRIDGE.menu_open.load(Ordering::Relaxed)
+}
+
 #[inline]
 fn input_fire_held() -> bool {
-    key_down(0x01) || pad_rt()
+    !input_is_a_menus() && (key_down(0x01) || pad_rt())
 }
 
 #[inline]
 fn input_aim_held() -> bool {
-    key_down(0x02) || pad_lt()
+    !input_is_a_menus() && (key_down(0x02) || pad_lt())
 }
 
 /// Natural Enter/Exit Vehicle input (`F` on keyboard or `Y` / `Triangle` on controller) for `#1120` 1:1 Co-Op boarding.
 #[inline]
 fn input_enter_vehicle_held() -> bool {
-    key_down(0x46) || pad_btn(PAD_Y)
+    !input_is_a_menus() && (key_down(0x46) || pad_btn(PAD_Y))
+}
+
+#[cfg(test)]
+mod input_of_a_menu_tests {
+    use super::*;
+
+    #[test]
+    fn what_a_menu_is_given_is_nothing_of_the_characters() {
+        let _one = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hold = |held: u32| {
+            BRIDGE.pad_buttons.store(if held != 0 { PAD_Y } else { 0 }, Ordering::Relaxed);
+            BRIDGE.pad_lt_u8.store(held, Ordering::Relaxed);
+            BRIDGE.pad_rt_u8.store(held, Ordering::Relaxed);
+        };
+        hold(255);
+        assert!(input_fire_held() && input_aim_held() && input_enter_vehicle_held());
+        BRIDGE.menu_open.store(true, Ordering::Relaxed);
+        assert!(!input_fire_held() && !input_aim_held() && !input_enter_vehicle_held());
+        BRIDGE.menu_open.store(false, Ordering::Relaxed);
+        hold(0);
+    }
 }
 
 /// Pure Fair-Play loop mask filter (`v3.4.0`): while connected to an active Fair-Play Co-Op lobby,
@@ -43409,6 +43437,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     veh_ptr,
                     proxy_full_model(spawn_dist) != Some(false),
                 );
+                if peer.has_veh_rgb {
+                    made_unpainted(base, rvas, veh_ptr); // Leonida.
+                }
                 let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, veh_ptr, false);
                 peer.spawned_veh_ptr = veh_ptr;
                 peer.spawned_veh_model = eff_model;
@@ -46402,6 +46433,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // Live primary paint RGB sync (Tier-1/cache-only, keyed by `(peer_id, v_ptr)`):
                 // ONLY cache once HD composite LOD0 loaded AND a paint swatch was actually applied (`#1031`)!
+                if peer.has_veh_rgb {
+                    paint_fresh(base, rvas, v_ptr, peer.veh_rgb); // Leonida.
+                }
                 if peer.has_veh_rgb
                     && tick % 10 == 0
                     && let Ok(mut applied) = COOP_PEER_APPLIED_RGB.try_lock()
@@ -46451,7 +46485,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         // `#1120`: Keep nearby friend proxy cars unlocked so normal `F` / `Y` passenger entry never hits a lock!
                         ensure_warped_vehicle_ready(base, rvas, v_ptr);
                     }
-                    if let Some(hold) = proxy_full_model(peer_dist) {
+                    // (Leonida: not one that waits for its paint.)
+                    if let Some(hold) = proxy_full_model(peer_dist).filter(|_| !is_unpainted(v_ptr)) {
                         ensure_coop_vehicle_visible_and_lod0(base, rvas, v_ptr, hold);
                     }
                 }
@@ -57636,6 +57671,7 @@ include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_lamps.rs");
+include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 #[cfg(test)]

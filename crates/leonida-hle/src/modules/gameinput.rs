@@ -1334,7 +1334,7 @@ impl State {
             }
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        leonida_menu::flight::set_axes(axes);
+        leonida_menu::flight::set_axes(axes, crate::mousehook::is_title_menu_open());
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }

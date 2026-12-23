@@ -690,6 +690,15 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Whether the title's pipeline at `at` tests or writes stencil, by the
+/// description the title made it of. False for a compute pipeline.
+///
+/// # Safety
+/// `at` is a pipeline the layer gave the title, alive.
+pub unsafe fn uses_stencil(at: usize) -> bool {
+    pipeline(at as This).host.graphics.as_ref().is_some_and(|g| g.depth.StencilEnable.as_bool())
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {

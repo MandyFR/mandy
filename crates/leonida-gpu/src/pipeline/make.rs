@@ -2196,9 +2196,35 @@ fn tell_episode() {
     );
 }
 
+/// When a title thread began to read what earlier runs left ([`reading`]); 0: none does.
+static READING: AtomicU64 = AtomicU64::new(0);
+/// The longest such a reading is fed.
+const READING_MOST_MS: u64 = 120_000;
+
+/// Runs `f`, in which a title thread reads files of ours before the title's first frame (the pipelines' book,
+/// some 250 MB): the title's watchdog is fed meanwhile. On a PC whose disk was busy with other programs that took
+/// 0.5, 1.5 and 7 s, and once the watchdog ended the title 30 s into it.
+pub(super) fn reading<R>(f: impl FnOnce() -> R) -> R {
+    let began = crate::host::now_ms().max(1);
+    READING.store(began, Ordering::Relaxed);
+    let read = f();
+    READING.store(0, Ordering::Relaxed);
+    let ms = crate::host::now_ms().saturating_sub(began);
+    if ms >= 5_000 {
+        tracing::warn!(ms, "start: the pipelines' book took long to read; the disk is busy or slow");
+    }
+    read
+}
+
+/// Whether a reading that began at `began` (0: none) is fed at `now`, in ms.
+fn reading_holds(began: u64, now: u64) -> bool {
+    began != 0 && now.saturating_sub(began) < READING_MOST_MS
+}
+
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, while the card's driver holds a call of ours
+/// waits for one, while one reads what earlier runs left ([`reading`]), while
+/// the card's driver holds a call of ours
 /// ([`crate::stall::feed`]), or all the time ([`feeds_always`]) (its heartbeat
 /// changes, as when the title advances: the watchdog ends the title after 30
 /// seconds without a change), and ends the wait episodes ([`end_episode`]).
@@ -2219,7 +2245,8 @@ fn feeder() {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 // (Asked at every look: it counts the time without a frame.)
-                let held = crate::stall::feed::wanted();
+                let held = crate::stall::feed::wanted()
+                    || reading_holds(READING.load(Ordering::Relaxed), crate::host::now_ms());
                 // (Not for the in-play backlog alone, [`BACKLOG`].)
                 let making = WAITING.load(Ordering::Relaxed).saturating_sub(BACKLOG.load(Ordering::Relaxed)) != 0
                     || IN_WAIT.load(Ordering::Relaxed) != 0
@@ -4135,6 +4162,16 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long reading at the start is fed, for two minutes at most, and none is once it is over.
+    #[test]
+    fn a_title_thread_that_reads_what_earlier_runs_left_is_fed() {
+        assert!(!reading_holds(0, 500));
+        assert!(reading_holds(1, 1) && reading_holds(1_000, 31_000) && reading_holds(1_000, 120_999));
+        assert!(!reading_holds(1_000, 121_000), "a hang still ends the run");
+        assert!(reading(|| reading_holds(READING.load(Ordering::Relaxed), crate::host::now_ms())));
+        assert_eq!(READING.load(Ordering::Relaxed), 0);
+    }
 
     /// The glass prepass is left out on an AMD card unless it is one known to compile it;
     /// the switch wins on any AMD card; another card always keeps it.

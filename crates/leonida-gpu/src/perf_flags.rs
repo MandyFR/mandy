@@ -985,6 +985,37 @@ pub(crate) fn resize_keep_pool() -> bool {
     env_default_on(&ON, "LEONIDA_RESIZE_KEEP_POOL", "at a change of the render size, the alias pool keeps its memory where it is enough")
 }
 
+/// What the heaps the pool keeps so are filled with before its next layout's
+/// textures are made ([`zero_pool`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ZeroPool {
+    /// Nothing: what the past layout left.
+    Off,
+    On,
+    /// A loud colour, to see what is read before it is written.
+    Look,
+}
+
+/// `LEONIDA_RESIZE_ZERO_POOL` (`crate::roomfirst`, its `zeros`; on by default):
+/// an off word, or `look`.
+pub(crate) fn zero_pool() -> ZeroPool {
+    static HOW: OnceLock<ZeroPool> = OnceLock::new();
+    *HOW.get_or_init(|| {
+        const VAR: &str = "LEONIDA_RESIZE_ZERO_POOL";
+        let how = zero_pool_of(std::env::var_os(VAR).as_deref());
+        tracing::info!(?how, "perf: at a change of the render size, zeros in the memory the alias pool keeps ({VAR})");
+        how
+    })
+}
+
+fn zero_pool_of(value: Option<&std::ffi::OsStr>) -> ZeroPool {
+    match value.and_then(|v| v.to_str()) {
+        Some(v) if v.trim().eq_ignore_ascii_case("look") => ZeroPool::Look,
+        _ if default_on_value(value).0 => ZeroPool::On,
+        _ => ZeroPool::Off,
+    }
+}
+
 /// Whether the title is asked to make its surfaces once more where some stayed
 /// in the PC's memory after a change (`LEONIDA_RESIZE_AGAIN`,
 /// `crate::roomfirst`; on by default).
@@ -1357,6 +1388,41 @@ pub(crate) fn stand_prefetch() -> bool {
     env_default_on(&ON, "LEONIDA_STAND_PREFETCH", "the staged views of a table's next entries are fetched ahead")
 }
 
+/// Whether the log's counts of what every recording thread does at each draw
+/// are added to the totals 256 at a time (`crate::counts`; on by default, `0`
+/// turns it off).
+#[inline]
+pub(crate) fn counts_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_COUNTS_TOGETHER", "the recording threads' counts go to the totals 256 at a time")
+}
+
+/// Whether a root slot keeps the last list of each table layout bound there,
+/// for the next table of that layout to be built from (`crate::draw`
+/// `SlotTable::turn_to`; on by default, `0` turns it off).
+#[inline]
+pub(crate) fn tables_by_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TABLES_BY_LAYOUT", "a table's list is built from the last one of its layout at the root slot")
+}
+
+/// Whether the tables of a layout none of which was found again lately are
+/// built without a look (`crate::draw::transient` `worth`; on by default, `0`
+/// turns it off).
+#[inline]
+pub(crate) fn transient_learn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TRANSIENT_LEARN", "transient tables of layouts never found again are built without a look")
+}
+
+/// Whether a staged view's last use is written once in four frames, not in
+/// each (`crate::descriptor::stage` `touch`; on by default, `0` turns it off).
+#[inline]
+pub(crate) fn stage_touch_seldom() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STAGE_TOUCH_SELDOM", "a staged view's last use is written once in four frames")
+}
+
 /// Whether eight view slots in a row share a sequence counter
 /// (`crate::descriptor` `COARSE_SHIFT`; with `LEONIDA_DESCRIPTOR_READ_PARK`; on
 /// by default, `0` turns it off).
@@ -1603,12 +1669,21 @@ mod tests {
         assert_eq!(source(true), "set");
     }
 
+    #[test]
+    fn the_memory_a_pool_keeps_is_given_zeros_unless_turned_off() {
+        use super::{ZeroPool, zero_pool_of};
+        let of = |v: &str| zero_pool_of(Some(OsStr::new(v)));
+        assert_eq!((zero_pool_of(None), of(""), of("1")), (ZeroPool::On, ZeroPool::On, ZeroPool::On));
+        assert_eq!((of("0"), of(" off ")), (ZeroPool::Off, ZeroPool::Off));
+        assert_eq!((of("look"), of(" Look\r\n")), (ZeroPool::Look, ZeroPool::Look));
+    }
+
     /// The switches measured useful are on when their variable is not set,
     /// and off with `0` (read from the environment, so only when the test
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 63] = [
+        let flags: [(&str, fn() -> bool); 67] = [
             ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
@@ -1663,6 +1738,10 @@ mod tests {
             ("LEONIDA_STAGED_MEMO", super::staged_memo),
             ("LEONIDA_TABLES_KEPT_STREAMING", super::tables_kept_streaming),
             ("LEONIDA_STAND_PREFETCH", super::stand_prefetch),
+            ("LEONIDA_STAGE_TOUCH_SELDOM", super::stage_touch_seldom),
+            ("LEONIDA_TRANSIENT_LEARN", super::transient_learn),
+            ("LEONIDA_TABLES_BY_LAYOUT", super::tables_by_layout),
+            ("LEONIDA_COUNTS_TOGETHER", super::counts_together),
             ("LEONIDA_DESCRIPTOR_COARSE_STRIPES", super::coarse_stripes),
             ("LEONIDA_PIECES_READ_IN_PLACE", super::pieces_read_in_place),
             ("LEONIDA_TABLE_RAW_CACHE", super::table_raw_cache),

@@ -141,6 +141,7 @@ pub fn leonida_tick() {
     if has_coop || shares {
         step_share(base, &rvas, tick);
     }
+    step_fresh(base, &rvas);
     if has_coop {
         step_together(base, &rvas, tick);
     }

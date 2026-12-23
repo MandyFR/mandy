@@ -303,8 +303,20 @@ pub fn card_wait() -> Option<u64> {
 }
 
 fn card_wait_in(slots: &[Slot], now: u64) -> Option<u64> {
-    let waits = slots.iter().filter(|s| s.what.load(Relaxed) == Doing::CardWait as u32);
-    waits.map(|s| now.saturating_sub(s.since.load(Relaxed)) / 1000).max().filter(|&s| s >= 5)
+    longest_in(slots, now, &[Doing::CardWait])
+}
+
+/// Whether the card, or its driver in a call of ours, has held a thread for five seconds: what the player is told of
+/// ([`frozen`]). The driver too, as the title's watchdog is fed for that ([`feed`]): the picture stood for two minutes
+/// and a half where the title had ended after 30 s, with nothing said.
+fn card_holds(slots: &[Slot], now: u64) -> bool {
+    longest_in(slots, now, &[Doing::CardWait, Doing::DriverCall]).is_some()
+}
+
+/// The seconds the longest of `what` under way has stood at `now`, from 5 s on.
+fn longest_in(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
+    let stand = slots.iter().filter(|s| what.iter().any(|&w| s.what.load(Relaxed) == w as u32));
+    stand.map(|s| now.saturating_sub(s.since.load(Relaxed)) / 1000).max().filter(|&s| s >= 5)
 }
 
 /// Whether the device is asked now if it is still there, `s` seconds into a frame that does not end, a report of which
@@ -351,6 +363,13 @@ mod tests {
         // The clock a note takes is a tenth of a second behind, never ahead by more.
         note(1, Doing::CardWait, 90_200);
         assert_eq!(card_wait_in(&slots, 90_100), None);
+        // The player is told of a call that stands in the driver too; the report's line is of the card alone.
+        assert!(!card_holds(&slots, 90_100));
+        note(2, Doing::DriverCall, 85_100);
+        assert!(card_holds(&slots, 90_100) && !card_holds(&slots, 90_099));
+        assert_eq!(card_wait_in(&slots, 90_100), None);
+        note(2, Doing::PipelineMake, 1_000);
+        assert!(!card_holds(&slots, 90_100), "a long pipeline is no card that stands");
     }
 
     /// In a process of its own, a device of the card taken away: the stall thread's look and a thread whose copy is
@@ -444,7 +463,7 @@ pub(crate) fn start() {
                 }
                 let now = crate::frame::current();
                 let ms = since.elapsed().as_millis() as u64;
-                frozen.look(now == frame && card_wait().is_some());
+                frozen.look(now == frame && card_holds(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms()));
                 if now != frame {
                     if let Some(line) = freeze.ended(frame, ms) {
                         tracing::warn!("{line}");
