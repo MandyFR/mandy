@@ -171,6 +171,14 @@ fn keep_street_thing(base: u64, rvas: &RvaTable, entity: u64, burns: bool, playe
     }
 }
 
+/// The player took it: flames and explosions harm it again, as they do any vehicle of theirs.
+fn no_longer_kept_from_harm(base: u64, rvas: &RvaTable, entity: u64) {
+    KEPT_FROM_HARM.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k.0 != entity);
+    if proofs_of(base, rvas, entity_number(rvas, entity)).is_some() {
+        set_proofs_of(base, rvas, entity, STREET_PROOFS, false);
+    }
+}
+
 /// The engine of one of the host's cars here: what this player did to it is announced, and the rest undone.
 fn street_car_harm(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, player: [f32; 3], tick: u64, now_ms: u64) {
     // (What is left of a wreck burns out by itself.)
@@ -341,6 +349,20 @@ mod leonida_deeds_tests {
 
     fn at(ahead: f32) -> [f32; 3] {
         [HERE[0] + ahead, HERE[1], HERE[2]]
+    }
+
+    /// One of the host's cars is spared while the traffic has it, and no more once this player drives it.
+    #[test]
+    fn a_car_taken_from_the_traffic_blows_up_again() {
+        const ROUNDS: u32 = 1;
+        let t = title();
+        let car = t.make(Kind::Vehicle, HERE);
+        fake_title::set_proofs(car, ROUNDS);
+        keep_street_thing(BASE, &t.table, car, false, at(5.0));
+        assert_eq!(fake_title::proofs(car), ROUNDS | STREET_PROOFS);
+        no_longer_kept_from_harm(BASE, &t.table, car);
+        assert_eq!(fake_title::proofs(car), ROUNDS, "and nothing else of it is touched");
+        assert!(KEPT_FROM_HARM.lock().unwrap().iter().all(|k| k.0 != car));
     }
 
     static WENT_UP: Mutex<Vec<u64>> = Mutex::new(Vec::new());
