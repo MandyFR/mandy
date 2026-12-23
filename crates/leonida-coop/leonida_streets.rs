@@ -89,6 +89,10 @@ fn put_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) {
         return;
     }
     for one in all {
+        // (The title has something unseen by a script's handle: with none left, it stays as it is.)
+        if get_entity_script_handle(base, rvas, one).is_none() {
+            continue;
+        }
         let known = (one, entity_number(rvas, one));
         let mut hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
         let going = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, one)

@@ -11,14 +11,16 @@
 // And wherever a vehicle of somebody else's is about to be made here, the guest's own that stands there is out of the way
 // first ([`empty_the_place`]).
 
-/// Around the player, in metres. (The title deals with 750 places at once; a mile of the city has more.)
-const NOTHING_PARKED_M: f32 = 250.0;
+/// How far around the player their own streets are empty while the host's are there: as far as the host's things are sent
+/// to them, and a little further, so that there is nothing empty in between.
+const OWN_STREETS_M: f32 = crate::coop::WORLD_SYNC_RADIUS_M + 20.0;
+/// The same for what is parked. (The title deals with 750 places at once; a mile of the city has more.)
+const NOTHING_PARKED_M: f32 = OWN_STREETS_M + PARKED_FOLLOWS_M;
 /// The point is the player's again once they are this far from it.
-const PARKED_FOLLOWS_M: f32 = 80.0;
+const PARKED_FOLLOWS_M: f32 = 40.0;
 /// Orders left to the title's own.
 const ORDERS_LEFT: u32 = 8;
-/// How far the guest's own cars and people are taken away, and how many of each at one look.
-const OWN_STREETS_M: f32 = 250.0;
+/// How many of the guest's own cars and people are taken away at one look.
 const OWN_CARS_AT_ONCE: usize = 10;
 const OWN_PEOPLE_AT_ONCE: usize = 12;
 
@@ -259,7 +261,7 @@ mod leonida_parked_tests {
         let look = |place: [f32; 3], tick| take_own_streets_away(BASE, &t.table, tick, me, 0, 0, place, &[me], 0);
         look(HERE, 0);
         assert_eq!(orders_given(), [(HERE, NOTHING_PARKED_M)]);
-        look(at(50.0), 8);
+        look(at(30.0), 8);
         assert_eq!(orders_given(), [(HERE, NOTHING_PARKED_M)], "once, not at every look");
         look(at(120.0), 16);
         assert_eq!(orders_given(), [(at(120.0), NOTHING_PARKED_M)], "it follows, and there is never a second one");

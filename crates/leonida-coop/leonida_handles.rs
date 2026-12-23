@@ -52,6 +52,19 @@ fn script_handle_of(base: u64, rvas: &RvaTable, entity: u64) -> Option<trainer::
     handle.is_valid().then_some(handle)
 }
 
+/// The handle an entity has already, to read something by: none is made for that.
+fn script_handle_there(base: u64, rvas: &RvaTable, entity: u64) -> Option<trainer::ScriptHandle> {
+    if entity < 0x10000 || rvas.fn_get_script_handle_for_entity == 0 {
+        return None;
+    }
+    // SAFETY: as in `script_handle_of`.
+    let get: extern "system" fn(u64, *mut trainer::ScriptHandle, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_get_script_handle_for_entity) as usize) };
+    let mut handle = trainer::ScriptHandle::default();
+    get(entity, &mut handle, 0);
+    handle.is_valid().then_some(handle)
+}
+
 #[cfg(not(test))]
 fn speed_at(base: u64, rvas: &RvaTable) -> Option<SpeedAt> {
     static FOUND: OnceLock<Option<SpeedAt>> = OnceLock::new();
@@ -119,15 +132,15 @@ mod leonida_handles_tests {
         let cars: Vec<u64> = (0..699).map(|i| t.make(Kind::Vehicle, [i as f32, 130.0, 20.0])).collect();
         cars.iter().for_each(|car| fake_title::set_speed_of(*car, [3.0, 4.0, 0.0]));
         assert!(cars.iter().all(|car| read_entity_velocity_direct(BASE, &t.table, *car) == Some([3.0, 4.0, 0.0])));
+        for car in &cars {
+            let _ = read_veh_damage_snapshot(BASE, &t.table, *car, true);
+        }
         assert_eq!(handles_taken(BASE, &t.table), Some((0, 400)));
         // One needs a handle for each: they are made for as long as there is plenty of room.
         let with = cars.iter().filter(|car| get_entity_script_handle(BASE, &t.table, **car).is_some()).count();
         assert_eq!((with, handles_taken(BASE, &t.table)), (300, Some((300, 400))));
         assert!(get_entity_script_handle(BASE, &t.table, cars[5]).is_some(), "one that is there is taken");
         // What becomes of them all is looked at, and nobody is asked for one more.
-        for car in &cars {
-            let _ = read_veh_damage_snapshot(BASE, &t.table, *car, true);
-        }
         let line = census(BASE, &t.table, [0.0, 100.0, 20.0]);
         assert!(line.contains("699 cars and bikes driven or moving"), "{line}");
         assert_eq!(handles_taken(BASE, &t.table), Some((300, 400)));

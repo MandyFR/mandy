@@ -32562,7 +32562,7 @@ fn read_veh_damage_snapshot(
     }
     // Burst tires (`0..8`)
     if rvas.fn_veh_is_tyre_burst != 0
-        && let Some(veh_h) = get_entity_script_handle(base, rvas, veh)
+        && let Some(veh_h) = script_handle_there(base, rvas, veh) // Leonida: none is made to read by.
     {
         let is_burst: extern "system" fn(*const trainer::ScriptHandle, i32, u8) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_veh_is_tyre_burst) as usize) };
@@ -47241,7 +47241,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 from,
                 to,
                 eff_wh,
-                harm_of_their_round(cmd.damage, (from, to), pos, bullet_ff), // Leonida: who fired says what it hit.
+                harm_of_their_round(cmd.damage, (from, to), pos, bullet_ff, own_vehicle_reach(base, rvas, local_veh)), // Leonida.
                 bullet_ff,
             );
             if shooter_ped > 0x10000 {
@@ -48797,7 +48797,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // lethal headshots are NEVER overwritten by a 10 Hz Host snapshot!
                 if !slot.is_veh && (slot.is_mission || tick % 4 == 0) {
                     // Leonida: what this player did not do to them is undone, not announced (`leonida_deeds.rs`).
-                    if street_person_harm(base, rvas, slot, now_mono_ms) {
+                    if street_person_harm(base, rvas, slot, pos, now_mono_ms) {
                         expired_ws_ptrs.push(slot.ent_ptr);
                         host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
                         slot.ent_ptr = 0;
@@ -48900,7 +48900,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // fire/wreck transitions on synced mission/world cars and forward to Authority!
                     // Leonida: that of what this player did to them, and no other (`leonida_deeds.rs`).
                     if tick % 6 == 0 {
-                        street_car_harm(base, rvas, slot, tick, now_mono_ms);
+                        street_car_harm(base, rvas, slot, pos, tick, now_mono_ms);
                     }
                     // Mirror Host NPC vehicle destruction, fire & burst tires (`WorldSyncEntity.flags`)!
                     let vdiff = slot.veh_flags & !slot.applied_veh_flags;

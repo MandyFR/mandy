@@ -209,10 +209,10 @@ meanwhile, except the one the guest is in or stands on (`crates/leonida-coop/leo
 to take any vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
 
-**Nothing of a guest's own is left in the host's streets**: their cars and people go within 250 m of them, and the title is
-told that nothing parks there, as its missions tell it; both are undone when the streets are theirs again. A car of theirs
-that stands where one of the host's is about to be made is out of the way first
-(`crates/leonida-coop/leonida_parked.rs`).
+**Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
+as the host's are sent (120 m), and the title is told that nothing parks there, as its missions tell it; both are undone
+when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the
+way first (`crates/leonida-coop/leonida_parked.rs`).
 
 **The host decides what becomes of its streets.** A guest announces what they did to a car or a passer-by of the host's - a
 round, a blow, somebody run over - and nothing else; what happens to one in the guest's game alone is undone there. A

@@ -141,10 +141,11 @@ fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
         &things, &bodies, &moving,
     ];
     format!(
-        "{} (0-50/50-100/100-150/150-300/300-600 m/beyond); the title's room: {}; read in {} us, {read} vehicles in {} us, the \
+        "{} (0-50/50-100/100-150/150-300/300-600 m/beyond); the title's room: {}, {} kept from harm; read in {} us, {read} vehicles in {} us, the \
          people in {} us, the objects in {} us",
         sorts.map(Sort::says).join(", "),
         rooms.join(", "),
+        how_many_are_kept(base, rvas),
         looked.as_micros(),
         cars_read.as_micros(),
         people_read.as_micros(),

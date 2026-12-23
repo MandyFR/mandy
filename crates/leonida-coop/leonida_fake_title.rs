@@ -20,6 +20,8 @@ pub(crate) mod fake_title {
     const NUMBER: usize = 0x9C;
     const INSTANCE: usize = 0xB0;
     const PROOFS: usize = 0x100;
+    /// The part it is in was made.
+    const HAS_PROOFS: usize = 0x118;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Kind {
@@ -269,11 +271,12 @@ pub(crate) mod fake_title {
     }
 
     extern "system" fn proofs_of(entity: u64) -> u64 {
+        put(entity, HAS_PROOFS, 1u32);
         entity + PROOFS as u64
     }
 
     extern "system" fn proofs_by_number(number: u32) -> u64 {
-        by_number(number).map_or(0, |e| e + PROOFS as u64)
+        by_number(number).filter(|e| at::<u32>(*e, HAS_PROOFS) != 0).map_or(0, |e| e + PROOFS as u64)
     }
 
     extern "system" fn set_proof(proofs: u64, bit: u32, on: u8) {
@@ -311,6 +314,11 @@ pub(crate) mod fake_title {
         }
         // SAFETY: what the engine gives the title.
         unsafe { (*to).0 = [entity, 1] };
+    }
+
+    /// So many handles are taken by others.
+    pub(crate) fn take_handles(taken: u32) {
+        put(handles(), 40, taken);
     }
 
     extern "system" fn speed_at(to: *mut trainer::Vec4A, body: u32, _: *const trainer::Vec4A) {
@@ -696,6 +704,7 @@ pub(crate) mod fake_title {
     }
 
     pub(crate) fn set_proofs(entity: u64, bits: u32) {
+        put(entity, HAS_PROOFS, 1u32);
         put(entity, PROOFS + 0x10, bits);
     }
 
