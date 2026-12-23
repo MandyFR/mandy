@@ -149,9 +149,7 @@ enum MadeBy {
 
 /// Who made an explosion just seen.
 fn made_by(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) -> MadeBy {
-    /// Who made it.
-    const BY: u64 = 0x08;
-    let by = reader.read::<u64>((blast + BY) as usize).unwrap_or(0);
+    let by = reader.read::<u64>((blast + BLAST_BY) as usize).unwrap_or(0);
     if by <= 0x10000 {
         return MadeBy::Other;
     }

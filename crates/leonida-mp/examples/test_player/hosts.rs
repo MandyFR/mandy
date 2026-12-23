@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime};
 
 use leonida_invite::{Door, News, Secret, Way};
+use leonida_mp::burns::{BurnsMsg, BurnsPacket};
 use leonida_mp::*;
 
 use crate::line::{Line, Quality};
@@ -44,6 +45,8 @@ pub struct Hosting {
     /// The model of what takes off 800 m away, and how many cars are parked around besides (`streets.rs`).
     pub aircraft: u64,
     pub parked: u32,
+    /// Some of them, and a car, burn now and then.
+    pub burns: bool,
 }
 
 /// What the host does at a moment of its round.
@@ -281,6 +284,11 @@ impl Me {
     }
 }
 
+/// Of the streets, by their numbers there, what burns `t` seconds after the start: two of the people and a car that stands.
+fn burning(t: f32) -> &'static [u32] {
+    if (10.0..20.0).contains(&(t % 30.0)) { &[200, 300, 301] } else { &[] }
+}
+
 /// The cars and passers-by of the host's streets, `t` seconds after the start: four cars that drive one behind the
 /// other, three that stand, and people who walk around.
 fn around(middle: [f32; 3], t: f32, people: Option<u64>) -> Vec<WorldSyncEntity> {
@@ -513,7 +521,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
     let (mut next, mut last, mut line_at) = (born, born, born);
     let (mut seq, mut sent, mut doing_was) = (0u16, 0u32, Doing::Stands);
     let mut me: Option<(Me, Instant)> = None;
-    let (mut shot, mut met) = (0u32, false);
+    let (mut shot, mut met, mut burned) = (0u32, false, 0);
     while born.elapsed() < Duration::from_secs(with.seconds) {
         std::thread::sleep(Duration::from_millis(1));
         let now = Instant::now();
@@ -578,6 +586,16 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         }
         let mut around = around(who.middle, t, with.people);
         around.extend(crate::streets::from_afar(who.middle, t, with.aircraft, with.parked));
+        let burn = if with.burns { burning(t) } else { &[] };
+        around.iter_mut().filter(|e| e.is_veh && burn.contains(&e.net_id)).for_each(|e| e.flags |= WORLD_ENT_FLAG_VEH_ON_FIRE);
+        if with.burns && seq.is_multiple_of((with.frames / 2).max(1) as u16) {
+            if burn.len() != burned {
+                burned = burn.len();
+                println!("[{t:5.1} s] {burned} choses et gens de la rue brûlent");
+            }
+            let msg = BurnsMsg::Streets(burn.to_vec());
+            host.pass_on(HOST_ID, &BurnsPacket { peer_id: HOST_ID, at_ms: host.ms(now) as u32, msg }.encode(), now);
+        }
         let (car_at, car_yaw) = who.car();
         if seq.is_multiple_of((with.frames / 10).max(1) as u16) {
             let (cars, people): (Vec<_>, Vec<_>) = around.iter().partition(|e| e.is_veh);
@@ -746,6 +764,7 @@ mod tests {
             people: None,
             aircraft: 7,
             parked: 0,
+            burns: true,
         };
         let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
