@@ -114,6 +114,17 @@ pub(crate) fn tex_published() -> bool {
     env_default_on(&ON, "LEONIDA_TEX_PUBLISHED", "textures' host copies lent without a lock")
 }
 
+/// Whether the title slots of a view heap that hold buffer views, and those
+/// written since the pass over them, are kept as a bit a slot with no lock
+/// instead of a sorted and a hashed set behind one each (`LEONIDA_SLOT_BITS`,
+/// `crate::descriptor::host` `slotset`; on by default, `0` turns it off).
+/// Read as a heap is made. The idea is from a GPL-3.0 port (see
+/// docs/credits.md).
+pub(crate) fn slot_bits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_SLOT_BITS", "a view heap's buffer slots, and those written, a bit each with no lock")
+}
+
 /// How many answers to "which host copy answers for this title memory" a
 /// thread keeps (`LEONIDA_KEPT_ANSWERS`, `crate::shadow` `kept`): 16 by
 /// default, of the fed heap and of any other title buffer, each until a
