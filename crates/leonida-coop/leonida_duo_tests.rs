@@ -1046,7 +1046,14 @@ struct Mark {
     /// themselves made (a crash, a bump, a game that stands still).
     jumps: f32,
     own_jumps: f32,
+    /// Of [`Mark::jumps`], those the player's own way has nothing of: none as large within [`EARNED_MS`] before.
+    made_up: f32,
 }
+
+/// Who drives over a bump goes up by 6 m/s from one picture to the next, a step of 20 cm; what is seen of it here comes a
+/// little later, spread over a few pictures. With pictures of uneven length one of those steps was 10.2 cm now and then, and
+/// that was taken for a fault.
+const EARNED_MS: i64 = 300;
 
 fn worst_but(all: &mut [f32], part: f32) -> f32 {
     all.sort_by(f32::total_cmp);
@@ -1069,24 +1076,34 @@ fn mark(looks: &[(i64, [f32; 3])], truth: impl Fn(i64) -> [f32; 3]) -> Mark {
         .unwrap()
         .1;
     let mut now = off(0);
-    let jumps = |at: &dyn Fn(&(i64, [f32; 3])) -> [f32; 3]| {
-        let steps: Vec<_> = looks
+    let speeds = |at: &dyn Fn(&(i64, [f32; 3])) -> [f32; 3]| {
+        looks
             .windows(2)
             .map(|w| {
                 let s = (w[1].0 - w[0].0).max(1) as f32 / 1000.0;
                 let (a, b) = (at(&w[0]), at(&w[1]));
                 (s, std::array::from_fn(|c| (b[c] - a[c]) / s))
             })
-            .collect::<Vec<(f32, [f32; 3])>>();
-        // (Not where the PC of who looks stood still itself.)
-        let mut times: Vec<f32> = steps.iter().map(|s| s.0).collect();
-        let usual = worst_but(&mut times, 0.5);
-        let seen = |w: &&[(f32, [f32; 3])]| {
-            w.iter().all(|s| s.0 < 2.5 * usual) && dist3(w[0].1, w[1].1) * w[1].0 > 0.10
-        };
-        steps.windows(2).filter(seen).count() as f32
+            .collect::<Vec<(f32, [f32; 3])>>()
     };
-    let (jumps, own_jumps) = (jumps(&|l| l.1), jumps(&|l| truth(l.0)));
+    let (drawn, own) = (speeds(&|l| l.1), speeds(&|l| truth(l.0)));
+    // (Not where the PC of who looks stood still itself.)
+    let usual = worst_but(&mut drawn.iter().map(|s| s.0).collect::<Vec<_>>(), 0.5);
+    // How far off the step at `i` is from the one before.
+    let step = |of: &[(f32, [f32; 3])], i: usize| {
+        let even = of[i - 1].0 < 2.5 * usual && of[i].0 < 2.5 * usual;
+        if even { dist3(of[i - 1].1, of[i].1) * of[i].0 } else { 0.0 }
+    };
+    let jumps = |of: &[(f32, [f32; 3])]| (1..of.len()).filter(|i| step(of, *i) > 0.10).collect::<Vec<_>>();
+    // The player's own: from one picture to the next, or over two when it falls between them.
+    let own_step = |i: usize, s: f32| dist3(own[i].1, own[i - 1].1).max(dist3(own[i].1, own[i.max(2) - 2].1)) * s;
+    let earned = |i: &usize| {
+        let then = looks[*i + 1].0;
+        (1..=*i).rev().take_while(|j| then - looks[*j + 1].0 <= EARNED_MS).any(|j| own_step(j, drawn[*i].0) >= step(&drawn, *i))
+    };
+    let seen = jumps(&drawn);
+    let made_up = seen.iter().filter(|i| !earned(i)).count() as f32;
+    let (jumps, own_jumps) = (seen.len() as f32, jumps(&own).len() as f32);
     let minutes = (looks[looks.len() - 1].0 - looks[0].0) as f32 / 60_000.0;
     Mark {
         now_m: now.iter().sum::<f32>() / now.len() as f32,
@@ -1095,7 +1112,35 @@ fn mark(looks: &[(i64, [f32; 3])], truth: impl Fn(i64) -> [f32; 3]) -> Mark {
         path_95: worst_but(&mut off(late), 0.95),
         jumps: jumps / minutes,
         own_jumps: own_jumps / minutes,
+        made_up: made_up / minutes,
     }
+}
+
+/// Of a car at 20 m/s that goes up a bump after a second: drawn 30 or 40 ms a picture, `off` metres from it.
+#[cfg(test)]
+fn over_a_bump(off: impl Fn(i64) -> [f32; 3]) -> Mark {
+    let truth = |t: i64| {
+        let s = (t - 1_000).max(0) as f32 / 1000.0;
+        [0.0, t as f32 * 0.02, (6.0 * s - 4.9 * s * s).max(0.0)]
+    };
+    let times = (0..60).scan(0i64, |t, i| {
+        *t += if i % 2 == 0 { 30 } else { 40 };
+        Some(*t)
+    });
+    let looks: Vec<_> = times.map(|t| (t, add(truth(t), off(t)))).collect();
+    mark(&looks, truth)
+}
+
+#[test]
+fn a_bump_the_player_drove_over_is_no_fault_and_a_jump_of_ones_own_is() {
+    let right = over_a_bump(|_| [0.0; 3]);
+    assert!(right.jumps > 0.0 && right.jumps == right.own_jumps && right.made_up == 0.0, "{right:?}");
+    // Put 40 cm aside, at a moment of the straight: there is nothing of the kind in the player's way.
+    let aside = over_a_bump(|t| if t < 600 { [0.0; 3] } else { [0.4, 0.0, 0.0] });
+    assert!(aside.made_up > 0.0, "{aside:?}");
+    // And right after the bump, more than that is of.
+    let after = over_a_bump(|t| if t < 1_150 { [0.0; 3] } else { [0.7, 0.0, 0.0] });
+    assert!(after.made_up > 0.0, "{after:?}");
 }
 
 /// How long an action took to be seen, and what never was.
@@ -1182,6 +1227,7 @@ fn play(s: &mut Session, road: &Road, net: Net, fps: [f64; 2]) -> Sheet {
             path_95: mean(|m| m.path_95),
             jumps: mean(|m| m.jumps),
             own_jumps: mean(|m| m.own_jumps),
+            made_up: mean(|m| m.made_up),
         });
     }
     costs.sort_unstable();
@@ -1348,12 +1394,12 @@ fn friends_see_each_other_where_they_are_and_nothing_done_is_missed() {
         let at = MEASURED.iter().position(|m| m.0 == phase).unwrap();
         let mark = &sheet.marks[at];
         assert!(
-            mark.now_m < mean && mark.now_95 < worst && mark.jumps < 1.0,
-            "{}: {:.2} / {:.2} m, {} jumps a minute",
+            mark.now_m < mean && mark.now_95 < worst && mark.made_up < 1.0,
+            "{}: {:.2} m off in the mean, {:.2} at the worst of twenty; {:.0} jumps a minute that are not the player's own",
             MEASURED[at].1,
             mark.now_m,
             mark.now_95,
-            mark.jumps
+            mark.made_up
         );
     }
     for (what, waits, usual, worst) in [
