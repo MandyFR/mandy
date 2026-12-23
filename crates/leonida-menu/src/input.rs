@@ -20,6 +20,8 @@ pub const VK_NUMPAD5: u8 = 0x65;
 pub const VK_NUMPAD6: u8 = 0x66;
 pub const VK_NUMPAD8: u8 = 0x68;
 pub const VK_F4: u8 = 0x73;
+/// Either Alt.
+pub const VK_MENU: u8 = 0x12;
 pub const VK_INSERT: u8 = 0x2D;
 pub const VK_ADD: u8 = 0x6B;
 
@@ -204,6 +206,22 @@ impl Keys {
         }
         self.held = held;
         out
+    }
+}
+
+/// F4 with Alt down is the window's, which it closes, and not the menu's: it opened as the game ended. It stays the
+/// window's until F4 is let go of, with Alt let go of first or not. Adapted from a GPL-3.0-or-later port
+/// (docs/credits.md).
+#[derive(Debug, Default)]
+pub struct WindowKeys {
+    closing: bool,
+}
+
+impl WindowKeys {
+    /// Whether F4 is the menu's in this sample.
+    pub fn leaves_f4(&mut self, f4: bool, alt: bool) -> bool {
+        self.closing = f4 && (self.closing || alt);
+        !self.closing
     }
 }
 
@@ -398,6 +416,26 @@ mod tests {
 
     fn ms(t: Instant, n: u64) -> Instant {
         t + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn f4_with_alt_is_the_windows_until_it_is_let_go() {
+        let (mut w, mut k, t) = (WindowKeys::default(), Keys::default(), Instant::now());
+        let mut at = 0;
+        // The menu's presses for F4 and Alt down or not, a sample each.
+        let mut sample = |f4: bool, alt: bool| {
+            at += 300;
+            let ours = w.leaves_f4(f4, alt);
+            let down = [VK_F4].into_iter().filter(|_| f4 && ours);
+            k.step(Held::of_keys(down), ms(t, at)).len()
+        };
+        // F4 alone opens the menu.
+        assert_eq!([sample(true, false), sample(true, false), sample(false, false)], [1, 0, 0]);
+        // Alt, then F4, Alt let go of first: nothing. The next F4 alone opens it again.
+        assert_eq!([sample(false, true), sample(true, true), sample(true, false), sample(false, false)], [0; 4]);
+        assert_eq!(sample(true, false), 1);
+        // Alt pressed while F4 is held already: no second press when it is let go of.
+        assert_eq!([sample(true, true), sample(true, false), sample(false, false)], [0; 3]);
     }
 
     #[test]

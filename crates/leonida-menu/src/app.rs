@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::actions::Player;
 use crate::font::FontSource;
-use crate::input::{Held, Keys, Withheld};
+use crate::input::{Held, Keys, VK_F4, VK_MENU, WindowKeys, Withheld};
 use crate::knobs;
 use crate::model::{Input, Menu, View};
 use crate::paint::{Fonts, Layers, paint};
@@ -370,6 +370,7 @@ fn run() {
     let mut keys = Keys::default();
     let mut typed = crate::input::Typed::default();
     let mut withheld = Withheld::default();
+    let mut window_keys = WindowKeys::default();
     let mut pads = crate::poll::Pads::default();
     let mut version = 0u64;
     let mut pad_kept = 0u16;
@@ -389,7 +390,8 @@ fn run() {
         // Every pad the runtime reads; XInput's alone until it has read them.
         let pad = host_pad_buttons().unwrap_or_else(|| pads.buttons());
         let held = if crate::poll::focused() {
-            Held::of_keys(crate::poll::held_keys())
+            let f4 = window_keys.leaves_f4(crate::poll::down(VK_F4), crate::poll::down(VK_MENU));
+            Held::of_keys(crate::poll::held_keys().filter(|&vk| vk != VK_F4 || f4))
         } else {
             Held::default()
         };
