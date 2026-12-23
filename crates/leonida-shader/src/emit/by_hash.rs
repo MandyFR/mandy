@@ -1368,6 +1368,12 @@ mod tests {
         let scoped = crate::scoped_sources();
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
+        // option-only: begin
+        // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
+        assert_eq!(scoped.len(), 9);
+        assert!(!core.contains(&scoped[8]) && !aux.contains(&scoped[8]));
+        let scoped = &scoped[..8];
+        // option-only: end
         assert_eq!(scoped.len(), 8);
         // amd-only: begin
         assert_eq!(aux.len(), 9);

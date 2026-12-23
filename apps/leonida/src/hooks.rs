@@ -3095,6 +3095,22 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Leaves depth of field and the heat haze out of the title's programs, each where its option is off
+/// (`leonida_hle::settings::effects_kept`, `leonida_shader::emit::postfx`): on every build of the title, the
+/// programs being found by their code's shape. Call before the first translation, after the settings are loaded.
+pub fn screen_effects() {
+    let [depth_of_field, heat_haze] = leonida_hle::settings::effects_kept();
+    let strips = leonida_shader::emit::postfx::Strips { dof: !depth_of_field, heat_haze: !heat_haze };
+    leonida_shader::emit::postfx::leave_out(strips);
+    if strips.any() {
+        tracing::info!(
+            depth_of_field,
+            heat_haze,
+            "screen effects left out of the translation (depth_of_field, heat_haze): the programs concerned alone are translated again"
+        );
+    }
+}
+
 /// Leaves out the black bars above and below the title's cutscenes, in the
 /// image at `base`, when the `no_letterbox` option is on
 /// (`leonida_hle::settings::no_letterbox`) and it is a build we have it for

@@ -143,7 +143,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
-            ("look.section.effects", &["motion_blur", "no_vignette", "no_letterbox"]),
+            ("look.section.effects", &["motion_blur", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"]),
             ("look.section.streets", &["crowd_density", "traffic_density"]),
         ],
     ),
@@ -1353,7 +1353,7 @@ mod tests {
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
-        "motion_blur_scale", "hud_placement", "hud_scale", "crowd_density", "traffic_density", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
+        "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
     ];
 
     /// The key a row had in the layout's notation.

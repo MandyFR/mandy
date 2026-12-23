@@ -150,6 +150,11 @@ pub enum Target {
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
     /// 1 left out. Applied once, before the title runs.
     NoLetterbox,
+    /// The title's depth of field (`leonida_shader::emit::postfx`): 0 left out, 1 kept. Applied once, before
+    /// the first translation.
+    DepthOfField,
+    /// Its shimmer of the air in the heat, likewise.
+    HeatHaze,
     /// How many people the streets have, a factor on the title's own number (`leonida_hle::population`).
     CrowdDensity,
     /// How many cars, driving and parked, likewise.
@@ -218,6 +223,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::NoLetterbox => Some("off"),
+            Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
@@ -254,6 +260,8 @@ impl Target {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::DepthOfField
+            | Target::HeatHaze
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::TextureSharpness
@@ -1142,6 +1150,27 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_LETTERBOX"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        // `leonida-shader` `emit/postfx.rs`, as the next one.
+        about: "The game blurs what is out of focus, when you aim and in cutscenes. Off: everything stays in focus. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "The air that shimmers in the heat, far away and above hot ground. Off: it stays still, the sky and the haze of the distance as they are. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_HEAT_HAZE"),
     },
     Setting {
         key: "crowd_density",

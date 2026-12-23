@@ -484,7 +484,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
-        Target::NvapiCvv | Target::Trainer | Target::NoVignette | Target::NoLetterbox | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv
+        | Target::Trainer
+        | Target::NoVignette
+        | Target::NoLetterbox
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -601,8 +607,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Taken before the title runs ([`no_vignette`], [`no_letterbox`]).
-        Target::NoVignette | Target::NoLetterbox => {}
+        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`effects_kept`]).
+        Target::NoVignette | Target::NoLetterbox | Target::DepthOfField | Target::HeatHaze => {}
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
@@ -701,6 +707,8 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPersonFov
         | Target::NoVignette
         | Target::NoLetterbox
+        | Target::DepthOfField
+        | Target::HeatHaze
         | Target::TextureSharpness
         | Target::Anisotropic16
         | Target::Trainer
@@ -859,6 +867,19 @@ pub fn no_vignette() -> bool {
 pub fn no_letterbox() -> bool {
     let guard = state();
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoLetterbox))
+}
+
+/// Whether this run keeps the title's depth of field and its heat haze (the `depth_of_field` and
+/// `heat_haze` options, `LEONIDA_DEPTH_OF_FIELD`, `LEONIDA_HEAT_HAZE`), as [`no_vignette`]; both
+/// kept before [`load`].
+pub fn effects_kept() -> [bool; 2] {
+    let guard = state();
+    guard.as_ref().map_or([true; 2], |s| effects_kept_in(&s.opts))
+}
+
+fn effects_kept_in(opts: &[Opt]) -> [bool; 2] {
+    [Target::DepthOfField, Target::HeatHaze]
+        .map(|target| opts.iter().find(|o| o.def.target == target).and_then(Opt::written) != Some(0.0))
 }
 
 /// Whether the settings file or the variable has this switch on.
@@ -1402,6 +1423,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::DepthOfField
+            | Target::HeatHaze
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::TextureSharpness
@@ -1465,6 +1488,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::DepthOfField
+            | Target::HeatHaze
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::TextureSharpness
@@ -1746,8 +1771,8 @@ mod tests {
 
     use super::{allows_taa_off, jitter_kept};
     use super::{
-        Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        on_in, parse, put, state, take_preset,
+        Opt, Pick, Preset, State, apply_to, applying, effects_kept_in, env, file, get, legacy_ui_size, lod_hold,
+        lod_say, menu, on_in, parse, parse_scale_env, put, state, take_preset,
     };
 
     #[test]
@@ -2062,6 +2087,32 @@ mod tests {
             assert_eq!((no.env, no.target.layer_default(), no.target.in_block()), (Some(variable), Some("off"), false));
             assert!(matches!(no.when, leonida_game::settings::When::Start(_)), "applied before the title runs");
         }
+    }
+
+    /// The title's screen effects stay unless the file or the variable has one left out, and one alone is.
+    #[test]
+    fn the_screen_effects_are_kept_unless_asked() {
+        assert_eq!(effects_kept_in(&options()), [true; 2]);
+        assert_eq!(effects_kept_in(&options_with(&[("depth_of_field", "on"), ("heat_haze", "default")])), [true; 2]);
+        assert_eq!(effects_kept_in(&options_with(&[("depth_of_field", "off")])), [false, true]);
+        assert_eq!(effects_kept_in(&options_with(&[("heat_haze", "0")])), [true, false]);
+        let mut env = options_with(&[("heat_haze", "off")]);
+        let i = at(&env, "heat_haze");
+        env[i].env = Some(("1".to_owned(), 1.0));
+        assert_eq!(effects_kept_in(&env), [true; 2], "the variable over the file");
+        for (key, variable) in [("depth_of_field", "LEONIDA_DEPTH_OF_FIELD"), ("heat_haze", "LEONIDA_HEAT_HAZE")] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("the option");
+            assert_eq!((def.env, def.target.layer_default(), def.target.in_block()), (Some(variable), Some("on"), false));
+            assert!(matches!(def.when, leonida_game::settings::When::Start(_)), "before the first translation");
+        }
+    }
+
+    /// The streets' factors by a variable: a percentage or a number, none out of what the menu offers.
+    #[test]
+    fn a_factor_is_read_as_a_percentage_or_a_number() {
+        let read = |text| parse_scale_env(text, 0.0, 1.5);
+        assert_eq!([read("75%"), read(" 0.75 "), read("0%"), read("1.5")], [Some(0.75), Some(0.75), Some(0.0), Some(1.5)]);
+        assert_eq!([read("160%"), read("-0.1"), read("NaN"), read("many")], [None; 4]);
     }
 
     /// The preset is beneath the player's values: it gives the options left at

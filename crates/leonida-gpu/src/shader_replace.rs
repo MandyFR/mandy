@@ -527,7 +527,25 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     let file = files().get(&(hash, stage))?;
-    host_allows(hash.0, stage, &Host::now()).then_some(file)
+    (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, leonida_shader::emit::postfx::left_out()))
+        .then_some(file)
+}
+
+/// The replaced programs that hold a screen effect the player can leave out (`leonida_shader::emit::postfx`): depth of
+/// field's indirect composite, and the heat haze's indirect in-scattering. A test beside the game's own shaders keeps
+/// the two in step with the folder (`apps/leonida` `shader.rs`).
+const DEPTH_OF_FIELD_PROGRAM: u64 = 0x456f_02b5_2910_aabc;
+const HEAT_HAZE_PROGRAM: u64 = 0x731a_3917_1b56_8298;
+
+/// Whether program `hash` runs as its translation with `strips` left out: the effect is gone from that, and not from
+/// the hand-written program.
+fn left_to_translation(hash: u64, strips: leonida_shader::emit::postfx::Strips) -> bool {
+    strips.dof && hash == DEPTH_OF_FIELD_PROGRAM || strips.heat_haze && hash == HEAT_HAZE_PROGRAM
+}
+
+/// [`left_to_translation`], for a program of the folder by its name.
+pub fn left_to_translation_named(hash: &str, strips: leonida_shader::emit::postfx::Strips) -> bool {
+    ReplacementHash::parse(hash).is_some_and(|hash| left_to_translation(hash.0, strips))
 }
 
 /// The compute replacements that declare `[WaveSize(32)]` (in their source or
@@ -2388,6 +2406,20 @@ mod tests {
         assert!(!host_allows(super::NVIDIA_ONLY, "compute", &radv));
         let intel = Host { amd: false, nvidia: false, wine: false, max_wave: 32, null_slot: 999_999 };
         assert!(!host_allows(super::NVIDIA_ONLY, "compute", &intel));
+    }
+
+    /// Two hand-written programs give way to their translation, each while its effect is left out, and none by itself.
+    #[test]
+    fn only_a_screen_effect_left_out_puts_a_replacement_aside() {
+        use super::{DEPTH_OF_FIELD_PROGRAM, HEAT_HAZE_PROGRAM, left_to_translation};
+        use leonida_shader::emit::postfx::Strips;
+        let of = |hash| {
+            [(false, false), (true, false), (false, true)]
+                .map(|(dof, heat_haze)| left_to_translation(hash, Strips { dof, heat_haze }))
+        };
+        assert_eq!(of(DEPTH_OF_FIELD_PROGRAM), [false, true, false]);
+        assert_eq!(of(HEAT_HAZE_PROGRAM), [false, false, true]);
+        assert_eq!(of(0x191e_caed_66ee_a3b1), [false; 3]);
     }
 
     /// `WAVE32_ONLY` is the compute sources of `shaders/replace` the build compiles whose code, or an include's,

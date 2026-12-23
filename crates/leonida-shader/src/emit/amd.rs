@@ -522,6 +522,13 @@ const ONLY_END: &str = "// amd-only: end";
 /// A line that is a comment in the code and, without this mark, a line of the key's text:
 /// the line an [`ONLY_BEGIN`] part took the place of.
 const KEY_LINE: &str = "// amd-key: ";
+// option-only: begin
+/// The lines around a part of the translator's sources made for an option of the player's
+/// ([`super::postfx`]), which [`key_sources`] leaves out on every host: it does nothing while the
+/// option is as it comes, and the programs it changes then have a key of their own.
+const OPTION_BEGIN: &str = "// option-only: begin";
+const OPTION_END: &str = "// option-only: end";
+// option-only: end
 
 /// The files made for AMD hosts alone, which [`key_sources`] leaves out whole on other hosts.
 const AMD_FILES: [&str; 3] = [
@@ -549,6 +556,9 @@ pub fn key_sources(all: &'static [&'static str]) -> &'static [&'static str] {
     if keyed_with_forms() {
         WITH_FORMS.get_or_init(|| {
             let mut sources = all.to_vec();
+            // option-only: begin
+            sources.iter_mut().for_each(|source| *source = without_options(source));
+            // option-only: end
             sources.push(String::leak(key_state()));
             sources
         })
@@ -560,6 +570,9 @@ pub fn key_sources(all: &'static [&'static str]) -> &'static [&'static str] {
                     Some(text) => &*String::leak(text),
                     None => source,
                 })
+                // option-only: begin
+                .map(without_options)
+                // option-only: end
                 .collect()
         })
     }
@@ -582,6 +595,31 @@ fn key_state() -> String {
     state
 }
 
+// option-only: begin
+/// `source` without its [`OPTION_BEGIN`] .. [`OPTION_END`] parts ([`key_sources`]).
+fn without_options(source: &'static str) -> &'static str {
+    if !source.contains(OPTION_BEGIN) {
+        return source;
+    }
+    let mut text = String::with_capacity(source.len());
+    let mut inside = false;
+    for line in source.split_inclusive('\n') {
+        let said = line.trim();
+        if said == OPTION_BEGIN {
+            assert!(!inside, "an option's part opened inside another");
+            inside = true;
+        } else if said == OPTION_END {
+            assert!(inside, "an option's part closed that was not open");
+            inside = false;
+        } else if !inside {
+            text.push_str(line);
+        }
+    }
+    assert!(!inside, "an option's part left open");
+    String::leak(text)
+}
+
+// option-only: end
 /// `source` without its AMD parts, its [`KEY_LINE`] lines put back ([`key_sources`]); `None`
 /// when it has neither.
 fn without_amd(source: &str) -> Option<String> {
@@ -802,12 +840,32 @@ mod tests {
         let marked = all.iter().filter(|s| without_amd(s).is_some()).count();
         assert!(marked >= 4, "lib.rs, emit/mod.rs, lower.rs and shader.rs have AMD parts");
         for (&source, &text) in all.iter().filter(|&s| !AMD_FILES.contains(s)).zip(key) {
+            // option-only: begin
+            assert!(![OPTION_BEGIN, OPTION_END, "postfx::"].iter().any(|mark| text.contains(mark)));
+            if source.contains(OPTION_BEGIN) {
+                continue;
+            }
+            // option-only: end
             if without_amd(source).is_none() {
                 assert!(std::ptr::eq(source, text));
             }
         }
     }
 
+    // option-only: begin
+    /// An option's part goes from every host's key, and the rest stays as it is, line endings included.
+    #[test]
+    fn an_options_part_is_left_out_of_every_key() {
+        let source = "a\r\n    // option-only: begin\r\n    b\n    // option-only: end\n  c\r\n// amd-only: begin\nd\n// amd-only: end\n";
+        assert_eq!(without_options(source), "a\r\n  c\r\n// amd-only: begin\nd\n// amd-only: end\n");
+        assert_eq!(without_options("a\nb\n"), "a\nb\n");
+        for &source in crate::all_sources() {
+            let text = without_options(source);
+            assert!(!text.contains("super::postfx") && !text.lines().any(|line| line.trim() == OPTION_BEGIN));
+        }
+    }
+
+    // option-only: end
     #[test]
     fn the_test_override_answers_for_the_host() {
         let was = host_amd();
