@@ -108,6 +108,18 @@ fn model_ready(title: &Title<'_>, objects: &mut Objects, model: u64) -> bool {
     ready
 }
 
+/// How far from where it was asked for a new object is looked for.
+const NEW_WITHIN_M: f32 = 4.0;
+
+/// The object asked for as `uid`, once it is there: one of its model that was not among those `before`. The title does not
+/// say which it made; for what flies that is not enough (`thrown_made_at`).
+fn new_object(title: &Title<'_>, uid: u32, pos: [f32; 3], model: u64, before: &[u64]) -> Option<u64> {
+    let (base, rvas) = (title.base, title.rvas);
+    let all = trainer::collect_objects_in_pool_by_hash(base, rvas, pos, NEW_WITHIN_M, model);
+    let mut new = all.into_iter().filter(|e| !before.contains(e));
+    if uid & THROWN_UID != 0 { thrown_made_at(base, rvas, pos, new) } else { new.next() }
+}
+
 /// Asks the title for an object, as the engine asks for a mission's.
 fn make_object(title: &Title<'_>, objects: &mut Objects, uid: u32, thing: &Thing) -> Make {
     let (base, rvas) = (title.base, title.rvas);
@@ -117,8 +129,7 @@ fn make_object(title: &Title<'_>, objects: &mut Objects, uid: u32, thing: &Thing
     {
         return Make::NotYet;
     }
-    let there = || trainer::collect_objects_in_pool_by_hash(base, rvas, thing.pos, 4.0, thing.model);
-    let before = there();
+    let before = trainer::collect_objects_in_pool_by_hash(base, rvas, thing.pos, NEW_WITHIN_M, thing.model);
     let [heading, pitch, roll] = thing.turn;
     let (right, fwd, up) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
     // SAFETY: the title's own defaults and creation of an object, called on its main thread with the parameters filled
@@ -150,7 +161,7 @@ fn make_object(title: &Title<'_>, objects: &mut Objects, uid: u32, thing: &Thing
     if !made {
         return Make::NotYet;
     }
-    if let Some(new) = there().into_iter().find(|e| !before.contains(e)) {
+    if let Some(new) = new_object(title, uid, thing.pos, thing.model, &before) {
         return Make::Made(new);
     }
     objects.making.push(ObjectMaking { uid, model: thing.model, pos: thing.pos, before, at: title.tick });
@@ -213,8 +224,7 @@ fn step_objects(title: &Title<'_>, session: bool, free: bool) {
 
     let mut arrived = Vec::new();
     objects.making.retain(|m| {
-        let all = trainer::collect_objects_in_pool_by_hash(base, rvas, m.pos, 4.0, m.model);
-        if let Some(new) = all.into_iter().find(|e| !m.before.contains(e)) {
+        if let Some(new) = new_object(title, m.uid, m.pos, m.model, &m.before) {
             arrived.push((m.uid, new));
             return false;
         }

@@ -31544,6 +31544,12 @@ fn purge_coop_entity_pointer_caches(ptrs: &[u64]) {
     }
     // Leonida: whose vehicle it was goes with it (`leonida_wheel.rs`).
     crate::coop::leonida_vehicles_are_gone(ptrs);
+    purge_what_was_noted_of(ptrs);
+}
+
+/// Leonida: the same for one that stays where it is, and only passes from the host's traffic to a player: whose it is
+/// is kept.
+fn purge_what_was_noted_of(ptrs: &[u64]) {
     if let Ok(mut vi) = COOP_VEH_VIS_INIT.try_lock() {
         vi.retain(|p| !ptrs.contains(p));
     }
@@ -48572,7 +48578,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if let Ok(mut dp) = COOP_WS_DRIVER_PEDS.try_lock() {
                         dp.retain(|&(id, vp, _)| id != slot.net_id && vp != old_ptr);
                     }
-                    purge_coop_entity_pointer_caches(&[old_ptr]);
+                    // Leonida: it stays, and it is this player's now: whatever happens to it does.
+                    purge_what_was_noted_of(&[old_ptr]);
+                    if old_ptr == local_veh && seat_idx <= 0 {
+                        no_longer_kept_from_harm(base, rvas, old_ptr);
+                    }
                     slot.ent_ptr = 0;
                     continue;
                 }

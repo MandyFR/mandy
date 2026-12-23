@@ -1370,7 +1370,8 @@ fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
         );
         sent.get() as f32 / 10.0
     };
-    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 25.0, 36.0), (200.0, 16.0, 24.0), (400.0, 7.0, 12.0)] {
+    // (At 200 m it is 24.0, give or take the one packet that falls on either side of the ten seconds.)
+    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 25.0, 36.0), (200.0, 16.0, 25.0), (400.0, 7.0, 12.0)] {
         for ping_ms in [10, 24, 28, 80] {
             let rate = rate(ping_ms, away);
             println!("{away} m apart, {ping_ms} ms: {rate} packets a second");
