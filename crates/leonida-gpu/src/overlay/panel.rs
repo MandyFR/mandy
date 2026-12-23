@@ -83,7 +83,7 @@ static SESSIONS: AtomicU64 = AtomicU64::new(0);
 
 /// One of the title's frames reached the host's present, while the panel
 /// shows.
-pub(super) fn frame() {
+pub(super) fn frame(now: Instant) {
     let mut held = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a
     // present that read it before F3 turned the panel off must not make a
@@ -91,7 +91,6 @@ pub(super) fn frame() {
     if super::perf::size() != Size::Medium {
         return;
     }
-    let now = Instant::now();
     let Some(shown) = held.as_mut() else {
         // The first frame: no time of its own yet.
         let session = SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;

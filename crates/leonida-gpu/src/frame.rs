@@ -19,6 +19,7 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 mod asked;
 mod pacer;
 mod steady;
+pub(crate) use steady::{Gate, GateStats, take_gate};
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
@@ -182,6 +183,7 @@ fn restart(c: &mut Clock, interval: Duration) {
     // learnt.)
     if steady::whole_us(c.interval) != steady::whole_us(interval) {
         c.steady = None;
+        steady::disarm();
     }
     c.interval = interval;
 }

@@ -15,6 +15,9 @@
 //!   only the controller;
 //! - a wait ends by this thread's own high-resolution timer 0.6 ms before the
 //!   deadline and a spin over the rest;
+//! - where the host itself presents, the flip is let go that much before its
+//!   deadline as a frame takes from there to its present, and the rest is
+//!   waited for at the present ([`cadence`], `LEONIDA_PRESENT_GATE`);
 //! - Reflex: the frame's submission ends before the wait
 //!   ([`crate::reflex::submit_end_before_pace`]), so the driver does not take
 //!   a hold for the title's work; and of a held wait only the clock's own part
@@ -28,7 +31,9 @@ use std::time::{Duration, Instant};
 use super::{FLIP, LAST, ORIGIN, TIMEOUT, Waited, last, pacer};
 use crate::object::{HRESULT, S_OK};
 
+mod cadence;
 mod control;
+pub(crate) use cadence::{Gate, GateStats, take_gate};
 
 const EVENT_KINDS: usize = LAST.len();
 /// The spin at the end of a wait without the timer.
@@ -54,6 +59,7 @@ pub(super) struct Timer {
     generation: u64,
     interval: Duration,
     clocks: [EventClock; EVENT_KINDS],
+    cadence: cadence::Cadence,
     /// A flip still waiting on a timer that is gone can finish without its
     /// release reaching the new controller.
     pacer: Option<Arc<Mutex<control::Pacer>>>,
@@ -67,6 +73,7 @@ impl Timer {
             generation: MADE.fetch_add(1, Ordering::Relaxed),
             interval: whole_us(interval),
             clocks: [EventClock { start, first }; EVENT_KINDS],
+            cadence: cadence::Cadence::default(),
             pacer: None,
         }
     }
@@ -96,7 +103,7 @@ impl Timer {
 }
 
 /// What one wait does.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Plan {
     tick: u64,
     /// Its time-out is shorter than the interval.
@@ -149,6 +156,12 @@ impl Plan {
         } else {
             blocked.saturating_sub(late).saturating_sub(self.extra)
         }
+    }
+
+    /// Tells the diagnostics and Reflex of a wait that `blocked` so long.
+    fn report_cap_wait(&self, blocked: Duration, late: Duration) {
+        crate::framewaits::slept(blocked.as_micros() as u64);
+        crate::reflex_cpu::waited_for_tick(self.cap_wait(blocked, late).as_micros() as u64);
     }
 }
 
@@ -227,6 +240,21 @@ impl EventClock {
     }
 }
 
+/// A cap change: no present waits for the flip before it.
+pub(super) fn disarm() {
+    cadence::GATE_ARMED.store(false, Ordering::Relaxed);
+}
+
+/// Whether the host itself presents, which is where a present waits. The
+/// layer's own generators pace their pictures and the title's on a path of
+/// their own (`crate::dlssfg::present`); Streamline's and Intel's generate at
+/// the host's present.
+fn direct(generating: bool) -> bool {
+    crate::xefg::presents()
+        || (crate::dlssfg::running().is_none()
+            && (!generating || crate::dlssfg::streamline_count() != 0))
+}
+
 /// The wait has ended: its tick is taken, unless a cap change made another
 /// timer meanwhile.
 fn complete(
@@ -248,7 +276,8 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
     let index = (kind as usize).min(EVENT_KINDS - 1);
     let generating =
         kind == FLIP && (crate::dlssfg::generator_effective() || crate::xefg::presents());
-    let (start, interval_us, generation, mut plan, now, controller) = {
+    let gated = kind == FLIP && cadence::enabled() && direct(generating);
+    let (start, interval_us, generation, mut plan, now, controller, reserve) = {
         let mut clock = super::clock();
         let now = Instant::now();
         let previous = last(kind).load(Ordering::Relaxed);
@@ -258,12 +287,31 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
             .steady
             .get_or_insert_with(|| Timer::new(start, interval, first));
         let interval = timer.interval;
+        // A poll belongs to neither stage. Leave the preceding blocking
+        // flip's gate intact until the present consumes it.
+        let reserve = if kind == FLIP && limit >= interval {
+            disarm();
+            timer
+                .cadence
+                .begin(now, interval, gated, crate::dlssfg::streamline_count())
+                // While occluded keep the whole wait at the flip. Still
+                // timestamp the first accepted entry to restart from it.
+                .map(|reserve| {
+                    if crate::host::last_present_accepted() { reserve } else { Duration::ZERO }
+                })
+        } else {
+            None
+        };
         let events = &mut timer.clocks[index];
         let start = events.start;
-        let plan = events.plan_with_rebase(now, interval, previous, limit);
+        let plan = if reserve.is_some() {
+            events.plan_gated(now, interval, previous, limit)
+        } else {
+            events.plan_with_rebase(now, interval, previous, limit)
+        };
         let controller = timer.flip_pacer(kind, &plan, generating);
         let interval_us = timer.interval_us();
-        (start, interval_us, timer.generation, plan, now, controller)
+        (start, interval_us, timer.generation, plan, now, controller, reserve)
     };
     let sample = plan.sample(controller.as_deref(), now, interval_us, limit);
     if generating {
@@ -271,6 +319,7 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
     } else if let Some(sample) = &sample {
         pacer::steady_status(Some(sample.interval_us()));
     }
+    let split = cadence::Split::new(start, &plan, reserve);
     let timed = crate::framewaits::call(if plan.poll {
         crate::framewaits::Call::EventPoll
     } else {
@@ -283,21 +332,33 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
                 if kind != ORIGIN && !plan.poll {
                     crate::reflex::submit_end_before_pace();
                 }
-                (blocked, late) = wait_for_deadline(deadline);
+                // Only the final deadline needs a spin tail. A zero reserve (e.g.
+                // while occluded) leaves the entire precision wait at the flip.
+                (blocked, late) = match &split {
+                    Some(s) if s.release_at < deadline => {
+                        wait_for_deadline(s.release_at, WaitMode::Coarse)
+                    }
+                    _ => wait_for_deadline(deadline, WaitMode::Precise),
+                };
             }
             None => plan.hr = TIMEOUT,
         }
     }
     if plan.hr == S_OK {
-        if let Some(mut sample) = sample {
+        if split.is_none()
+            && let Some(mut sample) = sample
+        {
             sample.released(Instant::now());
         }
         let mut clock = super::clock();
-        let timer = clock.as_mut().and_then(|c| c.steady.as_mut());
-        complete(timer, index, generation, &plan, now);
+        let mut timer = clock.as_mut().and_then(|c| c.steady.as_mut());
+        complete(timer.as_deref_mut(), index, generation, &plan, now);
+        if let Some(split) = split {
+            // Credit only the adaptive portion left in the first wait.
+            cadence::arm(timer, split.released(generation, &mut plan));
+        }
     }
-    crate::framewaits::slept(blocked.as_micros() as u64);
-    crate::reflex_cpu::waited_for_tick(plan.cap_wait(blocked, late).as_micros() as u64);
+    plan.report_cap_wait(blocked, late);
     Waited {
         hr: plan.hr,
         tick: plan.tick,
@@ -312,19 +373,31 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     (wait - spin, spin)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitMode {
+    /// By the timer alone.
+    Coarse,
+    /// To the deadline, with a spin at the end.
+    Precise,
+}
+
 /// Waits until `deadline` by `timer`, which is given the time to wake at and
 /// says whether it did; by `sleep` for what is left where it did not. Returns
 /// how long it blocked, and how late it ended.
 fn wait_with_timer(
     deadline: Instant,
+    mode: WaitMode,
     mut now: impl FnMut() -> Instant,
     sleep: impl FnOnce(Duration),
     timer: impl FnOnce(Instant) -> bool,
 ) -> (Duration, Duration) {
     let began = now();
-    if deadline.saturating_duration_since(began) > TIMER_MARGIN && !timer(deadline - TIMER_MARGIN) {
+    let precise = mode == WaitMode::Precise;
+    let margin = if precise { TIMER_MARGIN } else { Duration::ZERO };
+    if deadline.saturating_duration_since(began) > margin && !timer(deadline - margin) {
         // Never restart a relative sleep after a failed arm or wait.
-        let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(now()));
+        let remaining = deadline.saturating_duration_since(now());
+        let coarse = if precise { sleep_spin_split(remaining).0 } else { remaining };
         if !coarse.is_zero() {
             sleep(coarse);
         }
@@ -332,7 +405,7 @@ fn wait_with_timer(
     let mut end = began;
     if end < deadline {
         end = now();
-        while end < deadline {
+        while precise && end < deadline {
             std::hint::spin_loop();
             end = now();
         }
@@ -343,8 +416,8 @@ fn wait_with_timer(
     )
 }
 
-fn wait_for_deadline(deadline: Instant) -> (Duration, Duration) {
-    wait_with_timer(deadline, Instant::now, std::thread::sleep, sleep_until)
+fn wait_for_deadline(deadline: Instant, mode: WaitMode) -> (Duration, Duration) {
+    wait_with_timer(deadline, mode, Instant::now, std::thread::sleep, sleep_until)
 }
 
 /// Relative due time in negative 100 ns units and a finite timeout in ms.

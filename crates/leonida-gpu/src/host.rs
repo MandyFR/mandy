@@ -13101,17 +13101,20 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        self.present_swap_chain_with(swap_chain, 0, present_flags())
+        self.present_swap_chain_with(swap_chain, 0, present_flags(), &mut std::time::Instant::now())
     }
 
     /// [`Self::present_swap_chain`] at `interval` with `flags` (Streamline's
-    /// swap chain with `LEONIDA_VSYNC`: `crate::slfg::present_params`).
+    /// swap chain with `LEONIDA_VSYNC`: `crate::slfg::present_params`);
+    /// `entry`: when the call was entered, the lock taken.
     pub(crate) fn present_swap_chain_with(
         &self,
         swap_chain: &IDXGISwapChain3,
         interval: u32,
         flags: DXGI_PRESENT,
+        entry: &mut std::time::Instant,
     ) -> windows::core::HRESULT {
+        *entry = std::time::Instant::now();
         // On a queue of its own: behind all the graphics queue was sent.
         if crate::show_queue::presents() {
             return crate::show_queue::present_behind(
@@ -13126,6 +13129,7 @@ impl Host {
         }
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
             let _noted = crate::stall::in_driver();
+            *entry = std::time::Instant::now();
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(interval, flags) }
         })
@@ -17961,6 +17965,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// The waits split between the flip and the present (`crate::frame`).
+    gate: crate::frame::GateStats,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -17989,6 +17995,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            gate: Default::default(),
             caption: None,
             plots: Plots::new(),
             stalls: crate::overlay::frametime::Meter::new(pipelines_made()),
@@ -17996,12 +18003,15 @@ impl Meter {
     }
 
     /// The line of the times between the title's presents since the last
-    /// such line, each taken where the present call returned: how even
+    /// such line, each taken where the present call was entered, so that a
+    /// driver that blocks in it does not move the frame's time (where frame
+    /// generation of ours presents: where it was done): how even
     /// the frames reach the screen, which the frame line's average does
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        self.gate.report();
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -18055,7 +18065,7 @@ impl Meter {
         let logged_report =
             line && now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5);
         // (Before the line below takes the counters F3's panel reads back to 0.)
-        crate::overlay::perf::frame(line, logged_report);
+        crate::overlay::perf::frame(line, logged_report, now);
         crate::cardzones::frame();
         crate::phasestats::frame();
         if !line {
@@ -20475,6 +20485,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        mut gate: Option<crate::frame::Gate>,
     ) -> Option<bool> {
         let _zone = leonida_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -20568,6 +20579,7 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
+            gate = None;
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
@@ -20906,8 +20918,12 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            let mut entry = std::time::Instant::now();
             {
                 let _zone = leonida_tracy::zone!("swap chain Present");
+                // The rest of the flip's wait: the copy is sent, and only
+                // the presenter is held, which protects the swap chain.
+                let arrival = gate.and_then(crate::frame::Gate::wait);
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now);
@@ -20928,11 +20944,11 @@ impl Host {
                         present_flags(),
                     );
                     let began = std::time::Instant::now();
-                    let result = self.present_swap_chain_with(&p.swap_chain, interval, flags);
+                    let result = self.present_swap_chain_with(&p.swap_chain, interval, flags, &mut entry);
                     crate::slfg::present_took(began.elapsed());
                     result
                 } else {
-                    self.present_swap_chain(&p.swap_chain)
+                    self.present_swap_chain_with(&p.swap_chain, 0, present_flags(), &mut entry)
                 });
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
@@ -20941,6 +20957,9 @@ impl Host {
                     crate::texture_first_use::presented(frame, result.0 == 0, cutoffs, completed);
                 }
                 presented(result);
+                if let Some(arrival) = arrival {
+                    arrival.finish(entry, result.0 == 0, &mut p.meter.gate);
+                }
                 crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
                     crate::slfg::after_present(p.hwnd);
@@ -20955,7 +20974,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame_at(p.hwnd, entry);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -21355,10 +21374,18 @@ pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     (w > 0 && h > 0).then_some([w, h])
 }
 
+static LAST_PRESENT_ACCEPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the preceding swap chain's Present plainly succeeded (`S_OK`).
+pub(crate) fn last_present_accepted() -> bool {
+    LAST_PRESENT_ACCEPTED.load(Ordering::Relaxed)
+}
+
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
+    LAST_PRESENT_ACCEPTED.store(result.0 == 0, Ordering::Relaxed);
     if result.0 == 0 {
         return;
     }
