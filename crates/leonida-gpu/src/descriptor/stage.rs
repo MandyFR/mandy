@@ -156,7 +156,7 @@ const LOG: usize = 4096;
 /// With `LEONIDA_STREAM_HISTORY`, the most changes [`met_since`] looks back
 /// over for one view (the short log's whole length).
 const MET_LOOK: u64 = LOG as u64;
-const BUFFER: u32 = 1;
+pub(super) const BUFFER: u32 = 1;
 
 /// Changes [`CHANGES`] keeps with the switch as it is
 /// (`crate::perf_flags::stream_history`).

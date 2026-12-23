@@ -1976,7 +1976,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = leonida_tracy::zone_fine!("views: the title creates a view");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsConstant);
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
@@ -2019,8 +2019,12 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = leonida_tracy::zone_fine!("views: the title creates a view");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let _work = crate::phasework::enter(if resource[0] == stage::BUFFER {
+            crate::phasework::Kind::ViewsPlaced
+        } else {
+            crate::phasework::Kind::ViewsTexture
+        });
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
@@ -2111,7 +2115,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _zone = leonida_tracy::zone_fine!("views: the title creates a view");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsPlaced);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
@@ -2168,7 +2172,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = leonida_tracy::zone_fine!("views: the title copies views");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsCopied);
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
@@ -2227,7 +2231,7 @@ pub(crate) extern "system" fn copy(
     kind: u32,
 ) {
     let _zone = leonida_tracy::zone_fine!("views: the title copies views");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsCopied);
     let Some(step) = increment(kind) else {
         return;
     };

@@ -42,8 +42,16 @@ pub enum Kind {
     /// Direct3D's own calls that draw, dispatch or execute indirectly.
     CardDraw,
     Barriers,
-    /// Views the title creates or copies.
+    /// Views of its objects the title creates.
     Views,
+    /// Constant buffer views the title creates.
+    ViewsConstant,
+    /// Views of buffers it placed itself.
+    ViewsPlaced,
+    /// Views of textures it placed itself, and of mip handles.
+    ViewsTexture,
+    /// Views it copies.
+    ViewsCopied,
     /// A list's reset and its close.
     ListEnds,
     /// Copies, clears, queries, values written.
@@ -60,7 +68,7 @@ pub enum Kind {
     Wait,
 }
 
-pub(crate) const KINDS: usize = 20;
+pub(crate) const KINDS: usize = 24;
 const NAMES: [&str; KINDS] = [
     "title",
     "state",
@@ -74,7 +82,11 @@ const NAMES: [&str; KINDS] = [
     "d3d pipeline",
     "d3d draw",
     "barriers",
-    "views",
+    "views of objects",
+    "views of constants",
+    "views of placed buffers",
+    "views of placed textures",
+    "views copied",
     "list ends",
     "copies",
     "structures",
