@@ -11,7 +11,7 @@
 //! the packet took, and that the one before took longer, does not move anybody.
 
 use crate::math_core::{
-    Quat, shortest_angle_delta_deg, vec3_add, vec3_len, vec3_scale, vec3_sub, wrap_angle_deg,
+    Quat, shortest_angle_delta_deg, sqrtf, vec3_add, vec3_len, vec3_scale, vec3_sub, wrap_angle_deg,
 };
 use crate::sync_math::{EvaluatedPose, PoseSnapshot, hermite_or_lerp_pos};
 
@@ -48,6 +48,11 @@ pub struct Reach {
     pub pull: f32,
     /// What was foreseen wrong is down to a third after this.
     pub fade_ms: f32,
+    /// How hard it may be steered back: its speed changes by no more than `hardest`, in m/s², nor its step from one frame
+    /// to the next by more than `jolt_m`, which is seen as a jump. What it takes to be right again is spread over as many
+    /// frames as that needs.
+    pub hardest: f32,
+    pub jolt_m: f32,
     /// Farther than this from where it is shown is a jump: there at once.
     pub jump_m: f32,
 }
@@ -57,6 +62,8 @@ pub const ON_FOOT: Reach = Reach {
     ahead_ms: 120.0,
     pull: 16.0,
     fade_ms: 80.0,
+    hardest: 120.0,
+    jolt_m: 0.09,
     jump_m: 6.0,
 };
 /// A vehicle changes its way slowly, and covers a lot of it.
@@ -64,6 +71,8 @@ pub const IN_VEHICLE: Reach = Reach {
     ahead_ms: 260.0,
     pull: 14.0,
     fade_ms: 130.0,
+    hardest: 70.0,
+    jolt_m: 0.06,
     jump_m: 12.0,
 };
 
@@ -79,8 +88,13 @@ const PULL_OVER_MS: (i32, i32) = (45, 260);
 /// How long a line that was slow is not trusted: so many spans of so many ms.
 const TOOK_SPANS: usize = 4;
 const TOOK_SPAN_MS: i32 = 700;
+/// Longer than this between two looks nothing was on the screen of this PC.
+const UNSEEN_MS: f32 = 400.0;
 /// A speed that changes by more than this, in m/s, from one place to the next is a crash or a rescue, not a pull.
 const CRASH_MPS: f32 = 9.0;
+/// For so long after one they are steered back this hard, in m/s².
+const CRASH_MS: i32 = 400;
+const CRASH_MPSS: f32 = 250.0;
 
 /// What a look at a player finds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,11 +112,13 @@ pub struct Course {
     len: usize,
     /// How the speed of the last place has been changing, in m/s².
     pull: [f32; 3],
-    /// What is shown less what is right, and still fades: metres, and degrees of heading, pitch and roll.
-    off: [f32; 3],
-    /// The part of it the last look left.
-    left: f32,
+    /// Where they were drawn last and how fast, and how long before that the look before it was.
+    drawn: ([f32; 3], [f32; 3]),
+    step_ms: f32,
+    /// What is shown less what is right, and still fades: degrees of heading, pitch and roll.
     turned: [f32; 3],
+    /// They ran into something at this moment of theirs: that is no wrong guess to be made good gently.
+    crashed: Option<u32>,
     /// The moment of theirs shown last, and when that was.
     shown: Option<(u32, u32)>,
     /// How long their packets took at the most, in this span of time and each of those before it, and when it began.
@@ -136,9 +152,10 @@ impl Course {
             known: [NOWHERE; KNOWN],
             len: 0,
             pull: [0.0; 3],
-            off: [0.0; 3],
-            left: 1.0,
+            drawn: ([0.0; 3], [0.0; 3]),
+            step_ms: 0.0,
             turned: [0.0; 3],
+            crashed: None,
             shown: None,
             took_ms: [0.0; TOOK_SPANS],
             span_ms: 0,
@@ -219,7 +236,8 @@ impl Course {
         let before = self.shown.and_then(|(at, _)| self.right_at(at));
         if let Some(last) = self.newest() {
             let step = since(place.stamp_ms, last.stamp_ms);
-            if (5..=250).contains(&step) {
+            // (Who stands says so less often: it says nothing of how far apart their places are when they go.)
+            if (5..=250).contains(&step) && vec3_len(last.vel) > 0.1 {
                 self.every_ms += (step as f32 - self.every_ms) * 0.125;
             }
         }
@@ -229,13 +247,21 @@ impl Course {
             return;
         }
         self.pull = self.pull_of_last(reach);
+        // (No speed at all, from one place to the next, is a game that stands still, and then one that goes on.)
+        let known = &self.known[..self.len];
+        if let [.., last, now] = known
+            && now.vel != [0.0; 3]
+            && last.vel != [0.0; 3]
+            && vec3_len(vec3_sub(now.vel, last.vel)) > CRASH_MPS
+        {
+            self.crashed = Some(now.stamp_ms);
+        }
         let (Some((at, _)), Some(before)) = (self.shown, before) else {
             return;
         };
         let Some(right) = self.right_at(at) else {
             return;
         };
-        self.off = vec3_add(self.off, vec3_sub(before.pos, right.pos));
         let turns = [
             (right.yaw_deg, before.yaw_deg),
             (right.pitch_deg, before.pitch_deg),
@@ -243,10 +269,6 @@ impl Course {
         ];
         for (off, (right, before)) in self.turned.iter_mut().zip(turns) {
             *off = wrap_angle_deg(*off + shortest_angle_delta_deg(right, before));
-        }
-        if vec3_len(self.off) > reach.jump_m + 0.3 * vec3_len(place.vel) {
-            (self.off, self.turned) = ([0.0; 3], [0.0; 3]);
-            self.jumps = self.jumps.saturating_add(1);
         }
     }
 
@@ -365,62 +387,62 @@ impl Course {
 
     /// Where to draw them at `now_ms`; call it once a frame. `least_late_ms`: how late they are shown at the least.
     pub fn look(&mut self, now_ms: u32, reach: &Reach, least_late_ms: f32) -> Option<Shown> {
-        let first = self.shown.is_none();
         let dt = self
             .shown
-            .map_or(16.0, |(_, was)| since(now_ms, was).clamp(0, 1_000) as f32);
+            .map(|(_, was)| since(now_ms, was).clamp(0, 1_000) as f32);
         let want = (self.due_ms() - reach.ahead_ms)
             .max(least_late_ms)
             .clamp(0.0, LATE_MOST_MS);
-        let turn = dt * if want > self.late_ms { 0.25 } else { 0.12 };
-        self.late_ms = if first {
-            want
-        } else {
+        self.late_ms = dt.map_or(want, |dt| {
+            let turn = dt * if want > self.late_ms { 0.25 } else { 0.12 };
             self.late_ms + (want - self.late_ms).clamp(-turn, turn)
-        };
+        });
         let at = now_ms.wrapping_sub(self.late_ms as u32);
         let right = self.right_at(at)?;
         self.shown = Some((at, now_ms));
-        let left = fades(dt, reach.fade_ms);
-        self.left = left;
-        self.off = vec3_scale(self.off, left);
-        self.turned = vec3_scale(self.turned, left);
-        if vec3_len(self.off) < 0.001 {
-            self.off = [0.0; 3];
-        }
+        self.step_ms = dt.unwrap_or(0.0);
+        let was = self.drawn;
+        self.drawn = match dt {
+            // (Not looked at for long: this PC's own game stood still, and nothing was seen meanwhile.)
+            Some(dt) if dt < UNSEEN_MS => {
+                let crashed = self.crashed.is_some_and(|t| since(at, t) < CRASH_MS);
+                let hardest = if crashed { CRASH_MPSS } else { reach.hardest };
+                let next = goes_on(was, &right, dt, &Reach { hardest, ..*reach });
+                self.jumps += u32::from(next.is_none());
+                next.unwrap_or((right.pos, right.vel))
+            }
+            _ => (right.pos, right.vel),
+        };
+        self.turned = vec3_scale(self.turned, fades(self.step_ms, reach.fade_ms));
         let [yaw_deg, pitch_deg, roll_deg] = [
             wrap_angle_deg(right.yaw_deg + self.turned[0]),
             wrap_angle_deg(right.pitch_deg + self.turned[1]),
             wrap_angle_deg(right.roll_deg + self.turned[2]),
         ];
         let pose = EvaluatedPose {
-            pos: vec3_add(right.pos, self.off),
+            pos: self.drawn.0,
             yaw_deg,
             pitch_deg,
             roll_deg,
             rot_quat: Quat::from_euler_zxy_deg(yaw_deg, pitch_deg, roll_deg),
             ..right
         };
-        // (Of what is left now, this part goes until the next look.)
-        let goes = if dt > 0.0 {
-            -(1.0 - left) * 1000.0 / dt
-        } else {
-            0.0
-        };
         Some(Shown {
             pose,
-            mends: vec3_scale(self.off, goes),
+            mends: vec3_sub(self.drawn.1, right.vel),
         })
     }
 
-    /// They were drawn at `pos` until the last look, and go from there to where they are: where they are now.
-    pub fn goes_from(&mut self, pos: [f32; 3]) -> [f32; 3] {
+    /// They were held at `pos` until the last look, and go from there to where they are: where they are drawn now, and
+    /// the speed to add to theirs ([`Shown::mends`]).
+    pub fn goes_from(&mut self, pos: [f32; 3], reach: &Reach) -> ([f32; 3], [f32; 3]) {
         let right = self.shown.and_then(|(at, _)| self.right_at(at));
         let Some(right) = right else {
-            return pos;
+            return (pos, [0.0; 3]);
         };
-        self.off = vec3_scale(vec3_sub(pos, right.pos), self.left);
-        vec3_add(right.pos, self.off)
+        let held = (pos, [0.0; 3]);
+        self.drawn = goes_on(held, &right, self.step_ms, reach).unwrap_or((right.pos, right.vel));
+        (self.drawn.0, vec3_sub(self.drawn.1, right.vel))
     }
 
     /// How far past the last place known they were shown last.
@@ -431,6 +453,51 @@ impl Course {
             .map(|((at, _), last)| since(at, last.stamp_ms));
         ahead.unwrap_or(0).max(0) as u32
     }
+}
+
+/// The next place of what was drawn at `pos` with `vel`, `dt` ms later, when it should be at `right`: as fast as they go,
+/// and faster or slower by what makes up for the rest, never changing its speed by more in a frame than is seen as going.
+/// `None`: too far away for that.
+fn goes_on(
+    (pos, vel): ([f32; 3], [f32; 3]),
+    right: &EvaluatedPose,
+    dt: f32,
+    reach: &Reach,
+) -> Option<([f32; 3], [f32; 3])> {
+    if dt < 0.5 {
+        return Some((pos, vel));
+    }
+    let s = dt * 0.001;
+    // What is missing, if both went on as they should.
+    let off = vec3_sub(vec3_sub(right.pos, vec3_scale(right.vel, s)), pos);
+    let far = vec3_len(off);
+    if far > reach.jump_m + 0.3 * vec3_len(right.vel) {
+        return None;
+    }
+    let hardest = if reach.hardest >= CRASH_MPSS {
+        reach.hardest
+    } else {
+        // (A game of less than 15 frames a second cannot be held to it: they would never get there.)
+        let s = s.min(1.0 / 15.0);
+        (reach.jolt_m / (s * s)).min(reach.hardest)
+    };
+    // As fast as it can still be stopped from: `v² = 2 a s`.
+    let gain = (1.0 - fades(dt, reach.fade_ms)) / s;
+    let makes_up = (gain * far).min(0.8 * sqrtf(2.0 * hardest * far));
+    let wanted = if far > 0.001 {
+        vec3_add(right.vel, vec3_scale(off, makes_up / far))
+    } else {
+        right.vel
+    };
+    let change = vec3_sub(wanted, vel);
+    let hard = vec3_len(change);
+    let most = hardest * s;
+    let vel = if hard > most {
+        vec3_add(vel, vec3_scale(change, most / hard))
+    } else {
+        wanted
+    };
+    Some((vec3_add(pos, vec3_scale(vel, s)), vel))
 }
 
 fn pose(p: &PoseSnapshot) -> EvaluatedPose {
@@ -570,44 +637,107 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_guess_fades_and_nobody_jumps() {
-        // It stops dead between two packets.
+    fn a_wrong_guess_is_made_good_and_nobody_jumps() {
+        // It stops dead between two packets: its game stands still, or it ran into something.
         let mut course = Course::new();
-        for t in (0..=360u32).step_by(36) {
-            course.hear(at(t, 20.0, 0.0), t + 20, &IN_VEHICLE);
+        for (halts, vel, jolt, most) in [(false, 0.1, 0.07, 9.5), (true, 0.0, 0.02, 11.5)] {
+            course = Course::new();
+            for t in (0..=360u32).step_by(36) {
+                course.hear(at(t, 20.0, 0.0), t + 20, &IN_VEHICLE);
+            }
+            let mut was = course.look(400, &IN_VEHICLE, 0.0).unwrap().pose.pos[0];
+            let stands = PoseSnapshot {
+                stamp_ms: 396,
+                pos: [7.3, 0.0, 5.0],
+                vel: [vel, 0.0, 0.0],
+                ..Default::default()
+            };
+            course.hear(stands, 420, &IN_VEHICLE);
+            let (mut went, mut far) = (20.0 * 0.016, 0.0f32);
+            for now in (416..2_200).step_by(16) {
+                let seen = course.look(now, &IN_VEHICLE, 0.0).unwrap();
+                let step = seen.pose.pos[0] - was;
+                assert!(
+                    (step - went).abs() < jolt,
+                    "{went} m, then {step} m at {now}, {halts}"
+                );
+                // The speed it is given is the one that brings it there.
+                assert!((seen.mends[0] + seen.pose.vel[0] - step / 0.016).abs() < 0.01);
+                (was, went, far) = (seen.pose.pos[0], step, far.max(seen.pose.pos[0]));
+            }
+            assert!(
+                (was - 7.3).abs() < 0.05 && far < most,
+                "{was} m, {far} m at the most, {halts}"
+            );
+            assert_eq!(course.take_jumps(), 0);
         }
-        let mut was = course.look(400, &IN_VEHICLE, 0.0).unwrap().pose.pos[0];
-        let stands = PoseSnapshot {
-            stamp_ms: 396,
-            pos: [7.3, 0.0, 5.0],
-            ..Default::default()
-        };
-        course.hear(stands, 420, &IN_VEHICLE);
-        for now in (416..1_500).step_by(16) {
-            let seen = course.look(now, &IN_VEHICLE, 0.0).unwrap();
-            let step = seen.pose.pos[0] - was;
-            assert!(step <= 0.001 && step > -0.15, "{step} m at {now}");
-            was = seen.pose.pos[0];
-            // What is given to go there is what is gone at the next look.
-            assert!(seen.mends[0] <= 0.0);
-        }
-        assert!((was - 7.3).abs() < 0.01, "{was}");
-        assert_eq!(course.take_jumps(), 0);
         // Far away is there at once.
         course.hear(
             PoseSnapshot {
-                stamp_ms: 1_500,
+                stamp_ms: 2_200,
                 pos: [90.0, 0.0, 5.0],
                 ..Default::default()
             },
-            1_510,
+            2_210,
             &IN_VEHICLE,
         );
         assert_eq!(
-            course.look(1_520, &IN_VEHICLE, 0.0).unwrap().pose.pos[0],
+            course.look(2_220, &IN_VEHICLE, 0.0).unwrap().pose.pos[0],
             90.0
         );
         assert_eq!(course.take_jumps(), 1);
+    }
+
+    /// The game of who drives stands still for a quarter of a second, says so, and goes on from there.
+    #[test]
+    fn a_hitch_of_another_pc_is_no_jolt_here() {
+        let drives = |t: u32| at(t.min(720) + t.max(970) - 970, 22.0, 0.0);
+        let mut packets = std::vec::Vec::new();
+        for t in (0..=720u32).chain(970..3_000).filter(|t| t % 36 == 0) {
+            packets.push(PoseSnapshot {
+                stamp_ms: t,
+                ..drives(t)
+            });
+        }
+        packets.push(PoseSnapshot {
+            stamp_ms: 800,
+            vel: [0.0; 3],
+            ..drives(720)
+        });
+        packets.sort_by_key(|p| p.stamp_ms);
+        for (every, jolt) in [(16u32, 0.03), (36, 0.065), (66, 0.065)] {
+            let mut course = Course::new();
+            let (mut was, mut went) = (None, None::<f32>);
+            for now in (0..3_000u32).step_by(every as usize) {
+                let came = now.saturating_sub(every)..now;
+                for p in packets.iter().filter(|p| came.contains(&(p.stamp_ms + 40))) {
+                    course.hear(*p, p.stamp_ms + 40, &IN_VEHICLE);
+                }
+                let Some(seen) = course.look(now, &IN_VEHICLE, 0.0).filter(|_| now > 400) else {
+                    continue;
+                };
+                let x = seen.pose.pos[0];
+                let step = was.map(|was: f32| x - was);
+                if let (Some(step), Some(went)) = (step, went) {
+                    assert!(
+                        (step - went).abs() <= jolt,
+                        "{went} m, then {step} m at {now} of {every}"
+                    );
+                    assert!(
+                        step > -0.05,
+                        "it goes backwards: {step} m at {now} of {every}"
+                    );
+                }
+                (was, went) = (Some(x), step);
+                if now > 2_200 {
+                    assert!(
+                        (x - drives(now).pos[0]).abs() < 0.15,
+                        "{x} m at {now} of {every}"
+                    );
+                }
+            }
+            assert_eq!(course.take_jumps(), 0);
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ struct Ways {
     foot: Course,
     vehicle: Course,
     clock: PeerClock,
+    /// The last moment they gave, of their clock and of this PC's.
+    said: Option<(u32, u32)>,
     /// When they were last asked for the time.
     asked_ms: u64,
 }
@@ -51,10 +53,18 @@ fn reach_of(vehicle: bool) -> &'static Reach {
     }
 }
 
+/// The most a word there and back is believed to take before the players' clocks are known, a fifth of a second later. The
+/// first measured in a session may be of its beginning, over a second: the line was then taken for that slow, and the
+/// player drawn a third of a second late for the first three.
+const GUESSED_RTT_MS: u32 = 240;
+
 /// The moment `stamp` of a player's clock is in this PC's, of a packet that came at `came_ms`. Until they said what their
 /// clock shows, or when they never do (an older game): by the packets that took the least time, and half of `rtt_ms`.
+///
+/// What is known of the way changes, and with it what every moment is taken for: a place must not seem older than the one
+/// before it for that, or it is taken for one that came late, and they stand until the next.
 fn moment_of(
-    (clock, guess): (&PeerClock, &mut SenderClockMapper),
+    (clock, said, guess): (&PeerClock, &mut Option<(u32, u32)>, &mut SenderClockMapper),
     stamp: u32,
     came_ms: u32,
     rtt_ms: Option<u32>,
@@ -62,11 +72,23 @@ fn moment_of(
     let guessed = guess.map_timestamp(stamp, came_ms);
     let at = match clock.ours(stamp) {
         Some(at) if stamp != 0 => at,
-        _ => guessed.wrapping_sub(rtt_ms.unwrap_or(0).min(1_000) / 2),
+        _ => guessed.wrapping_sub(rtt_ms.unwrap_or(0).min(GUESSED_RTT_MS) / 2),
     };
     // Nothing comes before it left, nor from long ago.
     let took = came_ms.wrapping_sub(at) as i32;
-    came_ms.wrapping_sub(took.clamp(0, 2_000) as u32)
+    let mut at = came_ms.wrapping_sub(took.clamp(0, 2_000) as u32);
+    let before = said.map(|(stamp_before, at)| (stamp.wrapping_sub(stamp_before) as i32, at));
+    if let Some((since @ 1..=1_000, before)) = before {
+        // (Three quarters of the time between the two at least.)
+        let least = before.wrapping_add((since as u32 * 3 / 4).max(1));
+        if at.wrapping_sub(least) as i32 <= 0 && came_ms.wrapping_sub(least) as i32 >= 0 {
+            at = least;
+        }
+    }
+    if before.is_none_or(|(since, _)| since > 0) {
+        *said = Some((stamp, at));
+    }
+    at
 }
 
 /// The places in a packet, on foot and of the vehicle they are in.
@@ -151,7 +173,7 @@ fn draw_now(peer: &mut RemotePeer, now_ms: u64) -> Drawn {
             pose.yaw_deg = peer.interp_heading_deg;
         } else if was {
             // From where they were held, not at once to where they should have been.
-            pose.pos = peer.ways.foot.goes_from(held);
+            (pose.pos, _) = peer.ways.foot.goes_from(held, reach);
         }
         peer.interp_pos = pose.pos;
         peer.interp_heading_deg = pose.yaw_deg.rem_euclid(360.0);
@@ -169,7 +191,7 @@ fn draw_now(peer: &mut RemotePeer, now_ms: u64) -> Drawn {
         pose.roll_deg = peer.interp_veh_roll_deg;
         pose.rot_quat = peer.interp_veh_quat;
     } else if was {
-        pose.pos = peer.ways.vehicle.goes_from(held);
+        (pose.pos, mends) = peer.ways.vehicle.goes_from(held, reach);
     }
     peer.interp_veh_pos = pose.pos;
     peer.interp_veh_quat = pose.rot_quat;
@@ -275,6 +297,7 @@ mod leonida_course_tests {
     #[test]
     fn a_place_is_never_from_the_future_nor_from_long_ago() {
         let (mut clock, mut guess) = (PeerClock::default(), SenderClockMapper::new());
+        let mut said = None;
         for (stamp, came) in [
             (1_000, 5_000),
             (1_040, 5_030),
@@ -282,13 +305,44 @@ mod leonida_course_tests {
             (4_000_000, 5_060),
             (0, 5_070),
         ] {
-            let at = moment_of((&clock, &mut guess), stamp, came, Some(40));
+            let clocks = (&clock, &mut said, &mut guess);
+            let at = moment_of(clocks, stamp, came, Some(40));
             assert!(
                 at <= came && came - at <= 2_000,
                 "{stamp}: {at}, came {came}"
             );
         }
         assert!(clock.hear(10_000, 3_020, 3_025, 10_045));
-        assert_eq!(moment_of((&clock, &mut guess), 3_100, 10_150, None), 10_100);
+        let clocks = (&clock, &mut None, &mut guess);
+        assert_eq!(moment_of(clocks, 3_100, 10_150, None), 10_100);
+    }
+
+    #[test]
+    fn a_slow_beginning_is_no_slow_line() {
+        let (clock, mut said, mut guess) = (PeerClock::default(), None, SenderClockMapper::new());
+        let at = moment_of((&clock, &mut said, &mut guess), 1_000, 6_000, Some(4_000));
+        assert!((5_880..=6_000).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn what_is_learnt_of_the_way_makes_no_place_older_than_the_one_before() {
+        let (clock, mut guess, mut said) = (PeerClock::default(), SenderClockMapper::new(), None);
+        let mut at = |stamp: u32, rtt: Option<u32>| {
+            moment_of((&clock, &mut said, &mut guess), stamp, stamp + 5_000, rtt)
+        };
+        // 300 ms there and back, which is known from the second packet on.
+        let (first, second) = (at(1_000, None), at(1_036, Some(300)));
+        assert!(second > first, "{first}, then {second}");
+        let mut last = second;
+        for stamp in (1_072..2_500).step_by(36) {
+            let now = at(stamp, Some(300));
+            assert!(now - last >= 27, "at {stamp}");
+            last = now;
+        }
+        let right = 2_500 - (2_500 - 1_072) % 36 + 4_850;
+        assert!(
+            last.abs_diff(right) <= 36,
+            "half of the way is taken off by then: {last}, not {right}"
+        );
     }
 }

@@ -18306,7 +18306,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             peer.ped_model = pkt.ped_model;
                         }
                         if !peer.has_valid_pose && pose_valid {
-                            let clocks = (&peer.ways.clock, &mut peer.clock_mapper);
+                            let clocks = (&peer.ways.clock, &mut peer.ways.said, &mut peer.clock_mapper);
                             let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
                             peer.has_valid_pose = true;
                             peer.last_pos = eff_ped_pos;
@@ -18350,7 +18350,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     && peer.has_valid_pose
                                     && in_veh == peer.in_vehicle
                                 {
-                                    let clocks = (&peer.ways.clock, &mut peer.clock_mapper);
+                                    let clocks = (&peer.ways.clock, &mut peer.ways.said, &mut peer.clock_mapper);
                                     let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
                                     let vehicle = in_veh.then_some(eff_veh_pos);
                                     let places = Places { at_ms, came_ms: arrival_ms as u32, foot: eff_ped_pos, vehicle };
@@ -18561,7 +18561,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         peer.ped_model = pkt.ped_model;
                     }
                     if pose_valid {
-                        let clocks = (&peer.ways.clock, &mut peer.clock_mapper);
+                        let clocks = (&peer.ways.clock, &mut peer.ways.said, &mut peer.clock_mapper);
                         let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
                         let ped_teleported = !peer.has_valid_pose
                             || dist3(peer.last_pos, eff_ped_pos) > 50.0;
@@ -18669,7 +18669,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     let mut clock_mapper = SenderClockMapper::new();
                     let mut ways = Ways::default();
                     if pose_valid {
-                        let clocks = (&ways.clock, &mut clock_mapper);
+                        let clocks = (&ways.clock, &mut ways.said, &mut clock_mapper);
                         let at_ms = moment_of(clocks, pkt.tx_stamp_ms, arrival_ms as u32, rtt_ms);
                         let vehicle = in_veh.then_some(eff_veh_pos);
                         let places = Places { at_ms, came_ms: arrival_ms as u32, foot: eff_ped_pos, vehicle };
@@ -22015,8 +22015,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             peer.parked_veh_pos = [0.0; 3];
             peer.parked_veh_door_mask = 0;
         }
-        let age = now.duration_since(peer.last_rx).as_secs_f32();
-        let riding_this_peer = riding_peer_now != 0 && riding_peer_now == peer.peer_id;
         // Leonida: where they are now (`leonida_course.rs`).
         let (evaluated_veh_pose, evaluated_ped_pose, target_vel) = draw_now(peer, now_ms);
         if peer.in_vehicle {
