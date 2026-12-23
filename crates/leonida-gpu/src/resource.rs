@@ -402,6 +402,20 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+impl Twin {
+    /// The title released its depth texture (`crate::roomfirst`).
+    fn note_released(&self) {
+        for texture in [Some(&self.colour), self.plane.as_ref()].into_iter().flatten() {
+            crate::roomfirst::released(&texture.texture, false, false, texture.bytes, texture.flags);
+        }
+        if let Some(through) = &self.through {
+            // SAFETY: a plain query of a live buffer.
+            let desc = unsafe { through.GetDesc() };
+            crate::roomfirst::released(through, false, false, desc.Width, desc.Flags.0 as u32);
+        }
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -2661,6 +2675,10 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    // At a frame reset of the title's, room for it first.
+    if d.flags & (TARGET | DEPTH | UNORDERED) != 0 || crate::regions::pool_range_of(at).is_some() {
+        crate::roomfirst::before_new();
+    }
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     // A read-only texture (no target, depth or unordered access) is made
     // committed not resident and handed to the paging queue
@@ -3013,6 +3031,10 @@ impl Drop for Resource {
                 use std::sync::atomic::Ordering::Relaxed;
                 let written = self.host.evented.load(Relaxed) || self.host.locked.load(Relaxed);
                 crate::roomfirst::released(&host.texture, host.pooled, written, host.bytes, host.flags);
+                // Memory of their own, though the depth texture be the pool's.
+                if let Some(twin) = &twin {
+                    twin.note_released();
+                }
             }
             crate::host::retire(host);
             if let Some(twin) = twin {

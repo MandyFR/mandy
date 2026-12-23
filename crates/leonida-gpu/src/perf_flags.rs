@@ -899,6 +899,14 @@ pub(crate) fn resize_room_first() -> bool {
     env_default_on(&ON, "LEONIDA_RESIZE_ROOM_FIRST", "at a change of the render size, the surfaces before leave the card first")
 }
 
+/// Whether, at a change of the render size, the alias pool's next layout takes
+/// the past one's heap where it fits in it (`LEONIDA_RESIZE_KEEP_POOL`,
+/// `crate::roomfirst`; on by default).
+pub(crate) fn resize_keep_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_KEEP_POOL", "at a change of the render size, the alias pool keeps its memory where it is enough")
+}
+
 /// Whether the title is asked to make its surfaces once more where some stayed
 /// in the PC's memory after a change (`LEONIDA_RESIZE_AGAIN`,
 /// `crate::roomfirst`; on by default).
@@ -1479,7 +1487,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 61] = [
+        let flags: [(&str, fn() -> bool); 62] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1516,6 +1524,7 @@ mod tests {
             ("LEONIDA_RESIZE_LET_GO", super::resize_let_go),
             ("LEONIDA_RESET_TARGET_VIEWS", super::reset_target_views),
             ("LEONIDA_RESIZE_ROOM_FIRST", super::resize_room_first),
+            ("LEONIDA_RESIZE_KEEP_POOL", super::resize_keep_pool),
             ("LEONIDA_RESIZE_AGAIN", super::resize_again),
             ("LEONIDA_LIST_TAKE_GUARD", super::list_take_guard),
             ("LEONIDA_STAGE_EXITED_THREADS", super::stage_exited_threads),

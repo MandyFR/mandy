@@ -794,6 +794,9 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<Where> {
+    if crate::regions::pool_range_of(address).is_some() {
+        crate::roomfirst::before_new();
+    }
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -1924,12 +1927,23 @@ fn lay_out_with(
             Alignment: alignment,
             Flags: flags[n],
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-        let Some(heap) = made.as_ref().ok().and(heap) else {
+        // At a frame reset of the title's: the past layout's heap, already on
+        // the card, where this layout fits in it.
+        if let Some(heap) = crate::roomfirst::past_heap(&desc) {
+            held += heap_size(&heap);
+            heaps.push(heap);
+            continue;
+        }
+        let mut error = None;
+        let made = crate::roomfirst::on_card(desc.SizeInBytes, || {
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            error = unsafe { host.device.CreateHeap(&desc, &mut heap) }.err();
+            heap
+        });
+        let Some(heap) = made else {
             tracing::warn!(
-                error = ?made.err(),
+                ?error,
                 bytes = desc.SizeInBytes,
                 "alias pool: no heap for its host copies: each gets memory of its own"
             );
@@ -2031,6 +2045,11 @@ fn lay_out_with(
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Relaxed);
     Ok(Layout { id, range, placement, heaps, held, places, uses, released: HashSet::new() })
+}
+
+pub(crate) fn heap_size(heap: &ID3D12Heap) -> u64 {
+    // SAFETY: a plain query of a live heap.
+    unsafe { heap.GetDesc() }.SizeInBytes
 }
 
 /// The title's page under each 64 KiB of the member at `[address, end)`, by
