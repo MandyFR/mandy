@@ -248,7 +248,7 @@
         "look.start.invert_y.label": "Oben und unten umkehren",
         "look.start.mfg_unlocker.about": "DLSS-Bildgenerierung auf Karten, die weniger anbieten. Braucht NVIDIAs Streamline-Dateien.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "Die Tasten auf dem Bildschirm. Auto folgt dem angeschlossenen Controller.",
+        "look.start.prompts.about": "Die Tasten auf dem Bildschirm. Auto folgt dem, was du gerade benutzt, Controller oder Tastatur.",
         "look.start.prompts.label": "Tastensymbole",
         "look.start.sensitivity.about": "Wie schnell sich die Kamera mit der Maus dreht.",
         "look.start.sensitivity.label": "Mausempfindlichkeit",

@@ -247,7 +247,7 @@
         "look.start.invert_y.label": "反轉上下",
         "look.start.mfg_unlocker.about": "在原本支援較少的顯示卡上使用 DLSS 影格生成。需要 NVIDIA Streamline 檔案。",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "螢幕上顯示的按鍵圖示。自動：跟隨所連接的手把。",
+        "look.start.prompts.about": "螢幕上顯示的按鍵圖示。自動：跟隨你正在使用的手把或鍵盤。",
         "look.start.prompts.label": "按鈕圖示",
         "look.start.sensitivity.about": "鏡頭隨滑鼠轉動的速度。",
         "look.start.sensitivity.label": "滑鼠靈敏度",

@@ -247,7 +247,7 @@
     "look.start.invert_y.label": "Инвертировать верх и низ",
     "look.start.mfg_unlocker.about": "Генерация кадров DLSS на картах, где её меньше. Нужны файлы Streamline от NVIDIA.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
-    "look.start.prompts.about": "Кнопки на экране. Авто подстраивается под подключённый геймпад.",
+    "look.start.prompts.about": "Кнопки на экране. Авто показывает то, чем ты играешь: геймпад или клавиатуру.",
     "look.start.prompts.label": "Иконки кнопок",
     "look.start.sensitivity.about": "Как быстро камера поворачивается за мышью.",
     "look.start.sensitivity.label": "Чувствительность мыши",

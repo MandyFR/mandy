@@ -246,7 +246,7 @@
         "look.start.invert_y.label": "Invertir arriba y abajo",
         "look.start.mfg_unlocker.about": "La generación de imágenes de DLSS en tarjetas que ofrecen menos. Necesita los archivos Streamline de NVIDIA.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "Los botones que salen en pantalla. Auto sigue al mando conectado.",
+        "look.start.prompts.about": "Los botones que salen en pantalla. Auto sigue lo que usas en cada momento, mando o teclado.",
         "look.start.prompts.label": "Iconos de botones",
         "look.start.sensitivity.about": "La velocidad con la que gira la cámara con el ratón.",
         "look.start.sensitivity.label": "Sensibilidad del ratón",

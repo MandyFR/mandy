@@ -135,42 +135,49 @@ pub fn run(
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LEONIDA_PROMPTS=auto (default), chosen once at start:
+    //   LEONIDA_PROMPTS=auto (default), followed as the player goes from one to the other:
     //     LEONIDA_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LEONIDA_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //     the last device used                   -> its prompts
+    //     none used yet                          -> those of the pad connected, else key caps
     //   LEONIDA_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LEONIDA_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LEONIDA_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("LEONIDA_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
-            PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
-        };
-        if let Some(style) = style {
-            let label = match style {
-                leonida_game::prompts::Style::PlayStation => "PlayStation symbols",
-                leonida_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == leonida_game::prompts::Style::KeyCaps
-                && leonida_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                leonida_game::prompts::use_bound_keys(
-                    leonida_hle::modules::gameinput::mouse::bound_keys(),
-                );
-                leonida_game::prompts::use_printed_signs(
-                    leonida_hle::modules::gameinput::mouse::printed_signs(),
-                );
+        use leonida_game::prompts::{self, Style};
+        use leonida_hle::modules::gameinput::{self, LastInput};
+        let plan = prompt_plan(
+            prompts_asked(std::env::var_os("LEONIDA_PROMPTS").as_deref()),
+            gameinput::mouse::controls_mode(),
+        );
+        if plan != PromptPlan::Xbox && gameinput::mouse::mnk_enabled() {
+            prompts::use_bound_keys(gameinput::mouse::bound_keys());
+            prompts::use_printed_signs(gameinput::mouse::printed_signs());
+        }
+        let chosen: Option<(&str, Vec<Style>, prompts::hook::Pick)> = match plan {
+            PromptPlan::Xbox => None,
+            PromptPlan::Fixed(style) => {
+                let label = match style {
+                    Style::PlayStation => "PlayStation symbols",
+                    Style::KeyCaps => "Keyboard key caps",
+                };
+                Some((label, vec![style], Box::new(move || Some(style))))
             }
-            
-            if let Some(b) = build {
-                match unsafe { leonida_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
+            PromptPlan::Followed if build.is_none() => None,
+            PromptPlan::Followed => {
+                let input = gameinput::auto_prompt_input();
+                let pick = move || match input() {
+                    LastInput::KeyboardMouse => Some(Style::KeyCaps),
+                    LastInput::PlayStationPad => Some(Style::PlayStation),
+                    LastInput::Pad => None,
+                };
+                Some(("the device in use", vec![Style::KeyCaps, Style::PlayStation], Box::new(pick)))
+            }
+        };
+        if let (Some((label, styles, pick)), Some(b)) = (chosen, build) {
+            // SAFETY: the image is mapped and bound, and no title thread runs yet.
+            match unsafe { prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                Ok(()) => println!("prompts        {label}: hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
         leonida_hle::modules::gameinput::install_dualsense_triggers();
@@ -296,6 +303,9 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { leonida_hle::mapmouse::install(image.base()) };
+    // And a marker set on it goes where the cursor is.
+    // SAFETY: as above.
+    unsafe { leonida_hle::mapmark::install_for(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -969,57 +979,33 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
-/// The prompt style `LEONIDA_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`LEONIDA_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
-fn auto_prompt_style() -> Option<leonida_game::prompts::Style> {
-    use leonida_hle::modules::gameinput::{self, mouse::ControlsMode};
-    let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(
-        mode,
-        gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
-    );
-    tracing::info!(
-        controls = match mode {
-            ControlsMode::Mnk => "mnk",
-            ControlsMode::Pad => "pad",
-            ControlsMode::Auto => "auto",
-        },
-        style = match style {
-            Some(leonida_game::prompts::Style::KeyCaps) => "key caps",
-            Some(leonida_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
-        },
-        "prompts: LEONIDA_PROMPTS=auto picked the button style"
-    );
-    style
+/// What the prompts show ([`prompt_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptPlan {
+    /// The device in use, as the player goes from one to the other
+    /// (`gameinput::auto_prompt_input`).
+    Followed,
+    /// One style, whatever is used.
+    Fixed(leonida_game::prompts::Style),
+    /// The title's own prompts: no hook.
+    Xbox,
 }
 
-/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
-/// (an empty XInput slot is slow to answer).
-fn pick_prompt_style(
-    mode: leonida_hle::modules::gameinput::mouse::ControlsMode,
-    playstation_pad: impl FnOnce() -> bool,
-    xinput_pad: impl FnOnce() -> bool,
-) -> Option<leonida_game::prompts::Style> {
-    use leonida_game::prompts::Style;
+/// `LEONIDA_PROMPTS=auto` follows the device in use, but with the mouse and
+/// keyboard asked for (`LEONIDA_CONTROLS=mnk`), which shows key caps.
+fn prompt_plan(asked: PromptsAsked, mode: leonida_hle::modules::gameinput::mouse::ControlsMode) -> PromptPlan {
     use leonida_hle::modules::gameinput::mouse::ControlsMode;
-    if mode == ControlsMode::Mnk {
-        Some(Style::KeyCaps)
-    } else if playstation_pad() {
-        Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
-        None
-    } else {
-        Some(Style::KeyCaps)
+    match asked {
+        PromptsAsked::Auto if mode == ControlsMode::Mnk => PromptPlan::Fixed(leonida_game::prompts::Style::KeyCaps),
+        PromptsAsked::Auto => PromptPlan::Followed,
+        PromptsAsked::Xbox => PromptPlan::Xbox,
+        PromptsAsked::Forced(style) => PromptPlan::Fixed(style),
     }
 }
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+    use super::{PromptPlan, PromptsAsked, prompt_plan, prompts_asked};
     use leonida_game::prompts::Style;
     use leonida_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
@@ -1048,34 +1034,18 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(prompt_plan(PromptsAsked::Auto, ControlsMode::Mnk), PromptPlan::Fixed(Style::KeyCaps));
     }
 
     #[test]
-    fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
-    }
-
-    #[test]
-    fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
-    }
-
-    #[test]
-    fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
-    }
-
-    #[test]
-    fn mnk_never_asks_about_pads() {
-        let style = pick_prompt_style(
-            ControlsMode::Mnk,
-            || panic!("PlayStation check asked"),
-            || panic!("XInput check asked"),
-        );
-        assert_eq!(style, Some(Style::KeyCaps));
+    fn auto_follows_the_device_in_use_and_a_style_asked_for_stays() {
+        for mode in [ControlsMode::Auto, ControlsMode::Pad] {
+            assert_eq!(prompt_plan(PromptsAsked::Auto, mode), PromptPlan::Followed);
+        }
+        for mode in [ControlsMode::Auto, ControlsMode::Pad, ControlsMode::Mnk] {
+            assert_eq!(prompt_plan(PromptsAsked::Xbox, mode), PromptPlan::Xbox);
+            assert_eq!(prompt_plan(PromptsAsked::Forced(Style::PlayStation), mode), PromptPlan::Fixed(Style::PlayStation));
+        }
     }
 }
 

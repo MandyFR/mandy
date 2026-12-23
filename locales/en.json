@@ -245,7 +245,7 @@
         "look.start.invert_y.label": "Invert up and down",
         "look.start.mfg_unlocker.about": "DLSS frame generation on cards that do not offer as much. Needs NVIDIA’s Streamline files.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "The buttons shown on the screen. Auto follows the gamepad plugged in.",
+        "look.start.prompts.about": "The buttons shown on the screen. Auto follows what you have in hand, gamepad or keyboard.",
         "look.start.prompts.label": "Button icons",
         "look.start.sensitivity.about": "How fast the camera turns with the mouse.",
         "look.start.sensitivity.label": "Mouse sensitivity",

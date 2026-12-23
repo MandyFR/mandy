@@ -245,7 +245,7 @@
         "look.start.invert_y.label": "Inverti su e giù",
         "look.start.mfg_unlocker.about": "La generazione di fotogrammi DLSS su schede che ne offrono meno. Servono i file Streamline di NVIDIA.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "I tasti mostrati a schermo. Auto segue il controller collegato.",
+        "look.start.prompts.about": "I tasti mostrati a schermo. Auto segue quello che stai usando, controller o tastiera.",
         "look.start.prompts.label": "Icone dei pulsanti",
         "look.start.sensitivity.about": "La velocità con cui la telecamera gira con il mouse.",
         "look.start.sensitivity.label": "Sensibilità del mouse",

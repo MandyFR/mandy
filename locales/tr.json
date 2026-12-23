@@ -245,7 +245,7 @@
         "look.start.invert_y.label": "Yukarı ve aşağıyı ters çevir",
         "look.start.mfg_unlocker.about": "Daha azını sunan kartlarda DLSS kare üretimi. NVIDIA’nın Streamline dosyaları gerekir.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "Ekranda gösterilen tuşlar. Otomatik, takılı kola uyar.",
+        "look.start.prompts.about": "Ekranda gösterilen tuşlar. Otomatik, o an kullandığın kola veya klavyeye uyar.",
         "look.start.prompts.label": "Düğme simgeleri",
         "look.start.sensitivity.about": "Kameranın fareyle ne kadar hızlı döndüğü.",
         "look.start.sensitivity.label": "Fare hassasiyeti",

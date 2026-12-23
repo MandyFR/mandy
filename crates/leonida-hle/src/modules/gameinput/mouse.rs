@@ -2830,10 +2830,12 @@ fn os_post_cursor_sync(hwnd: usize) {
 }
 
 #[cfg(windows)]
-fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+/// The packet's relative motion, and whether a mouse sent it: with no device behind
+/// it, another program did (a pad mapped to the mouse).
+fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32, bool)> {
     #[cfg(test)]
     if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
-        return delta;
+        return delta.map(|(dx, dy)| (dx, dy, true));
     }
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
@@ -2860,7 +2862,7 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     if (m.usFlags & 1) != 0 {
         return None;
     }
-    Some((m.lLastX, m.lLastY))
+    Some((m.lLastX, m.lLastY, !raw.header.hDevice.is_null()))
 }
 
 #[cfg(windows)]
@@ -3250,6 +3252,12 @@ pub fn handle_window_message(
         // (The settings menu takes the mouse here too.)
         return answer_set_cursor(hwnd, message, lparam, crate::settings::is_open());
     }
+    if matches!(
+        message,
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL
+    ) {
+        super::note_input(super::LastInput::KeyboardMouse, "mouse button or wheel");
+    }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
         && raw_input_hwnd() == 0
@@ -3517,12 +3525,16 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
-            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+            if let Some((dx, dy, hand)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
+                    if hand {
+                        // The prompts go to keyboard/mouse once a hand moves the mouse.
+                        super::mouse_moved(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), 1);
+                    }
                     MOUSE_TRAVEL.fetch_add(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), Ordering::Relaxed);
                 }
                 // The direct camera's share (LEONIDA_MOUSE_CAMERA=direct; nothing otherwise).
@@ -3753,14 +3765,15 @@ fn apply_driving_overrides(
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
+    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S, and
+    // so do the radial wheel's categories.
+    if cinematic || radial_wheel_active {
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
         *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        if (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
     }
@@ -5061,6 +5074,19 @@ pub(crate) mod tests {
             0,
             "LMB must not press RB while the radial wheel is open"
         );
+        // It stays RT there, and RMB LT, beside W / S.
+        for (held, mb, triggers) in [
+            (&[][..], 0, (0.0, 0.0)),
+            (&[][..], MB_LEFT, (0.0, 1.0)),
+            (&[][..], MB_RIGHT, (1.0, 0.0)),
+            (&[ks(b'S')][..], MB_LEFT, (1.0, 1.0)),
+            (&[ks(b'W')][..], MB_RIGHT, (1.0, 1.0)),
+        ] {
+            let trigger = |hard: u32| f32::from(u8::from(mb & hard != 0));
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, trigger(MB_RIGHT), trigger(MB_LEFT), 0.0);
+            apply_driving_overrides(&cfg, held, mb, true, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!((buttons, (lt, rt)), (0, triggers), "{mb:#x}");
+        }
 
         // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);

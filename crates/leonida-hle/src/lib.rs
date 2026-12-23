@@ -40,6 +40,7 @@ mod rear_speakers;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+pub mod mapmark;
 pub mod mapmouse;
 pub mod memcheck;
 pub mod settings;

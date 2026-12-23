@@ -244,7 +244,7 @@
         "look.start.invert_y.label": "Odwróć górę i dół",
         "look.start.mfg_unlocker.about": "Generowanie klatek DLSS na kartach, które oferują mniej. Wymaga plików Streamline od NVIDIA.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "Przyciski pokazywane na ekranie. Auto dopasowuje się do podłączonego kontrolera.",
+        "look.start.prompts.about": "Przyciski pokazywane na ekranie. Auto dopasowuje się do tego, czego używasz: kontrolera lub klawiatury.",
         "look.start.prompts.label": "Ikony przycisków",
         "look.start.sensitivity.about": "Jak szybko kamera obraca się za myszą.",
         "look.start.sensitivity.label": "Czułość myszy",

@@ -288,6 +288,293 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for live auto-switching prompts
+/// (`LEONIDA_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button/wheel, or deliberate mouse movement.
+    KeyboardMouse,
+    /// An Xbox / generic host pad read through XInput or SDL.
+    Pad,
+    /// A DualSense / DualSense Edge / DualShock 4 read over native HID or SDL.
+    PlayStationPad,
+}
+
+/// [`LastInput`] encoded as a u8; 0 until any input is seen.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+/// The device the player uses now is `input`, for the prompts; `why` says
+/// what told it, in the log when the device changes.
+pub(crate) fn note_input(input: LastInput, why: &'static str) {
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    const MOST_LINES: u32 = 300;
+    let before = LastInput::from_code(LAST_INPUT.swap(input.code(), Ordering::Relaxed));
+    if before != Some(input) {
+        #[cfg(windows)]
+        leonida_game::prompts::hook::note_switch();
+        if LINES.fetch_add(1, Ordering::Relaxed) < MOST_LINES {
+            tracing::info!(from = ?before, to = ?input, why, "prompts: the device in use changed");
+        }
+    }
+}
+
+/// How far a stick or trigger moves, from where it last told something,
+/// before it tells that the pad is in use: a worn stick's drift and a
+/// trigger held still tell it once, not on every poll.
+const PAD_MOVE: f32 = 0.25;
+
+/// Per pad, where its buttons, sticks and triggers were when they last told
+/// that the pad is in use.
+#[derive(Default)]
+struct PadMotion {
+    slots: [Option<PadState>; PADS],
+}
+
+impl PadMotion {
+    /// Whether `now` is a new press or a move of the pad last seen as `seen`:
+    /// a button that was up, or a stick or trigger [`PAD_MOVE`] from where it
+    /// last told. A pad just come is where it rests.
+    fn moved(seen: &mut Option<PadState>, now: Option<PadState>) -> bool {
+        let Some(now) = now else {
+            *seen = None;
+            return false;
+        };
+        let Some(was) = seen else {
+            *seen = Some(now);
+            return now.buttons != 0;
+        };
+        let mut moved = now.buttons & !was.buttons != 0;
+        was.buttons = now.buttons;
+        for (was, now) in [
+            (&mut was.left_trigger, now.left_trigger),
+            (&mut was.right_trigger, now.right_trigger),
+            (&mut was.left_x, now.left_x),
+            (&mut was.left_y, now.left_y),
+            (&mut was.right_x, now.right_x),
+            (&mut was.right_y, now.right_y),
+        ] {
+            if (now - *was).abs() > PAD_MOVE {
+                *was = now;
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// The kind of pad the player newly pressed or moved this poll, of the
+    /// host's pads (`ps_slots` marks the PlayStation ones); a PlayStation pad
+    /// first.
+    fn activity(&mut self, pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS]) -> Option<LastInput> {
+        let mut activity = None;
+        for ((seen, &pad), &is_ps) in self.slots.iter_mut().zip(pads).zip(ps_slots) {
+            if Self::moved(seen, pad) {
+                activity = match activity {
+                    Some(LastInput::PlayStationPad) => activity,
+                    _ if is_ps => Some(LastInput::PlayStationPad),
+                    _ => Some(LastInput::Pad),
+                };
+            }
+        }
+        activity
+    }
+}
+
+static PAD_MOTION: LazyLock<Mutex<PadMotion>> = LazyLock::new(Mutex::default);
+
+/// Keys that say nothing of a keyboard in the player's hands: the Windows
+/// and menu keys, Alt (Alt-Tab), Print Screen, the browser, volume and media
+/// keys, the gamepad's keys Windows names, and the IME's and typed
+/// characters' stand-ins.
+fn says_keyboard(virtual_key: u8) -> bool {
+    !matches!(virtual_key, 0x2C | 0x5B..=0x5D | 0xA4 | 0xA5 | 0xA6..=0xB7 | 0xC3..=0xDA | 0xE5 | 0xE7 | 0xFF)
+}
+
+/// Whether `keys` holds a key newly pressed since the last poll (`held`, the
+/// keys down then, is brought up to date) that [`says_keyboard`].
+fn new_key(held: &mut [u64; 4], keys: &[KeyState]) -> bool {
+    let mut now = [0u64; 4];
+    for key in keys {
+        now[usize::from(key.virtual_key >> 6)] |= 1 << (key.virtual_key & 63);
+    }
+    let new = keys.iter().any(|key| {
+        let (word, bit) = (usize::from(key.virtual_key >> 6), key.virtual_key & 63);
+        held[word] & (1 << bit) == 0 && says_keyboard(key.virtual_key)
+    });
+    *held = now;
+    new
+}
+
+static KEYS_HELD: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+
+/// The mouse tells that it is in use once it moves this many counts
+/// (|x| + |y|), in this many packets at least, within [`MOUSE_WINDOW`]: a
+/// hand on it, not a desk's knock or a sensor's jitter.
+const MOUSE_COUNTS: u32 = 60;
+const MOUSE_PACKETS: u32 = 4;
+const MOUSE_WINDOW: Duration = Duration::from_millis(300);
+
+/// A mouse's motion within one [`MOUSE_WINDOW`].
+#[derive(Default)]
+struct MouseMotion {
+    since: Option<Instant>,
+    counts: u32,
+    packets: u32,
+}
+
+impl MouseMotion {
+    /// Adds `packets` that moved `counts` in all at `now`; whether the hand is
+    /// on the mouse.
+    fn add(&mut self, counts: u32, packets: u32, now: Instant) -> bool {
+        if packets == 0 {
+            return false;
+        }
+        if self.since.is_none_or(|since| now.saturating_duration_since(since) > MOUSE_WINDOW) {
+            *self = MouseMotion { since: Some(now), counts: 0, packets: 0 };
+        }
+        self.counts = self.counts.saturating_add(counts);
+        self.packets = self.packets.saturating_add(packets);
+        if self.counts >= MOUSE_COUNTS && self.packets >= MOUSE_PACKETS {
+            *self = MouseMotion::default();
+            return true;
+        }
+        false
+    }
+}
+
+static MOUSE_MOTION: Mutex<MouseMotion> = Mutex::new(MouseMotion { since: None, counts: 0, packets: 0 });
+
+/// `packets` of the mouse's relative motion, `counts` in all, read together.
+/// Those no mouse sent (another program's, such as a pad mapped to the mouse)
+/// say nothing of the player's hands and are left out by the caller.
+pub(crate) fn mouse_moved(counts: u32, packets: u32) {
+    if packets != 0
+        && last_input() != Some(LastInput::KeyboardMouse)
+        && lock(&MOUSE_MOTION).add(counts, packets, Instant::now())
+    {
+        note_input(LastInput::KeyboardMouse, "mouse moved");
+    }
+}
+
+/// The kind of device the player used last; `None` until any input is seen.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn prompts_follow_a_pad_pressed_or_moved_not_one_held_or_drifting() {
+    let mut motion = PadMotion::default();
+    let ps = [true, false, false, false];
+    let rest = PadState::default();
+    let one = |pad| [Some(pad), None, None, None];
+    // A pad that comes with a worn stick past the line, and stays there.
+    let drift = PadState { right_x: 0.3, left_y: -0.28, ..rest };
+    assert_eq!(motion.activity(&one(drift), &ps), None);
+    for _ in 0..50 {
+        assert_eq!(motion.activity(&one(PadState { right_x: 0.34, ..drift }), &ps), None);
+    }
+    // A button, once; held, nothing more.
+    let cross = PadState { buttons: A, ..drift };
+    assert_eq!(motion.activity(&one(cross), &ps), Some(LastInput::PlayStationPad));
+    assert_eq!(motion.activity(&one(cross), &ps), None);
+    // A trigger floored and held: once.
+    let floored = PadState { right_trigger: 1.0, ..drift };
+    assert_eq!(motion.activity(&one(floored), &ps), Some(LastInput::PlayStationPad));
+    assert_eq!(motion.activity(&one(floored), &ps), None);
+    // Steering while it is held does tell.
+    let steered = PadState { left_x: -0.6, ..floored };
+    assert_eq!(motion.activity(&one(steered), &ps), Some(LastInput::PlayStationPad));
+    // An Xbox pad beside it; a PlayStation one goes first.
+    let mut host = one(steered);
+    host[1] = Some(rest);
+    assert_eq!(motion.activity(&host, &ps), None);
+    host[1] = Some(PadState { buttons: B, ..rest });
+    assert_eq!(motion.activity(&host, &ps), Some(LastInput::Pad));
+    host[1] = Some(rest);
+    assert_eq!(motion.activity(&host, &ps), None);
+    host[1] = Some(PadState { buttons: B, ..rest });
+    host[0] = Some(PadState { buttons: A, ..steered });
+    assert_eq!(motion.activity(&host, &ps), Some(LastInput::PlayStationPad));
+    // A pad gone and back starts at its rest again.
+    assert_eq!(motion.activity(&[None; PADS], &ps), None);
+    assert_eq!(motion.activity(&one(steered), &ps), None);
+}
+
+#[cfg(test)]
+#[test]
+fn prompts_follow_a_key_newly_pressed_not_one_held_or_a_system_key() {
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let mut held = [0; 4];
+    assert!(new_key(&mut held, &[key(b'W')]));
+    assert!(!new_key(&mut held, &[key(b'W')]), "held");
+    assert!(new_key(&mut held, &[key(b'W'), key(0x20)]));
+    assert!(!new_key(&mut held, &[]));
+    // Alt-Tab, the Windows key, Print Screen, volume and media keys, and the
+    // gamepad keys Windows names: a keyboard is not in the hands for them.
+    for system in [0xA4, 0xA5, 0x5B, 0x5C, 0x5D, 0x2C, 0xAD, 0xAE, 0xAF, 0xB3, 0xC3, 0xC4, 0xDA, 0xE7, 0xFF] {
+        assert!(!new_key(&mut held, &[key(system)]), "{system:#x}");
+        assert!(!new_key(&mut held, &[]));
+    }
+    // But with one of them held, a key does tell; and every other key does.
+    assert!(!new_key(&mut held, &[key(0xA4)]));
+    assert!(new_key(&mut held, &[key(0xA4), key(b'C')]));
+    for other in (0x08..=0xFEu8).filter(|&vk| says_keyboard(vk)) {
+        assert!(!new_key(&mut held, &[]));
+        assert!(new_key(&mut held, &[key(other)]), "{other:#x}");
+    }
+    assert!(says_keyboard(0x1B) && says_keyboard(0x79) && says_keyboard(0xA0) && says_keyboard(0xA2));
+}
+
+#[cfg(test)]
+#[test]
+fn prompts_follow_a_hand_on_the_mouse_not_its_jitter() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut mouse = MouseMotion::default();
+    // A sensor's jitter and a knock on the desk: a few counts, now and then.
+    for i in 0..200 {
+        assert!(!mouse.add(if i % 3 == 0 { 3 } else { 2 }, 1, at(i * 40)), "{i}");
+    }
+    assert!(!mouse.add(55, 1, at(9000)), "one knock");
+    assert!(!mouse.add(0, 0, at(9001)));
+    // One hard knock is one packet, however many counts.
+    assert!(!MouseMotion::default().add(200, 1, at(9000)));
+    // A hand: counts in packet after packet, within the window.
+    let mut mouse = MouseMotion::default();
+    let told: Vec<bool> = (0..8).map(|i| mouse.add(15, 1, at(10_000 + i))).collect();
+    assert_eq!(told, [false, false, false, true, false, false, false, true]);
+    // Slow, past the window: each window starts over.
+    let mut mouse = MouseMotion::default();
+    assert!((0..20).all(|i| !mouse.add(20, 1, at(20_000 + i * 400))));
+    // Read together or one by one, the same packets tell the same.
+    for packets in 1..=8u32 {
+        for each in [2, 10, 15, 40, 200] {
+            let mut single = MouseMotion::default();
+            let one_by_one = (0..packets).any(|_| single.add(each, 1, at(30_000)));
+            assert_eq!(MouseMotion::default().add(each * packets, packets, at(30_000)), one_by_one, "{packets} of {each}");
+        }
+    }
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -416,6 +703,15 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Whether the pad last read in host slot `slot` is a PlayStation one.
+    fn pad_is_playstation(&self, _slot: usize) -> bool {
+        false
+    }
+    /// Whether a script or a tape plays the pads: the player's hands are not
+    /// on them, and the prompts do not follow them.
+    fn played(&self) -> bool {
+        false
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -1225,6 +1521,16 @@ impl Hub {
         let mut source = lock(&self.source);
         let wait = asked.elapsed();
         let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+        // The prompts follow a pad newly pressed or moved, not one held.
+        let moved = if source.played() {
+            None
+        } else {
+            let ps_slots = std::array::from_fn(|slot| source.pad_is_playstation(slot));
+            lock(&PAD_MOTION).activity(&pads, &ps_slots)
+        };
+        if let Some(input) = moved {
+            note_input(input, "pad pressed or moved");
+        }
         // `LEONIDA_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
         let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
         let held_by_trainer = menu_share::exchange(all_buttons);
@@ -1257,6 +1563,10 @@ impl Hub {
         hold_buttons(&mut for_menu, held);
         let typed = Instant::now();
         let keys = source.keys();
+        // A key newly pressed: a key held from before tells nothing new.
+        if new_key(&mut lock(&KEYS_HELD), &keys) && moved.is_none() {
+            note_input(LastInput::KeyboardMouse, "key pressed");
+        }
         stats::poll_host(wait, typed.elapsed());
         (pads, keys, for_menu)
     }
@@ -1433,14 +1743,64 @@ impl State {
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
-fn host() -> Box<dyn Source> {
-    match sdl::start() {
-        Ok(sdl) => sdl,
-        Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
-            grace::XINPUT_HOST.store(true, Ordering::Relaxed);
-            Box::new(host::Host::default())
+/// SDL's pads, once it has listed them; none when it does not start.
+static SDL: LazyLock<Option<std::sync::Arc<sdl::Shared>>> = LazyLock::new(|| match sdl::start() {
+    Ok(sdl) => Some(sdl),
+    Err(why) => {
+        tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+        grace::XINPUT_HOST.store(true, Ordering::Relaxed);
+        None
+    }
+});
+
+/// What the prompts of `LEONIDA_PROMPTS=auto` show: the last device used, and
+/// until one is, the pad connected (a PlayStation one first), else the
+/// keyboard when the mouse and keyboard play.
+pub fn auto_prompt_input() -> impl Fn() -> LastInput {
+    let native = playstation_pad_present();
+    let xbox = !native && xinput_pad_present();
+    let keys = mouse::mnk_enabled();
+    // Wait for the first SDL enumeration here, never inside the movie hook.
+    let mapped = if native || xbox { None } else { SDL.as_deref() };
+    move || prompt_input(last_input(), native, xbox, keys, || mapped.and_then(sdl::Shared::prompt_pad))
+}
+
+fn prompt_input(
+    last: Option<LastInput>, native: bool, xbox: bool, keys: bool, mapped: impl FnOnce() -> Option<LastInput>,
+) -> LastInput {
+    if let Some(input) = last {
+        input
+    } else if native {
+        LastInput::PlayStationPad
+    } else if xbox {
+        LastInput::Pad
+    } else {
+        mapped().unwrap_or(if keys { LastInput::KeyboardMouse } else { LastInput::Pad })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn auto_prompts_use_presence_only_until_real_input() {
+    use LastInput::{KeyboardMouse, Pad, PlayStationPad};
+    let idle = |native, xbox, keys, mapped| prompt_input(None, native, xbox, keys, || mapped);
+    assert_eq!(idle(false, false, true, None), KeyboardMouse);
+    assert_eq!(idle(false, false, false, None), Pad);
+    assert_eq!(idle(false, false, true, Some(Pad)), Pad);
+    assert_eq!(idle(false, false, true, Some(PlayStationPad)), PlayStationPad);
+    assert_eq!(idle(false, true, true, None), Pad);
+    assert_eq!(idle(true, true, true, Some(Pad)), PlayStationPad);
+    for last in [KeyboardMouse, Pad, PlayStationPad, KeyboardMouse] {
+        for (native, xbox) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(prompt_input(Some(last), native, xbox, true, || panic!("polled SDL")), last);
         }
+    }
+}
+
+fn host() -> Box<dyn Source> {
+    match SDL.as_ref() {
+        Some(shared) => shared.source(),
+        None => Box::new(host::Host::default()),
     }
 }
 
@@ -2903,6 +3263,10 @@ mod host {
             }
             ps_slot(slot, u64::MAX);
             None
+        }
+
+        fn pad_is_playstation(&self, slot: usize) -> bool {
+            PS_SLOT_IDS[slot].load(Ordering::Relaxed) != u64::MAX
         }
 
         fn keys(&mut self) -> Vec<KeyState> {

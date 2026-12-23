@@ -248,7 +248,7 @@
         "look.start.invert_y.label": "Inverser haut et bas",
         "look.start.mfg_unlocker.about": "La génération d’images DLSS sur des cartes qui n’en proposent pas autant. Demande les fichiers Streamline de NVIDIA.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
-        "look.start.prompts.about": "Les boutons affichés à l’écran. Auto suit la manette branchée.",
+        "look.start.prompts.about": "Les boutons affichés à l’écran. Auto suit ce que tu as en main, manette ou clavier.",
         "look.start.prompts.label": "Icônes des boutons",
         "look.start.sensitivity.about": "La vitesse à laquelle la caméra tourne avec la souris.",
         "look.start.sensitivity.label": "Sensibilité de la souris",
