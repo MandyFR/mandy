@@ -143,6 +143,11 @@ static THEIRS_NOW: [AtomicU64; 48] = [const { AtomicU64::new(0) }; 48];
 static THEIRS_NUMBERS: [AtomicU32; 48] = [const { AtomicU32::new(0) }; 48];
 static BLOWN_UP: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// [`stays_on`], for `coop.rs`.
+pub(crate) fn leonida_stays_on(switch: &'static OnceLock<bool>, name: &str) -> bool {
+    stays_on(switch, name)
+}
+
 /// A switch of the environment that is on unless it says `0`, read once.
 fn stays_on(switch: &'static OnceLock<bool>, name: &str) -> bool {
     *switch.get_or_init(|| {

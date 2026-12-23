@@ -203,6 +203,7 @@ fn watch_for_a_halt() {
     }
     .encode();
     (rt.seq, rt.stood_ms) = (rt.seq.wrapping_add(1), now_ms);
+    rt.moments.said = Some(now_ms as u32);
     send_raw_to_all_locked(&rt, &stands);
 }
 

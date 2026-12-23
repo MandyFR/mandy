@@ -46,7 +46,13 @@ fn reach_of(vehicle: bool) -> &'static Reach {
         }
         !off
     });
+    // `LEONIDA_ONLINE_TURNS=0`: how one turns is not foreseen, as before.
+    const AS_BEFORE: Reach = Reach {
+        hardest_turn: 0.0,
+        ..IN_VEHICLE
+    };
     match (ahead, vehicle) {
+        (true, true) if !crate::hook::turns_with_theirs() => &AS_BEFORE,
         (true, true) => &IN_VEHICLE,
         (true, false) => &ON_FOOT,
         (false, _) => &LATE[usize::from(vehicle)],
@@ -61,6 +67,7 @@ const IN_THE_STREETS: Reach = Reach {
     hardest: 70.0,
     jolt_m: 0.06,
     jump_m: 9.0,
+    hardest_turn: 0.0,
 };
 
 /// The way of one of the host's cars or people.
@@ -130,6 +137,9 @@ impl Default for StreetWay {
         Self::new()
     }
 }
+
+/// Slower than this one that stands does not turn, in degrees a second.
+const TURNS_ON_THE_SPOT_DEG_S: f32 = 3.0;
 
 /// How old the places of the host's streets are that this update hands on.
 static STREETS_AGE_MS: AtomicU32 = AtomicU32::new(0);
@@ -262,6 +272,7 @@ fn draw_now(peer: &mut RemotePeer, now_ms: u64) -> Drawn {
     let Some(Shown {
         mut pose,
         mut mends,
+        turns: turning,
     }) = seen
     else {
         return (None, None, peer.last_vel);
@@ -288,7 +299,13 @@ fn draw_now(peer: &mut RemotePeer, now_ms: u64) -> Drawn {
         .max(turned(peer.interp_veh_pitch_deg, pose.pitch_deg))
         .max(turned(peer.interp_veh_roll_deg, pose.roll_deg));
     peer.veh_parked_settled = update_stationary_vehicle_settle(was, off, speed, turns);
+    if let Some(turning) = turning {
+        // As it turns as shown, and not as they said last; who turns on the spot, however slowly, does not stand.
+        peer.veh_yaw_rate_deg_s = turning;
+        peer.veh_parked_settled &= turning.abs() < TURNS_ON_THE_SPOT_DEG_S;
+    }
     if peer.veh_parked_settled {
+        peer.veh_yaw_rate_deg_s = 0.0;
         (pose.pos, pose.vel, mends) = (held, [0.0; 3], [0.0; 3]);
         pose.yaw_deg = peer.interp_veh_heading_deg;
         pose.pitch_deg = peer.interp_veh_pitch_deg;

@@ -11,6 +11,7 @@ use crate::player::{
     RADIUS_WITH_HELICOPTER,
 };
 use crate::sim_host::{DRIVES, Guest, HOST_CAR, Plays, RACE_LENGTH, SILENCE, SimHost, clothes};
+use crate::skid::AWAY;
 use crate::visit::{DRIVEN_FOR, FAR, HIT, HITS};
 use crate::{Config, Outfit, Scenario, run};
 
@@ -50,6 +51,13 @@ const CASES: &[Case] = &[
         seconds: 12,
         players: 1,
         check: drive,
+    },
+    Case {
+        title: "glisse",
+        scenario: Scenario::Skid,
+        seconds: 14,
+        players: 1,
+        check: skid,
     },
     // Up and down again: the way to 260 m starts later than an automatic test may last.
     Case {
@@ -351,6 +359,13 @@ fn drive(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     )?;
     ensure(g.cars == [CAR], "véhicule inattendu")?;
     ensure(g.said_bye, "départ non annoncé")
+}
+
+fn skid(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(g.driving > 200 && g.walking > 30, "il doit conduire, à pied avant")?;
+    ensure(g.near < AWAY + 1.0 && g.far < 60.0, &format!("de {:.0} à {:.0} m de l'hôte", g.near, g.far))?;
+    ensure(g.cars == [CAR] && g.said_bye, "véhicule inattendu, ou départ non annoncé")
 }
 
 fn far(players: &[Player], guests: &[Guest]) -> Result<(), String> {

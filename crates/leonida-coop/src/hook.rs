@@ -37056,13 +37056,10 @@ fn move_coop_vehicle_with_correction(
     };
     let yaw_err_deg = compute_horizontal_yaw_error_deg(cur_fwd, fwd_v);
     let cur_ang_vel = read_entity_ang_vel_native(base, rvas, veh_ptr).unwrap_or([0.0; 3]);
-    let (ang_err_rad, mut pd_ang_vel) = compute_pd_ang_vel_world(
-        cur_right, cur_fwd, cur_up, right, fwd_v, up_v, cur_ang_vel,
-    );
-    if yaw_rate_deg_s.is_finite() && yaw_rate_deg_s.abs() > 0.5 {
-        let ff_z = (yaw_rate_deg_s.to_radians() * 0.35).clamp(-3.5, 3.5);
-        pd_ang_vel[2] = (pd_ang_vel[2] + ff_z).clamp(-6.0, 6.0);
-    }
+    // Leonida: as fast as theirs, and what is missing (`leonida_turns.rs`).
+    let leans = !read_vehicle_type(veh_ptr, rvas).is_some_and(is_vehicle_aircraft_type_byte);
+    let turn = turn_of([cur_right, cur_fwd, cur_up], [right, fwd_v, up_v], cur_ang_vel, yaw_rate_deg_s, dt_s, leans);
+    let (ang_err_rad, pd_ang_vel) = (turn.off_rad, turn.speed);
     let has_native_ang_vel =
         rvas.fn_get_phys_sync_comp != 0 && (rvas.fn_phys_comp_set_vel_and_ang_vel != 0 || rvas.fn_phys_comp_set_ang_vel != 0);
     let cur_vel = read_entity_velocity_direct(base, rvas, veh_ptr).unwrap_or(eval.vel);
@@ -37203,6 +37200,10 @@ fn move_coop_vehicle_with_correction(
                 // Wave 8 (`#1223` companion fix): zero any residual parked coasting speed `> 0.02 m/s`!
                 // Leonida: but not the way down or up of one whose height is its own.
                 let rest = [0.0, 0.0, if own_height { cur_vel[2] } else { 0.0 }];
+                // Leonida: turned the wrong way it stood there like that.
+                if turn.at_a_stand && has_native_ang_vel {
+                    return set_entity_vel_and_ang_vel_native(base, rvas, veh_ptr, rest, turn.speed);
+                }
                 if has_residual_stationary_veh_vel([cur_vel[0], cur_vel[1], cur_vel[2] - rest[2]]) {
                     set_entity_velocity_native(base, rvas, veh_ptr, rest);
                 }
@@ -42268,6 +42269,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         } else {
             0.0
         };
+        // Leonida: as the title has it, if it does (`leonida_turns.rs`).
+        let yaw_rate = own_turning(read_entity_ang_vel_native(base, rvas, v).map(|w| w[2].to_degrees()), yaw_rate);
         (st, tb, vf, yaw_rate)
     } else {
         if let Ok(mut py) = COOP_PREV_VEH_YAW.try_lock() {
@@ -42663,6 +42666,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
 
     now_in("online: the packets"); // Leonida: so below, before each part.
+    if rvas.g_game_time_ms != 0 {
+        let ms = trainer::safe_read::<u32>((base + rvas.g_game_time_ms) as usize);
+        crate::coop::leonida_title_clock_is(ms.unwrap_or(0));
+    }
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
@@ -57524,6 +57531,7 @@ include!("../leonida_flames.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_through.rs");
+include!("../leonida_turns.rs");
 include!("../leonida_boarding.rs");
 include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");

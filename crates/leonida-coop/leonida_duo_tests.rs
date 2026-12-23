@@ -89,11 +89,15 @@ struct Body {
     id: u32,
     pos: [f32; 3],
     vel: [f32; 3],
+    /// Its heading and how fast it turns, in degrees.
+    yaw: f32,
+    turns: f32,
     placed: u64,
 }
 
 /// What `move_coop_vehicle_with_correction` (`hook.rs`) does with a vehicle, on a point.
-fn correct(b: &mut Body, to: &EvaluatedPose, dt: f32, tick: u64) {
+fn correct(b: &mut Body, to: &EvaluatedPose, turns: f32, dt: f32, tick: u64) {
+    let goes = crate::hook::leonida_turn_of((b.yaw, b.turns), (to.yaw_deg, turns), dt);
     let off = dist3(b.pos, to.pos);
     let speed = dist3(to.vel, [0.0; 3]);
     let since = tick.saturating_sub(b.placed);
@@ -104,20 +108,24 @@ fn correct(b: &mut Body, to: &EvaluatedPose, dt: f32, tick: u64) {
             if v.iter().map(|c| c * c).sum::<f32>() > 0.12 {
                 if crate::hook::should_hard_snap_veh_with_pd_ang_vel_ex(
                     off * off,
-                    0.0,
+                    goes.off_rad,
                     since,
                     speed,
                     false,
                 ) {
                     (b.pos, b.vel, b.placed) = (to.pos, to.vel, tick);
+                    (b.yaw, b.turns) = (to.yaw_deg, 0.0);
                 } else {
-                    b.vel = v;
+                    (b.vel, b.turns) = (v, goes.deg_s);
                 }
             } else {
                 if off * off > 0.1225 {
                     b.pos = spring_converge_pos(b.pos, to.pos, to.vel, dt, max);
+                    // (`move_coop_entity_smooth_3d` turns it as well.)
+                    b.yaw += shortest_angle_delta_deg(b.yaw, to.yaw_deg) * (1.0 - (-10.0 * dt).exp());
                 }
                 b.vel = [0.0; 3];
+                b.turns = goes.at_a_stand_deg_s.unwrap_or(b.turns * 0.85);
             }
         }
         CorrectionMode::SmoothLerp(_) => {
@@ -125,6 +133,7 @@ fn correct(b: &mut Body, to: &EvaluatedPose, dt: f32, tick: u64) {
                 (b.pos, b.vel, b.placed) = (to.pos, to.vel, tick);
             } else {
                 b.vel = std::array::from_fn(|i| to.vel[i] + (to.pos[i] - b.pos[i]) * 3.5);
+                b.turns = goes.deg_s;
             }
         }
         CorrectionMode::HardSnap(p) => (b.pos, b.vel, b.placed) = (p, to.vel, tick),
@@ -200,8 +209,9 @@ fn duo_engine() {
         (tick, last_ms) = (tick + 1, ms);
         for b in &mut bodies {
             b.pos = std::array::from_fn(|i| b.pos[i] + b.vel[i] * dt);
+            b.yaw += b.turns * dt;
         }
-        let drawn: Vec<_> = bodies.iter().map(|b| (b.id, b.pos)).collect();
+        let drawn: Vec<_> = bodies.iter().map(|b| (b.id, b.pos, b.yaw)).collect();
         let mut me = LocalPlayerSnapshot {
             in_vehicle: m.n() != 0,
             ..Default::default()
@@ -211,11 +221,13 @@ fn duo_engine() {
         (me.pos, me.vel, me.heading_deg) = (m.v(), m.v(), m.f());
         me.weapon_hash = m.n() as u32;
         me.action_flags = m.n() as u16;
-        let yaw_rate = m.f();
+        let (yaw_rate, title_turns) = (m.f(), m.f());
+        crate::coop::leonida_title_clock_is(m.n() as u32);
         me.ped_model = 0x6b13_b6b4_3f95_9856;
         if me.in_vehicle {
             (me.veh_model, me.veh_pos, me.veh_heading_deg) = (CAR, me.pos, me.heading_deg);
-            me.veh_yaw_rate_deg_s = yaw_rate;
+            let title_turns = title_turns.is_finite().then_some(title_turns);
+            me.veh_yaw_rate_deg_s = crate::hook::leonida_own_turning(title_turns, yaw_rate);
         }
         for _ in 0..m.n() {
             let (from, at) = (m.v(), m.v());
@@ -275,14 +287,14 @@ fn duo_engine() {
                 .iter()
                 .find(|d| d.0 == p.peer_id)
                 .filter(|_| p.in_vehicle)
-                .map_or(shown, |d| d.1);
+                .map_or((shown, p.interp_veh_heading_deg), |d| (d.1, d.2));
             say.n(u64::from(p.peer_id))
                 .n(u64::from(p.in_vehicle))
                 .n(p.seat_idx as i64 as u64);
             say.n(u64::from(p.ride_host_peer_id))
                 .n(u64::from(p.weapon_hash))
                 .n(u64::from(p.action_flags));
-            say.f(&shown).f(&drawn).f(&p.vel);
+            say.f(&shown).f(&drawn.0).f(&p.vel).f(&[p.interp_veh_heading_deg, drawn.1]);
             say.n(u64::from(drawn_behind_ms(p.peer_id)));
             if let Some(to) = p.evaluated_veh_pose.filter(|_| p.in_vehicle) {
                 if bodies.iter().all(|b| b.id != p.peer_id) {
@@ -290,12 +302,15 @@ fn duo_engine() {
                         id: p.peer_id,
                         pos: to.pos,
                         vel: to.vel,
+                        yaw: to.yaw_deg,
+                        turns: 0.0,
                         placed: tick,
                     });
                 }
                 correct(
                     bodies.iter_mut().find(|b| b.id == p.peer_id).unwrap(),
                     &to,
+                    p.veh_yaw_rate_deg_s,
                     did.tick_dt_s,
                     tick,
                 );
@@ -356,6 +371,9 @@ struct Me {
     vel: [f32; 3],
     yaw: f32,
     yaw_rate: f32,
+    /// How fast the title says it turns, if it does, and the title's clock (0: not known).
+    title_turns: Option<f32>,
+    title_ms: u32,
     in_vehicle: bool,
     seat: i8,
     rides: u32,
@@ -386,6 +404,8 @@ struct SeenPeer {
     shown: [f32; 3],
     drawn: [f32; 3],
     vel: [f32; 3],
+    /// The heading wanted, and the one drawn.
+    yaws: [f32; 2],
     behind_ms: u64,
 }
 
@@ -493,7 +513,8 @@ impl Engine {
             .f(&[me.yaw])
             .n(u64::from(me.weapon))
             .n(u64::from(me.flags))
-            .f(&[me.yaw_rate]);
+            .f(&[me.yaw_rate, me.title_turns.unwrap_or(f32::NAN)])
+            .n(u64::from(me.title_ms));
         say.n(me.shots.len() as u64);
         for (from, at) in &me.shots {
             say.f(from).f(at);
@@ -537,6 +558,7 @@ impl Engine {
                 shown: m.v(),
                 drawn: m.v(),
                 vel: m.v(),
+                yaws: [m.f(), m.f()],
                 behind_ms: m.n(),
             });
         }
