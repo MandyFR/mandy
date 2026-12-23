@@ -269,6 +269,7 @@ fn an_earlier_version_goes_on_beside_doors_it_knows_nothing_of() {
         let (news, from) = ([1 - older, 2], s.t);
         let old_id = s.engines[older].id;
         let hits = RefCell::new(Vec::new());
+        let fires = Cell::new(0usize);
         let (mut said, mut unseen) = (0u32, 0u32);
         s.run(
             30_000,
@@ -287,6 +288,10 @@ fn an_earlier_version_goes_on_beside_doors_it_knows_nothing_of() {
                     doors: street.seen_by(i),
                     ..standing(i)
                 };
+                // And a fire of theirs burns, of which it knows nothing either.
+                if i == news[0] && ms > 1_000 {
+                    me.fires.push((1, standing(i).pos));
+                }
                 if i == news[1] && ms / 1_000 > u64::from(said) && said < 25 {
                     said += 1;
                     me.hits.push((old_id, said as f32));
@@ -294,6 +299,7 @@ fn an_earlier_version_goes_on_beside_doors_it_knows_nothing_of() {
                 Some(me)
             },
             |i, t, seen| {
+                fires.set(fires.get() + usize::from(i == news[1] && !seen.fires.is_empty()));
                 if i == older {
                     assert!(seen.doors.is_empty());
                     hits.borrow_mut()
@@ -305,6 +311,8 @@ fn an_earlier_version_goes_on_beside_doors_it_knows_nothing_of() {
             },
         );
         assert_eq!(unseen, 0, "all three see each other all the time");
+        // (A host passes on what it can read, so none comes through an earlier one.)
+        assert!(older == 0 || fires.get() > 100, "{} looks", fires.get());
         let mut hits = hits.into_inner();
         hits.sort_unstable();
         assert_eq!(hits, (1..=25).collect::<Vec<_>>(), "each once");

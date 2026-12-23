@@ -406,6 +406,7 @@ dependencies = [
  "cc",
  "leonida-core",
  "leonida-formats",
+ "leonida-game",
  "leonida-lua",
  "leonida-menu",
  "leonida-pipeline",

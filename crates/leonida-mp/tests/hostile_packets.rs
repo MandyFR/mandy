@@ -210,6 +210,20 @@ fn check_mycp(p: &MycpPacket) {
             }
             _ => {}
         },
+        MycpPacket::Burns(b) => match &b.msg {
+            leonida_mp::burns::BurnsMsg::Fires(all) => {
+                assert!(all.len() <= leonida_mp::burns::MAX_FIRES);
+                all.iter().for_each(|f| assert_pos(f.pos));
+            }
+            leonida_mp::burns::BurnsMsg::Thrown(all) => {
+                assert!(all.len() <= leonida_mp::burns::MAX_THROWN);
+                for t in all {
+                    assert_pos(t.pos);
+                    t.turn.iter().for_each(|&a| assert_angle(a));
+                    assert!(t.model != 0 && t.vel.iter().all(|v| v.abs() <= 330.0));
+                }
+            }
+        },
         MycpPacket::Chat(c) => {
             assert_line("name", &c.name, MAX_CHAT_NAME_BYTES);
             assert_line("text", &c.text, MAX_CHAT_TEXT_BYTES);
@@ -345,7 +359,7 @@ fn headers() -> Vec<Vec<u8>> {
         v.push(h);
     }
     // And those that only it has besides.
-    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS] {
+    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::burns::PKT_BURNS] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);

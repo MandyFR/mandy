@@ -7607,23 +7607,8 @@ pub fn report_local_explosion(pos: [f32; 3], explosion_tag: i32, dmg_scale: f32)
     let tag = explosion_tag.clamp(-1, 255);
     rt.recent_remote_explosions
         .retain(|e| now_ms.saturating_sub(e.2) < 1_500);
-    if rt
-        .recent_remote_explosions
-        .iter()
-        .any(|e| dist3(e.0, pos) <= 5.0)
-    {
-        return false;
-    }
-    rt.recent_local_explosions
-        .retain(|e| now_ms.saturating_sub(e.2) < 500);
-    if rt
-        .last_explosion_tx_ms
-        .is_some_and(|prev_ms| now_ms.saturating_sub(prev_ms) < 120)
-        || rt
-            .recent_local_explosions
-            .iter()
-            .any(|e| e.1 == tag && dist3(e.0, pos) <= 3.0)
-    {
+    // Leonida: a player's own is not another's that came before it, nor lost for coming fast (`leonida_burns_net.rs`).
+    if !is_worth_telling(&mut rt, pos, tag, now_ms) {
         return false;
     }
     if rt.recent_local_explosions.len() >= 16 {
@@ -9930,7 +9915,7 @@ pub fn submit_local_veh_damage(veh_ptr: u64, snap: VehDamageSnapshot) -> bool {
     let mut wire = steady;
     match rt.last_local_veh_damage {
         Some((prev_ptr, prev_steady)) if prev_ptr == veh_ptr => {
-            if prev_steady == steady {
+            if prev_steady == steady && !harm_is_said_again(steady, coop_now_ms()) {
                 return false;
             }
             if prev_steady.has_any_damage() && !steady.has_any_damage() {
@@ -9945,6 +9930,7 @@ pub fn submit_local_veh_damage(veh_ptr: u64, snap: VehDamageSnapshot) -> bool {
             }
         }
     }
+    HARM_SAID_MS.store(coop_now_ms(), Ordering::Relaxed);
     let evt = CoopEvent {
         peer_id: rt.local_peer_id,
         kind: CoopEventKind::VehDamage {
@@ -19243,7 +19229,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             .retain(|e| now_ms.saturating_sub(e.2) < 1_500);
                         let dup = rt.recent_remote_explosions.iter().any(|e| {
                             e.1 == *explosion_tag
-                                && dist3(e.0, *pos) <= 2.0
+                                && dist3(e.0, *pos) <= SAME_BLAST_M // Leonida: two metres were two grenades.
                                 && now_ms.saturating_sub(e.2) < 250
                         });
                         if rt.recent_remote_explosions.len() >= 24 {
@@ -20471,6 +20457,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Sure(_) => {}
             MycpPacket::Looks(heard) => hear_looks(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Doors(heard) => hear_doors(&rt, &heard, is_direct_host_relay, now_ms), // Leonida.
+            MycpPacket::Burns(heard) => hear_burns(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -21766,6 +21753,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     say_again(&rt, now_ms);
     say_looks(&rt, now_ms);
     say_doors(&rt, now_ms);
+    say_burns(&rt, now_ms);
 
     // 3a. 5 s Relay Heartbeat keeps room & NAT mapping alive + 2 s `RLY_PING` measures live solo/CGNAT RTT & jitter
     //     + seamless `< 2.5 s` direct-UDP failover back to zero-copy `RLY_RELAY_FORWARD` & periodic 3-path re-punch!
@@ -22357,6 +22345,7 @@ include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
 include!("../leonida_doors.rs");
 include!("../leonida_wheel.rs");
+include!("../leonida_burns_net.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");

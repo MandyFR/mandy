@@ -24,6 +24,7 @@ mod extra;
 mod file;
 mod fps_panel;
 mod look;
+mod looks;
 mod menu;
 mod online;
 pub use online::asked as online_asked;
@@ -41,7 +42,7 @@ use leonida_game::settings::{
 };
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
+    BACK, COMPARE, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
     from_pad, input_with_state, is_open, mouse as menu_mouse,
 };
 #[cfg(test)]
@@ -442,8 +443,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
-        // A number in the filter's range (the tint's colour also by its
-        // name, its strength and the cinema look also off).
+        // A number in the filter's range (a colour also by its name, a
+        // strength also off).
         Target::Color(part) => color_value(part, s.choices, &text),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
@@ -517,18 +518,27 @@ fn color_part(part: Color) -> leonida_gpu::color::Part {
         Color::TintHue => Part::TintHue,
         Color::TintStrength => Part::TintStrength,
         Color::Cine => Part::Cine,
+        Color::TwoStrip => Part::TwoStrip,
+        Color::Clarity => Part::Clarity,
+        Color::Sharpness => Part::Sharpness,
+        Color::ShadowHue => Part::ShadowHue,
+        Color::LightHue => Part::LightHue,
+        Color::Split => Part::Split,
+        Color::NeutralGreys => Part::NeutralGreys,
+        Color::Grain => Part::Grain,
+        Color::Vignette => Part::Vignette,
     }
 }
 
 /// A colour option's value from its text: a number in the filter's range
-/// (`+0.4` as `0.4`), `off` for the tint's strength and the cinema look,
-/// and for the tint's colour one of its names or a hue in degrees.
+/// (`+0.4` as `0.4`), `off` for a strength, and for a colour one of its
+/// names or a hue in degrees.
 fn color_value(part: Color, choices: &[leonida_game::settings::Choice], text: &str) -> Option<f64> {
     let t = text.trim();
     if let Some(c) = choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)) {
         return Some(c.value);
     }
-    if t.eq_ignore_ascii_case("off") && matches!(part, Color::TintStrength | Color::Cine) {
+    if t.eq_ignore_ascii_case("off") && part.is_strength() {
         return Some(0.0);
     }
     let (low, high) = color_part(part).range();
@@ -1935,7 +1945,20 @@ mod tests {
         assert_eq!(color_value(Color::TintHue, tint.choices, "Teal"), Some(180.0));
         assert_eq!(color_value(Color::TintHue, tint.choices, "95"), Some(95.0));
         assert_eq!(color_value(Color::TintHue, tint.choices, "purple"), None);
-        for (key, part) in [("color_tint_strength", Color::TintStrength), ("color_cine", Color::Cine)] {
+        assert_eq!(color_value(Color::ShadowHue, def("color_shadow_tint").choices, "Blue"), Some(215.0));
+        assert_eq!(color_value(Color::LightHue, def("color_light_tint").choices, "off"), None);
+        assert_eq!(color_value(Color::Saturation, sat.choices, "0"), Some(0.0));
+        for (key, part) in [
+            ("color_tint_strength", Color::TintStrength),
+            ("color_cine", Color::Cine),
+            ("color_two_strip", Color::TwoStrip),
+            ("color_split", Color::Split),
+            ("color_neutral_greys", Color::NeutralGreys),
+            ("color_clarity", Color::Clarity),
+            ("color_sharpness", Color::Sharpness),
+            ("color_grain", Color::Grain),
+            ("color_vignette", Color::Vignette),
+        ] {
             assert_eq!(color_value(part, def(key).choices, "OFF"), Some(0.0), "{key}");
             assert_eq!(color_value(part, def(key).choices, "0.35"), Some(0.35), "{key}");
             assert_eq!(color_value(part, def(key).choices, "1.5"), None, "{key}");
@@ -1953,7 +1976,7 @@ mod tests {
             assert_eq!(value as f32, color_part(part).default_value(), "{}", s.key);
             assert!(!display_choice(s.target, default).is_empty());
         }
-        assert_eq!(seen, 6);
+        assert_eq!(seen, 15);
     }
 
     /// A choice that has a word in the menu's languages is shown by it, not by the settings file's own.

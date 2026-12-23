@@ -125,6 +125,10 @@ fn remember_own(base: u64, rvas: &RvaTable, actions: &crate::coop::CoopTickActio
 
 /// Gives this player's game back what the session changed of it. `over`: the session is, not only « share everything ».
 fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
+    if over {
+        forget_harm(base, rvas);
+        nothing_goes_through(base, rvas);
+    }
     let taken = {
         let mut all = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
         // The character's own waits for the character, and the time of day for the title to have loaded
@@ -289,9 +293,9 @@ fn unpoison() {
         COOP_WS_HOSTILE_UNLOCKED, COOP_WS_HOST_NET_MAP, COOP_WS_JITTER_SLOTS, COOP_WS_NPC_LOCO_STATE,
         COPIES_TO_PAINT, COOP_WS_PENDING_NPC_STATES, COOP_WS_SEATING, COOP_WS_VEH_SCAN_SCRATCH, COOP_WS_VEH_SIREN_STATE,
         CUSTOM_BODY_MORPHS, DECK_PAST, DECK_RIDERS, FRESH_CARS, FP_HEAD_ONLY_CACHED_KEY, GETTING_IN, GROUND, HEAD_GUARD_CACHED_KEY,
-        HEIGHT_WATCH, HELD_UP, LEFT, LENT, MADE_HERE, OBJECTS, OBJECT_SAID, OUT_OF_SIGHT, OWN_PEOPLE, PENDING_WP_SETTLE,
+        HEIGHT_WATCH, HELD_UP, LEFT, LENT, MADE_HERE, OBJECTS, OBJECT_SAID, OUT_OF_SIGHT, OWN_BLASTS, OWN_PEOPLE, PENDING_WP_SETTLE,
         PROTAG_BODY_PROFILES, REFUSED_HOOKS, SCALE_EVER_OVERRIDDEN_HASHES, SEEN, LOOSE, SET_MISSION_FLAG_HOOK_STATE,
-        SHOTS_WAITING, SITTING, SKIN_MTX_HOOK_STATE, SKY_TC_HOOK_STATE, SNOW_CACHED_GPU_BUFS, SNOW_ORIG_STATE,
+        SHIELDS, SHOTS_WAITING, SITTING, THEIRS, THROUGH, WORDS, SKIN_MTX_HOOK_STATE, SKY_TC_HOOK_STATE, SNOW_CACHED_GPU_BUFS, SNOW_ORIG_STATE,
         STORY_MISSION_LIFECYCLE_TRACKER, STORY_PARTNER_BRIDGE, TAKEN, TIMED_RAND_SCHEDULER,
         VANILLA_PROTAG_SCALE_BY_HASH
     );

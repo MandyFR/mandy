@@ -9,7 +9,7 @@ use leonida_menu::settings::Control;
 use crate::modules::gameinput::mouse;
 
 use super::look::{self, Item};
-use super::{Free, Opt, State, extra, menu};
+use super::{Free, Opt, State, extra, looks, menu};
 
 /// A value offered.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,10 +66,9 @@ pub(super) fn percent(share: f64) -> String {
 
 /// Whether the option's numbers are parts of a whole, shown as percents.
 fn in_percents(opt: &Opt) -> bool {
-    use leonida_game::settings::Color;
     match opt.def.target {
         Target::Sharpening | Target::NeuralStrength(Neural::Intensity | Neural::Tone | Neural::Structure | Neural::Skin) => true,
-        Target::Color(part) => !matches!(part, Color::TintHue),
+        Target::Color(part) => !part.is_hue(),
         _ => {
             let key = opt.def.key;
             key.starts_with("texture_distance_") || matches!(key, "motion_blur_scale" | "grass_lod" | "object_detail_distance")
@@ -219,6 +218,7 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
     Some(match item {
         Item::Opt(o) => of_option(&s.opts[o]),
         Item::Start(i) => of_start(s, i),
+        Item::Look => Choices::plain(looks::names(s), looks::place(s), Some(0), Control::Choice),
         Item::Console => {
             Choices::plain(["Series S", "Series X", "PS5 Pro"].map(str::to_owned), look::console_now(s), None, Control::Choice)
         }
@@ -260,9 +260,15 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
             let (names, at, default) = super::online::values(s, row);
             Choices::plain(names, at, default, super::online::control(s, row))
         }
-        Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {
-            return None;
-        }
+        Item::Export
+        | Item::Import
+        | Item::Recommend
+        | Item::Restart
+        | Item::KeyReset
+        | Item::Compare
+        | Item::LookReset
+        | Item::Bind(_)
+        | Item::Online(_) => return None,
     })
 }
 

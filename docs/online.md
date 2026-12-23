@@ -224,6 +224,20 @@ host does not send its own, and a guest's go on while the streets are the host's
 vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
 
+**Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
+once, however close they come. Where the players may shoot each other, each is hurt by them on their own PC, by what
+burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
+(`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
+A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours. A rocket or a
+grenade is seen leaving the hands of the character that stands for a friend, and is taken out of the air 0.4 s later, before
+it can hit something their player may have missed: only the explosion they tell of bursts.
+
+**The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
+they go out, and the others' games light one at each place and put it out with theirs. Who joins later, or comes nearer than
+90 m, sees those that still burn. Where the players leave each other alone, a friend's flames do nothing to you nor to the
+vehicle you drive. 48 a player at most, in one packet of 738 bytes, said once a second and at each change (`crates/leonida-coop/leonida_flames.rs`;
+`LEONIDA_ONLINE_FLAMES=0`: each game has its own).
+
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
 (`crates/leonida-mp/src/looks.rs`).
 
@@ -236,6 +250,28 @@ is not moved, whatever a friend does to it in theirs, and so does one whose lock
 doors are the host's (above). The game's objects are not all gone through at each update: a sixtieth of them is, only
 those within 60 m are asked whether they are doors, and those that are, 64 at most, are read fifteen times a second.
 `LEONIDA_ONLINE_DOORS=0`: your doors are your own. An earlier version leaves the doors out and goes on as before.
+
+**A vehicle belongs to who drives it, and after that to who left it.** What it suffers - a door, a tyre, fire, that it blows
+up - is found in their game alone and told to the others, whose games show it and find nothing of their own
+(`crates/leonida-coop/leonida_owner.rs`):
+
+- What stands for a friend's vehicle takes no harm by itself: not from a wall it is put back through, a fall, water or fire,
+  whether the players shoot each other or not. The two functions of the title by which a vehicle, or its tank, blows up are
+  kept from it until its owner says that it has; then each game blows up the one it has, once. A fire or a missing door
+  their vehicle has not is taken off again within a quarter of a second.
+- Its explosion is told to nobody. Before, a friend's car could burn and blow up in your game alone, and that explosion was
+  told to them as one beside them: they died in a car that had nothing.
+- What you truly do to it counts, at theirs: your rounds and rockets are fired there too (with *Shoot each other* on), and
+  your car there runs into their true one. A touch slower than 4 m/s is no crash. With the option off your explosions do
+  not hurt them, nor their car, for as long as they burn.
+- It is put where they have it, and something may stand there in your game alone: until its place is free, and for a second
+  at least, it runs into nothing. The same for one that is brought back from more than 2.5 m off, for a friend's aircraft
+  in flight that you ride in, and for one more than 60 m from you unless you may shoot at each other
+  (`crates/leonida-coop/leonida_through.rs`).
+
+The wheel, the pedals and the handbrake of that vehicle are written at each update as their player has them
+(`crates/leonida-coop/leonida_controls.rs`). They were *added* to what there was: a light foot was full throttle soon after,
+and stayed so once they had let go.
 
 `LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
 face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.
@@ -275,6 +311,9 @@ for a round trip first. The game uses Menyoo's public relays.
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.
+  Every half a minute another line, « online, what is alive around », counts what the title has around this player at that
+  moment, by sort and by how far it is, and the room its tables have (`crates/leonida-coop/leonida_census.rs`): what a
+  host's game could show a guest, and what a guest's could take.
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save
@@ -396,7 +435,7 @@ of the first tries, so that friends take several attempts to get in.
 
 - **To a direct host.** Anyone may knock at the port. They get a question, no longer than what they sent, a few times,
   and the sentence for an older player; no place in the session, nobody's position.
-- **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second. For 3
+- **To a player.** Explosions count only within 500 m of the character of the player who sends them, four a second. For 3
   seconds after a character jumped further than it could go - on foot, driven, flown, or caught up after a cut - its
   explosions do not count: a player cannot appear beside everyone in turn. Being brought to a friend is such a jump too,
   and changes nothing else.

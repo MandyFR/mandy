@@ -424,7 +424,7 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
             let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
             // The button of a row that asks for a second press: a click on it is one once the row is picked (so that a
             // double click is not both).
-            if matches!(item, Some(Item::Restart | Item::KeyReset))
+            if matches!(item, Some(Item::Restart | Item::KeyReset | Item::LookReset))
                 && matches!(hit, Some(Hit::Choice { .. }))
                 && was_on == Some(row)
             {
@@ -449,6 +449,8 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                         look::act_on(s, CONFIRM);
                     }
                 }
+                // Its button shows the picture before its look for as long as the mouse holds it.
+                Some(Hit::Choice { .. }) if item == Some(Item::Compare) => s.menu.look.comparing = true,
                 // A set of keys replaces every key: a click lights it, the
                 // next one (or Enter) takes it.
                 Some(Hit::Choice { value, .. }) if item == Some(Item::Layout) => {
@@ -634,6 +636,13 @@ fn paint(
     Some((w, h, compose(&cards, at, w, h, tint(see)), accepted))
 }
 
+/// How much of the game shows around the cards, in percent: the player's, and
+/// all of it on the rows of the picture's look, whose colours are chosen on
+/// the game as it is.
+fn seen_through(s: &State) -> u8 {
+    if look::on_picture_look(s) { 100 } else { super::menu::see(s) }
+}
+
 /// Shows the menu as it stands as cards, from the next present on. False if
 /// there is nothing to show.
 pub(super) fn show(s: &State) -> bool {
@@ -643,7 +652,7 @@ pub(super) fn show(s: &State) -> bool {
     // The crate's own words follow the host's language (the first call sets it).
     leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
     let v = menu_view(s);
-    let see = super::menu::see(s);
+    let see = seen_through(s);
     let epoch = maps().show(&v);
     leonida_gpu::overlay::show_tracked(Arc::new(move |w, h| paint(&v, see, epoch, w, h)));
     true
@@ -1522,7 +1531,7 @@ pub(super) mod tests {
         }
         let (cards, _, _) = leonida_menu::settings::paint_scaled(&v, scale_at(w, h, size), &mut fonts);
         let at = leonida_menu::settings::origin(w, h, (cards.w as u32, cards.h as u32));
-        let over = compose(&cards, at, w, h, tint(menu::see(s)));
+        let over = compose(&cards, at, w, h, tint(seen_through(s)));
         let back = backdrop(w, h);
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for (o, b) in over.iter().zip(&back) {
@@ -1554,6 +1563,45 @@ pub(super) mod tests {
             super::super::online::tests::in_each_state(&mut state(None), |s, name| {
                 write_preview(s, (1920, 1080), 1.0, &dir.join(format!("{lang}-{name}.png")));
             });
+        }
+    }
+
+    /// Writes the rows of the picture's look, with a style taken, its list, the one made by hand and the last rows, in
+    /// every language, as PNGs into the folder `LEONIDA_F1_SHOTS` names:
+    /// `cargo test -p leonida-hle --lib look_previews -- --ignored`, alone (it changes the language).
+    #[test]
+    #[ignore = "writes PNG previews of the picture's look: set LEONIDA_F1_SHOTS to a folder"]
+    fn look_previews() {
+        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).expect("the folder");
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        for (lang, _) in leonida_core::i18n::languages() {
+            leonida_core::i18n::set_language(Some(lang));
+            let mut s = state(None);
+            let rows = look::rows(&look::tabs(&s)[0]);
+            let row = |item: Item| rows.iter().position(|&i| i == item).expect("its row");
+            let shot = |s: &State, name: &str| {
+                write_preview(s, (1920, 1080), 1.0, &dir.join(format!("{lang}-{name}.png")));
+            };
+            super::super::looks::take(&mut s, 2);
+            look::select(&mut s, 0, row(Item::Look));
+            shot(&s, "look");
+            look::act_on(&mut s, menu::CONFIRM);
+            shot(&s, "look-list");
+            look::act_on(&mut s, menu::BACK);
+            let grain = s.opts.iter().position(|o| o.def.key == "color_grain").expect("the grain");
+            menu::change(&mut s, grain, Some(3));
+            shot(&s, "look-custom");
+            super::super::looks::take(&mut s, 5);
+            look::act_on(&mut s, menu::CONFIRM);
+            shot(&s, "look-list-own");
+            look::act_on(&mut s, menu::BACK);
+            look::select(&mut s, 0, row(Item::Compare));
+            shot(&s, "compare");
+            look::select(&mut s, 0, row(Item::LookReset));
+            shot(&s, "look-reset");
         }
     }
 

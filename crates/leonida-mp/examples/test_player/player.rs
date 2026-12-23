@@ -15,6 +15,7 @@ use crate::race::Race;
 use crate::ride::{Ride, Riding};
 use crate::share::Share;
 use crate::spoken::Spoken;
+use crate::throws::Throws;
 use crate::visit::{Borrowed, TURN, Visit};
 use crate::wears::Wears;
 use crate::{Config, Scenario};
@@ -60,6 +61,7 @@ const HOST_SILENCE: Duration = Duration::from_secs(3);
 
 struct Host {
     pos: [f32; 3],
+    heading: f32,
     model: u64,
     slot: u8,
 }
@@ -179,6 +181,7 @@ pub struct Player {
     /// Where the player is instead of on the circle.
     placed: Option<[f32; 3]>,
     pub wears: Wears,
+    throws: Throws,
     spoken: Spoken,
     news: Vec<String>,
     /// The model of the car driven.
@@ -249,6 +252,7 @@ impl Player {
             riding: None,
             placed: None,
             wears: Wears::new(config.outfit),
+            throws: Throws::new(config.object),
             spoken: Spoken::default(),
             news: Vec::new(),
             car: CAR,
@@ -415,6 +419,7 @@ impl Player {
                     }
                     self.host = Some(Host {
                         pos: s.pos,
+                        heading: s.heading_deg,
                         model: s.ped_model,
                         slot: s.protag_slot,
                     });
@@ -457,6 +462,7 @@ impl Player {
             MycpPacket::Doors(p) if self.scenario == Scenario::Doors && self.host_id == Some(p.peer_id) => {
                 self.news.extend(self.doors.heard(&p, now));
             }
+            MycpPacket::Burns(p) if self.host_id == Some(p.peer_id) => self.throws.heard(&p, &mut self.news),
             // Only the host starts and stops a race.
             MycpPacket::PartySync(p) if self.host_id == Some(p.peer_id) => {
                 self.race.told(&p.msg, now);
@@ -479,7 +485,7 @@ impl Player {
             }
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
-            Scenario::Ride => Doing::Stand,
+            Scenario::Ride | Scenario::Throw => Doing::Stand,
             Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
@@ -526,6 +532,7 @@ impl Player {
             return;
         };
         let (host_pos, host_model, host_slot) = (host.pos, host.model, host.slot);
+        let host_looks = host.heading;
         let doing = self.doing(t);
         (self.radius, self.height) = match self.scenario {
             Scenario::Drive => (RADIUS_WITH_CAR, 0.0),
@@ -602,6 +609,12 @@ impl Player {
         }
         for bytes in self.share.due(self.scenario, (t, self.seconds), (self.id, host_id), host_pos, now) {
             self.send(&bytes);
+        }
+        if self.scenario == Scenario::Throw {
+            let ms = self.clock_ms(now) as u32;
+            for bytes in self.throws.due(t, (self.id, state.pos), (host_pos, host_looks), ms, &mut self.news) {
+                self.send(&bytes);
+            }
         }
         if doing == (Doing::Aim { trigger: true }) && self.shots <= (t / SHOT_EVERY) as u32 {
             self.shots += 1;
@@ -837,6 +850,7 @@ impl Player {
             Scenario::Borrow => line.push_str(&format!(" | {}", self.share.says_cars())),
             Scenario::Ride => line.push_str(&format!(" | {}", self.ride.says())),
             Scenario::Doors => line.push_str(&format!(" | {}", self.doors.says())),
+            Scenario::Throw => line.push_str(&format!(" | {}", self.throws.says())),
             _ => {}
         }
         line.push_str(&self.wears.says());

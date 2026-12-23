@@ -320,6 +320,12 @@ impl Theirs {
         self.let_go(|_| true);
     }
 
+    /// The vehicles that are here, and whose each is.
+    pub(crate) fn vehicles(&self) -> Vec<(u32, u64)> {
+        let there = |h: &&Held| h.kind == ThingKind::Vehicle && h.stage == Stage::There;
+        self.all.iter().filter(there).map(|h| (h.owner, h.entity)).collect()
+    }
+
     /// The title made the copy asked for as `uid`, and gave it this number. False when nobody wants it any more.
     pub(crate) fn made(&mut self, uid: u32, entity: u64, number: u32) -> bool {
         let asked = |h: &&mut Held| h.uid == uid && matches!(h.stage, Stage::Asked { .. });

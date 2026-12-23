@@ -42,6 +42,21 @@ pub fn leonida_say_looks(away: u32, lamps: u8) {
     (looks.own.away, looks.own.lamps) = (away, lamps);
 }
 
+/// The vehicle whose harm this PC tells: the one its player drives, or left last and is still near; 0 for none.
+pub fn leonida_tells_harm_of() -> u64 {
+    let Ok(rt) = COOP_RUNTIME.try_lock() else { return 0 };
+    rt.last_local_veh_damage.map_or(0, |(veh, _)| veh)
+}
+
+/// Harm is said again after this, for who came later, or whose game was loading when it was said.
+const HARM_EVERY_MS: u64 = 5_000;
+static HARM_SAID_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether harm that has not changed is to be said all the same.
+fn harm_is_said_again(harm: VehDamageSnapshot, now_ms: u64) -> bool {
+    harm.has_any_damage() && now_ms.saturating_sub(HARM_SAID_MS.load(Ordering::Relaxed)) >= HARM_EVERY_MS
+}
+
 /// The same of player `peer_id`.
 pub fn leonida_looks_of(peer_id: u32) -> Option<(u32, u8)> {
     looks()
