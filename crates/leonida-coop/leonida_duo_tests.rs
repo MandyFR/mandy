@@ -95,11 +95,15 @@ struct Body {
     id: u32,
     pos: [f32; 3],
     vel: [f32; 3],
+    /// Its heading and how fast it turns, in degrees.
+    yaw: f32,
+    turns: f32,
     placed: u64,
 }
 
 /// What `move_coop_vehicle_with_correction` (`hook.rs`) does with a vehicle, on a point.
-fn correct(b: &mut Body, to: &EvaluatedPose, dt: f32, tick: u64) {
+fn correct(b: &mut Body, to: &EvaluatedPose, turns: f32, dt: f32, tick: u64) {
+    let goes = crate::hook::leonida_turn_of((b.yaw, b.turns), (to.yaw_deg, turns), dt);
     let off = dist3(b.pos, to.pos);
     let speed = dist3(to.vel, [0.0; 3]);
     let since = tick.saturating_sub(b.placed);
@@ -110,20 +114,24 @@ fn correct(b: &mut Body, to: &EvaluatedPose, dt: f32, tick: u64) {
             if v.iter().map(|c| c * c).sum::<f32>() > 0.12 {
                 if crate::hook::should_hard_snap_veh_with_pd_ang_vel_ex(
                     off * off,
-                    0.0,
+                    goes.off_rad,
                     since,
                     speed,
                     false,
                 ) {
                     (b.pos, b.vel, b.placed) = (to.pos, to.vel, tick);
+                    (b.yaw, b.turns) = (to.yaw_deg, 0.0);
                 } else {
-                    b.vel = v;
+                    (b.vel, b.turns) = (v, goes.deg_s);
                 }
             } else {
                 if off * off > 0.1225 {
                     b.pos = spring_converge_pos(b.pos, to.pos, to.vel, dt, max);
+                    // (`move_coop_entity_smooth_3d` turns it as well.)
+                    b.yaw += shortest_angle_delta_deg(b.yaw, to.yaw_deg) * (1.0 - (-10.0 * dt).exp());
                 }
                 b.vel = [0.0; 3];
+                b.turns = goes.at_a_stand_deg_s.unwrap_or(b.turns * 0.85);
             }
         }
         CorrectionMode::SmoothLerp(_) => {
@@ -131,6 +139,7 @@ fn correct(b: &mut Body, to: &EvaluatedPose, dt: f32, tick: u64) {
                 (b.pos, b.vel, b.placed) = (to.pos, to.vel, tick);
             } else {
                 b.vel = std::array::from_fn(|i| to.vel[i] + (to.pos[i] - b.pos[i]) * 3.5);
+                b.turns = goes.deg_s;
             }
         }
         CorrectionMode::HardSnap(p) => (b.pos, b.vel, b.placed) = (p, to.vel, tick),
@@ -208,8 +217,9 @@ fn duo_engine() {
         (tick, last_ms) = (tick + 1, ms);
         for b in &mut bodies {
             b.pos = std::array::from_fn(|i| b.pos[i] + b.vel[i] * dt);
+            b.yaw += b.turns * dt;
         }
-        let drawn: Vec<_> = bodies.iter().map(|b| (b.id, b.pos)).collect();
+        let drawn: Vec<_> = bodies.iter().map(|b| (b.id, b.pos, b.yaw)).collect();
         let mut me = LocalPlayerSnapshot {
             in_vehicle: m.n() != 0,
             ..Default::default()
@@ -276,6 +286,12 @@ fn duo_engine() {
         leonida_say_fires((0..m.n()).map(|_| fire(&mut m)).collect());
         let thrown = |m: &mut Hear| Thrown { id: 1, flags: m.n() as u8, model: 0xB0, pos: m.v(), vel: m.v(), ..Thrown::default() };
         leonida_say_thrown((0..m.n()).map(|_| thrown(&mut m)).collect());
+        // What the title says itself of its time and of how fast the vehicle turns.
+        crate::coop::leonida_title_clock_is(m.n() as u32);
+        let title_turns = Some(m.f()).filter(|t| t.is_finite());
+        if me.in_vehicle {
+            me.veh_yaw_rate_deg_s = crate::hook::leonida_own_turning(title_turns, yaw_rate);
+        }
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {
@@ -309,6 +325,7 @@ fn duo_engine() {
             say.b(dst.to_string().as_bytes()).b(bytes);
         }
         say.n(took).n(did.peers.len() as u64);
+        let mut yaws = Vec::new();
         bodies.retain(|b| did.peers.iter().any(|p| p.peer_id == b.id && p.in_vehicle));
         for p in &did.peers {
             let shown = if p.in_vehicle {
@@ -320,14 +337,15 @@ fn duo_engine() {
                 .iter()
                 .find(|d| d.0 == p.peer_id)
                 .filter(|_| p.in_vehicle)
-                .map_or(shown, |d| d.1);
+                .map_or((shown, p.interp_veh_heading_deg), |d| (d.1, d.2));
             say.n(u64::from(p.peer_id))
                 .n(u64::from(p.in_vehicle))
                 .n(p.seat_idx as i64 as u64);
             say.n(u64::from(p.ride_host_peer_id))
                 .n(u64::from(p.weapon_hash))
                 .n(u64::from(p.action_flags));
-            say.f(&shown).f(&drawn).f(&p.vel);
+            say.f(&shown).f(&drawn.0).f(&p.vel);
+            yaws.push([p.interp_veh_heading_deg, drawn.1]);
             say.n(u64::from(drawn_behind_ms(p.peer_id)));
             if let Some(to) = p.evaluated_veh_pose.filter(|_| p.in_vehicle) {
                 if bodies.iter().all(|b| b.id != p.peer_id) {
@@ -335,12 +353,15 @@ fn duo_engine() {
                         id: p.peer_id,
                         pos: to.pos,
                         vel: to.vel,
+                        yaw: to.yaw_deg,
+                        turns: 0.0,
                         placed: tick,
                     });
                 }
                 correct(
                     bodies.iter_mut().find(|b| b.id == p.peer_id).unwrap(),
                     &to,
+                    p.veh_yaw_rate_deg_s,
                     did.tick_dt_s,
                     tick,
                 );
@@ -396,6 +417,9 @@ fn duo_engine() {
         for (peer, age, t) in &thrown {
             say.n(u64::from(*peer)).f(&crate::hook::thrown_carried_on(t, *age).0);
         }
+        yaws.iter().for_each(|y| {
+            say.f(y);
+        });
         if say.send(&mut to).is_err() {
             break;
         }
@@ -412,6 +436,9 @@ struct Me {
     vel: [f32; 3],
     yaw: f32,
     yaw_rate: f32,
+    /// How fast the title says it turns, if it does, and the title's clock (0: not known).
+    title_turns: Option<f32>,
+    title_ms: u32,
     in_vehicle: bool,
     seat: i8,
     rides: u32,
@@ -452,6 +479,8 @@ struct SeenPeer {
     shown: [f32; 3],
     drawn: [f32; 3],
     vel: [f32; 3],
+    /// The heading wanted, and the one drawn.
+    yaws: [f32; 2],
     behind_ms: u64,
 }
 
@@ -602,6 +631,7 @@ impl Engine {
         for (flags, at, vel) in &me.thrown {
             say.n(u64::from(*flags)).f(at).f(vel);
         }
+        say.n(u64::from(me.title_ms)).f(&[me.title_turns.unwrap_or(f32::NAN)]);
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -625,6 +655,7 @@ impl Engine {
                 shown: m.v(),
                 drawn: m.v(),
                 vel: m.v(),
+                yaws: [0.0; 2],
                 behind_ms: m.n(),
             });
         }
@@ -651,6 +682,9 @@ impl Engine {
         seen.fires = (0..fires).map(|_| (m.n() as u32, m.n() as u16, m.v())).collect();
         let thrown = if m.is_over() { 0 } else { m.n() };
         seen.thrown = (0..thrown).map(|_| (m.n() as u32, m.v())).collect();
+        if !m.is_over() {
+            seen.peers.iter_mut().for_each(|p| p.yaws = [m.f(), m.f()]);
+        }
         (seen, sent)
     }
 }

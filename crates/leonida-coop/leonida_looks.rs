@@ -5,6 +5,8 @@ use menyoo_mp_proto::looks::LooksPacket;
 
 /// Said again after this, changed or not.
 const LOOKS_EVERY_MS: u64 = 2_000;
+/// A foot on the throttle moves all the time: it is said no more often than this.
+const FOOT_EVERY_MS: u64 = 50;
 
 /// What this PC's player shows, and what the others do, the last each said.
 #[derive(Default)]
@@ -21,12 +23,14 @@ static LOOKS: Mutex<Looks> = Mutex::new(Looks {
         away: 0,
         seq: 0,
         lamps: 0,
+        foot: 0,
     },
     said: LooksPacket {
         peer_id: 0,
         away: 0,
         seq: 0,
         lamps: 0,
+        foot: 0,
     },
     said_ms: 0,
     others: Vec::new(),
@@ -40,6 +44,18 @@ fn looks() -> std::sync::MutexGuard<'static, Looks> {
 pub fn leonida_say_looks(away: u32, lamps: u8) {
     let mut looks = looks();
     (looks.own.away, looks.own.lamps) = (away, lamps);
+}
+
+/// The throttle this PC's player gives with the brake down, in eighths; 0 for none, or without the brake.
+pub fn leonida_say_foot(eighths: u8) {
+    looks().own.foot = eighths;
+}
+
+/// The same of player `peer_id`, from 0 to 1.
+pub fn leonida_foot_of(peer_id: u32) -> f32 {
+    let looks = looks();
+    let foot = looks.others.iter().find(|l| l.peer_id == peer_id).map_or(0, |l| l.foot);
+    f32::from(foot) / f32::from(menyoo_mp_proto::looks::FOOT_DOWN)
 }
 
 /// The vehicle whose harm this PC tells: the one its player drives, or left last and is still near; 0 for none.
@@ -77,7 +93,8 @@ fn say_looks(rt: &CoopRuntime, now_ms: u64) {
         .retain(|l| rt.peers.iter().any(|p| p.peer_id == l.peer_id));
     let (own, said) = (looks.own, looks.said);
     let changed = (own.away, own.lamps) != (said.away, said.lamps);
-    if !changed && now_ms.saturating_sub(looks.said_ms) < LOOKS_EVERY_MS {
+    let every_ms = if own.foot == said.foot { LOOKS_EVERY_MS } else { FOOT_EVERY_MS };
+    if !changed && now_ms.saturating_sub(looks.said_ms) < every_ms {
         return;
     }
     let packet = LooksPacket {

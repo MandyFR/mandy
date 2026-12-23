@@ -31,6 +31,8 @@ mod self_test;
 mod share;
 #[path = "test_player/sim_host.rs"]
 mod sim_host;
+#[path = "test_player/skid.rs"]
+mod skid;
 #[path = "test_player/spoken.rs"]
 mod spoken;
 #[path = "test_player/throws.rs"]
@@ -98,6 +100,10 @@ Faux joueur de test pour le multijoueur.
   --scenario NOM      marche     marche puis court en cercle à 4 m de l'hôte (par défaut)
                       visee      vise et tire en l'air
                       vehicule   monte en voiture, tourne à 12 m, redescend
+                      glisse     3 s à pied, puis en voiture, à 12 m devant l'hôte et en travers de son regard : demi-tours au
+                                 frein à main à 60 puis à 100 km/h, tête-à-queue d'un tour et demi à 80,
+                                 freinage à 80 puis demi-tour sur place ; recommencé. Il faut du plat, sans
+                                 rien : 90 m à droite de l'hôte, 60 m à gauche. Chaque manoeuvre est dite
                       helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
                                  260 m, revient et se pose (60 s au moins pour tout voir)
                       course     marche, puis fait la course que l'hôte lance (F1 > En ligne >
@@ -150,6 +156,7 @@ pub enum Scenario {
     Walk,
     Aim,
     Drive,
+    Skid,
     Fly,
     Race,
     Heights,
@@ -184,6 +191,7 @@ impl Scenario {
             "marche" => Self::Walk,
             "visee" => Self::Aim,
             "vehicule" => Self::Drive,
+            "glisse" => Self::Skid,
             "helico" => Self::Fly,
             "course" => Self::Race,
             "hauteur" => Self::Heights,

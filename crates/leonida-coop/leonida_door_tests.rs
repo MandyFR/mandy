@@ -1547,6 +1547,7 @@ fn direct_a_friend_who_sends_anything_breaks_nothing() {
             away: 7,
             seq: 3,
             lamps: 3,
+            foot: 8,
         }
         .encode(),
         TimePacket {
