@@ -800,23 +800,51 @@ fn the_lists_are_submitted_in_the_titles_order() {
 }
 
 #[test]
-fn a_piece_of_a_split_phase_is_not_started_ahead_of_the_one_it_waits_for() {
-    let _one = super::super::split::one_at_a_time();
-    let later = super::super::split::a_later_piece(false);
+fn the_pieces_of_a_phase_go_first_in_their_order_and_none_ahead_of_one_it_waits_for() {
+    use super::super::split;
+    let _one = split::one_at_a_time();
     let mut title = Title::new();
     let order = order_of(&mut title);
-    // A short one, the first piece, and the later one, which takes longer.
-    let made = [Made { id: 5, us: 100, after: None }, Made { id: 1, us: 9_000, after: None }, Made { id: 1, us: 14_000, after: None }];
+    // A short one; a phase in three pieces; one longer than each of them and shorter than all.
+    let made: Vec<Made> = [(5, 100), (1, 4_000), (1, 5_000), (1, 6_000), (6, 9_000)].map(|(id, us)| Made { id, us, after: None }).to_vec();
     order.times.add(key(0x1000 + 5 * 16, 5), 100, NOTHING, 0);
-    order.times.add(key(0x1000 + 16, 1), 9_000, NOTHING, 0);
-    order.times.add(key(later, 1), 14_000, NOTHING, 0);
+    order.times.add(key(0x1000 + 6 * 16, 6), 9_000, NOTHING, 0);
+    // (The first piece's record is the whole phase's, which has another time.)
+    order.times.add(key(0x1000 + 16, 1), 50, NOTHING, 0);
     title.queue(&made, 0, 2);
-    title.phases[2][1] = later as u64;
-    let took = |title: &mut Title| title.take(Some(&order), 4, false).unwrap().0;
-    assert_eq!(took(&mut title), 1, "the first piece goes first");
-    super::super::split::a_later_piece(true);
-    assert_eq!(took(&mut title), 2, "then the later one, ahead of the short one");
-    assert_eq!(took(&mut title), 0);
+    let source = title.phases[1].as_ptr() as usize;
+    let [second, third] = split::pieces_for_a_test(source, [4_000, 5_000, 6_000], false);
+    title.phases[2][1] = second as u64;
+    title.phases[3][1] = third as u64;
+    order.times.add(key(0x1000 + 16, 1 | FIRST_PIECE), 4_000, NOTHING, 0);
+    for piece in [second, third] {
+        order.times.add(key(piece, 1), 5_000, NOTHING, 0);
+    }
+    let took = |title: &mut Title| title.take(Some(&order), 6, false).unwrap().0;
+    assert_eq!(took(&mut title), 1, "the first piece goes first: 15 ms are left from it on");
+    // No thread has begun it: the others are not moved, the 9 ms one is.
+    let [..] = split::pieces_for_a_test(source, [4_000, 5_000, 6_000], false);
+    assert_eq!(took(&mut title), 4);
+    // Begun: the second, with 11 ms from it on; the third waits for that one.
+    split::pieces_for_a_test(source, [4_000, 5_000, 6_000], true);
+    assert_eq!(took(&mut title), 2);
+    assert_eq!(took(&mut title), 0, "the third stays behind the second, which nobody has begun");
+    assert_eq!(took(&mut title), 3, "in its turn it is taken");
+    split::no_pieces_for_a_test();
+}
+
+#[test]
+fn a_frame_with_a_phase_in_pieces_has_more_places_on_every_card() {
+    let live = Live::new(&QUEUE, 0x1_4000_0000, FEW, 8, false).a_place_for_the_longest(8).left_to_the_card();
+    // A card on which the order stays the title's.
+    live.ask_card(|| Some(32_607));
+    assert_eq!(live.room(), Room::default());
+    live.in_pieces.store(true, Ordering::Relaxed);
+    assert_eq!(live.room(), Room { most: 6, all: 6 });
+    // Turned off, it stays off.
+    let off = Live::new(&QUEUE, 0x1_4000_0000, 0, 8, false).a_place_for_the_longest(8);
+    off.in_pieces.store(true, Ordering::Relaxed);
+    assert_eq!(off.room(), Room::default());
 }
 
 #[test]

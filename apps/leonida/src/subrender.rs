@@ -107,6 +107,27 @@ impl Live {
     }
 }
 
+/// The elements of the arrays that the thread with index byte `index` and flag
+/// `flag` has, 16 KiB of each at most (`split::found`).
+#[cfg_attr(test, allow(dead_code))]
+fn elements_of(index: u8, flag: u8) -> Vec<split::found::Element> {
+    let Some(live) = LIVE.get() else { return Vec::new() };
+    let mut out = Vec::new();
+    for (t, home) in live.table.tables.iter().zip(&live.homes) {
+        let element = match t.by {
+            By::Slot => usize::from(index) + usize::from(flag),
+            By::Worker => usize::from(index),
+            By::Thread | By::Rank => continue,
+        };
+        out.extend(t.rows.iter().map(|row| split::found::Element {
+            array: t.rva + row,
+            at: home + row + element * t.stride,
+            len: t.stride.min(0x4000),
+        }));
+    }
+    out
+}
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
@@ -438,8 +459,8 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         leonida_loader::replay_for(live.added);
     });
-    longfirst::run_started();
     split::run_started(list);
+    longfirst::run_started();
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     let run = leonida_gpu::phasestats::run_start();

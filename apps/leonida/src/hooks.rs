@@ -1885,7 +1885,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    global_table_bound_with_mode(lock_shard_enabled(), N == 0 && crate::subrender::split::watches_blocks(), index, context, block, original)
+    let piece = N == 0 && crate::subrender::split::watches_blocks();
+    if piece {
+        // Ahead of the locks: a piece may wait for another here.
+        let inside = HELD_GLOBAL_SHARDS.get() != 0 || GLOBAL_TABLE_INSIDE.get();
+        crate::subrender::split::block_turn(index, inside, || global_block_written(index));
+    }
+    global_table_bound_with_mode(lock_shard_enabled(), piece, index, context, block, original)
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1925,6 +1931,13 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+/// Whether both places where the title reads what is bound by name go through
+/// us: a table's fill and a global block's bind. A render phase is split by it
+/// (`crate::subrender::split`).
+pub(crate) fn names_are_seen() -> bool {
+    TABLE_FILLS[0].load(Ordering::Relaxed) != 0 && GLOBAL_TABLE_BINDS[0].load(Ordering::Relaxed) != 0
+}
+
 /// In place of a descriptor table fill `fn(binding block, layout, table)`:
 /// the function fills the table, then the layer is told the table and its
 /// layout, for the bind that follows on this thread
@@ -1934,11 +1947,12 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
-    if N == 0 {
-        // SAFETY: the fill's own arguments.
-        unsafe { crate::subrender::split::table_read(block as usize, layout as usize) };
-    }
+    // SAFETY: the fill's own arguments.
+    let given = N == 0 && unsafe { crate::subrender::split::table_read(block as usize, layout as usize) };
     let result = original(block, layout, table);
+    if given {
+        crate::subrender::split::table_filled();
+    }
     leonida_hle::tablefill::filled(table, layout);
     result
 }
