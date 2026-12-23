@@ -54,6 +54,11 @@ pub struct Title {
     pub known: bool,
     /// Has the title's update step call [`step`]; asked once, at the first session.
     pub hook: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+    /// The vehicle this player is on their way into and the seat (0 the wheel), with their character before them;
+    /// called in [`step`].
+    pub gets_into: fn() -> Option<(u64, u64, i32)>,
+    /// Whether this player is on their way out of the vehicle they are in; called in [`step`].
+    pub gets_out: fn() -> bool,
 }
 
 static TITLE: OnceLock<Title> = OnceLock::new();
@@ -196,6 +201,7 @@ fn attach(settings: &Path) -> Result<(), String> {
         coop::set_lobby_public(false);
         coop::leonida_share_traffic(shares_traffic(shares_everything()));
         hook::leonida_attach(title.base as u64, table);
+        hook::leonida_gets_in_and_out(title.gets_into, title.gets_out);
         ATTACHED.store(true, Ordering::Release);
         tracing::info!("online: the engine has the title's addresses");
     }
@@ -1210,6 +1216,8 @@ mod tests {
             base: 0x1_0000,
             size: 0,
             known: false,
+            gets_into: || None,
+            gets_out: || false,
             hook: Box::new(|| Err("not in a test".into())),
         });
         allow_port_mapping(true);

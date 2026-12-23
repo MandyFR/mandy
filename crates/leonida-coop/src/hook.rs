@@ -46538,7 +46538,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if let Ok(mut m) = COOP_PEER_LAST_SEAT.try_lock() {
                 m.retain(|(id, _, _, _)| *id != peer.peer_id);
             }
-            forget_getting_in(peer.peer_id);
+            if forget_getting_in(peer.peer_id) {
+                turns_back(base, rvas, p_ptr);
+            }
             // Leonida: nor on its way out any more once it is out: the next time from the same vehicle was over at once.
             let rides = read_ped_vehicle_ptr(base, rvas, p_ptr);
             if let Ok(mut bs) = COOP_PEER_BOARDING_SINCE.try_lock() {
