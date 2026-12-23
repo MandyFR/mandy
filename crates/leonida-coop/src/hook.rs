@@ -38936,7 +38936,7 @@ fn try_task_enter_vehicle_natural(
     enter(
         &ped_h16,
         &veh_h16,
-        4000,
+        ENTER_TASK_MS,
         coop_seat_to_task_enter_seat(coop_seat_idx),
         2.0,
         1,
@@ -45454,6 +45454,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         had
                     })
                     .unwrap_or(false);
+                if finished_natural {
+                    log_boarding("another player's character", format_args!("in seat {target_seat} by the door"));
+                }
                 if finished_natural || !seat_cached {
                     set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
                     set_ped_config_flag(base, rvas, p_ptr, 368, true);
@@ -45487,6 +45490,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let is_bound_story_partner =
                     p_ptr > 0x10000 && p_ptr == COOP_STORY_PARTNER_BOUND_PED.load(Ordering::Acquire);
                 let mut natural_entering = false;
+                let mut through_the_door = false;
                 if !wrong_seat
                     && rvas.fn_task_enter_vehicle != 0
                     && let (Some((_, _, _, p_pos)), Some((_, _, _, sv_pos))) = (
@@ -45514,10 +45518,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             if passenger_still_gets_in(
                                 sv_dist,
                                 sv_speed,
+                                seated_shared,
                                 updates_to_ms(tick.saturating_sub(start_t), tick_dt_s),
                             ) {
                                 natural_entering = true;
                             } else {
+                                through_the_door = seated_shared;
+                                log_boarding(
+                                    "another player's character",
+                                    format_args!("not in seat {target_seat} by the door, put there: {sv_dist:.1} m away, {sv_speed:.1} m/s"),
+                                );
                                 bs.retain(|(id, _, _, _, _)| *id != peer.peer_id);
                             }
                         } else if !seated_shared && should_use_natural_passenger_entry(sv_dist, sv_speed, 0) {
@@ -45561,6 +45571,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     let attached = warp_any_ped_into_vehicle(base, rvas, p_ptr, shared_veh, target_seat)
                         || seat_ped_in_any_passenger_seat(base, rvas, p_ptr, shared_veh);
+                    if through_the_door {
+                        shut_door_of_seat(base, rvas, shared_veh, target_seat);
+                    }
                     if attached && read_ped_vehicle_ptr(base, rvas, p_ptr) == Some(shared_veh) {
                         set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
                         set_ped_config_flag(base, rvas, p_ptr, 368, true);
