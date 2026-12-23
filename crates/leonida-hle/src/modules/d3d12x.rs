@@ -26,7 +26,7 @@ extern "system" fn create_device(
 
 /// The cause of a host GPU failure, noted before its report is gathered, which can stand in the driver.
 fn host_gpu_failing(what: &str) {
-    leonida_loader::last_steps::said(format_args!("the end: the card failed: {what}"));
+    leonida_loader::last_steps::said(format_args!("{}: {what}", leonida_core::runinfo::CARD_FAILED));
     leonida_loader::log_note(&format!("leonida: the card failed, the report follows: {what}"));
 }
 
