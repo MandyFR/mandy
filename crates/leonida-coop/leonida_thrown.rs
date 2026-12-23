@@ -51,8 +51,9 @@ const ASKED_APART_M: f32 = 6.0;
 /// The one made for it is so near the place asked, and has fallen no further than this since.
 const MADE_WITHIN_M: f32 = 0.5;
 const FALLEN_M: f32 = 3.0;
-/// Put back where it is to be once it is this far off.
+/// Put back where it is to be once it is this far off, and asked for again this many updates after the title refused.
 const BACK_FROM_M: f32 = 0.02;
+const REFUSED_FOR: u64 = 30;
 
 /// One of this player's.
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +129,8 @@ pub(crate) fn thrown_carried_on(t: &SaidThrown, age_ms: u32) -> ([f32; 3], [f32;
 enum Picture {
     /// To be asked of the title.
     Wanted,
+    /// The title would not make it: asked again from this update on.
+    Refused(u64),
     /// Asked for, at this update.
     Asked(u64),
     /// `held`: it lies there, and nothing moves it.
@@ -148,10 +151,21 @@ struct TheirThrown {
     at: [f32; 3],
 }
 
+/// What asking the title for an object came to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AskedFor {
+    /// Its model is on the way.
+    Loads,
+    /// It is no object's model, or the title would not make it.
+    Refused,
+    Later,
+    Made(u64),
+}
+
 /// What the title is asked for these, so that the tests can stand in for it.
 trait Sky {
     /// An object of the model of `t` to be at `at`, asked for as `uid`.
-    fn make(&mut self, uid: u32, t: &SaidThrown, at: [f32; 3]) -> Make;
+    fn make(&mut self, uid: u32, t: &SaidThrown, at: [f32; 3]) -> AskedFor;
     fn is_there(&self, object: u64, number: u32) -> bool;
     fn number(&self, object: u64) -> u32;
     /// Where it truly is.
@@ -250,16 +264,18 @@ impl ThrownThings {
                 Picture::Over => {}
                 Picture::Asked(since) if tick.saturating_sub(since) < MADE_WITHIN => t.at = at,
                 Picture::Asked(_) => t.picture = if t.tries < MADE_TRIES { Picture::Wanted } else { Picture::Over },
-                Picture::Wanted if room >= SHOWN_MOST => {}
-                Picture::Wanted => {
+                Picture::Refused(until) if tick < until => {}
+                Picture::Wanted | Picture::Refused(_) if room >= SHOWN_MOST => {}
+                Picture::Wanted | Picture::Refused(_) => {
                     t.at = at;
-                    t.picture = match sky.make(t.uid, s, at) {
-                        Make::NotYet => Picture::Wanted,
-                        Make::Asked | Make::InLine => {
-                            t.tries += 1;
-                            Picture::Asked(tick)
-                        }
-                        Make::Made(object) => Picture::There { object, number: sky.number(object), held: false },
+                    let asked = sky.make(t.uid, s, at);
+                    t.tries += u8::from(matches!(asked, AskedFor::Refused | AskedFor::Later));
+                    t.picture = match asked {
+                        AskedFor::Loads => Picture::Wanted,
+                        AskedFor::Refused if t.tries >= MADE_TRIES => Picture::Over,
+                        AskedFor::Refused => Picture::Refused(tick + REFUSED_FOR),
+                        AskedFor::Later => Picture::Asked(tick),
+                        AskedFor::Made(object) => Picture::There { object, number: sky.number(object), held: false },
                     };
                 }
                 Picture::There { object, number, held } if sky.is_there(object, number) => {
@@ -317,19 +333,26 @@ impl ThrownThings {
 struct TheTitle<'a, 'b>(&'a Title<'b>);
 
 impl Sky for TheTitle<'_, '_> {
-    fn make(&mut self, uid: u32, t: &SaidThrown, at: [f32; 3]) -> Make {
+    fn make(&mut self, uid: u32, t: &SaidThrown, at: [f32; 3]) -> AskedFor {
         let (base, rvas) = (self.0.base, self.0.rvas);
         if !is_object_model(base, rvas, resolve_model_id_any(base, rvas, t.model)) {
-            return Make::NotYet;
+            return AskedFor::Refused;
+        }
+        let mut all = objects();
+        OBJECTS_ON.store(true, Ordering::Release);
+        if !model_ready(self.0, &mut all, t.model) {
+            return AskedFor::Loads;
         }
         let over = ASKED_OVER_M + ASKED_APART_M * (uid % 8) as f32;
         let thing = Thing { model: t.model, pos: [at[0], at[1], at[2] + over], turn: t.turn, ..Thing::default() };
-        let made = make_object(self.0, &mut objects(), uid, &thing);
-        OBJECTS_ON.store(true, Ordering::Release);
-        if let Make::Made(object) = made {
-            is_a_picture_only(base, rvas, object);
+        match make_object(self.0, &mut all, uid, &thing) {
+            Make::NotYet => AskedFor::Refused,
+            Make::Asked | Make::InLine => AskedFor::Later,
+            Make::Made(object) => {
+                is_a_picture_only(base, rvas, object);
+                AskedFor::Made(object)
+            }
         }
-        made
     }
 
     fn at(&self, object: u64) -> Option<[f32; 3]> {
@@ -473,18 +496,18 @@ mod leonida_thrown_tests {
         held: Vec<u64>,
         placed: usize,
         /// What it answers instead of making it at once.
-        answers: Option<Make>,
+        answers: Option<AskedFor>,
     }
 
     impl Sky for Fake {
-        fn make(&mut self, uid: u32, _: &SaidThrown, at: [f32; 3]) -> Make {
+        fn make(&mut self, uid: u32, _: &SaidThrown, at: [f32; 3]) -> AskedFor {
             self.asked.push(uid);
             if let Some(answer) = self.answers {
                 return answer;
             }
             let object = 0x10_0000 + 0x1000 * self.asked.len() as u64;
             self.there.push((object, self.asked.len() as u32, at));
-            Make::Made(object)
+            AskedFor::Made(object)
         }
 
         fn at(&self, object: u64) -> Option<[f32; 3]> {
@@ -809,7 +832,7 @@ mod leonida_thrown_tests {
     #[test]
     fn the_title_is_not_asked_for_ever() {
         let (mut things, mut sky) =
-            (ThrownThings::default(), Fake { answers: Some(Make::Asked), ..Fake::default() });
+            (ThrownThings::default(), Fake { answers: Some(AskedFor::Later), ..Fake::default() });
         let one = [(FRIEND, 0, lies(1, 8.0))];
         things.show(&mut sky, &one, ME, 1, 0.036);
         let uid = sky.asked[0];
@@ -826,11 +849,17 @@ mod leonida_thrown_tests {
         (400..2_000).for_each(|tick| things.show(&mut sky, &[(FRIEND, 0, lies(2, 9.0))], ME, tick, 0.036));
         assert_eq!(sky.asked.len(), 1 + usize::from(MADE_TRIES));
         // While its model is on the way it is asked for again at each update; nothing is there meanwhile.
-        sky.answers = Some(Make::NotYet);
+        sky.answers = Some(AskedFor::Loads);
         (2_000..2_010).for_each(|tick| things.show(&mut sky, &[(FRIEND, 0, lies(3, 9.0))], ME, tick, 0.036));
         sky.answers = None;
         things.show(&mut sky, &[(FRIEND, 0, lies(3, 9.0))], ME, 2_010, 0.036);
         assert_eq!(sky.there.len(), 1);
+        // One the title will not make, its model being there: three times as well, and not at each update.
+        (sky.answers, sky.asked) = (Some(AskedFor::Refused), Vec::new());
+        (3_000..3_020).for_each(|tick| things.show(&mut sky, &[(FRIEND, 0, lies(4, 9.0))], ME, tick, 0.036));
+        assert_eq!(sky.asked.len(), 1);
+        (3_020..9_000).for_each(|tick| things.show(&mut sky, &[(FRIEND, 0, lies(4, 9.0))], ME, tick, 0.036));
+        assert_eq!(sky.asked.len(), usize::from(MADE_TRIES));
     }
 
     #[test]
