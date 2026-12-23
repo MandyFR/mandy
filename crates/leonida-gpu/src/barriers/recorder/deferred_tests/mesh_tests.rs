@@ -244,6 +244,8 @@ fn cards_run_mesh_dispatches_with_the_plain_pipeline_between_them() {
             _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32);
             _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o12).cast(), size_of_val(&o12) as u32);
         }
+        let barycentrics = crate::host::barycentrics_supported(&device);
+        eprintln!("{name}: SV_Barycentrics {barycentrics:?}, which the title's pixel programs need and this test does not");
         if o7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED || !o12.EnhancedBarriersSupported.as_bool() {
             eprintln!("{name}: mesh shader tier {}, enhanced barriers {}", o7.MeshShaderTier.0, o12.EnhancedBarriersSupported.0);
             continue;
