@@ -14,9 +14,12 @@ use crate::wire::{COOP_MAGIC, COOP_PROTO_VER, WireReader, WireWriter};
 pub const PKT_NAMED: u8 = 0xAB;
 const MARK: u8 = b'M';
 const VERSION: u8 = 1;
-const HEAD: usize = 18;
+const HEAD: usize = 26;
 /// As many as fit in a relay's frame.
 pub const NAMED_MOST: usize = 280;
+
+/// Of a sort of things, all that there are were named.
+pub const WHOLE: u16 = u16::MAX;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NamedPacket {
@@ -25,6 +28,9 @@ pub struct NamedPacket {
     pub seq: u16,
     /// The streets around the guest are the host's.
     pub shares: bool,
+    /// How far around the guest, in metres, nothing of the host's was left out, for want of room or of time: of aircraft,
+    /// boats, cars and people. The guest's own go no further than that. [`WHOLE`]: nothing was left out.
+    pub reach: [u16; 4],
     pub vehicles: Vec<u32>,
     pub people: Vec<u32>,
 }
@@ -40,6 +46,7 @@ impl NamedPacket {
         w.write_u16(self.seq);
         w.write_u16(vehicles.len() as u16 | u16::from(self.shares) << 15);
         w.write_u16(people.len() as u16);
+        self.reach.iter().for_each(|m| w.write_u16(*m));
         vehicles.iter().chain(people).for_each(|id| w.write_u32(*id));
         w.into_vec()
     }
@@ -61,11 +68,13 @@ impl NamedPacket {
         {
             return None;
         }
+        let reach = [r.read_u16()?, r.read_u16()?, r.read_u16()?, r.read_u16()?];
         let mut ids = |n: usize| (0..n).map(|_| r.read_u32()).collect::<Option<Vec<u32>>>();
         Some(Self {
             host_peer_id,
             seq,
             shares: first & 0x8000 != 0,
+            reach,
             vehicles: ids(vehicles)?,
             people: ids(people)?,
         })
@@ -205,6 +214,7 @@ mod tests {
             host_peer_id: 7,
             seq: 65_535,
             shares: true,
+            reach: [WHOLE, 0, 132, 65_534],
             vehicles: (1..=180).collect(),
             people: (500..600).collect(),
         };

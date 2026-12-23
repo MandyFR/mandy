@@ -10,7 +10,7 @@
 
 /// The most cars, people, and aircraft and boats of the host's for one guest. `LEONIDA_ONLINE_CARS`,
 /// `LEONIDA_ONLINE_PEOPLE` and `LEONIDA_ONLINE_AIRCRAFT` say other numbers.
-const CARS_MOST: usize = 80;
+const CARS_MOST: usize = 120;
 const PEOPLE_FOR_ONE: usize = 60;
 const AIRCRAFT_MOST: usize = 24;
 /// What all of it may take of one update of the host's game that does it, in microseconds, and of the host's line, in
@@ -39,6 +39,8 @@ const COLOURS_MS: u64 = 10_000;
 const HIGH_M: f32 = 500.0;
 /// One that is on a guest's list already counts this much nearer.
 const HAD_NEARER_M: f32 = 16.0;
+/// And an aircraft this much: any of them comes before the boats, with which they share their places.
+const AIRCRAFT_NEARER_M: f32 = 5_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeenSort {
@@ -52,7 +54,9 @@ enum SeenSort {
 fn seen_from(sort: SeenSort, moves: bool) -> (f32, f32) {
     match (sort, moves) {
         (SeenSort::Aircraft | SeenSort::Boat, true) => (2_000.0, 2_200.0),
-        (SeenSort::Aircraft | SeenSort::Boat, false) => (700.0, 780.0),
+        (SeenSort::Aircraft, false) => (700.0, 780.0),
+        // (A marina has a hundred, and there is no room for them.)
+        (SeenSort::Boat, false) => (120.0, 140.0),
         (SeenSort::Car, true) => (300.0, 340.0),
         (SeenSort::Car, false) => (170.0, 195.0),
         (SeenSort::Person, _) => (150.0, 172.0),
@@ -118,14 +122,15 @@ fn on_the_map(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// What of `things` a guest at `eye` is to have, by their places in `things`: the nearest of each sort. `shares`: the
-/// streets around them are the host's; otherwise only what flies or sails. `had`: what they have already.
+/// streets around them are the host's; otherwise only what flies or sails. `had`: what they have already. And how far around
+/// them nothing was left out, by sort: what is nearer than that is all of it chosen.
 fn chosen_for(
     things: &[SeenThing],
     eye: [f32; 3],
     shares: bool,
     had: impl Fn(&SeenThing) -> bool,
     most: Most,
-) -> Vec<usize> {
+) -> (Vec<usize>, [f32; 4]) {
     let mut sorts: [Vec<(f32, usize)>; 3] = Default::default();
     for (i, t) in things.iter().enumerate() {
         let far = matches!(t.sort, SeenSort::Aircraft | SeenSort::Boat);
@@ -140,15 +145,20 @@ fn chosen_for(
                 SeenSort::Car => 1,
                 SeenSort::Person => 2,
             };
-            sorts[which].push((if had { away - HAD_NEARER_M } else { away }, i));
+            let flies = if t.sort == SeenSort::Aircraft { AIRCRAFT_NEARER_M } else { 0.0 };
+            sorts[which].push((away - flies - if had { HAD_NEARER_M } else { 0.0 }, i));
         }
     }
-    let mut all = Vec::new();
+    let (mut all, mut whole) = (Vec::new(), [f32::INFINITY; 4]);
     for (mut of, most) in sorts.into_iter().zip([most.aircraft, most.cars, most.people]) {
         of.sort_by(|a, b| a.0.total_cmp(&b.0));
-        all.extend(of.into_iter().take(most).map(|(_, i)| i));
+        for (_, i) in of.split_off(of.len().min(most)) {
+            let until = &mut whole[things[i].sort as usize];
+            *until = until.min(on_the_map(things[i].at, eye));
+        }
+        all.extend(of.into_iter().map(|(_, i)| i));
     }
-    all
+    (all, whole)
 }
 
 /// What a thing is like besides where it is.
@@ -201,6 +211,8 @@ struct View {
     told: std::collections::BTreeMap<u32, ToldOf>,
     named_ms: u64,
     changed: bool,
+    /// How far around them nothing of each sort was left out, at the least since they were told; `None`: not looked at yet.
+    whole: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Default)]
@@ -337,7 +349,8 @@ impl Views {
         view.changed |= shares != view.shares;
         view.shares = shares;
         let had = |t: &SeenThing| view.told.get(&t.number).is_some_and(|o| o.entity == t.entity);
-        let chosen = chosen_for(&things, guest.at, shares, had, most);
+        let (chosen, whole) = chosen_for(&things, guest.at, shares, had, most);
+        view.whole = Some(view.whole.map_or(whole, |was| std::array::from_fn(|i| whole[i].min(was[i]))));
         let stays: std::collections::BTreeSet<u32> = chosen.iter().map(|i| things[*i].number).collect();
         let before = view.told.len();
         view.told.retain(|n, _| stays.contains(n));
@@ -494,6 +507,7 @@ impl Views {
                 view.told.iter().filter(|(_, t)| (t.sort == SeenSort::Person) == person).map(|(n, _)| *n).collect()
             };
             news.named = Some((of(false), of(true), view.shares));
+            news.reach = view.whole.take().unwrap_or([0.0; 4]);
         }
         news
     }
@@ -826,8 +840,54 @@ fn put_aircraft(
     true
 }
 
-/// How far around the guest a vehicle of their own goes while the streets are the host's: as far as the host's of its sort
-/// are sent, and a little further.
+/// How far around the guest their own go while the streets are the host's, by sort: never further than the host told them of
+/// everything there is, or there would be nobody's. It comes nearer at once, and goes out again only when it held for
+/// [`REACH_HOLDS_MS`], and slowly: the list changes at every step, and cars would come and go with it.
+#[derive(Clone, Copy, Debug)]
+struct OwnReach {
+    is: [f32; 4],
+    held_ms: [u64; 4],
+    at_ms: u64,
+}
+
+static OWN_REACH: Mutex<Option<OwnReach>> = Mutex::new(None);
+const REACH_HOLDS_MS: u64 = 4_000;
+/// How fast it goes out, in metres a second, and as a part of itself.
+const REACH_WIDENS: (f32, f32) = (4.0, 0.05);
+
+const SORTS: [SeenSort; 4] = [SeenSort::Aircraft, SeenSort::Boat, SeenSort::Car, SeenSort::Person];
+
+impl OwnReach {
+    fn follow(was: Option<Self>, said: [f32; 4], now_ms: u64) -> Self {
+        let said: [f32; 4] = std::array::from_fn(|i| said[i].min(seen_from(SORTS[i], true).1));
+        let Some(mut now) = was else { return Self { is: said, held_ms: [now_ms; 4], at_ms: now_ms } };
+        let passed = (now_ms.saturating_sub(now.at_ms) as f32 / 1_000.0).min(1.0);
+        now.at_ms = now_ms;
+        for i in 0..4 {
+            if said[i] <= now.is[i] {
+                (now.is[i], now.held_ms[i]) = (said[i], now_ms);
+            } else if now_ms.saturating_sub(now.held_ms[i]) >= REACH_HOLDS_MS {
+                now.is[i] = (now.is[i] + REACH_WIDENS.0.max(REACH_WIDENS.1 * now.is[i]) * passed).min(said[i]);
+            }
+        }
+        now
+    }
+}
+
+/// At each look at the guest's own.
+fn follow_the_reach() {
+    let Some(said) = crate::coop::leonida_told_until() else { return };
+    let mut reach = OWN_REACH.lock().unwrap_or_else(|e| e.into_inner());
+    *reach = Some(OwnReach::follow(*reach, said, hook_monotonic_ms()));
+}
+
+/// How far around the guest one of their own of that sort goes, by the host's list.
+fn own_reach(sort: SeenSort, moves: bool) -> f32 {
+    let reach = OWN_REACH.lock().unwrap_or_else(|e| e.into_inner());
+    seen_from(sort, moves).1.min(reach.map_or(0.0, |r| r.is[sort as usize]))
+}
+
+/// How far around the guest a vehicle of their own goes while the streets are the host's.
 fn own_goes_from(base: u64, rvas: &RvaTable, veh: u64) -> f32 {
     if !crate::coop::leonida_named_by_the_host() {
         return OWN_STREETS_M;
@@ -837,7 +897,7 @@ fn own_goes_from(base: u64, rvas: &RvaTable, veh: u64) -> f32 {
         Some(9..=11) => SeenSort::Boat,
         _ => SeenSort::Car,
     };
-    seen_from(sort, read_veh_driver_ped_safe(base, rvas, veh).is_some()).1 + 20.0
+    own_reach(sort, read_veh_driver_ped_safe(base, rvas, veh).is_some())
 }
 
 /// When the streets around the guest became the host's; 0: they are the guest's own.
@@ -899,7 +959,7 @@ mod leonida_far_tests {
             thing(7, SeenSort::Person, from_host(200.0, 0.0), true),
         ];
         let seen = |eye, shares, had: &[u32]| {
-            let chosen = chosen_for(&things, eye, shares, |t| had.contains(&t.number), MOST);
+            let (chosen, _) = chosen_for(&things, eye, shares, |t| had.contains(&t.number), MOST);
             let mut all: Vec<u32> = chosen.into_iter().map(|i| things[i].number).collect();
             all.sort_unstable();
             all
@@ -924,14 +984,82 @@ mod leonida_far_tests {
         let mut changes = 0;
         for step in 0..30 {
             let things = street(step);
-            let chosen = chosen_for(&things, HOST, true, |t| had.contains(&t.number), MOST);
+            let (chosen, _) = chosen_for(&things, HOST, true, |t| had.contains(&t.number), MOST);
             let now: Vec<u32> = chosen.into_iter().map(|i| things[i].number).collect();
             assert_eq!(now.len(), CARS_MOST);
-            assert!(now.iter().all(|n| *n < 110), "{now:?}");
+            assert!(now.iter().all(|n| *n < 150), "{now:?}");
             changes += usize::from(step > 0) * now.iter().filter(|n| !had.contains(n)).count();
             had = now;
         }
         assert_eq!(changes, 0);
+    }
+
+    /// A marina as the real game has them, with more boats at rest than there are places.
+    #[test]
+    fn beside_a_marina_the_aircraft_are_told() {
+        let mut things: Vec<SeenThing> =
+            (0..110).map(|i| thing(i + 1, SeenSort::Boat, from_host(20.0 + 6.0 * i as f32, 0.0), false)).collect();
+        things.push(thing(500, SeenSort::Aircraft, from_host(800.0, 60.0), true));
+        things.push(thing(501, SeenSort::Aircraft, from_host(1_900.0, 400.0), true));
+        let (chosen, whole) = chosen_for(&things, HOST, true, |_| false, MOST);
+        let told: Vec<u32> = chosen.iter().map(|i| things[*i].number).collect();
+        assert!(told.contains(&500) && told.contains(&501), "{told:?}");
+        assert_eq!(whole[0], f32::INFINITY, "of aircraft all");
+        // All the boats at the quay that are near enough to be told of have a place.
+        assert_eq!((told.len(), whole[1]), (2 + 17, f32::INFINITY));
+    }
+
+    /// The rule: wherever a guest's own go, all that the host has there was told.
+    #[test]
+    fn nothing_of_the_guests_goes_where_something_of_the_hosts_was_left_out() {
+        let mut dice = 77u64;
+        let mut roll = move |most: f32| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 40) as f32 / (1u64 << 24) as f32 * most
+        };
+        for round in 0..60 {
+            let things: Vec<SeenThing> = (0..700)
+                .map(|i| {
+                    let (away, turn) = (roll(if i % 9 == 0 { 2_400.0 } else { 260.0 }), roll(std::f32::consts::TAU));
+                    let at = [HOST[0] + away * turn.cos(), HOST[1] + away * turn.sin(), HOST[2]];
+                    thing(i + 1, SORTS[(i % 4) as usize], at, roll(1.0) < 0.3)
+                })
+                .collect();
+            let most = MOST.within([1.0, 0.5, 0.15][round % 3], 600);
+            let had = |t: &SeenThing| t.number % 3 == 0;
+            let (chosen, whole) = chosen_for(&things, HOST, true, had, most);
+            let goes = OwnReach::follow(None, whole, 1);
+            for (i, t) in things.iter().enumerate().filter(|(i, _)| !chosen.contains(i)) {
+                let (away, sort) = (on_the_map(t.at, HOST), t.sort as usize);
+                // (What is told only from nearer on was not left out for want of room.)
+                let in_reach = away < goes.is[sort] && away <= seen_from(t.sort, t.moves).0;
+                assert!(!in_reach, "{round}: {t:?}, {i}, at {away} m, own go within {:?}", goes.is);
+            }
+            assert!(round % 3 == 0 || goes.is[2] < 170.0 && goes.is[3] < 150.0, "fewer were told: {:?}", goes.is);
+        }
+    }
+
+    #[test]
+    fn how_far_their_own_go_comes_in_at_once_and_goes_out_late_and_slowly() {
+        let said = |cars: f32| [f32::INFINITY, f32::INFINITY, cars, f32::INFINITY];
+        let mut reach = OwnReach::follow(None, said(180.0), 1_000);
+        assert_eq!(reach.is, [2_200.0, 2_200.0, 180.0, 172.0]);
+        reach = OwnReach::follow(Some(reach), said(130.0), 1_250);
+        assert_eq!(reach.is[2], 130.0);
+        // A list that goes to and fro: it stays where it was the nearest.
+        for i in 0..40u64 {
+            reach = OwnReach::follow(Some(reach), said(if i % 4 == 0 { 130.0 } else { 160.0 }), 1_500 + i * 1_000);
+            assert_eq!(reach.is[2], 130.0);
+        }
+        let (mut last, from) = (reach.is[2], 40_500);
+        for i in 1..=60u64 {
+            reach = OwnReach::follow(Some(reach), said(160.0), from + i * 250);
+            assert!(reach.is[2] - last <= 2.1, "by steps: {last} to {}", reach.is[2]);
+            // (It was at 130 for the last time three seconds before.)
+            assert!(i >= 4 || reach.is[2] == 130.0, "{i}");
+            last = reach.is[2];
+        }
+        assert_eq!(last, 160.0);
     }
 
     #[test]
@@ -954,8 +1082,8 @@ mod leonida_far_tests {
 
     #[test]
     fn a_smaller_room_or_too_much_work_leaves_fewer_and_the_aircraft() {
-        assert_eq!(MOST.within(1.0, 94), Most { cars: 40, people: 30, aircraft: 24 });
-        assert_eq!(MOST.within(0.5, 1_000), Most { cars: 40, people: 30, aircraft: 24 });
+        assert_eq!(MOST.within(1.0, 114), Most { cars: 60, people: 30, aircraft: 24 });
+        assert_eq!(MOST.within(0.5, 1_000), Most { cars: 60, people: 30, aircraft: 24 });
         let mut views = Views { load: 1.0, ..Views::default() };
         for s in 1..=20 {
             views.bytes = 200_000;

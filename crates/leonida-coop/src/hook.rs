@@ -37786,7 +37786,8 @@ fn request_coop_peer_vehicle_spawn(
         return false;
     }
     let is_world_sync = coop_is_world_sync_spawn_key(peer_id);
-    let min_headroom = if is_world_sync { 5 } else { 2 };
+    // (Leonida: 30 and not 5: those asked for already are not counted, and the title has its own to make.)
+    let min_headroom = if is_world_sync { 30 } else { 2 };
     if !trainer::vehicle_pool_has_headroom(base, rvas, min_headroom) {
         return false;
     }

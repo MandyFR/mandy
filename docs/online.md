@@ -236,8 +236,8 @@ to take any vehicle away, it is looked at whether it is all there and not on its
 (`crates/leonida-coop/leonida_removal.rs`).
 
 **Each guest sees the host's world from where they stand**: what flies or sails from two kilometres on (a parked aircraft
-from 700 m), cars that are driven from 300 m, parked ones from 170 m, people from 150 m, by the map, however high the one
-is over the other. The nearest first: 80 cars, 60 people and 24 aircraft and boats at the most, fewer where the guest's
+from 700 m, a boat at rest from 120 m), cars that are driven from 300 m, parked ones from 170 m, people from 150 m, by the map, however high the one
+is over the other. The nearest first: 120 cars, 60 people and 24 aircraft and boats at the most, aircraft before boats, fewer where the guest's
 game has less room or either game labours at it (1.5 ms an update), or the host's line does (60 kB a second for all
 guests together). What is near is said ten times a second, what is far three times, and a parked car no more than now and
 then; once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
@@ -246,7 +246,7 @@ as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.
 `crates/leonida-mp/src/named.rs`). The host's line of the log says what is told to the guests and what it costs.
 
 **Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
-as the host's are sent, and the title is told that nothing parks there, as its missions tell it; both are undone
+as the host's are sent, and never further than the host told of all there is, and the title is told that nothing parks there, as its missions tell it; both are undone
 when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the
 way first (`crates/leonida-coop/leonida_parked.rs`).
 

@@ -18,6 +18,11 @@ const OWN_STREETS_M: f32 = crate::coop::WORLD_SYNC_RADIUS_M + 20.0;
 const NOTHING_PARKED_M: f32 = OWN_STREETS_M + PARKED_FOLLOWS_M;
 /// The point is the player's again once they are this far from it.
 const PARKED_FOLLOWS_M: f32 = 40.0;
+/// For a guest who has a list of their own: how far beyond it ([`own_reach`]) nothing parks, how far the point may be from
+/// them, and by how much it may be wrong before it is said anew.
+const NAMED_BEYOND_M: f32 = 10.0;
+const NAMED_FOLLOWS_M: f32 = 20.0;
+const NAMED_OFF_M: f32 = 12.0;
 /// Orders left to the title's own.
 const ORDERS_LEFT: u32 = 8;
 /// How many of the guest's own cars and people are taken away at one look.
@@ -50,8 +55,9 @@ fn own_streets_cleared() -> ([f32; 2], usize, usize) {
     if parked_cars_stay() {
         return ([crate::coop::WORLD_SYNC_RADIUS_M; 2], 6, 8);
     }
-    let far = |sort| if crate::coop::leonida_named_by_the_host() { seen_from(sort, true).1 + 20.0 } else { OWN_STREETS_M };
-    ([far(SeenSort::Aircraft), far(SeenSort::Person)], OWN_CARS_AT_ONCE, OWN_PEOPLE_AT_ONCE)
+    let far = |sort| if crate::coop::leonida_named_by_the_host() { own_reach(sort, true) } else { OWN_STREETS_M };
+    let vehicles = far(SeenSort::Aircraft).max(far(SeenSort::Boat)).max(far(SeenSort::Car));
+    ([vehicles, far(SeenSort::Person)], OWN_CARS_AT_ONCE, OWN_PEOPLE_AT_ONCE)
 }
 
 #[cfg(not(test))]
@@ -100,7 +106,10 @@ fn orders(base: u64, rvas: &RvaTable) -> (u32, u32) {
 /// Now and then, while the streets are the host's.
 fn keep_parked_cars_out(base: u64, rvas: &RvaTable, player: [f32; 3]) {
     let named = crate::coop::leonida_named_by_the_host();
-    let far = if named { seen_from(SeenSort::Car, false).1 + 20.0 + PARKED_FOLLOWS_M } else { NOTHING_PARKED_M };
+    if named {
+        follow_the_reach();
+    }
+    let far = if named { own_reach(SeenSort::Car, false) + NAMED_BEYOND_M } else { NOTHING_PARKED_M };
     if !parked_cars_stay() {
         nothing_parked_around(base, rvas, player, far);
     }
@@ -110,9 +119,11 @@ fn keep_parked_cars_out(base: u64, rvas: &RvaTable, player: [f32; 3]) {
 fn nothing_parked_around(base: u64, rvas: &RvaTable, player: [f32; 3], far: f32) -> bool {
     let Some(parked_within) = parked_within(base, rvas) else { return false };
     let mut ours = NOTHING_PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    let named = crate::coop::leonida_named_by_the_host();
+    let (follows, off) = if named { (NAMED_FOLLOWS_M, NAMED_OFF_M) } else { (PARKED_FOLLOWS_M, 0.0) };
     if let Some((point, its_far)) = *ours {
         let stands = order_stands(base, rvas, (point, its_far));
-        if stands && its_far == far && near(point, player, PARKED_FOLLOWS_M) {
+        if stands && (its_far - far).abs() <= off && near(point, player, follows) {
             return true;
         }
         // First what is given back, then the new one: giving one back lets cars park in all of it, whatever else is said.
