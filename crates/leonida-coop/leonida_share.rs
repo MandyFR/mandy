@@ -162,7 +162,8 @@ impl World for Title<'_> {
     fn room(&self, kind: ThingKind, thing: &Thing) -> bool {
         // A vehicle made inside another throws both about.
         let nothing_near = |pool, metres| {
-            trainer::find_nearby_entities_in_pool(self.base, self.rvas, pool, thing.pos, metres, &[], 1).is_empty()
+            let hidden = those_out_of_sight();
+            trainer::find_nearby_entities_in_pool(self.base, self.rvas, pool, thing.pos, metres, &hidden, 1).is_empty()
         };
         kind != ThingKind::Vehicle
             || nothing_near(self.rvas.vehicle_pool, 2.5) && nothing_near(self.rvas.ped_pool, 1.5)

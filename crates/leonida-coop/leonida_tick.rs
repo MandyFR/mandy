@@ -146,6 +146,7 @@ pub fn leonida_tick() {
         step_outfits(base, &rvas);
         say_what_became_of_the_player(base, &rvas);
         step_census(base, &rvas);
+        try_parked(base, &rvas);
     }
     now_in("online: what the players made appear");
     if has_coop || shares {

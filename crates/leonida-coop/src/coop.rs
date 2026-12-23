@@ -2325,6 +2325,13 @@ pub fn leonida_streets_are_the_hosts() -> bool {
     current_mode() == COOP_MODE_CLIENT && proximity_traffic_sync_enabled() && leonida_host_traffic_comes()
 }
 
+/// The streets are the host's for a guest of the tests, or nobody's again.
+#[cfg(test)]
+pub(crate) fn leonida_the_hosts_streets_for_tests(on: bool) {
+    COOP_MODE.store(if on { COOP_MODE_CLIENT } else { COOP_MODE_OFF }, Ordering::SeqCst);
+    LEONIDA_HOST_TRAFFIC_MS.store(if on { coop_now_ms().max(1) } else { 0 }, Ordering::SeqCst);
+}
+
 /// Leonida: how far a player who has the host's streets may go and still have them. From [`WORLD_SYNC_PROXIMITY_M`] on
 /// they come, and at that very distance they came and went with every step.
 const WORLD_SYNC_LEAVE_M: f32 = 150.0;

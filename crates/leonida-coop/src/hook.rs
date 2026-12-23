@@ -36788,9 +36788,11 @@ fn take_own_streets_away(
             }
         }
     }
-    hide_own_trains(base, rvas, local_pos, local_veh); // Leonida.
+    // Leonida: their trains, and what parks there (`leonida_rails.rs`, `leonida_parked.rs`).
+    hide_own_trains(base, rvas, local_pos, local_veh);
+    keep_parked_cars_out(base, rvas, local_pos);
     let mut to_cull: Vec<u64> = Vec::with_capacity(8);
-    let radius = crate::coop::WORLD_SYNC_RADIUS_M;
+    let (radius, cars_at_once, people_at_once) = own_streets_cleared();
     // Leonida: the engine never took away a car of the guest's own within 26 m of them, and the host's stood beside it
     // for as long: see `own_car_goes`.
     let _ = live_ws_veh_count;
@@ -36803,11 +36805,11 @@ fn take_own_streets_away(
         local_pos,
         radius,
         &keep_ptrs,
-        32,
+        128,
     );
     note_seen(rvas, nearby_vehs.iter().map(|v| v.1), tick); // Leonida.
     for (dist, vp) in nearby_vehs {
-        if veh_culled >= 6 {
+        if veh_culled >= cars_at_once {
             break;
         }
         let at = trainer::read_entity_basis_and_pos(vp, rvas).map_or(local_pos, |(_, _, _, p)| p);
@@ -36835,7 +36837,7 @@ fn take_own_streets_away(
         local_pos,
         radius,
         &keep_ptrs,
-        64,
+        192,
     );
     note_seen(rvas, nearby_peds.iter().map(|p| p.1), tick); // Leonida.
     if !culled_vehs.is_empty() {
@@ -36852,7 +36854,7 @@ fn take_own_streets_away(
     }
     let mut ped_culled = 0usize;
     for (dist, pp) in nearby_peds {
-        if ped_culled >= 8 {
+        if ped_culled >= people_at_once {
             break;
         }
         if dist < 3.0
@@ -38008,6 +38010,7 @@ fn request_coop_peer_vehicle_spawn(
         return false;
     }
 
+    empty_the_place(base, rvas, pos, heading_deg); // Leonida.
     let mut params = VehCreationParams::default();
     let ctor: extern "system" fn(*mut u8) -> *mut u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
@@ -57678,6 +57681,7 @@ include!("../leonida_outfit.rs");
 include!("../leonida_census.rs");
 include!("../leonida_rails.rs");
 include!("../leonida_deeds.rs");
+include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
