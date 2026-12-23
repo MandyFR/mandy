@@ -4,15 +4,15 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use leonida_invite::Secret;
-use leonida_mp::{Offer, OfferKind, Reply, ThingKind};
+use leonida_mp::{BagKind, Offer, OfferKind, PED_APPEARANCE_FLAG_STRIPPED, Reply, ThingKind};
 
 use crate::player::{
     CAR, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
     RADIUS_WITH_HELICOPTER,
 };
-use crate::sim_host::{Guest, HOST_CAR, Plays, RACE_LENGTH, SILENCE, SimHost};
+use crate::sim_host::{DRIVES, Guest, HOST_CAR, Plays, RACE_LENGTH, SILENCE, SimHost, clothes};
 use crate::visit::{DRIVEN_FOR, FAR, HIT, HITS};
-use crate::{Config, Scenario, run};
+use crate::{Config, Outfit, Scenario, run};
 
 /// What must hold after a run: the players' view, then the host's.
 type Check = fn(&[Player], &[Guest]) -> Result<(), String>;
@@ -24,6 +24,10 @@ struct Case {
     players: usize,
     check: Check,
 }
+
+const SHORT_RIDE: &str = "passager, 2 places, trajet de 2 s";
+const AS_THE_HOST: &str = "tenue hote";
+const BARE: &str = "tenue nue";
 
 const CASES: &[Case] = &[
     Case {
@@ -99,6 +103,34 @@ const CASES: &[Case] = &[
         check: borrow,
     },
     Case {
+        title: "passager",
+        scenario: Scenario::Ride,
+        seconds: 14,
+        players: 2,
+        check: passenger,
+    },
+    Case {
+        title: SHORT_RIDE,
+        scenario: Scenario::Ride,
+        seconds: 17,
+        players: 2,
+        check: short_ride,
+    },
+    Case {
+        title: AS_THE_HOST,
+        scenario: Scenario::Walk,
+        seconds: 9,
+        players: 1,
+        check: as_the_host,
+    },
+    Case {
+        title: BARE,
+        scenario: Scenario::Walk,
+        seconds: 9,
+        players: 1,
+        check: bare,
+    },
+    Case {
         title: "hostile-partage",
         scenario: Scenario::HostileShare,
         seconds: 5,
@@ -172,6 +204,7 @@ fn run_case(case: &Case) -> Result<String, String> {
         Scenario::Race => Plays::Race,
         Scenario::Far => Plays::Visits,
         Scenario::Borrow => Plays::Car,
+        Scenario::Ride => Plays::Rides,
         _ => Plays::Nothing,
     };
     let secret = Secret::random();
@@ -184,6 +217,13 @@ fn run_case(case: &Case) -> Result<String, String> {
         players: case.players,
         scenario: case.scenario,
         object: (case.scenario == Scenario::Things).then_some(0x0B1E),
+        outfit: match case.title {
+            AS_THE_HOST => Outfit::Host,
+            BARE => Outfit::Bare,
+            _ => Outfit::Own,
+        },
+        places: if case.title == SHORT_RIDE { 2 } else { 4 },
+        ride: (case.title == SHORT_RIDE).then_some(Duration::from_secs(2)),
     };
     let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
     let players_ports_closed = case.scenario == Scenario::Vanish;
@@ -280,7 +320,7 @@ fn walk(_: &[Player], guests: &[Guest]) -> Result<(), String> {
         "il doit prendre l'autre protagoniste que l'hôte",
     )?;
     ensure(
-        g.driving == 0 && g.shots == 0 && g.chats.is_empty(),
+        g.driving == 0 && g.shots == 0 && g.chats.is_empty() && g.outfits.is_empty(),
         "il ne doit que marcher",
     )?;
     ensure(g.said_bye, "départ non annoncé")
@@ -329,6 +369,64 @@ fn borrow(players: &[Player], guests: &[Guest]) -> Result<(), String> {
     let states = DRIVEN_FOR.as_secs() as u32 * 25;
     ensure(g.driving > states && g.said_bye, &format!("conduite {} états, départ {}", g.driving, g.said_bye))?;
     ensure(players[1].share.host_cars == Some((1, 1)), &players[1].share.says_cars())
+}
+
+/// In the host's car, beside it, or 4 m away; never anything a game would not say.
+fn rides_well(g: &Guest) -> Result<(), String> {
+    ensure(g.odd_rides == 0 && g.driving == 0, &format!("{} états de passager faux", g.odd_rides))?;
+    // The host's place is as old as the way of a packet.
+    ensure(g.ride_off < 1.5, &format!("véhicule à {:.1} m de celui de l'hôte", g.ride_off))?;
+    ensure(g.near < 1.2 && g.far < 6.0, &format!("de {:.1} à {:.1} m de l'hôte", g.near, g.far))?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn passenger(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    for (g, p) in guests.iter().zip(players) {
+        rides_well(g)?;
+        ensure((p.ride.keys, p.ride.seated, p.ride.outs) == (1, 1, 1), &p.ride.says())?;
+        // It went along: slower than the car it would have been left behind.
+        ensure(g.top_speed >= DRIVES / 2.0 - 0.5, &format!("{:.1} m/s au plus", g.top_speed))?;
+    }
+    // From the key on, until the host gets out; each in a place of its own.
+    let mut seats: Vec<_> = guests.iter().map(|g| g.seats.clone()).collect();
+    seats.sort();
+    ensure(seats == [vec![-1, 1, -1], vec![-1, 2, -1]], &format!("places dites : {seats:?}"))
+}
+
+fn short_ride(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    // Out after 2 s, once the car has stopped, and in again: the host is at the wheel anew.
+    let (rider, walker) = (&players[0].ride, &players[1].ride);
+    ensure((rider.keys, rider.seated, rider.outs) == (2, 1, 1), &rider.says())?;
+    ensure(walker.keys == 0, &walker.says())?;
+    let mut seats: Vec<_> = guests.iter().map(|g| g.seats.clone()).collect();
+    seats.sort();
+    ensure(seats == [vec![-1], vec![-1, 1, -1, 1]], &format!("places dites : {seats:?}"))?;
+    rides_well(guests.iter().find(|g| g.seats.len() > 1).ok_or("personne n'est monté")?)
+}
+
+/// What the player said it wears, without what it only said again, and how often it said it.
+fn worn(g: &Guest) -> Result<Vec<&BagKind>, String> {
+    let new: Vec<_> = g.outfits.iter().filter(|o| !o.1).collect();
+    ensure(new.windows(2).all(|w| w[1].0 == w[0].0 + 1), "numéros de tenue faux")?;
+    // Twice more after each change, and every 3.5 s.
+    let again = g.outfits.len() - new.len();
+    ensure((2 * new.len()..=2 * new.len() + 2).contains(&again), &format!("tenue redite {again} fois"))?;
+    ensure(g.models == [PROTAGONISTS[0]], "il doit être le personnage de l'hôte")?;
+    Ok(new.into_iter().map(|o| &o.2).collect())
+}
+
+fn as_the_host(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    ensure(worn(&guests[0])? == [&clothes(false), &clothes(true)], "ce n'est pas la tenue de l'hôte")?;
+    ensure(players[0].wears.pieces() == Some(7), &players[0].wears.says())
+}
+
+fn bare(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let said = worn(&guests[0])?;
+    // The host's change of clothes changes nothing here.
+    let [BagKind::PedAppearance { items, appearance_flags, .. }] = said.as_slice() else {
+        return Err(format!("{} tenues dites", said.len()));
+    };
+    ensure(items.is_empty() && *appearance_flags == PED_APPEARANCE_FLAG_STRIPPED, "il reste des vêtements")
 }
 
 fn fly(_: &[Player], guests: &[Guest]) -> Result<(), String> {
@@ -487,6 +585,9 @@ fn turned_away(secret: Option<Secret>) -> Result<String, String> {
         players: 1,
         scenario: Scenario::Walk,
         object: None,
+        outfit: Outfit::Own,
+        places: 4,
+        ride: None,
     };
     let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
     ensure(host.finish().is_empty(), "l'hôte l'a laissé entrer")?;
@@ -507,6 +608,9 @@ fn no_host() -> Result<String, String> {
         players: 1,
         scenario: Scenario::Walk,
         object: None,
+        outfit: Outfit::Own,
+        places: 4,
+        ride: None,
     };
     let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
     ensure(!players[0].met_host(), "succès annoncé sans hôte")?;
