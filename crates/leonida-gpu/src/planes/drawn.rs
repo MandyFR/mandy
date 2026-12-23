@@ -271,6 +271,7 @@ fn grades() -> Vec<Grade> {
         with(Finish { clarity: 1.0, ..off }),
         with(Finish { sharpness: 1.0, ..off }),
         with(Finish { split: 1.0, shadow_hue: 215.0, light_hue: 50.0, ..off }),
+        with(Finish { neutral_greys: 1.0, ..off }),
         with(Finish { grain: 1.0, ..off }),
         with(Finish { vignette: 0.7, ..off }),
         Grade {
@@ -285,6 +286,7 @@ fn grades() -> Vec<Grade> {
                 clarity: 0.5,
                 sharpness: 0.4,
                 split: 0.3,
+                neutral_greys: 0.5,
                 grain: 0.3,
                 vignette: 0.3,
                 ..off
@@ -375,6 +377,7 @@ unsafe fn costs_on(device: &ID3D12Device) {
         clarity: 0.5,
         sharpness: 0.4,
         split: 0.3,
+        neutral_greys: 0.5,
         grain: 0.3,
         vignette: 0.3,
         ..off
@@ -387,6 +390,7 @@ unsafe fn costs_on(device: &ID3D12Device) {
         ("sharpening", with(Finish { sharpness: 0.4, ..off })),
         ("both of these", with(Finish { clarity: 0.5, sharpness: 0.4, ..off })),
         ("two tones", with(Finish { split: 0.3, ..off })),
+        ("greys without pink", with(Finish { neutral_greys: 0.5, ..off })),
         ("grain", with(Finish { grain: 0.3, ..off })),
         ("vignette", with(Finish { vignette: 0.3, ..off })),
         ("every filter", Some(Grade { finish: all, ..colours })),

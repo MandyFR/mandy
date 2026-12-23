@@ -24,7 +24,9 @@
 //! the shader is the one without the filters (`LEONIDA_GRADE` undefined,
 //! the source unchanged). Any filter on draws the first plane through the
 //! shader's variant with them, a pixel shader over the picture once per
-//! present.
+//! present. That shader is made on a thread of its own, when the settings menu
+//! opens or at the start with a filter on (`crate::planes::make_ready`): until
+//! it is there the picture is shown without them, and no present waits.
 //!
 //! # The working colour
 //!
@@ -88,13 +90,15 @@ pub enum Part {
     LightHue,
     /// How much of the two hues, 0 (off) to 1.
     Split,
+    /// How much of the pink goes out of the greys, 0 (off) to 1.
+    NeutralGreys,
     /// The film grain's strength, 0 (off) to 1.
     Grain,
     /// The vignette's strength, 0 (off) to 1.
     Vignette,
 }
 
-const PARTS: usize = 14;
+const PARTS: usize = 15;
 
 impl Part {
     fn index(self) -> usize {
@@ -113,6 +117,7 @@ impl Part {
             Part::Split => 11,
             Part::Grain => 12,
             Part::Vignette => 13,
+            Part::NeutralGreys => 14,
         }
     }
 
@@ -129,6 +134,7 @@ impl Part {
             | Part::Clarity
             | Part::Sharpness
             | Part::Split
+            | Part::NeutralGreys
             | Part::Grain
             | Part::Vignette => 0.0,
         }
@@ -147,6 +153,7 @@ impl Part {
             | Part::Clarity
             | Part::Sharpness
             | Part::Split
+            | Part::NeutralGreys
             | Part::Grain
             | Part::Vignette => (0.0, 1.0),
         }
@@ -166,6 +173,7 @@ static ASKED: [AtomicU32; PARTS] = [
     AtomicU32::new(0),
     AtomicU32::new(0x4334_0000), // 180.0
     AtomicU32::new(0x41F0_0000), // 30.0
+    AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -358,6 +366,7 @@ impl Grade {
                 shadow_hue: get(Part::ShadowHue),
                 light_hue: get(Part::LightHue),
                 split: get(Part::Split),
+                neutral_greys: get(Part::NeutralGreys),
                 grain: get(Part::Grain),
                 vignette: get(Part::Vignette),
             },
@@ -606,6 +615,7 @@ mod tests {
             Part::ShadowHue,
             Part::LightHue,
             Part::Split,
+            Part::NeutralGreys,
             Part::Grain,
             Part::Vignette,
         ] {

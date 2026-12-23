@@ -639,6 +639,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            // (The first press on a style is then shown at once.)
+            leonida_gpu::planes::make_ready();
             s.menu.swallow = None;
             // The pad's chord and the menu's key that opened it act only
             // once let go: LB + RB + View let go one by one is then

@@ -25,7 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -160,9 +160,125 @@ pub fn exposure_ev() -> f32 {
 /// Whether the first plane is changed on its way to the back buffer: a
 /// non-zero exposure offset, or a filter of `crate::color`. It is
 /// then drawn through the pass, never copied (`Host::present`,
-/// `crate::dlssfg`).
+/// `crate::dlssfg`). A filter counts once its shader is there
+/// ([`filters_ready`]).
 pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4 || crate::color::active()
+    changes(exposure_ev(), crate::color::active(), || {
+        filters_ready(OUTPUT.load(Ordering::Relaxed))
+    })
+}
+
+/// [`exposure_active`] of its parts: `ready` is asked only while a filter is
+/// on.
+fn changes(ev: f32, filters: bool, ready: impl FnOnce() -> bool) -> bool {
+    ev.abs() > 1e-4 || filters && ready()
+}
+
+/// The swap chain's format, as its number; 0 before there is one.
+static OUTPUT: AtomicI32 = AtomicI32::new(0);
+/// The filters' shaders are wanted whether one is on or not: the settings
+/// menu was opened.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// The format they were last made for, or are being made for; 0 for none.
+static MADE_FOR: AtomicI32 = AtomicI32::new(0);
+
+/// The swap chain has this format from now on (`crate::hdr::apply_swap_chain`:
+/// at its making, and when the output goes to HDR10 or back).
+pub(crate) fn output_is(format: DXGI_FORMAT) {
+    OUTPUT.store(format.0, Ordering::Relaxed);
+    if WANTED.load(Ordering::Relaxed) || crate::color::active() {
+        make_ahead(format.0);
+    }
+}
+
+/// The settings menu opens: the shaders its filters draw with are made now,
+/// on a thread of their own, for the first press on one to show at once.
+pub fn make_ready() {
+    WANTED.store(true, Ordering::Relaxed);
+    make_ahead(OUTPUT.load(Ordering::Relaxed));
+}
+
+/// Whether `format` is another than the last one asked for, kept as that.
+fn is_new(format: i32, last: &AtomicI32) -> bool {
+    format != 0 && last.swap(format, Ordering::Relaxed) != format
+}
+
+/// Makes the shaders that draw the first plane into an output of `format`, on
+/// a thread of their own: two compilations and a pipeline each, some tens of
+/// milliseconds that no present waits for (with frame generation of ours, the
+/// presenting thread is the one that spaces the pictures).
+fn make_ahead(format: i32) {
+    if !is_new(format, &MADE_FOR) {
+        return;
+    }
+    let work = move || {
+        let Some(host) = crate::host::host() else { return };
+        let Some(pass) = pass(&host.device) else { return };
+        let since = std::time::Instant::now();
+        for shader in [Shader::Plain, Shader::Graded, Shader::Finished] {
+            pass.pipeline(&host.device, DXGI_FORMAT(format), false, shader);
+        }
+        tracing::info!(
+            format,
+            ms = since.elapsed().as_millis() as u64,
+            "present planes: the filters' shaders are made"
+        );
+    };
+    if let Err(e) = std::thread::Builder::new().name("leonida-filters".into()).spawn(work) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(error = %e, "present planes: no thread to make the filters' shaders on, tried again")
+        });
+        MADE_FOR.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Whether the shader the filters that are on draw with is there for an
+/// output of `format`. Where it is not, it is asked for ([`make_ahead`]) and
+/// the picture is shown without them until it is.
+fn filters_ready(format: i32) -> bool {
+    let shader = Shader::for_grade(Some(&crate::color::Grade::current()));
+    let ready = PASS
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|pass| pass.made.has(&(format, false, shader)));
+    if !ready {
+        make_ahead(format);
+    }
+    ready
+}
+
+/// What is made once and kept by its key.
+struct Kept<K, V>(Mutex<Vec<(K, V)>>);
+
+impl<K: PartialEq, V: Clone> Kept<K, V> {
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<(K, V)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has(&self, key: &K) -> bool {
+        self.all().iter().any(|(k, _)| k == key)
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.all().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// `key`'s, made by `make` where there is none yet. Nothing is held while
+    /// it is made, so whoever asks for another does not wait for it; of two
+    /// made at once, the first put away is kept.
+    fn or_make(&self, key: K, make: impl FnOnce() -> V) -> V {
+        if let Some(kept) = self.get(&key) {
+            return kept;
+        }
+        let made = make();
+        let mut all = self.all();
+        if let Some((_, first)) = all.iter().find(|(k, _)| *k == key) {
+            return first.clone();
+        }
+        all.push((key, made.clone()));
+        made
+    }
 }
 
 /// Which of the pass's shaders draws a plane.
@@ -259,7 +375,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Shader, Option<ID3D12PipelineState>)>>,
+    made: Kept<(i32, bool, Shader), Option<ID3D12PipelineState>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -267,8 +383,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
         Err(e) => {
@@ -361,7 +478,7 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                made: Mutex::default(),
+                made: Kept(Mutex::default()),
             })
         }
     }
@@ -369,11 +486,7 @@ impl Pass {
     /// The pipeline that draws into a target of `format`, blending over it
     /// (`blend`) or not, with `shader`.
     fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, shader: Shader) -> Option<ID3D12PipelineState> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((.., pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, shader)) {
-            return pipeline.clone();
-        }
-        let pipeline = match self.make(device, format, blend, shader) {
+        self.made.or_make((format.0, blend, shader), || match self.make(device, format, blend, shader) {
             Ok(pipeline) => Some(pipeline),
             Err(e) if shader != Shader::Plain => {
                 tracing::warn!(error = %e, format = format.0, ?shader, "present planes: no pipeline with these filters, the picture is drawn without them");
@@ -383,9 +496,7 @@ impl Pass {
                 tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
-        };
-        made.push((format.0, blend, shader, pipeline.clone()));
-        pipeline
+        })
     }
 
     fn make(
@@ -590,8 +701,10 @@ pub(crate) fn record(
         format,
         viewed,
         blend,
-        // The filters, on the first plane alone.
-        grade: (!blend).then(crate::color::Grade::current).filter(|g| !g.is_identity()),
+        // The filters, on the first plane alone, once their shader is there.
+        grade: (!blend)
+            .then(crate::color::Grade::current)
+            .filter(|g| !g.is_identity() && filters_ready(format.0)),
         exposure: if blend { 1.0 } else { exposure_ev().exp2() },
         paper_white: crate::hdr::paper_white(),
         hdr,
@@ -837,6 +950,42 @@ mod tests {
         assert_eq!(Shader::Finished.without(), Some(Shader::Graded));
         assert_eq!(Shader::Graded.without(), Some(Shader::Plain));
         assert_eq!(Shader::Plain.without(), None);
+    }
+
+    /// With no filter on nothing asks for their shader; with one on the
+    /// picture is copied as before until it is there.
+    #[test]
+    fn a_picture_is_shown_without_its_filters_until_their_shader_is_there() {
+        assert!(!changes(0.0, false, || panic!("asked with no filter on")));
+        assert!(!changes(0.0, true, || false));
+        assert!(changes(0.0, true, || true));
+        assert!(changes(-0.5, false, || panic!("asked for the exposure offset")));
+    }
+
+    #[test]
+    fn the_filters_shaders_are_made_once_a_format() {
+        let last = AtomicI32::new(0);
+        let (sdr, hdr) = (DXGI_FORMAT_R8G8B8A8_UNORM.0, DXGI_FORMAT_R10G10B10A2_UNORM.0);
+        assert!(!is_new(0, &last), "no swap chain yet");
+        assert!(is_new(sdr, &last) && !is_new(sdr, &last));
+        assert!(is_new(hdr, &last) && !is_new(hdr, &last), "HDR turned on");
+        assert!(is_new(sdr, &last), "and off again: found, or made if it was let go");
+    }
+
+    /// The thread that presents looks for a pipeline while another makes one.
+    #[test]
+    fn nothing_is_held_while_a_pipeline_is_made() {
+        let kept = Kept(Mutex::default());
+        let made = kept.or_make("filters", || {
+            assert!(kept.0.try_lock().is_ok(), "the lock is held while it is made");
+            assert_eq!((kept.has(&"filters"), kept.or_make("plain", || 1)), (false, 1));
+            // Another thread made the same meanwhile and was first.
+            kept.or_make("filters", || 7);
+            8
+        });
+        assert_eq!((made, kept.get(&"filters")), (7, Some(7)));
+        assert_eq!(kept.or_make("filters", || panic!("made twice")), 7);
+        assert_eq!(kept.all().len(), 2);
     }
 
     #[test]

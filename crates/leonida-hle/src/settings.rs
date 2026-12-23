@@ -524,6 +524,7 @@ fn color_part(part: Color) -> leonida_gpu::color::Part {
         Color::ShadowHue => Part::ShadowHue,
         Color::LightHue => Part::LightHue,
         Color::Split => Part::Split,
+        Color::NeutralGreys => Part::NeutralGreys,
         Color::Grain => Part::Grain,
         Color::Vignette => Part::Vignette,
     }
@@ -1952,6 +1953,7 @@ mod tests {
             ("color_cine", Color::Cine),
             ("color_two_strip", Color::TwoStrip),
             ("color_split", Color::Split),
+            ("color_neutral_greys", Color::NeutralGreys),
             ("color_clarity", Color::Clarity),
             ("color_sharpness", Color::Sharpness),
             ("color_grain", Color::Grain),
@@ -1974,7 +1976,7 @@ mod tests {
             assert_eq!(value as f32, color_part(part).default_value(), "{}", s.key);
             assert!(!display_choice(s.target, default).is_empty());
         }
-        assert_eq!(seen, 14);
+        assert_eq!(seen, 15);
     }
 
     /// A choice that has a word in the menu's languages is shown by it, not by the settings file's own.

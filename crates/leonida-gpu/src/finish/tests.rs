@@ -1,7 +1,7 @@
 //! The finishing filters' numbers, on the processor ([`reference`]); that the
 //! card gives the same is `crate::planes`'s `drawn` tests.
 
-use super::reference::{Around, detail, falloff, finished, noise, two_strip, two_tones};
+use super::reference::{Around, detail, falloff, finished, no_pink, noise, two_strip, two_tones};
 use super::*;
 use crate::color::{Grade, LUMA_709, LUMA_2020, pq_to_nits};
 
@@ -54,6 +54,13 @@ fn each_at_full() -> Vec<(&'static str, Finish)> {
             },
         ),
         ("two tones", Finish { split: 1.0, ..off }),
+        (
+            "greys without pink",
+            Finish {
+                neutral_greys: 1.0,
+                ..off
+            },
+        ),
         ("grain", Finish { grain: 1.0, ..off }),
         (
             "vignette",
@@ -69,6 +76,7 @@ fn each_at_full() -> Vec<(&'static str, Finish)> {
                 clarity: 1.0,
                 sharpness: 1.0,
                 split: 1.0,
+                neutral_greys: 1.0,
                 grain: 1.0,
                 vignette: 1.0,
                 ..off
@@ -299,6 +307,76 @@ fn the_two_tones_keep_the_light_and_colour_each_end() {
 }
 
 #[test]
+fn the_greys_lose_their_pink_and_the_light_stays() {
+    for hdr in [false, true] {
+        let e = Finish {
+            neutral_greys: 1.0,
+            ..Finish::default()
+        }
+        .effective(&frame(hdr));
+        let clean = |c: [f32; 3]| no_pink(c, c, &e, luma(hdr));
+        // A pink grey: none of it left at full strength, at the same light.
+        let road = [0.36, 0.30, 0.37];
+        let out = clean(road);
+        assert!(out[0].min(out[2]) - out[1] < 1e-6, "{out:?}");
+        assert!((dot(out, luma(hdr)) - dot(road, luma(hdr))).abs() < 1e-6);
+        // No pink in it: to the bit what it was.
+        for c in [
+            [0.4; 3],
+            [0.23, 0.22, 0.33],
+            [0.3, 0.32, 0.3],
+            [0.4, 0.38, 0.3],
+        ] {
+            assert!(close(clean(c), c, 0.011), "{c:?} {:?}", clean(c));
+        }
+        // A colour, and the dark, are left alone.
+        for c in [[0.9, 0.2, 0.7], [0.5, 0.05, 0.1], [0.005, 0.004, 0.005]] {
+            assert!(close(clean(c), c, 1e-6), "{c:?} {:?}", clean(c));
+        }
+    }
+}
+
+/// Neon by day, on colours of a sunlit street: the road is about half as much
+/// pinker than green as without that filter, and still no greyer than the
+/// title made it; the sky, a cloud, a red car, a lawn and a blue shadow are
+/// what they were.
+#[test]
+fn neon_by_day_keeps_its_roads_from_turning_pink() {
+    let (_, neon) = looks()
+        .into_iter()
+        .find(|(name, _)| *name == "neon")
+        .expect("the look");
+    let without = Grade {
+        finish: Finish {
+            neutral_greys: 0.0,
+            ..neon.finish
+        },
+        ..neon
+    };
+    let shot = |c: [u8; 3], look: &Grade| {
+        let c = c.map(|v| f32::from(v) / 255.0);
+        finished(c, &Around::flat(c), CENTRE, look, &frame(false), 1.0).map(|v| v * 255.0)
+    };
+    let pink = |c: [f32; 3]| 0.5 * (c[0] + c[2]) - c[1];
+    let road = [160, 148, 163];
+    let (was, is) = (pink(shot(road, &without)), pink(shot(road, &neon)));
+    assert!(was > 25.0 && is < 0.7 * was, "{was} then {is}");
+    assert!(
+        is >= pink(road.map(f32::from)),
+        "{is}: greyer than the title's own"
+    );
+    for c in [
+        [130, 128, 155],
+        [135, 137, 165],
+        [48, 16, 18],
+        [92, 118, 48],
+        [49, 49, 64],
+    ] {
+        assert!(close(shot(c, &neon), shot(c, &without), 3.0), "{c:?}");
+    }
+}
+
+#[test]
 fn the_vignette_leaves_the_middle_and_darkens_outwards() {
     let full = Finish {
         vignette: 1.0,
@@ -497,6 +575,7 @@ fn the_constants_are_in_the_shader_s_order() {
         shadow_hue: 215.0,
         light_hue: 50.0,
         split: 0.6,
+        neutral_greys: 0.35,
         grain: 0.2,
         vignette: 0.7,
     };
@@ -513,10 +592,9 @@ fn the_constants_are_in_the_shader_s_order() {
     assert_eq!([f(20), f(21), f(22)], [1.0 / 2560.0, 1.0 / 1440.0, 1.0]);
     assert_eq!(f(23), crate::color::nits_to_pq(200.0));
     assert_eq!([f(24), f(25)], e.across);
-    assert_eq!(
-        &k[26..],
-        &[7, 1, LOCAL | STRIPS | TWO_TONES | VIGNETTE | GRAIN]
-    );
+    let all = LOCAL | STRIPS | TWO_TONES | VIGNETTE | GRAIN | GREYS;
+    assert_eq!(&k[26..29], &[7, 1, all]);
+    assert_eq!(f(29), e.greys);
 }
 
 /// The ready-made looks as the settings menu gives them.
@@ -543,6 +621,7 @@ fn looks() -> Vec<(&'static str, Grade)> {
                 Color::ShadowHue => &mut g.finish.shadow_hue,
                 Color::LightHue => &mut g.finish.light_hue,
                 Color::Split => &mut g.finish.split,
+                Color::NeutralGreys => &mut g.finish.neutral_greys,
                 Color::Grain => &mut g.finish.grain,
                 Color::Vignette => &mut g.finish.vignette,
             };

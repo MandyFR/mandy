@@ -398,6 +398,8 @@ fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, aut
 /// Puts a checked plan into the menu: every value through the menu's own
 /// way of changing it (so it is saved where the menu saves it).
 pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
+    // (The colours of the player's own stay in the list of looks.)
+    super::looks::keep(s);
     let mut applied = 0;
     let mut restart = false;
     for (i, pick) in std::mem::take(&mut plan.settings) {
