@@ -1727,6 +1727,7 @@
   "end_ground_fire": "0x10ce880",
   "thrown_pool": "0x99aaf70",
   "body_component_of": "0x50f21c0",
+  "door_open_to_side": "0x3ae6570",
   "ped_tasks_of": "0x4da10f0",
   "find_task": "0x4f3ea40"
  }

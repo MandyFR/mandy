@@ -283,7 +283,9 @@ Seen of a friend besides: the indicators of the vehicle they drive, and the weap
 **The doors** of houses, shops, gates and garages, in free roam (`crates/leonida-mp/src/doors.rs`). The PC of whoever moves a
 door says how far it stands open, twelve times a second while it moves and once more, the sure way, where it came to rest; the
 others' doors follow, to the same side. What follows is not said back, and of two who move one door at once the nearer has it.
-A door waits to close on a player who stands in it. Who joins later is told how the doors were left, and a door out of sight
+A door waits to close on a player who stands in it; one that is held open by somebody, and trembles against them, is said to
+be where it is and no more. Many a door opens away from the game's own player whatever side it is asked for: it goes to the
+side the friend had it open to. Who joins later is told how the doors were left, and a door out of sight
 is as it was last said once it is there (the last 128). **No lock is touched**: a door that is locked in your game stays so and
 is not moved, whatever a friend does to it in theirs, and so does one whose lock cannot be read for sure. In a story the
 doors are the host's (above). The game's objects are not all gone through at each update: a sixtieth of them is, only

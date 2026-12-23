@@ -474,8 +474,34 @@ pub(crate) mod fake_title {
 
     extern "system" fn open_to(data: u64, open: f32, _: u8, why: u8) {
         assert_eq!(why, 0, "as the title gives it");
+        // (One that opens away from the player, who is always on the same side of it here.)
+        let open = if at::<u32>(data, OPENS_AWAY) != 0 { open.abs() } else { open };
         did(Did::Door(at(data, 0x10), open));
         put(data, 0xEA, half(open));
+    }
+
+    const OPENS_AWAY: usize = 0xF8;
+
+    pub(crate) fn opens_away(door: u64, away: bool) {
+        put(beside(door) + 0x100, OPENS_AWAY, u32::from(away));
+    }
+
+    extern "system" fn open_to_side(
+        component: u64,
+        asked: f32,
+        to: f32,
+        _: u8,
+        how: u8,
+        why: u8,
+        none: i32,
+        speed: *const trainer::Vec4A,
+    ) {
+        // SAFETY: what the engine gives the title.
+        let still = unsafe { (*speed).0 } == [0.0; 4];
+        assert!((how, why, none, asked == to && still) == (2, 0, 0, true), "as the title gives it");
+        let data = at::<u64>(component, 0x40);
+        did(Did::Door(at(data, 0x10), to));
+        put(data, 0xEA, half(to));
     }
 
     /// A 16-bit float, for what it can hold.
@@ -682,6 +708,7 @@ pub(crate) mod fake_title {
         table.leonida_set_rva("parked_orders_taken", orders_word(false) - BASE);
         table.leonida_set_rva("parked_orders_room", orders_word(true) - BASE);
         table.leonida_set_rva("vehicle_component_of", vehicle_part_of as *const () as u64 - BASE);
+        table.leonida_set_rva("door_open_to_side", open_to_side as *const () as u64 - BASE);
         table.leonida_set_rva("train_component_of", train_part_of as *const () as u64 - BASE);
         table
     }
