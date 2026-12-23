@@ -3629,11 +3629,15 @@ pub fn claim_local_vehicle_ownership(veh_ptr: u64, seat_mask: u16) -> u64 {
     // Check if this vehicle pointer already carries a known `veh_net_id` (e.g. stealing another peer's car!).
     // Leonida: that very vehicle, and not one the title has put where it was.
     forget_who_was_at(&mut rt, veh_ptr);
+    let mut had = 0; // Leonida: who had it (`leonida_wheel.rs`).
     let (veh_net_id, new_epoch) = if let Some(rec) = rt
         .veh_ownership
         .iter_mut()
         .find(|r| r.local_veh_ptr == veh_ptr)
     {
+        if !rec.released && rec.owner_peer_id != local_pid {
+            had = rec.owner_peer_id;
+        }
         rec.epoch = rec.epoch.saturating_add(1);
         rec.owner_peer_id = local_pid;
         rec.seat_mask = seat_mask;
@@ -3665,6 +3669,7 @@ pub fn claim_local_vehicle_ownership(veh_ptr: u64, seat_mask: u16) -> u64 {
         }
     }
     rt.local_claimed_veh = Some((veh_ptr, veh_net_id, new_epoch));
+    note_taken(veh_net_id, had, now_ms);
     let encoded = CoopEvent {
         peer_id: rt.local_peer_id,
         kind: CoopEventKind::VehOwnership {
@@ -21776,6 +21781,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
     ask_the_time(&mut rt, now_ms); // Leonida.
     say_again(&rt, now_ms);
+    asks_whose_it_is(&rt, local, now_ms);
     say_looks(&rt, now_ms);
     say_lives(&rt, now_ms);
     say_room(&rt, now_ms);

@@ -4,18 +4,21 @@
 /// Both of them for five seconds, each at the wheel while `sits` says so of them and of the time: when each was told that
 /// it is the other's. Who is told gives it up, as the game has them do.
 fn at_one_wheel(seed: u64, sits: impl Fn(usize, u64) -> bool) -> ([u32; 2], [Option<u64>; 2]) {
-    at_one_wheel_with(seed, None, sits)
+    at_one_wheel_with(seed, None, |_, _, _| false, sits)
 }
 
-/// The same, where `insists` stays at the wheel whatever they are told, as an earlier version does.
+/// The same, where `insists` stays at the wheel whatever they are told, as an earlier version does; and the packets that
+/// `loses` says of whose they are, when they are sent and how long, never come.
 fn at_one_wheel_with(
     seed: u64,
     insists: Option<usize>,
+    loses: impl Fn(usize, u64, usize) -> bool + 'static,
     sits: impl Fn(usize, u64) -> bool,
 ) -> ([u32; 2], [Option<u64>; 2]) {
     let mut s = Session::new(1, seed);
     s.net = FRIENDS;
     let from = s.t;
+    s.loses = Some(Box::new(move |i, t, long| t >= from && loses(i, t - from, long)));
     let told = [Cell::new(None), Cell::new(None)];
     s.run(
         5_000,
@@ -56,8 +59,33 @@ fn who_sits_at_a_wheel_keeps_it() {
 fn who_claims_a_wheel_again_and_again_does_not_get_it() {
     for first in [0, 1] {
         let sits = |i, ms| i == first || ms > 2_000;
-        let (_, told) = at_one_wheel_with(59, Some(1 - first), sits);
+        let (_, told) = at_one_wheel_with(59, Some(1 - first), |_, _, _| false, sits);
         assert_eq!(told[first], None, "{told:?}");
+    }
+}
+
+/// The one packet that says where a player is and that they drive is longer than this; a claim is not.
+const LONG: usize = 150;
+
+/// The order that left two drivers: the second has the first's claim and not yet the word that they sit there, sits down and
+/// claims it over them; the first answers, and the second kept it against that. And the same with the first two answers
+/// lost. One is to drive within a second, and it is the first.
+#[test]
+fn who_took_a_wheel_not_knowing_gives_it_back() {
+    for first in [0usize, 1] {
+        for answers_lost in [false, true] {
+            let loses = move |i: usize, ms: u64, long: usize| {
+                let seat = long > LONG && (900..1_300).contains(&ms);
+                let answer = answers_lost && (1_150..1_450).contains(&ms);
+                i == first && (seat || answer)
+            };
+            // (The claim is said at a second, and there within seventy milliseconds.)
+            let sits = |i, ms| ms > if i == first { 1_000 } else { 1_120 };
+            let (_, told) = at_one_wheel_with(71, None, loses, sits);
+            assert_eq!(told[first], None, "answers lost: {answers_lost}, {told:?}");
+            let after = told[1 - first].expect("one of the two gives way") - 1_120;
+            assert!(after <= 1_000, "answers lost: {answers_lost}, {after} ms");
+        }
     }
 }
 

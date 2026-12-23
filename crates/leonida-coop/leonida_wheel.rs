@@ -4,6 +4,10 @@
 // at a wheel keeps it against a claim made after theirs, and says so; who claimed it finds the vehicle another's and gives
 // up the seat (`give_up_the_wheel`, `leonida_boarding.rs`). Of two claims made at the same moment the engine's own rule
 // says the one, on both PCs. A vehicle with nobody at its wheel is anybody's, as before.
+//
+// Who claims a vehicle that another had, not having heard that they sit in it, sits at its wheel as well, and kept it against
+// their answer by that same rule: both drove, and neither said it again. So each knows which of the two they are: who took it
+// from another gives way to that one's word, and asks for it again until they have it or the other is at no wheel.
 
 /// `LEONIDA_ONLINE_WHEEL=0`: the key and the claims do as they did, and a friend's vehicle can be taken from them.
 pub fn leonida_wheels_are_kept() -> bool {
@@ -110,12 +114,71 @@ pub fn leonida_wheel_is_anothers(veh: u64) -> Option<u32> {
     drivers.find(|p| !mine || me < p.peer_id).map(|p| p.peer_id)
 }
 
+/// A vehicle this player claimed while another had it: whose it was, since when, and when that was last said.
+#[derive(Clone, Copy, Debug)]
+struct Taken {
+    veh_net_id: u64,
+    from: u32,
+    since_ms: u64,
+    said_ms: u64,
+}
+
+static TAKEN: Mutex<Option<Taken>> = Mutex::new(None);
+
+fn taken() -> std::sync::MutexGuard<'static, Option<Taken>> {
+    TAKEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// This player claims a vehicle: `had` it, by the last word on it, and never gave it up; 0 for nobody.
+fn note_taken(veh_net_id: u64, had: u32, now_ms: u64) {
+    let of = |from| Taken { veh_net_id, from, since_ms: now_ms, said_ms: now_ms };
+    *taken() = (had != 0).then(|| of(had));
+}
+
+/// Asked again this often at first, and then this often, for as long as both sit in one kind of vehicle.
+const ASKS_EVERY_MS: u64 = 300;
+const ASKS_FIRST_MS: u64 = 5_000;
+const ASKS_LATER_EVERY_MS: u64 = 2_000;
+
+/// The claim on a vehicle that was another's is made again while that one says they drive: their answer may be lost.
+fn asks_whose_it_is(rt: &CoopRuntime, local: &LocalCoopFrame, now_ms: u64) {
+    let mut taken = taken();
+    let Some(t) = taken.as_mut() else { return };
+    let Some((_, veh_net_id, epoch)) = rt.local_claimed_veh.filter(|claim| claim.1 == t.veh_net_id) else {
+        *taken = None;
+        return;
+    };
+    let first = now_ms.saturating_sub(t.since_ms) < ASKS_FIRST_MS;
+    let every_ms = if first { ASKS_EVERY_MS } else { ASKS_LATER_EVERY_MS };
+    let drives = |p: &RemotePeer| p.peer_id == t.from && is_at_a_wheel(p) && (first || p.veh_model == local.veh_model);
+    if now_ms.saturating_sub(t.said_ms) < every_ms {
+        return;
+    }
+    if !rt.peers.iter().any(drives) {
+        // (Who is at no wheel, or at that of another kind of vehicle, by then has nothing to say of this one any more.)
+        if !first {
+            *taken = None;
+        }
+        return;
+    }
+    t.said_ms = now_ms;
+    let seat_mask = rt.veh_ownership.iter().find(|r| r.veh_net_id == veh_net_id).map_or(1, |r| r.seat_mask);
+    say_claim(rt, veh_net_id, epoch, seat_mask);
+}
+
+/// This player has that vehicle: said to all.
+fn say_claim(rt: &CoopRuntime, veh_net_id: u64, epoch: u32, seat_mask: u16) {
+    let me = rt.local_peer_id;
+    let kind = CoopEventKind::VehOwnership { veh_net_id, owner_peer_id: me, epoch, seat_mask, flags: 0 };
+    send_raw_to_all_locked(rt, &CoopEvent { peer_id: me, kind }.encode());
+}
+
 /// Answers said no more often than this: a claim is made again after a second.
 const KEPT_AGAIN_MS: u64 = 200;
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether this player, at the wheel of the vehicle that `owner` claims, keeps it: the claim came after theirs. It is said
-/// to all, above the claim.
+/// to all, above the claim; and again to who has not heard that and claims it as before.
 fn keeps_the_wheel(
     rt: &mut CoopRuntime,
     local: &LocalCoopFrame,
@@ -127,20 +190,27 @@ fn keeps_the_wheel(
         && local.ride_host_peer_id == 0
         && (local.action_flags & ACT_DEAD) == 0;
     let me = rt.local_peer_id;
-    let Some((veh, _, _)) = rt
-        .local_claimed_veh
-        .filter(|(_, id, mine)| *id == veh_net_id && epoch > *mine)
-    else {
+    let Some((veh, _, mine)) = rt.local_claimed_veh.filter(|claim| claim.1 == veh_net_id) else {
         return false;
     };
     if rt.door.is_none() || !at_it || owner == me || !leonida_wheels_are_kept() {
+        return false;
+    }
+    // Two who made the same claim at once are told apart by their numbers, as everywhere.
+    let unheard = epoch < mine || (epoch == mine && owner < me);
+    if epoch <= mine && !unheard {
+        return false;
+    }
+    // It was theirs, and they sit in it: this player gives way.
+    if epoch > mine && taken().is_some_and(|t| (t.veh_net_id, t.from) == (veh_net_id, owner)) {
+        *taken() = None;
         return false;
     }
     if now_ms.saturating_sub(KEPT_MS.load(Ordering::Relaxed)) < KEPT_AGAIN_MS {
         return true;
     }
     KEPT_MS.store(now_ms, Ordering::Relaxed);
-    let mine = epoch.saturating_add(1);
+    let mine = if unheard { mine } else { epoch.saturating_add(1) };
     rt.local_claimed_veh = Some((veh, veh_net_id, mine));
     let mut seat_mask = 1;
     if let Some(rec) = rt
@@ -151,16 +221,6 @@ fn keeps_the_wheel(
         (rec.epoch, rec.owner_peer_id, rec.released, rec.updated_ms) = (mine, me, false, now_ms);
         seat_mask = rec.seat_mask;
     }
-    let said = CoopEvent {
-        peer_id: me,
-        kind: CoopEventKind::VehOwnership {
-            veh_net_id,
-            owner_peer_id: me,
-            epoch: mine,
-            seat_mask,
-            flags: 0,
-        },
-    };
-    send_raw_to_all_locked(rt, &said.encode());
+    say_claim(rt, veh_net_id, mine, seat_mask);
     true
 }
