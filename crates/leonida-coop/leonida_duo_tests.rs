@@ -1595,10 +1595,10 @@ fn the_fires_of_a_player_are_known_to_the_others_until_they_go_out() {
     }
     for (when, all) in plan {
         let after = |i: usize| seen_by[i].iter().filter(|s| s.1 == all && s.0 >= when).map(|s| s.0 - when).min();
-        // (Said four times in half a second: one packet of ten is lost.)
-        assert!(after(0).is_some_and(|ms| ms < 500), "the host at {when}: {:?}", seen_by[0]);
+        // (Said six times in three quarters of a second: one packet of ten is lost, on each of the two ways.)
+        assert!(after(0).is_some_and(|ms| ms < 900), "the host at {when}: {:?}", seen_by[0]);
         if when >= 7_000 {
-            assert!(after(2).is_some_and(|ms| ms < 500), "who came late at {when}: {:?}", seen_by[2]);
+            assert!(after(2).is_some_and(|ms| ms < 900), "who came late at {when}: {:?}", seen_by[2]);
         }
     }
     assert!(steps > 0 && bytes / 13 < 30_000, "{} bytes a second", bytes / 13);
