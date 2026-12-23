@@ -68,6 +68,8 @@
 //! ([`verdict`]; `LEONIDA_RESIZE_AGAIN`, on by default), only while frames are
 //! slow, only with room for all of it, and once.
 
+mod zeros;
+
 use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
@@ -726,6 +728,8 @@ struct Past {
     steps: Vec<String>,
     /// Taken by the next layout: heaps, bytes.
     reused: [u64; 2],
+    /// How long the zeros given to those took, in ms ([`took_over`]).
+    zeroed_ms: Option<f64>,
     /// The card was found idle at `sent` submissions.
     idle: bool,
     /// Targets or the pool were in the PC's memory as the reset began: a heap
@@ -737,7 +741,7 @@ struct Past {
 
 impl Past {
     const fn new(sent: u64, out: bool, short: bool) -> Self {
-        Past { pool: Gone::new(), kept: 0, sent, steps: Vec::new(), reused: [0; 2], idle: false, out, short }
+        Past { pool: Gone::new(), kept: 0, sent, steps: Vec::new(), reused: [0; 2], zeroed_ms: None, idle: false, out, short }
     }
 
     /// Whether the next layout may take one of its heaps.
@@ -791,10 +795,9 @@ fn past_waits() -> bool {
 /// where what is made anew has to find room among what is on its way out.
 /// `None`: none serves, and those there are have left the card.
 ///
-/// Its bytes are what the past layout left. The pool's members share memory
-/// within a frame as it is: each finds another's bytes in its own at its first
-/// use, and the title begins them all by a clear or a discard. The past members
-/// that slots still show lie there too: nothing reads them (module comment).
+/// Its bytes are what the past layout left, until the layout has all its heaps
+/// ([`took_over`]). The past members that slots still show lie there too: nothing
+/// reads them (module comment).
 pub(crate) fn past_heap(desc: &D3D12_HEAP_DESC) -> Option<ID3D12Heap> {
     if !OPEN.load(Acquire) {
         return None;
@@ -812,7 +815,7 @@ pub(crate) fn past_heap(desc: &D3D12_HEAP_DESC) -> Option<ID3D12Heap> {
             && has.Alignment % desc.Alignment.max(1) == 0
             && has.Properties.Type == desc.Properties.Type
     });
-    if let Some(at) = found.filter(|_| past.takes()) {
+    if let Some(at) = found.filter(|_| past.takes() && zeros::can_be_given(desc.Flags)) {
         // (With the card idle, as for an eviction: nothing sent before reads it.)
         if !past.idle || crate::host::submissions().0 != past.sent {
             past.idle = idle(&mut past.sent, SOON, |_| ()).is_some();
@@ -833,6 +836,19 @@ pub(crate) fn past_heap(desc: &D3D12_HEAP_DESC) -> Option<ID3D12Heap> {
         Err((_, why)) => past.steps.push(format!("the past pool NOT off the card: {why}")),
     }
     None
+}
+
+/// The next layout has its heaps, `taken` of them from [`past_heap`]: they are
+/// given the zeros a new heap has ([`zeros`]), before anything is made in them.
+pub(crate) fn took_over(taken: &[ID3D12Heap]) {
+    let how = crate::perf_flags::zero_pool();
+    if taken.is_empty() || how == crate::perf_flags::ZeroPool::Off {
+        return;
+    }
+    match zeros::give(taken, how) {
+        Ok(ms) => past().zeroed_ms = Some(ms),
+        Err(why) => past().steps.push(format!("the pool's memory NOT given zeros: {why}")),
+    }
 }
 
 /// Whether a layout of `bytes` is being made in a frame reset and no past heap
@@ -891,9 +907,9 @@ fn say(r: &Reset) {
     let left = |why: Left| mb(LEFT[why as usize].load(Relaxed));
     let figures = crate::cardmem::figures();
     let budget_mb = figures.map_or(0, |f| mb(f.system));
-    let (steps, reused) = {
+    let (steps, reused, zeroed_ms) = {
         let mut past = past();
-        (std::mem::take(&mut past.steps), std::mem::take(&mut past.reused))
+        (std::mem::take(&mut past.steps), std::mem::take(&mut past.reused), past.zeroed_ms.take())
     };
     let steps: Vec<&str> = r.steps.iter().chain(&steps).map(String::as_str).collect();
     let [out_mb, on_card_mb, asked_mb] = crate::host::host_if_initialized()
@@ -912,6 +928,8 @@ fn say(r: &Reset) {
         views_let_go = r.shown,
         pool_kept_heaps = reused[0],
         pool_kept_mb = mb(reused[1]),
+        pool_zeroed_ms = ?zeroed_ms.map(|ms| ms.round()),
+        heaps_zeroed = zeros::heaps_zeroed(),
         reset_ms = r.began.elapsed().as_millis() as u64,
         ?released_ms,
         ?first_new_ms,

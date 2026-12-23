@@ -2262,6 +2262,7 @@ fn lay_out_with(
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut taken: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, &(top, alignment)) in tops.iter().enumerate() {
         let desc = D3D12_HEAP_DESC {
@@ -2277,6 +2278,7 @@ fn lay_out_with(
             // (No past heap any more: nothing looks for what holds it.)
             heap_destroyed(heap.as_raw() as usize);
             held += heap_size(&heap);
+            taken.push(heap.clone());
             heaps.push(heap);
             continue;
         }
@@ -2314,6 +2316,7 @@ fn lay_out_with(
         tracing::warn!("alias pool: its heaps could not be made to hold each other: each copy gets memory of its own");
         return Err(Why::NoHeap);
     }
+    crate::roomfirst::took_over(&taken);
     let pieces = tiled.then(|| Arc::new(Pieces { heaps: heaps.clone(), tiles: pieces_of }));
     let own_each: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
