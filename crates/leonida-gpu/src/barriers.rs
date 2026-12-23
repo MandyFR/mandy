@@ -1666,6 +1666,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        if crate::poolheap::watch::on() {
+            // What the call is done with and what it takes anew, ahead of the rest.
+            for (texture, &(at, _)) in read.textures.iter().zip(&read.says).filter(|(t, _)| t.layout.contains(&LAYOUT_UNDEFINED)) {
+                list.stated(&read.copies[at], texture.sub, LAYOUT_UNDEFINED, false);
+            }
+        }
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
