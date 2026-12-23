@@ -191,11 +191,7 @@ fn read_again(address: u64, shape: &Arc<Shape>, hosted: &Arc<Hosted>) {
             return;
         }
         COUNTS[2].fetch_add(1, Relaxed);
-        // Under the registry's lock: the queue's order is the registry's.
-        hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted.clone(), shape.clone(), address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame: crate::frame::current() }));
-        send_late(&late);
+        queue_read(hosted, shape, address);
     });
 }
 

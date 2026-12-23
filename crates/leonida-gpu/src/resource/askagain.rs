@@ -24,7 +24,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Why the host made no texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NotMade {
+pub(crate) enum NotMade {
     /// It does not take it (or is lost): not asked again.
     ForGood,
     /// The card or the system was full.
@@ -32,7 +32,7 @@ pub(super) enum NotMade {
 }
 
 impl NotMade {
-    pub(super) fn of(error: Option<&windows::core::Error>) -> NotMade {
+    pub(crate) fn of(error: Option<&windows::core::Error>) -> NotMade {
         match error {
             Some(e) if e.code().0 == crate::object::E_OUTOFMEMORY => NotMade::ForRoom,
             _ => NotMade::ForGood,
@@ -135,15 +135,92 @@ impl Late {
     }
 }
 
-static LATE: Mutex<Late> = Mutex::new(Late { textures: Vec::new(), at: 0, streak: 0, turning: false, made: 0, since: 0 });
-/// Whether any waits: read at every submission.
-static ANY: AtomicBool = AtomicBool::new(false);
-
-fn late() -> MutexGuard<'static, Late> {
-    LATE.lock().unwrap_or_else(|e| e.into_inner())
+/// The textures of one kind that wait for room, with turns of their own.
+pub(crate) struct Waits {
+    late: Mutex<Late>,
+    /// Whether any waits: read at every submission.
+    any: AtomicBool,
+    /// Their name in the log.
+    what: &'static str,
 }
 
-fn on() -> bool {
+impl Waits {
+    pub(crate) const fn new(what: &'static str) -> Waits {
+        let late = Late { textures: Vec::new(), at: 0, streak: 0, turning: false, made: 0, since: 0 };
+        Waits { late: Mutex::new(late), any: AtomicBool::new(false), what }
+    }
+
+    fn late(&self) -> MutexGuard<'_, Late> {
+        self.late.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `texture` (a number of the caller's for it) was refused for want of memory: it waits.
+    pub(crate) fn refused(&self, texture: usize) {
+        let mut late = self.late();
+        let first = late.refused(texture, crate::host::now_ms());
+        self.any.store(true, Relaxed);
+        drop(late);
+        if first {
+            tracing::warn!(
+                "{}: one was refused for want of memory; it is asked for again in a moment, as those refused after it \
+                 (what they show is missing meanwhile)",
+                self.what
+            );
+        }
+    }
+
+    /// Whether [`Waits::due`] has something to ask for.
+    pub(crate) fn is_due(&self) -> bool {
+        self.any.load(Relaxed) && {
+            let late = self.late();
+            !late.textures.is_empty() && crate::host::now_ms() >= late.at
+        }
+    }
+
+    /// Asks for the textures that waited long enough, `ask` for each: whether it is there now, or gone from the title
+    /// (`None`); one refused again notes itself first ([`Waits::refused`]). By one thread at a time.
+    pub(crate) fn due(&self, mut ask: impl FnMut(usize) -> Option<bool>) {
+        if !self.any.load(Relaxed) {
+            return;
+        }
+        let textures = self.late().turn(crate::host::now_ms());
+        if textures.is_empty() {
+            return;
+        }
+        // (Not under the lock: one refused again notes itself.)
+        let (mut made, mut met) = (0, false);
+        let mut left = Vec::new();
+        for texture in textures {
+            if met {
+                left.push(texture);
+                continue;
+            }
+            match ask(texture) {
+                Some(true) => made += 1,
+                Some(false) => met = true,
+                None => {}
+            }
+        }
+        let now = crate::host::now_ms();
+        let mut late = self.late();
+        late.turned(made, left, met, now);
+        if late.textures.is_empty() {
+            self.any.store(false, Relaxed);
+            tracing::info!(
+                made = late.made,
+                after_ms = now.saturating_sub(late.since),
+                "{}: those refused for want of memory are there",
+                self.what
+            );
+        }
+    }
+}
+
+/// The host copies of the title's textures, by the address of the title's object.
+static TARGETS: Waits = Waits::new("host textures");
+
+/// `LEONIDA_TEXTURE_RETRY`.
+pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_TEXTURE_RETRY"))
 }
@@ -156,73 +233,33 @@ pub(super) fn refused(texture: usize, refusal: &Refusal, why: NotMade) {
         return;
     }
     refusal.set(NotMade::ForRoom);
-    let mut late = late();
-    let first = late.refused(texture, crate::host::now_ms());
-    ANY.store(true, Relaxed);
-    drop(late);
-    if first {
-        tracing::warn!(
-            "host textures: one was refused for want of memory; it is asked for again in a moment, as those refused \
-             after it (what they show is missing meanwhile)"
-        );
-    }
+    TARGETS.refused(texture);
 }
 
 /// Whether a depth texture whose colour twin found no room waits for it.
 pub(super) fn patient() -> bool {
-    on() && late().patient()
+    on() && TARGETS.late().patient()
 }
 
-/// Asks for the textures that waited long enough, `ask` for each: whether it is
-/// there now, or gone from the title (`None`). By the submitting thread, before
-/// the slots that wait for a texture are made.
-pub(super) fn due(mut ask: impl FnMut(usize) -> Option<bool>) {
-    if !ANY.load(Relaxed) {
-        return;
-    }
-    let textures = late().turn(crate::host::now_ms());
-    if textures.is_empty() {
-        return;
-    }
-    // (Not under the lock: one refused again notes itself, `refused`.)
-    let (mut made, mut met) = (0, false);
-    let mut left = Vec::new();
-    for texture in textures {
-        if met {
-            left.push(texture);
-            continue;
-        }
-        match ask(texture) {
-            Some(true) => made += 1,
-            Some(false) => met = true,
-            None => {}
-        }
-    }
-    let now = crate::host::now_ms();
-    let mut late = late();
-    late.turned(made, left, met, now);
-    if late.textures.is_empty() {
-        ANY.store(false, Relaxed);
-        tracing::info!(
-            made = late.made,
-            after_ms = now.saturating_sub(late.since),
-            "host textures: those refused for want of memory are there"
-        );
-    }
+/// [`Waits::due`] for the host copies: by the submitting thread, before the
+/// slots that wait for a texture are made.
+pub(super) fn due(ask: impl FnMut(usize) -> Option<bool>) {
+    TARGETS.due(ask);
 }
+
+/// The host refuses every texture asked for, for want of memory (tests, in a process of their own).
+#[cfg(test)]
+pub(crate) static FULL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 std::thread_local! {
-    /// The host refuses every texture asked for on this thread for want of
-    /// memory (tests).
-    pub(super) static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// It refuses the colour twins of depth textures alone.
+    /// The host refuses the colour twins of depth textures alone.
     pub(super) static NO_TWINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 pub(super) fn refuses() -> bool {
-    FULL.with(std::cell::Cell::get)
+    FULL.load(Relaxed)
 }
 
 #[cfg(test)]
