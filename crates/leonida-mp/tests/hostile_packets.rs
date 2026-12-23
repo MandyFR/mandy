@@ -242,6 +242,10 @@ fn check_mycp(p: &MycpPacket) {
             assert_line("weapon", &k.weapon, MAX_KILL_WEAPON_BYTES);
         }
         MycpPacket::Looks(p) => assert!(p.peer_id != 0 && p.lamps < 4),
+        MycpPacket::Lives(p) => {
+            let is = |life: u8| life <= leonida_mp::lives::WHOLE || life == leonida_mp::lives::NOT_KNOWN;
+            assert!(p.peer_id != 0 && p.lives.all().into_iter().all(is));
+        }
         MycpPacket::Doors(p) => {
             assert!(p.peer_id != 0 && (1..=leonida_mp::doors::MOST).contains(&p.doors.len()));
             assert!(p.doors.iter().all(|d| d.key != 0 && (-1.0..=1.0).contains(&d.open)));
@@ -367,7 +371,7 @@ fn headers() -> Vec<Vec<u8>> {
         v.push(h);
     }
     // And those that only it has besides.
-    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::burns::PKT_BURNS] {
+    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);

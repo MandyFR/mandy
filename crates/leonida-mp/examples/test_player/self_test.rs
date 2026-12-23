@@ -60,6 +60,13 @@ const CASES: &[Case] = &[
         check: drive,
     },
     Case {
+        title: "usure",
+        scenario: Scenario::Wear,
+        seconds: 20,
+        players: 1,
+        check: wear,
+    },
+    Case {
         title: "glisse",
         scenario: Scenario::Skid,
         seconds: 14,
@@ -375,6 +382,14 @@ fn drive(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     )?;
     ensure(g.cars == [CAR], "véhicule inattendu")?;
     ensure(g.said_bye, "départ non annoncé")
+}
+
+fn wear(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    drive(players, guests)?;
+    let g = &guests[0];
+    let falls = g.engines.windows(2).all(|w| w[1] <= w[0]);
+    let least = g.engines.last().copied().unwrap_or(200);
+    ensure(g.engines.len() > 30 && falls && least < 130, &format!("moteur dit {} fois, {least} sur 200 à la fin", g.engines.len()))
 }
 
 fn skid(_: &[Player], guests: &[Guest]) -> Result<(), String> {

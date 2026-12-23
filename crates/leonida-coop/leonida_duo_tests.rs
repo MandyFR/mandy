@@ -292,6 +292,7 @@ fn duo_engine() {
         if me.in_vehicle {
             me.veh_yaw_rate_deg_s = crate::hook::leonida_own_turning(title_turns, yaw_rate);
         }
+        leonida_say_lives(three_lives(m.n()));
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {
@@ -420,6 +421,9 @@ fn duo_engine() {
         yaws.iter().for_each(|y| {
             say.f(y);
         });
+        for p in &did.peers {
+            say.n(leonida_lives_of(p.peer_id).map_or(u64::MAX, |l| one_of_three(l.all())));
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -439,6 +443,8 @@ struct Me {
     /// How fast the title says it turns, if it does, and the title's clock (0: not known).
     title_turns: Option<f32>,
     title_ms: u32,
+    /// How whole their vehicle's engine, tank and body are, if its game says it.
+    lives: Option<Lives>,
     in_vehicle: bool,
     seat: i8,
     rides: u32,
@@ -481,6 +487,7 @@ struct SeenPeer {
     vel: [f32; 3],
     /// The heading wanted, and the one drawn.
     yaws: [f32; 2],
+    lives: Option<Lives>,
     behind_ms: u64,
 }
 
@@ -632,6 +639,7 @@ impl Engine {
             say.n(u64::from(*flags)).f(at).f(vel);
         }
         say.n(u64::from(me.title_ms)).f(&[me.title_turns.unwrap_or(f32::NAN)]);
+        say.n(me.lives.map_or(u64::MAX, |l| one_of_three(l.all())));
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -656,6 +664,7 @@ impl Engine {
                 drawn: m.v(),
                 vel: m.v(),
                 yaws: [0.0; 2],
+                lives: None,
                 behind_ms: m.n(),
             });
         }
@@ -684,6 +693,7 @@ impl Engine {
         seen.thrown = (0..thrown).map(|_| (m.n() as u32, m.v())).collect();
         if !m.is_over() {
             seen.peers.iter_mut().for_each(|p| p.yaws = [m.f(), m.f()]);
+            seen.peers.iter_mut().for_each(|p| p.lives = three_lives(m.n()));
         }
         (seen, sent)
     }
@@ -2120,4 +2130,49 @@ fn duo_a_look() {
             off.clear();
         }
     });
+}
+
+/// Three lives as one number of a message between the test and an engine, and back; the largest there is for none.
+fn one_of_three(of: [u8; 3]) -> u64 {
+    of.iter().fold(0, |n, b| n << 8 | u64::from(*b))
+}
+
+fn three_lives(n: u64) -> Option<Lives> {
+    (n != u64::MAX).then(|| Lives::of([(n >> 16) as u8, (n >> 8) as u8, n as u8]))
+}
+
+/// A guest's car wears out and is mended: the host and the other guest know, on a line that loses one packet of ten.
+#[test]
+fn how_worn_a_players_car_is_is_known_to_all() {
+    let mut s = Session::new(2, 5);
+    s.net = Net { ping_ms: 80, jitter_ms: 30, loss_pct: 10 };
+    let (from, id) = (s.t, s.engines[1].id);
+    let worn = |t: u64| Lives { engine: 200 - (t.min(4_000) / 40) as u8, tank: 200, body: menyoo_mp_proto::lives::NOT_KNOWN };
+    let has = |t: u64| match t {
+        0..1_000 => None,
+        1_000..7_000 => Some(worn(t - 1_000)),
+        _ => Some(Lives::of([200; 3])),
+    };
+    let (mut late, mut looked) = (0, 0);
+    s.run(
+        10_000,
+        |i, t| Some(Me { lives: has(t - from).filter(|_| i == 1), ..standing(i) }),
+        |i, t, seen| {
+            let Some(p) = seen.peers.iter().find(|p| p.id == id).filter(|_| i != 1) else { return };
+            let t = t - from;
+            if t < 1_000 {
+                assert_eq!(p.lives, None, "nothing was said");
+            }
+            // As it was a third of a second ago, or since: one in ten is lost, and said again when it changes, or later.
+            if t > 2_000 {
+                looked += 1;
+                let is = |ago: u64| p.lives == has(t - ago);
+                late += u32::from(!(0..=450).any(is));
+            }
+            if t > 9_800 {
+                assert_eq!(p.lives, Some(Lives::of([200; 3])), "mended, for player {i}");
+            }
+        },
+    );
+    assert!(looked > 500 && late * 20 < looked, "{late} of {looked} looks were later than that");
 }

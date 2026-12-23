@@ -44309,6 +44309,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     if !cutscene_paused {
         step_harm(base, rvas, &harm);
+        step_lives(base, rvas, &harm);
     }
     step_shields(base, rvas, &harm);
     now_in("online: the other players' characters");
@@ -57571,6 +57572,7 @@ include!("../leonida_thrown.rs");
 include!("../leonida_flames.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
+include!("../leonida_lives.rs");
 include!("../leonida_through.rs");
 include!("../leonida_turns.rs");
 include!("../leonida_boarding.rs");

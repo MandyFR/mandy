@@ -803,6 +803,7 @@ fn step_shields(base: u64, rvas: &RvaTable, now: &HarmNow) {
 
 /// The session is over: nothing of all this is left on this player.
 fn forget_harm(base: u64, rvas: &RvaTable) {
+    forget_lives();
     BLAST_UNTIL_MS.store(0, Ordering::Release);
     WORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OWN_BLASTS.lock().unwrap_or_else(|e| e.into_inner()).clear();

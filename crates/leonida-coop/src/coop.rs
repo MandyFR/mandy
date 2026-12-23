@@ -20473,6 +20473,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
             MycpPacket::Sure(_) => {}
             MycpPacket::Looks(heard) => hear_looks(&rt, heard, is_direct_host_relay), // Leonida.
+            MycpPacket::Lives(heard) => hear_lives(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Doors(heard) => hear_doors(&rt, &heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Burns(heard) => hear_burns(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Named(heard) => hear_named(&rt, heard, now_ms),               // Leonida.
@@ -21775,6 +21776,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     ask_the_time(&mut rt, now_ms); // Leonida.
     say_again(&rt, now_ms);
     say_looks(&rt, now_ms);
+    say_lives(&rt, now_ms);
     say_room(&rt, now_ms);
     say_doors(&rt, now_ms);
     say_burns(&rt, now_ms);
@@ -22368,6 +22370,7 @@ include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
+include!("../leonida_lives_net.rs");
 include!("../leonida_doors.rs");
 include!("../leonida_wheel.rs");
 include!("../leonida_burns_net.rs");
