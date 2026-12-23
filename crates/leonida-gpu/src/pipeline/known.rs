@@ -93,57 +93,58 @@ struct Book {
 static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
 
 fn book() -> Option<&'static Mutex<Book>> {
-    BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
-        std::fs::create_dir_all(&dir).ok()?;
-        let mut keys = HashSet::new();
-        let mut shaders = HashSet::new();
-        let mut learned = HashSet::new();
-        // Where each file's last whole entry ends; `None` when the file could not be read (held by another
-        // program, a read error): it is then not cut, where an end of 0 cut the whole book away.
-        let ends = [
-            walk_shaders_read(&dir, |_, hash, _, _| {
-                let _ = shaders.insert(hash);
-            }),
-            walk_pipelines_read(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
-            }),
-            // (Not read without the switch: the file is left as it is.)
-            if learn_on() {
-                walk_entries_read(&dir.join(LEARNED), |_, bytes| {
-                    learned.extend(bytes.first_chunk::<16>().copied());
-                })
-            } else {
-                None
-            },
-        ];
-        for (file, end) in [SHADERS, PIPELINES, LEARNED].iter().zip(ends) {
-            let path = dir.join(file);
-            if let Some(end) = end
-                && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_len(end);
-            }
-        }
-        tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+    BOOK.get_or_init(|| super::make::reading(read_book)).as_ref()
+}
+
+fn read_book() -> Option<Mutex<Book>> {
+    let dir = super::library::folder().filter(|_| on())?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut keys = HashSet::new();
+    let mut shaders = HashSet::new();
+    let mut learned = HashSet::new();
+    // Where each file's last whole entry ends; `None` when the file could not be read (held by another
+    // program, a read error): it is then not cut, where an end of 0 cut the whole book away.
+    let ends = [
+        walk_shaders_read(&dir, |_, hash, _, _| {
+            let _ = shaders.insert(hash);
+        }),
+        walk_pipelines_read(&dir, |_, bytes| {
+            keys.extend(bytes.first_chunk::<16>().copied());
+        }),
+        // (Not read without the switch: the file is left as it is.)
         if learn_on() {
-            tracing::info!(learned = learned.len(), "pipelines learned in the game by earlier runs (LEONIDA_PIPELINE_LEARN)");
+            walk_entries_read(&dir.join(LEARNED), |_, bytes| {
+                learned.extend(bytes.first_chunk::<16>().copied());
+            })
+        } else {
+            None
+        },
+    ];
+    for (file, end) in [SHADERS, PIPELINES, LEARNED].iter().zip(ends) {
+        let path = dir.join(file);
+        if let Some(end) = end
+            && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
+        {
+            let _ = f.set_len(end);
         }
-        let _ = WRITER.set(writer::Writer::start(flush).ok()?);
-        Some(Mutex::new(Book {
-            dir,
-            keys,
-            shaders,
-            new: Default::default(),
-            added: 0,
-            learned,
-            new_learned: Vec::new(),
-            learned_added: 0,
-            learned_run: 0,
-        }))
-    })
-    .as_ref()
+    }
+    tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+    if learn_on() {
+        tracing::info!(learned = learned.len(), "pipelines learned in the game by earlier runs (LEONIDA_PIPELINE_LEARN)");
+    }
+    let _ = WRITER.set(writer::Writer::start(flush).ok()?);
+    Some(Mutex::new(Book {
+        dir,
+        keys,
+        shaders,
+        new: Default::default(),
+        added: 0,
+        learned,
+        new_learned: Vec::new(),
+        learned_added: 0,
+        learned_run: 0,
+    }))
 }
 
 /// The 16 bytes a key's 32 hex digits stand for (zeros where they do not read).
