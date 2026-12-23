@@ -61,6 +61,7 @@ pub mod mips;
 #[doc(hidden)]
 pub mod tickrig;
 mod bufobj;
+mod byplace;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// The presents' own queue, for leonida's own frame generation.

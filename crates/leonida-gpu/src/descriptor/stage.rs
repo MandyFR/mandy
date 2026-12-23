@@ -1101,7 +1101,7 @@ struct Named {
     by_record: Map<(u32, u32)>,
     /// By the address the view names (a mip handle's value, for a view of
     /// one): the entries given out there, with their records' words.
-    by_place: std::collections::BTreeMap<u64, Vec<(u32, u64)>>,
+    by_place: crate::byplace::ByPlace<Vec<(u32, u64)>>,
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
@@ -1134,7 +1134,7 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
     named.by_record.insert(key, (i, generation));
-    named.by_place.entry(place).or_default().push((i, key));
+    named.by_place.at(place).push((i, key));
     count(N::Named);
     Some((i, generation))
 }
@@ -1150,8 +1150,7 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
+    for place in named.by_place.places(start, end) {
         for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
             named.by_record.remove(&key);
             if let Some(e) = PLACED_TABLE.made(i) {
