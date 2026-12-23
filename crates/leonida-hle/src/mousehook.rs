@@ -53,8 +53,9 @@ const SCREEN_FADE: usize = 0x098c_1444;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
-/// The pages that hide the world: the title asks for the first four at one place (one whose name is not known,
-/// `help_menu` and `progress` beside `pause_menu`), and for `map` beside them wherever it asks for those.
+/// The pages that hide the world: the title asks for the first four at one place (`0x144ec8ab0`: one whose name is not
+/// known, `help_menu` and `progress` beside `pause_menu`), and for `map` beside them wherever it asks for those
+/// (`0x144ec8a80`; `0x14123de70` puts the two and the pause bytes together).
 const HUD_PAGES: [u32; 5] = [HUD_PAUSE_MENU, 0x7b28_cd27, 0xd18a_333e, 0x40f5_7733, 0x8646_b488];
 const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone"): the player's phone, held up
 
@@ -395,13 +396,20 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
-/// Whether the title's pause menu or its map is on the screen. Not told by a
-/// pause: with a friend in the session neither stops the world
-/// (`leonida-coop`, `leonida_pause.rs`), so that none of the pause bytes is set
-/// and the camera goes on being asked for. Always false on a build the HUD
-/// table is not known for.
+/// Whether the title's pause menu, its map or a page beside them is open, as the
+/// title asks it itself ([`HUD_PAGES`]). Not told by a pause: with a friend in the
+/// session none of them stops the world (`leonida-coop`, `leonida_pause.rs`), so
+/// that none of the pause bytes is set and the camera goes on being asked for. Nor
+/// by the map's own hooks (`crate::mapmouse`), which `LEONIDA_MAP_MOUSE=0` leaves
+/// out. Always false on a build the HUD table is not known for.
 pub fn is_title_menu_open() -> bool {
-    known_hud_comp_visible(HUD_PAUSE_MENU) || crate::mapmouse::is_map_active()
+    let base = KNOWN.load(Ordering::Acquire);
+    // SAFETY: `KNOWN` is set only for the known build; the table is checked by `hud_table`.
+    base != 0
+        && unsafe {
+            hud_table(base)
+                .is_some_and(|(entries, count)| HUD_PAGES.iter().any(|page| hud_page_up(base, entries, count, *page)))
+        }
 }
 
 /// Whether the title is paused or shows its own menu over the world (the map
@@ -417,9 +425,7 @@ pub fn is_world_covered() -> bool {
         [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE]
             .into_iter()
             .any(|at| *((base + at) as *const u8) != 0)
-            // (The map and the menu do not pause the title in a session: `leonida_pause.rs`.)
-            || hud_table(base)
-                .is_some_and(|(entries, count)| HUD_PAGES.iter().any(|page| hud_page_up(base, entries, count, *page)))
+            || is_title_menu_open()
     }
 }
 
@@ -616,9 +622,9 @@ pub(crate) mod a_menu_without_a_stop {
     /// `f` with that title, whose menu is `shown`. One at a time, and none beside the mouse's own tests.
     pub(crate) fn with<R>(shown: bool, f: impl FnOnce(usize) -> R) -> R {
         let _one = mouse::tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (base, bits) = title();
-        // SAFETY: the menu's component, made for the run in [`title`]; its bits are read by the known title's readers alone.
-        unsafe { (bits as *mut u64).write_volatile(if shown { 2 << 32 } else { 1 << 32 }) };
+        let (base, state) = title();
+        // SAFETY: the menu's component, made for the run in [`title`]; its state is read by the known title's readers alone.
+        unsafe { (state as *mut u64).write_volatile(if shown { 2 << 16 } else { 1 << 16 }) };
         KNOWN.store(base, Ordering::Release);
         BASE.store(base, Ordering::Release);
         let done = f(base);
@@ -628,7 +634,7 @@ pub(crate) mod a_menu_without_a_stop {
         done
     }
 
-    /// Its base, and where its menu's visible bits are (`hud_comp_visible`, +0x30).
+    /// Its base, and where its menu's state is (`hud_page_up`, +0x38).
     fn title() -> (usize, usize) {
         static TITLE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
         *TITLE.get_or_init(|| {
@@ -647,7 +653,7 @@ pub(crate) mod a_menu_without_a_stop {
                 let vtable = Box::leak(Box::new([0u64; 6]));
                 vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
                 let menu = Box::leak(Box::new([0u64; 8]));
-                (menu[0], menu[7]) = (vtable.as_ptr() as u64, 2 << 16);
+                menu[0] = vtable.as_ptr() as u64;
                 let table = Box::leak(Box::new([u64::from(HUD_PAUSE_MENU), menu.as_ptr() as u64]));
                 let manager = Box::leak(Box::new([0u64; 8]));
                 (manager[4], manager[5]) = (table.as_ptr() as u64, 1);
@@ -655,7 +661,7 @@ pub(crate) mod a_menu_without_a_stop {
                 ((base + LOCAL_PLAYER) as *mut u64).write_unaligned(table.as_ptr() as u64);
                 ((base + TIME_SCALE) as *mut f32).write(1.0);
                 ((base + SCREEN_FADE) as *mut u32).write(4);
-                (base, menu.as_mut_ptr() as usize + 0x30)
+                (base, menu.as_mut_ptr() as usize + 0x38)
             }
         })
     }
