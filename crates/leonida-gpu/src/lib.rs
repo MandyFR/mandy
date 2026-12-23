@@ -58,6 +58,8 @@ mod mipwaves;
 mod agetrim;
 mod mip_bias;
 pub mod mips;
+#[doc(hidden)]
+pub mod tickrig;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;

@@ -2721,6 +2721,9 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod tick_tests;
+
+#[cfg(test)]
 mod row_tests {
     use super::*;
 
