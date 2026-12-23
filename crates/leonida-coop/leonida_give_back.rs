@@ -1,7 +1,8 @@
 // What a session with everything shared changes of this player's own game, and giving it back: included into `hook.rs`.
 // Written for Leonida. Noted just before it changes ([`remember_own`]), given back when the session ends or the player
 // turns « share everything » off ([`leonida_give_back`]): the stars, the radio, a stopped clock, snow, the effects and a
-// scene of the host's. The time of day and the weather, which are the host's in any session, come back at its end alone.
+// scene of the host's. The time of day and the weather, which are the host's whether everything is shared or not, come back
+// at its end, or when the host keeps theirs to themselves ([`own_world_again`]).
 
 struct Taken {
     /// This player's own stars, and those they were given last.
@@ -149,6 +150,20 @@ fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
         COOP_GUEST_PENDING_POST_CUTSCENE_RESYNC.store(false, Ordering::Release);
     }
     give_back_to_character(base, rvas);
+}
+
+/// The time of day and the weather are this player's own again, the session going on. While the title loads they are left:
+/// the end of the session gives them back.
+fn own_world_again(base: u64, rvas: &RvaTable) {
+    if is_world_transition_or_loading_live(base, rvas) {
+        return;
+    }
+    release_coop_weather(base, rvas);
+    let clock = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).clock.take();
+    let theirs = Taken { clock, ..Taken::NOTHING };
+    if let Some(own) = time_of_day(base, rvas).and_then(|shown| theirs.own_clock(shown)) {
+        set_time_of_day(base, rvas, own);
+    }
 }
 
 /// The character's own stars and radio are still to be given back: a session may end while the title loads, with no
@@ -335,6 +350,27 @@ mod leonida_give_back_tests {
             give_back_to_character(BASE, &t.table);
             assert_eq!(t.time(), (0, 25), "once");
         }
+    }
+
+    /// The host keeps their time and weather to themselves from now on, and shares them again later.
+    #[test]
+    fn a_player_has_their_own_time_again_when_the_host_keeps_theirs() {
+        let t = title();
+        t.player([100.0, 100.0, 20.0]);
+        t.clock(23, 50);
+        t.weather(3);
+        hold_coop_clock(BASE, &t.table, 8, 0);
+        hold_coop_weather(BASE, &t.table, 5, 0.0);
+        t.clock(8, 20);
+        own_world_again(BASE, &t.table);
+        assert_eq!((t.time(), t.weather_now()), ((0, 10), 3));
+        own_world_again(BASE, &t.table);
+        assert_eq!((t.time(), t.weather_now()), ((0, 10), 3), "once");
+        hold_coop_clock(BASE, &t.table, 9, 0);
+        hold_coop_weather(BASE, &t.table, 5, 0.0);
+        leonida_give_back(BASE, &t.table, true);
+        step_after_session(BASE, &t.table);
+        assert_eq!((t.time(), t.weather_now()), ((0, 10), 3), "at the end as well");
     }
 
     /// Left while a save loads: the time and the stars in it are its own.

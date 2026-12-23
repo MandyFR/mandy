@@ -1,7 +1,7 @@
 //! F1's Online tab (`crate::online`): three short pages in one tab (join or create, create, the
 //! session), what Enter does on each row, the text typed on one, and `online.ini` beside
 //! `settings.ini` (the name, the port of a direct session, whether a port may be opened on the
-//! router, the most players, whether everything is shared, and what a session shows over the game).
+//! router, the most players, what is everybody's, and what a session shows over the game).
 //! The chat key too, which types a line with F1 closed ([`over_game`]).
 
 use std::path::Path;
@@ -43,6 +43,11 @@ pub(super) enum Row {
     OpenPort,
     /// Whether what one player does for everybody reaches this one (`online::set_share_everything`).
     Share,
+    /// What the host makes everybody's, before the session and in it: the wanted stars, their passers-by and traffic,
+    /// their time and weather (in free roam: a story has the host's).
+    Stars,
+    Streets,
+    World,
     /// Gives up the connection being made.
     Cancel,
     /// Yes or no to the story the host plays, which joining alone is not.
@@ -89,8 +94,8 @@ impl Row {
     /// What a switch is until the player says otherwise; none for one a session sets as it begins.
     pub(super) fn default_on(self) -> Option<bool> {
         match self {
-            Row::Share | Row::Names | Row::Card | Row::Messages => Some(true),
-            Row::OpenPort | Row::Shoot => Some(false),
+            Row::Share | Row::Streets | Row::World | Row::Names | Row::Card | Row::Messages => Some(true),
+            Row::OpenPort | Row::Shoot | Row::Stars => Some(false),
             _ => None,
         }
     }
@@ -148,6 +153,8 @@ struct Now {
     world: bool,
     stars: bool,
     tagging: bool,
+    /// The host's choice about the streets, whether anything comes of it or not ([`Row::Share`]).
+    streets: bool,
     /// The mode chosen for a session of the player's own.
     chosen: Mode,
     /// Whether the story can be chosen, and said yes to (`LEONIDA_ONLINE_STORY=0`: not).
@@ -175,6 +182,7 @@ fn now(s: &State) -> Now {
         world: online::world_shared(),
         stars: on && online::together::stars_shared(),
         tagging: on && online::together::tagging(),
+        streets: online::streets_chosen(),
         chosen: lock(&CHOSEN).mode,
         story_open: online::story_open(),
     }
@@ -194,6 +202,10 @@ fn page(now: &Now, place: &Place) -> Page {
 /// besides.
 fn rows(now: &Now, place: &Place) -> Vec<Row> {
     let asked = now.offered.is_some() && now.story_open;
+    let everybodys = |mode: Mode| {
+        let world = (mode == Mode::Free).then_some(Row::World);
+        [Row::Share, Row::Stars, Row::Streets].into_iter().chain(world)
+    };
     let mut out = match page(now, place) {
         Page::Home => return vec![Row::Name, Row::Join, Row::New],
         Page::Connecting => return vec![Row::Cancel],
@@ -205,7 +217,8 @@ fn rows(now: &Now, place: &Place) -> Vec<Row> {
             out.extend((now.chosen == Mode::Free).then_some(Row::Players));
             out.extend([Row::Shoot, Row::HostCode, Row::More]);
             if place.more {
-                out.extend([Row::Share, Row::HostDirect, Row::OpenPort]);
+                out.extend(everybodys(now.chosen));
+                out.extend([Row::HostDirect, Row::OpenPort]);
             }
             return out;
         }
@@ -223,7 +236,13 @@ fn rows(now: &Now, place: &Place) -> Vec<Row> {
     }
     out.extend([Row::Leave, Row::More]);
     if place.more {
-        out.extend([Row::Untouched, Row::Share, Row::Names, Row::Card, Row::Messages]);
+        out.push(Row::Untouched);
+        if now.host {
+            out.extend(everybodys(now.mode.unwrap_or_default()));
+        } else {
+            out.push(Row::Share);
+        }
+        out.extend([Row::Names, Row::Card, Row::Messages]);
     }
     out
 }
@@ -442,6 +461,9 @@ fn rules(c: &Config) -> Rules {
         mode: chosen.mode,
         players: c.players,
         shoot: chosen.shoot,
+        stars: c.stars,
+        streets: c.streets,
+        world: c.world,
     }
 }
 
@@ -521,6 +543,9 @@ fn key(row: Row) -> &'static str {
         Row::HostDirect => "host_direct",
         Row::OpenPort => "open_port",
         Row::Share => "share",
+        Row::Stars => "stars",
+        Row::Streets => "traffic",
+        Row::World => "world",
         Row::Cancel => "cancel",
         Row::Story => "story",
         Row::Invite => "invite",
@@ -543,6 +568,8 @@ pub(super) fn label(s: &State, row: Row) -> String {
         // The same thing, whoever decides.
         Row::RaceTold => t("online.race.label").to_owned(),
         Row::ShootTold => t("online.shoot.label").to_owned(),
+        // In the words of the card that tells everybody ([`active`]).
+        Row::Stars | Row::Streets | Row::World => t(&format!("online.active.{}", key(row))).to_owned(),
         _ => t(&format!("online.{}.label", key(row))).to_owned(),
     }
 }
@@ -642,6 +669,10 @@ pub(super) fn switch(s: &State, row: Row) -> bool {
     match row {
         Row::OpenPort => c.open_port,
         Row::Share => c.share,
+        // In a session as it is there: the F4 menu's page changes the stars too, and who became the host has their own.
+        Row::Stars => if is.on { is.stars } else { c.stars },
+        Row::Streets => if is.on { is.streets } else { c.streets },
+        Row::World => if is.on { is.world } else { c.world },
         Row::Names => c.screen.names,
         Row::Card => c.screen.card,
         Row::Messages => c.screen.messages,
@@ -660,6 +691,7 @@ pub(super) fn set_switch(s: &mut State, row: Row, on: bool) {
             to.share = on;
             online::set_share_everything(on);
         }
+        Row::Stars | Row::Streets | Row::World => make_everybodys(&mut to, row, on),
         Row::Names => to.screen.names = on,
         Row::Card => to.screen.card = on,
         Row::Messages => to.screen.messages = on,
@@ -677,8 +709,27 @@ pub(super) fn set_switch(s: &mut State, row: Row, on: bool) {
     s.menu.note = set_config(&s.path, to).err().map(|e| e.to_string());
 }
 
+/// One of the three things a host makes everybody's or not: for the sessions to come, and at once in theirs.
+fn make_everybodys(to: &mut Config, row: Row, on: bool) {
+    match row {
+        Row::Stars => {
+            to.stars = on;
+            online::together::share_stars(on);
+        }
+        Row::Streets => {
+            to.streets = on;
+            online::set_streets(on);
+        }
+        Row::World => {
+            to.world = on;
+            online::set_world(on);
+        }
+        _ => {}
+    }
+}
+
 /// Everything the tab sets back to its default, whichever page is shown and folded or not: the
-/// session to create, the router's port, the sharing and what is shown over the game; in a session
+/// session to create, the router's port, what is everybody's and what is shown over the game; in a session
 /// no shooting. The name stays, and so does who is out of the shooting: it is each player's own
 /// protection.
 pub(super) fn reset(s: &mut State) {
@@ -686,6 +737,9 @@ pub(super) fn reset(s: &mut State) {
     online::set_shooting(false);
     let to = config(&s.path).back_to_default();
     online::set_share_everything(to.share);
+    online::together::share_stars(to.stars);
+    online::set_streets(to.streets);
+    online::set_world(to.world);
     s.menu.note = set_config(&s.path, to).err().map(|e| e.to_string());
     follow(s);
 }
@@ -758,6 +812,7 @@ pub(super) fn unfold(s: &mut State, open: bool) {
 /// (a room code), `host:<port>` (by this PC's address), `join:<invitation>`, `invite` (copies the session's: nothing
 /// of it is in the answer, which goes into a log), `leave`, `status`; before
 /// hosting `mode:free`, `mode:2` or `mode:4` (the story, where it is open); `shoot:0` or `1`, `untouched:0` or `1`,
+/// `stars:`, `traffic:` or `world:` and `0` or `1`,
 /// `race:1` or `0`, `point:<x>,<y>`, where the next race ends in place of the point on the map, and `story:yes`, a
 /// guest's yes to the host's story. With the tab's own name and its choice about
 /// the router's port. The session in one line, then what was said last.
@@ -795,6 +850,13 @@ pub fn asked(what: &str) -> Result<String, String> {
             online::set_untouched(n == "1");
             None
         }
+        Some((what @ ("stars" | "traffic" | "world"), n)) => {
+            let row = [Row::Stars, Row::Streets, Row::World].into_iter().find(|row| key(*row) == what);
+            let mut to = c.clone();
+            make_everybodys(&mut to, row.unwrap_or(Row::Stars), n == "1");
+            set_config(&path, to).map_err(|e| e.to_string())?;
+            None
+        }
         Some(("race", n)) => {
             online::race(n == "1");
             None
@@ -821,7 +883,8 @@ pub fn asked(what: &str) -> Result<String, String> {
             let what = what.split(':').next().unwrap_or_default();
             return Err(format!(
                 "{what}: not host, host:<port>, join:<invitation>, invite, leave, status, mode:<free, 2 or 4>, \
-                 shoot:<0 or 1>, untouched:<0 or 1>, race:<0 or 1>, point:<x>,<y> or story:yes"
+                 shoot:<0 or 1>, untouched:<0 or 1>, stars:<0 or 1>, traffic:<0 or 1>, world:<0 or 1>, race:<0 or 1>, \
+                 point:<x>,<y> or story:yes"
             ));
         }
     };
@@ -1181,6 +1244,11 @@ struct Config {
     players: u8,
     /// `share`: what one player does for everybody reaches this one. On unless the file says `0`.
     share: bool,
+    /// `stars`, `traffic`, `world`: what a session of the player's own makes everybody's. The stars only if the file
+    /// says `1`, the others unless it says `0`.
+    stars: bool,
+    streets: bool,
+    world: bool,
     /// `names`, `card`, `messages`: what a session shows over the game. On unless the file says `0`.
     screen: online_hud::Screen,
 }
@@ -1201,6 +1269,9 @@ fn parse(text: &str) -> Config {
         open_port: false,
         players: PLAYERS_MOST,
         share: true,
+        stars: false,
+        streets: true,
+        world: true,
         screen: online_hud::Screen::default(),
     };
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
@@ -1218,6 +1289,9 @@ fn parse(text: &str) -> Config {
                 c.players = read.map_or(c.players, |n| n.min(PLAYERS_MOST.into()) as u8);
             }
             "share" => c.share = value.trim() != "0",
+            "stars" => c.stars = value.trim() == "1",
+            "traffic" => c.streets = value.trim() != "0",
+            "world" => c.world = value.trim() != "0",
             "names" => c.screen.names = value.trim() != "0",
             "card" => c.screen.card = value.trim() != "0",
             "messages" => c.screen.messages = value.trim() != "0",
@@ -1248,12 +1322,16 @@ fn set_config(settings: &Path, to: Config) -> std::io::Result<()> {
 
 fn written(c: &Config) -> String {
     format!(
-        "name = {}\nport = {}\nupnp = {}\nplayers = {}\nshare = {}\nnames = {}\ncard = {}\nmessages = {}\n",
+        "name = {}\nport = {}\nupnp = {}\nplayers = {}\nshare = {}\nstars = {}\ntraffic = {}\nworld = {}\n\
+         names = {}\ncard = {}\nmessages = {}\n",
         c.name,
         c.port,
         u8::from(c.open_port),
         c.players,
         u8::from(c.share),
+        u8::from(c.stars),
+        u8::from(c.streets),
+        u8::from(c.world),
         u8::from(c.screen.names),
         u8::from(c.screen.card),
         u8::from(c.screen.messages),
@@ -1278,7 +1356,7 @@ pub(super) mod tests {
     }
 
     fn host() -> Now {
-        Now { host: true, invite: true, traffic: true, world: true, ..free() }
+        Now { host: true, invite: true, traffic: true, streets: true, world: true, ..free() }
     }
 
     fn guest() -> Now {
@@ -1384,6 +1462,42 @@ pub(super) mod tests {
         s.menu.look.online.pretended = None;
     }
 
+    /// Each line of the card that is the host's to say has its switch, in the same words: before the session as it is to
+    /// be, in it as it is; and a guest has none.
+    #[test]
+    fn the_host_has_a_switch_for_what_the_card_says_is_everybodys() {
+        let mut s = state();
+        s.menu.look.online.creating = true;
+        put(&mut s, Now::default(), Row::HostCode);
+        s.menu.look.online.more = true;
+        follow(&mut s);
+        for (row, first) in [(Row::Stars, false), (Row::Streets, true), (Row::World, true)] {
+            assert!(shown_rows(&s).contains(&row), "{row:?}");
+            assert_eq!((switch(&s, row), row.default_on()), (first, Some(first)), "{row:?}");
+            set_switch(&mut s, row, !first);
+            assert_eq!(switch(&s, row), !first, "{row:?}");
+        }
+        let (c, rules) = (config(&s.path), rules(&config(&s.path)));
+        assert_eq!((c.stars, c.streets, c.world), (true, false, false));
+        assert_eq!((rules.stars, rules.streets, rules.world), (true, false, false));
+        let _ = set_config(&s.path, config(&s.path).back_to_default());
+        assert!(!switch(&s, Row::Stars) && switch(&s, Row::Streets) && switch(&s, Row::World));
+        // In the session what counts is how it is there, whoever changed it.
+        put(&mut s, Now { stars: true, streets: false, world: false, ..host() }, Row::Invite);
+        s.menu.look.online.more = true;
+        follow(&mut s);
+        assert!(switch(&s, Row::Stars) && !switch(&s, Row::Streets) && !switch(&s, Row::World));
+        let told: Vec<String> = active(&s).expect("a session").facts.into_iter().map(|f| f.0).collect();
+        for row in [Row::Shoot, Row::Streets, Row::World, Row::Stars, Row::Share] {
+            assert!(shown_rows(&s).contains(&row) && told.contains(&label(&s, row)), "{row:?}: {told:?}");
+        }
+        put(&mut s, guest(), Row::Say);
+        s.menu.look.online.more = true;
+        follow(&mut s);
+        assert!(!shown_rows(&s).iter().any(|r| matches!(r, Row::Stars | Row::Streets | Row::World)));
+        s.menu.look.online.pretended = None;
+    }
+
     #[test]
     fn the_file_gives_the_name_and_port_and_the_defaults_otherwise() {
         let c = |name: &str, port| Config {
@@ -1392,6 +1506,9 @@ pub(super) mod tests {
             open_port: false,
             players: PLAYERS_MOST,
             share: true,
+            stars: false,
+            streets: true,
+            world: true,
             screen: online_hud::Screen::default(),
         };
         assert_eq!(parse(""), c("Player", online::PORT));
@@ -1426,7 +1543,15 @@ pub(super) mod tests {
         assert_eq!(shown("names = 0\nmessages=0"), (false, true, false));
         assert_eq!(shown("card = 0"), (true, false, true));
         assert!(parse("").share && parse("share = 1").share && !parse("share = 0").share);
-        for text in ["", "names = 0", "share = 0", "card = 0\nupnp = 1\nplayers = 3", "messages = 0\nname = Dave\nport = 9000"] {
+        let everybodys = |text: &str| {
+            let c = parse(text);
+            (c.stars, c.streets, c.world)
+        };
+        assert_eq!(everybodys(""), (false, true, true), "files from before have none of them");
+        assert_eq!(everybodys("stars = 1\ntraffic = 0\nworld=0"), (true, false, false));
+        assert_eq!(everybodys("stars = yes\ntraffic = yes\nworld = x"), (false, true, true));
+        let hosts = "stars = 1\ntraffic = 0\nworld = 0";
+        for text in ["", "names = 0", "share = 0", hosts, "card = 0\nupnp = 1\nplayers = 3", "messages = 0\nname = Dave\nport = 9000"] {
             let c = parse(text);
             assert_eq!(parse(&written(&c)), c, "{text}");
         }
@@ -1486,15 +1611,18 @@ pub(super) mod tests {
         assert_eq!((&home[..], home == same), (&[Name, Join, New][..], true));
         let [create, more] = both(off, true);
         assert_eq!(create, [Mode, Players, Shoot, HostCode, More]);
-        assert_eq!(more, [&create[..], &[Share, HostDirect, OpenPort]].concat());
+        assert_eq!(more, [&create[..], &[Share, Stars, Streets, World, HostDirect, OpenPort]].concat());
         let story = Now { chosen: crate::online::Mode::Story(2), ..off };
         assert!(!both(story, true)[0].contains(&Players), "a story has its number");
+        assert_eq!(both(story, true)[1][4..], [Share, Stars, Streets, HostDirect, OpenPort], "and the host's weather");
         assert_eq!(both(Now { connecting: true, ..off }, true)[0], [Cancel]);
         // A session: what it shows and shares is folded away.
         let shown = [Untouched, Share, Names, Card, Messages];
         let [hosts, more] = both(host(), true);
         assert_eq!(hosts, [Invite, Say, Race, Shoot, Leave, More]);
-        assert_eq!(more, [&hosts[..], &shown].concat());
+        assert_eq!(more, [&hosts[..], &[Untouched, Share, Stars, Streets, World, Names, Card, Messages]].concat());
+        let in_a_story = Now { mode: Some(crate::online::Mode::Story(2)), ..host() };
+        assert!(!both(in_a_story, false)[1].contains(&World));
         let [guests, more] = both(guest(), false);
         assert_eq!(guests, [Invite, Say, Leave, More]);
         assert_eq!(more, [&guests[..], &shown].concat(), "a guest says there whether they are shot at");
@@ -1551,7 +1679,7 @@ pub(super) mod tests {
         s.menu.look.online.since = None;
         act_on(&mut s, UP);
         assert_eq!(picked(&s), Row::More);
-        for (keys, rows) in [(CONFIRM, 8), (CONFIRM, 5), (RIGHT, 8), (RIGHT, 8), (LEFT, 5), (CONFIRM, 8)] {
+        for (keys, rows) in [(CONFIRM, 11), (CONFIRM, 5), (RIGHT, 11), (RIGHT, 11), (LEFT, 5), (CONFIRM, 11)] {
             act_on(&mut s, keys);
             assert_eq!((picked(&s), shown_rows(&s).len()), (Row::More, rows));
         }
@@ -1633,10 +1761,13 @@ pub(super) mod tests {
     /// F puts back what is folded away too, and leaves the name and who is out of the shooting.
     #[test]
     fn a_reset_of_the_tab_takes_what_is_not_shown_with_it() {
-        let all = parse("name = Dave\nport = 9000\nupnp = 1\nplayers = 3\nshare = 0\nnames = 0\nmessages = 0");
+        let all = parse(
+            "name = Dave\nport = 9000\nupnp = 1\nplayers = 3\nshare = 0\nstars = 1\ntraffic = 0\nworld = 0\nnames = 0\nmessages = 0",
+        );
         let back = all.back_to_default();
         assert_eq!((back.name.as_str(), back.port, back.players), ("Dave", 9000, PLAYERS_MOST));
         assert!(!back.open_port && back.share && back.screen == online_hud::Screen::default());
+        assert!(!back.stars && back.streets && back.world);
         assert_eq!((Row::Untouched.default_on(), Row::Share.default_on()), (None, Some(true)));
         assert!(Row::Untouched.is_switch() && Row::Share.is_switch() && !Row::Story.is_switch());
     }
@@ -1723,6 +1854,9 @@ pub(super) mod tests {
             Row::HostDirect,
             Row::OpenPort,
             Row::Share,
+            Row::Stars,
+            Row::Streets,
+            Row::World,
             Row::Cancel,
             Row::Story,
             Row::Invite,
@@ -1738,7 +1872,9 @@ pub(super) mod tests {
         ];
         for row in all {
             has(&format!("online.{}.about", key(row)));
-            if !matches!(row, Row::RaceTold | Row::ShootTold) {
+            if matches!(row, Row::Stars | Row::Streets | Row::World) {
+                has(&format!("online.active.{}", key(row)));
+            } else if !matches!(row, Row::RaceTold | Row::ShootTold) {
                 has(&format!("online.{}.label", key(row)));
             }
         }

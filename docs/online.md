@@ -30,6 +30,12 @@ codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touch
   - **Share everything**, on: cars and things from the F4 menu, teleporting, wanted stars, radio, games and effects
     pass from one player to another ([what exactly](#share-everything)). Turn it off to play with strangers
     (`share = 0` in `online.ini`, beside `settings.ini`).
+  - **Shared wanted stars**, off: when one of you is wanted, all of you are (`stars = 1`). The F4 menu's *Together* page
+    has it too, for the session on.
+  - **Shared traffic and people**, on: your passers-by and traffic are in your friends' streets, as long as *Share
+    everything* is on too. Off, each has their own (`traffic = 0`).
+  - **Shared time and weather**, on: yours, for everybody. Off, your friends' own come back at once (`world = 0`). Not in a
+    story, which has the host's.
   - **Host directly**: friends join your PC itself, with the same kind of invite (`192.168.1.20:7788#4HTQ-XB7P`). On the
     same network the one shown is enough; over the internet put your public address in the place of that one, before the
     `#`, and open UDP port 7788 on your router (`port = ...` in `online.ini` for another). Windows asks whether the game
@@ -37,7 +43,8 @@ codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touch
     first, and only answers come in.
   - **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with a
     code asks your router to open a UDP port for the session.
-- In a session: **Do not get hit**, **Share everything**, and what is shown in game.
+- In a session: **Do not get hit**, **Share everything**, for the host the stars, the traffic and the time and weather as
+  above, which take effect at once, and what is shown in game.
 
 F puts the whole tab back to its defaults, folded rows included; your name stays, and so does *Do not get hit*.
 

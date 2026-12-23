@@ -2303,6 +2303,18 @@ pub fn leonida_share_traffic(on: bool) {
     LEONIDA_SHARE_TRAFFIC.store(on, Ordering::Relaxed);
 }
 
+/// Leonida: the host's word on their passers-by and traffic, everybody's or their own. It says nothing of a guest's, whose
+/// host sends them or does not.
+static LEONIDA_HOST_STREETS: AtomicBool = AtomicBool::new(true);
+
+pub fn leonida_host_shares_streets(on: bool) {
+    LEONIDA_HOST_STREETS.store(on, Ordering::Relaxed);
+}
+
+pub fn leonida_host_streets() -> bool {
+    LEONIDA_HOST_STREETS.load(Ordering::Relaxed)
+}
+
 /// Leonida: when a guest last heard of a passer-by or a car of the host's that is no mission's, by [`coop_now_ms`];
 /// 0: never.
 static LEONIDA_HOST_TRAFFIC_MS: AtomicU64 = AtomicU64::new(0);
@@ -3050,12 +3062,15 @@ pub fn set_proximity_traffic_sync(on: bool) {
 #[inline]
 pub fn proximity_traffic_sync_enabled() -> bool {
     // Leonida: in a story too, whose missions still bring their own (`story_mission_active` where this is asked).
-    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) {
+    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed)
+        || (current_mode() == COOP_MODE_HOST && !leonida_host_streets())
+    {
         return false;
     }
-    let (locked, host_sync, host_empty) = coop_world_policy_status();
+    // (Leonida: a host's streets are apart from their time and weather, and one who keeps them sends none.)
+    let (locked, _, host_empty) = coop_world_policy_status();
     if locked {
-        return host_sync && !host_empty;
+        return !host_empty;
     }
     COOP_PROXIMITY_TRAFFIC_SYNC.load(Ordering::Relaxed)
         && !COOP_EMPTY_WORLD.load(Ordering::Relaxed)
