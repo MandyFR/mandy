@@ -39736,7 +39736,13 @@ fn drive_coop_peer_ped_locomotion(
             let rad = target_heading.to_radians();
             [-rad.sin(), rad.cos()]
         };
-        let lead_dist = if aim_while_moving {
+        // Leonida: how it keeps up (`leonida_walk.rs`).
+        let closer = !aim_while_moving && walks_closer();
+        let low = crouched || prone;
+        let behind_m = (target_pos[0] - cur_pos[0]) * vel_dir[0] + (target_pos[1] - cur_pos[1]) * vel_dir[1];
+        let lead_dist = if closer {
+            sent_ahead_m(horiz_speed, low)
+        } else if aim_while_moving {
             (horiz_speed * 0.35).clamp(0.5, 1.2)
         } else if sprinting {
             (horiz_speed * 0.85).clamp(2.2, 5.0)
@@ -39748,7 +39754,11 @@ fn drive_coop_peer_ped_locomotion(
             target_pos[1] + vel_dir[1] * lead_dist,
             target_pos[2],
         ];
-        let eff_blend = compute_coop_foot_catchup_blend(desired_blend, dist, aim_while_moving);
+        let eff_blend = if closer {
+            pace_to_keep_up(desired_blend, behind_m, low)
+        } else {
+            compute_coop_foot_catchup_blend(desired_blend, dist, aim_while_moving)
+        };
         let eff_tier = if aim_while_moving {
             blend_tier | if (action_flags & crate::coop::ACT_FIRE) != 0 { 0xC0 } else { 0x80 }
         } else {
@@ -39768,7 +39778,18 @@ fn drive_coop_peer_ped_locomotion(
                 let near_goal = ped_to_goal_d2 < 1.4 * 1.4 && elapsed_ms >= 180;
                 let periodic_refresh = elapsed_ms >= if aim_while_moving { 160 } else { 450 };
                 let cross_track = horiz_dist > 1.05 && elapsed_ms >= 180;
-                if !entry.was_moving || gait_changed || sharp_turn || near_goal || periodic_refresh || cross_track {
+                let again = if closer {
+                    is_sent_again(SentOn {
+                        since_ms: elapsed_ms,
+                        turned: dir_dot,
+                        left_m: ped_to_goal_d2.sqrt(),
+                        behind_m,
+                        gait: entry.last_blend_tier != eff_tier,
+                    })
+                } else {
+                    gait_changed || sharp_turn || near_goal || periodic_refresh || cross_track
+                };
+                if !entry.was_moving || again {
                     tier_changed = entry.last_blend_tier != eff_tier;
                     entry.goal_pos = lead_pos;
                     entry.last_dispatch = now_inst;
@@ -39853,7 +39874,8 @@ fn drive_coop_peer_ped_locomotion(
         }
         // Only update desired move blend when `fn_task_go_straight_to_coord_real` didn't already set it
         // on this tick (eliminates redundant move-blend stomps & sprint A-pose hiccups!).
-        if ((should_issue && !used_real_go) || (!should_issue && tier_changed))
+        // Leonida: at every update but that one, the pace is what it takes to keep up.
+        if ((should_issue && !used_real_go) || (!should_issue && (tier_changed || closer)))
             && rvas.fn_set_ped_desired_move_blend != 0
         {
             let set_blend: extern "system" fn(u64, f32) =
@@ -57577,6 +57599,7 @@ include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
+include!("../leonida_walk.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 #[cfg(test)]

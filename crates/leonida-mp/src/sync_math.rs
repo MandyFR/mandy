@@ -785,7 +785,7 @@ impl<const N: usize> SnapshotJitterBuffer<N> {
     /// so high-speed vehicles/motorcycles stay in smooth velocity-blend mode without thrashing into snaps.
     pub fn compute_spring_correction_ex(
         current_pos: [f32; 3],
-        current_vel: [f32; 3],
+        _current_vel: [f32; 3],
         target: &EvaluatedPose,
         dt_s: f32,
         max_snap_m: f32,
@@ -829,18 +829,10 @@ impl<const N: usize> SnapshotJitterBuffer<N> {
                 }
                 return CorrectionMode::VelocityBlend(pull);
             }
-            // Tighter critically-damped spring-damper velocity convergence (omega = 5.2 rad/s, zeta = 1.0)
-            // keeps remote vehicles closer without waiting for a hard snap.
-            let omega = 5.2f32;
-            let vel_err = vec3_sub(target.vel, current_vel);
-            let spring_acc =
-                vec3_add(vec3_scale(delta, omega * omega), vec3_scale(vel_err, 2.0 * omega));
-            let mut blended = vec3_add(current_vel, vec3_scale(spring_acc, dt));
-            // Anchor cleanly to target velocity + stronger proportional pull (4.0 s^-1) so cruise stays tight.
-            blended = vec3_add(
-                vec3_scale(blended, 0.42),
-                vec3_scale(vec3_add(target.vel, vec3_scale(delta, 4.0)), 0.58),
-            );
+            // Leonida: theirs, and a quarter of what is missing by the next update (at 60 a second an eighth). The place
+            // followed is smooth already (`course.rs`): a softer spring here only added its own 0.4 s to every bend, and
+            // the speed the vehicle has says what this PC's road did to it, not where it is to go.
+            let mut blended = vec3_add(target.vel, vec3_scale(delta, (0.25 / dt).min(8.0)));
             let max_speed = target_spd + 10.0;
             let spd = vec3_len(blended);
             if spd > max_speed && spd > 1e-4 {
