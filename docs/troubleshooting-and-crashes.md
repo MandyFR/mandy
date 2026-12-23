@@ -80,8 +80,8 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 ### G. Sound that crackles only in the game
 Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
 of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
-playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start which device Windows gave the
-game and in what format (`audio: the playback device's own format`).
+playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start what kind of device Windows gave
+the game, on which bus and in what format (`audio: the playback device's own format`).
 
 ---
 

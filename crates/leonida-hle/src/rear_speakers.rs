@@ -199,10 +199,8 @@ unsafe fn has_rear_speakers(device: &IMMDevice, said: bool) -> bool {
             let (mut period, mut least) = (0, 0);
             let _ = client.GetDevicePeriod(Some(&mut period), Some(&mut least));
             let (rate, bits) = ((*format).nSamplesPerSec, (*format).wBitsPerSample);
-            let (name, kind) = crate::spatial_fallback::name_and_kind(device);
             tracing::info!(
-                device = name.as_deref().unwrap_or("not said"),
-                kind,
+                device = crate::spatial_fallback::said(device),
                 rate,
                 channels,
                 bits,
