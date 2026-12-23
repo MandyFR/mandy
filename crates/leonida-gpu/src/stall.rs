@@ -319,6 +319,45 @@ mod tests {
         assert_eq!(card_wait_in(&slots, 90_100), None);
     }
 
+    /// In a process of its own, a device of the card taken away: the stall thread's look and a thread whose copy is
+    /// refused find it at the same moment, one of them reports it, once, with the reason the system gives.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device, and removes its own; run only when no game is running"]
+    fn a_lost_device_is_reported_once_from_a_stall() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
+        use windows::core::Interface;
+        const CHILD: &str = "LEONIDA_TEST_LOST_DEVICE";
+        if std::env::var_os(CHILD).is_some() {
+            crate::host::on_failure(|what| {
+                eprintln!("reported: {what}");
+                std::process::exit(41)
+            });
+            crate::ending::prepare(|what| eprintln!("noted: {what}"));
+            lost(20, 7);
+            let host = crate::host::host().expect("a D3D12 device");
+            lost(21, 7);
+            eprintln!("still there");
+            // SAFETY: this process's own device, which nothing else uses.
+            unsafe { host.device.cast::<ID3D12Device5>().expect("a device that can be removed").RemoveDevice() };
+            let copy = std::thread::spawn(|| crate::host::fail(format_args!("a copy could not be sent")));
+            lost(22, 7);
+            let _ = copy.join();
+            unreachable!("the run goes on without its device");
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stall::tests::a_lost_device_is_reported_once_from_a_stall", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        println!("{said}");
+        assert_eq!(out.status.code(), Some(41), "{said}");
+        for (what, times) in [("still there", 1), ("noted: ", 1), ("reported: ", 1), ("; device removed: ", 1)] {
+            assert_eq!(said.matches(what).count(), times, "{what}: {said}");
+        }
+        assert!(said.find("still there") < said.find("noted: ") && said.find("noted: ") < said.find("reported: "), "{said}");
+    }
+
     #[test]
     fn the_device_is_asked_each_second_between_the_first_report_and_the_titles_own_end() {
         // The watching thread's looks, ten a second, with the first report at 20 s and the title's end at 30.
