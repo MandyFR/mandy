@@ -84,9 +84,12 @@ Chosen before hosting, in *Create a session*:
 - **Shoot each other**: off at every start of the game. The host can change it during the session, the guests see it in
   the tab while it is on and are told when it changes.
 
-**When the host never answers.** A relay says that there is a room, not that its host is still there. A guest who has not
-heard the host after 20 s is told that a game that loads may take a minute, and after 90 s the session ends with a word on
-what to ask the host. Only the time of the guest's own updates counts: a game that loads itself gives nobody up.
+**When the host does not answer.** A relay says that there is a room, not that its host is still there, and a direct
+session has nobody to say it. A guest who has not heard the host for 20 s is told that a game that loads may take a minute,
+and after 90 s the session ends with a word on what to ask the host; a host who was there and stops without a goodbye is
+waited for as long, from when they are taken from the players (20 s after their last word). Only the time of the guest's
+own updates counts: a game that loads itself gives nobody up. The name over a player goes sooner: it fades two seconds
+after their last word and is gone a second and a half later.
 
 **When the relay stops answering.** A session with a code lives on its relay. After 15 s without a word from it (of the
 game's running: a loading does not count) the game says so, over the picture and in the tab, the code is shown as not
