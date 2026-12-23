@@ -409,12 +409,19 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     Ok(())
 }
 
+/// The UI memory pool made `pool` bytes on the console in use: where, the bytes
+/// there and the new ones.
+pub(crate) fn ui_pool_patch(series_s: bool, pool: u32) -> leonida_ultrawide::Patch {
+    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
+    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+    let (rva, opcode, stock) = if series_s { (UI_POOL_S, 0xB8, 0x0520_0000) } else { (UI_POOL_X, 0xB9, 0x0400_0000) };
+    (rva, mov_immediate(opcode, stock).to_vec(), mov_immediate(opcode, pool).to_vec())
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
         return;
     }
@@ -423,11 +430,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
-    let (rva, expected, replacement) = if series_s {
-        (UI_POOL_S, mov_immediate(0xB8, 0x0520_0000), mov_immediate(0xB8, pool))
-    } else {
-        (UI_POOL_X, mov_immediate(0xB9, 0x0400_0000), mov_immediate(0xB9, pool))
-    };
+    let (rva, expected, replacement) = ui_pool_patch(series_s, pool);
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { leonida_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {

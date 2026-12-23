@@ -18,6 +18,7 @@ leonida-game.workspace = true
 leonida-gpu.workspace = true
 leonida-lua.workspace = true
 leonida-menu.workspace = true
+leonida-ultrawide.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true

@@ -42,6 +42,7 @@ Shaders are translated when the title creates a pipeline, from the bytes it pass
 | `leonida-game` | the title-specific formats, build identities and hooks (per-build offsets or byte-pattern signatures) |
 | `leonida-menu` | the F3 panel and the F4 trainer menu |
 | `leonida-lua` | Lua mods ([lua-modding.md](lua-modding.md)) |
+| `leonida-ultrawide` | what is changed in the title for a screen wider than 16:9 |
 | `leonida-tracy` | instrumentation for the Tracy profiler (feature `tracy`) |
 | `apps/leonida` | `leonida.exe`, the command-line front end: `run`, `first-start`, `warm`, `translate`, `census`, `config`, `recommend`, `zip-logs`, `nv-profile` and the others ([environment-variables.md](environment-variables.md)) |
 
