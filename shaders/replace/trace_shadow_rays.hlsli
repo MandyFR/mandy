@@ -26,6 +26,16 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+// The atlas entry of a tile, from the lane that made it (`leader`), for the lanes of its wave: they took it from group
+// shared memory with nothing to say that it was written. No entry (under 256: the tile has one value) where that lane
+// has left the program.
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
+
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];
