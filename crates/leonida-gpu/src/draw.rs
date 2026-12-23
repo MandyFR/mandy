@@ -1874,6 +1874,7 @@ fn table_constants(
         unsafe { constend::zero_tail(to, size, None) };
     }
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+    rawviews::constants_filled();
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
     let buffer = buffer.to_owned();
@@ -5138,6 +5139,7 @@ impl State {
             unsafe { constend::zero_tail(to, len, None) };
         }
         list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillTable);
+        rawviews::constants_filled();
         self.constants_promoted.note_at(key, address, len, &(), gpu);
         Some(gpu)
     }

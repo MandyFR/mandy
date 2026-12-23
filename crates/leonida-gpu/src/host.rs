@@ -8010,7 +8010,7 @@ pub(crate) fn fill_late() -> bool {
 /// card, waits before a list for its fills' flights and their time
 /// (microseconds), fills that met a flight's writes when their submission
 /// began; the bytes the card copied, and the preludes that did.
-static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Since the last frame-rate line: tables' constant views in the fed
 /// graphics heap read where they are, in the heap view
