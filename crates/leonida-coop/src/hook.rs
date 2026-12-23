@@ -36788,6 +36788,7 @@ fn take_own_streets_away(
             }
         }
     }
+    hide_own_trains(base, rvas, local_pos, local_veh); // Leonida.
     let mut to_cull: Vec<u64> = Vec::with_capacity(8);
     let radius = crate::coop::WORLD_SYNC_RADIUS_M;
     // Leonida: the engine never took away a car of the guest's own within 26 m of them, and the host's stood beside it
@@ -57673,6 +57674,7 @@ include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 include!("../leonida_census.rs");
+include!("../leonida_rails.rs");
 include!("../leonida_handles.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");

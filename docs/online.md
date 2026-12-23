@@ -204,8 +204,9 @@ The host's cars and passers-by have the host's time as well (`crates/leonida-mp/
 the same way. One the title takes away as soon as it is made (no ground loaded there, no room) is asked for again after half
 a second, a second, two, up to half a minute, and not sixteen times a second (`crates/leonida-coop/leonida_again.rs`).
 **Trains and trams are each game's own**: they go by a timetable, and another game can only make single wagons of them. A
-host does not send its own, and a guest's go on while the streets are the host's. Before the title is asked to take any
-vehicle away, it is looked at whether it is all there and not on its way out already
+host does not send its own, and a guest's go on while the streets are the host's, but are not seen and run into nothing
+meanwhile, except the one the guest is in or stands on (`crates/leonida-coop/leonida_rails.rs`). Before the title is asked
+to take any vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
 
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold

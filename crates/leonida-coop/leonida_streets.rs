@@ -111,6 +111,7 @@ fn out_of_sight(base: u64, rvas: &RvaTable, local_veh: u64) -> Vec<u64> {
 
 /// The streets are the guest's own again, or the session is over: what was out of sight is as it was.
 fn show_own_streets(base: u64, rvas: &RvaTable) {
+    show_own_trains(base, rvas);
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
