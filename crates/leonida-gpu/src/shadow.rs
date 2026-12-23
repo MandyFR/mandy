@@ -9227,6 +9227,18 @@ mod around_takes_tests {
         assert_eq!(w.copy.update(w.at(PAGE), 0x8000), 4096);
         assert_eq!(w.copy.update(w.at(PAGE + 0x8000), 0x8000), 4096);
         assert_eq!(w.copy.update(w.at(0), LEN), 2 * 4096);
+        // Another copy in its place, as one put on the card (`place_move`): it takes all of it once, whatever
+        // the first had, then the pieces written, as the first does.
+        let mut held = vec![TITLE; LEN].into_boxed_slice();
+        // SAFETY: an object whose only method called is its release.
+        let buffer = unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) };
+        let moved = Shadow::new(buffer, held.as_mut_ptr(), 0, w.at(0) as u64, LEN as u64);
+        write(2 * PAGE + 77);
+        assert_eq!(moved.update(w.at(0), LEN), LEN);
+        assert_eq!(moved.update(w.at(0), LEN), 0);
+        write(3 * PAGE + 5 * 4096);
+        assert_eq!(moved.update(w.at(0), LEN), 4096);
+        assert_eq!(w.copy.update(w.at(0), LEN), 2 * 4096);
     }
 
     /// Copies of the same memory that begin and end anywhere, refreshed over ranges and at times drawn
@@ -9242,14 +9254,14 @@ mod around_takes_tests {
         // The byte at `at` of title memory, and `n` bytes of a copy's.
         // SAFETY (here and below): this thread's memory, inside it.
         let bytes = |from: usize, n: usize| unsafe { std::slice::from_raw_parts(from as *const u8, n) };
-        let mut copies = Vec::new();
-        for (from, to) in [(0, ALL), (0x1234, 70 * PAGE + 0x777), (31 * PAGE + 0x8000, ALL - 1)] {
+        let made = |(from, to): (usize, usize)| {
             let mut held = vec![OLD; to - from].into_boxed_slice();
             // SAFETY: an object whose only method called is its release.
             let buffer = unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) };
             let copy = Shadow::new(buffer, held.as_mut_ptr(), 0, (base + from) as u64, (to - from) as u64);
-            copies.push((from, to, held.as_ptr() as usize, copy, held));
-        }
+            (from, to, held.as_ptr() as usize, copy, held)
+        };
+        let mut copies = [(0, ALL), (0x1234, 70 * PAGE + 0x777), (31 * PAGE + 0x8000, ALL - 1)].map(made);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut below = |n: usize| {
             seed ^= seed << 13;
@@ -9259,6 +9271,11 @@ mod around_takes_tests {
         };
         let (mut asked, mut copied, mut since) = (0usize, 0usize, 1);
         for step in 0..12_000u32 {
+            // Now and then a copy is made anew in the place of one, as `place_move` does.
+            if step % 1_500 == 1_499 {
+                let n = below(3);
+                copies[n] = made((copies[n].0, copies[n].1));
+            }
             match below(10) {
                 0..=4 => {
                     // Mostly around a few places, as a title writes.

@@ -345,10 +345,18 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = leonida_tracy::zone!("write watch: one asking");
     ask_once_end();
     ask_ahead(ranges);
+    ask_rest(ranges);
+}
+
+/// Behind [`ask_ahead`], the ranges it left; the asking stands from here on.
+fn ask_rest(ranges: &[(usize, usize)]) {
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
+    // `ask_ahead` asked nothing (fewer than two ranges), or another thread asked
+    // since, with the journal's lock free: what is found below was written behind
+    // that asking, and under the older number a copy that took a page at it would
+    // pass for up to date.
+    if j.ahead.is_empty() || j.asked != j.ahead_asked {
         j.asked += 1;
         j.ahead_asked = j.asked;
     }
@@ -2398,6 +2406,49 @@ mod tests {
         // The rest of the page comes with the next asking.
         let after = writes_into(base, base + LEN, None, &mut list).unwrap();
         assert_eq!((of(0), last(&list, 0)), (Some((page, after, then, 1 << 9)), Some(after)));
+        // SAFETY: the memory made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Another thread asks about a page between the two halves of a submission's one asking, and takes it;
+    /// the title writes it again. The second half finds that write: under a number behind the other's.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_found_by_the_one_asking_is_numbered_behind_every_asking_before() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // The one asking is the process's: in a process of its own.
+        const CHILD: &str = "LEONIDA_TEST_ONE_ASKING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::tests::a_write_found_by_the_one_asking_is_numbered_behind_every_asking_before", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const LEN: usize = (AHEAD_GAP + 8) * PAGE;
+        // SAFETY: new memory, write-watched as the title's is.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        let base = base as usize;
+        assert_ne!(base, 0);
+        // Two ranges asked together, and one that lies alone.
+        let alone = (base + LEN - PAGE, base + LEN);
+        let ranges = [(base, base + PAGE), (base + 2 * PAGE, base + 3 * PAGE), alone];
+        ask_ahead(&ranges);
+        assert!(asked(base, base + PAGE).is_some() && asked(alone.0, alone.1).is_none());
+        let (taken, _) = writes(alone.0, alone.1).expect("write-watched memory");
+        // SAFETY: inside the memory just made, written by this thread only.
+        unsafe { (alone.0 as *mut u8).write_volatile(1) };
+        ask_rest(&ranges);
+        let (now, written) = asked(alone.0, alone.1).expect("asked by the second half");
+        assert_eq!(written, [(alone.0 / PAGE, now)]);
+        assert!(now > taken, "found at {now}, behind the copy's {taken}");
+        ask_once_end();
         // SAFETY: the memory made above.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
