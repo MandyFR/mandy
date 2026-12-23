@@ -9,18 +9,19 @@ the player supplies. The same applies to other titles used for testing, and to a
 In any form (files, string literals, fixtures, snapshots, docs, issues, pull requests):
 
 * assets: models, textures, shaders, audio, video, text, archives;
-* the executable or any part of it: data sections, strings, tables, resources, code beyond the signatures below;
-* anything derived from those: converted assets, what a decompiler or a disassembler prints and shader dumps (DXBC,
-  DXIL, GFX10 code, translations) but for the second exception below, compiled pipelines, extracted tables, saves,
-  screenshots, and logs that quote any of them.
+* the executable or any part of it: data sections, strings, tables, resources, machine code beyond the signatures
+  below;
+* anything derived from those: converted assets, shader dumps (DXBC, DXIL, GFX10 machine code, and translations but
+  for the second exception below), compiled pipelines, extracted tables, saves, screenshots, and logs that quote any
+  of them.
 
 ## Allowed
 
 * our own code that understands formats;
-* taking the title's code apart to understand it, and a function written anew from that, by us or by another project
-  whose licence allows it, that does the work of one of the title's functions, also where it follows the same logic
-  and gives exactly the same result (project owner's decision, 2026-12-23). What the decompiler or the disassembler
-  prints is not pasted, but for the second exception below;
+* taking the title's code apart to understand it, and quoting its disassembled or decompiled code, everywhere: in
+  comments, docs, issues and pull requests (project owner's decision, 2026-12-23);
+* a function written anew from that, by us or by another project whose licence allows it, that does the work of one of
+  the title's functions, also where it follows the same logic and gives exactly the same result (the same decision);
 * build identities: the hash of an executable, CodeView GUID and age;
 * hooking the title's own functions, and the per-build offsets of the functions we hook, under names we choose;
 * byte-pattern signatures that locate functions or data in the executable;
@@ -39,8 +40,8 @@ the format, not our work, and the repository's licence does not cover them.
 
 `shaders/replace/`: the replacement shaders. Some of them began as the layer's translation of one of the title's
 programs, turned into HLSL, and some have little changed but their bindings; their headers and
-[the folder's README](../shaders/replace/README.md) ("From a translation") say so. Their comments may quote the
-disassembled console program they were made from. They stay by the project owner's decision (2026-12-23).
+[the folder's README](../shaders/replace/README.md) ("From a translation") say so. They stay by the
+project owner's decision (2026-12-23).
 
 Nothing else of this kind is accepted.
 
