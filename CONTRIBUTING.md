@@ -5,8 +5,8 @@ to host. They hold for everyone, people and coding agents alike; agents also rea
 
 ## Hard rules
 
-- **No game data, ever.** No archives, executables or parts of them, carved files, shaders in any form (DXBC, DXIL,
-  FSSM, disassembly, SPIR-V, compiled pipelines), textures, models, audio, video, saves, screenshots, or logs and
+- **No game data, ever.** No archives, executables or parts of them, carved files, shaders in any binary form (DXBC,
+  DXIL, FSSM, SPIR-V, compiled pipelines), textures, models, audio, video, saves, screenshots, or logs and
   reports that quote them: not in commits, issues, pull requests, test fixtures or the files a test writes. What is
   allowed and what is not, and the two exceptions: [docs/asset-policy.md](docs/asset-policy.md). Before each commit:
 
