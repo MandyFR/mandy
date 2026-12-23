@@ -20,6 +20,7 @@ use crate::spoken::Spoken;
 use crate::throws::Throws;
 use crate::visit::{Borrowed, TURN, Visit};
 use crate::wears::Wears;
+use crate::ram::Ram;
 use crate::skid::{Skid, Slid};
 use crate::{Config, Scenario};
 
@@ -290,6 +291,7 @@ pub struct Player {
     /// The model of the car driven.
     car: u64,
     skid: Skid,
+    ram: Ram,
     slid: Option<Slid>,
     /// When the engine's life was said last.
     lives_said: Option<f32>,
@@ -369,6 +371,7 @@ impl Player {
             news: Vec::new(),
             car: CAR,
             skid: Skid::default(),
+            ram: Ram::default(),
             slid: None,
             lives_said: None,
             sent: 0,
@@ -601,13 +604,13 @@ impl Player {
             Scenario::Drive | Scenario::Wear if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Drive
             }
-            Scenario::Skid if t >= FOOT_BEFORE_CAR => Doing::Drive,
+            Scenario::Skid | Scenario::Ram if t >= FOOT_BEFORE_CAR => Doing::Drive,
             Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Fly
             }
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
-            Scenario::Skid | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
+            Scenario::Skid | Scenario::Ram | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
             Scenario::Drive | Scenario::Wear | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
@@ -659,7 +662,7 @@ impl Player {
         let host_looks = host.heading;
         let doing = self.doing(t);
         (self.radius, self.height) = match self.scenario {
-            Scenario::Drive | Scenario::Wear => (RADIUS_WITH_CAR, 0.0),
+            Scenario::Drive | Scenario::Wear | Scenario::Ram => (RADIUS_WITH_CAR, 0.0),
             Scenario::Doors if doing == Doing::Drive => (RADIUS_WITH_CAR, 0.0),
             Scenario::Fly => flight(t, self.seconds),
             Scenario::Heights => (RADIUS_WITH_CAR, heights(t).height),
@@ -688,6 +691,15 @@ impl Player {
             self.placed = Some(vec3_add(is.pos, [0.0, 0.0, CAR_ORIGIN_DROP]));
             self.slid = Some(is);
             self.news.extend(self.skid.take_news());
+        } else if self.scenario == Scenario::Ram {
+            // (Beside the host until the cars around are known.)
+            let begun = doing == Doing::Drive;
+            let at = if begun { self.ram.step(&self.streets.seen, host_pos, t - FOOT_BEFORE_CAR, now) } else { None };
+            self.placed = at.map(|at| vec3_add(at, [0.0, 0.0, CAR_ORIGIN_DROP]));
+            if at.is_none() {
+                self.step(host_pos, doing, dt);
+            }
+            self.news.extend(self.ram.take_news());
         } else if self.scenario == Scenario::Falls {
             // Before the host's eyes, and there for the whole round wherever they turn.
             let round = (t / FALLS_SECONDS) as u32;

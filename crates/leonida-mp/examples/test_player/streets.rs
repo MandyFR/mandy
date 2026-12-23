@@ -15,14 +15,23 @@ const TOLD_EVERY: Duration = Duration::from_secs(5);
 /// What a packet is longer by on its way: its seal and the heads of a datagram.
 const AROUND_A_PACKET: usize = 23 + 28;
 
+/// The last a host's game said of one of its cars or people.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen {
+    pub vehicle: bool,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub vel: [f32; 3],
+    pub at: Instant,
+}
+
 /// What a host's game told this player of its streets.
 #[derive(Default)]
 pub struct Streets {
     bytes: usize,
     since: Option<Instant>,
     named: Option<NamedPacket>,
-    /// By number: whether a vehicle, and where.
-    seen: BTreeMap<u32, (bool, [f32; 3])>,
+    pub seen: BTreeMap<u32, Seen>,
 }
 
 fn until(metres: u16) -> String {
@@ -38,7 +47,8 @@ impl Streets {
     pub fn heard(&mut self, packet: &MycpPacket, bytes: usize, me: [f32; 3], now: Instant) -> Option<String> {
         match packet {
             MycpPacket::WorldSync(w) => {
-                self.seen.extend(w.entities.iter().map(|e| (e.net_id, (e.is_veh, e.pos))));
+                let seen = |e: &WorldSyncEntity| Seen { vehicle: e.is_veh, pos: e.pos, heading: e.heading_deg, vel: e.vel, at: now };
+                self.seen.extend(w.entities.iter().map(|e| (e.net_id, seen(e))));
             }
             MycpPacket::Named(n) => {
                 self.seen.retain(|id, _| n.vehicles.contains(id) || n.people.contains(id));
@@ -60,7 +70,7 @@ impl Streets {
         (self.bytes, self.since) = (0, Some(now));
         let away = |p: [f32; 3]| (p[0] - me[0]).hypot(p[1] - me[1]);
         let farthest = |vehicle: bool| {
-            let all = self.seen.values().filter(|s| s.0 == vehicle).map(|s| away(s.1));
+            let all = self.seen.values().filter(|s| s.vehicle == vehicle).map(|s| away(s.pos));
             all.fold(0.0, f32::max)
         };
         let list = match &self.named {

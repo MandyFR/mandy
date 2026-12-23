@@ -33,6 +33,8 @@ mod self_test;
 mod share;
 #[path = "test_player/sim_host.rs"]
 mod sim_host;
+#[path = "test_player/ram.rs"]
+mod ram;
 #[path = "test_player/skid.rs"]
 mod skid;
 #[path = "test_player/spoken.rs"]
@@ -117,6 +119,10 @@ Faux joueur de test pour le multijoueur.
                                  frein à main à 60 puis à 100 km/h, tête-à-queue d'un tour et demi à 80,
                                  freinage à 80 puis demi-tour sur place ; recommencé. Il faut du plat, sans
                                  rien : 90 m à droite de l'hôte, 60 m à gauche. Chaque manoeuvre est dite
+                      belier     3 s à pied, puis percute par l'arrière les voitures des rues de l'hôte, une toutes
+                                 les 10 s : arrêtée puis en marche, à 30 puis 80 km/h, vers 20 m puis 150 m de
+                                 l'hôte (80 s en tout, recommencé). Chaque choc est dit, avec sa distance. Pour la
+                                 mesure du choc : LEONIDA_ONLINE_SHOCKS=1 chez l'hôte
                       helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
                                  260 m, revient et se pose (60 s au moins pour tout voir)
                       course     marche, puis fait la course que l'hôte lance (F1 > En ligne >
@@ -184,6 +190,8 @@ pub enum Scenario {
     /// The same, and its engine wears out.
     Wear,
     Skid,
+    /// Runs into the cars of the host's streets.
+    Ram,
     Fly,
     Race,
     Heights,
@@ -224,6 +232,7 @@ impl Scenario {
             "vehicule" => Self::Drive,
             "usure" => Self::Wear,
             "glisse" => Self::Skid,
+            "belier" => Self::Ram,
             "helico" => Self::Fly,
             "course" => Self::Race,
             "hauteur" => Self::Heights,
