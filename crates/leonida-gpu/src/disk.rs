@@ -2,7 +2,8 @@
 //!
 //! The game goes on without: a translation is used from memory, a compiled pipeline is made again at the next start.
 //! That costs stutters at every start, and nothing said why. Said here once, in the log, and on the screen where the
-//! disk is full, with what to do ([`second`]).
+//! disk is full, with what to do ([`second`]). The preparation before the game asks here whether all it made was kept
+//! ([`refused`]).
 
 use std::io;
 use std::path::{Component, Path};
@@ -14,24 +15,32 @@ use crate::rt_notice::{self, Watch};
 
 /// What was not written in this process.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Refused {
-    pub(crate) files: u64,
+pub struct Refused {
+    pub files: u64,
     /// The disk had no room for one of them.
-    pub(crate) full: bool,
+    pub full: bool,
     /// The drive of the first one (`C:`), and what the system said.
-    pub(crate) drive: String,
-    pub(crate) why: String,
+    pub drive: String,
+    pub why: String,
+}
+
+impl Refused {
+    /// As one error, a full disk's kind kept.
+    pub fn error(&self) -> io::Error {
+        let kind = if self.full { io::ErrorKind::StorageFull } else { io::ErrorKind::Other };
+        io::Error::new(kind, format!("{} files could not be written on drive {}: {}", self.files, self.drive, self.why))
+    }
 }
 
 static REFUSED: Mutex<Option<Refused>> = Mutex::new(None);
 
 /// Whether `error` says that the disk (or the account's share of it) is full.
-pub(crate) fn is_full(error: &io::Error) -> bool {
+pub fn is_full(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
 }
 
 /// The drive of `path` (`C:`); the path itself where it names none (a network folder).
-pub(crate) fn drive_of(path: &Path) -> String {
+pub fn drive_of(path: &Path) -> String {
     match path.components().next() {
         Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_owned(),
         _ => path.display().to_string(),
@@ -73,7 +82,7 @@ fn note(of: &Mutex<Option<Refused>>, path: &Path, error: &io::Error) -> bool {
 }
 
 /// What this process could not keep so far; none where all was.
-pub(crate) fn refused() -> Option<Refused> {
+pub fn refused() -> Option<Refused> {
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 

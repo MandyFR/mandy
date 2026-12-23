@@ -378,6 +378,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let mut unread = None;
     // The files first, with their sizes: the launcher's bar (`MANDY_LAUNCHER=1`) fills by the kilobytes of them
     // gone through, the shaders' count being known only once all are read. Each file's share moves with its
     // shaders, so one large archive fills the bar as it goes.
@@ -401,9 +402,16 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     for (path, file_kb) in &files {
         let before_kb = gone_kb.load(Ordering::Relaxed);
         {
-            let Ok(data) = std::fs::read(path) else {
-                gone_kb.store(before_kb + file_kb, Ordering::Relaxed);
-                continue;
+            let data = match std::fs::read(path) {
+                Ok(data) => data,
+                Err(e) => {
+                    // (One found in a folder may be another program's; one asked for by its name is the shaders.)
+                    if paths.contains(path) {
+                        unread = Some(anyhow::Error::from(e).context(format!("{} could not be read", path.display())));
+                    }
+                    gone_kb.store(before_kb + file_kb, Ordering::Relaxed);
+                    continue;
+                }
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
@@ -444,12 +452,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         say!("{}", crate::warm::progress_line("shaders", all_kb, all_kb, 0.0, 0.0));
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    say!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
-    );
+    let (done, untranslated) = (done.into_inner(), failed.values().map(|f| f.0).sum::<usize>());
+    say!("{done} shaders in the cache, {untranslated} do not translate, {:.0} s", started.elapsed().as_secs_f64());
     // Each reason a shader does not translate: in a console as before; from the launcher only in the log, so the
     // Output panel keeps the one line above instead of a screen of the translator's own words.
     for (why, (n, hash)) in failed {
@@ -459,6 +463,30 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             say!("  {n:>5}  {why}  (e.g. {hash})");
         }
     }
+    all_kept(done, untranslated, unread, leonida_gpu::disk::refused())
+}
+
+/// Whether [`precompile`] did all it was asked for: `done` shaders translated and `untranslated` not, a file asked for
+/// that could not be read (`unread`), and what the caches could not write (`refused`). An error is not a list made: the
+/// first start goes over it again, and what an earlier version made stays until then.
+fn all_kept(
+    done: usize,
+    untranslated: usize,
+    unread: Option<anyhow::Error>,
+    refused: Option<leonida_gpu::disk::Refused>,
+) -> Result<()> {
+    if let Some(why) = unread {
+        return Err(why);
+    }
+    let all = done + untranslated;
+    anyhow::ensure!(all > 0, "no shader was found in the game's files");
+    // (One in a hundred held by an antivirus is translated again when it is asked for.)
+    if let Some(refused) = refused.filter(|refused| refused.full || refused.files as usize * 100 > all) {
+        return Err(refused.error().into());
+    }
+    // Some 200 of the game's 26,000 have no translation, the same ones at every try. One in twenty: the fault is not
+    // the shaders', something the translation needs is missing here.
+    anyhow::ensure!(untranslated * 20 <= all, "{untranslated} of {all} shaders do not translate");
     Ok(())
 }
 
@@ -1023,5 +1051,30 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leonida_gpu::disk::{Refused, is_full};
+
+    fn refused(files: u64, full: bool) -> Option<Refused> {
+        Some(Refused { files, full, drive: "C:".into(), why: "no".into() })
+    }
+
+    /// The preparation went on to say its list made whatever had failed: with the disk full, or the archive not read,
+    /// no later start made what was missing, and what the version before had made was removed.
+    #[test]
+    fn a_preparation_that_lost_something_is_not_whole() {
+        assert!(all_kept(25_694, 195, None, None).is_ok(), "the game's own that have no translation");
+        let full = all_kept(25_694, 195, None, refused(1, true)).unwrap_err();
+        assert!(full.downcast_ref::<std::io::Error>().is_some_and(is_full), "{full:#}");
+        assert!(all_kept(25_694, 195, None, refused(12, false)).is_ok(), "a few held by another program");
+        let denied = all_kept(25_694, 195, None, refused(25_694, false)).unwrap_err();
+        assert!(!denied.downcast_ref::<std::io::Error>().is_some_and(is_full), "{denied:#}");
+        assert!(all_kept(0, 25_889, None, None).is_err(), "nothing translates on this PC");
+        assert!(all_kept(0, 0, None, None).is_err(), "nothing was there to translate");
+        assert!(all_kept(25_694, 195, Some(anyhow::anyhow!("held")), None).is_err());
     }
 }
