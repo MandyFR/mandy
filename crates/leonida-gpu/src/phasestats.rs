@@ -29,7 +29,7 @@ pub fn on() -> bool {
 }
 
 /// Nanoseconds since the counters' first clock read.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
@@ -258,6 +258,7 @@ pub fn job_start(id: u32) -> Option<Job> {
     }
     let outermost = DEPTH.replace(DEPTH.get() + 1) == 0;
     if outermost {
+        crate::betweenruns::job(true);
         let alone = step_shared(&ALL_BUSY, at, true);
         if alone != 0 {
             ALL_ALONE.fetch_add(alone, Ordering::Relaxed);
@@ -289,6 +290,7 @@ pub fn job_end(job: Option<Job>) {
     }
     DEPTH.set(DEPTH.get().saturating_sub(1));
     if job.outermost {
+        crate::betweenruns::job(false);
         OWN.set(OWN.get() + took);
         ALL_JOBS.fetch_add(took, Ordering::Relaxed);
         let alone = step_shared(&ALL_BUSY, end, false);
@@ -387,7 +389,9 @@ pub fn run_start() -> Option<Run> {
         return None;
     }
     FRAME_END.run_started();
-    Some(Run { at: now(), own: OWN.get() })
+    let at = now();
+    crate::betweenruns::run_started(at);
+    Some(Run { at, own: OWN.get() })
 }
 
 /// The render thread's wait in a run: its time less that of its own jobs.
@@ -399,7 +403,9 @@ pub(crate) const fn run_wait(took: u64, own: u64) -> u64 {
 /// into the line's.
 pub fn run_end(run: Option<Run>) {
     let Some(run) = run else { return };
-    let took = now().saturating_sub(run.at);
+    let ended = now();
+    crate::betweenruns::run_ended(ended);
+    let took = ended.saturating_sub(run.at);
     let wait = run_wait(took, OWN.get().wrapping_sub(run.own));
     RUN[0].fetch_add(took, Ordering::Relaxed);
     RUN[1].fetch_add(wait, Ordering::Relaxed);
@@ -601,6 +607,7 @@ pub(crate) fn report() {
         return;
     }
     tracing::info!("{}", text(&totals, &passes, &phases));
+    crate::betweenruns::report(frames);
     crate::phasework::report(frames);
     crate::deferrec::report(frames);
     crate::draw::constonce::report(frames);

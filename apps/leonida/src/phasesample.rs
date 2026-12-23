@@ -7,9 +7,16 @@
 //! The figures are shares of the asks, so of the phase's time, waits
 //! included: a thread that waits is in the system's function it waits in. For
 //! measuring only: each ask stops the thread for some microseconds.
+//!
+//! Beside the phases' numbers the frame's own threads can be named
+//! ([`leonida_gpu::betweenruns::Who`]): `between`, the render thread outside its
+//! phases; `waiting`, the render thread in them and in none of its own;
+//! `update`, the update thread while the render thread is outside its phases;
+//! `submit`, the thread in the title's queue calls and present.
 
 use std::collections::{HashMap, HashSet};
 
+use leonida_gpu::betweenruns::{self, Who};
 use leonida_gpu::phasework;
 use leonida_loader::sample::{Sampler, function_at, name_at};
 
@@ -18,17 +25,50 @@ const SAY: std::time::Duration = std::time::Duration::from_secs(20);
 /// Functions given of each kind.
 const MOST: usize = 28;
 
+/// Whose stack is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum What {
+    /// The thread that records a phase.
+    Phase(usize),
+    Frame(Who),
+}
+
+/// The names of the frame's own threads, as asked for and as said.
+const FRAME: [(&str, Who); 4] =
+    [("between", Who::Between), ("waiting", Who::Waiting), ("update", Who::Update), ("submit", Who::Submit)];
+
+impl What {
+    fn of(text: &str) -> Option<What> {
+        let frame = FRAME.iter().find(|f| f.0.eq_ignore_ascii_case(text)).map(|f| What::Frame(f.1));
+        frame.or_else(|| text.parse().ok().map(What::Phase))
+    }
+
+    /// The thread, while it is there. (Asked with the thread stopped: takes no
+    /// lock and allocates nothing.)
+    fn thread(self) -> Option<u32> {
+        match self {
+            What::Phase(id) => phasework::recorder(id),
+            What::Frame(who) => betweenruns::at(who),
+        }
+    }
+}
+
+impl std::fmt::Display for What {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            What::Phase(id) => id.fmt(f),
+            What::Frame(who) => f.write_str(FRAME.iter().find(|n| n.1 == *who).map_or("?", |n| n.0)),
+        }
+    }
+}
+
 /// `LEONIDA_PHASE_SAMPLE` (`text`): off, the two longest phases (none
-/// named), or those named.
-fn asked(text: Option<&str>) -> Option<Vec<usize>> {
+/// named), or what is named.
+fn asked(text: Option<&str>) -> Option<Vec<What>> {
     match text?.trim() {
         "" | "0" => None,
         "1" => Some(Vec::new()),
-        list => Some(
-            list.split(',')
-                .filter_map(|n| n.trim().parse().ok())
-                .collect(),
-        ),
+        list => Some(list.split(',').filter_map(|n| What::of(n.trim())).collect()),
     }
 }
 
@@ -138,23 +178,23 @@ pub fn start(base: usize) {
     }
 }
 
-fn run(phases: &[usize], base: usize) {
+fn run(phases: &[What], base: usize) {
     let here = name_at(run as *const () as usize);
     let (ours, title) = (module(&here), module(&name_at(function_at(base + 0x1000))));
     let mut names: HashMap<usize, String> = HashMap::new();
     let mut samplers: HashMap<u32, Option<Sampler>> = HashMap::new();
-    let mut seen: HashMap<usize, Seen> = HashMap::new();
+    let mut seen: HashMap<What, Seen> = HashMap::new();
     let mut said = std::time::Instant::now();
     loop {
         std::thread::sleep(EVERY);
         let longest = phasework::longest();
-        let now: Vec<usize> = if phases.is_empty() {
-            longest.iter().flatten().copied().collect()
+        let now: Vec<What> = if phases.is_empty() {
+            longest.iter().flatten().copied().map(What::Phase).collect()
         } else {
             phases.to_vec()
         };
         for id in now {
-            let Some(thread) = phasework::recorder(id) else {
+            let Some(thread) = id.thread() else {
                 continue;
             };
             let Some(sampler) = samplers
@@ -164,7 +204,7 @@ fn run(phases: &[usize], base: usize) {
                 continue;
             };
             let at: Vec<usize> =
-                sampler.frames(|| phasework::recorder(id) == Some(thread)).iter().map(|&f| f as usize).collect();
+                sampler.frames(|| id.thread() == Some(thread)).iter().map(|&f| f as usize).collect();
             let stack: Vec<usize> = at.iter().map(|&f| function_at(f)).collect();
             for &f in &stack {
                 names.entry(f).or_insert_with(|| name_at(f));
@@ -241,7 +281,12 @@ mod tests {
         assert_eq!(asked(None), None);
         assert_eq!(asked(Some("0")), None);
         assert_eq!(asked(Some("1")), Some(vec![]));
-        assert_eq!(asked(Some("1, 78")), Some(vec![1, 78]));
+        assert_eq!(asked(Some("1, 78")), Some(vec![What::Phase(1), What::Phase(78)]));
+        // Phases and the frame's own threads together; what is neither is left out.
+        let named = asked(Some("62,between, Submit,nobody")).unwrap();
+        assert_eq!(named, [What::Phase(62), What::Frame(Who::Between), What::Frame(Who::Submit)]);
+        assert_eq!(named.iter().map(What::to_string).collect::<Vec<_>>(), ["62", "between", "submit"]);
+        assert!(FRAME.iter().all(|&(name, who)| What::of(name) == Some(What::Frame(who))));
     }
 
     /// Starts below 100 are ours, up to 200 the title's, others the system's.

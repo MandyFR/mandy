@@ -237,7 +237,7 @@ extern "system" fn flipping() -> u64 {
         // SAFETY: the table's globals of this image; the flip runs on the
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
-        unsafe { flip_ranges(t, *image) };
+        leonida_gpu::betweenruns::at_flip(|| unsafe { flip_ranges(t, *image) });
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
@@ -259,9 +259,10 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
 
 /// # Safety
 /// `t` is the table of the image at `image`, whose frame heaps and pool are
-/// laid out.
-unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
+/// laid out. The answer: the bytes of the frame heaps told of here.
+unsafe fn flip_ranges(t: &HeapEvents, image: usize) -> u64 {
     let f = &t.frame_heaps;
+    let mut told = 0;
     for (i, &heap) in f.written_back.iter().enumerate() {
         // SAFETY: by the contract, eight bytes per heap each; the state's
         // low dword is the bottom cursor.
@@ -275,6 +276,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         let end = base + (state as u32) as usize;
         if base != 0 && end > start {
             heapfeed::written(start, end - start, Event::Flip);
+            told += (end - start) as u64;
         }
     }
     let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
@@ -320,6 +322,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
     heapfeed::transient_pool((pool, pool + bytes));
     heapfeed::flipped();
+    told
 }
 
 /// The line of what the detours saw ([`SEEN`]).

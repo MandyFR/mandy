@@ -3779,7 +3779,7 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    let said = || format!(
         "the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
@@ -3812,6 +3812,12 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_NS]) / 1e3,
         n(c[FAULTED]),
     );
+    // (Which announcement carries the bytes, beside `crate::betweenruns`' line.)
+    if crate::phasestats::on() {
+        tracing::info!("{}", said());
+    } else {
+        tracing::debug!("{}", said());
+    }
     lie_line(frames);
 }
 
