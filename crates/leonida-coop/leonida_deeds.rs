@@ -173,6 +173,10 @@ fn keep_street_thing(base: u64, rvas: &RvaTable, entity: u64, burns: bool, playe
 
 /// The engine of one of the host's cars here: what this player did to it is announced, and the rest undone.
 fn street_car_harm(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, player: [f32; 3], tick: u64, now_ms: u64) {
+    // (What is left of a wreck burns out by itself.)
+    if slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0 {
+        return;
+    }
     let burns = slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE != 0;
     keep_street_thing(base, rvas, slot.ent_ptr, burns, player);
     let Some(is) = read_veh_engine_hp_direct(base, rvas, slot.ent_ptr) else { return };
@@ -212,6 +216,19 @@ fn street_car_harm(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, pla
         let _ = stop_entity_fire_safe(base, rvas, slot.ent_ptr);
         note_undone();
     }
+}
+
+/// One that stood here for less than this, in updates, when the host says it is a wreck may have been one for long.
+const STOOD_HERE: u64 = 30;
+
+/// The host says for the first time that one of its cars is a wreck: the one here blows up too, once, for the host's own
+/// explosion does it nothing. Neither `ped` nor `vehicle`, this player's, are hurt by it: they were by that one.
+fn the_hosts_car_blew_up(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, tick: u64, (ped, vehicle): (u64, u64)) {
+    if !harm_has_a_doer() || tick.saturating_sub(slot.spawned_at_tick) < STOOD_HERE {
+        return;
+    }
+    shield_from_blast(base, rvas, ped, vehicle);
+    blow_up(base, rvas, slot.ent_ptr);
 }
 
 fn set_engine_health(base: u64, rvas: &RvaTable, veh: u64, to: f32) {
@@ -305,7 +322,9 @@ fn harm_of_their_round(
 /// Where this player's vehicle is, the one they are in or were in last, and how far it reaches.
 fn own_vehicle_reach(base: u64, rvas: &RvaTable, local_veh: u64) -> Option<([f32; 3], f32)> {
     let last = || COOP_LAST_LOCAL_VEH.lock().unwrap_or_else(|e| e.into_inner()).0;
-    let veh = if local_veh > 0x10000 { local_veh } else { last() };
+    // (The one whose harm is told from here, if it is not the one they are in.)
+    let told = crate::coop::leonida_tells_harm_of();
+    let veh = [local_veh, told].into_iter().find(|v| *v > 0x10000).unwrap_or_else(last);
     if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
         return None;
     }
@@ -322,6 +341,12 @@ mod leonida_deeds_tests {
 
     fn at(ahead: f32) -> [f32; 3] {
         [HERE[0] + ahead, HERE[1], HERE[2]]
+    }
+
+    static WENT_UP: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    extern "system" fn goes_up(vehicle: u64, _: u32, _: u64, _: *const [u64; 3]) {
+        WENT_UP.lock().unwrap().push(vehicle);
     }
 
     fn slot(entity: u64, is_veh: bool) -> CoopWorldSyncSlot {
@@ -351,7 +376,9 @@ mod leonida_deeds_tests {
     /// The guest's tram went through a car of the host's, or it was made where another stood: at the host's it has nothing.
     #[test]
     fn harm_that_nobody_did_is_undone_and_not_announced() {
-        let t = title();
+        let mut t = title();
+        t.table.leonida_set_rva("vehicle_blow_up", goes_up as *const () as u64 - BASE);
+        WENT_UP.lock().unwrap().clear();
         *deeds() = Deeds::NONE;
         t.player(HERE);
         let car = t.make(Kind::Vehicle, at(20.0));
@@ -376,6 +403,17 @@ mod leonida_deeds_tests {
         assert_eq!(fake_title::proofs(car) & STREET_PROOFS, STREET_PROOFS & !STREET_FLAMES);
         assert_eq!(t.did(), []);
         assert_eq!(how_many_are_kept(BASE, &t.table), 1);
+        // The host's blew up: so does this one, and its harm is nobody's to undo.
+        its.veh_flags = crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        the_hosts_car_blew_up(BASE, &t.table, &its, 200, (0, 0));
+        assert_eq!(*WENT_UP.lock().unwrap(), [car]);
+        set_health_to(car, 0.0);
+        street_car_harm(BASE, &t.table, &mut its, HERE, 206, 7_300);
+        assert_eq!(health(car), 0.0);
+        // One that was a wreck already when it was made here is not blown up a second time.
+        (its.ent_ptr, its.spawned_at_tick) = (t.make(Kind::Vehicle, at(15.0)), 200);
+        the_hosts_car_blew_up(BASE, &t.table, &its, 206, (0, 0));
+        assert_eq!(*WENT_UP.lock().unwrap(), [car]);
         // One far down the street has no part made for it.
         let far = t.make(Kind::Vehicle, at(90.0));
         street_car_harm(BASE, &t.table, &mut slot(far, true), HERE, 124, 7_300);

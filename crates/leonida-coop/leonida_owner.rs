@@ -770,7 +770,8 @@ fn step_shields(base: u64, rvas: &RvaTable, now: &HarmNow) {
         && trainer::read_entity_basis_and_pos(now.local_veh, rvas)
             .zip(read_entity_velocity_direct(base, rvas, now.local_veh))
             .is_some_and(|((_, _, _, at), mine)| {
-                now.vehicles.iter().any(|v| near(v.at, at, IN_REACH_M) && light_touch(mine, v.goes))
+                // (Not the very one they drive, which the other has left.)
+                now.vehicles.iter().any(|v| v.veh != now.local_veh && near(v.at, at, IN_REACH_M) && light_touch(mine, v.goes))
             });
     let own_veh = if now.drives { now.local_veh } else { 0 };
     shield(base, rvas, 0, now.local_ped, blast | me);

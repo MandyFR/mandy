@@ -216,7 +216,8 @@ way first (`crates/leonida-coop/leonida_parked.rs`).
 
 **The host decides what becomes of its streets.** A guest announces what they did to a car or a passer-by of the host's - a
 round, a blow, somebody run over - and nothing else; what happens to one in the guest's game alone is undone there. A
-crash with one of the host's cars and an explosion happen in the host's game too, and count there
+crash with one of the host's cars and an explosion happen in the host's game too, and count there. One the host says is a
+wreck blows up at the guest's as well
 (`crates/leonida-coop/leonida_deeds.rs`).
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told

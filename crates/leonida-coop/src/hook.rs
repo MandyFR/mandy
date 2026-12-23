@@ -48765,6 +48765,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             // Real explosions sync via `EVT_EXPLOSION_EX`; here just cut the engine cleanly.
                             call_damage_proof(base, rvas, slot.ent_ptr, false);
                             apply_coop_remote_veh_engine_audio(base, rvas, slot.ent_ptr, false);
+                            the_hosts_car_blew_up(base, rvas, slot, tick, (ped, local_veh)); // Leonida.
                         }
                         slot.applied_veh_flags |= vdiff;
                     }
