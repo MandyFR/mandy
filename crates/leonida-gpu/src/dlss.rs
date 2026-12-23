@@ -379,6 +379,7 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::roomfirst::frame_begins();
     if reset_later() {
         return;
     }
@@ -390,6 +391,20 @@ pub fn render_frame_begins() {
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
     }
+}
+
+/// Asks the title for its frame reset with nothing changed: it makes its
+/// render targets again (`crate::roomfirst`). On the render thread as it begins
+/// a frame, as the request for a change ([`render_frame_begins`]). `false`: not
+/// where the reset is not hooked, nor where a change waits for the next start.
+pub(crate) fn reset_again() -> bool {
+    let request = RESET_REQUEST.load(Relaxed);
+    if reset_later() || request == 0 || TAKEN.load(Relaxed) == NOT_TAKEN {
+        return false;
+    }
+    // SAFETY: as in `render_frame_begins`.
+    unsafe { (request as *mut u8).write_volatile(1) };
+    true
 }
 
 /// The upscaler that answers as the title was last told, or as asked
@@ -412,6 +427,7 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::roomfirst::reset_begins();
     let mut asked = asked_for();
     // A reset of the title's own while it runs keeps what was taken where a
     // change waits for the next start ([`reset_later`]).

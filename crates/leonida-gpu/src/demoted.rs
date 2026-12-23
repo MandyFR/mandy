@@ -61,18 +61,32 @@ const PROCESS_SEGMENT_GROUP: u32 = 9;
 /// `D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL`: the card's own memory.
 const LOCAL: u32 = 0;
 
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn D3DKMTQueryStatistics(query: *mut Query) -> i32;
+type QueryStatistics = unsafe extern "system" fn(*mut Query) -> i32;
+
+/// `D3DKMTQueryStatistics` of `gdi32.dll`, looked up once: not imported, so that
+/// a system without it (Wine) still loads the program.
+fn query_statistics() -> Option<QueryStatistics> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    static ENTRY: OnceLock<Option<QueryStatistics>> = OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        // SAFETY: a system library, and the entry's documented signature with a
+        // structure of its layout ([`Query`]).
+        unsafe {
+            let gdi = LoadLibraryW(windows::core::w!("gdi32.dll")).ok()?;
+            let entry = GetProcAddress(gdi, windows::core::s!("D3DKMTQueryStatistics"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryStatistics>(entry))
+        }
+    })
 }
 
 /// The figures now; `None` where the system does not give them.
 pub(crate) fn now(adapter: windows::Win32::Foundation::LUID) -> Option<Group> {
+    let ask = query_statistics()?;
     // SAFETY: a plain call: this process's own pseudo handle.
     let process = unsafe { windows::Win32::System::Threading::GetCurrentProcess() }.0;
     let mut query = Query { kind: PROCESS_SEGMENT_GROUP, adapter, process, answer: [0; 97], group: LOCAL, rest: 0 };
     // SAFETY: a structure of the size and the layout the kernel fills in.
-    let status = unsafe { D3DKMTQueryStatistics(&raw mut query) };
+    let status = unsafe { ask(&raw mut query) };
     let [budget, asked, used, a, b, c, d, e, ..] = query.answer;
     (status >= 0).then_some(Group { budget, asked, used, demoted: [a, b, c, d, e] })
 }

@@ -159,6 +159,7 @@ pub mod reflex;
 mod reflex_cpu;
 pub mod regions;
 mod residency;
+mod roomfirst;
 pub mod resource;
 mod cache_generations;
 pub mod root;

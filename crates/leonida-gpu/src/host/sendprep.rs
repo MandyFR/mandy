@@ -65,6 +65,49 @@ fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -
     max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
 }
 
+/// Runs `work` with the device while nothing runs on the card and nothing can
+/// be sent to it: under the submission lock, once every submission has landed
+/// and the graphics, compute and copy queues have come to the end of what they
+/// were given (a fence of its own behind each, so a present counts too). `None`,
+/// with nothing done, where they have not within `longest` of the last landing. Not from inside a
+/// submission, nor with a lock of the layer's held; the title's threads settle
+/// so at each fence they wait for (`super::settle_now`).
+pub(crate) fn at_rest<T>(
+    longest: std::time::Duration,
+    work: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> T,
+) -> Option<(T, std::time::Duration)> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    let host = super::host_if_initialized()?;
+    let began = Instant::now();
+    // SAFETY: plain fence creations.
+    let fence = || unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok();
+    let ends = [fence()?, fence()?, fence()?];
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    // (As long as the card takes for what was sent before; what is waited for
+    // after it is next to nothing.)
+    host.settle(&mut submitted, super::WHY_SYNC);
+    let landed = Instant::now();
+    let [graphics, compute, copies] = &ends;
+    // SAFETY: live queues and fences of one device, under the submission lock
+    // and, for the graphics queue, its own (`Host::with_queue`).
+    unsafe {
+        host.with_queue(crate::queues::GRAPHICS, |q| q.Signal(graphics, 1)).ok()?;
+        host.with_queue(crate::queues::COMPUTE, |q| q.Signal(compute, 1)).ok()?;
+        host.copy_queue.Signal(copies, 1).ok()?;
+    }
+    // SAFETY: plain queries of live fences.
+    while ends.iter().any(|end| unsafe { end.GetCompletedValue() } == 0) {
+        if landed.elapsed() >= longest {
+            // (A queue may still signal them.)
+            std::mem::forget(ends);
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let waited = began.elapsed();
+    Some((work(&host.device), waited))
+}
+
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 

@@ -357,6 +357,10 @@ impl State {
         self.members.remove(&address)?.layout
     }
 
+    fn unreleased(&self, ids: &[u64]) -> usize {
+        self.late.values().filter(|id| ids.contains(id)).count()
+    }
+
     fn release_views(&mut self, id: u64, keys: Vec<u64>, frame: u64) {
         if let Some(layout) = self.layouts.iter_mut().find(|l| l.id == id) {
             layout.released.extend(keys);
@@ -647,7 +651,21 @@ pub(crate) fn trim_layouts() {
     drop(retired);
 }
 
-/// The layouts `retired` are over: said, and their heaps ranked last.
+/// Copies asked for at the pool's addresses that got memory of their own beside
+/// its heaps, since the start: made after the layout, unlike the one laid out,
+/// asked for while the pages could not be, refused by the host.
+pub(crate) fn own_copies() -> [u64; 4] {
+    [LATE, UNLIKE, BUSY, REFUSED].map(|c| COUNT[c].load(Relaxed))
+}
+
+/// Objects of the layouts numbered `ids`, which are over, that the title has not
+/// released.
+pub(crate) fn unreleased(ids: &[u64]) -> usize {
+    state().as_ref().map_or(0, |s| s.unreleased(ids))
+}
+
+/// The layouts `retired` are over: said, and their heaps noted for the next
+/// frame's begin (`crate::roomfirst`).
 fn over(retired: &[Layout]) {
     if retired.is_empty() {
         return;
@@ -658,24 +676,11 @@ fn over(retired: &[Layout]) {
         let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
         Past { heap: heap.as_raw() as usize, bytes, since, looked: false }
     }));
-    let ranked_last = match crate::host::host_if_initialized() {
-        Some(host) if crate::perf_flags::resize_let_go() => rank_last(&host.device, retired),
-        _ => 0,
-    };
+    for layout in retired {
+        crate::roomfirst::pool_over(layout.id, &layout.heaps, layout.held);
+    }
     let mb = retired.iter().map(|l| l.held).sum::<u64>() >> 20;
-    tracing::info!(layouts = retired.len(), mb, ranked_last, "alias pool: past placements let go (LEONIDA_ALIAS_LET_GO)");
-}
-
-/// The heaps of layouts that are over get the lowest residency priority the
-/// layer uses: how many took it. Such a heap stays until its last resource
-/// goes (the slots' and the staged views' waits, a few frames). At the
-/// priority of the title's targets it was made with ([`pool_heap_priority`]),
-/// a card past its budget had no reason to move it off before the new pool's
-/// heap, and one to keep it before the streamed textures. It is only an order
-/// of preference: what a list still reads there stays valid.
-fn rank_last(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, retired: &[Layout]) -> usize {
-    let heaps = retired.iter().flat_map(|l| &l.heaps);
-    heaps.filter(|heap| crate::residency::set_heap(device, heap, crate::residency::Priority::Low)).count()
+    tracing::info!(layouts = retired.len(), mb, "alias pool: past placements let go (LEONIDA_ALIAS_LET_GO)");
 }
 
 // Since the start.
@@ -884,8 +889,6 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             let mut retired = Vec::new();
             s.prune(placement, &live, crate::frame::current(), &mut retired);
             RESET_AFTER.store(s.reset.after, Release);
-            // Before the new layout's heap is made: what the system moves to
-            // make room for it is the past ones.
             over(&retired);
         } else {
             s.layouts.retain(kept);
@@ -2707,7 +2710,9 @@ mod let_go_tests {
         assert_eq!(retired.len(), 1);
         assert!(s.layouts.is_empty());
         assert_eq!(s.reset.take(14, (30, 30)), Some(HashSet::from([42])));
+        assert_eq!((s.unreleased(&[7]), s.unreleased(&[6])), (1, 0));
         let id = s.remove_member(17, 0).unwrap();
+        assert_eq!(s.unreleased(&[7]), 0, "released");
         assert!(s.remove_member(17, 0).is_none());
         s.release_views(id, vec![43], 15);
         assert!(s.reset.take(17, (35, 35)).is_none());
@@ -2735,31 +2740,6 @@ mod let_go_tests {
         assert_eq!(s.layouts[0].released, HashSet::from([200]));
         assert_eq!(s.reset.keys, HashSet::from([100]));
         assert!(s.late.is_empty());
-    }
-
-    #[test]
-    #[ignore = "requires a D3D12 device"]
-    fn every_heap_of_a_layout_that_is_over_is_ranked_last() {
-        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation on the default adapter.
-        unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
-        let device = device.unwrap();
-        let heap = || {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: PAGE as u64,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-                ..Default::default()
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: a plain heap creation.
-            unsafe { device.CreateHeap(&desc, &mut heap) }.unwrap();
-            heap.unwrap()
-        };
-        let over = [Layout { heaps: vec![heap(), heap()], ..layout(1, 1) }, Layout { heaps: vec![heap()], ..layout(2, 1) }];
-        assert_eq!(rank_last(&device, &over), if crate::residency::enabled() { 3 } else { 0 });
-        assert_eq!(rank_last(&device, &[]), 0);
     }
 }
 

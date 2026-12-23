@@ -2350,34 +2350,6 @@ impl HostTexture {
     }
 }
 
-/// Whether a texture the title released is worth ranking last
-/// ([`HostTexture::rank_last`]): a target, a depth buffer or a texture shaders
-/// write, with `bytes` of memory of its own. (One of the alias pool's, `pooled`,
-/// has its heap's rank; a smaller one is not worth the call.)
-fn ranks_last(pooled: bool, bytes: u64, flags: u32) -> bool {
-    !pooled && bytes >= 1 << 20 && crate::residency::for_texture_flags(flags).is_some()
-}
-
-impl HostTexture {
-    /// The title released it: its residency priority goes from the targets' to
-    /// the lowest the layer uses. It lives on for a few frames, in the slots, the
-    /// staged views and the lists that hold it. At a change of the render size
-    /// about 1 GB of targets with memory of their own wait so beside the alias
-    /// pool's past heap (`crate::poolheap`, `rank_last`), on a card their
-    /// successors fill past its budget: with the priority of targets in use, they
-    /// kept their place on the card and the new pool's heap was left in the PC's
-    /// memory, which Windows may not undo for minutes. Only an order of
-    /// preference: what a list still reads there stays valid.
-    fn rank_last(&self) {
-        if ranks_last(self.pooled, self.bytes, self.flags)
-            && crate::perf_flags::resize_let_go()
-            && let Some(host) = crate::host::host_if_initialized()
-        {
-            crate::residency::set_resource(&host.device, &self.texture, crate::residency::Priority::Low);
-        }
-    }
-}
-
 #[cfg(test)]
 #[test]
 #[ignore = "requires a D3D12 device and its own process"]
@@ -2418,19 +2390,6 @@ fn a_slot_lets_a_released_target_of_its_own_memory_go_once_looked_for() {
         assert_eq!(slots.keeps(2), cleared == 0, "{side:?}");
         assert_eq!(crate::host::references(&texture), held - cleared);
     }
-}
-
-#[cfg(test)]
-#[test]
-fn released_targets_with_memory_of_their_own_rank_last_and_nothing_else_does() {
-    const MB: u64 = 1 << 20;
-    for flags in [1, 2, 4, 5] {
-        assert!(ranks_last(false, 14 * MB, flags), "{flags:#x}");
-        assert!(!ranks_last(true, 14 * MB, flags), "its heap ranks for it");
-        assert!(!ranks_last(false, MB - 1, flags), "too small");
-        assert!(!ranks_last(false, 0, flags), "a streamed texture's, counted elsewhere");
-    }
-    assert!(!ranks_last(false, 14 * MB, 0), "read only: streamed and sampled textures keep their rank");
 }
 
 impl Drop for HostTexture {
@@ -3049,7 +3008,12 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
-            host.rank_last();
+            // (The texture of a loaded handle is others' too: not noted.)
+            if !matches!(self.backing, Backing::Handle(_)) {
+                use std::sync::atomic::Ordering::Relaxed;
+                let written = self.host.evented.load(Relaxed) || self.host.locked.load(Relaxed);
+                crate::roomfirst::released(&host.texture, host.pooled, written, host.bytes, host.flags);
+            }
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
