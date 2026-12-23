@@ -1119,11 +1119,13 @@ static RANGED_ENTRIES: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
 #[derive(Default)]
 struct Named {
     /// By the record's words (generation above, `i` below): the entry and
-    /// the generation it was given out at.
+    /// the generation it was given out at. Not of a mip handle's views, which
+    /// are few and found among the handle's own.
     by_record: Map<(u32, u32)>,
     /// By the address the view names (a mip handle's value, for a view of
-    /// one): the entries given out there, with their records' words.
-    by_place: crate::byplace::ByPlace<Vec<(u32, u64)>>,
+    /// one): the entries given out there, with the generations they were given
+    /// out at and their records' words.
+    by_place: crate::byplace::ByPlace<crate::byplace::Few<(u32, u32, u64)>>,
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
@@ -1138,9 +1140,16 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
-    if let Some(&found) = named.by_record.get(&key) {
+    // (A handle is in its record's words: a record is of one handle.)
+    let handle = crate::mips::is_handle(place);
+    let found = if handle {
+        named.by_place.get(&place).and_then(|its| its.iter().find(|its| its.2 == key)).map(|&(i, generation, _)| (i, generation))
+    } else {
+        named.by_record.get(&key).copied()
+    };
+    if found.is_some() {
         count(N::NamedAgain);
-        return Some(found);
+        return found;
     }
     let i = match named.free.pop() {
         Some(i) => i,
@@ -1155,8 +1164,10 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     // (Moved under this lock alone, here and in [`left`]: 1 at the first.)
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
-    named.by_record.insert(key, (i, generation));
-    named.by_place.at(place).push((i, key));
+    if !handle {
+        named.by_record.insert(key, (i, generation));
+    }
+    named.by_place.at(place).push((i, generation, key));
     count(N::Named);
     Some((i, generation))
 }
@@ -1173,8 +1184,10 @@ pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
     for place in named.by_place.places(start, end) {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
+        for &(i, _, key) in named.by_place.remove(&place).unwrap_or_default().iter() {
+            if !crate::mips::is_handle(place) {
+                named.by_record.remove(&key);
+            }
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after
                 // this looks at it again and clears what it stored
@@ -2805,7 +2818,7 @@ pub(crate) fn line(frames: f64) {
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
         kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
-    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
+    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.next as usize - n.free.len());
     tracing::debug!(
         "  entries of views of placed memory whose end is told (placed textures, mip handles, pieces of streamed \
          buffers) per frame: {:.1} given at a view's write and {:.1} writes of a record that had one ({:.1} of both \

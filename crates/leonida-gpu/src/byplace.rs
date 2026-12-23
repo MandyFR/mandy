@@ -88,9 +88,46 @@ impl Iterator for Places {
     }
 }
 
+/// A few things at one place, the first two held in it: most mip handles have
+/// a view or two (as their texture is made, as its levels are swapped in), and
+/// a list of its own was memory asked for at every texture.
+pub(crate) struct Few<T> {
+    held: [Option<T>; 2],
+    more: Vec<T>,
+}
+
+impl<T> Default for Few<T> {
+    fn default() -> Self {
+        Few { held: [None, None], more: Vec::new() }
+    }
+}
+
+impl<T> Few<T> {
+    pub(crate) fn push(&mut self, it: T) {
+        match self.held.iter_mut().find(|h| h.is_none()) {
+            Some(free) => *free = Some(it),
+            None => self.more.push(it),
+        }
+    }
+
+    /// In the order they came.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.held.iter().flatten().chain(&self.more)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_few_come_back_in_their_order() {
+        for n in 0..6 {
+            let mut few = Few::default();
+            (0..n).for_each(|i| few.push(i));
+            assert_eq!(few.iter().copied().collect::<Vec<i32>>(), (0..n).collect::<Vec<_>>());
+        }
+    }
 
     /// Every answer is the one ordered map's, of memory and of handles.
     #[test]
