@@ -869,13 +869,17 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
+    shape_of_key(unordered, &crate::resource::placed_desc_key(resource), &normalize_placed_desc(unordered, desc))
+}
+
+/// [`shape_of`] of a view whose descriptions are without their padding
+/// already, as the title's creates make them.
+fn shape_of_key(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -1080,23 +1084,32 @@ fn words_for(view: View) -> [u32; 2] {
             }
         }
         View::Placed(unordered, resource, desc) => {
-            let (shape, address) = shape_of(*unordered, resource, desc);
-            if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
-            {
-                return mip_words(shape, address);
-            }
-            if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
-            {
-                #[cfg(feature = "diagnostics")]
-                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+            if let Some(words) = shape_words(shape_of(*unordered, resource, desc)) {
+                return words;
             }
         }
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// The record words that name a view of placed memory, or of a mip handle,
+/// whole, by its shape and its address; `None` where they cannot (an address
+/// past 40 bits, the shapes full).
+fn shape_words((shape, address): (Shape, u64)) -> Option<[u32; 2]> {
+    if crate::mips::is_handle(address)
+        && let Some(shape) = shape_number(shape)
+    {
+        return Some(mip_words(shape, address));
+    }
+    if address >> PLACED_ADDRESS_BITS == 0
+        && let Some(shape) = shape_number(shape)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(placed_words(shape, address));
+    }
+    None
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -2114,9 +2127,13 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    // (Its descriptions are without their padding: [`normalize_placed_desc`].)
+    let words = match &view {
+        View::Placed(unordered, resource, desc) => shape_words(shape_of_key(*unordered, resource, desc)),
+        _ => None,
+    };
+    let [i, generation] = words.unwrap_or_else(|| words_for(view.clone()));
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -2554,6 +2571,75 @@ mod stream_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A view of placed memory gets the same record words from its
+    /// descriptions as they are and without their padding, and what the
+    /// title's creates pass on is without it already.
+    #[test]
+    fn a_placed_view_is_named_the_same_with_its_padding_and_without() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as u32
+        };
+        for round in 0..2000u32 {
+            let unordered = round % 5 == 0;
+            let mut resource: [u32; 14] = std::array::from_fn(|_| next());
+            resource[0] = 1 + round % 4;
+            let mut desc: [u32; 16] = std::array::from_fn(|_| next());
+            desc[1] = round % 13;
+            desc[11] &= 0xff;
+            let key = (crate::resource::placed_desc_key(&resource), normalize_placed_desc(unordered, &desc));
+            let whole = shape_of(unordered, &resource, &desc);
+            assert_eq!(whole, shape_of_key(unordered, &key.0, &key.1));
+            assert_eq!(whole, shape_of(unordered, &key.0, &key.1), "taken away twice, the padding is gone once");
+        }
+    }
+
+    /// The title's create of a view of placed memory into a record no heap of
+    /// the card's holds, as it fills its tables: 16 shapes at addresses that
+    /// move.
+    /// `cargo test --release -p leonida-gpu --lib bench_a_placed_views_record -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_a_placed_views_record() {
+        #[repr(align(32))]
+        struct Slots([[u32; 8]; 512]);
+        let slots: Vec<u64> = (0..8).map(|_| Box::leak(Box::new(Slots([[0; 8]; 512]))).0.as_mut_ptr() as u64).collect();
+        let shape = |i: usize| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4], resource[6], resource[7]) = (1, 0x1_0000 * (1 + i as u32 % 16), 1, 1);
+            let mut desc = [0u32; 16];
+            (desc[1], desc[2], desc[6], desc[7]) = (1, 0x1688, 16, 16);
+            desc[10] = 0x4000_0000 + (i as u32 % 4096) * 256;
+            (resource, desc)
+        };
+        let handle = |thread: usize, i: usize| slots[thread] + (i % 512) as u64 * 32;
+        // The words by the descriptions gone through once more, as every
+        // create took them, then the create as it is.
+        crate::benchtool::compare(
+            "a placed view's words",
+            60_000,
+            |_, i| {
+                let (resource, desc) = shape(i);
+                let view = View::Placed(false, resource, desc);
+                std::hint::black_box((words_for(view.clone()), view));
+            },
+            |_, i| {
+                let (resource, desc) = shape(i);
+                std::hint::black_box(shape_words(shape_of_key(false, &resource, &desc)));
+            },
+        );
+        for threads in [1, 4, 8] {
+            let ns = crate::benchtool::best_ns(threads, 60_000, 12, |thread, i| {
+                let (resource, desc) = shape(i);
+                create_placed_srv(std::ptr::null(), &resource, &desc, handle(thread, i));
+            });
+            println!("the title's create of one, {threads} threads: {ns:.0} ns");
         }
     }
 
