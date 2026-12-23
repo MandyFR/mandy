@@ -27327,6 +27327,11 @@ fn apply_vehicle_body_paint_rgb(
         } else {
             0
         };
+        // Leonida: the title's call that puts an item on reads this part of the vehicle without looking whether it is
+        // there, and a vehicle just made has none for some updates.
+        if rvas.fn_get_veh_mod_comp != 0 && mc_ptr == 0 {
+            return;
+        }
         if slot_idx == 3 {
             // Switch `respray_wheel_rim{1,2,3}_type` from raw bare alloy to Painted Finish
             // (when supported on this vehicle) so Black & Vivid colours render rich & opaque
