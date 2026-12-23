@@ -836,9 +836,20 @@ fn go_through(
     let tell = |n: usize, came: Option<(f64, u8)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
+    // (Fewer begin another while the PC is short of memory: `super::admission`.)
+    let (memory, _) = super::precompile::Memory::new(threads.max(1), false);
+    let left = || {
+        next.load(std::sync::atomic::Ordering::Relaxed) < which.len()
+            && until.is_none_or(|until| std::time::Instant::now() < until)
+    };
+    let take = |worker: &super::precompile::Worker| {
+        worker.wait(left, |said| tracing::info!("pipelines: {said}"));
+        which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    };
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
             s.spawn(|| {
+                let worker = memory.worker();
                 let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
                 let mut read = |hash: &[u8; 32]| {
                     let &(_, at, len) = places.get(hash)?;
@@ -847,7 +858,7 @@ fn go_through(
                     file.read_exact(&mut bytes).ok()?;
                     Some(bytes)
                 };
-                while let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                while let Some(&n) = take(&worker) {
                     if until.is_some_and(|until| std::time::Instant::now() >= until) {
                         // (Every thread stops here: those left are not begun.)
                         next.store(which.len(), std::sync::atomic::Ordering::Relaxed);

@@ -1165,11 +1165,14 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// How many workers prepare pipelines while the PC's memory changes, and the look at it they share.
+mod admission;
 mod blobs;
 mod compiler_guard;
 pub(crate) use blobs::BlobScope;
 pub(crate) mod first_bind;
 mod guard;
+pub(crate) mod headroom;
 pub(crate) mod host;
 /// Leonida (this base): Mandy's book. Not reached here: `each_container`, `read_container` and `stage_name`
 /// (Mandy's `deserialized_graphics`, not ported), `recipes` and `recipe_batches` (her in-game prefetch and

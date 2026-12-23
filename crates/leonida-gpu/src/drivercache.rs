@@ -259,6 +259,8 @@ fn run(mode: Mode) {
         let now = Instant::now();
         if ASKED.swap(false, Relaxed) {
             look(mode, &mut done, When::ShortOfRam);
+            // Its pages went: what waits for memory looks again now.
+            crate::pipeline::headroom::invalidate();
             last = Some(Instant::now());
             continue;
         }
