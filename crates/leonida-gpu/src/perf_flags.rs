@@ -908,13 +908,41 @@ pub(crate) fn alias_hdr_apart() -> bool {
     env_asked(&ON, "LEONIDA_ALIAS_HDR_APART", "the alias pool's HDR textures overlapping in part kept apart")
 }
 
-/// Whether a texture of the shared alias pool the title takes into use with
-/// discard, for its shaders to read, is given zeros (`LEONIDA_DISCARD_ZERO`,
-/// `crate::barriers`; off by default: 3 to 4 % of the frame rate on an RTX 4070
-/// Laptop, with the HDR textures already kept apart by `LEONIDA_ALIAS_OWN`).
-pub(crate) fn discard_zero() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_DISCARD_ZERO", "the alias pool's textures given zeros at the title's discards")
+/// Which textures of the shared alias pool are given zeros where the title takes
+/// them into use with discard ([`discard_zero`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DiscardZero {
+    Off,
+    /// Those discarded into a layout shaders read.
+    All,
+    /// Those the title reads before it writes them, and those not known.
+    Need,
+    /// As [`Self::Need`], and the others filled with a loud colour.
+    Look,
+}
+
+/// `LEONIDA_DISCARD_ZERO` (`crate::barriers`; off by default: `1`, for all, was
+/// 3 to 4 % of the frame rate on an RTX 4070 Laptop): `need`, `look` or an on word.
+pub(crate) fn discard_zero() -> DiscardZero {
+    static MODE: OnceLock<DiscardZero> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = discard_zero_of(std::env::var_os("LEONIDA_DISCARD_ZERO").as_deref());
+        tracing::info!(?mode, "perf: the alias pool's textures given zeros at the title's discards (LEONIDA_DISCARD_ZERO)");
+        mode
+    })
+}
+
+fn discard_zero_of(value: Option<&std::ffi::OsStr>) -> DiscardZero {
+    let is = |word: &str| value.and_then(|v| v.to_str()).is_some_and(|v| v.trim().eq_ignore_ascii_case(word));
+    if flag_asked(value) {
+        DiscardZero::All
+    } else if is("need") {
+        DiscardZero::Need
+    } else if is("look") {
+        DiscardZero::Look
+    } else {
+        DiscardZero::Off
+    }
 }
 
 /// Whether the takings of submitted lists' host sides exclude each other
@@ -1769,6 +1797,16 @@ mod tests {
         if std::env::var_os("LEONIDA_DEEP_BARRIERS").is_none() {
             assert_eq!(super::deep_barriers(), 0);
         }
+    }
+
+    #[test]
+    fn the_zeros_at_discards_are_off_all_needed_or_looked_at() {
+        use super::DiscardZero::{All, Look, Need, Off};
+        let of = |v: &str| super::discard_zero_of(Some(OsStr::new(v)));
+        assert_eq!(super::discard_zero_of(None), Off);
+        assert_eq!(["", "0", "off", "needs"].map(of), [Off; 4]);
+        assert_eq!(["1", " On "].map(of), [All; 2]);
+        assert_eq!(["need", " NEED", "look"].map(of), [Need, Need, Look]);
     }
 
     /// Not in diagnostics builds, whose checks need each send and each whole

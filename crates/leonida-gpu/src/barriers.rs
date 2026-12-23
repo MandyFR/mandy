@@ -105,7 +105,7 @@ use crate::host::HostList;
 
 mod recorder;
 mod zeros;
-pub(crate) use zeros::typeless;
+pub(crate) use zeros::{pictures, typeless};
 pub(crate) use recorder::{ComputePass, Recorder, Stamped};
 use recorder::plain;
 
