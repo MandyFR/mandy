@@ -81,7 +81,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`Leonida\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`Leonida\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file. A line `the card was being waited for, for ... s` under the first one says that the graphics card had not finished its work for that long: look at Section 2A, not at the address.
 ```text
 leonida: unhandled exception 0x80000003 at leonida-image-b99f876b74d4a77f.dll+0x3e42541
 ```

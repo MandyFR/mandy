@@ -19,6 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     leonida_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     leonida_gpu::on_failure(host_gpu_failed);
+    leonida_loader::card_wait_from(leonida_gpu::card_wait);
     device::create(adapter, parameters, iid, out)
 }
 

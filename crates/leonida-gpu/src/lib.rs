@@ -188,6 +188,7 @@ mod titleviews;
 pub mod planes;
 pub mod color;
 mod stall;
+pub use stall::card_wait;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;

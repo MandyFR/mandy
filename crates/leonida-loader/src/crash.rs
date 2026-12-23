@@ -73,6 +73,16 @@ pub fn log_crash(text: &str) {
     append_to_log(&text);
 }
 
+/// The seconds the card has been waited for, while it is.
+static CARD_WAIT: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
+
+/// Has a crash report say for how long the card was waited for: a title whose frame stands on the card ends itself with
+/// a breakpoint, which says nothing of the card. `seconds` is asked where a thread has faulted: it may neither lock nor
+/// wait. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn card_wait_from(seconds: fn() -> Option<u64>) {
+    let _ = CARD_WAIT.set(seconds);
+}
+
 /// Appends one line to the crash log, nothing else: no print, no debug output.
 pub fn log_note(line: &str) {
     append_to_log(line);
@@ -1000,6 +1010,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if heap_report::started() {
         return;
     }
+    // Asked before anything is written: the wait may end meanwhile.
+    let card_wait = CARD_WAIT.get().filter(|_| to_file).and_then(|seconds| seconds());
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
@@ -1029,6 +1041,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if let Some(seconds) = card_wait {
+        line(format!("  the card was being waited for, for {seconds} s"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -2287,6 +2302,46 @@ mod heap_tests {
         let core = file.find("\n  stack rsp+0xe0:").expect("the last stack line");
         let frame = file.find("\n  #0 ").expect("the first frame");
         assert!(core < frame, "{file}");
+    }
+
+    /// The child: a breakpoint nobody handles, as the title's own when its frame stands, with the card waited for.
+    fn break_with_the_card_waited_for(log: std::path::PathBuf) -> ! {
+        use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_RECORD, RtlCaptureContext};
+
+        log_crashes_to(log);
+        // SAFETY: a zeroed CONTEXT is valid, then filled with this thread's; so is a zeroed EXCEPTION_RECORD.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        // SAFETY: an aligned, writable CONTEXT.
+        unsafe { RtlCaptureContext(&mut context.0) };
+        record.ExceptionCode = EXCEPTION_BREAKPOINT;
+        record.ExceptionAddress = context.0.Rip as *mut _;
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
+        // Not waited for: nothing of it. Then 27 s, and one second more at each time it is asked.
+        static SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(26);
+        card_wait_from(|| Some(SECONDS.fetch_add(1, Ordering::Relaxed)).filter(|&s| s > 26));
+        // SAFETY: valid pointers for the duration of each call.
+        unsafe {
+            report_unhandled(&info);
+            report_unhandled(&info);
+        }
+        end_process(0);
+    }
+
+    #[test]
+    fn a_report_says_for_how_long_the_card_was_waited_for() {
+        const CHILD: &str = "LEONIDA_TEST_CARD_WAIT_LOG";
+        if let Some(log) = std::env::var_os(CHILD) {
+            break_with_the_card_waited_for(log.into());
+        }
+        let (ended, code, stderr, file) = run_child(CHILD);
+        assert!(ended && code == Some(0), "{stderr}");
+        for report in [&stderr, &file] {
+            assert_eq!(report.matches("leonida: unhandled exception 0x80000003 at ").count(), 2, "{report}");
+            // Asked once a report, so both places have the same.
+            assert_eq!(report.matches("the card was being waited for").count(), 1, "{report}");
+            assert!(report.contains("\n  the card was being waited for, for 27 s\n  rax "), "{report}");
+        }
     }
 
     /// Uses up the stack of the thread it runs on.
