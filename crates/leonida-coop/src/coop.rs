@@ -1763,6 +1763,8 @@ struct CoopRuntime {
     receiver: Option<crate::receive::Receiver>,
     last_said: Option<CoopPacket>, // Leonida: `leonida_halt.rs`.
     stood_ms: u64,
+    went: Option<Went>,
+    meanwhile: Meanwhile,
     socket: Option<UdpSocket>,
     /// Paired IPv4 LAN socket on the same port when `socket` is IPv6 (Windows `IPV6_V6ONLY` safe!).
     ipv4_socket: Option<UdpSocket>,
@@ -1961,6 +1963,8 @@ impl CoopRuntime {
             receiver: None,
             last_said: None,
             stood_ms: 0,
+            went: None,
+            meanwhile: Meanwhile::new(),
             socket: None,
             ipv4_socket: None,
             beacon_tx_socket: None,
@@ -12551,7 +12555,8 @@ fn bind_dual_stack_udp(
 }
 
 fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
-    (rt.receiver, rt.last_said) = (None, None);
+    (rt.receiver, rt.last_said, rt.went) = (None, None, None);
+    rt.meanwhile = Meanwhile::new();
     // (The tests read their sockets in the update: they send and look at once.)
     if !cfg!(test)
         && let Some(sock) = &rt.socket
@@ -17186,7 +17191,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32())
         .clamp(1.0 / 240.0, 0.1);
     rt.last_step = Some(now);
-    note_update(now_ms, dt); // Leonida.
+    note_update(&mut rt, now_ms, dt, local); // Leonida.
     actions.tick_dt_s = dt;
     rt.story.local_cutscene_active =
         local.cutscene_active || COOP_LOCAL_CUTSCENE_ACTIVE.load(Ordering::Relaxed);
@@ -17277,8 +17282,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         world_npc_damage_seq: Option<u16>,
         cutscene_sync_ext: Option<(u32, [f32; 3], f32)>,
         veh_type_icon: u8,
-        /// Leonida: said to this player alone, and passed on already (`leonida_sure.rs`).
-        surely: bool,
+        /// Leonida: said to this player alone (`leonida_sure.rs`), or passed on already (`leonida_halt.rs`).
+        passed_on: bool,
     }
     let extract_rx_ext = |raw: &[u8]| -> RxPacketExt {
         RxPacketExt {
@@ -17286,7 +17291,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             world_npc_damage_seq: CoopEvent::peek_world_npc_damage_seq(raw),
             cutscene_sync_ext: CoopEvent::peek_cutscene_sync_ext(raw),
             veh_type_icon: StateBagPacket::peek_veh_type_icon(raw),
-            surely: false,
+            passed_on: false,
         }
     };
     let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket, u64)> = Vec::new();
@@ -17339,13 +17344,18 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
         }
     }
+    // Leonida: first what came while no update did (`leonida_halt.rs`).
+    let mut meanwhile = std::mem::replace(&mut rt.meanwhile, Meanwhile::new());
+    at_door.append(&mut meanwhile.at_door);
     for sock_opt in [&rt.socket, &rt.ipv4_socket] {
         let Some(sock) = sock_opt else {
             continue;
         };
-        for _ in 0..MAX_UDP_DRAIN_PER_SOCKET {
+        for _ in 0..MAX_UDP_DRAIN_PER_SOCKET + KEPT_MEANWHILE {
+            let early = meanwhile.packets.pop_front();
             // (With a receiver, which reads both sockets, the second turn finds what the first left.)
             let next = match &rt.receiver {
+                _ if early.is_some() => early.as_ref().unwrap().read(&mut buf),
                 Some(receiver) => receiver.recv(&mut buf),
                 None => sock.recv_from(&mut buf).map(|(n, src)| (n, src, coop_now_ms())),
             };
@@ -17353,7 +17363,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 Ok((mut n, raw_src, arrival_ms)) if n >= 8 => {
                     let src = canonicalize_socket_addr(raw_src);
                     // Leonida: only from who showed the invitation (`leonida_door.rs`).
-                    if !door_lets_in(&rt, src, &mut buf, &mut n, &mut at_door) || n < 8 {
+                    if early.is_none() && !door_lets_in(&rt, src, &mut buf, &mut n, &mut at_door) || n < 8 {
                         continue;
                     }
                     if buf[0..4] == RELAY_MAGIC && buf[4] == RELAY_PROTO_VER {
@@ -17548,7 +17558,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         }
                     } else if buf[0..4] == COOP_MAGIC && buf[4] == COOP_PROTO_VER {
                         if let Some(pkt) = MycpPacket::decode(&buf[..n]) {
-                            let rx_ext = extract_rx_ext(&buf[..n]);
+                            let passed_on = early.is_some_and(|e| e.passed_on);
+                            let rx_ext = RxPacketExt { passed_on, ..extract_rx_ext(&buf[..n]) };
                             COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
                             recv_mycp.push((src, false, rx_ext, pkt, arrival_ms));
                         }
@@ -17960,11 +17971,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 if !blast_ok(&rt, &inside, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &inside, now_ms) {
                     continue;
                 }
-                (RxPacketExt { surely: true, ..extract_rx_ext(&bytes) }, inside)
+                (RxPacketExt { passed_on: true, ..extract_rx_ext(&bytes) }, inside)
             }
             packet => (rx_ext, packet),
         };
-        let is_direct_host_relay = is_direct_host_relay && !rx_ext.surely;
+        let is_direct_host_relay = is_direct_host_relay && !rx_ext.passed_on;
         match packet {
             MycpPacket::State(pkt) => {
                 if pkt.peer_id == 0 || pkt.peer_id == rt.local_peer_id {
