@@ -232,7 +232,7 @@ impl GraphicsState {
         self.rasterizer.DepthBias = if self.title_bias == 0 {
             0
         } else {
-            host_bias(self.title_depth, self.title_bias, depth16_bias())
+            crate::depth16::bias(self.title_depth, host_bias(self.title_depth, self.title_bias, depth16_bias()))
         };
     }
 
@@ -323,7 +323,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(crate::depth16::depth(crate::resource::pc_format(f)) as i32);
                     self.title_depth = f;
                     self.set_bias();
                 }

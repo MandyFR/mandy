@@ -1563,11 +1563,13 @@ extern "system" fn copy_buffer_region(
     }
 }
 
-/// Whether one of two resources is a target in a stand-in format and the
-/// other is not ([`crate::resource::target_format`]): their texels differ
-/// in size, so the host cannot copy between them (logged once).
+/// Whether one of two resources is a target in a stand-in format
+/// ([`crate::resource::target_format`]), or a 16-bit depth texture made in 32
+/// bits (`crate::depth16`), and the other is not: their texels differ in size,
+/// so the host cannot copy between them (logged once).
 fn unlike(dst: This, src: This) -> bool {
-    let unlike = crate::resource::stands_in(dst) != crate::resource::stands_in(src);
+    use crate::resource::{stands_in, widened};
+    let unlike = stands_in(dst) != stands_in(src) || widened(dst) != widened(src);
     if unlike {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1855,6 +1857,9 @@ fn read_back(
     }
     let host = crate::host::host().ok_or("no host")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    if crate::resource::widened(src.resource) {
+        return Err("a 16-bit depth texture made in 32 bits");
+    }
     // SAFETY: the title's box, or null.
     let region = unsafe { source_box.as_ref() }.copied();
     let Some(extent) = read_back_extent(region, || {

@@ -3884,6 +3884,12 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     {
         format.0 = linear as i32;
     }
+    // (A 16-bit depth texture made in 32 bits: `crate::depth16`.)
+    if own == 39
+        && let Some(format) = format.as_deref_mut()
+    {
+        format.0 = crate::depth16::view(format.0 as u32) as i32;
+    }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless && stores(own, unordered);
@@ -4018,6 +4024,9 @@ fn twin_uav(
     desc.Format.0 = match (desc.Format.0, d.Format.0) {
         (0 | 53 | 55 | 19..=21 | 44..=46, 53) => 56,
         (0 | 39 | 40 | 19..=21 | 44..=46, 39) => 41,
+        // (Of a 16-bit depth texture made in 32 bits: `crate::depth16`.)
+        (53 | 55, 39) if crate::depth16::wide() => 41,
+        (view, 39) => crate::depth16::view(view as u32) as i32,
         (other, _) => other,
     };
     Some(desc)
