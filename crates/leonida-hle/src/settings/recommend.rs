@@ -866,8 +866,7 @@ fn label(c: &Compared) -> String {
         (Place::Settings, key) => SETTINGS
             .iter()
             .find(|s| s.key == key)
-            .map_or(key, menu::setting_label)
-            .to_owned(),
+            .map_or_else(|| key.to_owned(), menu::setting_label),
     }
 }
 

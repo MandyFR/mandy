@@ -600,7 +600,7 @@ pub(super) fn about(s: &State, row: Row) -> String {
         Row::HostDirect => return format("online.host_direct.about", &[&config(&s.path).port]),
         Row::Mode if is.chosen != Mode::Free => "online.mode.about_story",
         Row::Story if is.mode.is_some() => "online.story.about_beside",
-        _ => return t(&format!("online.{}.about", key(row))).to_owned(),
+        _ => return super::menu::naming_trainer(t(&format!("online.{}.about", key(row)))),
     };
     t(key).to_owned()
 }

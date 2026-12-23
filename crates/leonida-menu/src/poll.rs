@@ -8,8 +8,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::input::KEYS;
-
 /// Whether the window in front is one of this process's.
 pub fn focused() -> bool {
     let mut process = 0;
@@ -28,7 +26,7 @@ pub fn down(vk: u8) -> bool {
 
 /// The menu's keys that are down.
 pub fn held_keys() -> impl Iterator<Item = u8> {
-    KEYS.iter().map(|(vk, _)| *vk).filter(|&vk| down(vk))
+    crate::input::keys().filter(|&vk| down(vk))
 }
 
 /// Asking XInput about an empty slot is slow: looked at again this often.

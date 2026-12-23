@@ -732,7 +732,7 @@ pub(super) mod tests {
             .filter(|d| matches!(d.page, Page::Picture | Page::Untested) && d.key != look::IN_CONSOLE_ROW && d.key != "sync_interval")
         {
             let label = menu::setting_label(def);
-            let times = labels.iter().filter(|l| *l == label).count();
+            let times = labels.iter().filter(|l| **l == label).count();
             assert_eq!(times, 1, "{}: {times} cards", def.key);
         }
     }
@@ -1557,7 +1557,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Writes every tab of the menu in French, the last one's end, a value being picked, the question before a reset,
+    /// Writes every tab of the menu in French, the function keys, the last one's end, a value being picked, the question before a reset,
     /// the menu at 140 % and on a 1280 x 720 output, and two tabs in English, Russian and Chinese, as PNGs into the
     /// folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
     /// `cargo test -p leonida-hle --lib f1_previews -- --ignored`.
@@ -1598,6 +1598,11 @@ pub(super) mod tests {
             look::select(&mut s, tab, 1);
             write_preview(&s, full, 1.0, &file(name));
         }
+        // The keys tab's function keys, with one's words.
+        let keys = look::tabs(&s).iter().position(|t| t.name == "look.tab.keys").unwrap();
+        let row = look::rows(&look::tabs(&s)[keys]).iter().rposition(|i| look::label(&s, *i) == leonida_core::i18n::text("look.key.trainer_key"));
+        look::select(&mut s, keys, row.unwrap());
+        write_preview(&s, full, 1.0, &file("keys-2"));
         // Further down the last tab.
         for (row, name) in [(17, "advanced-2"), (30, "advanced-3"), (200, "advanced-4")] {
             look::select(&mut s, tabs - 1, row);

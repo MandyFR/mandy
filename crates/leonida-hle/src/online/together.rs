@@ -221,7 +221,7 @@ pub(super) fn step() {
     let tell = crate::online_hud::tell;
     let ask = |what: String| match key_text() {
         Some(key) => format!("{what} ({})", format("online.hud.accept", &[&key])),
-        None => format!("{what} (F4)"),
+        None => format!("{what} ({})", crate::settings::trainer_key_text()),
     };
     let now = Instant::now();
     for happened in gifts::happened() {

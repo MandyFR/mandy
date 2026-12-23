@@ -2,7 +2,7 @@
 //! moves the menu and paints it when it changes; a present asks what there
 //! is to do ([`knobs::work`], one atomic load, all a present pays while the
 //! menu is closed) and takes the newest picture when it is open
-//! ([`frame`]). Closed, the thread looks at F4 and the pads sixty times a
+//! ([`frame`]). Closed, the thread looks at its key and the pads sixty times a
 //! second. `LEONIDA_MENU_OPEN=1` starts it open, for a test with no
 //! keyboard.
 
@@ -243,7 +243,7 @@ pub struct App {
     pub backend: Leonida,
     fonts: Option<Fonts>,
     source: Box<dyn FontSource + Send>,
-    last: Option<(View, f32)>,
+    last: Option<(View, f32, u8)>,
     painted_at: Option<Instant>,
     /// The generation of the Lua mods' pages the menu was made from.
     /// The mods' and the Together page's.
@@ -294,10 +294,12 @@ impl App {
             self.menu.tell(line, warns);
         }
         let view = crate::i18n_trainer::view(self.menu.view(&self.backend));
+        // (Painted beside the page: `crate::paint`.)
+        let key = crate::input::toggle_key();
         if self
             .last
             .as_ref()
-            .is_some_and(|(v, s)| *v == view && *s == scale)
+            .is_some_and(|(v, s, k)| *v == view && *s == scale && *k == key)
         {
             return None;
         }
@@ -318,7 +320,7 @@ impl App {
         }
         fonts.learn(&*self.source, texts);
         let layers = paint(&view, fonts);
-        self.last = Some((view, scale));
+        self.last = Some((view, scale, key));
         self.painted_at = Some(Instant::now());
         Some(layers)
     }
@@ -436,7 +438,7 @@ fn run() {
                 || app
                     .last
                     .as_ref()
-                    .is_some_and(|(_, s)| *s != scale_for(HEIGHT.load(Ordering::Relaxed)))
+                    .is_some_and(|(_, s, _)| *s != scale_for(HEIGHT.load(Ordering::Relaxed)))
             {
                 if let Some(layers) = app.repaint(scale_for(HEIGHT.load(Ordering::Relaxed))) {
                     version += 1;

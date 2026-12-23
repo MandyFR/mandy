@@ -25,7 +25,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+/// Not the menu's: F7 (or the player's key, `mouse::first_person_key`) switches the `first_person` option, menu open or
+/// not.
 pub const FIRST_PERSON: u32 = 0x200;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
@@ -722,6 +723,12 @@ pub(super) fn start_rebind(s: &mut State, control: usize) {
 /// leaves it with none.
 fn bind(s: &mut State, control: usize, vk: u8) {
     let key = mouse::CONTROLS[control].key;
+    if !matches!(vk, 0x1B | 0x2E)
+        && let Some(why) = mouse::refused(key, vk)
+    {
+        s.menu.note = Some(leonida_core::i18n::format(why, &[&mouse::key_name(vk)]));
+        return;
+    }
     let done = match vk {
         0x1B => {
             s.menu.note = Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
@@ -828,14 +835,29 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
 }
 
-pub(super) fn setting_label(def: &leonida_game::settings::Setting) -> &str {
-    let key = format!("setting.{}.label", def.key);
-    leonida_core::i18n::lookup(&key).unwrap_or(def.label)
+/// What opens the trainer menu, for the texts that name it: its key, or the pad's buttons where it has none.
+pub(crate) fn trainer_key_text() -> String {
+    leonida_menu::input::toggle_name().unwrap_or_else(|| "LB + RB + Menu".to_owned())
 }
 
-pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> &str {
+/// `text` with [`trainer_key_text`] where it names it (`{0}`).
+pub(super) fn naming_trainer(text: &str) -> String {
+    text.replace("{0}", &trainer_key_text())
+}
+
+pub(super) fn setting_label(def: &leonida_game::settings::Setting) -> String {
+    let key = format!("setting.{}.label", def.key);
+    naming_trainer(leonida_core::i18n::lookup(&key).unwrap_or(def.label))
+}
+
+pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> String {
+    if def.key == "first_person"
+        && let Some(key) = leonida_menu::input::function_name(mouse::first_person_key())
+    {
+        return leonida_core::i18n::format("setting.first_person.about_key", &[&key]);
+    }
     let key = format!("setting.{}.about", def.key);
-    leonida_core::i18n::lookup(&key).unwrap_or(def.about)
+    naming_trainer(leonida_core::i18n::lookup(&key).unwrap_or(def.about))
 }
 
 /// The menu as it stands, shown from the next present (the review of the
@@ -844,6 +866,43 @@ fn show(s: &State) {
     if !super::cards::show(s) {
         super::cards::retire();
         overlay::hide();
+    }
+}
+
+#[cfg(test)]
+mod function_key_tests {
+    /// F4 and F7 can be other keys: no text names one of them, those that did have the place of the key.
+    #[test]
+    fn no_text_names_a_function_key_that_can_be_changed() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut languages = 0;
+        for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            languages += 1;
+            for line in text.lines().filter(|line| line.contains("F4") || line.contains("F7")) {
+                panic!("{file:?}: {line}");
+            }
+            let named = [
+                "setting.trainer.label", "setting.trainer.about", "look.menu_size.about", "online.share.about",
+                "setting.first_person.about_key", "look.key.taken",
+            ];
+            for key in named {
+                let line = text.lines().find(|line| line.contains(&format!("\"{key}\""))).unwrap_or_else(|| panic!("{file:?}: {key}"));
+                assert_eq!(line.matches("{0}").count(), 1, "{file:?}: {line}");
+            }
+        }
+        assert_eq!(languages, 11);
+    }
+
+    #[test]
+    fn a_text_has_the_key_that_is_set() {
+        let trainer = leonida_game::settings::SETTINGS.iter().find(|s| s.key == "trainer").unwrap();
+        // (F4: the tests' keyboard is as it came.)
+        let (label, about) = (super::setting_label(trainer), super::setting_about(trainer));
+        assert!(label.contains("F4") && about.contains("F4"), "{label}: {about}");
+        let view = leonida_game::settings::SETTINGS.iter().find(|s| s.key == "first_person").unwrap();
+        assert!(super::setting_about(view).contains("F7"));
+        assert_eq!(super::naming_trainer("{0}, F1"), "F4, F1");
     }
 }
 

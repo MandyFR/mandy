@@ -46,6 +46,7 @@ pub use menu::{
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub(crate) use menu::trainer_key_text;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).

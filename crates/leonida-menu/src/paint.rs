@@ -298,8 +298,11 @@ fn header(c: &mut style::Canvas, fonts: &Fonts, view: &View, (left, right): (f32
     let (first, under) = ((px(10.0), px(18.0)), (px(30.0), px(24.0)));
     let parts = s * PARTS;
 
-    let cap = right - settings::keycap_width(&fonts.key, parts, "F4");
-    settings::keycap(c, &fonts.key, parts, cap, first.0 + (first.1 - size::KEY * parts) / 2.0, "F4", false);
+    let mut cap = right;
+    if let Some(key) = crate::input::toggle_name() {
+        cap -= settings::keycap_width(&fonts.key, parts, &key);
+        settings::keycap(c, &fonts.key, parts, cap, first.0 + (first.1 - size::KEY * parts) / 2.0, &key, false);
+    }
     let base = style::baseline(&fonts.bold, under.0, under.1);
     c.text_right(&fonts.small, right, base, &view.counter, ink::MUTED);
     let under_room = title_room(fonts, &view.counter);

@@ -21,7 +21,7 @@ pub(super) const FILLED: &[Entry] = &[
     ("Deleted {}.", ["Supprimé : {}.", "Borrado: {}.", "Excluído: {}.", "Gelöscht: {}.", "Eliminato: {}.", "Usunięto: {}.", "Silindi: {}.", "Удалено: {}.", "已删除：{}。", "已刪除：{}。"]),
     ("Position {}", ["Position {}", "Posición {}", "Posição {}", "Position {}", "Posizione {}", "Pozycja {}", "Konum {}", "Позиция {}", "位置 {}", "位置 {}"]),
     ("To: {}", ["Pour : {}", "Para: {}", "Para: {}", "Für: {}", "Per: {}", "Dla: {}", "Kime: {}", "Кому: {}", "送给：{}", "送給：{}"]),
-    ("Mandy Trainer, Leonida {}. F4 opens and closes it.", ["Mandy Trainer, Leonida {}. F4 l'ouvre et le ferme.", "Mandy Trainer, Leonida {}. F4 lo abre y lo cierra.", "Mandy Trainer, Leonida {}. F4 abre e fecha.", "Mandy Trainer, Leonida {}. F4 öffnet und schließt es.", "Mandy Trainer, Leonida {}. F4 lo apre e lo chiude.", "Mandy Trainer, Leonida {}. F4 otwiera i zamyka menu.", "Mandy Trainer, Leonida {}. F4 açar ve kapatır.", "Mandy Trainer, Leonida {}. F4 открывает и закрывает меню.", "Mandy Trainer, Leonida {}。按 F4 打开或关闭。", "Mandy Trainer, Leonida {}。按 F4 開啟或關閉。"]),
+    ("Mandy Trainer, Leonida {}.", ["Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}.", "Mandy Trainer, Leonida {}。", "Mandy Trainer, Leonida {}。"]),
     ("asked the title to set the player at {}", ["Téléportation demandée : {}", "Teletransporte pedido: {}", "Teletransporte pedido: {}", "Teleport angefordert: {}", "teletrasporto richiesto: {}", "zażądano teleportacji: {}", "ışınlanma istendi: {}", "Запрошена телепортация: {}", "已请求传送：{}", "已請求傳送：{}"]),
 ];
 
