@@ -33,6 +33,8 @@ const STANDS_SAID_MS: u64 = 5_000;
 /// until it came. The rest waits for the next.
 const HARM_AT_ONCE: usize = 6;
 const STATES_AT_ONCE: usize = 10;
+/// A car's colours are read this often, and said again after that.
+const COLOURS_MS: u64 = 10_000;
 /// Nothing of the ground is seen from higher over it than this, in metres.
 const HIGH_M: f32 = 500.0;
 /// One that is on a guest's list already counts this much nearer.
@@ -170,6 +172,8 @@ struct SeenBefore {
     at: [f32; 3],
     at_ms: u64,
     looked_at: [f32; 3],
+    colours: [Option<[u8; 3]>; 2],
+    colours_ms: u64,
 }
 
 /// The last a guest was told of one.
@@ -184,6 +188,7 @@ struct ToldOf {
     word: Option<crate::coop::WorldSyncEntity>,
     state: SeenState,
     state_ms: u64,
+    colours_ms: u64,
 }
 
 /// One guest's list.
@@ -274,7 +279,18 @@ impl Views {
                 _ => {
                     let model = read_entity_model_hash64(entity);
                     let state = SeenState::default();
-                    self.known.insert(number, SeenBefore { entity, model, state, state_ms: 0, at, at_ms: 0, looked_at: at });
+                    let new = SeenBefore {
+                        entity,
+                        model,
+                        state,
+                        state_ms: 0,
+                        at,
+                        at_ms: 0,
+                        looked_at: at,
+                        colours: [None; 2],
+                        colours_ms: 0,
+                    };
+                    self.known.insert(number, new);
                 }
             }
             // (One that waits at a light has moved, and will: it is seen from as far as before.)
@@ -333,6 +349,7 @@ impl Views {
                 word: None,
                 state: SeenState::default(),
                 state_ms: 0,
+                colours_ms: 0,
             });
         }
     }
@@ -391,6 +408,16 @@ impl Views {
         (known.model != 0).then_some((word, known.state))
     }
 
+    fn colours_of(&mut self, base: u64, rvas: &RvaTable, number: u32, entity: u64, now_ms: u64) -> [Option<[u8; 3]>; 2] {
+        let Some(known) = self.known.get_mut(&number).filter(|k| k.entity == entity) else { return [None; 2] };
+        if known.colours_ms == 0 || now_ms.saturating_sub(known.colours_ms) >= COLOURS_MS {
+            known.colours =
+                [read_vehicle_primary_rgb_2tier(base, rvas, entity), read_vehicle_secondary_rgb_2tier(base, rvas, entity)];
+            known.colours_ms = now_ms.max(1);
+        }
+        known.colours
+    }
+
     /// What there is to tell this guest now.
     fn news(
         &mut self,
@@ -417,6 +444,13 @@ impl Views {
                 one.times = if first { 0 } else { one.times.saturating_add(1) };
                 (one.word, one.ms) = (Some(word), now_ms);
                 if word.is_veh { news.cars.push(word) } else { news.people.push(word) }
+            }
+            if word.is_veh && colours_are_told() && (one.times < 3 || now_ms.saturating_sub(one.colours_ms) >= COLOURS_MS) {
+                one.colours_ms = now_ms;
+                let colours = self.colours_of(base, rvas, *number, one.entity, now_ms);
+                if colours != [None; 2] {
+                    news.colours.push(crate::coop::CarColours { net_id: *number, colours });
+                }
             }
             if word.is_veh {
                 let harm = state.harm.steady_state();
@@ -589,6 +623,12 @@ fn weapon_in_use(base: u64, rvas: &RvaTable, number: u32) -> u32 {
     what.and_then(|what| trainer::safe_read::<u32>((what + rvas.item_info_hash) as usize)).unwrap_or(0)
 }
 
+/// `LEONIDA_ONLINE_COLOURS=1`, on the host's PC: its cars have their colours at the guests' too.
+fn colours_are_told() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switched("LEONIDA_ONLINE_COLOURS", "1"))
+}
+
 /// Once an update, for a host.
 fn step_far_streets(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_>) {
     let now_ms = hook_monotonic_ms();
@@ -687,6 +727,39 @@ fn keep_what_is_named(slots: &mut [CoopWorldSyncSlot], now: Instant) {
         } else {
             // The streets are the guest's own again: it goes in its time, not all of them at once.
             slot.last_rx_instant = slot.last_rx_instant.min(now);
+        }
+    }
+}
+
+/// The host's cars here that have their colours: address, the title's number, and the two.
+static PAINTED: Mutex<Vec<(u64, u32, [Option<[u8; 3]>; 2])>> = Mutex::new(Vec::new());
+/// Farther than this no colour is put on, and no more than so many cars are painted at one look.
+const PAINTED_WITHIN_M: f32 = 140.0;
+const PAINTED_AT_ONCE: usize = 2;
+
+/// Now and then: the host's cars here get the colours the host said, once each, as another player's do.
+fn paint_the_hosts_cars(rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3]) {
+    let mut painted = PAINTED.lock().unwrap_or_else(|e| e.into_inner());
+    painted.retain(|p| slots.iter().any(|s| s.is_veh && s.ent_ptr == p.0) && entity_number(rvas, p.0) == p.1);
+    let mut now = 0;
+    for slot in slots.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000 && near(s.target_pos, player, PAINTED_WITHIN_M)) {
+        let Some(colours) = crate::coop::leonida_colours_of(slot.net_id).filter(|c| *c != [None; 2]) else { continue };
+        let this = (slot.ent_ptr, entity_number(rvas, slot.ent_ptr), colours);
+        if painted.contains(&this) {
+            continue;
+        }
+        painted.retain(|p| p.0 != this.0);
+        painted.push(this);
+        let flag = |at: usize, flag: u8| if colours[at].is_some() { flag } else { 0 };
+        let look = Thing {
+            colours: colours.map(Option::unwrap_or_default),
+            flags: flag(0, menyoo_mp_proto::THING_COLOUR) | flag(1, menyoo_mp_proto::THING_COLOUR_2),
+            ..Thing::default()
+        };
+        paint_later(this.0, this.1, &look);
+        now += 1;
+        if now >= PAINTED_AT_ONCE {
+            break;
         }
     }
 }
@@ -971,6 +1044,30 @@ mod leonida_far_tests {
             let (kb, ms, longest) = a_busy_street(guests, MOST);
             println!("{guests} guests: {kb:.1} kB a second, {ms:.2} ms each time, {longest:.2} at most");
         }
+    }
+
+    /// The colours the host said are put on once, on each car they are of.
+    #[test]
+    fn the_hosts_cars_get_their_colours_once() {
+        let t = title();
+        PAINTED.lock().unwrap().clear();
+        COPIES_TO_PAINT.lock().unwrap().clear();
+        let (red, blue) = (Some([200, 0, 0]), Some([0, 0, 200]));
+        let cars: Vec<u64> = (0..3).map(|i| t.make(Kind::Vehicle, from_host(10.0 * i as f32, 0.0))).collect();
+        let mut slots: Vec<_> = (0..3).map(|i| leonida_streets_tests::slot(i + 1, HOST)).collect();
+        slots.iter_mut().zip(&cars).for_each(|(s, car)| s.ent_ptr = *car);
+        (1..=3).for_each(|id| crate::coop::leonida_colours_for_tests(id, [red, None]));
+        let waiting = || COPIES_TO_PAINT.lock().unwrap().iter().map(|w| (w.entity, w.colours)).collect::<Vec<_>>();
+        paint_the_hosts_cars(&t.table, &slots, HOST);
+        assert_eq!(waiting(), [(cars[0], [red, None]), (cars[1], [red, None])], "two at a time");
+        (0..5).for_each(|_| paint_the_hosts_cars(&t.table, &slots, HOST));
+        assert_eq!(waiting().len(), 3);
+        // The host has it painted: it is put on anew.
+        crate::coop::leonida_colours_for_tests(2, [blue, None]);
+        paint_the_hosts_cars(&t.table, &slots, HOST);
+        assert_eq!(waiting().last(), Some(&(cars[1], [blue, None])));
+        COPIES_TO_PAINT.lock().unwrap().clear();
+        crate::coop::leonida_forget_named_for_tests();
     }
 
     /// What is on the host's list stays without another word, what is not goes, and nothing goes at once when the streets

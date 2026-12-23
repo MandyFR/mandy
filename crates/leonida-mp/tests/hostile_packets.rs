@@ -224,6 +224,9 @@ fn check_mycp(p: &MycpPacket) {
                 }
             }
         },
+        MycpPacket::Colours(c) => {
+            assert!(c.host_peer_id != 0 && c.cars.len() <= leonida_mp::named::COLOURS_MOST);
+        }
         MycpPacket::Named(n) => {
             assert!(n.host_peer_id != 0);
             assert!(n.vehicles.len() + n.people.len() <= leonida_mp::named::NAMED_MOST);

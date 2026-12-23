@@ -591,6 +591,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         }
         if seq.is_multiple_of(with.frames.max(1) as u16) {
             host.pass_on(HOST_ID, &crate::streets::names(HOST_ID, seq, &around).encode(), now);
+            host.pass_on(HOST_ID, &crate::streets::colours(HOST_ID, &around).encode(), now);
         }
         // The car it drives is one it made appear: there before it gets in and after it is out.
         if seq.is_multiple_of(with.frames.max(1) as u16) {

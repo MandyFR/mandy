@@ -6,7 +6,9 @@
 // each thing as often as it matters to them, and once a second all of it by number (`named.rs`). An older game goes on
 // getting what it got, packet for packet.
 
-use menyoo_mp_proto::named::NamedPacket;
+use menyoo_mp_proto::named::{COLOURS_MOST, ColoursPacket, NamedPacket};
+
+pub(crate) use menyoo_mp_proto::named::CarColours;
 
 /// The streets around a guest are the host's while they are this near each other, and until they are that far, in metres
 /// on the map: how high the one flies over the other does not count, up to [`SHARED_HEIGHT_M`].
@@ -74,6 +76,8 @@ pub(crate) struct StreetNews {
     /// Said until it came: how a car was harmed. And once: how somebody is, which is said again anyway.
     pub(crate) harm: Vec<(u32, VehDamageSnapshot)>,
     pub(crate) states: Vec<WorldNpcCombatStateCmd>,
+    /// The colours of cars they get for the first time, a few times over.
+    pub(crate) colours: Vec<CarColours>,
     /// Everything they are to have, when it is time to say it: the cars, the people, and whether the streets are shared.
     pub(crate) named: Option<(Vec<u32>, Vec<u32>, bool)>,
 }
@@ -94,6 +98,7 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         packets.push(NamedPacket { host_peer_id: me, seq, shares, vehicles, people }.encode());
     }
+    packets.extend(news.colours.chunks(COLOURS_MOST).map(|cars| ColoursPacket { host_peer_id: me, cars: cars.to_vec() }.encode()));
     packets.extend(news.states.iter().map(|s| {
         let kind = CoopEventKind::WorldNpcCombatState {
             net_ent_id: s.net_ent_id,
@@ -174,6 +179,29 @@ fn hear_named(rt: &CoopRuntime, heard: NamedPacket, now_ms: u64) {
     LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Relaxed);
 }
 
+/// The colours the host said of the cars on its list, by number.
+static CAR_COLOURS: Mutex<std::collections::BTreeMap<u32, [Option<[u8; 3]>; 2]>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn car_colours() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, [Option<[u8; 3]>; 2]>> {
+    CAR_COLOURS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hear_colours(rt: &CoopRuntime, heard: ColoursPacket) {
+    if rt.mode != COOP_MODE_CLIENT || !speaks_for_host(rt, heard.host_peer_id) || !leonida_far_is_on() {
+        return;
+    }
+    let mut all = car_colours();
+    // (Those of cars that are on no list any more go with the next one.)
+    if all.len() < 1_000 {
+        all.extend(heard.cars.into_iter().map(|c| (c.net_id, c.colours)));
+    }
+}
+
+/// The colours the host's car `net_id` has, if they were said.
+pub(crate) fn leonida_colours_of(net_id: u32) -> Option<[Option<[u8; 3]>; 2]> {
+    car_colours().get(&net_id).copied()
+}
+
 /// For a guest: whether the host sends them a list of their own.
 pub(crate) fn leonida_named_by_the_host() -> bool {
     current_mode() == COOP_MODE_CLIENT
@@ -184,10 +212,15 @@ pub(crate) fn leonida_named_by_the_host() -> bool {
 pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
     let mut last = last_named();
     let last = last.as_mut()?;
-    std::mem::take(&mut last.news).then(|| (last.vehicles.clone(), last.people.clone()))
+    if !std::mem::take(&mut last.news) {
+        return None;
+    }
+    car_colours().retain(|id, _| last.vehicles.contains(id));
+    Some((last.vehicles.clone(), last.people.clone()))
 }
 
 fn forget_named() {
+    car_colours().clear();
     *last_named() = None;
 }
 
@@ -196,6 +229,11 @@ fn forget_named() {
 pub(crate) fn leonida_named_for_tests(vehicles: &[u32], people: &[u32]) {
     let (at_ms, vehicles, people) = (coop_now_ms(), vehicles.to_vec(), people.to_vec());
     *last_named() = Some(LastNamed { host: 1, seq: 1, at_ms, news: true, vehicles, people });
+}
+
+#[cfg(test)]
+pub(crate) fn leonida_colours_for_tests(net_id: u32, colours: [Option<[u8; 3]>; 2]) {
+    car_colours().insert(net_id, colours);
 }
 
 #[cfg(test)]

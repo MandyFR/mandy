@@ -72,10 +72,89 @@ impl NamedPacket {
     }
 }
 
+/// The packet's kind that has the colours of some of the host's cars, said a few times when a guest first gets them.
+pub const PKT_COLOURS: u8 = 0xAC;
+const COLOURS_HEAD: usize = 14;
+const COLOURS_EACH: usize = 11;
+pub const COLOURS_MOST: usize = 100;
+
+/// The two colours a car is painted in, of those that are known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CarColours {
+    pub net_id: u32,
+    pub colours: [Option<[u8; 3]>; 2],
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColoursPacket {
+    pub host_peer_id: u32,
+    pub cars: Vec<CarColours>,
+}
+
+impl ColoursPacket {
+    pub fn encode(&self) -> Vec<u8> {
+        let cars = &self.cars[..self.cars.len().min(COLOURS_MOST)];
+        let mut w = WireWriter::with_capacity(COLOURS_HEAD + COLOURS_EACH * cars.len());
+        w.write_bytes(&COOP_MAGIC);
+        w.write_bytes(&[COOP_PROTO_VER, PKT_COLOURS, MARK, VERSION]);
+        w.write_u32(self.host_peer_id);
+        w.write_u16(cars.len() as u16);
+        for car in cars {
+            let [first, second] = car.colours;
+            w.write_u32(car.net_id);
+            w.write_u8(u8::from(first.is_some()) | u8::from(second.is_some()) << 1);
+            w.write_bytes(&first.unwrap_or_default());
+            w.write_bytes(&second.unwrap_or_default());
+        }
+        w.into_vec()
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < COLOURS_HEAD
+            || buf[..4] != COOP_MAGIC
+            || buf[4..8] != [COOP_PROTO_VER, PKT_COLOURS, MARK, VERSION]
+        {
+            return None;
+        }
+        let mut r = WireReader::new(&buf[8..]);
+        let (host_peer_id, count) = (r.read_u32()?, usize::from(r.read_u16()?));
+        if host_peer_id == 0
+            || count > COLOURS_MOST
+            || buf.len() != COLOURS_HEAD + COLOURS_EACH * count
+        {
+            return None;
+        }
+        let colour = |r: &mut WireReader<'_>| Some([r.read_u8()?, r.read_u8()?, r.read_u8()?]);
+        let mut one = || {
+            let (net_id, known) = (r.read_u32()?, r.read_u8()?);
+            let (first, second) = (colour(&mut r)?, colour(&mut r)?);
+            let colours = [(known & 1 != 0).then_some(first), (known & 2 != 0).then_some(second)];
+            Some(CarColours { net_id, colours })
+        };
+        let cars = (0..count).map(|_| one()).collect::<Option<Vec<_>>>()?;
+        Some(Self { host_peer_id, cars })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::myrl::MAX_RELAY_INNER_PAYLOAD;
+
+    #[test]
+    fn colours_are_read_as_they_were_written() {
+        let car = |net_id, a, b| CarColours { net_id, colours: [a, b] };
+        let some = ColoursPacket {
+            host_peer_id: 3,
+            cars: alloc::vec![car(5, Some([1, 2, 3]), None), car(6, None, Some([0, 0, 0])), car(7, None, None)],
+        };
+        let bytes = some.encode();
+        assert_eq!(ColoursPacket::decode(&bytes), Some(some.clone()));
+        (0..bytes.len()).for_each(|n| assert_eq!(ColoursPacket::decode(&bytes[..n]), None));
+        let full = ColoursPacket { cars: alloc::vec![car(5, None, None); 300], ..some };
+        assert!(full.encode().len() <= MAX_RELAY_INNER_PAYLOAD);
+        assert_eq!(ColoursPacket::decode(&full.encode()).map(|p| p.cars.len()), Some(COLOURS_MOST));
+    }
 
     #[test]
     fn it_is_read_as_it_was_written_and_nothing_else_is() {

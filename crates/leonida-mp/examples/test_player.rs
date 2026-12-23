@@ -87,7 +87,8 @@ Faux joueur de test pour le multijoueur.
     --passants 0xCLE  six passants de ce modèle, par sa clé de 64 bits
     --avion 0xCLE     à 800 m à l'est, un appareil décolle vers le nord toutes les 90 s (roule 18 s, puis
                       monte) : ce modèle, sinon un hélicoptère
-    --garees N        N voitures garées de plus en cercles, de 45 m à 90 m (0 ; 150 au plus)
+    --garees N        N voitures garées de plus en cercles, de 45 m à 90 m, rouges, vertes et bleues
+                      (0 ; 150 au plus)
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)

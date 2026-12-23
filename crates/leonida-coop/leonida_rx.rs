@@ -43,6 +43,7 @@ fn packet_speaker(packet: &MycpPacket) -> u32 {
         MycpPacket::Doors(p) => p.peer_id,
         MycpPacket::Burns(p) => p.peer_id,
         MycpPacket::Named(p) => p.host_peer_id,
+        MycpPacket::Colours(p) => p.host_peer_id,
         MycpPacket::KillNotice(p) => p.victim_peer_id,
     }
 }

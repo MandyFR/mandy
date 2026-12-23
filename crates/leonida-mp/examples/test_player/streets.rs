@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 use leonida_mp::looks::LooksPacket;
-use leonida_mp::named::NamedPacket;
+use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket};
 use leonida_mp::*;
 
 /// Room for six hundred things, in dozens.
@@ -122,6 +122,14 @@ pub fn from_afar(middle: [f32; 3], t: f32, aircraft: u64, parked: u32) -> Vec<Wo
         }
     }));
     all
+}
+
+/// The parked cars of [`from_afar`] are red, green and blue in turn.
+pub fn colours(host: u32, all: &[WorldSyncEntity]) -> ColoursPacket {
+    const THREE: [[u8; 3]; 3] = [[210, 20, 20], [20, 170, 40], [20, 50, 210]];
+    let parked = all.iter().filter(|e| e.net_id >= 1_000).take(COLOURS_MOST);
+    let cars = parked.map(|e| CarColours { net_id: e.net_id, colours: [Some(THREE[e.net_id as usize % 3]); 2] });
+    ColoursPacket { host_peer_id: host, cars: cars.collect() }
 }
 
 /// Everything a guest is to have of `all`, by number.
