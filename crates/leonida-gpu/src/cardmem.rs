@@ -512,6 +512,12 @@ pub(crate) fn figures_held() -> Option<Figures> {
     l.figures
 }
 
+/// The figures of the last look, however old, without asking the system and
+/// without waiting: `None` while another thread looks.
+pub(crate) fn figures_last() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
+}
+
 /// The texture detail the player asked for (`leonida_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is

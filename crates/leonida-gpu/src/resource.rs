@@ -1925,7 +1925,7 @@ fn make_hosted(this: This) -> Option<Made> {
         );
     }
     let mut host = HostTexture::new(texture, layout);
-    host.pooled = at != 0 && crate::poolheap::pooled(&host.texture);
+    host.pooled = at != 0 && crate::poolheap::pooled(at, &host.texture);
     if host.pooled && !clear.is_null() && !crate::barriers::typeless(r.desc.format) {
         // SAFETY: the title passes a whole clear value: a format, then
         // four floats for a colour target.
@@ -2286,6 +2286,9 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
+        if self.pooled && crate::poolheap::watch::on() {
+            crate::poolheap::watch::stated(&self.texture, layout);
+        }
     }
 
     /// The layout of subresource `index` once the barriers `then` (their range, the layout each

@@ -106,7 +106,7 @@ use crate::host::HostList;
 pub(crate) mod exposure;
 mod recorder;
 mod zeros;
-pub(crate) use zeros::typeless;
+pub(crate) use zeros::{pictures, typeless};
 pub(crate) use recorder::{ComputePass, Recorder, Stamped};
 use recorder::plain;
 
@@ -1683,6 +1683,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         for (slot, resource, at, layout) in read.let_go.drain(..) {
             crate::rr::gbuffer::copy_let_go(list, slot, resource, &read.copies[at], layout);
+        }
+        if crate::poolheap::watch::on() {
+            // What the call is done with and what it takes anew, ahead of the rest.
+            for (texture, &(at, _)) in read.textures.iter().zip(&read.says).filter(|(t, _)| t.layout.contains(&LAYOUT_UNDEFINED)) {
+                list.stated(&read.copies[at], texture.sub, LAYOUT_UNDEFINED, false);
+            }
         }
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);

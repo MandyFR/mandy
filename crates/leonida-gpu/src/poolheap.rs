@@ -81,7 +81,8 @@
 //! of one scrambles the whole shared tile of the other (seen as a fringe at
 //! the water's edge). Overlapping whole on every page they share, nothing
 //! of either is kept there on the console either, and they share as the
-//! title has them.
+//! title has them. (Whether so many must be is [`part`]'s, `LEONIDA_ALIAS_PART`,
+//! and what the title has in use at once is looked at by [`watch`].)
 //!
 //! **Formats kept apart** ([`kept_apart_by`], in both layouts).
 //! Overlapping whole on every page they share is not enough for the HDR
@@ -212,10 +213,14 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2,
     D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::Interface;
 
 mod apart;
+mod part;
+pub(crate) mod watch;
 
 const PAGE: usize = 64 << 10;
 
@@ -815,13 +820,17 @@ pub(crate) fn refused() {
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 
-/// Whether `resource` lies in a heap it holds ([`hold`]): of a texture, the
-/// alias pool's.
-pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+/// Whether `resource`, the host copy of the title's at address `at`, lies in a
+/// heap it holds ([`hold`]): of a texture, the alias pool's.
+pub(crate) fn pooled(at: usize, resource: &ID3D12Resource) -> bool {
     let mut size = 0u32;
     // SAFETY: a plain query; only the size is asked for.
     let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
-    asked.is_ok() && size != 0
+    let pooled = asked.is_ok() && size != 0;
+    if pooled {
+        watch::made(at, resource);
+    }
+    pooled
 }
 
 /// The address of the heap `resource` lies in and holds ([`hold`]).
@@ -1274,6 +1283,7 @@ fn in_part(a: &[Span], b: &[Span]) -> bool {
 /// two share nothing, and the layout gives them no heap tile in common
 /// ([`tiles::lay_out`]). Overlapping whole on every page they share, they
 /// share as the title has them. How many pairs.
+#[cfg_attr(not(test), allow(dead_code))]
 fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
     let mut apart = 0;
     for i in 0..spans.len() {
@@ -1286,17 +1296,6 @@ fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
         }
     }
     apart
-}
-
-/// Whether `a` and `b` have bytes on one page and none of them in common there:
-/// the title may use both at once. (Where they have some in common on every
-/// page they share, it can only use one after the other.)
-fn side_by_side(a: &[Span], b: &[Span]) -> bool {
-    a.iter().any(|&(page, ..)| {
-        let on = |spans: &[Span]| spans.iter().copied().filter(|s| s.0 == page).collect::<Vec<_>>();
-        let theirs = on(b);
-        !theirs.is_empty() && common_bytes(&on(a), &theirs) == 0
-    })
 }
 
 /// The formats whose members share with no other (module comment, "Formats
@@ -1321,10 +1320,13 @@ impl Own {
     /// format but the light targets of half another's size
     /// ([`light_of_half_a_size`]).
     const HALF: i32 = -1;
+    /// The word `read`: those, and the other kinds the title reads before it
+    /// writes them ([`read_first`]). The default with `LEONIDA_ALIAS_PART`.
+    const READ: i32 = -2;
 
-    fn parse(value: Option<&str>) -> Self {
+    fn parse(value: Option<&str>, unset: i32) -> Self {
         let Some(value) = value else {
-            return Self { formats: vec![Self::HALF], rejected: Vec::new(), by_default: true };
+            return Self { formats: vec![unset], rejected: Vec::new(), by_default: true };
         };
         if ["0", "off", "false", "no", "none"].iter().any(|off| value.trim().eq_ignore_ascii_case(off)) {
             return Self { formats: Vec::new(), rejected: Vec::new(), by_default: false };
@@ -1334,6 +1336,7 @@ impl Own {
             let format = match word.parse::<i32>() {
                 Ok(format) if format > 0 => format,
                 _ if word.eq_ignore_ascii_case("half") => Self::HALF,
+                _ if word.eq_ignore_ascii_case("read") => Self::READ,
                 _ => {
                     rejected.push(word.to_owned());
                     continue;
@@ -1348,11 +1351,12 @@ impl Own {
 
     fn current() -> &'static Self {
         static OWN: std::sync::LazyLock<Own> = std::sync::LazyLock::new(|| {
-            let own = Own::parse(std::env::var("LEONIDA_ALIAS_OWN").ok().as_deref());
+            let unset = if part::Level::current() == part::Level::Off { Own::HALF } else { Own::READ };
+            let own = Own::parse(std::env::var("LEONIDA_ALIAS_OWN").ok().as_deref(), unset);
             if !own.rejected.is_empty() {
                 tracing::warn!(
                     rejected = ?own.rejected,
-                    "alias pool: LEONIDA_ALIAS_OWN: words that are no DXGI format number above 0 nor `half` left out"
+                    "alias pool: LEONIDA_ALIAS_OWN: words that are no DXGI format number above 0, `half` nor `read` left out"
                 );
             }
             tracing::info!(formats = own_text(&own.formats), "alias pool: formats kept on their own (LEONIDA_ALIAS_OWN)");
@@ -1363,13 +1367,21 @@ impl Own {
 
     /// Whether a member of `format` may be one that `formats` keeps apart.
     fn may_name(formats: &[i32], format: DXGI_FORMAT) -> bool {
-        formats.contains(&format.0) || (formats.contains(&Self::HALF) && format == DXGI_FORMAT_R11G11B10_FLOAT)
+        let light = format == DXGI_FORMAT_R11G11B10_FLOAT;
+        formats.contains(&format.0)
+            || (formats.contains(&Self::HALF) && light)
+            || (formats.contains(&Self::READ)
+                && (light || matches!(format, DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R8G8_UNORM)))
     }
 }
 
 /// The list as it is written: `half, 10`.
 fn own_text(formats: &[i32]) -> String {
-    let word = |&f: &i32| if f == Own::HALF { "half".to_owned() } else { f.to_string() };
+    let word = |&f: &i32| match f {
+        Own::HALF => "half".to_owned(),
+        Own::READ => "read".to_owned(),
+        f => f.to_string(),
+    };
     formats.iter().map(word).collect::<Vec<_>>().join(", ")
 }
 
@@ -1382,10 +1394,40 @@ fn light_of_half_a_size<'a>(desc: &D3D12_RESOURCE_DESC, mut all: impl Iterator<I
             && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
             && (d.MipLevels, d.DepthOrArraySize) == (1, 1)
     };
-    let half = |side: u64, whole: u64| side == whole / 2 || side == whole.div_ceil(2);
     light(desc)
         && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        && all.any(|d| light(d) && half(desc.Width, d.Width) && half(desc.Height.into(), d.Height.into()))
+        && all.any(|d| light(d) && half_the_size(desc, d))
+}
+
+/// Whether each side of `a` is the half of `b`'s, rounded down or up.
+fn half_the_size(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    let half = |side: u64, whole: u64| side == whole / 2 || side == whole.div_ceil(2);
+    half(a.Width, b.Width) && half(a.Height.into(), b.Height.into())
+}
+
+/// The kinds the title's shaders read before they write them, beside the light
+/// targets of half a size (`half`, one of which `trace` is): the chains of four
+/// mips of RGBA16F shaders write at that size or that size on 8, and the
+/// R8G8_UNORM targets of twice it. By the same tour as those of
+/// `barriers/zeros/kinds.txt` marked `read`, which are given zeros instead with
+/// `LEONIDA_DISCARD_ZERO=need`: here nothing is known of the pictures' sizes, so
+/// they go by the light targets'.
+fn read_first(desc: &D3D12_RESOURCE_DESC, trace: &D3D12_RESOURCE_DESC) -> bool {
+    let on_8 = |side: u64, of: u64| side == of || side == of.next_multiple_of(8);
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 {
+        return false;
+    }
+    match (desc.Format, desc.MipLevels) {
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, 4) => {
+            desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                && on_8(desc.Width, trace.Width)
+                && on_8(desc.Height.into(), trace.Height.into())
+        }
+        (DXGI_FORMAT_R8G8_UNORM, 1) => {
+            desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && half_the_size(trace, desc)
+        }
+        _ => false,
+    }
 }
 
 /// The members `formats` keeps apart from every other ([`Own`]). Where it asks
@@ -1393,11 +1435,14 @@ fn light_of_half_a_size<'a>(desc: &D3D12_RESOURCE_DESC, mut all: impl Iterator<I
 /// they were taken for: then every member of that format, as before the word.
 fn alone(members: &[Formed], formats: &[i32]) -> Vec<bool> {
     let all = || members.iter().map(|m| &m.desc);
-    let asked = formats.contains(&Own::HALF);
+    let asked = formats.contains(&Own::HALF) || formats.contains(&Own::READ);
     let half: Vec<bool> = all().map(|d| asked && light_of_half_a_size(d, all())).collect();
     let whole_format = asked && !half.contains(&true);
+    let traces: Vec<&D3D12_RESOURCE_DESC> =
+        all().zip(&half).filter(|(_, half)| **half && formats.contains(&Own::READ)).map(|(d, _)| d).collect();
     let named = |f: DXGI_FORMAT| formats.contains(&f.0) || (whole_format && f == DXGI_FORMAT_R11G11B10_FLOAT);
-    members.iter().zip(half).map(|(m, half)| half || named(m.desc.Format)).collect()
+    let read = |d: &D3D12_RESOURCE_DESC| traces.iter().any(|trace| read_first(d, trace));
+    members.iter().zip(&half).map(|(m, &half)| half || named(m.desc.Format) || read(&m.desc)).collect()
 }
 
 /// The sizes of the members kept `alone`, for the layout's line: how many of
@@ -1803,19 +1848,28 @@ fn lay_out_with(
     // In tiles, a pair that overlaps only in part on a page it shares is
     // kept apart ([`kept_apart`]): no heap tile in common. (The placed
     // layout is left as it was by this rule: its image is the reference;
-    // the format rules below hold in both.) For the first layout's line, and
-    // with `LEONIDA_CARD_TIMES`, the layout is made without the rule too, for
-    // what it costs, and for the pairs side by side alone ([`side_by_side`]).
+    // the format rules below hold in both.) With `LEONIDA_ALIAS_PART` textures
+    // are not, where they have bytes in common ([`part`]). For the first
+    // layout's line, and with `LEONIDA_CARD_TIMES`, the layout is made without
+    // the rule too, for what it costs, and at each level.
     let first_line = !FORMAT_SAID.load(Relaxed);
     let rules = apart::Rules::current();
     let as_pages = rules.any().then(|| shares.clone());
     let as_title = (tiled && !rules.any() && (first_line || crate::cardzones::times())).then(|| shares.clone());
-    let apart = if tiled && !rules.limit {
-        let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
-        kept_apart(&spans, &mut shares)
-    } else {
-        0
-    };
+    let formed: Vec<Formed> = ones.iter().map(|o| Formed { desc: o.desc, bytes: o.bytes, spans: &o.spans }).collect();
+    let level = if tiled && !rules.any() { part::Level::current() } else { part::Level::Off };
+    let in_part = if tiled && !rules.limit { part::pairs(&formed, &shares) } else { Vec::new() };
+    if watch::on() {
+        watch::laid(ones.iter().map(|o| (o.address, o.desc)), &part::over_each_other(&formed, &shares));
+        let mut names: Vec<[usize; 2]> = by_page.keys().copied().collect();
+        names.sort_unstable();
+        let numbers: HashMap<[usize; 2], usize> = names.into_iter().enumerate().map(|(n, page)| (page, n)).collect();
+        for (i, o) in ones.iter().enumerate() {
+            let line = watch::member_text(i, &o.desc, (o.address, o.bytes), (o.size, o.whole), &o.spans, &numbers);
+            tracing::info!("{line}");
+        }
+    }
+    let apart = part::keep_apart(&in_part, level, &mut shares);
     // Then by format, in both layouts, rule by rule ([`kept_apart_by`]).
     // The first layout's line says what each costs (and each one's with
     // `LEONIDA_CARD_TIMES`): the layout is made before each rule too
@@ -1824,11 +1878,11 @@ fn lay_out_with(
     // costs against the card's room ([`keeps_own`]).
     let by_format = (first_line || crate::cardzones::times()) && !rules.any();
     let room = room.filter(|_| ones.iter().any(|o| Own::may_name(own, o.desc.Format)));
-    let formed: Vec<Formed> = ones.iter().map(|o| Formed { desc: o.desc, bytes: o.bytes, spans: &o.spans }).collect();
     let mut layers = Layers { before: by_format.then(|| shares.clone()), ..Layers::default() };
-    let shore = if rules.hdr { 0 } else { kept_apart_by(&formed, Rule::Shore, tiled, &mut shares) };
+    let by_rule = !rules.hdr && level != part::Level::All;
+    let shore = if by_rule { kept_apart_by(&formed, Rule::Shore, tiled, &mut shares) } else { 0 };
     layers.after_shore = by_format.then(|| shares.clone());
-    let hdr = if rules.hdr { 0 } else { kept_apart_by(&formed, Rule::Hdr, tiled, &mut shares) };
+    let hdr = if by_rule { kept_apart_by(&formed, Rule::Hdr, tiled, &mut shares) } else { 0 };
     layers.after_hdr = (by_format || room.is_some()).then(|| shares.clone());
     let format_apart = FormatApart { shore, hdr, own: kept_apart_by(&formed, Rule::Own(own), tiled, &mut shares) };
     // Heap bytes each rule costs (`by_format`), and the list alone (`room`).
@@ -1840,8 +1894,8 @@ fn lay_out_with(
     let mut tops: Vec<(u64, u64)> = vec![(0, PAGE as u64); heaps_n];
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let mut uses = None;
-    // Heap tiles the rule costs, the pairs side by side and what they alone cost.
-    let mut apart_cost: Option<(i64, usize, i64)> = None;
+    // Heap tiles the rule costs, and what there is of each kind of pair.
+    let mut apart_cost: Option<(i64, String)> = None;
     // What the two rules of [`apart`] cost over the layout without them, and the
     // members the HDR one keeps on their own.
     let mut keeps: Option<(usize, i64)> = None;
@@ -1911,18 +1965,8 @@ fn lay_out_with(
             if let Some(as_title) = &as_title {
                 // The rule's own cost: before the rules by format.
                 let before = layers.before.as_deref().map_or(full, tiles_of);
-                let title = tiles_of(as_title);
-                let mut beside = as_title.clone();
-                let mut pairs = 0;
-                for i in 0..ones.len() {
-                    for j in i + 1..ones.len() {
-                        if beside[i][j] && side_by_side(&ones[i].spans, &ones[j].spans) {
-                            (beside[i][j], beside[j][i]) = (false, false);
-                            pairs += 1;
-                        }
-                    }
-                }
-                apart_cost = Some((before - title, pairs, tiles_of(&beside) - title));
+                let heap = |shares: &[Vec<bool>]| tiles_of(shares) as u64 * PAGE as u64;
+                apart_cost = Some((before - tiles_of(as_title), part::text(&formed, &in_part, as_title, heap)));
             }
             Some((input, laid))
         } else {
@@ -2068,11 +2112,9 @@ fn lay_out_with(
     let apart_text = match (tiled, apart_cost) {
         (false, _) => String::new(),
         (true, None) => format!("; {apart} pairs overlapping in part on a shared page kept apart"),
-        (true, Some((tiles, beside, theirs))) => format!(
-            "; {apart} pairs overlapping in part on a shared page kept apart, {} KiB of heap for it, of them {beside} with \
-             no byte in common on a page, {} KiB for those alone",
-            tiles * (PAGE as i64 >> 10),
-            theirs * (PAGE as i64 >> 10)
+        (true, Some((tiles, kinds))) => format!(
+            "; {apart} pairs overlapping in part on a shared page kept apart, {} KiB of heap for it{kinds}",
+            tiles * (PAGE as i64 >> 10)
         ),
     };
     // By format: the pairs, the list, and the heap they cost where it was
@@ -2888,8 +2930,7 @@ mod tile_tests {
     use super::tiles::{Member, Uses, heap_byte, lay_out, runs, sound};
     use super::{
         Block, D3D12_RESOURCE_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, Pending, Span, buffer_desc, common_bytes,
-        heap_bytes, in_part, kept_apart, largest, pack_placed, page_slots, reserved_desc, side_by_side, tiles_for,
-        whole_in_tiles,
+        heap_bytes, in_part, kept_apart, largest, pack_placed, page_slots, reserved_desc, tiles_for, whole_in_tiles,
     };
 
     const T: u64 = 64 << 10;
@@ -2964,20 +3005,6 @@ mod tile_tests {
             }
         }
         s
-    }
-
-    #[test]
-    fn a_pair_side_by_side_on_a_page_is_told_from_one_that_overlaps_there() {
-        // Pages 1 and 2 whole; the first half of page 2; its second half and
-        // page 3.
-        let whole = full(&[1, 2]);
-        let first = vec![(page(2), 0, P / 2)];
-        let second = vec![(page(2), P / 2, P), (page(3), 0, P)];
-        assert!(side_by_side(&first, &second) && side_by_side(&second, &first));
-        assert!(!side_by_side(&whole, &first) && !side_by_side(&whole, &second));
-        assert!(!side_by_side(&full(&[1]), &full(&[3])), "no page in common");
-        // All three pairs are in part.
-        assert!(in_part(&whole, &first) && in_part(&whole, &second) && in_part(&first, &second));
     }
 
     #[test]
@@ -3538,8 +3565,8 @@ mod format_tests {
     };
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
     };
 
     const P: usize = 64 << 10;
@@ -3655,7 +3682,7 @@ mod format_tests {
 
     #[test]
     fn a_member_of_a_format_kept_on_its_own_shares_with_none() {
-        let own = Own::parse(Some("26"));
+        let own = Own::parse(Some("26"), Own::HALF);
         assert_eq!(own, Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], rejected: Vec::new(), by_default: false });
         // An R11G11B10 target over the same bytes as a colour target and a
         // buffer-like member on one of its pages: apart from both, even
@@ -3678,9 +3705,9 @@ mod format_tests {
 
     #[test]
     fn by_default_the_light_targets_of_half_a_size_share_with_none() {
-        let own = Own::parse(None);
+        let own = Own::parse(None, Own::HALF);
         assert_eq!(own, Own { formats: vec![Own::HALF], rejected: Vec::new(), by_default: true });
-        assert_eq!(Own::parse(Some("Half")), Own { by_default: false, ..own.clone() });
+        assert_eq!(Own::parse(Some("Half"), Own::READ), Own { by_default: false, ..own.clone() });
         let sized = |width, height, desc: D3D12_RESOURCE_DESC| D3D12_RESOURCE_DESC {
             Width: width,
             Height: height,
@@ -3735,18 +3762,62 @@ mod format_tests {
     }
 
     #[test]
+    fn the_kinds_read_before_they_are_written_go_by_the_light_traced_at_half_a_size() {
+        let read = Own::parse(None, Own::READ);
+        assert_eq!((read.formats.as_slice(), read.by_default), ([Own::READ].as_slice(), true));
+        assert_eq!(Own::parse(Some("read, 2"), Own::HALF).formats, [Own::READ, 2]);
+        let sized = |width, height, mips, desc: D3D12_RESOURCE_DESC| D3D12_RESOURCE_DESC {
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            ..desc
+        };
+        let light = texture(DXGI_FORMAT_R11G11B10_FLOAT, true);
+        let hdr = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        let two = texture(DXGI_FORMAT_R8G8_UNORM, true);
+        let pages = full(&[1]);
+        let kept = |descs: &[D3D12_RESOURCE_DESC], own: i32| {
+            let members: Vec<Formed> = descs.iter().map(|&d| formed(d, &pages)).collect();
+            alone(&members, &[own])
+        };
+        let of = [
+            sized(1712, 960, 1, light),
+            sized(856, 480, 1, light),
+            sized(856, 480, 4, hdr),
+            sized(1712, 960, 1, two),
+            // Another number of mips, another size, two channels no draw writes.
+            sized(856, 480, 1, hdr),
+            sized(428, 240, 4, hdr),
+            sized(1712, 960, 1, texture(DXGI_FORMAT_R8G8_UNORM, false)),
+            sized(856, 480, 1, two),
+        ];
+        assert_eq!(kept(&of, Own::READ), [false, true, true, true, false, false, false, false]);
+        assert_eq!(kept(&of, Own::HALF), [false, true, false, false, false, false, false, false]);
+        // The chain on 8 where the half is not.
+        let odd = [sized(1706, 960, 1, light), sized(853, 480, 1, light), sized(856, 480, 4, hdr), sized(1706, 960, 1, two)];
+        assert_eq!(kept(&odd, Own::READ), [false, true, true, true]);
+        // No light of half a size: the whole format, and nothing to go by for the others.
+        assert_eq!(kept(&of[2..4], Own::READ), [false, false]);
+        for format in [DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8_UNORM] {
+            assert!(Own::may_name(&[Own::READ], format));
+        }
+        assert!(!Own::may_name(&[Own::HALF], DXGI_FORMAT_R8G8_UNORM));
+    }
+
+    #[test]
     fn an_empty_list_keeps_no_format_on_its_own() {
-        let none = Own::parse(Some(""));
+        let none = Own::parse(Some(""), Own::HALF);
         assert_eq!(none, Own { formats: Vec::new(), rejected: Vec::new(), by_default: false });
         for off in ["0", " none ", "OFF"] {
-            assert_eq!(none, Own::parse(Some(off)), "{off}");
+            assert_eq!(none, Own::parse(Some(off), Own::HALF), "{off}");
         }
-        assert_eq!(Own::parse(Some(" 26, 10 2 26")).formats, vec![26, 10, 2]);
+        assert_eq!(Own::parse(Some(" 26, 10 2 26"), Own::HALF).formats, vec![26, 10, 2]);
         // Words that are no format above 0 are left out and kept to be said.
-        let typo = Own::parse(Some("0, -3 R11 26;"));
+        let typo = Own::parse(Some("0, -3 R11 26;"), Own::HALF);
         assert_eq!(typo.formats, Vec::<i32>::new());
         assert_eq!(typo.rejected, ["0", "-3", "R11", "26;"]);
-        let some = Own::parse(Some("x 26"));
+        let some = Own::parse(Some("x 26"), Own::HALF);
         assert_eq!((some.formats, some.rejected), (vec![26], vec!["x".to_owned()]));
         let a = full(&[1, 2]);
         let b = full(&[1, 2]);
@@ -3765,7 +3836,7 @@ mod format_tests {
                 if formats.is_empty() { Ok(7) } else { Err(Why::NoHeap) }
             }
         }
-        let r11 = Own::parse(Some("26"));
+        let r11 = Own::parse(Some("26"), Own::HALF);
         let mut tried = Vec::new();
         assert!(matches!(with_own_or_without(&r11, true, attempt(&mut tried)), Ok(7)));
         assert_eq!(tried, vec![vec![26], vec![]]);
@@ -3775,7 +3846,7 @@ mod format_tests {
         assert_eq!(tried.len(), 1);
         // No list: made once, as asked.
         let mut tried = Vec::new();
-        assert!(matches!(with_own_or_without(&Own::parse(Some("")), true, attempt(&mut tried)), Ok(7)));
+        assert!(matches!(with_own_or_without(&Own::parse(Some(""), Own::HALF), true, attempt(&mut tried)), Ok(7)));
         assert_eq!(tried, vec![Vec::<i32>::new()]);
         // A layout put off (busy) is not made again here.
         let mut calls = 0;
