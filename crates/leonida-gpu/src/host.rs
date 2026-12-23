@@ -4732,6 +4732,7 @@ fn create() -> windows::core::Result<Host> {
             vendor == Some(0x8086),
         );
         leonida_shader::emit::set_host_rdna2(rdna2);
+        crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
             let forms: Vec<String> = leonida_shader::emit::amd::forms()
                 .iter()
