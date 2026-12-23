@@ -1281,6 +1281,15 @@ pub(crate) fn stand_prefetch() -> bool {
     env_default_on(&ON, "LEONIDA_STAND_PREFETCH", "the staged views of a table's next entries are fetched ahead")
 }
 
+/// Whether the tables of a layout none of which was found again lately are
+/// built without a look (`crate::draw::transient` `worth`; on by default, `0`
+/// turns it off).
+#[inline]
+pub(crate) fn transient_learn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TRANSIENT_LEARN", "transient tables of layouts never found again are built without a look")
+}
+
 /// Whether a staged view's last use is written once in four frames, not in
 /// each (`crate::descriptor::stage` `touch`; on by default, `0` turns it off).
 #[inline]
@@ -1525,7 +1534,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 59] = [
+        let flags: [(&str, fn() -> bool); 60] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1576,6 +1585,7 @@ mod tests {
             ("LEONIDA_TABLES_KEPT_STREAMING", super::tables_kept_streaming),
             ("LEONIDA_STAND_PREFETCH", super::stand_prefetch),
             ("LEONIDA_STAGE_TOUCH_SELDOM", super::stage_touch_seldom),
+            ("LEONIDA_TRANSIENT_LEARN", super::transient_learn),
             ("LEONIDA_DESCRIPTOR_COARSE_STRIPES", super::coarse_stripes),
             ("LEONIDA_PIECES_READ_IN_PLACE", super::pieces_read_in_place),
             ("LEONIDA_TABLE_RAW_CACHE", super::table_raw_cache),

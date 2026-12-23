@@ -7425,6 +7425,9 @@ impl State {
                 if staged_here
                     && transient::looked_for(count, built.entries.len())
                     && let Some(region) = crate::descriptor::stage::region()
+                    && (mode != TransientMode::Reuse
+                        || !crate::perf_flags::transient_learn()
+                        || self.transient_tables.worth(layout))
                 {
                     let scope = StagedScope {
                         heap_key,
@@ -7442,8 +7445,6 @@ impl State {
                     };
                     again = Some((hash, region, words));
                 }
-                let counter = if found.is_some() { &transient::TRANSIENT_TABLE_HITS } else { &transient::TRANSIENT_TABLE_MISSES };
-                counter.fetch_add(1, Ordering::Relaxed);
                 if let Some(saved) = found.filter(|_| mode == TransientMode::Reuse) {
                     built.copy_standing(saved);
                     break 'made;
