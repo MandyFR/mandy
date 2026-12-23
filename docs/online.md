@@ -250,6 +250,10 @@ with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_lea
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
 was knocked over at the guest's alone is put as the host's is after half a second.
 
+**Who sits at the wheel**: the 44 nearest of the host's cars that drive, within 130 m, have a driver at the guest's, as many
+as drive within 150 m in a busy street; fewer when the guest's game labours or has little room for people. They are not the
+host's very people, but some of those around, and not the same for every car (`leonida_drivers.rs`).
+
 **Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
 as the host's are sent, and never further than the host told of all there is, and the title is told that nothing parks there, as its missions tell it; both are undone
 when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the

@@ -48573,6 +48573,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                 }
             }
+            // Leonida: which of the host's cars have somebody at the wheel (`leonida_drivers.rs`).
+            let drivers = drivers_wanted(base, rvas, &ws, pos, |model| {
+                is_an_ordinary_driver(rvas, model, local_ped_model_hash, &active_peer_models)
+            });
+            for veh in &drivers.lose {
+                despawn_ws_driver_for_vehicle(base, rvas, *veh, ped, local_veh, &peer_exclusions);
+            }
             for slot in ws.iter_mut() {
                 if slot.ent_ptr <= 0x10000 {
                     continue;
@@ -48905,8 +48912,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         _ => {}
                     }
                     if ws_seat_step == Some(crate::seating::Step::Free)
-                        && vd2 <= 75.0 * 75.0
-                        && tick.saturating_sub(COOP_WS_LAST_DRIVER_SPAWN_TICK.load(Ordering::Relaxed)) >= 10
+                        && drivers.to_have.contains(&slot.net_id) // Leonida: and not the first sixteen within 75 m.
+                        && tick.saturating_sub(COOP_WS_LAST_DRIVER_SPAWN_TICK.load(Ordering::Relaxed)) >= DRIVER_EVERY
                         && read_veh_driver_ped_safe(base, rvas, slot.ent_ptr).is_none()
                         && coop_ped_pool_has_headroom(base, rvas, 12)
                     {
@@ -48930,7 +48937,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 });
                                 (dp.iter().any(|&(id, vp, _)| id == slot.net_id || vp == slot.ent_ptr), dp.len())
                             })
-                            .unwrap_or((true, 16));
+                            .unwrap_or((true, usize::MAX));
                         for orphan_vp in orphaned_veh_ptrs {
                             despawn_ws_driver_for_vehicle(
                                 base,
@@ -48941,18 +48948,22 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 &peer_exclusions,
                             );
                         }
-                        if !already_tracked && driver_count < 16 {
+                        if !already_tracked && driver_count < drivers.most {
                             let is_cop = (slot.veh_flags & crate::coop::WORLD_ENT_FLAG_COP_DRIVER) != 0;
-                            let drv_model = pick_loaded_world_sync_driver_model(
-                                base,
-                                rvas,
-                                ped,
-                                pos,
-                                is_cop,
-                                &peer_exclusions,
-                                &active_peer_models,
-                                tick,
-                            );
+                            // Leonida: one of those around, and not the same for every car (`leonida_drivers.rs`).
+                            let pick = || {
+                                pick_loaded_world_sync_driver_model(
+                                    base,
+                                    rvas,
+                                    ped,
+                                    pos,
+                                    is_cop,
+                                    &peer_exclusions,
+                                    &active_peer_models,
+                                    tick,
+                                )
+                            };
+                            let drv_model = if is_cop { pick() } else { face_of(&drivers, slot.net_id, tick, pick) };
                             if drv_model != 0 {
                                 COOP_WS_LAST_DRIVER_SPAWN_TICK.store(tick, Ordering::Relaxed);
                                 let drv_ped = spawn_coop_peer_ped(
@@ -57595,6 +57606,7 @@ include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
 include!("../leonida_leans.rs");
+include!("../leonida_drivers.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

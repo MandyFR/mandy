@@ -184,6 +184,8 @@ struct SeenBefore {
     looked_at: [f32; 3],
     /// Its speed was worked out from its way ([`goes_by_its_way`]).
     by_its_way: bool,
+    /// When that was so last: the title drives it, with nobody at the wheel (0: never).
+    drives_ms: u64,
     colours: [Option<[u8; 3]>; 2],
     colours_ms: u64,
 }
@@ -303,6 +305,7 @@ impl Views {
                         at_ms: 0,
                         looked_at: at,
                         by_its_way: false,
+                        drives_ms: 0,
                         colours: [None; 2],
                         colours_ms: 0,
                     };
@@ -320,7 +323,7 @@ impl Views {
 
     fn is_driven(&self, base: u64, rvas: &RvaTable, entity: u64, number: u32) -> bool {
         match self.known.get(&number).filter(|k| k.state_ms != 0) {
-            Some(k) => k.state.flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER != 0,
+            Some(k) => k.state.flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER != 0 || k.drives_ms != 0,
             None => read_veh_driver_ped_safe(base, rvas, entity).is_some(),
         }
     }
@@ -413,6 +416,12 @@ impl Views {
             };
         }
         known.by_its_way = goes != own;
+        if known.by_its_way && is_veh {
+            known.drives_ms = now_ms.max(1);
+        }
+        // (A light that is red for as long as this.)
+        let drives = known.drives_ms != 0 && now_ms.saturating_sub(known.drives_ms) < TITLE_DRIVES_MS;
+        let drives = if drives { crate::coop::WORLD_ENT_FLAG_HAS_DRIVER } else { 0 };
         if known.at_ms == 0 || passed_ms >= TELL_MS {
             (known.at, known.at_ms) = (at, now_ms.max(1));
         }
@@ -423,7 +432,7 @@ impl Views {
             pos: at,
             heading_deg: (-ahead[0]).atan2(ahead[1]).to_degrees(),
             vel: goes,
-            flags: known.state.flags,
+            flags: known.state.flags | drives,
         };
         let lean = leans(told.sort, !near(goes, [0.0; 3], 1.0), told.lean.leant(), [right, ahead, up]);
         (known.model != 0).then_some((word, known.state, lean))
@@ -590,6 +599,9 @@ fn goes_by_its_way(goes: [f32; 3], was: [f32; 3], at: [f32; 3], passed: f32) -> 
     // (Slower it only settles; faster it was put elsewhere.)
     if near(by_way, [0.0; 3], 1.0) || !near(by_way, [0.0; 3], 90.0) { goes } else { by_way }
 }
+
+/// For so long after it went without being in the physics a car is taken to be driven, though it has nobody at the wheel.
+const TITLE_DRIVES_MS: u64 = 30_000;
 
 /// The lamps a car has on, of those told.
 const LAMPS_ON: u8 =
