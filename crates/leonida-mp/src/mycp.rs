@@ -4032,6 +4032,7 @@ pub enum MycpPacket {
     Colours(crate::named::ColoursPacket),
     Room(crate::named::RoomPacket),
     Turned(crate::turned::TurnedPacket),
+    Blows(crate::blows::BlowsPacket),
 }
 
 impl MycpPacket {
@@ -4057,6 +4058,7 @@ impl MycpPacket {
             Self::Colours(p) => p.encode(),
             Self::Room(p) => p.encode(),
             Self::Turned(p) => p.encode(),
+            Self::Blows(p) => p.encode(),
         }
     }
 
@@ -4085,6 +4087,7 @@ impl MycpPacket {
             crate::named::PKT_NAMED => crate::named::NamedPacket::decode(buf).map(Self::Named),
             crate::named::PKT_COLOURS => crate::named::ColoursPacket::decode(buf).map(Self::Colours),
             crate::named::PKT_ROOM => crate::named::RoomPacket::decode(buf).map(Self::Room),
+            crate::blows::PKT_BLOWS => crate::blows::BlowsPacket::decode(buf).map(Self::Blows),
             crate::turned::PKT_TURNED => crate::turned::TurnedPacket::decode(buf).map(Self::Turned),
             crate::sure::PKT_SURE => crate::sure::SurePacket::decode(buf).map(Self::Sure),
             crate::time::PKT_TIME => crate::time::TimePacket::decode(buf).map(Self::Time),

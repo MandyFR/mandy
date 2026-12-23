@@ -1724,3 +1724,39 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     std::thread::sleep(Duration::from_millis(120));
     assert!(proximity_world_sync_midpoint(SPOT).is_none());
 }
+
+/// A blow is said three times over and heard once; the host passes it on, but not what a guest says it did to somebody of
+/// the host's streets; and a guest speaks for nobody but themselves.
+#[test]
+fn direct_a_blow_is_heard_once_and_a_deed_by_the_host_alone() {
+    use menyoo_mp_proto::blows::BlowsPacket;
+    let (_shut, host, secret) = Shut::direct();
+    let mut friend = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut other = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut friend, &mut other], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    forget_blows();
+    let blow = Blow { seq: 5, who: Who::Player(FRIEND), whom: Some(Who::Street(77)), blow: 0xAB };
+    let down = Down { net_id: 77, loose: true, ..Down::default() };
+    let not_theirs = [Blow { seq: 6, who: Who::Street(78), ..blow }, Blow { seq: 7, who: Who::Player(OTHER), ..blow }];
+    let all = BlowsPacket { peer_id: FRIEND, blows: vec![blow, not_theirs[0], not_theirs[1]], downs: vec![down] };
+    other.heard.clear();
+    for _ in 0..3 {
+        friend.send(Way::Straight(host), &all.encode());
+    }
+    go(&mut [&mut friend, &mut other], 300);
+    let (blows, downs) = leonida_take_blows();
+    assert_eq!(blows, [blow]);
+    assert!(!downs.is_empty() && downs.iter().all(|d| *d == (FRIEND, down)), "{downs:?}");
+    assert!(leonida_tells_blows(FRIEND) && !leonida_tells_blows(OTHER));
+    let of = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| BlowsPacket::decode(p)).collect::<Vec<_>>();
+    let passed: Vec<_> = of(&other).into_iter().filter(|p| p.peer_id == FRIEND).collect();
+    assert!(passed.len() == 3 && passed.iter().all(|p| p.downs.is_empty() && p.blows.len() == 3), "{passed:?}");
+    // The host's own: three times over to both, with whose it is.
+    other.heard.clear();
+    leonida_tell_blow(Who::Player(0), Some(Who::Street(77)), 0xCD);
+    go(&mut [&mut friend, &mut other], 400);
+    let us = COOP_RUNTIME.lock().unwrap().local_peer_id;
+    let said: Vec<Blow> = of(&other).into_iter().filter(|p| p.peer_id == us).flat_map(|p| p.blows).collect();
+    assert!(said.len() == 3 && said.iter().all(|b| b.who == Who::Player(us) && b.blow == 0xCD && *b == said[0]), "{said:?}");
+    forget_blows();
+}

@@ -254,6 +254,7 @@ fn run_case(case: &Case) -> Result<String, String> {
         players: case.players,
         scenario: case.scenario,
         object: (case.scenario == Scenario::Things).then_some(0x0B1E),
+        blow: None,
         outfit: match case.title {
             AS_THE_HOST => Outfit::Host,
             BARE => Outfit::Bare,
@@ -684,6 +685,7 @@ fn turned_away(secret: Option<Secret>) -> Result<String, String> {
         players: 1,
         scenario: Scenario::Walk,
         object: None,
+        blow: None,
         outfit: Outfit::Own,
         places: 4,
         ride: None,
@@ -708,6 +710,7 @@ fn no_host() -> Result<String, String> {
         players: 1,
         scenario: Scenario::Walk,
         object: None,
+        blow: None,
         outfit: Outfit::Own,
         places: 4,
         ride: None,

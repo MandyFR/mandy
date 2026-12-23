@@ -239,6 +239,12 @@ fn check_mycp(p: &MycpPacket) {
             assert!(c.host_peer_id != 0 && c.cars.len() <= leonida_mp::named::COLOURS_MOST);
         }
         MycpPacket::Room(r) => assert!(r.peer_id != 0),
+        MycpPacket::Blows(b) => {
+            use leonida_mp::blows::{BLOWS_MOST, DOWNS_MOST};
+            assert!(b.peer_id != 0 && b.blows.len() <= BLOWS_MOST && b.downs.len() <= DOWNS_MOST);
+            assert!(b.blows.iter().all(|one| one.blow != 0 && one.who.id() != 0));
+            assert!(b.downs.iter().all(|one| one.net_id != 0 && one.vel.iter().all(|v| v.abs() <= 60.0)));
+        }
         MycpPacket::Turned(t) => {
             assert!(t.host_peer_id != 0 && t.things.len() <= leonida_mp::turned::TURNED_MOST);
             t.things.iter().flat_map(|one| one.lean).for_each(|angle| assert!(angle.abs() <= 180.0));
@@ -386,7 +392,7 @@ fn headers() -> Vec<Vec<u8>> {
         v.push(h);
     }
     // And those that only it has besides.
-    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS, leonida_mp::turned::PKT_TURNED, leonida_mp::named::PKT_NAMED] {
+    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS, leonida_mp::turned::PKT_TURNED, leonida_mp::named::PKT_NAMED, leonida_mp::blows::PKT_BLOWS] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);

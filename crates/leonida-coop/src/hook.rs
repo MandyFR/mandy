@@ -43841,6 +43841,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         && crate::coop::is_world_sync_authority()
     {
         let mut fallback_peds: Option<Vec<(f32, u64)>> = None;
+        let characters: Vec<(u32, u64)> = actions.peers.iter().map(|p| (p.peer_id, p.spawned_ped_ptr)).collect(); // Leonida.
         for cmd in &actions.world_npc_damage {
             if cmd.net_ent_id == 0 || cmd.damage <= 0.0 {
                 continue;
@@ -43878,6 +43879,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     .map_or(0, |&(_, pp)| pp);
             }
             if target_ped > 0x10000 {
+                // Leonida: the friend's blow was made here too, and took some of it already (`leonida_blows.rs`).
+                let is = read_ped_health(base, rvas, target_ped).map_or(0.0, |(is, _)| is);
+                let harm = still_to_take(target_ped, cmd.attacker_peer_id, cmd.damage, is, now_mono_ms);
+                if harm <= 0.0 && !cmd.lethal {
+                    sync_local_hp_trackers_after_net_damage(base, rvas, target_ped, false);
+                    continue;
+                }
                 // `v4.3.0` Real Host damage attribution (`#1783` §3b): P2 Designated Partner hits
                 // attribute to `partner_ped`, and P3/P4 Crew Squad (or solo fallback) hits attribute
                 // to Host's `local_ped` so mission kill-counters & `GET_PED_SOURCE_OF_DEATH` pass natively!
@@ -43887,14 +43895,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 {
                     partner_bound
                 } else {
-                    ped
+                    // Leonida: the friend's own character, but for a mission.
+                    who_did_it(base, rvas, target_ped, cmd.attacker_peer_id, &characters, ped)
                 };
                 let _ = apply_attributed_network_damage_to_ped(
                     base,
                     rvas,
                     target_ped,
                     attacker_ped,
-                    cmd.damage,
+                    if cmd.lethal { cmd.damage } else { harm },
                     cmd.weapon_hash,
                     cmd.lethal,
                 );
@@ -44328,6 +44337,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     step_shields(base, rvas, &harm);
     now_in("online: the other players' characters");
+    // Leonida: the friends' characters, and who says to be in a fight (`leonida_blows.rs`).
+    let in_a_fight = |p: &crate::coop::RemotePeerRenderState| p.action_flags & crate::coop::ACT_MELEE != 0;
+    let fighters: Vec<(u32, u64, bool)> = actions.peers.iter().map(|p| (p.peer_id, p.spawned_ped_ptr, in_a_fight(p))).collect();
     for mut peer in actions.peers {
         // Never spawn/move proxy entities at `[0,0,0]` before the peer's first real `StateV4` pose!
         if !peer.has_valid_pose {
@@ -46899,7 +46911,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // Replay remote melee swings strictly against an UPRIGHT live target inside the peer's
                 // forward cone (`<= 3.5 m`, `dot > 0.35`, Sweep `#186`: never sitting/prone/ragdolled
                 // NPCs so `CTaskMelee` never triggers paired ground grapples that freeze on hands & knees!).
+                // Leonida: who tells their blows one by one has them made one by one (`leonida_blows.rs`).
                 if melee_edge
+                    && !crate::coop::leonida_tells_blows(peer.peer_id)
                     && let Some(p_h) = get_entity_script_handle(base, rvas, p_ptr)
                 {
                     let nearby_raw = trainer::find_nearby_entities_in_pool(
@@ -48692,7 +48706,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // `v4.3.0` (`#1783` §3b): Poll mission ped HP EVERY TICK (ambient every 4 ticks) so
                 // lethal headshots are NEVER overwritten by a 10 Hz Host snapshot!
-                if !slot.is_veh && (slot.is_mission || tick % 4 == 0) {
+                // (Leonida: nor of whom a friend's character struck here just now: the host says what that took from them.)
+                if !slot.is_veh && (slot.is_mission || tick % 4 == 0) && !was_struck(slot.ent_ptr, now_mono_ms) {
                     // Leonida: what this player did not do to them is undone, not announced (`leonida_deeds.rs`).
                     if street_person_harm(base, rvas, slot, pos, now_mono_ms) {
                         expired_ws_ptrs.push(slot.ent_ptr);
@@ -49142,6 +49157,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // `v4.1.5` (#1606 #3): Drive moving world-sync NPCs through real animated
                     // `TASK_GO_STRAIGHT_TO_COORD` via isolated `COOP_WS_NPC_LOCO_STATE`!
                     apply_coop_ped_clone_reset_flags(base, rvas, slot.ent_ptr);
+                    if makes_a_move(slot.ent_ptr, now_mono_ms) {
+                        continue; // Leonida: in the middle of a fight.
+                    }
                     if !drive_world_sync_npc_locomotion(
                         base,
                         rvas,
@@ -49205,6 +49223,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 &peer_exclusions,
             );
         }
+    }
+    if !cutscene_paused {
+        // Leonida: blows, and who goes down by them (`leonida_blows.rs`).
+        let mut ws = COOP_WORLD_SYNC_ENTS.try_lock().ok();
+        let slots = ws.as_mut().map(|ws| ws.as_mut_slice());
+        step_blows(base, rvas, ped, &fighters, my_vehicle.map(|v| v.2), slots, tick_dt_s, now_mono_ms);
     }
     streets_took(now_ws); // Leonida.
     if crate::coop::leonida_named_by_the_host() {
@@ -57646,6 +57670,7 @@ include!("../leonida_far.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_drivers.rs");
 include!("../leonida_shocks.rs");
+include!("../leonida_blows.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");
