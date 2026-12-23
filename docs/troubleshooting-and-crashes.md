@@ -77,6 +77,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** close other programs, or set the page file as in section C (**System managed size**, or at least 2× your physical RAM). Task Manager → **Performance** → **Memory** → **Committed** shows what is in use and the limit.
 - **Switch:** `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`); `0` turns the warning off.
 
+### G. Sound that crackles only in the game
+Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
+of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
+playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start what kind of device Windows gave
+the game, on which bus and in what format (`audio: the playback device's own format`).
+
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
@@ -125,6 +131,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
 - **Exact Cause:** The game could not set up your default playback device (it uses Windows spatial audio, `ISpatialAudioClient`, on it) and went on without an audio output. In that mode its audio mix takes the audio stream lock and returns without giving it back (a bug in the game that a console never reaches). The audio thread then waits on that lock forever, nothing empties the effect command buffers the game fills every tick, and the game breaks when one is full.
 - **Fix:** Fixed in leonida: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
+
+### `+0x3de5030` or `+0x4aad563` — Crashes as a Story Mission Begins or During One
+- **Seen on:** any card, with `0xC0000005`. `+0x3de5030` reads `0x2c` or `0x30`, mostly as the mission with the game console begins; `+0x4aad563` reads `0x8`.
+- **Exact Cause:** The game's own code reads through something that is not there: a script lets go of two handles it was started without, or a search among entities meets one without a model. Why they are missing is not known.
+- **Fix:** Since Leonida 2.2.0 both go on as the game does when there is nothing (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `script guard: went on past ...` when it happens. If a mission then stays stuck, load your save from before it and tell us, with `play.log` and `last-steps.txt`.
 
 ### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait
 - **Seen on:** 6 GB and 8 GB cards with the streaming budget set well below the title's own.

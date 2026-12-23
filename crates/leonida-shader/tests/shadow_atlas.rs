@@ -1,5 +1,6 @@
 //! The two translated writers of the local shadow atlas that `by_hash/code.rs` changes keep the
-//! layout `value << 2 | class` (the other seven programs: `by_hash::SHADOW_ATLAS_LAYOUT`).
+//! layout `value << 2 | class` (the other seven programs: `by_hash::SHADOW_ATLAS_LAYOUT`), and the
+//! five traces among the replacements decide each tile once, from all of its pixels.
 
 use std::path::Path;
 
@@ -71,4 +72,84 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
             "s_mov_b64 exec, s[36:37]",
         ]
     );
+}
+
+fn replacement(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace").join(name);
+    std::fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
+/// The full rate trace runs the 64 pixels of a tile as two waves of 32. What a tile is judged by is put together from
+/// both, past a barrier, and the tile's flags are read once by each and written once, by the lane that decides: either
+/// half once cleared them while the other had still to read them.
+#[test]
+fn a_full_rate_tile_is_judged_whole_and_its_flags_are_written_once() {
+    let text = replacement("07c93bfb77fecebb.compute.hlsl");
+    assert!(text.contains("[WaveSize(32)]") && text.contains("[numthreads(64, 1, 1)]"));
+    let flags = "[uint2(_274, _275)]";
+    // The view of the flags: read as `_276`, then written as `_13697`, from the same entry of the table.
+    let entry = |name: &str| {
+        let line = text.lines().find(|l| l.contains(name)).unwrap();
+        assert!(line.contains("_54.Load<uint>((_254 >> 2u) * 4 + 0)"), "{line}");
+    };
+    entry("float4 _276 = ");
+    entry("uint _13697 = ");
+    assert_eq!(text.matches("(_254 >> 2u)").count(), 2, "nothing else looks at the flags");
+    assert_eq!(text.matches("heap_rwtex2d_float(_13697)").count(), 1);
+    let (before, after) = text.split_once(&format!("heap_rwtex2d_float(_13697){flags} = asfloat(tile_flags);")).unwrap();
+    let (_, decided) = before.split_once("if (0u == ((_115 << 3u) + _110))").unwrap();
+    assert!(decided.contains("uint tile_flags = (_315 & 16u) | (_13684 ? 2u : 0u);") && decided.contains("tile_flags |= 1u;"));
+    assert!(after.contains("GroupMemoryBarrierWithGroupSync();"));
+    // Each figure of the halves is stored, then waited for, then read.
+    for figure in 0..9 {
+        let slot = format!("[{figure}]");
+        let at = |start: usize, what: &str| text[start..].find(what).map(|at| start + at);
+        let stored = text
+            .match_indices(&format!("{slot} = "))
+            .find(|(at, _)| text[..*at].ends_with("_wave_pair[h]") || text[..*at].ends_with("_wave_pair[0]") || text[..*at].ends_with("0u]"))
+            .unwrap()
+            .0;
+        let waited = at(stored, "GroupMemoryBarrierWithGroupSync();").unwrap();
+        let read = at(stored + slot.len() + 3, &format!("_wave_pair[0]{slot}")).unwrap();
+        assert!(stored < waited && waited < read, "figure {figure}");
+    }
+}
+
+/// The four other traces run a group as one wave. A tile's lanes take its place in the atlas from the lane that made
+/// it, and not from group shared memory, which nothing had them wait for.
+#[test]
+fn a_tiles_lanes_take_its_place_from_the_lane_that_made_it() {
+    let helper = replacement("trace_shadow_rays.hlsli");
+    assert!(helper.contains("WaveActiveBallot(true).x & (1u << leader)"));
+    assert!(helper.contains("WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex())"));
+    for (hash, tiles, leader) in [
+        ("002e93a6cc2aa355", 1u32, "0u"),
+        ("dbdbf36298727135", 1, "0u"),
+        ("0e64f14fae060d04", 2, "_261 << 3u"),
+        ("96ccb14ef981fd85", 4, "_237 << 3u"),
+    ] {
+        let text = replacement(&format!("{hash}.compute.hlsl"));
+        assert!(text.contains("[WaveSize(32)]") && text.contains("[numthreads(32, 1, 1)]"), "{hash}");
+        assert_eq!(text.matches("tile_entry = ").count(), 2, "{hash}: none, then the one made");
+        let (made, used) = text.split_once(&format!("uint atlas_entry = shadow_rays_tile_entry(tile_entry, {leader});")).unwrap();
+        assert!(made.contains("uint tile_entry = 0u;") && !made.contains("atlas_entry"), "{hash}");
+        assert!(used.contains("255u < atlas_entry") && used.contains("4294967040u + atlas_entry"), "{hash}");
+        // The lane of each tile that decides, by the programs' own order of the lanes, is the one named.
+        let mut deciders = vec![Vec::new(); tiles as usize];
+        for lane in 0..32u32 {
+            let (x, y) = (lane % 8, lane / 8);
+            let (column, row) = (((y << 2) & 4 | x & 1) + (x >> 1 & 2), x >> 1 & 1);
+            let (tile, decides) = match tiles {
+                1 => (0, lane == 0),
+                2 => (column >> 2, (column & 3 | (y & 2 | row) << 2) == 0),
+                _ => ((column >> 2) + (y & 2), (column & 3 | row << 2) == 0),
+            };
+            if decides {
+                deciders[tile as usize].push(lane);
+            }
+        }
+        for (tile, lanes) in deciders.iter().enumerate() {
+            assert_eq!(lanes, &[tile as u32 * 8], "{hash}, tile {tile}");
+        }
+    }
 }

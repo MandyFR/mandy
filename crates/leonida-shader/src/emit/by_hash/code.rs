@@ -1842,5 +1842,34 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xFA00_0040, 0xBE8D_0380,
         ],
     },
+    // The four-layer ground of the bridges' concrete (d4f7cbbbf181e452): the normal map of each layer is read through
+    // the twin of the title's sampler 75, 1,024 places on, which the host keeps without the level bias the title sets
+    // for its upscaler (`leonida-gpu` `descriptor/host.rs`, `SAMPLER_TWINS`). The concrete's grooves are a few texels
+    // wide: read for a larger picture than the one drawn they alias at a low angle, and headlights make curved rings of
+    // that. What the normals light is not in proportion to them, so no upscaler averages it away. Colours, masks and
+    // the small tiled details keep the title's sampler. Three of the four reads load their sampler for themselves: its
+    // place alone changes.
+    Code { len: 31424, fnv: 0x3941_67a7_0942_6e5b, every_host: true, from: 0x48e4, to: 0x48e8, words: &[0xFA00_44B0] },
+    Code { len: 31424, fnv: 0x3941_67a7_0942_6e5b, every_host: true, from: 0x4f30, to: 0x4f34, words: &[0xFA00_44B0] },
+    Code { len: 31424, fnv: 0x3941_67a7_0942_6e5b, every_host: true, from: 0x5580, to: 0x5584, words: &[0xFA00_44B0] },
+    // The fourth has the sampler of two reads before it, which nothing reads after it: loaded here, in the room of a
+    // square root and a wait. The root, of a register the read does not touch, goes behind the read, in the room of
+    // another wait (the host has none).
+    Code {
+        len: 31424,
+        fnv: 0x3941_67a7_0942_6e5b,
+        every_host: true,
+        from: 0x5bb8,
+        to: 0x5bc0,
+        words: &[0xF408_0708, 0xFA00_44B0],
+    },
+    Code {
+        len: 31424,
+        fnv: 0x3941_67a7_0942_6e5b,
+        every_host: true,
+        from: 0x5bcc,
+        to: 0x5bdc,
+        words: &[0x7E1A_670D, 0x061A_1AF3, 0xD54B_000D, 0x03CA_850D],
+    },
 ]
 }

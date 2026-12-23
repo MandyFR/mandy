@@ -21,6 +21,9 @@
 //!   run at time-critical, join the "Pro Audio" class. On a small processor it
 //!   can take the time of threads the sound waits for.
 //!
+//! `LEONIDA_STEADIER_SOUND` ("Steadier sound" in F1, off by default), for sound that crackles, is that class and a
+//! longer reserve of decoded sound (`super::audio`, `LEONIDA_XMA_LEAD_MS`) in one; a variable of either goes first.
+//!
 //! Source: `docs/credits.md`.
 
 use std::cell::Cell;
@@ -44,7 +47,25 @@ macro_rules! switch {
 switch!(title_priority, on_by_default, "LEONIDA_AUDIO_TITLE_PRIORITY", "the title's threads that decode keep the priority they asked for");
 switch!(fast_cores, on_by_default, "LEONIDA_AUDIO_FAST_CORES", "the XMA decoder runs on the title's processors");
 switch!(high_qos, on_by_default, "LEONIDA_AUDIO_HIGH_QOS", "audio threads are kept out of the power-saving class");
-switch!(mmcss, on, "LEONIDA_AUDIO_MMCSS", "audio threads join the Pro Audio class");
+switch!(steadier, on, "LEONIDA_STEADIER_SOUND", "steadier sound: more of it is kept ready, and its threads join the Pro Audio class");
+
+fn mmcss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "LEONIDA_AUDIO_MMCSS";
+        let value = std::env::var_os(NAME).filter(|v| !v.to_string_lossy().trim().is_empty());
+        let on = mmcss_from(value.as_ref().map(|v| leonida_core::switch::value_on(NAME, Some(v))), steadier());
+        if on {
+            tracing::info!("audio: audio threads join the Pro Audio class (LEONIDA_AUDIO_MMCSS, LEONIDA_STEADIER_SOUND)");
+        }
+        on
+    })
+}
+
+/// [`mmcss`] for what its own variable says, if it is given, and the option.
+fn mmcss_from(own: Option<bool>, steadier: bool) -> bool {
+    own.unwrap_or(steadier)
+}
 
 /// Takes the calling thread out of Windows' power-saving class. Whether the
 /// host did.
@@ -168,6 +189,12 @@ fn title_thread_once(what: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steadier_sound_asks_for_the_class_unless_its_variable_says_otherwise() {
+        assert_eq!([false, true].map(|steadier| mmcss_from(None, steadier)), [false, true]);
+        assert_eq!([false, true].map(|own| mmcss_from(Some(own), !own)), [false, true]);
+    }
 
     #[cfg(windows)]
     #[test]

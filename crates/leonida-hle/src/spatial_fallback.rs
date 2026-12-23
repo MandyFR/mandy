@@ -83,8 +83,8 @@ pub struct CandidateInfo {
     pub index: usize,
     /// Endpoint ID (`IMMDevice::GetId`), if readable.
     pub id: Option<String>,
-    /// Friendly name (`PKEY_Device_FriendlyName`), if readable.
-    pub friendly_name: Option<String>,
+    /// What the log says of it: its kind and its bus, not its name in Windows.
+    pub said: String,
     /// `EndpointFormFactor` (`PKEY_AudioEndpoint_FormFactor`), if readable.
     pub form_factor: Option<u32>,
     /// Whether `Activate(ISpatialAudioClient)` and format enumeration succeeded.
@@ -424,6 +424,62 @@ impl SpatialStep {
     }
 }
 
+/// What the log says of the playback device `device` ([`said_of`]).
+///
+/// # Safety
+/// `device` is live.
+#[cfg(windows)]
+pub(crate) unsafe fn said(device: &windows::Win32::Media::Audio::IMMDevice) -> String {
+    // SAFETY: the caller's.
+    unsafe { win_probe::properties(device) }.0
+}
+
+/// Text a playback device has among its properties. Its name in Windows is not one of them.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// What it is plugged into (`PKEY_Device_EnumeratorName`): HDAUDIO, USB, BTHENUM...
+    Bus,
+    /// The name its driver gives the hardware (`PKEY_DeviceInterface_FriendlyName`).
+    Hardware,
+}
+
+/// The buses whose hardware is named by its driver alone. Over Bluetooth that name is the one its owner gave the
+/// headset, which some also give when plugged into USB.
+#[cfg(windows)]
+const NAMED_BY_THE_DRIVER: [&str; 2] = ["HDAUDIO", "INTELAUDIO"];
+
+/// What the log says of a playback device: its kind, its bus and, where the bus is one of [`NAMED_BY_THE_DRIVER`], the
+/// hardware. Never its name in Windows: players hand their log over, and that name can be a person's.
+#[cfg(windows)]
+fn said_of(form_factor: Option<u32>, read: impl Fn(Text) -> Option<String>) -> String {
+    let kind = kind_name(form_factor);
+    let bus = read(Text::Bus)
+        .filter(|bus| (1..=24).contains(&bus.len()) && bus.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let Some(bus) = bus else { return format!("{kind}, bus not said") };
+    let named = NAMED_BY_THE_DRIVER.iter().any(|named| bus.eq_ignore_ascii_case(named));
+    match named.then(|| read(Text::Hardware)).flatten().filter(|name| !name.trim().is_empty()) {
+        Some(name) => format!("{kind}, {bus}, {}", name.trim()),
+        None => format!("{kind}, {bus}"),
+    }
+}
+
+/// A device's kind (`EndpointFormFactor`) in a word.
+#[cfg(windows)]
+fn kind_name(form_factor: Option<u32>) -> &'static str {
+    match form_factor {
+        Some(0) => "over the network",
+        Some(1) => "speakers",
+        Some(2) => "line out",
+        Some(3) => "headphones",
+        Some(5) => "headset",
+        Some(6) => "handset",
+        Some(7 | 8) => "digital",
+        Some(9) => "display",
+        _ => "not said",
+    }
+}
+
 #[cfg(windows)]
 mod win_probe {
     use std::ffi::c_void;
@@ -441,14 +497,20 @@ mod win_probe {
     use windows::core::{GUID, Interface};
 
     use super::{
-        CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
+        CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep, Text,
         headphones_flag_for_form_factor, may_reenter, rank_fallback_candidates, retry_with_force_stereo,
     };
 
-    /// `PKEY_Device_FriendlyName`.
-    const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    /// `PKEY_Device_EnumeratorName`.
+    const PKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
-        pid: 14,
+        pid: 24,
+    };
+
+    /// `PKEY_DeviceInterface_FriendlyName`.
+    const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
+        pid: 2,
     };
 
     /// `PKEY_AudioEndpoint_FormFactor`.
@@ -467,10 +529,46 @@ mod win_probe {
 
     struct DeviceProbe {
         id: Option<String>,
-        friendly_name: Option<String>,
+        said: String,
         form_factor: Option<u32>,
         mix_format: Option<MixFormatInfo>,
         spatial: SpatialStep,
+    }
+
+    /// What the log says of a device ([`super::said_of`]), and its `EndpointFormFactor`.
+    ///
+    /// # Safety
+    /// `device` must be a valid COM `IMMDevice` interface pointer.
+    pub(super) unsafe fn properties(device: &IMMDevice) -> (String, Option<u32>) {
+        // SAFETY: a read-only property store.
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok();
+        let mut form_factor = None;
+        // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`, cleared after reading.
+        if let Some(mut val) = store.as_ref().and_then(|s| unsafe { s.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) }.ok()) {
+            unsafe {
+                let inner = &val.Anonymous.Anonymous;
+                if inner.vt == VT_UI4 {
+                    form_factor = Some(inner.Anonymous.ulVal);
+                }
+                let _ = PropVariantClear(&mut val);
+            }
+        }
+        let read = |text: Text| {
+            let key = match text {
+                Text::Bus => PKEY_DEVICE_ENUMERATOR_NAME,
+                Text::Hardware => PKEY_DEVICE_INTERFACE_FRIENDLY_NAME,
+            };
+            // SAFETY: as above.
+            unsafe {
+                let mut val = store.as_ref()?.GetValue(&key).ok()?;
+                let inner = &val.Anonymous.Anonymous;
+                let given = inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null();
+                let text = given.then(|| inner.Anonymous.pwszVal.to_string().ok()).flatten();
+                let _ = PropVariantClear(&mut val);
+                text
+            }
+        };
+        (super::said_of(form_factor, read), form_factor)
     }
 
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
@@ -487,31 +585,8 @@ mod win_probe {
             })
         };
 
-        let mut friendly_name = None;
-        let mut form_factor = None;
-        // SAFETY: read-only property store; PROPVARIANTs cleared after reading.
-        if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
-                        friendly_name = inner.Anonymous.pwszVal.to_string().ok();
-                    }
-                    let _ = PropVariantClear(&mut val);
-                }
-            }
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_UI4 {
-                        form_factor = Some(inner.Anonymous.ulVal);
-                    }
-                    let _ = PropVariantClear(&mut val);
-                }
-            }
-        }
+        // SAFETY: the caller's.
+        let (said, form_factor) = unsafe { properties(device) };
 
         // SAFETY: `GetMixFormat` allocates with CoTaskMemAlloc; freed immediately.
         let mix_format = unsafe {
@@ -567,7 +642,7 @@ mod win_probe {
 
         DeviceProbe {
             id,
-            friendly_name,
+            said,
             form_factor,
             mix_format,
             spatial,
@@ -617,7 +692,7 @@ mod win_probe {
                 None => "unavailable".to_string(),
             };
             tracing::warn!(
-                endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+                endpoint = probe.said,
                 endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
                 form_factor = ?probe.form_factor,
                 mix_format = %mix_desc,
@@ -639,7 +714,7 @@ mod win_probe {
                 };
                 if ret & 0xFF != 0 {
                     tracing::info!(
-                        endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+                        endpoint = probe.said,
                         "audio: recovered spatial audio on default endpoint with force_stereo=1"
                     );
                     return ret;
@@ -681,7 +756,7 @@ mod win_probe {
             candidates.push(CandidateInfo {
                 index,
                 id: probe.id,
-                friendly_name: probe.friendly_name,
+                said: probe.said,
                 form_factor: probe.form_factor,
                 spatial_ok: probe.spatial.ready(),
                 format_count: probe.spatial.format_count(),
@@ -708,7 +783,7 @@ mod win_probe {
             let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
             if ret & 0xFF != 0 {
                 tracing::info!(
-                    endpoint = info.friendly_name.as_deref().unwrap_or("<unknown>"),
+                    endpoint = info.said,
                     endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
                     form_factor = ?info.form_factor,
                     headphones = fallback_headphones,
@@ -726,7 +801,7 @@ mod win_probe {
             };
             if stereo_ret & 0xFF != 0 {
                 tracing::info!(
-                    endpoint = info.friendly_name.as_deref().unwrap_or("<unknown>"),
+                    endpoint = info.said,
                     endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
                     form_factor = ?info.form_factor,
                     headphones = fallback_headphones,
@@ -888,6 +963,27 @@ mod tests {
         assert_eq!(with_backoff(&backoff, || t0 + ms(20_000), 0x100, || 1), 1);
     }
 
+    /// An endpoint and a headset called with a person's name: the line has neither, on any bus, nor where the bus is
+    /// not one it knows or is not said.
+    #[cfg(windows)]
+    #[test]
+    fn a_persons_name_never_reaches_the_line() {
+        const OWNER: &str = "Casque de Camille";
+        for bus in ["BTHENUM", "BTHHFENUM", "BTHLEDEVICE", "USB", "SWD", "ROOT", "hdaudio2", OWNER, ""] {
+            let line = said_of(Some(3), |text| Some(if text == Text::Bus { bus } else { OWNER }.to_owned()));
+            assert!(line.starts_with("headphones, ") && !line.contains("Camille"), "{line}");
+        }
+        assert_eq!(said_of(Some(5), |text| (text == Text::Hardware).then(|| OWNER.to_owned())), "headset, bus not said");
+        assert_eq!(said_of(None, |text| (text == Text::Bus).then(|| "USB".to_owned())), "not said, USB");
+        // On the PC's own sound the driver names the hardware; what Windows calls the endpoint is not read at all.
+        let own = |text| Some(if text == Text::Bus { "HDAUDIO" } else { "Realtek(R) Audio" }.to_owned());
+        assert_eq!(said_of(Some(1), own), "speakers, HDAUDIO, Realtek(R) Audio");
+        let source = include_str!("spatial_fallback.rs").split("mod tests {").next().unwrap();
+        let keys: Vec<&str> = source.lines().filter(|l| l.contains("PROPERTYKEY = PROPERTYKEY {")).collect();
+        assert_eq!(keys.len(), 3, "the kind, the bus and the hardware: {keys:?}");
+        assert!(!source.contains("pid: 14"), "PKEY_Device_FriendlyName");
+    }
+
     fn cand(
         index: usize,
         id: &str,
@@ -899,7 +995,7 @@ mod tests {
         CandidateInfo {
             index,
             id: Some(id.to_string()),
-            friendly_name: Some(name.to_string()),
+            said: name.to_string(),
             form_factor,
             spatial_ok,
             format_count,

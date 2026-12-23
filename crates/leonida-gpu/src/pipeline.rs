@@ -1193,6 +1193,12 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// Has the stall observer ask `take` for something to log at each of its looks, ten times a second
+/// (`crate::stall`): for code that runs where it may not log.
+pub fn notices_from(take: fn() -> Option<String>) {
+    crate::stall::notices_from(take);
+}
+
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines (as blobs), and the list of title pipelines

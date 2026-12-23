@@ -1001,6 +1001,9 @@ mod tests {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
             let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
             crate::rear_speakers::watch(device.as_raw());
+            let said = crate::spatial_fallback::said(&device);
+            assert!(!said.contains("not said"), "{said}");
+            println!("the log says of the device: {said}");
             let client: ISpatialAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
             let format = client.GetSupportedAudioObjectFormatEnumerator().unwrap().GetFormat(0).unwrap();
             let rate = f64::from((*format).nSamplesPerSec);

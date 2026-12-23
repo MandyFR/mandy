@@ -35,7 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
 use leonida_game::settings::{
-    BLOCK_SIZE, Color, Kind, Neural, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, size, size_of,
+    BLOCK_SIZE, Color, Kind, Neural, OBJECT_DISTANCE, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When,
+    size, size_of,
 };
 
 pub use menu::{
@@ -184,7 +185,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The world LOD scale the object detail distance (`OBJECT_DISTANCE`) asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
@@ -1155,7 +1156,7 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value of ours the title's settings have for the object detail distance, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
@@ -1191,7 +1192,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the object detail distance
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -1483,22 +1484,20 @@ pub unsafe fn applying(block: *mut u8) {
     crate::modules::gameinput::set_feedback_strength(feedback_strength);
     if let Some(s) = state().as_mut() {
         // SAFETY: the caller's.
-        unsafe { apply_to(s, block) };
+        lod_want(unsafe { apply_to(s, block) });
     }
 }
 
-/// [`applying`], with the settings `s`.
+/// [`applying`], with the settings `s`. The object detail distance of ours now in the block, `None` for the title's.
 ///
 /// # Safety
 /// As [`applying`].
-unsafe fn apply_to(s: &mut State, block: *mut u8) {
+unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
+    let mut distance = None;
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
-            lod_want(o.written());
-        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1528,6 +1527,9 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
             } else {
                 value = within_local_pool(o.def.key, value, LocalPool::now());
             }
+        }
+        if o.def.key == OBJECT_DISTANCE {
+            distance = value;
         }
         match value {
             None => o.title = Some(was),
@@ -1567,6 +1569,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
             }
         );
     }
+    distance
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -1701,7 +1704,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use leonida_game::settings::{
-        BLOCK_SIZE, PICTURE_PRESET, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, size_of,
+        BLOCK_SIZE, OBJECT_DISTANCE, PICTURE_PRESET, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target,
+        size_of,
     };
 
     use super::{allows_taa_off, jitter_kept};
@@ -1800,6 +1804,27 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
         assert!(!lod_say(&said), "sixteen lines a run");
         assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// The object detail distance kept in the file is the one the hold is given at each apply, and none when it is
+    /// left to the title: once the option had another key than the one looked for here, and nothing was held.
+    #[test]
+    fn the_distance_kept_is_the_one_held_in_the_world() {
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        let mut held = |values: &[(&str, &str)]| {
+            let mut s = state_of(options_with(values));
+            let target = s.opts[at(&s.opts, OBJECT_DISTANCE)].def.target;
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe {
+                put(block, target, 1.0);
+                let held = apply_to(&mut s, block);
+                (held, get(block, target))
+            }
+        };
+        assert_eq!(held(&[(OBJECT_DISTANCE, "0.5")]), (Some(0.5), Some(0.5)));
+        assert_eq!(held(&[(OBJECT_DISTANCE, "4")]), (Some(4.0), Some(4.0)));
+        assert_eq!(held(&[]), (None, Some(1.0)));
     }
 
     /// `taa = 0` is kept out of the block only while DLSS or FSR is to

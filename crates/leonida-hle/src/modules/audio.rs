@@ -909,7 +909,8 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
 }
 
 /// `LEONIDA_XMA_LEAD_MS`: how much of a voice is decoded ahead of its output
-/// ring, in milliseconds (0 to 500; 0: nothing, as before). Unset, 60 where
+/// ring, in milliseconds (0 to 500; 0: nothing, as before). Unset, 150 with
+/// steadier sound ([`super::audiothreads::steadier`]), else 60 where
 /// few processors of one kind are shared
 /// ([`super::placement::few_like_cores`]) and 0 elsewhere. Read once.
 ///
@@ -925,16 +926,27 @@ fn lead_ms() -> usize {
     static MS: OnceLock<usize> = OnceLock::new();
     *MS.get_or_init(|| {
         let few = super::placement::few_like_cores();
-        let ms = lead_ms_from(std::env::var("LEONIDA_XMA_LEAD_MS").ok().as_deref(), few);
-        tracing::info!(ms, few_like_cores = few, "XMA decoder: samples kept ahead of the mixer (LEONIDA_XMA_LEAD_MS)");
+        let steadier = super::audiothreads::steadier();
+        let ms = lead_ms_from(std::env::var("LEONIDA_XMA_LEAD_MS").ok().as_deref(), few, steadier);
+        tracing::info!(
+            ms,
+            few_like_cores = few,
+            steadier,
+            "XMA decoder: samples kept ahead of the mixer (LEONIDA_XMA_LEAD_MS, LEONIDA_STEADIER_SOUND)"
+        );
         ms
     })
 }
 
-/// [`lead_ms`] for the variable's text, on `few` processors of one kind or not.
-fn lead_ms_from(value: Option<&str>, few: bool) -> usize {
+/// [`lead_ms`] for the variable's text, on `few` processors of one kind or not, with `steadier` sound or not.
+fn lead_ms_from(value: Option<&str>, few: bool, steadier: bool) -> usize {
     const FEW: usize = 60;
-    let default = if few { FEW } else { 0 };
+    const STEADIER: usize = 150;
+    let default = match (steadier, few) {
+        (true, _) => STEADIER,
+        (false, true) => FEW,
+        (false, false) => 0,
+    };
     match value.map(str::trim) {
         None | Some("") => default,
         Some("off" | "false" | "no") => 0,
@@ -2713,11 +2725,14 @@ mod tests {
 
     #[test]
     fn the_lead_is_for_few_like_cores_unless_asked() {
-        assert_eq!([lead_ms_from(None, true), lead_ms_from(None, false)], [60, 0]);
-        assert_eq!([lead_ms_from(Some(" "), true), lead_ms_from(Some("much"), false)], [60, 0]);
+        assert_eq!([lead_ms_from(None, true, false), lead_ms_from(None, false, false)], [60, 0]);
+        assert_eq!([lead_ms_from(Some(" "), true, false), lead_ms_from(Some("much"), false, false)], [60, 0]);
         for few in [true, false] {
+            assert_eq!(lead_ms_from(None, few, true), 150, "steadier sound");
             for (value, ms) in [("0", 0), ("off", 0), (" 25 ", 25), ("9000", 500)] {
-                assert_eq!(lead_ms_from(Some(value), few), ms, "{value}");
+                for steadier in [true, false] {
+                    assert_eq!(lead_ms_from(Some(value), few, steadier), ms, "{value}");
+                }
             }
         }
         assert_eq!(lead_samples(60, 48_000, 2), 5760);
