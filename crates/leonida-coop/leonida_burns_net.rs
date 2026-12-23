@@ -44,7 +44,7 @@ fn is_worth_telling(rt: &mut CoopRuntime, pos: [f32; 3], tag: i32, now_ms: u64) 
 
 // ---- What burns and what flies ----
 
-use menyoo_mp_proto::burns::{BurnsMsg, BurnsPacket, Fire, MAX_FIRES, MAX_THROWN, Thrown};
+use menyoo_mp_proto::burns::{BurnsMsg, BurnsPacket, Cloud, Fire, MAX_CLOUDS, MAX_FIRES, MAX_THROWN, Thrown};
 
 /// Fires are said when one begins or ends, this long after the last word at the soonest, a few times more in case that is
 /// lost, and again now and then.
@@ -72,6 +72,9 @@ struct TheirBurns {
     alight: bool,
     alight_stamp: Option<u32>,
     alight_ms: u64,
+    clouds: Vec<Cloud>,
+    clouds_stamp: Option<u32>,
+    clouds_ms: u64,
 }
 
 impl TheirBurns {
@@ -86,6 +89,9 @@ impl TheirBurns {
             alight: false,
             alight_stamp: None,
             alight_ms: 0,
+            clouds: Vec::new(),
+            clouds_stamp: None,
+            clouds_ms: 0,
         }
     }
 }
@@ -125,6 +131,10 @@ struct Burns {
     alight: bool,
     alight_said: bool,
     alight_word: Word,
+    clouds: Vec<Cloud>,
+    /// Which were said, and where: to half a metre.
+    clouds_said: Vec<(u16, [i32; 3])>,
+    clouds_word: Word,
     others: Vec<TheirBurns>,
 }
 
@@ -139,6 +149,9 @@ static BURNS: Mutex<Burns> = Mutex::new(Burns {
     alight: false,
     alight_said: false,
     alight_word: Word::NONE,
+    clouds: Vec::new(),
+    clouds_said: Vec::new(),
+    clouds_word: Word::NONE,
     others: Vec::new(),
 });
 
@@ -165,6 +178,21 @@ pub fn leonida_others_alight() -> Vec<u32> {
     let now_ms = coop_now_ms();
     let burns = |o: &&TheirBurns| o.alight && now_ms.saturating_sub(o.alight_ms) < ALIGHT_LASTS_MS;
     self::burns().others.iter().filter(burns).map(|o| o.peer_id).collect()
+}
+
+/// The smoke and the gas of this player's that hang in this game.
+pub fn leonida_say_clouds(all: Vec<Cloud>) {
+    burns().clouds = all;
+}
+
+/// Those of the others: whose, how old the word of it is in ms, and the cloud.
+pub fn leonida_clouds_of_the_others() -> Vec<(u32, u32, Cloud)> {
+    let now_ms = coop_now_ms();
+    let of = |o: &TheirBurns| {
+        let (peer, age) = (o.peer_id, now_ms.saturating_sub(o.clouds_ms) as u32);
+        o.clouds.iter().map(move |c| (peer, age, *c)).collect::<Vec<_>>()
+    };
+    burns().others.iter().flat_map(of).collect()
 }
 
 /// The fires of the others: whose, and all of theirs. A player who never spoke of any is not there.
@@ -204,6 +232,19 @@ pub(crate) fn leonida_own_alight() -> bool {
     burns().alight
 }
 
+/// The same of their smoke and gas, and this player's.
+#[cfg(test)]
+pub(crate) fn leonida_heard_clouds(peer_id: u32, clouds: Vec<Cloud>) {
+    let mut burns = burns();
+    burns.others.retain(|o| o.peer_id != peer_id);
+    burns.others.push(TheirBurns { clouds, clouds_ms: coop_now_ms(), ..TheirBurns::none(peer_id) });
+}
+
+#[cfg(test)]
+pub(crate) fn leonida_own_clouds() -> Vec<Cloud> {
+    burns().clouds.clone()
+}
+
 /// How many explosions of this game's were told lately.
 #[cfg(test)]
 pub(crate) fn leonida_blasts_told() -> usize {
@@ -221,6 +262,7 @@ pub fn leonida_forget_burns() {
     burns.fires.clear();
     burns.thrown.clear();
     burns.alight = false;
+    burns.clouds.clear();
     burns.others.clear();
 }
 
@@ -261,6 +303,13 @@ fn say_burns(rt: &CoopRuntime, now_ms: u64) {
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Alight(burns.alight)).encode());
         burns.alight_said = burns.alight;
     }
+    burns.clouds.truncate(MAX_CLOUDS);
+    let clouds: Vec<_> = burns.clouds.iter().map(|c| (c.id, c.pos.map(|v| (v * 2.0) as i32))).collect();
+    let again = if clouds.is_empty() { u64::MAX } else { FIRES_AGAIN_MS };
+    if burns.clouds_word.is_due(clouds != burns.clouds_said, again, now_ms) {
+        send_raw_to_all_locked(rt, &packet(BurnsMsg::Clouds(burns.clouds.clone())).encode());
+        burns.clouds_said = clouds;
+    }
 }
 
 /// A player said it; a direct host tells the others.
@@ -290,6 +339,10 @@ fn hear_burns(rt: &CoopRuntime, heard: BurnsPacket, passes_on: bool) {
             let half = peer.ways.clock.rtt_ms().or(rt.last_rtt_ms).unwrap_or(0).min(GUESSED_RTT_MS) / 2;
             theirs.thrown_ms =
                 peer.ways.clock.ours(heard.at_ms).unwrap_or_else(|| (coop_now_ms() as u32).wrapping_sub(half));
+        }
+        BurnsMsg::Clouds(all) if newer(theirs.clouds_stamp) => {
+            theirs.clouds = all.into_iter().filter(|c| near(c.pos)).collect();
+            (theirs.clouds_stamp, theirs.clouds_ms) = (Some(heard.at_ms), coop_now_ms());
         }
         BurnsMsg::Alight(alight) if newer(theirs.alight_stamp) => {
             (theirs.alight, theirs.alight_stamp, theirs.alight_ms) = (alight, Some(heard.at_ms), coop_now_ms());

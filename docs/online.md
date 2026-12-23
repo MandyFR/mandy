@@ -269,6 +269,11 @@ vehicle you drive. 48 a player at most, in one packet of 738 bytes, said once a 
 character, and in the others' games one is lit on the character that stands for them, which loses nothing by it
 (`crates/leonida-coop/leonida_alight.rs`; `LEONIDA_ONLINE_ALIGHT=0`: not said and not shown).
 
+**Smoke and gas** a player threw hang in the others' games too, where theirs do and for as long, 8 a player at most: the
+title keeps a cloud as an explosion that lasts, and one is made for it in the name of the character that stands for them.
+Who joins later sees what is left of it; who chokes in it is found on their own PC, as for fire. The steam and the smoke of
+the streets are each game's own (`crates/leonida-coop/leonida_smoke.rs`; `LEONIDA_ONLINE_SMOKE=0`: not said and not made).
+
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
 (`crates/leonida-mp/src/looks.rs`).
 

@@ -223,6 +223,8 @@ struct Flames {
     spared: [(u64, u32, u32); 2],
     /// The friends who burn (`leonida_alight.rs`).
     alight: Vec<Alight>,
+    /// The smoke and the gas (`leonida_smoke.rs`).
+    clouds: Clouds,
 }
 
 static FLAMES: Mutex<Option<Flames>> = Mutex::new(None);
@@ -381,6 +383,7 @@ impl Flames {
         let lit_by_safe = |by: u32| words.iter().zip(now.others).any(|(w, o)| *w == Some(by) && !o.may_burn_me);
         let burns = self.theirs.iter().any(|t| near(t.at) && safe(t.peer))
             || self.alight.iter().any(|a| near(a.at) && safe(a.peer))
+            || self.clouds.theirs.iter().any(|c| near(c.at) && safe(c.peer))
             || here.iter().any(|f| near(f.at) && lit_by_safe(f.by));
         for (kept, entity) in self.spared.iter_mut().zip(now.me) {
             let number = entity_number(rvas, entity);
@@ -435,6 +438,9 @@ fn step_flames(base: u64, rvas: &RvaTable, now: &FlamesNow) {
     let (here, on_things): (Vec<_>, Vec<_>) = fires_here(base, rvas).into_iter().partition(|f| f.on.is_none());
     let word = |ped: u64| title_word(base, rvas, rvas.ped_pool, ped);
     let words: Vec<Option<u32>> = now.others.iter().map(|o| word(o.character)).collect();
+    if smoke_is_shared() {
+        flames.step_clouds(base, rvas, now);
+    }
     if on_players {
         flames.step_alight(base, rvas, &on_things, word(now.me[0]), &words, now);
     }
@@ -465,6 +471,7 @@ fn forget_flames(base: u64, rvas: &RvaTable) {
     let Some(flames) = FLAMES.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let lit = flames.theirs.iter().filter_map(|t| t.number).chain(flames.alight.iter().filter_map(|a| a.number));
     lit.for_each(|n| put_out(base, rvas, n));
+    forget_clouds(base, rvas, &flames.clouds);
     for (entity, number, added) in flames.spared {
         if added != 0 && entity_number(rvas, entity) == number {
             set_spared(base, rvas, entity, added, false);

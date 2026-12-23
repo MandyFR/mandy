@@ -293,6 +293,8 @@ fn duo_engine() {
             me.veh_yaw_rate_deg_s = crate::hook::leonida_own_turning(title_turns, yaw_rate);
         }
         leonida_say_alight(m.n() != 0);
+        let cloud = |m: &mut Hear| Cloud { id: m.n() as u16, kind: 14, pos: m.v(), left_s: m.f() };
+        leonida_say_clouds((0..m.n()).map(|_| cloud(&mut m)).collect());
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {
@@ -426,6 +428,11 @@ fn duo_engine() {
         for peer in &alight {
             say.n(u64::from(*peer));
         }
+        let clouds = leonida_clouds_of_the_others();
+        say.n(clouds.len() as u64);
+        for (peer, age, c) in &clouds {
+            say.n(u64::from(*peer)).f(&c.pos).f(&[c.left_s - *age as f32 / 1000.0]);
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -460,6 +467,8 @@ struct Me {
     thrown: Vec<(u8, [f32; 3], [f32; 3])>,
     /// Whether they burn.
     alight: bool,
+    /// Their smoke and gas: number, place, and how long it goes on.
+    clouds: Vec<(u16, [f32; 3], f32)>,
     /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
     cars: Vec<Car>,
     /// The doors around them that are free.
@@ -515,6 +524,8 @@ struct Seen {
     thrown: Vec<(u32, [f32; 3])>,
     /// Who burns.
     alight: Vec<u32>,
+    /// The others' smoke and gas: whose, where, and how long it goes on.
+    clouds: Vec<(u32, [f32; 3], f32)>,
 }
 
 struct Engine {
@@ -642,7 +653,10 @@ impl Engine {
             say.n(u64::from(*flags)).f(at).f(vel);
         }
         say.n(u64::from(me.title_ms)).f(&[me.title_turns.unwrap_or(f32::NAN)]);
-        say.n(u64::from(me.alight));
+        say.n(u64::from(me.alight)).n(me.clouds.len() as u64);
+        for (id, at, left_s) in &me.clouds {
+            say.n(u64::from(*id)).f(at).f(&[*left_s]);
+        }
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -698,6 +712,8 @@ impl Engine {
         }
         let alight = if m.is_over() { 0 } else { m.n() };
         seen.alight = (0..alight).map(|_| m.n() as u32).collect();
+        let clouds = if m.is_over() { 0 } else { m.n() };
+        seen.clouds = (0..clouds).map(|_| (m.n() as u32, m.v(), m.f())).collect();
         (seen, sent)
     }
 }
@@ -1685,6 +1701,57 @@ fn who_burns_is_known_to_the_others_until_they_do_not() {
         }
         assert!((12_000..14_500).contains(&all[3].0), "the line went at 10 s: {all:?}");
     }
+}
+
+/// A grenade of gas that rolls for two seconds and smokes for twelve, on a line that loses one packet of ten: the others
+/// have it where it is and until it is over, and so has a third player who comes in the middle of it.
+#[test]
+fn a_cloud_is_known_to_the_others_where_it_is_and_for_as_long() {
+    let mut s = Session::new(2, 43);
+    (s.net, s.dice) = (Net { loss_pct: 10, ..FRIENDS }, Dice(43));
+    s.frames(&[28.0, 28.0, 60.0]);
+    s.run(1_000, |i, _| Some(standing(i)), |_, _, _| {});
+    let (from, id) = (s.t, s.engines[1].id);
+    let truth = |ms: u64| {
+        let rolled = 3.0 * ms.saturating_sub(1_000).min(2_000) as f32 / 1000.0;
+        let at = [lane(1)[0], lane(1)[1] + 8.0 + rolled, 18.0];
+        (1_000..13_000).contains(&ms).then(|| (1, at, (13_000 - ms) as f32 / 1000.0))
+    };
+    let mut wrong: [Vec<u64>; 3] = Default::default();
+    let mut bytes = 0;
+    // The third one's line is down until the seventh second.
+    for (until, cut) in [(6_500, Some(2)), (15_000, None)] {
+        s.cut = cut;
+        let ms = from + until - s.t;
+        s.run(
+            ms,
+            |i, t| Some(Me { clouds: truth(t - from).into_iter().filter(|_| i == 1).collect(), ..standing(i) }),
+            |i, t, seen| {
+                if i == 1 {
+                    bytes += seen.sent_bytes;
+                    assert!(seen.clouds.is_empty(), "it is their own");
+                    return;
+                }
+                let as_it_is = match (truth(t - from), seen.clouds.first()) {
+                    (Some((_, at, left_s)), Some((peer, there, to_go))) => {
+                        assert_eq!(*peer, id);
+                        dist3(at, *there) < 1.5 && (left_s - to_go).abs() < 0.4
+                    }
+                    (is, seen) => is.is_none() && seen.is_none(),
+                };
+                if !as_it_is {
+                    wrong[i].push(t - from);
+                }
+            },
+        );
+    }
+    let host = &wrong[0];
+    assert!(host.iter().all(|ms| (1_000..4_000).contains(ms) || (13_000..13_900).contains(ms)), "{host:?}");
+    assert!(host.iter().filter(|ms| (1_000..4_000).contains(*ms)).count() < 28, "a second of the three it takes: {host:?}");
+    // (It is said once a second: four words lost in a row, at the very worst, once their line is there.)
+    let late = &wrong[2];
+    assert!(late.iter().all(|ms| (1_000..11_500).contains(ms) || (13_000..13_900).contains(ms)), "{late:?}");
+    assert!(bytes / 15 < 30_000, "{} bytes a second", bytes / 15);
 }
 
 /// A rocket at 50 m/s and a charge that is laid, on a line that loses one packet of twenty: where each is at that moment by
