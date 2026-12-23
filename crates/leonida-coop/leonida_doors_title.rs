@@ -51,18 +51,50 @@ fn doors_are_placed() -> bool {
 struct DoorCalls {
     component_of: extern "system" fn(u32) -> u64,
     open_to: extern "system" fn(u64, f32, u8, u8),
+    to_side: Option<OpenToSide>,
 }
+
+/// What the call above comes down to once the title has chosen the side: `(component, as asked, as it is to be, at once,
+/// how, why, 0, a speed)`. The call itself has many a door open away from this PC's player, whatever side it is asked for:
+/// a friend's door opened to the other side for whoever stood across from them.
+type OpenToSide = extern "system" fn(u64, f32, f32, u8, u8, u8, i32, *const trainer::Vec4A);
+const OPEN_TO_SIDE: PrologueKey<34> = PrologueKey::new("door_open_to_side", 0x0cd2_d116_5699_b6cb);
+/// How: as the call above gives it.
+const BY_COMMAND: u8 = 2;
 
 impl DoorCalls {
     fn of(base: u64, rvas: &RvaTable) -> Option<Self> {
         let at = |rva: u64| (rva != 0).then_some((base + rva) as usize);
         let (component, open) = (at(rvas.fn_get_door_comp)?, at(rvas.fn_door_set_open_ratio)?);
+        let to_side = || {
+            let at = at(rvas.leonida_rva(OPEN_TO_SIDE.name))?;
+            let known = cfg!(test) || trainer::safe_read::<[u8; 34]>(at).is_some_and(|code| OPEN_TO_SIDE.matches(&code));
+            // SAFETY: the title's own function, its first bytes just compared; or one of the tests.
+            known.then(|| unsafe { std::mem::transmute::<usize, OpenToSide>(at) })
+        };
+        #[cfg(not(test))]
+        let to_side = || {
+            static FOUND: std::sync::OnceLock<Option<OpenToSide>> = std::sync::OnceLock::new();
+            *FOUND.get_or_init(to_side)
+        };
         // SAFETY: the title's own functions, as the engine calls them for a story's doors.
         unsafe {
             Some(Self {
                 component_of: std::mem::transmute::<usize, extern "system" fn(u32) -> u64>(component),
                 open_to: std::mem::transmute::<usize, extern "system" fn(u64, f32, u8, u8)>(open),
+                to_side: to_side(),
             })
+        }
+    }
+
+    /// A free door goes to `to`, and to that side.
+    fn brings(&self, door: &DoorRead, to: f32, at_once: bool) {
+        match self.to_side {
+            Some(f) => {
+                let still = trainer::Vec4A([0.0; 4]);
+                f(door.component, to, to, u8::from(at_once), BY_COMMAND, 0, 0, &still);
+            }
+            None => (self.open_to)(door.data, to, u8::from(at_once), 0),
         }
     }
 }
@@ -82,6 +114,7 @@ struct KnownDoor {
 
 /// What the title has of it now.
 struct DoorRead {
+    component: u64,
     data: u64,
     pos: [f32; 3],
     /// How far it stands open; none when it is not free, or that is not sure.
@@ -99,7 +132,7 @@ impl KnownDoor {
         let free = reader.read::<u32>((data + DOOR_FLAGS) as usize).is_some_and(door_is_free);
         let open = reader.read::<u16>((data + DOOR_OPENING) as usize).map(f16_bits_to_f32);
         let open = open.filter(|open| free && open.abs() <= 1.05);
-        Some(DoorRead { data, pos, open })
+        Some(DoorRead { component, data, pos, open })
     }
 }
 
@@ -306,14 +339,14 @@ fn move_doors(base: u64, rvas: &RvaTable, at: [f32; 3], drives: bool) {
     let reader = reader.get_or_insert_with(trainer::FastSafeReader::new);
     for m in moves.iter() {
         let Some(door) = known.iter_mut().find(|k| k.key == m.key) else { continue };
-        if let Some(DoorRead { data, open: Some(_), .. }) = door.read(reader, rvas, &calls) {
+        if let Some(now) = door.read(reader, rvas, &calls).filter(|now| now.open.is_some()) {
             *moved += u64::from(m.last);
             if doors_are_placed() {
-                (calls.open_to)(data, m.open, 1, 0);
+                calls.brings(&now, m.open, true);
             } else if door.asked != Some(m.to) {
                 door.asked = Some(m.to);
                 door.waits = Some((m.to, hook_monotonic_ms()));
-                (calls.open_to)(data, m.to, 0, 0);
+                calls.brings(&now, m.to, false);
             }
         }
         door.asked = door.asked.filter(|_| !m.last);
@@ -380,6 +413,29 @@ mod leonida_doors_title_tests {
         assert_eq!((fake_title::opening(door), t.did()), (0.75, vec![Did::Door(11, 0.75)]));
         t.lock(door, 1);
         assert!(open().is_none());
+    }
+
+    /// A door that the title opens away from this PC's player: it goes to the friend's side all the same.
+    #[test]
+    fn a_door_opens_to_the_side_a_friend_opened_it() {
+        let t = title();
+        let door = t.door(at(5.0), 51);
+        fake_title::opens_away(door, true);
+        let calls = DoorCalls::of(BASE, &t.table).expect("the calls");
+        let mut known = KnownDoor { object: door, number: fake_title::number(door), key: 51, away_m: 5.0, asked: None, waits: None };
+        let mut reader = trainer::FastSafeReader::new();
+        for to in [-0.75, 0.75, 0.0] {
+            let now = known.read(&mut reader, &t.table, &calls).expect("there");
+            calls.brings(&now, to, false);
+            assert_eq!(fake_title::opening(door), to);
+        }
+        // The title's own call has it on its own side; and does without the other.
+        let data = known.read(&mut reader, &t.table, &calls).expect("there").data;
+        (calls.open_to)(data, -0.75, 0, 0);
+        assert_eq!(fake_title::opening(door), 0.75);
+        let old = DoorCalls { to_side: None, ..calls };
+        old.brings(&known.read(&mut reader, &t.table, &calls).expect("there"), 0.0, false);
+        assert_eq!(fake_title::opening(door), 0.0);
     }
 
     /// The nearest door that is free, and no locked one before it; and what came of it is known.
@@ -503,7 +559,7 @@ mod leonida_doors_title_tests {
             Box::new([objects.as_ptr() as u64, EACH as u64, ALL as u64, flags.as_ptr() as u64, 0, 0, 0, 0]);
         let pool: Box<u64> = Box::new(head.as_ptr() as u64);
         t.table.object_pool = &raw const *pool as u64 - BASE;
-        let calls = DoorCalls { component_of, open_to };
+        let calls = DoorCalls { component_of, open_to, to_side: None };
         let mut watch = DoorWatch::default();
         let mut updates = 0;
         while watch.known.len() < 60 {

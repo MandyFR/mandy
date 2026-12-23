@@ -121,10 +121,13 @@ Faux joueur de test pour le multijoueur.
                       hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
                                  3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
                                  un tour de 19 s, recommencé
-                      chute      à 8 m droit devant l'hôte, debout en l'air à 6 m, puis 15 m, puis
-                                 40 m, comme sur un toit, et tombe à 3 s, 8 s et 14 s ; renversé à
+                      chute      à 8 m droit devant l'hôte, tombe de 6 m à 3 s, de 15 m à 8 s et de
+                                 40 m à 14 s, sans s'être tenu en l'air avant ; renversé à
                                  20 s, se relève à 23 s ; grimpe de 2,5 m à 25 s et redescend ; un
                                  tour de 29 s, recommencé
+                      parachute  à 12 m de l'hôte, saute de 200 m à 3 s, ouvre à 6 s, se laisse porter,
+                                 largue à 12 s, ouvre l'autre à 13,5 s et se pose vers 26 s ; marche ;
+                                 un tour de 32 s, recommencé
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate
@@ -157,8 +160,8 @@ Faux joueur de test pour le multijoueur.
                         --trajet N   descend N secondes après s'être assis, dès que le véhicule est
                                      arrêté, même si l'hôte reste au volant
                       portes     roule coffre ouvert (12 s), puis à pied : 4 s après que l'hôte a
-                                 ouvert ou fermé une porte du jeu, la referme ou la rouvre, et
-                                 recommence, d'un côté puis de l'autre. Sans manette, dans le jeu de
+                                 ouvert ou fermé une porte du jeu, la referme ou la rouvre du même
+                                 côté, et recommence. Sans manette, dans le jeu de
                                  l'hôte : online share:door pousse la porte libre la plus proche
                       hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
                                  trop, trop loin, trop souvent, faux modèles, paquets abîmés
@@ -180,6 +183,7 @@ pub enum Scenario {
     Race,
     Heights,
     Falls,
+    Parachute,
     Things,
     Gift,
     Throw,
@@ -218,6 +222,7 @@ impl Scenario {
             "course" => Self::Race,
             "hauteur" => Self::Heights,
             "chute" => Self::Falls,
+            "parachute" => Self::Parachute,
             "objets" => Self::Things,
             "cadeau" => Self::Gift,
             "lance" => Self::Throw,

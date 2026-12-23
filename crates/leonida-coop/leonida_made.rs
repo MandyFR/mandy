@@ -48,6 +48,8 @@ fn keep_own(base: u64, rvas: &RvaTable, ptrs: &mut Vec<u64>) {
         if !ours_to_take && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
             tracing::debug!("online: a vehicle of this world stays: a player had borrowed it");
             give_back_vehicle(base, rvas, ptr);
+        } else if !ours_to_take && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr) {
+            may_go_loose_again(base, rvas, ptr);
         }
         ours_to_take
     });

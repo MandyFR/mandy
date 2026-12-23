@@ -27,6 +27,11 @@ const SAME: f32 = 0.02;
 const MOVED: f32 = 0.01;
 /// And rests when it has not for this long.
 const RESTS_MS: u64 = 300;
+/// One that somebody holds open with their body, or that is pressed against its end, trembles: one that rested has moved
+/// only from this far off, and one that goes to and fro within that for so long rests whatever it does. It was said ten
+/// times a second for as long as they stood there.
+const TREMBLES: f32 = 0.08;
+const TREMBLED_MS: u64 = 1_500;
 /// How often a door that moves is said.
 const SAY_EVERY_MS: u64 = 80;
 /// How long a door goes on settling after it was led, which is nobody's doing; and how long the title has to bring it
@@ -107,8 +112,11 @@ struct Door {
     key: u64,
     pos: [f32; 3],
     open: f32,
-    /// Where it was when it last moved.
+    /// Where it was when it last moved, and where it last rested.
     at: f32,
+    rest: f32,
+    /// Between what it has been, and since when, while it moves.
+    band: (f32, f32, u64),
     /// Since when it has not moved again, while this player's to say.
     moves_ms: Option<u64>,
     /// It came to rest and is to be said so.
@@ -163,6 +171,8 @@ impl Door {
             pos: here.pos,
             open: here.open,
             at: here.open,
+            rest: here.open,
+            band: (here.open, here.open, 0),
             moves_ms: None,
             rests: false,
             rested_ms: None,
@@ -170,6 +180,18 @@ impl Door {
             said: None,
             led: None,
         }
+    }
+
+    /// Whether it only goes to and fro, open that far now.
+    fn trembles(&mut self, open: f32, now_ms: u64) -> bool {
+        let (least, most, since) = self.band;
+        let (least, most) = (least.min(open), most.max(open));
+        if most - least > TREMBLES {
+            self.band = (open, open, now_ms);
+            return false;
+        }
+        self.band = (least, most, since);
+        now_ms.saturating_sub(since) >= TREMBLED_MS
     }
 
     /// Whether it is this player's to say now, or was a moment ago.
@@ -254,7 +276,9 @@ impl Doors {
                     // It was said while it was not there, or the title made it anew.
                     Some(w) if (w.open - h.open).abs() > SAME => d.is_led(w.open, true, now_ms),
                     // It stood open before anybody said anything.
-                    None if h.open.abs() > AJAR => d.moves_ms = Some(now_ms),
+                    None if h.open.abs() > AJAR => {
+                        (d.moves_ms, d.band) = (Some(now_ms), (h.open, h.open, now_ms));
+                    }
                     _ => {}
                 }
                 self.doors.push(d);
@@ -262,12 +286,21 @@ impl Doors {
             };
             (d.pos, d.open) = (h.pos, h.open);
             if d.led.is_some() || now_ms < d.settles_ms {
-                d.at = h.open;
+                (d.at, d.rest) = (h.open, h.open);
                 continue;
             }
-            if (h.open - d.at).abs() > MOVED {
-                let closes = h.open.abs() < d.at.abs();
+            let moves = d.moves_ms.is_some();
+            let from = if moves { d.at } else { d.rest };
+            let by = (h.open - from).abs();
+            // (Shut is shut, however little was left.)
+            let shuts = h.open.abs() < SAME && from.abs() >= 2.0 * SAME;
+            let trembles = moves && d.trembles(h.open, now_ms);
+            if !trembles && (by > if moves { MOVED } else { TREMBLES } || shuts) {
+                let closes = h.open.abs() < from.abs();
                 d.at = h.open;
+                if !moves {
+                    d.band = (h.open, h.open, now_ms);
+                }
                 // It closes by itself here, and a friend who had it opened stands in it: as it is with them.
                 let held = word.filter(|w| {
                     closes
@@ -285,11 +318,12 @@ impl Doors {
                 } else {
                     (d.moves_ms, d.rests) = (Some(now_ms), false);
                 }
-            } else if d
-                .moves_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) >= RESTS_MS)
+            } else if trembles
+                || d.moves_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) >= RESTS_MS)
             {
                 (d.moves_ms, d.rests, d.rested_ms) = (None, true, Some(now_ms));
+                (d.at, d.rest) = (h.open, h.open);
             }
         }
     }

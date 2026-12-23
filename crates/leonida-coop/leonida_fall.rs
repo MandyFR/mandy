@@ -104,20 +104,24 @@ fn falls_with_its_player(
     if !falls_are_shown() {
         return false;
     }
+    let air = if parachutes_are_shown() { crate::coop::leonida_air_of(peer_id) } else { 0 };
     let mut all = FALLS.lock().unwrap_or_else(|e| e.into_inner());
     let at = all.iter().position(|x| (x.peer_id, x.ped) == (peer_id, ped));
     let was = at.is_some_and(|i| all[i].down_ms.is_none());
-    let falling = is_falling(was, f.vel[2], || has_floor(base, rvas, ped, f.to));
+    // (Under a parachute they may come down as slowly as they like.)
+    let floor = || has_floor(base, rvas, ped, f.to);
+    let falling = (air != 0 && (was || !floor())) || is_falling(was, f.vel[2], floor);
     watch_a_fall(base, rvas, (peer_id, ped), f, falling, now_ms);
+    if at.is_none() && falling {
+        all.retain(|x| x.peer_id != peer_id);
+        all.push(Fall { peer_id, ped, since_ms: now_ms, down_ms: None });
+        stops_walking(base, rvas, peer_id, ped);
+    }
+    glides_with_its_player(base, rvas, (peer_id, ped), air, f, now_ms); // (`leonida_parachute.rs`)
     let i = match at {
         Some(i) => i,
         None if !falling => return false,
-        None => {
-            all.retain(|x| x.peer_id != peer_id);
-            all.push(Fall { peer_id, ped, since_ms: now_ms, down_ms: None });
-            stops_walking(base, rvas, peer_id, ped);
-            all.len() - 1
-        }
+        None => all.len() - 1,
     };
     if falling {
         all[i].down_ms = None;
@@ -125,7 +129,12 @@ fn falls_with_its_player(
         all[i].down_ms.get_or_insert(now_ms);
     }
     match falls(f, &all[i], now_ms) {
-        Falls::At(speed) => set_entity_velocity_native(base, rvas, ped, speed),
+        Falls::At(speed) => {
+            set_entity_velocity_native(base, rvas, ped, speed);
+            if let Some(fell) = fallen().iter_mut().find(|fell| fell.peer_id == peer_id) {
+                fell.given = Some(speed[2]);
+            }
+        }
         Falls::From(speed) => {
             let (right, forward, _) = build_basis_from_yaw_pitch_roll(heading, 0.0, 0.0);
             let _ = teleport_entity_native(base, rvas, ped, f.to, Some((right, forward)), false);
@@ -152,9 +161,12 @@ const FIND_TASK: PrologueKey<34> = PrologueKey::new("find_task", 0x96e9_5025_58b
 const TASKS_ANSWERED: u64 = 0x668;
 const FALL_TASK: u32 = 0x1B6;
 const TASK_STATE: u64 = 0xD0;
-/// The title's own mark of a character that falls, among those of a jump (`read_ped_slot25_words`), and of a great fall.
+/// The title's own marks of a character that falls, among those of a jump (`read_ped_slot25_words`): the first as it begins,
+/// the second again at every update of either fall.
 const MARK_FALLS: u64 = 1 << 3;
-const MARK_FALLS_FAR: u64 = 1 << 30;
+const MARK_FALLS_NOW: u64 = 1 << 30;
+/// For the log, a state beside those of [`fall_state`]: the body is loose.
+const FALLS_LOOSE: u8 = 9;
 
 /// The state of the title's fall of a character: 0 begins, 1 falls, 2 falls far with a loose body, 3 lands, 4 under a
 /// parachute. `None`: it does not fall, or cannot be asked.
@@ -197,6 +209,9 @@ struct Fell {
     /// How often the character was put where its player was, and how far off their height it was at most.
     put: u32,
     off_m: f32,
+    /// The speed down it was given last; how far from that it went at the next look, in all, and how many looks.
+    given: Option<f32>,
+    amiss: (f32, u32),
     /// The states of the title's own fall, one after the other, and whether it marked one, and a great one.
     states: Vec<Option<u8>>,
     marks: u64,
@@ -222,17 +237,22 @@ fn watch_a_fall(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), f: &Fall
         None if !falling => return,
         None => {
             let (states, down_ms, went_ms) = (vec![None], None, now_ms);
-            all.push(Fell { peer_id, ped, began_ms: now_ms, from_z: f.is[2], put: 0, off_m: 0.0, states, marks: 0, down_ms, went_ms });
+            let (began_ms, from_z, given, amiss) = (now_ms, f.is[2], None, (0.0, 0));
+            all.push(Fell { peer_id, ped, began_ms, from_z, put: 0, off_m: 0.0, given, amiss, states, marks: 0, down_ms, went_ms });
             all.len() - 1
         }
     };
     let fell = &mut all[i];
-    let state = fall_state(base, rvas, ped);
+    // (The title has two falls: one it moves the character by, and one that leaves the body loose.)
+    let state = fall_state(base, rvas, ped).or_else(|| read_ped_ragdoll_active(base, rvas, ped).then_some(FALLS_LOOSE));
+    if let Some(given) = fell.given.take().filter(|_| falling) {
+        fell.amiss = (fell.amiss.0 + (f.goes[2] - given).abs(), fell.amiss.1 + 1);
+    }
     if fell.states.last() != Some(&state) && fell.states.len() < 12 {
         fell.states.push(state);
     }
     if let Some((marks, far)) = read_ped_slot25_words(base, rvas, ped) {
-        fell.marks |= marks & MARK_FALLS | far & MARK_FALLS_FAR;
+        fell.marks |= marks & MARK_FALLS | far & MARK_FALLS_NOW;
     }
     if f.goes[2] < -1.0 {
         fell.went_ms = now_ms;
@@ -272,14 +292,15 @@ fn fall_line(fell: &Fell, is_z: f32, to_z: f32) -> String {
             Some(1) => "falls".to_owned(),
             Some(2) => "falls far".to_owned(),
             Some(3) => "lands".to_owned(),
+            Some(FALLS_LOOSE) => "loose".to_owned(),
             Some(n) => n.to_string(),
         })
         .collect();
     let states = if states.is_empty() { "none".to_owned() } else { states.join(", ") };
-    let marks = match (fell.marks & MARK_FALLS != 0, fell.marks & MARK_FALLS_FAR != 0) {
-        (false, false) => "no mark",
-        (true, false) => "marked as falling",
-        (_, true) => "marked as falling far",
+    let marks = if fell.marks == 0 { "it had it fall at no time" } else { "it had it fall" };
+    let amiss = match fell.amiss {
+        (_, 0) => "it was given no speed".to_owned(),
+        (all, n) => format!("{:.1} m/s off the speed it was given", all / n as f32),
     };
     let late = if (is_z - to_z).abs() < 0.7 {
         let when = if fell.went_ms < down { "before" } else { "after" };
@@ -289,7 +310,7 @@ fn fall_line(fell: &Fell, is_z: f32, to_z: f32) -> String {
     };
     format!(
         "online: player {:08x} fell {:.1} m in {} ms: their character {late}, {:.1} m off their height at most, put by hand {} \
-         times; the title's own fall: {states} ({marks})",
+         times, {amiss}; the title's own fall: {states} ({marks})",
         fell.peer_id,
         fell.from_z - to_z,
         down - fell.began_ms,
@@ -331,6 +352,68 @@ fn stops_walking(base: u64, rvas: &RvaTable, peer_id: u32, ped: u64) {
 const TUMBLES_APART_M: f32 = 0.35;
 const TUMBLE_EVERY: u64 = 6;
 
+// Getting up. All a character did was taken from it, and it stood at once. The title gets a loose body up by itself when
+// what keeps it loose is over: so it is told once more to be loose, for no time at all, and then left to it.
+
+/// Loose for so long at the least and at the most, in milliseconds: over at once.
+const LOOSE_NO_MORE_MS: (i32, i32) = (0, 60);
+/// One that is still loose by then is stood up as before; and the way up from the ground takes about as long again.
+const GETS_UP_MS: u64 = 2_000;
+const STANDS_MS: u64 = 4_000;
+/// It is up when its middle is no lower than this under its player's.
+const IS_UP_M: f32 = 0.35;
+
+/// The characters whose players got up: whose, the character, and since when.
+static GETTING_UP: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+
+fn getting_up() -> std::sync::MutexGuard<'static, Vec<(u32, u64, u64)>> {
+    GETTING_UP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The player of this character tumbles, or gets up again.
+fn tumbles_or_gets_up(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), tumbles: bool, now_ms: u64) {
+    getting_up().retain(|g| g.0 != peer_id);
+    let by_itself = falls_are_shown() && rvas.fn_give_ped_nm_message != 0 && rvas.nm_relax_task_hash != 0;
+    if tumbles || !by_itself || !read_ped_ragdoll_active(base, rvas, ped) {
+        apply_remote_ped_ragdoll(base, rvas, ped, tumbles);
+        return;
+    }
+    trigger_ped_nm_ragdoll(base, rvas, ped, LOOSE_NO_MORE_MS.0, LOOSE_NO_MORE_MS.1);
+    getting_up().push((peer_id, ped, now_ms));
+}
+
+/// Whether a character is on its way up from the ground, `low_m` lower than its player: nothing else is asked of it until
+/// then. Who lay there was taken for one who stood under a ledge, and lifted onto nothing again and again: in the game they
+/// knelt a foot over the street for as long as they were getting up. One that this game alone had go loose is left to it too.
+fn is_getting_up(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), low_m: f32, now_ms: u64) -> bool {
+    let mut all = getting_up();
+    let loose = read_ped_ragdoll_active(base, rvas, ped);
+    let i = match all.iter().position(|g| (g.0, g.1) == (peer_id, ped)) {
+        Some(i) => i,
+        None if !loose || !falls_are_shown() => return false,
+        None => {
+            all.retain(|g| g.0 != peer_id);
+            all.push((peer_id, ped, now_ms));
+            all.len() - 1
+        }
+    };
+    let took = now_ms.saturating_sub(all[i].2);
+    if (loose && took < GETS_UP_MS) || (!loose && low_m > IS_UP_M && took < STANDS_MS) {
+        return true;
+    }
+    all.swap_remove(i);
+    drop(all);
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < FALLS_SAID {
+        let how = if loose { "is stood up: it was still loose" } else { "gets up by the title's own way" };
+        tracing::info!("online: player {peer_id:08x}'s character {how} after {took} ms");
+    }
+    if loose {
+        apply_remote_ped_ragdoll(base, rvas, ped, false);
+    }
+    false
+}
+
 /// The part of a character with its body, and in it the state of that body, as the title itself asks whether it tumbles.
 const BODY_PART_START: PrologueKey<34> = PrologueKey::new("body_component_of", 0xe579_28a8_584f_5b9c);
 const BODY_STATE: u64 = 0x4AC;
@@ -338,6 +421,11 @@ const TUMBLES: u32 = 6;
 
 /// Whether a character's body is left to gravity and blows. The mark that was asked for before is of another part.
 fn body_tumbles(base: u64, rvas: &RvaTable, number: u32) -> bool {
+    body_state(base, rvas, number) == Some(TUMBLES)
+}
+
+/// How a character's body is: 0 it does as it is told and cannot go loose, 2 the same and it can, 6 loose.
+fn body_state(base: u64, rvas: &RvaTable, number: u32) -> Option<u32> {
     type PartOf = extern "system" fn(u32) -> u64;
     let find = || {
         let at = (base + Some(rvas.leonida_rva(BODY_PART_START.name)).filter(|rva| *rva != 0)?) as usize;
@@ -352,8 +440,59 @@ fn body_tumbles(base: u64, rvas: &RvaTable, number: u32) -> bool {
     };
     #[cfg(test)]
     let part_of = find();
-    let Some(part) = part_of.map(|f| f(number)).filter(|part| *part > 0x10000) else { return false };
-    trainer::safe_read::<u32>((part + BODY_STATE) as usize).is_some_and(|state| state & 0xF == TUMBLES)
+    let part = part_of.map(|f| f(number)).filter(|part| *part > 0x10000)?;
+    trainer::safe_read::<u32>((part + BODY_STATE) as usize).map(|state| state & 0xF)
+}
+
+// A friend's character goes loose when its player does, and not else. The title has any character but its own player fall
+// with a loose body, arms and legs about, and of the speed such a one is given it takes nothing: in the game it fell from a
+// standstill each time it was put where its player was, six metres behind again before long, seven times in forty metres.
+// And a car, a blow or a step here threw down a friend who stood on their feet at home.
+
+const MAY_GO_LOOSE: PrologueKey<34> = PrologueKey::new("ped_may_go_loose", 0xd88e_4649_b2c4_3210);
+const HELD: u32 = 0;
+const MOVES: u32 = 2;
+
+/// `LEONIDA_ONLINE_FEET=0`: a friend's character goes loose whenever this game has it so.
+fn feet_are_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_ONLINE_FEET").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The characters that were kept from going loose, by the title's number of each.
+static KEPT_ON_FEET: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+/// Whether a character may go loose from now on.
+fn may_go_loose(base: u64, rvas: &RvaTable, ped: u64, may: bool) {
+    let number = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).unwrap_or(0);
+    let asked = match (number, body_state(base, rvas, number), may) {
+        (0, _, _) => return,
+        (_, Some(MOVES), false) if feet_are_kept() => 0u8,
+        (_, Some(HELD), true) => 1,
+        _ => return,
+    };
+    let at = (base + rvas.leonida_rva(MAY_GO_LOOSE.name)) as usize;
+    let known = at as u64 != base && (cfg!(test) || trainer::safe_read::<[u8; 34]>(at).is_some_and(|code| MAY_GO_LOOSE.matches(&code)));
+    if !known {
+        return;
+    }
+    // SAFETY: the title's own function, its first bytes just compared, for a character that is there; or one of the tests.
+    let set: extern "system" fn(u64, u8) = unsafe { std::mem::transmute(at) };
+    set(ped, asked);
+    let mut kept = KEPT_ON_FEET.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|k| k.0 != ped);
+    if !may && kept.len() < 64 {
+        kept.push((ped, number));
+    }
+}
+
+/// A character that stays here once it stands for nobody any more: it is the title's again.
+fn may_go_loose_again(base: u64, rvas: &RvaTable, ped: u64) {
+    let number = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).unwrap_or(0);
+    let kept = KEPT_ON_FEET.lock().unwrap_or_else(|e| e.into_inner()).contains(&(ped, number));
+    if kept {
+        may_go_loose(base, rvas, ped, true);
+    }
 }
 
 /// The speed that brings a tumbling character to its player, who tumbles at `vel`; none while it is near enough.
@@ -472,7 +611,9 @@ mod leonida_fall_tests {
             // (Over the ledge by itself it had begun before it was looked at.)
             assert!((number("fell ") - high).abs() < if stops { 0.2 } else { 1.0 }, "{line}");
             assert!(number("character down ").abs() < 120.0, "{line}");
-            assert!(line.contains("put by hand 0 times") && line.contains("falls, lands, over (marked as falling)"), "{line}");
+            assert!(line.contains("put by hand 0 times") && line.contains("falls, lands, over (it had it fall)"), "{line}");
+            // (It is stopped by the ground a little before its player is.)
+            assert!(number("0 times, ") < 1.6, "it goes at the speed it is given: {line}");
             println!("{line}");
         }
         assert!(SAID_LAST.lock().unwrap().is_empty() && fallen().is_empty());
@@ -517,7 +658,8 @@ mod leonida_fall_tests {
             falls_with_its_player(BASE, &t.table, (9, ped), &f, 0.0, 1_000 + tick * 1_000 / 60);
         }
         let said = std::mem::take(&mut *SAID_LAST.lock().unwrap());
-        assert!(said.len() == 1 && said[0].contains("the title's own fall: none (no mark)"), "{said:?}");
+        assert!(said.len() == 1 && said[0].contains("the title's own fall: none (it had it fall at no time)"), "{said:?}");
+        assert!(!said[0].contains("0.0 m/s off") && !said[0].contains("no speed"), "it took none of what it was given: {said:?}");
         let times: u32 = said[0].split("put by hand ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
         assert!((3..=12).contains(&times), "{said:?}");
         FALLS.lock().unwrap().clear();
@@ -573,10 +715,101 @@ mod leonida_fall_tests {
             return;
         };
         let file = std::fs::read(path).expect("the title's executable");
-        for key in [BODY_PART_START, TASKS_OF, FIND_TASK] {
+        for key in [BODY_PART_START, TASKS_OF, FIND_TASK, MAY_GO_LOOSE] {
             let rva = RvaTable::leonida_embedded().leonida_rva(key.name);
             assert!(place_hook_tests::bytes_in_file::<34>(&file, rva).is_some_and(|code| key.matches(&code)), "{}", key.name);
         }
+    }
+
+    #[test]
+    fn a_character_goes_loose_when_its_player_does_and_not_else() {
+        let mut t = title();
+        t.has_bodies();
+        let ped = t.make(Kind::Ped, [0.0; 3]);
+        fake_title::set_body(ped, MOVES);
+        may_go_loose(BASE, &t.table, ped, false);
+        may_go_loose(BASE, &t.table, ped, false);
+        assert_eq!(t.did(), [Did::MayGoLoose(false)], "once");
+        may_go_loose(BASE, &t.table, ped, true);
+        assert_eq!(t.did(), [Did::MayGoLoose(true)]);
+        // One that is loose is left as it is; one that stays here is as it was.
+        fake_title::set_body(ped, TUMBLES);
+        may_go_loose(BASE, &t.table, ped, false);
+        assert_eq!(t.did(), []);
+        fake_title::set_body(ped, MOVES);
+        may_go_loose(BASE, &t.table, ped, false);
+        may_go_loose_again(BASE, &t.table, ped);
+        may_go_loose_again(BASE, &t.table, ped);
+        assert_eq!(t.did(), [Did::MayGoLoose(false), Did::MayGoLoose(true)]);
+    }
+
+    #[test]
+    fn who_was_knocked_down_gets_up_by_the_titles_own_way() {
+        let mut t = title();
+        t.has_bodies();
+        getting_up().clear();
+        let ped = t.make(Kind::Ped, [0.0; 3]);
+        let who = (7, ped);
+        tumbles_or_gets_up(BASE, &t.table, who, true, 1_000);
+        assert!(read_ped_ragdoll_active(BASE, &t.table, ped));
+        t.did();
+        // Its player gets up: it is loose for a moment more, and nothing takes what it does from it.
+        tumbles_or_gets_up(BASE, &t.table, who, false, 3_000);
+        let up = |low_m, ms| !is_getting_up(BASE, &t.table, who, low_m, ms);
+        assert!(!up(0.8, 3_050));
+        // Its body does as it is told again: it is still on its way until it stands.
+        fake_title::set_body(ped, 2);
+        assert!(!up(0.8, 3_100) && !up(0.5, 4_500) && up(0.2, 4_600) && getting_up().is_empty());
+        assert_eq!(t.did(), [Did::MayGoLoose(true), Did::Loose(0, 60)][1..]);
+        // One the title keeps loose is stood up in the end.
+        tumbles_or_gets_up(BASE, &t.table, who, true, 5_000);
+        tumbles_or_gets_up(BASE, &t.table, who, false, 6_000);
+        assert!(!up(0.8, 7_999) && up(0.8, 8_000));
+        assert_eq!(t.did().last(), Some(&Did::StoodUp));
+        // And one that is not loose at all, at once.
+        fake_title::set_body(ped, 2);
+        tumbles_or_gets_up(BASE, &t.table, who, false, 9_000);
+        assert_eq!(t.did(), [Did::StoodUp]);
+        // One that this game alone threw down is left to it, but not for ever.
+        assert!(up(0.8, 10_000));
+        fake_title::set_body(ped, 6);
+        assert!(!up(0.8, 10_100));
+        fake_title::set_body(ped, 2);
+        assert!(!up(0.8, 14_000) && up(0.8, 14_100));
+    }
+
+    /// The engine's own code for a friend's character that lies on the ground beside its player, who stands: it is not
+    /// lifted while it gets up.
+    #[test]
+    fn who_gets_up_is_not_lifted_off_the_ground() {
+        let mut t = title();
+        t.can_walk();
+        t.has_bodies();
+        t.player([80.0, 100.0, 21.0]);
+        t.ground(Some(20.0));
+        FALLS.lock().unwrap().clear();
+        getting_up().clear();
+        let ped = t.make(Kind::Ped, [100.0, 100.0, 20.2]);
+        fake_title::set_speed_of(ped, [0.0; 3]);
+        fake_title::set_body(ped, TUMBLES);
+        t.did();
+        let mut lifted = Vec::new();
+        for tick in 1..180u64 {
+            let ms = 5_000 + tick * 1_000 / 60;
+            HERE_IS_MS.store(ms, Ordering::SeqCst);
+            // Loose for a third of a second, then a second and a half on its way up.
+            if tick == 20 {
+                fake_title::set_body(ped, MOVES);
+            }
+            let z = 20.2 + 0.8 * ((tick as f32 - 20.0) / 90.0).clamp(0.0, 1.0);
+            let to = [100.0, 100.0, 21.0];
+            drive_coop_peer_ped_locomotion(BASE, &t.table, 9, ped, to, 0.0, [0.0; 3], 0, 0, [0.0; 3], 0, tick, 1.0 / 60.0);
+            lifted.extend(t.did().into_iter().filter(|d| matches!(d, Did::Moved(_, at) if at[2] > z + 0.1)).map(|d| (tick, d)));
+            fake_title::set_place(ped, [100.0, 100.0, z]);
+        }
+        HERE_IS_MS.store(0, Ordering::SeqCst);
+        assert!(lifted.is_empty(), "{} times: {:?}", lifted.len(), lifted.first());
+        assert!(getting_up().is_empty());
     }
 
     #[test]

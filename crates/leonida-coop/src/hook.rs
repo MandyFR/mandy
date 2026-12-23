@@ -35207,6 +35207,7 @@ fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool)
     if ragdoll {
         // Leonida: and nothing without that message. What stood in for it (`set_ped_ragdoll_direct` of the table) is the
         // title's own way to stop all a character does and stand them up.
+        may_go_loose(base, rvas, ped, true);
         trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
     } else if rvas.fn_clear_ped_tasks_both != 0 {
         let clr_both: extern "system" fn(u64, u8, u8) =
@@ -39298,6 +39299,13 @@ fn drive_coop_peer_ped_locomotion(
     {
         return false;
     }
+    // Leonida: on its way up from the ground it is left to the title.
+    if horiz_dist < 2.5
+        && dz_abs < 2.5
+        && is_getting_up(base, rvas, (peer_id, ped_ptr), target_pos[2] - cur_pos[2], fall_clock_ms())
+    {
+        return false;
+    }
 
     // Mode 2: Severe desync (> 12.0 m or > 2.5 m vertical): clean native warp + portal refresh + reset loco cache!
     if mode == 2 {
@@ -42390,7 +42398,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let my_vehicle = drives; // Leonida: for `leonida_shocks.rs`, further down.
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
-    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), weapon_hash, weapon_said); // Leonida.
+    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), (weapon_hash, weapon_said), || {
+        own_air(base, rvas, ped, !in_vehicle, vel[2])
+    }); // Leonida.
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
@@ -44284,6 +44294,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let connected_peer_count = actions.peers.len();
     let mut live_anchors: Vec<(u32, [f32; 3])> = Vec::with_capacity(connected_peer_count);
     let mut pvp_proxy_peds: Vec<u64> = Vec::with_capacity(actions.peers.len().min(64));
+    let mut not_on_their_feet: Vec<u32> = Vec::new(); // Leonida.
     let mut peer_live_info: Vec<(u32, u64, u64, u64, u32, bool)> =
         Vec::with_capacity(actions.peers.len());
     // Leonida: the boats another player may be standing on.
@@ -45233,6 +45244,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
         // Snapshot freshly spawned/equipped peer state for post-loop gunshot dispatch (`P1-3`).
         peer_live_info.push((peer.peer_id, p_ptr, v_ptr, v_model, applied_wep, peer.is_passive));
+        if peer.is_dead || peer.in_vehicle || peer.action_flags & crate::coop::ACT_RAGDOLL != 0 {
+            not_on_their_feet.push(peer.peer_id); // Leonida.
+        }
 
         // Cutscene, StoryPartnerBridge Yield & Death Safety Guard: pause forced proxy teleports
         // while cutscening or while `StoryPartnerBridge` has yielded `partner_ped` back to RAGE!
@@ -46655,8 +46669,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 } else {
                     (false, false, false)
                 };
+            // Leonida: it goes loose with its player and not else (`leonida_fall.rs`).
+            if !remote_rag && !peer.is_dead && getting_up().iter().all(|g| g.0 != peer.peer_id) {
+                may_go_loose(base, rvas, p_ptr, false);
+            }
             if rag_changed {
-                apply_remote_ped_ragdoll(base, rvas, p_ptr, remote_rag);
+                tumbles_or_gets_up(base, rvas, (peer.peer_id, p_ptr), remote_rag, fall_clock_ms()); // Leonida.
                 if remote_rag {
                     let rspd = (peer.ragdoll_vel[0] * peer.ragdoll_vel[0]
                         + peer.ragdoll_vel[1] * peer.ragdoll_vel[1]
@@ -47020,7 +47038,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let blocked = |passive| should_coop_pvp_be_blocked(ff_enabled, cutscene_paused, local_passive, passive);
     let others: Vec<FlamesOf> = peer_live_info
         .iter()
-        .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
+        .map(|p| FlamesOf {
+            peer: p.0,
+            character: p.1,
+            may_burn_me: !blocked(p.5),
+            lies: not_on_their_feet.contains(&p.0),
+        })
         .collect();
     note_who_stands_for_the_others(others.iter().map(|o| (o.peer, o.character)));
     step_the_air(base, rvas, pos, now_mono_ms);
@@ -57584,6 +57607,7 @@ include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
 include!("../leonida_fall.rs");
+include!("../leonida_parachute.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");

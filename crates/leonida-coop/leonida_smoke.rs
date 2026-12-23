@@ -333,7 +333,7 @@ mod leonida_smoke_tests {
 
         /// Updates of the game from `from` to `to`, 28 a second.
         fn plays(&self, peace: bool, from: u64, to: u64) {
-            let others = [FlamesOf { peer: FRIEND, character: self.friend, may_burn_me: !peace }];
+            let others = [FlamesOf { peer: FRIEND, character: self.friend, may_burn_me: !peace, lies: false }];
             for now_ms in (from..to).step_by(36) {
                 passes(0.036);
                 let at = super::fake_title::place(self.me);

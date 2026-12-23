@@ -1,6 +1,6 @@
 //! `portes`: a player who drives with the boot open, then moves the door the host moved last: shuts it when it stands
-//! open, opens it when it is shut, to one side and the next time to the other. Its number is the game's own, which
-//! nothing here knows before the host has moved it.
+//! open, opens it when it is shut, to the side the host had it open to. Its number is the game's own, which nothing here
+//! knows before the host has moved it.
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ pub struct Doors {
     said: Option<Instant>,
     still_left: u8,
     seq: u16,
+    /// The side it was last heard open to: many a door has but one.
+    side: f32,
     pub heard: u32,
     pub moved: u32,
 }
@@ -40,6 +42,9 @@ impl Doors {
     pub fn heard(&mut self, p: &DoorsPacket, now: Instant) -> Option<String> {
         let door = *p.doors.last()?;
         self.heard += 1;
+        if door.open.abs() > SHUT {
+            self.side = door.open.signum();
+        }
         (self.last, self.swings, self.still_left) = (Some((door, now)), None, 0);
         p.still.then(|| format!("porte de l'hôte entendue, ouverte à {:.0} %", door.open * 100.0))
     }
@@ -52,7 +57,7 @@ impl Doors {
             if now.duration_since(since) < LEFT_FOR {
                 return (None, None);
             }
-            let side = if self.moved % 4 < 2 { 0.9 } else { -0.9 };
+            let side = if self.side < 0.0 { -0.9 } else { 0.9 };
             let to = if door.open.abs() > SHUT { 0.0 } else { side };
             self.swings = Some((door.open, to, now));
             self.moved += 1;
@@ -87,11 +92,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hosts_door_is_shut_and_opened_again_to_each_side() {
+    fn the_hosts_door_is_shut_and_opened_again_to_its_side() {
         let start = Instant::now();
         let mut doors = Doors::default();
         assert_eq!(doors.due(2, start), (None, None), "none was heard of");
-        let word = DoorsPacket { peer_id: 1, seq: 1, still: true, doors: vec![DoorSaid { key: 77, open: 0.7 }] };
+        let word = DoorsPacket { peer_id: 1, seq: 1, still: true, doors: vec![DoorSaid { key: 77, open: -0.7 }] };
         assert!(doors.heard(&word, start).is_some());
         let mut rests = Vec::new();
         for ms in 0..30_000 {
@@ -101,7 +106,7 @@ mod tests {
             if packet.still && rests.last() != Some(&packet.seq) {
                 rests.push(packet.seq);
                 let open = packet.doors[0].open;
-                let expected = [0.0, 0.9, 0.0, -0.9][(rests.len() - 1) % 4];
+                let expected = [0.0, -0.9][(rests.len() - 1) % 2];
                 assert!((open - expected).abs() < 0.01, "{open}, not {expected}");
             }
         }
