@@ -1657,6 +1657,44 @@ fn direct_only_players_of_the_session_are_in_a_race() {
     assert_eq!(std::mem::take(&mut rt.race_first_finish_ms), 11);
 }
 
+/// Three hundred of the host's cars and three hundred people for a guest that takes all: a list in parts, that is one when
+/// all came. A guest of an older game, beside them, gets the list it always got, and reads it.
+#[test]
+fn direct_a_guest_that_takes_all_gets_a_long_list_and_an_older_one_its_own() {
+    use menyoo_mp_proto::named::NAMED_MOST;
+    let (_shut, host, secret) = Shut::direct();
+    let mut older = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut newer = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut older, &mut newer], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    older.send(Way::Straight(host), &RoomPacket { peer_id: FRIEND, things: 600 }.encode());
+    newer.send(Way::Straight(host), &RoomPacket::all(OTHER, 468, 300).encode());
+    assert!(until(&mut [&mut older, &mut newer], |_| leonida_far_guests().is_some_and(|g| g.len() == 2)));
+    let guests = leonida_far_guests().unwrap();
+    let all_of = |id: u32| guests.iter().find(|g| g.id == id).unwrap().all;
+    assert_eq!((all_of(FRIEND), all_of(OTHER)), (None, Some((468, 300))));
+    let (cars, people): (Vec<u32>, Vec<u32>) = ((1..=300).collect(), (1_001..=1_300).collect());
+    let news = |stands| StreetNews { named: Some((cars.clone(), people.clone(), true)), stands, ..StreetNews::default() };
+    (older.heard.clear(), newer.heard.clear());
+    assert!(leonida_tell_streets(OTHER, &news(Some(([1_000, -2_000], 450)))).is_some());
+    let few = StreetNews { named: Some((cars[..120].to_vec(), people[..60].to_vec(), true)), ..StreetNews::default() };
+    assert!(leonida_tell_streets(FRIEND, &few).is_some());
+    go(&mut [&mut older, &mut newer], 300);
+    let lists = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| NamedPacket::decode(p)).collect::<Vec<_>>();
+    let (short, long) = (lists(&older), lists(&newer));
+    assert!(short.len() == 1 && short[0].long.is_none() && short[0].vehicles.len() + short[0].people.len() <= NAMED_MOST);
+    assert_eq!(long.len(), 3);
+    // At the guest's, in any order; and not before all came, nor with a part of another list.
+    assert!(whole_list(NamedPacket { seq: long[0].seq.wrapping_sub(1), ..long[2].clone() }).is_none());
+    assert!(whole_list(long[2].clone()).is_none() && whole_list(long[0].clone()).is_none());
+    assert!(whole_list(long[0].clone()).is_none(), "the same part twice");
+    let mut whole = whole_list(long[1].clone()).expect("the last part that was missing");
+    (whole.vehicles.sort_unstable(), whole.people.sort_unstable());
+    assert_eq!((whole.vehicles, whole.people), (cars, people));
+    assert_eq!(whole.long.map(|l| (l.centre, l.stands_m)), Some(([1_000, -2_000], 450)));
+    forget_named();
+    rooms().others.clear();
+}
+
 /// Two friends, one with a game that knows nothing of lists of their own: they get the host's streets as they always did,
 /// and nothing of what the other is told.
 #[test]

@@ -9,8 +9,8 @@ use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket, Ro
 use leonida_mp::turned::{Turned, TurnedPacket};
 use leonida_mp::*;
 
-/// Room for so many things.
-const ROOM: u16 = 600;
+/// Room for so many vehicles and people: this player takes all their host has.
+const ROOM: (usize, usize) = (468, 400);
 const TOLD_EVERY: Duration = Duration::from_secs(5);
 /// What a packet is longer by on its way: its seal and the heads of a datagram.
 const AROUND_A_PACKET: usize = 23 + 28;
@@ -31,6 +31,8 @@ pub struct Streets {
     bytes: usize,
     since: Option<Instant>,
     named: Option<NamedPacket>,
+    /// Of a list in parts, those that came.
+    parts: Vec<NamedPacket>,
     pub seen: BTreeMap<u32, Seen>,
 }
 
@@ -41,7 +43,7 @@ fn until(metres: u16) -> String {
 impl Streets {
     /// That this player takes lists of their own, once a second.
     pub fn says(me: u32) -> Vec<u8> {
-        RoomPacket { peer_id: me, things: ROOM }.encode()
+        RoomPacket::all(me, ROOM.0, ROOM.1).encode()
     }
 
     pub fn heard(&mut self, packet: &MycpPacket, bytes: usize, me: [f32; 3], now: Instant) -> Option<String> {
@@ -51,8 +53,17 @@ impl Streets {
                 self.seen.extend(w.entities.iter().map(|e| (e.net_id, seen(e))));
             }
             MycpPacket::Named(n) => {
-                self.seen.retain(|id, _| n.vehicles.contains(id) || n.people.contains(id));
-                self.named = Some(n.clone());
+                self.parts.retain(|p| p.seq == n.seq && p.long.map(|l| l.part) != n.long.map(|l| l.part));
+                self.parts.push(n.clone());
+                if self.parts.len() >= n.long.map_or(1, |l| usize::from(l.parts)) {
+                    let mut all = NamedPacket { vehicles: Vec::new(), people: Vec::new(), ..n.clone() };
+                    for part in self.parts.drain(..) {
+                        all.vehicles.extend(part.vehicles);
+                        all.people.extend(part.people);
+                    }
+                    self.seen.retain(|id, _| all.vehicles.contains(id) || all.people.contains(id));
+                    self.named = Some(all);
+                }
             }
             MycpPacket::Event(CoopEvent {
                 kind: CoopEventKind::WorldNpcCombatState { .. } | CoopEventKind::VehDamage { .. },
@@ -165,7 +176,7 @@ pub fn turned(host: u32, at_ms: u32, t: f32, parked: u32) -> TurnedPacket {
 /// Everything a guest is to have of `all`, by number.
 pub fn names(host: u32, seq: u16, all: &[WorldSyncEntity]) -> NamedPacket {
     let of = |vehicle: bool| all.iter().filter(|e| e.is_veh == vehicle).map(|e| e.net_id).collect();
-    NamedPacket { host_peer_id: host, seq, shares: true, reach: [WHOLE; 4], vehicles: of(true), people: of(false) }
+    NamedPacket { host_peer_id: host, seq, shares: true, reach: [WHOLE; 4], vehicles: of(true), people: of(false), long: None }
 }
 
 #[cfg(test)]
