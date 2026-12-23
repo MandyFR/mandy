@@ -2361,11 +2361,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr_inputs = if crate::rr::wanted() {
             let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
             let fov: f32 = read(desc, 0x1A4);
-            let found = crate::rr::inputs(render, planes, fov, ctx.flags & FFX_DEPTH_INVERTED != 0).and_then(|(guides, camera)| {
+            let inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+            let found = crate::rr::inputs(render, planes, fov, inverted, upscale_no).and_then(|(guides, camera)| {
                 let readable = guides.made_readable(list)?;
-                let targets = guides.targets.map(|t| input_resource(list, t));
+                let targets: [_; 3] = std::array::from_fn(|slot| guides.texture(list, slot));
                 // SAFETY: live host textures.
-                let sizes = targets.map(|t| t.map(|t| unsafe { t.GetDesc() }).map(|d| [d.Width, u64::from(d.Height)]));
+                let size = |t: &ID3D12Resource| unsafe { t.GetDesc() };
+                let sizes = targets.each_ref().map(|t| t.as_ref().map(size).map(|d| [d.Width, u64::from(d.Height)]));
                 match targets {
                     [Some(a), Some(n), Some(s)] if crate::rr::gbuffer::guides_cover(sizes, render) => {
                         Ok(([a, n, s], guides.albedo_srgb, camera, camera.matrices(), readable))
@@ -2450,13 +2452,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // left it (`crate::rr::hit`): a frame without goes on without.
             let given = crate::rr::hit::for_upscale(upscale_no, render);
             crate::barriers::record_textures(&list.list, &there);
-            let decoded = crate::rr::record(list, targets, albedo_srgb, render, &camera, given);
+            let decoded = crate::rr::record(list, targets.each_ref(), albedo_srgb, render, &camera, given);
             crate::barriers::record_textures(&list.list, &back);
             match decoded {
                 Ok(mut outputs) => {
                     let inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
                     // With `LEONIDA_RR_WATER`, the water of this frame over what the G-buffer has.
-                    crate::rr::water::overlay(list, &mut outputs, depth_view, inverted, &camera);
+                    crate::rr::water::overlay(list, &mut outputs, depth_view, inverted, &camera, upscale_no);
                     // With `LEONIDA_RR_SPECULAR_MOTION`, the motion of what the reflections show.
                     if crate::rr::motion::armed() {
                         // (The two masks may be one texture, which is readable then.)

@@ -247,11 +247,6 @@ fn readable(surface: &D3D12_RESOURCE_DESC, depth: &D3D12_RESOURCE_DESC) -> Optio
     (plain(surface) && plain(depth) && packed && deep && same).then_some([u32::try_from(surface.Width).ok()?, surface.Height])
 }
 
-/// The frame being recorded.
-fn frame() -> u64 {
-    crate::queue::presented() + 1
-}
-
 /// At the dispatch of the title's ray pass for water on `list` (its views bound): copies the
 /// title's surface and depth it reads for the frame. Where it cannot, the frame has no water.
 /// Water of a view of another size than the scene's is no concern of the guides.
@@ -261,7 +256,9 @@ pub(crate) fn keep(list: &HostList, bound: Option<[usize; 2]>) {
     }
     // Before the first dispatch of the upscaler there is no frame to guide.
     let Some(render) = crate::dlss::last_render_size() else { return };
-    let frame = frame();
+    // By the upscale it is recorded ahead of: another thread presents, maybe behind the next frame's
+    // water, and that one would then pass for a second view of this frame's.
+    let frame = super::next_upscale();
     let found = bound.ok_or("its views cannot be told").and_then(|bound| look(list, bound));
     if found.as_ref().is_ok_and(|found| found.size != render) {
         return left_out("it is not of the scene's size");
@@ -372,8 +369,8 @@ pub(super) fn make() {
 static HEAPS: Mutex<decode::Heaps> = Mutex::new(decode::Heaps::new());
 static NEXT_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// After the decode of a frame into `guides` on `list`: writes the frame's water over them, where
-/// it has some, which `guides` then says. `depth` is the scene's, readable by a compute shader and inverted (1 near).
+/// After the decode of upscale `now`'s guides on `list`: writes the water recorded ahead of it over
+/// them, where there is some, which `guides` then says. `depth` is the scene's, readable by a compute shader and inverted (1 near).
 /// Leaves the list's heaps, root signature and pipeline changed, as the decode does.
 pub(crate) fn overlay(
     list: &HostList,
@@ -381,12 +378,13 @@ pub(crate) fn overlay(
     depth: Option<&ID3D12Resource>,
     inverted: bool,
     camera: &[[[f32; 4]; 4]; 2],
+    now: u64,
 ) {
     if !armed() {
         return;
     }
     // (Its reason is said where it was looked for.)
-    let Some(water) = copies().of(frame()).cloned() else { return };
+    let Some(water) = copies().of(now).cloned() else { return };
     match record(list, guides, &water, depth, inverted, camera) {
         Ok(()) => guides.water = Some(water),
         Err(why) => left_out(why),

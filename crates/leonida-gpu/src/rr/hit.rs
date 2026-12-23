@@ -607,8 +607,8 @@ pub(super) fn texture(
     Some(made)
 }
 
-/// A texture of ours that a pass writes and NGX reads on the same list, at a render size: one for
-/// every frame of that size, shared by the lists that name it, in [`READ`] between passes.
+/// A texture of ours that a pass or a copy writes for the upscale behind it, on the same queue: one
+/// for every frame of its size, shared by the lists that name it, in [`READ`] between passes.
 pub(crate) struct Target {
     pub(crate) texture: ID3D12Resource,
     kind: Kind,
@@ -621,12 +621,17 @@ unsafe impl Sync for Target {}
 pub(super) type HeldTarget = Mutex<Option<Arc<Target>>>;
 
 /// The texture in `held` for `kind`, made (again) if there is none like it.
-pub(super) fn target(held: &HeldTarget, device: &ID3D12Device, kind: Kind) -> Option<Arc<Target>> {
+pub(super) fn target(
+    held: &HeldTarget,
+    device: &ID3D12Device,
+    kind: Kind,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<Arc<Target>> {
     let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(have) = held.as_ref().filter(|t| t.kind == kind) {
         return Some(have.clone());
     }
-    let texture = texture(device, kind, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, READ)?;
+    let texture = texture(device, kind, flags, READ)?;
     crate::residency::set_resource(device, &texture, crate::residency::Priority::Critical);
     let made = Arc::new(Target { texture, kind });
     // (The old one goes once the lists that named it have run.)
@@ -639,7 +644,8 @@ static OUTPUT: HeldTarget = Mutex::new(None);
 /// The distance texture for a `size` frame.
 pub(super) fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<Target>, &'static str> {
     HOLDING.store(true, Relaxed);
-    target(&OUTPUT, device, Kind { size, format: DXGI_FORMAT_R16_FLOAT }).ok_or("no texture for the rays' distances")
+    target(&OUTPUT, device, Kind { size, format: DXGI_FORMAT_R16_FLOAT }, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        .ok_or("no texture for the rays' distances")
 }
 
 /// The copies an upscale is given, each with the number of the upscale it was made ahead of.

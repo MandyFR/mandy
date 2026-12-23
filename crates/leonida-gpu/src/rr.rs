@@ -73,6 +73,7 @@ pub(crate) fn begin_upscale() -> u64 {
 /// The title makes its targets anew (its frame reset, before a change of size or of upscaler).
 pub(crate) fn rebuilt() {
     hit::rebuilt();
+    gbuffer::release();
 }
 
 /// Evaluations of ray reconstruction since the last report.
@@ -191,6 +192,7 @@ pub(crate) fn fell_back(why: Option<&'static str>) {
 /// Costs two free locks where nothing is held.
 pub(crate) fn idle() {
     decode::release();
+    gbuffer::release();
     hit::idle();
     motion::idle();
     water::idle();
@@ -200,12 +202,13 @@ pub(crate) fn evaluated() {
     RECONSTRUCTED.fetch_add(1, Relaxed);
 }
 
-/// The guide targets and the title's camera for a `render`-sized frame, or why not.
+/// The guide targets and the title's camera for upscale `now` of a `render`-sized frame, or why not.
 pub(crate) fn inputs(
     render: [u32; 2],
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
+    now: u64,
 ) -> Result<(gbuffer::Guides, crate::dlssfg::View), &'static str> {
     if decode::failed() {
         broke("the guide decode pass was not made", "");
@@ -214,7 +217,7 @@ pub(crate) fn inputs(
     if !decode::ready() {
         return Err("the guide decode pass is not made yet");
     }
-    let guides = gbuffer::guides(render)?;
+    let guides = gbuffer::guides(render, now)?;
     let camera = crate::dlssfg::title_view(planes, fov, depth_inverted).ok_or("no camera record matches the frame")?;
     Ok((guides, camera))
 }

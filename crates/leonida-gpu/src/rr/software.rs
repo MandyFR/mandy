@@ -275,6 +275,56 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// Runs the list and reads `textures` back, each in its state, `bpp` bytes a texel.
+    pub(super) fn bytes<const N: usize>(
+        &mut self,
+        textures: [(&ID3D12Resource, D3D12_RESOURCE_STATES); N],
+        size: [u32; 2],
+        bpp: usize,
+    ) -> [Vec<u8>; N] {
+        let backs = textures.map(|(texture, state)| {
+            let pitch = (size[0] as usize * bpp).next_multiple_of(256);
+            let bytes = (pitch * size[1] as usize) as u64;
+            let buffer = self.buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            // SAFETY: an open list of ours; a live texture, and a buffer that holds its rows.
+            unsafe {
+                self.list.ResourceBarrier(&[crate::host::transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: texture.GetDesc().Format,
+                                Width: size[0],
+                                Height: size[1],
+                                Depth: 1,
+                                RowPitch: pitch as u32,
+                            },
+                        },
+                    },
+                };
+                self.list.CopyTextureRegion(&to, 0, 0, 0, &super::water::whole(texture), None);
+            }
+            (buffer, pitch)
+        });
+        self.run();
+        backs.map(|(buffer, pitch)| {
+            let mut at = std::ptr::null_mut();
+            // SAFETY: the buffer is mapped for its own length and read inside it.
+            unsafe {
+                buffer.Map(0, None, Some(&mut at)).unwrap();
+                let rows = std::slice::from_raw_parts(at.cast::<u8>(), pitch * size[1] as usize);
+                let out = rows.chunks(pitch).flat_map(|row| row[..size[0] as usize * bpp].to_vec()).collect();
+                buffer.Unmap(0, None);
+                out
+            }
+        })
+    }
+}
+
 struct Back {
     buffer: ID3D12Resource,
     size: [u32; 2],

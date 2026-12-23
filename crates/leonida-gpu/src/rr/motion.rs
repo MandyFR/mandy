@@ -224,7 +224,9 @@ fn write(list: &HostList, guides: &Decoded, inputs: &Inputs<'_>) -> Result<std::
     let glass = inputs.glass.and_then(|g| Some((g, mask_format(covering(g, size)?.Format)?)));
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
-    let output = hit::target(&OUTPUT, device, Kind { size, format: DXGI_FORMAT_R16G16_FLOAT }).ok_or("no texture for them")?;
+    let kind = Kind { size, format: DXGI_FORMAT_R16G16_FLOAT };
+    let output =
+        hit::target(&OUTPUT, device, kind, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).ok_or("no texture for them")?;
     let heap = decode::take_heap(device, &HEAPS, &NEXT_HEAP, VIEWS)?;
     let water = guides.water.as_ref().map(|water| &water.of);
     let have = [(guides.given.scene().is_some(), SCENE_RAYS), (guides.given.water().is_some(), WATER_RAYS), (water.is_some(), WATER)]
