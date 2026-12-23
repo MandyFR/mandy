@@ -285,7 +285,9 @@ pub(crate) mod tests {
         });
         prepare(|_| {});
         std::thread::spawn(move || run(&which));
-        std::thread::sleep(Duration::from_secs(5));
+        // (The report ends the process at once. It asks for the device first, which this process has not made yet: seconds
+        // on a PC with other tests or builds.)
+        std::thread::sleep(Duration::from_secs(60));
         eprintln!("the run goes on without it");
         std::process::exit(0)
     }
