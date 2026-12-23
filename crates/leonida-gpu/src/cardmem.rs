@@ -1065,8 +1065,8 @@ pub(crate) fn heap_defaults() -> HeapDefaults {
                 CardSaid::NotKnown => "not known",
             },
             "placed heaps: texture heap size and spare trim (LEONIDA_TEXHEAP_BLOCK_MB, LEONIDA_HEAP_SPARE_TRIM; \
-             32 MB and the card's spare by default on discrete cards of 2 to 8.5 GiB, the PC memory's spares only \
-             with LEONIDA_HEAP_SPARE_TRIM=1)"
+             32 MB and the card's spare by default on discrete cards of 2 to 8.5 GiB, the PC memory's spares as \
+             LEONIDA_RAM_RELIEF says)"
         );
         d
     })

@@ -393,7 +393,7 @@ fn freeing_pages(at: usize, fast: bool, budget: usize) {
     }
     if budget != 0 {
         with_kept(fast, kept, |kept| {
-            keep_range(kept, ranges, from, to, budget)
+            keep_range(kept, ranges, from, to, budget.min(KEEP_MOST.load(Relaxed)))
         });
         MINUTE[M_DECOMMITS_AVOIDED].fetch_add(1, Relaxed);
         return;
@@ -492,6 +492,45 @@ fn keep_budget_bytes() -> usize {
         );
         budget
     })
+}
+
+/// The most kept while the PC is short of memory, below [`keep_budget_bytes`]
+/// ([`relieve`]).
+static KEEP_MOST: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// What one step of [`relieve`] gives back, under the live allocations' lock
+/// (whole ranges: the last one of a step can pass it), and the steps a second.
+const RELIEF_STEP: usize = 4 << 20;
+const RELIEF_STEPS: usize = 8;
+
+/// Once a second on `crate::ram`'s thread: while the PC is short of memory
+/// (`give`) no freed page is kept, and those kept go in steps, each a lock of
+/// its own.
+pub(crate) fn relieve(give: bool) {
+    KEEP_MOST.store(if give { 0 } else { usize::MAX }, Relaxed);
+    if !give || keep_budget_bytes() == 0 || RANGE[0].load(Relaxed) == 0 {
+        return;
+    }
+    let fast = crate::perf_flags::wc_demand_fast();
+    for _ in 0..RELIEF_STEPS {
+        let before = KEPT_BYTES.load(Relaxed);
+        if before == 0 {
+            return;
+        }
+        {
+            let mut state = live();
+            let Live { ranges, kept, .. } = &mut *state;
+            with_kept(fast, kept, |kept| step_down(kept, ranges));
+        }
+        let gone = before.saturating_sub(KEPT_BYTES.load(Relaxed));
+        crate::ram::gave(crate::ram::Source::FreedPages, gone as u64);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// One step of [`relieve`], the oldest kept ranges first.
+fn step_down(kept: &mut Kept, live: &BTreeMap<usize, LiveRange>) {
+    let budget = kept.bytes.saturating_sub(RELIEF_STEP);
+    trim_to(kept, live, budget);
 }
 
 /// The kept ranges, under the live allocations' lock always (that lock
@@ -664,6 +703,11 @@ fn keep_range(
     budget: usize,
 ) {
     k.keep(from, to);
+    trim_to(k, live, budget);
+}
+
+/// Decommits the oldest kept ranges past `budget`. `live` as [`keep_range`]'s.
+fn trim_to(k: &mut Kept, live: &BTreeMap<usize, LiveRange>, budget: usize) {
     let (gone, under_live) = k.trim(budget, live);
     if under_live != 0 {
         tracing::warn!(
@@ -990,6 +1034,43 @@ mod keep_tests {
         assert_eq!(k.trim(0, &live), (vec![(page(4), page(6))], 1));
         assert_eq!(k.bytes, 0);
         assert!(k.all(page(2), page(4)));
+    }
+
+    /// While the PC is short of memory the kept pages go a step at a time, the
+    /// oldest first, and really go; those a live allocation reaches stay.
+    #[test]
+    fn kept_pages_go_back_a_step_at_a_time() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+        };
+        const HALF: usize = RELIEF_STEP / 2;
+        // SAFETY: a reservation of this test's own, released at its end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * HALF, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut k = Kept::new();
+        k.reserve(base, base + 4 * HALF);
+        let at = |n: usize| base + n * HALF;
+        for n in [2, 0, 1, 3] {
+            k.mark(at(n), at(n + 1), true);
+            k.keep(at(n), at(n + 1));
+        }
+        let committed = |n: usize| {
+            // SAFETY: plain data the query fills in, of the test's own pages.
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: an out pointer of the right size.
+            unsafe { VirtualQuery(at(n) as *const _, &mut m, size_of_val(&m)) };
+            m.State == MEM_COMMIT
+        };
+        let live = BTreeMap::from([(at(1), LiveRange { len: 16, eager_commit_credit: 0, generation: 0 })]);
+        step_down(&mut k, &live);
+        assert_eq!((0..4).map(committed).collect::<Vec<_>>(), [false, true, false, true]);
+        assert_eq!(k.bytes, 2 * HALF);
+        assert!(!k.all(at(0), at(1)) && k.all(at(3), at(4)), "what went is not taken for committed");
+        step_down(&mut k, &live);
+        assert_eq!((0..4).map(committed).collect::<Vec<_>>(), [false, true, false, false], "a live one stays");
+        assert_eq!(k.bytes, 0);
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

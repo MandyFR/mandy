@@ -1762,6 +1762,14 @@ fn elastic_next(
     budget
 }
 
+/// How high the elastic budget, `budget` now, may go this frame: more streamed
+/// memory is more of the PC's too, so no higher while that is `short`
+/// (`crate::ram`). Its steps down go on.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn ceiling_now(ceiling: u64, budget: u64, short: bool) -> u64 {
+    if short { ceiling.min(budget) } else { ceiling }
+}
+
 /// The elastic budget's frames: what [`frame_begins`] carries from one to
 /// the next, and what it did since the last line ([`elastic_line`]).
 struct Elastic {
@@ -1844,6 +1852,7 @@ pub(crate) fn frame_begins() {
     (e.card, e.target) = (card.used, card.target);
     e.since_rise = e.since_rise.saturating_add(1);
     let (calm, since_rise) = (e.calm, e.since_rise);
+    let ceiling = ceiling_now(ceiling, budget, crate::ram::short());
     let step = |used, budget| elastic_next(budget, floor, ceiling, used, refused, calm, card, since_rise);
     let next = step(used, budget);
     if next > budget {
@@ -2310,6 +2319,20 @@ mod tests {
             calm += 1;
         }
         assert_eq!(step(FLOOR, 1500 * MB, 0, calm, 4000 * MB, 0), FLOOR);
+    }
+
+    #[test]
+    fn the_elastic_budget_does_not_rise_while_the_pc_is_short_of_memory() {
+        let card = |used| Card { used, ahead: used, target: 6_000 * MB };
+        let budget = FLOOR + 4 * ELASTIC_STEP;
+        let next = |short, refused, calm, card| {
+            elastic_next(budget, FLOOR, ceiling_now(CEILING, budget, short), FLOOR, refused, calm, card, ELASTIC_HOLD)
+        };
+        assert_eq!(next(false, 1_000, 0, card(3_000 * MB)), budget + ELASTIC_STEP);
+        assert_eq!(next(true, 1_000, 0, card(3_000 * MB)), budget);
+        // Down as ever: past the card's target, or after a calm.
+        assert_eq!(next(true, 1_000, 0, card(6_001 * MB)), budget - ELASTIC_STEP);
+        assert_eq!(next(true, 0, ELASTIC_CALM, card(3_000 * MB)), budget - ELASTIC_STEP);
     }
 
     #[test]

@@ -35,6 +35,7 @@ mod pix;
 mod made;
 mod heaps;
 mod heapreap;
+mod ram;
 mod sparse;
 pub mod cardmem;
 mod cardwrite;
@@ -204,6 +205,7 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use ram::on_ram_relief;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`leonida-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

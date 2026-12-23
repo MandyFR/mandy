@@ -544,6 +544,11 @@ impl Drop for Memory {
 struct ReadPool {
     free: [Vec<usize>; ReadPool::CLASSES],
     bytes: usize,
+    /// By class, the fewest blocks there were at once since [`ReadPool::idle`]'s
+    /// window began: as many at the bottom of the class were in no use since.
+    fewest: [usize; ReadPool::CLASSES],
+    /// Looks at the window so far; 0: none is open.
+    looks: u8,
 }
 
 impl ReadPool {
@@ -557,7 +562,12 @@ impl ReadPool {
     const ALIGN: usize = 64;
 
     const fn new() -> ReadPool {
-        ReadPool { free: [const { Vec::new() }; ReadPool::CLASSES], bytes: 0 }
+        ReadPool {
+            free: [const { Vec::new() }; ReadPool::CLASSES],
+            bytes: 0,
+            fewest: [0; ReadPool::CLASSES],
+            looks: 0,
+        }
     }
 
     /// The class of a read of `len` bytes and its blocks' size; `None` past
@@ -574,9 +584,41 @@ impl ReadPool {
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, block: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let free = self.free.get_mut(class)?;
+        let at = free.pop()?;
+        self.fewest[class] = self.fewest[class].min(free.len());
         self.bytes -= block;
         Some(at)
+    }
+
+    /// The looks a window lasts, and what one may give back at most (a block
+    /// larger than that alone).
+    const WINDOW: u8 = 3;
+    const AT_ONCE: usize = 64 << 20;
+
+    /// A look at the pool, once a second while the PC is short of memory: at the
+    /// end of each window, the blocks (address, size) nobody took in it, the
+    /// largest first, out of the pool now and the caller's to free.
+    fn idle(&mut self) -> Vec<(usize, usize)> {
+        if self.looks == 0 {
+            self.fewest = self.free.each_ref().map(Vec::len);
+        }
+        self.looks += 1;
+        let mut out = Vec::new();
+        if self.looks <= Self::WINDOW {
+            return out;
+        }
+        self.looks = 0;
+        let mut room = Self::AT_ONCE;
+        for class in (0..Self::CLASSES).rev() {
+            let block = 1usize << (Self::MIN_SHIFT as usize + class);
+            let most = if out.is_empty() { (room / block).max(1) } else { room / block };
+            let n = self.fewest[class].min(self.free[class].len()).min(most);
+            out.extend(self.free[class].drain(..n).map(|at| (at, block)));
+            self.bytes -= n * block;
+            room = room.saturating_sub(n * block);
+        }
+        out
     }
 
     /// Keeps the block at `at` for a later read; `false` (the caller frees
@@ -599,6 +641,31 @@ static READ_POOL_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Blocks freed instead of kept (past the pool's cap).
 static READ_POOL_FREED: AtomicU64 = AtomicU64::new(0);
+
+/// Once a second on `crate::ram`'s thread: while the PC is short of memory
+/// (`give`), frees the blocks of the pool nobody took for some seconds, with the
+/// pool's lock let go.
+pub(crate) fn trim_read_pool(give: bool) {
+    let idle = {
+        let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !give {
+            pool.looks = 0;
+            return;
+        }
+        pool.idle()
+    };
+    for (at, block) in idle {
+        crate::ram::gave(crate::ram::Source::ReadBuffers, block as u64);
+        // SAFETY: a block `Memory::for_read` allocated with this layout, given
+        // back by its last reference and taken out of the pool just above.
+        unsafe { std::alloc::dealloc(at as *mut u8, ReadPool::layout(block)) };
+    }
+}
+
+/// Bytes kept for later reads.
+pub(crate) fn read_pool_bytes() -> u64 {
+    READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).bytes as u64
+}
 
 /// Blocks reused and made since the start (`crate::stallcost`'s line).
 pub(crate) fn read_pool_counts() -> [u64; 2] {
@@ -5730,6 +5797,53 @@ mod read_pool_tests {
         assert!(pool.give(15, half, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000), "past the cap the caller frees it");
         assert_eq!(pool.bytes, ReadPool::CAP);
+    }
+
+    /// While the PC is short of memory: only what no read took for a whole
+    /// window goes, from the bottom, never a block taken or given back since.
+    #[test]
+    fn only_blocks_nobody_took_for_a_window_are_let_go() {
+        let mut pool = ReadPool::new();
+        let (class, block) = ReadPool::class_of(8192).unwrap();
+        for at in 1..=4 {
+            assert!(pool.give(class, block, at));
+        }
+        assert!(pool.idle().is_empty(), "the window begins");
+        assert_eq!(pool.take(class, block), Some(4));
+        assert_eq!(pool.take(class, block), Some(3));
+        assert!(pool.give(class, block, 3));
+        assert!(pool.give(class, block, 5));
+        for _ in 1..ReadPool::WINDOW {
+            assert!(pool.idle().is_empty(), "too soon");
+        }
+        assert_eq!(pool.idle(), [(1, block), (2, block)]);
+        assert_eq!(pool.bytes, 2 * block);
+        assert_eq!(pool.take(class, block), Some(5));
+        assert_eq!(pool.take(class, block), Some(3));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn a_burst_that_comes_back_keeps_its_blocks_and_a_window_gives_back_so_much() {
+        let mut pool = ReadPool::new();
+        assert!(pool.give(0, 4096, 1));
+        for look in 1..=12 {
+            if look % 3 == 0 {
+                assert_eq!(pool.take(0, 4096), Some(1));
+                assert!(pool.give(0, 4096, 1));
+            }
+            assert!(pool.idle().is_empty(), "look {look}");
+        }
+        let mut pool = ReadPool::new();
+        let mib = |n: usize| (ReadPool::class_of(n << 20).unwrap().0, n << 20);
+        for (at, (class, block)) in [mib(64), mib(32), mib(16), mib(8), mib(4)].into_iter().enumerate() {
+            assert!(pool.give(class, block, at));
+        }
+        let mut window = || (0..=ReadPool::WINDOW).flat_map(|_| pool.idle()).map(|(at, _)| at).collect::<Vec<_>>();
+        assert_eq!(window(), [0], "the largest first, 64 MiB at once");
+        assert_eq!(window(), [1, 2, 3, 4]);
+        assert_eq!(window(), [0; 0]);
+        assert_eq!(pool.bytes, 0);
     }
 
     /// One at a time for the tests that give blocks to the process's pool.

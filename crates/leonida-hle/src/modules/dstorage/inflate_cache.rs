@@ -1,7 +1,8 @@
 //! Decoded plain zlib requests kept in memory for a while
 //! (`LEONIDA_INFLATE_CACHE_MB`: megabytes, `0` for none; `auto`, the
 //! default: by the PC's memory). Turning the camera asks for the same compressed blocks again
-//! and again. Looked at before the store on disk (`super::store`).
+//! and again. Looked at before the store on disk (`super::store`). While the PC is short of
+//! memory none is kept (`LEONIDA_RAM_RELIEF`, `leonida_gpu::on_ram_relief`).
 //!
 //! And what a failed plain zlib request from a file tries before it fails
 //! (`LEONIDA_DSTORAGE_RETRY`, on by default): the record read again through
@@ -12,7 +13,7 @@
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARDS: usize = 16;
@@ -97,7 +98,24 @@ fn insert_and_collect(
 ) {
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
-    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+    let mut shard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    // (A miss that began before the PC ran short can end after the sweep, which
+    // takes each shard's lock.)
+    if !SHORT_OF_MEMORY.load(Relaxed) {
+        shard.insert(key, decoded.clone(), limit, retired);
+    }
+}
+
+/// The PC is short of memory: nothing is kept.
+static SHORT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// Once a second, on the thread that gives memory back: what is kept goes as the
+/// PC runs short, and the cache fills again once it does not. Requests under way
+/// have bytes of their own.
+fn relieve(short: bool) {
+    if SHORT_OF_MEMORY.swap(short, Relaxed) != short && short {
+        release_decoded();
+    }
 }
 
 fn allocate_output(
@@ -227,6 +245,7 @@ fn budget() -> usize {
         let mb = asked_mb(std::env::var("LEONIDA_INFLATE_CACHE_MB").ok().as_deref(), super::total_ram_gib);
         if mb != 0 {
             tracing::info!(mb, "dstorage: decoded zlib requests kept in memory (LEONIDA_INFLATE_CACHE_MB)");
+            leonida_gpu::on_ram_relief(relieve);
         }
         mb * MIB / SHARDS
     })
@@ -324,7 +343,7 @@ pub(super) struct Miss(Option<(Key, usize)>);
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn lookup(request: &Request) -> Lookup {
-    lookup_with_limit(request, budget())
+    lookup_with_limit(request, if SHORT_OF_MEMORY.load(Relaxed) { 0 } else { budget() })
 }
 
 fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
@@ -1051,6 +1070,23 @@ pub(super) mod tests {
         assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
         cache.insert(key(0), Arc::new(vec![3; 8]), 8, &mut Vec::new());
         assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
+        drop(cache);
+
+        // The PC runs short of memory: what is kept goes, and a decode that
+        // began before keeps nothing after.
+        let kept = |i: u64| shard(&key(i)).lock().unwrap().data.contains_key(&key(i));
+        relieve(true);
+        assert!(!kept(0));
+        let decoded = Arc::new(vec![5; 8]);
+        insert_and_collect(shard(&key(2)), key(2), &decoded, 16, &mut Vec::new());
+        assert!(!kept(2) && Arc::strong_count(&decoded) == 1);
+        // It is over: the cache fills again.
+        relieve(true);
+        relieve(false);
+        insert_and_collect(shard(&key(2)), key(2), &decoded, 16, &mut Vec::new());
+        assert!(kept(2));
+        relieve(false);
+        assert!(kept(2), "nothing goes while there is memory");
     }
 
     #[test]
