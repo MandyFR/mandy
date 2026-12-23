@@ -371,7 +371,7 @@ fn drive(_: &[Player], guests: &[Guest]) -> Result<(), String> {
 
 fn skid(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     let g = &guests[0];
-    ensure(g.driving > 200 && g.walking > 30, "il doit conduire, à pied avant")?;
+    ensure(g.driving > 200 && g.states > g.driving + 60, "il doit conduire, à pied avant")?;
     ensure(g.near < AWAY + 1.0 && g.far < 60.0, &format!("de {:.0} à {:.0} m de l'hôte", g.near, g.far))?;
     ensure(g.cars == [CAR] && g.said_bye, "véhicule inattendu, ou départ non annoncé")
 }

@@ -154,6 +154,7 @@ impl Skid {
                 }
             }
         }
+        self.x += self.way * self.speed * STEP;
         // It turns until it stands the other way round, and stops doing so a little before.
         let whole = turn.turns.max(180.0);
         let whole = if self.part == Part::Slides { turn.turns } else { whole };

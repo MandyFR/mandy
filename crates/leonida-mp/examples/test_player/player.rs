@@ -491,8 +491,8 @@ impl Player {
             }
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
-            Scenario::Ride | Scenario::Throw => Doing::Stand,
-            Scenario::Drive | Scenario::Skid | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
+            Scenario::Skid | Scenario::Ride | Scenario::Throw => Doing::Stand,
+            Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
         }
@@ -562,8 +562,9 @@ impl Player {
             (self.car, self.angle, self.radius) = (model, angle % TAU, TURN);
             self.center = [middle[0], middle[1], middle[2] + CAR_ORIGIN_DROP];
             doing = Doing::Drive;
-        } else if self.scenario == Scenario::Skid && doing == Doing::Drive {
-            let is = self.skid.step(host_pos, host_looks, dt);
+        } else if self.scenario == Scenario::Skid {
+            // (On foot where the car will be, until they get in.)
+            let is = self.skid.step(host_pos, host_looks, if doing == Doing::Drive { dt } else { 0.0 });
             self.placed = Some(vec3_add(is.pos, [0.0, 0.0, CAR_ORIGIN_DROP]));
             self.slid = Some(is);
             self.news.extend(self.skid.take_news());

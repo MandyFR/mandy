@@ -100,7 +100,7 @@ Faux joueur de test pour le multijoueur.
   --scenario NOM      marche     marche puis court en cercle à 4 m de l'hôte (par défaut)
                       visee      vise et tire en l'air
                       vehicule   monte en voiture, tourne à 12 m, redescend
-                      glisse     en voiture, à 12 m devant l'hôte et en travers de son regard : demi-tours au
+                      glisse     3 s à pied, puis en voiture, à 12 m devant l'hôte et en travers de son regard : demi-tours au
                                  frein à main à 60 puis à 100 km/h, tête-à-queue d'un tour et demi à 80,
                                  freinage à 80 puis demi-tour sur place ; recommencé. Il faut du plat, sans
                                  rien : 90 m à droite de l'hôte, 60 m à gauche. Chaque manoeuvre est dite
