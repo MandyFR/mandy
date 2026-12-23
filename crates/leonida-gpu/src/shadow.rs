@@ -4274,9 +4274,16 @@ struct Pages {
     /// An upload did not go up for want of upload memory ([`no_upload`]):
     /// the next close sends the whole object.
     missed: std::sync::atomic::AtomicBool,
+    /// The closes in a row that sent the whole object because it was written,
+    /// whole or near it ([`Pages::unasked`]).
+    whole: std::sync::atomic::AtomicU32,
 }
 
 const NOT_ASKED: u64 = u64::MAX;
+/// After this many closes in a row that found the object written, the closes
+/// send it unasked, but for one in [`ASKED_AGAIN`].
+const WRITTEN_WHOLE: u32 = 4;
+const ASKED_AGAIN: u32 = 16;
 
 /// What a close sends of an object of `len` bytes: all of it, or spans.
 #[derive(Debug, PartialEq, Eq)]
@@ -4288,6 +4295,21 @@ enum Closing {
 }
 
 impl Pages {
+    /// Whether this close sends the whole object with nothing asked: one the
+    /// title fills at every close. An asking names each of its pages and takes
+    /// them off Windows' list, so that the title's next write of each faults to
+    /// be put there again, all to learn that nothing is spared. `since` stays
+    /// where it is: the next asking names what was written from there on, no
+    /// less than the copy lacks.
+    fn unasked(&self) -> bool {
+        let row = self.whole.load(Ordering::Relaxed);
+        let unasked = row >= WRITTEN_WHOLE && !row.is_multiple_of(ASKED_AGAIN);
+        if unasked {
+            self.whole.store(row.wrapping_add(1), Ordering::Relaxed);
+        }
+        unasked
+    }
+
     /// What the close under way sends, `since` this copy's under its lock
     /// and `ask` the asking from it. The spans only while they are under
     /// three quarters of the object: past that one copy of it costs less.
@@ -4300,7 +4322,7 @@ impl Pages {
         if self.missed.swap(false, Ordering::AcqRel) && *since != NOT_ASKED {
             *since = 0;
         }
-        if *since == NOT_ASKED {
+        if *since == NOT_ASKED || (*since != 0 && self.unasked()) {
             return Closing::Whole;
         }
         let Some((now, spans)) = ask(*since) else {
@@ -4311,9 +4333,11 @@ impl Pages {
             return Closing::Whole;
         }
         let bytes: u64 = spans.iter().map(|&(a, b)| (b - a) as u64).sum();
+        let whole = bytes * 4 >= len * 3;
+        self.whole.store(if whole { self.whole.load(Ordering::Relaxed).wrapping_add(1) } else { 0 }, Ordering::Relaxed);
         if bytes == 0 {
             Closing::Nothing
-        } else if bytes * 4 >= len * 3 {
+        } else if whole {
             Closing::Whole
         } else {
             Closing::Spans(spans, bytes)
@@ -7240,6 +7264,38 @@ mod tests {
         assert_eq!(since, NOT_ASKED);
         pages.missed.store(true, Ordering::Release);
         assert_eq!(pages.closing(&mut since, 65536, |_| unreachable!("not asked again")), Closing::Whole);
+    }
+
+    /// An object found written whole at four closes in a row goes up whole
+    /// unasked, and is asked again at one close in sixteen, from the asking
+    /// before: what was written since is still named. One found less written
+    /// is asked at every close again.
+    #[test]
+    fn an_object_filled_at_every_close_is_seldom_asked() {
+        let pages = Pages::default();
+        let (mut since, mut now) = (0u64, 0u64);
+        let asked = std::cell::Cell::new(0u64);
+        let mut close = |spans: &[(usize, usize)]| {
+            asked.set(0);
+            now += 1;
+            let closing = pages.closing(&mut since, 65536, |from| {
+                asked.set(from.max(1));
+                Some((now, spans.to_vec()))
+            });
+            (closing, asked.get())
+        };
+        assert_eq!(close(&[]), (Closing::Whole, 1), "the first close");
+        for n in 1..=4 {
+            assert_eq!(close(&[(0, 65536)]), (Closing::Whole, n), "asked from the close before");
+        }
+        for _ in 5..=16 {
+            assert_eq!(close(&[(0, 65536)]), (Closing::Whole, 0), "not asked");
+        }
+        // Then asked again, from the fifth close's asking.
+        assert_eq!(close(&[(0, 4096)]), (Closing::Spans(vec![(0, 4096)], 4096), 5));
+        for n in 18..=22 {
+            assert_eq!(close(&[]), (Closing::Nothing, n), "asked at every close again");
+        }
     }
 
     /// Spans written in place take title memory's bytes where they lie and
