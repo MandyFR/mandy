@@ -39,7 +39,9 @@ use leonida_gpu::mips::Destination;
 
 mod destinations;
 mod inflate_cache;
+mod realtime;
 mod scratch;
+mod shield;
 mod stats;
 mod store;
 
@@ -186,7 +188,7 @@ extern "system" fn create_status_array(
     );
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray::new(capacity as usize, waited_first()),
+        StatusArray::new(capacity as usize, waited_first() || realtime::ring_order()),
     );
     put(out, array)
 }
@@ -427,9 +429,10 @@ static FILE_VTABLE: Methods<8> = Methods([
 struct StatusArray {
     entries: Box<[AtomicI32]>,
     /// Since when the title waits for each entry, for [`Lanes::waited_for`]
-    /// alone (empty where that is off): 0 for an entry never enqueued, an odd
-    /// number of its own for one enqueued and not asked for since, else twice
-    /// the microseconds ([`clock_us`]) of the first time it was asked for.
+    /// and [`Lanes::asked_for`] (empty where both are off): 0 for an entry
+    /// never enqueued, an odd number of its own for one enqueued and not asked
+    /// for since, else twice the microseconds ([`clock_us`]) of the first time
+    /// it was asked for.
     waits: Box<[AtomicU64]>,
 }
 
@@ -528,7 +531,8 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
-/// The class of the reads the title needs in the frame.
+/// The classes of the reads the title needs soon, and in the frame.
+const HIGH: usize = 2;
 const REAL_TIME: usize = 3;
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
@@ -588,6 +592,9 @@ struct Lanes {
     /// was last had it.
     waited_first: bool,
     waited_in_a_row: u8,
+    /// [`realtime::ring_order`], and what the real-time queues did.
+    ring_order: bool,
+    batches: realtime::Batches,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -651,6 +658,8 @@ struct Job {
     staging: u64,
     queued: Stamp,
     boost: ReadBoost,
+    /// The frame waits for it ([`shield`]).
+    wanted: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -831,6 +840,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     blocked: None,
                     waited_first: waited_first(),
                     waited_in_a_row: 0,
+                    ring_order: realtime::ring_order(),
+                    batches: Default::default(),
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
@@ -1068,6 +1079,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     set_worker_priority(BELOW_NORMAL);
     let mut current = BELOW_NORMAL;
     let large = std::thread::available_parallelism().map_or(4, |n| n.get()) > 16;
+    let shielded = shield::on();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
@@ -1086,7 +1098,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         };
         drop(lanes);
         if priorities() {
-            let priority = active_priority(BELOW_NORMAL, burst, job.boost, large, reader);
+            let own = active_priority(BELOW_NORMAL, burst, job.boost, large, reader);
+            let priority = if shielded && shield::covers(burst, reader, job.wanted) { shield::begin(own) } else { own };
             if priority != current && set_worker_priority(priority) {
                 current = priority;
             }
@@ -1121,6 +1134,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
+        shield::end();
         lanes = scheduler.lock();
         let freed = lanes.finish(&job, result.map(drop));
         if wakes_starved(freed, exact_wake()) && std::mem::take(&mut lanes.starved) {
@@ -1128,6 +1142,13 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         }
         if lanes.finished_waiters > 0 {
             scheduler.finished.notify_all();
+        }
+        if let Some((past, batches)) = lanes.batches.due(Instant::now()) {
+            let ring_order = lanes.ring_order;
+            drop(lanes);
+            batches.say(past, ring_order);
+            shield::say(past);
+            lanes = scheduler.lock();
         }
     }
 }
@@ -1185,14 +1206,30 @@ impl Lanes {
         (now().saturating_sub(since) >= WAITED_US).then_some(id)
     }
 
+    /// The real-time lane other than `turn`, whose turn it is, that the title
+    /// has waited for longest, whatever is left of its batch. In the order of
+    /// their submission the title asks for the oldest batch of its ring alone,
+    /// and that one has its turn or no read left to start: another it asks for
+    /// is one it stopped for ([`realtime`]).
+    fn asked_for(&self, turn: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        let asked = self.lanes.iter().filter(|&(&id, lane)| lane.class == REAL_TIME && id != turn).filter_map(|(&id, lane)| {
+            let (seq, request, ..) = lane.reads.front()?;
+            let (end, status) = lane.statuses.front()?;
+            (seq < end && fits(staging_bytes(request))).then_some((status.waited_since()?, *seq, id))
+        });
+        asked.min().map(|(.., id)| id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes (of the real-time ones with
+    /// [`realtime::ring_order`], the one submitted first), if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests). Where it is a real-time lane's
-    /// turn, one the title waits for may go before it ([`Lanes::waited_for`]).
+    /// turn, one the title waits for may go before it ([`Lanes::asked_for`],
+    /// [`Lanes::waited_for`] without that order).
     fn start(&mut self) -> Option<Job> {
         self.start_at(clock_us)
     }
@@ -1212,7 +1249,10 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let ring_order = self.ring_order;
+        let key = |l: &Lane, seq: u64| {
+            (clock[l.class], l.class, if ring_order && l.class == REAL_TIME { 0 } else { l.clock }, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -1231,14 +1271,22 @@ impl Lanes {
                 self.blocked = None;
             }
             let mut id = winner_id;
-            if self.waited_first && self.lanes[&winner_id].class == REAL_TIME {
+            if (self.waited_first || ring_order) && self.lanes[&winner_id].class == REAL_TIME {
                 // (None goes before one that others went before for want of room.)
                 let may = self.blocked.is_none() && self.waited_in_a_row < WAITED_IN_A_ROW;
-                let waited = if may { self.waited_for(fits, now) } else { None };
+                let waited = if !may {
+                    None
+                } else if ring_order {
+                    self.asked_for(winner_id, fits)
+                } else {
+                    self.waited_for(fits, now)
+                };
                 if let Some(waited) = waited.filter(|&waited| waited != winner_id) {
                     turn = Some(self.lanes[&winner_id].clock);
                     self.waited_in_a_row += 1;
-                    went_first();
+                    if !ring_order {
+                        went_first();
+                    }
                     id = waited;
                 } else {
                     self.waited_in_a_row = 0;
@@ -1288,11 +1336,16 @@ impl Lanes {
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        if class == REAL_TIME {
+            self.batches.started(size, turn.is_some());
+        }
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         // (A lane that comes starts from the time of the one whose turn it was.)
         self.lane_now[class] = turn.unwrap_or(lane.clock);
         lane.clock += size;
+        let age = if priorities() { queued.at.elapsed() } else { Duration::ZERO };
+        let wanted = class >= HIGH || age >= shield::WAITED || matches!(into, Some(Destination::Buffer(_)));
         Some(Job {
             lane: id,
             seq,
@@ -1301,11 +1354,8 @@ impl Lanes {
             into,
             staging,
             queued: queued.stamp,
-            boost: if priorities() {
-                ReadBoost::for_read(false, waiting, class, queued.at.elapsed())
-            } else {
-                ReadBoost::None
-            },
+            boost: if priorities() { ReadBoost::for_read(false, waiting, class, age) } else { ReadBoost::None },
+            wanted,
         })
     }
 
@@ -1325,7 +1375,7 @@ impl Lanes {
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            lane.flush(Some(&mut self.batches));
         }
         job.staging != 0
     }
@@ -1353,6 +1403,7 @@ impl Lanes {
         }
         let now = Stamp::now();
         let at = Instant::now();
+        let at_us = if class == REAL_TIME { clock_us() } else { 0 };
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1362,11 +1413,12 @@ impl Lanes {
                 }
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    status.at_us = at_us;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
-        lane.flush();
+        lane.flush(None);
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
@@ -1391,8 +1443,9 @@ impl Lane {
         self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    /// Writes the status entries whose earlier reads have all finished: a
+    /// real-time batch each, counted in `batches`, where a read's end does it.
+    fn flush(&mut self, mut batches: Option<&mut realtime::Batches>) {
         if self.statuses.is_empty() {
             return;
         }
@@ -1413,6 +1466,9 @@ impl Lane {
             let first = self.failures.first_key_value().and_then(|(&s, &hr)| (s < seq).then_some(hr));
             if first.is_some() {
                 self.failures = self.failures.split_off(&seq);
+            }
+            if let Some(batches) = batches.as_mut().filter(|_| self.class == REAL_TIME) {
+                batches.ended(clock_us(), status.at_us, status.waited_since());
             }
             status
                 .entry()
@@ -1609,8 +1665,10 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
-    /// When the title submitted it.
+    /// When the title submitted it, and on the clock of its questions
+    /// ([`clock_us`]) where its queue is a real-time one.
     submitted: Stamp,
+    at_us: u64,
 }
 
 impl Drop for Status {
@@ -1660,6 +1718,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             array,
             index,
             submitted: Stamp::now(),
+            at_us: 0,
         }),
     );
 }
@@ -2245,7 +2304,7 @@ fn release_caches() {
 /// Fills `out` from `file` at `offset`; on an error, the bytes read before it.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_caches)
+    read_exact_with(out, offset, |buf, at| shield::waits(|| file.seek_read(buf, at)), release_caches)
 }
 
 /// The waits before a read Windows refused for want of memory is asked again,
@@ -2280,7 +2339,7 @@ fn read_exact_with(
     read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
     release: impl FnOnce(),
 ) -> Result<(), (usize, HRESULT)> {
-    read_exact_waiting(out, offset, read, release, std::thread::sleep)
+    read_exact_waiting(out, offset, read, release, |wait| shield::waits(|| std::thread::sleep(wait)))
 }
 
 /// [`read_exact_with`], its waits made by `wait`. A read refused for want of
@@ -2900,6 +2959,8 @@ mod queue_tests {
             blocked: None,
             waited_first: false,
             waited_in_a_row: 0,
+            ring_order: false,
+            batches: Default::default(),
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2928,10 +2989,10 @@ mod queue_tests {
     /// A status entry of its own put behind what lane `id` holds; what is
     /// returned keeps its array.
     fn push_status(lanes: &mut Lanes, id: u64) -> Status {
-        let state = StatusArray::new(1, lanes.waited_first);
+        let state = StatusArray::new(1, lanes.waited_first || lanes.ring_order);
         assert!(state.begin(0));
         let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
-        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let status = || Status { array, index: 0, submitted: Stamp::now(), at_us: 0 };
         let kept = status();
         add_ref_instance(array);
         lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(status()));
@@ -3161,7 +3222,7 @@ mod queue_tests {
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status { array, index, submitted: Stamp::now() })
+        Command::Status(Status { array, index, submitted: Stamp::now(), at_us: 0 })
     }
 
     #[test]
@@ -3256,6 +3317,7 @@ mod queue_tests {
     }
 
     include!("dstorage/submit_bench.rs");
+    include!("dstorage/ring_tests.rs");
 
     /// A panic while decoding fails that request alone: it is reported as an
     /// error, its staging and running slot come back, and the next request

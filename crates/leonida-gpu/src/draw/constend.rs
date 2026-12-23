@@ -127,6 +127,7 @@ impl State {
         // fill writes the first `size` alone.
         unsafe { zero_tail(to, size, Some(len)) };
         list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+        super::rawviews::constants_filled();
         self.constants_ended.note_at(key, address, size, &(buffer.clone(), gpu, len), offset);
         if MADE.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(size, end, "table constants: read past their end, zeros there (LEONIDA_CONSTANTS_END; said once)");
