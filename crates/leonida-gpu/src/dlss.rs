@@ -3394,7 +3394,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod reset_later_tests {
-    use super::{AMD, DLSS, FSR, OWN, STANDS, due, feature_needs, no_room, reset_later_for, scale_of};
+    use super::{AMD, DLSS, FSR, NOT_TAKEN, OWN, STANDS, due, feature_needs, no_room, reset_later_for, scale_of, waits_in};
     use std::ffi::OsStr;
 
     const NVIDIA: u32 = 0x10DE;
