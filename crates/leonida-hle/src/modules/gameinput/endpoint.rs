@@ -21,9 +21,27 @@ impl Container {
     }
 }
 
+/// DualSense, DualSense Edge, DualShock 4 (two) and Sony's wireless adapter.
+/// Not the vendor alone: Sony's headsets share it.
+const PADS: [&str; 5] = ["pid_0ce6", "pid_0df2", "pid_05c4", "pid_09cc", "pid_0ba0"];
+
+/// Whether a device path is one of [`PADS`].
+fn is_pad_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.contains("vid_054c") && PADS.iter().any(|pid| path.contains(pid))
+}
+
 /// Where Windows or Wine does not say what device is behind the output.
 fn is_pad_name(name: &str) -> bool {
     name.contains("DualSense") || name.contains("Wireless Controller") && !name.contains("Xbox")
+}
+
+fn is_pad(path: Option<&str>, name: &str) -> bool {
+    match path {
+        // A path without a USB id (Bluetooth's, a virtual one) says nothing.
+        Some(path) if path.to_ascii_lowercase().contains("vid_") => is_pad_path(path),
+        _ => is_pad_name(name),
+    }
 }
 
 /// The two with actuators and a speaker on their sound output.
@@ -38,6 +56,54 @@ fn is_dualsense(path: Option<&str>, name: &str) -> Option<bool> {
             (path.contains("vid_054c") && DUALSENSES.iter().any(|pid| path.contains(pid))).then_some(true)
         }
         _ => is_pad_name(name).then_some(false),
+    }
+}
+
+/// Whether the output `device` is a PlayStation controller's.
+///
+/// # Safety
+/// COM is up on this thread.
+#[cfg(windows)]
+pub(crate) unsafe fn is_controller(device: &windows::Win32::Media::Audio::IMMDevice) -> bool {
+    // SAFETY: the caller's.
+    unsafe { is_pad(behind(device).as_deref(), &name_of(device)) }
+}
+
+/// Whether it is a DualSense's or a DualSense Edge's.
+///
+/// # Safety
+/// As [`is_controller`].
+#[cfg(windows)]
+pub(crate) unsafe fn is_dualsense_output(device: &windows::Win32::Media::Audio::IMMDevice) -> bool {
+    // SAFETY: the caller's.
+    unsafe { dualsense(device, &name_of(device)).is_some() }
+}
+
+/// The output's name in Windows, to look at here alone: it can be a person's,
+/// and goes in no log.
+///
+/// # Safety
+/// As [`is_controller`].
+#[cfg(windows)]
+unsafe fn name_of(device: &windows::Win32::Media::Audio::IMMDevice) -> String {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    /// `PKEY_Device_FriendlyName`.
+    const FRIENDLY_NAME: PROPERTYKEY =
+        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+    // SAFETY: COM calls on the endpoint; the property is read as the type it
+    // says it is, then freed.
+    unsafe {
+        let Ok(mut value) = device.OpenPropertyStore(STGM_READ).and_then(|store| store.GetValue(&FRIENDLY_NAME)) else {
+            return String::new();
+        };
+        let inner = &value.Anonymous.Anonymous;
+        let named = inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null();
+        let name = if named { inner.Anonymous.pwszVal.to_string().unwrap_or_default() } else { String::new() };
+        let _ = PropVariantClear(&mut value);
+        name
     }
 }
 
@@ -103,6 +169,25 @@ unsafe fn behind(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_controllers_output_is_told_by_its_usb_id() {
+        let path = |ids: &str| format!(r"{{2}}.\\?\usb#{ids}&mi_00#7&1&0&0000#{{6994ad04-93ef-11d0-a3cc-00a0c9223196}}\global/00010001");
+        for (ids, name, wanted) in [
+            ("VID_054C&PID_0CE6", "Speakers (DualSense Wireless Controller)", true),
+            ("vid_054c&pid_0df2", "Lautsprecher (DualSense Edge Wireless Controller)", true),
+            ("vid_054c&pid_0ce6", "a name of the player's own", true),
+            ("vid_054c&pid_05c4", "Speakers (Wireless Controller)", true),
+            ("vid_054c&pid_09cc", "Speakers (Wireless Controller)", true),
+            ("vid_054c&pid_0ba0", "Speakers (Wireless Controller)", true),
+            // A Sony headset, an Xbox pad's, a sound card.
+            ("vid_054c&pid_0d58", "Speakers (WH-1000XM4)", false),
+            ("vid_045e&pid_0b12", "Headset (Xbox Wireless Controller)", false),
+            ("vid_1532&pid_0ce6", "Speakers (Wireless Controller)", false),
+        ] {
+            assert_eq!(is_pad(Some(&path(ids)), name), wanted, "{ids} {name}");
+        }
+    }
 
     /// The actuators and the speaker are a DualSense's and an Edge's alone.
     #[test]
