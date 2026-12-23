@@ -117,8 +117,8 @@ Faux joueur de test pour le multijoueur.
                       hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
                                  3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
                                  un tour de 19 s, recommencé
-                      chute      à 8 m droit devant l'hôte, debout en l'air à 6 m, puis 15 m, puis
-                                 40 m, comme sur un toit, et tombe à 3 s, 8 s et 14 s ; renversé à
+                      chute      à 8 m droit devant l'hôte, tombe de 6 m à 3 s, de 15 m à 8 s et de
+                                 40 m à 14 s, sans s'être tenu en l'air avant ; renversé à
                                  20 s, se relève à 23 s ; grimpe de 2,5 m à 25 s et redescend ; un
                                  tour de 29 s, recommencé
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de

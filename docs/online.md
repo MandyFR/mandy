@@ -210,12 +210,16 @@ hitch) says so for its player, who then stands at the others' and stays in the s
 them: their character lets go of its walk and gets their speed at every update, with what it takes to come up to them, and
 falls by the game's own fall. It is given no place, unless something holds it up for a fifth of a second. Of falls of 3, 10
 and 40 m, on the engine's own code and a game of the tests: it was moved by hand up to 154 times and as much as 1.4 m off
-its player's height; now once at most, and half a metre. Who is knocked down is known by the state of their body, and their
+its player's height; now once at most, and half a metre. In the game itself it was put by hand up to seven times in 40 m and
+was 5 to 7 m off: the game had it fall with a loose body, which by those numbers takes nothing of the speed it is given. So a
+friend's character goes loose only when its player does (`LEONIDA_ONLINE_FEET=0`: whenever the game has it so). Who is knocked
+down is known by the state of their body, and their
 character, once it tumbles too, is pushed towards them ten times a second when it is more than 35 cm away; it is put where
-they are from 6 m on. When they get up, their character is let go and gets up by the game's own way; one that is still down
-two seconds later is stood up. Nothing more is sent for any of it. The log has a line for each fall: how high and how long, how far off
-the character was, how often it was put by hand, and what the game's own fall did with it (`begins, falls, lands, over`; `none`
-if the game did not have it fall). `LEONIDA_ONLINE_FALLS=0` turns it off.
+they are from 6 m on. When they get up, their character is let go and gets up by the game's own way, and nothing moves it
+until it stands (it was taken for one under a ledge and lifted, and knelt in the air); one whose body is still loose two
+seconds later is stood up. Nothing more is sent for any of it. The log has a line for each fall: how high and how long, how
+far off the character was, how often it was put by hand, how far it went from the speed it was given, and what the game's own
+falls did with it: `begins, falls, lands, over` for the one, `loose` for the other. `LEONIDA_ONLINE_FALLS=0` turns it off.
 
 What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of

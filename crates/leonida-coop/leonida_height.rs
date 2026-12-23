@@ -314,6 +314,7 @@ fn clear_height_state() {
     FALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     fallen().clear();
     getting_up().clear();
+    KEPT_ON_FEET.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]

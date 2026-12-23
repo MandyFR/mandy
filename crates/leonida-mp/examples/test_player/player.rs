@@ -140,8 +140,8 @@ fn before(pos: [f32; 3], heading: f32) -> [f32; 3] {
     vec3_add(pos, [-sin * FALLS_AHEAD, cos * FALLS_AHEAD, 0.0])
 }
 
-/// What the player does `t` seconds into the scenario `chute`: stands on nothing 6 m up and falls, the same from 15 m and
-/// from [`FALLS_HIGH`], is thrown into the air by a car and gets up, climbs a wall and comes down.
+/// What the player does `t` seconds into the scenario `chute`: is 6 m up at once and falls, the same from 15 m and from
+/// [`FALLS_HIGH`], is thrown into the air by a car and gets up, climbs a wall and comes down.
 fn falls(t: f32) -> Moment {
     let t = t % FALLS_SECONDS;
     let at = |height, rising, doing| Moment {
@@ -156,11 +156,10 @@ fn falls(t: f32) -> Moment {
         (height > 0.0).then(|| at(height, up - GRAVITY * since, doing))
     };
     match t {
-        1.0..3.0 => at(6.0, 0.0, Doing::Stand),
+        // (Up there at once, and falling at once: whoever stood on nothing for two seconds had a character here that had
+        // long begun to fall.)
         3.0..6.0 => thrown(6.0, 0.0, t - 3.0, Doing::Stand).unwrap_or(flat),
-        6.0..8.0 => at(15.0, 0.0, Doing::Stand),
         8.0..12.0 => thrown(15.0, 0.0, t - 8.0, Doing::Stand).unwrap_or(flat),
-        12.0..14.0 => at(FALLS_HIGH, 0.0, Doing::Stand),
         14.0..18.0 => thrown(FALLS_HIGH, 0.0, t - 14.0, Doing::Stand).unwrap_or(flat),
         20.0..23.0 => {
             thrown(0.0, 4.0, t - 20.0, Doing::Tumble).unwrap_or(at(0.0, 0.0, Doing::Tumble))

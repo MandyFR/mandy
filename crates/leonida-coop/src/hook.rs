@@ -35207,6 +35207,7 @@ fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool)
     if ragdoll {
         // Leonida: and nothing without that message. What stood in for it (`set_ped_ragdoll_direct` of the table) is the
         // title's own way to stop all a character does and stand them up.
+        may_go_loose(base, rvas, ped, true);
         trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
     } else if rvas.fn_clear_ped_tasks_both != 0 {
         let clr_both: extern "system" fn(u64, u8, u8) =
@@ -39222,10 +39223,6 @@ fn drive_coop_peer_ped_locomotion(
     if read_ped_vehicle_ptr(base, rvas, ped_ptr).is_some() {
         return false;
     }
-    // Leonida: on its way up from the ground it is left to the title (`leonida_fall.rs`).
-    if is_getting_up(base, rvas, (peer_id, ped_ptr), fall_clock_ms()) {
-        return false;
-    }
     let horiz_speed = vel[0].hypot(vel[1]);
     let cur_pos = trainer::read_entity_basis_and_pos(ped_ptr, rvas)
         .map(|(_, _, _, p)| p)
@@ -39296,6 +39293,13 @@ fn drive_coop_peer_ped_locomotion(
             target_heading,
             fall_clock_ms(),
         )
+    {
+        return false;
+    }
+    // Leonida: on its way up from the ground it is left to the title.
+    if horiz_dist < 2.5
+        && dz_abs < 2.5
+        && is_getting_up(base, rvas, (peer_id, ped_ptr), target_pos[2] - cur_pos[2], fall_clock_ms())
     {
         return false;
     }
@@ -46655,6 +46659,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 } else {
                     (false, false, false)
                 };
+            // Leonida: it goes loose with its player and not else (`leonida_fall.rs`).
+            if !remote_rag && !peer.is_dead && getting_up().iter().all(|g| g.0 != peer.peer_id) {
+                may_go_loose(base, rvas, p_ptr, false);
+            }
             if rag_changed {
                 tumbles_or_gets_up(base, rvas, (peer.peer_id, p_ptr), remote_rag, fall_clock_ms()); // Leonida.
                 if remote_rag {
