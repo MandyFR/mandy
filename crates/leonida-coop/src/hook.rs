@@ -4740,7 +4740,7 @@ fn uninstall_skin_mtx_hook() {
 #[inline]
 fn key_down(vk: i32) -> bool {
     // SAFETY: plain Win32 async key state query.
-    unsafe { GetAsyncKeyState(vk) < 0 }
+    !BRIDGE.window_behind.load(Ordering::Relaxed) && unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
 // Verified `gameinput.rs` `BRIDGE.pad_buttons` masks:
@@ -4790,20 +4790,48 @@ fn pad_rt() -> bool {
         || BRIDGE.pad_rt_u8.load(Ordering::Relaxed) >= 48
 }
 
+/// Leonida: a menu or a line being typed has the keys, the mouse and the pad (`leonida-hle`, `online::step`): a click
+/// there was a punch at the others', and an F typed, or Y in the pause menu, got in and out of a friend's vehicle.
+#[inline]
+fn input_is_a_menus() -> bool {
+    BRIDGE.menu_open.load(Ordering::Relaxed)
+}
+
 #[inline]
 fn input_fire_held() -> bool {
-    key_down(0x01) || pad_rt()
+    !input_is_a_menus() && (key_down(0x01) || pad_rt())
 }
 
 #[inline]
 fn input_aim_held() -> bool {
-    key_down(0x02) || pad_lt()
+    !input_is_a_menus() && (key_down(0x02) || pad_lt())
 }
 
 /// Natural Enter/Exit Vehicle input (`F` on keyboard or `Y` / `Triangle` on controller) for `#1120` 1:1 Co-Op boarding.
 #[inline]
 fn input_enter_vehicle_held() -> bool {
-    key_down(0x46) || pad_btn(PAD_Y)
+    !input_is_a_menus() && (key_down(0x46) || pad_btn(PAD_Y))
+}
+
+#[cfg(test)]
+mod input_of_a_menu_tests {
+    use super::*;
+
+    #[test]
+    fn what_a_menu_is_given_is_nothing_of_the_characters() {
+        let _one = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hold = |held: u32| {
+            BRIDGE.pad_buttons.store(if held != 0 { PAD_Y } else { 0 }, Ordering::Relaxed);
+            BRIDGE.pad_lt_u8.store(held, Ordering::Relaxed);
+            BRIDGE.pad_rt_u8.store(held, Ordering::Relaxed);
+        };
+        hold(255);
+        assert!(input_fire_held() && input_aim_held() && input_enter_vehicle_held());
+        BRIDGE.menu_open.store(true, Ordering::Relaxed);
+        assert!(!input_fire_held() && !input_aim_held() && !input_enter_vehicle_held());
+        BRIDGE.menu_open.store(false, Ordering::Relaxed);
+        hold(0);
+    }
 }
 
 /// Pure Fair-Play loop mask filter (`v3.4.0`): while connected to an active Fair-Play Co-Op lobby,

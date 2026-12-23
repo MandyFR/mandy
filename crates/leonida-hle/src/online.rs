@@ -120,6 +120,8 @@ pub fn step() {
         IN_STEP.store(false, Ordering::Release);
         return;
     }
+    BRIDGE.menu_open.store(input_is_elsewhere(), Ordering::Relaxed);
+    BRIDGE.window_behind.store(!leonida_menu::poll::focused(), Ordering::Relaxed);
     if catch_unwind(AssertUnwindSafe(hook::leonida_tick)).is_err() {
         broke();
     }
@@ -144,6 +146,13 @@ pub fn step() {
     }
     together::step();
     IN_STEP.store(false, Ordering::Release);
+}
+
+/// Whether what is held is for something else than the player's character: F1 or a line being typed (the chat, the
+/// trainer's search), or the title's pause menu or map, behind which the world goes on with a friend there. The engine
+/// asks Windows itself for F and the mouse's buttons, and [`BRIDGE`] for the pad's.
+fn input_is_elsewhere() -> bool {
+    crate::settings::keyboard_taken() || leonida_menu::typing() || crate::mousehook::is_title_menu_open()
 }
 
 /// The room's relay says nothing any more, or answers again: said once, in the game and in F1.

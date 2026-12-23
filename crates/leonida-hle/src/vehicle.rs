@@ -341,9 +341,9 @@ unsafe fn hold(ac: u64, h: f32, p: f32) {
     }
 }
 
-/// The title is in play: no front end, pause or map, and a local player.
+/// The title is in play: no front end, pause, pause menu or map (one that stops nothing too), and a local player.
 fn in_play(base: usize) -> bool {
-    if crate::mapmouse::is_map_active() {
+    if crate::mousehook::is_title_menu_open() {
         return false;
     }
     // SAFETY: `.data` globals of the 1.0.2.1 image.
@@ -698,6 +698,14 @@ pub fn is_unarmed() -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nobody_is_at_the_wheel_behind_the_pause_menu() {
+        use crate::mousehook::a_menu_without_a_stop::with;
+        // SAFETY of the reads: the title made there has the globals asked for.
+        assert!(with(false, super::in_play));
+        assert!(!with(true, super::in_play), "the keys drive behind the menu");
+    }
+
     use super::*;
 
     fn write_u64(buf: &mut [u8], off: usize, val: u64) {
