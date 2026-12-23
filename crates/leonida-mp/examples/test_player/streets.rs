@@ -1,0 +1,151 @@
+//! The host's streets as each guest gets them: what the pretend player notes of a real host's, and what the pretend host
+//! shows a real guest from far away.
+
+use std::collections::BTreeMap;
+use std::f32::consts::TAU;
+use std::time::{Duration, Instant};
+
+use leonida_mp::looks::LooksPacket;
+use leonida_mp::named::NamedPacket;
+use leonida_mp::*;
+
+/// Room for six hundred things, in dozens.
+const ROOM: u8 = 50;
+const TOLD_EVERY: Duration = Duration::from_secs(5);
+/// What a packet is longer by on its way: its seal and the heads of a datagram.
+const AROUND_A_PACKET: usize = 23 + 28;
+
+/// What a host's game told this player of its streets.
+#[derive(Default)]
+pub struct Streets {
+    seq: u16,
+    bytes: usize,
+    since: Option<Instant>,
+    named: Option<NamedPacket>,
+    /// By number: whether a vehicle, and where.
+    seen: BTreeMap<u32, (bool, [f32; 3])>,
+}
+
+impl Streets {
+    /// That this player takes lists of their own, once a second.
+    pub fn says(&mut self, me: u32) -> Vec<u8> {
+        self.seq = self.seq.wrapping_add(1);
+        LooksPacket { peer_id: me, seq: self.seq, streets: ROOM, ..LooksPacket::default() }.encode()
+    }
+
+    pub fn heard(&mut self, packet: &MycpPacket, bytes: usize, me: [f32; 3], now: Instant) -> Option<String> {
+        match packet {
+            MycpPacket::WorldSync(w) => {
+                self.seen.extend(w.entities.iter().map(|e| (e.net_id, (e.is_veh, e.pos))));
+            }
+            MycpPacket::Named(n) => {
+                self.seen.retain(|id, _| n.vehicles.contains(id) || n.people.contains(id));
+                self.named = Some(n.clone());
+            }
+            MycpPacket::Event(CoopEvent {
+                kind: CoopEventKind::WorldNpcCombatState { .. } | CoopEventKind::VehDamage { .. },
+                ..
+            }) => {}
+            _ => return None,
+        }
+        self.bytes += bytes + AROUND_A_PACKET;
+        let since = *self.since.get_or_insert(now);
+        let passed = now.duration_since(since);
+        if passed < TOLD_EVERY {
+            return None;
+        }
+        let rate = self.bytes as f32 / passed.as_secs_f32() / 1_000.0;
+        (self.bytes, self.since) = (0, Some(now));
+        let away = |p: [f32; 3]| (p[0] - me[0]).hypot(p[1] - me[1]);
+        let farthest = |vehicle: bool| {
+            let all = self.seen.values().filter(|s| s.0 == vehicle).map(|s| away(s.1));
+            all.fold(0.0, f32::max)
+        };
+        let list = match &self.named {
+            Some(n) => format!(
+                "{} véhicules et {} passants, rues {}",
+                n.vehicles.len(),
+                n.people.len(),
+                if n.shares { "partagées" } else { "à chacun" }
+            ),
+            None => format!("{} choses, sans liste (comme un jeu plus ancien)", self.seen.len()),
+        };
+        Some(format!(
+            "rues de l'hôte : {list} ; le véhicule le plus loin à {:.0} m, le passant à {:.0} m ; {rate:.1} ko/s",
+            farthest(true),
+            farthest(false),
+        ))
+    }
+}
+
+/// The pretend host's aircraft: how far along its runway and how high it is, and how fast it goes each way, `t` seconds
+/// after the start. It takes off 800 m away, climbs, and begins again after a minute and a half.
+pub fn takes_off(t: f32) -> ([f32; 2], [f32; 2]) {
+    const ROLLS_S: f32 = 18.0;
+    const FAST: f32 = 72.0;
+    const CLIMBS: f32 = 9.0;
+    let t = t % 90.0;
+    let pull = FAST / ROLLS_S;
+    if t < ROLLS_S {
+        return ([pull * t * t / 2.0, 0.0], [pull * t, 0.0]);
+    }
+    let up = t - ROLLS_S;
+    ([FAST * ROLLS_S / 2.0 + FAST * up, CLIMBS * up], [FAST, CLIMBS])
+}
+
+pub const RUNWAY_AWAY_M: f32 = 800.0;
+pub const AIRCRAFT_ID: u32 = 400;
+
+/// That aircraft, and cars parked in rows from 35 m on.
+pub fn from_afar(middle: [f32; 3], t: f32, aircraft: u64, parked: u32) -> Vec<WorldSyncEntity> {
+    let ([along, high], [goes, climbs]) = takes_off(t);
+    let mut all = vec![WorldSyncEntity {
+        net_id: AIRCRAFT_ID,
+        is_veh: true,
+        model_hash: aircraft,
+        // (It rolls to the north, 800 m to the east.)
+        pos: [middle[0] + RUNWAY_AWAY_M, middle[1] - 600.0 + along, middle[2] + 2.0 + high],
+        heading_deg: 0.0,
+        vel: [0.0, goes, climbs],
+        flags: WORLD_ENT_FLAG_HAS_DRIVER,
+    }];
+    all.extend((0..parked).map(|i| {
+        let (row, turn) = (i / 24, (i % 24) as f32 * TAU / 24.0);
+        let away = 45.0 + 8.0 * row as f32;
+        WorldSyncEntity {
+            net_id: 1_000 + i,
+            is_veh: true,
+            model_hash: crate::player::CAR,
+            pos: [middle[0] + away * turn.cos(), middle[1] + away * turn.sin(), middle[2] - 0.35],
+            heading_deg: turn.to_degrees() % 360.0 - 180.0,
+            ..Default::default()
+        }
+    }));
+    all
+}
+
+/// Everything a guest is to have of `all`, by number.
+pub fn names(host: u32, seq: u16, all: &[WorldSyncEntity]) -> NamedPacket {
+    let of = |vehicle: bool| all.iter().filter(|e| e.is_veh == vehicle).map(|e| e.net_id).collect();
+    NamedPacket { host_peer_id: host, seq, shares: true, vehicles: of(true), people: of(false) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_aircraft_goes_as_fast_as_it_says_and_leaves_the_ground() {
+        for i in 0..880 {
+            let t = i as f32 / 10.0;
+            let ((a, goes), (b, _)) = (takes_off(t), takes_off(t + 0.1));
+            for k in 0..2 {
+                assert!(((b[k] - a[k]) / 0.1 - goes[k]).abs() < 1.0, "{t}");
+            }
+        }
+        assert_eq!(takes_off(17.0).0[1], 0.0);
+        assert!(takes_off(60.0).0[1] > 300.0);
+        let all = from_afar([0.0; 3], 30.0, 7, 40);
+        assert_eq!(names(1, 1, &all).vehicles.len(), 41);
+    }
+}

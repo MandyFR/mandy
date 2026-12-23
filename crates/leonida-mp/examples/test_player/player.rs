@@ -173,6 +173,7 @@ pub struct Player {
     chat_sent: bool,
     race: Race,
     pub share: Share,
+    streets: crate::streets::Streets,
     pub visit: Visit,
     pub borrowed: Borrowed,
     pub ride: Ride,
@@ -245,6 +246,7 @@ impl Player {
             chat_sent: false,
             race: Race::default(),
             share: Share::new(config.object),
+            streets: crate::streets::Streets::default(),
             visit: Visit::default(),
             borrowed: Borrowed::default(),
             ride: Ride::new(index, config.places, config.ride),
@@ -459,6 +461,9 @@ impl Player {
                 });
             }
             MycpPacket::Share(p) => self.share.heard(&p, self.id, self.host_id),
+            MycpPacket::WorldSync(_) | MycpPacket::Named(_) => {
+                self.news.extend(self.streets.heard(&packet, bytes.len(), self.pos.unwrap_or_default(), now));
+            }
             MycpPacket::Doors(p) if self.scenario == Scenario::Doors && self.host_id == Some(p.peer_id) => {
                 self.news.extend(self.doors.heard(&p, now));
             }
@@ -513,6 +518,8 @@ impl Player {
                 .is_none_or(|p| now.duration_since(p) >= Duration::from_secs(1))
         {
             self.last_ping = Some(now);
+            let says = self.streets.says(self.id);
+            self.send(&says);
             let nonce = self.sent as u32;
             let ping = RelayMessage::Ping {
                 nonce,

@@ -36685,6 +36685,7 @@ fn take_own_streets_away(
     keep_parked_cars_out(base, rvas, local_pos);
     let mut to_cull: Vec<u64> = Vec::with_capacity(8);
     let ([radius, people_radius], cars_at_once, people_at_once) = own_streets_cleared();
+    let spared = spared_view(base, rvas);
     // Leonida: the engine never took away a car of the guest's own within 26 m of them, and the host's stood beside it
     // for as long: see `own_car_goes`.
     let _ = live_ws_veh_count;
@@ -36706,7 +36707,7 @@ fn take_own_streets_away(
         }
         let at = trainer::read_entity_basis_and_pos(vp, rvas).map_or(local_pos, |(_, _, _, p)| p);
         // Leonida: as far as the host's of its sort are sent.
-        if !parked_cars_stay() && on_the_map(at, local_pos) > own_goes_from(base, rvas, vp, false) {
+        if !parked_cars_stay() && (on_the_map(at, local_pos) > own_goes_from(base, rvas, vp) || is_in_front(spared, at)) {
             continue;
         }
         if !own_car_goes(dist, at, &wanted) || is_mission_entity(base, rvas, vp) || stays_with_the_guest(base, rvas, vp) {
@@ -49135,6 +49136,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             );
         }
     }
+    streets_took(now_ws); // Leonida.
     // Leonida: a car of the host's own that their traffic never named (`leonida_streets.rs`), and what is there now.
     let too_long = left_too_long(base, rvas, local_veh);
     if !too_long.is_empty() {

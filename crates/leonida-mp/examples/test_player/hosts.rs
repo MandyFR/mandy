@@ -41,6 +41,9 @@ pub struct Hosting {
     pub line: Quality,
     /// The model of the passers-by, by its key; without one there are only cars.
     pub people: Option<u64>,
+    /// The model of what takes off 800 m away, and how many cars are parked around besides (`streets.rs`).
+    pub aircraft: u64,
+    pub parked: u32,
 }
 
 /// What the host does at a moment of its round.
@@ -573,13 +576,21 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
                 now,
             );
         }
-        let around = around(who.middle, t, with.people);
+        let mut around = around(who.middle, t, with.people);
+        around.extend(crate::streets::from_afar(who.middle, t, with.aircraft, with.parked));
         let (car_at, car_yaw) = who.car();
         if seq.is_multiple_of((with.frames / 10).max(1) as u16) {
             let (cars, people): (Vec<_>, Vec<_>) = around.iter().partition(|e| e.is_veh);
-            for chunk in streets::encode(HOST_ID, &cars, &people, host.ms(now) as u32) {
+            // (What stands is said once a second.)
+            let all = seq.is_multiple_of(with.frames.max(1) as u16);
+            let cars: Vec<WorldSyncEntity> =
+                cars.into_iter().filter(|c: &WorldSyncEntity| all || c.vel != [0.0; 3]).collect();
+            for chunk in leonida_mp::streets::encode(HOST_ID, &cars, &people, host.ms(now) as u32) {
                 host.pass_on(HOST_ID, &chunk, now);
             }
+        }
+        if seq.is_multiple_of(with.frames.max(1) as u16) {
+            host.pass_on(HOST_ID, &crate::streets::names(HOST_ID, seq, &around).encode(), now);
         }
         // The car it drives is one it made appear: there before it gets in and after it is out.
         if seq.is_multiple_of(with.frames.max(1) as u16) {
@@ -732,6 +743,8 @@ mod tests {
                 loss_pct: 2,
             },
             people: None,
+            aircraft: 7,
+            parked: 0,
         };
         let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
@@ -752,7 +765,7 @@ mod tests {
                 } else if let Some(p) = door.opens(Way::Straight(to), &buf[..n], ms) {
                     match MycpPacket::decode(&p) {
                         Some(MycpPacket::State(s)) if s.flags & FLAG_IS_HOST != 0 => states += 1,
-                        Some(MycpPacket::WorldSync(w)) => cars = w.entities.len(),
+                        Some(MycpPacket::WorldSync(w)) => cars = cars.max(w.entities.len()),
                         _ => {}
                     }
                 }
@@ -772,7 +785,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert!(states >= 30 && cars == 7, "{states} states, {cars} cars");
+        assert!(states >= 30 && cars == 8, "{states} states, {cars} cars");
         assert!(host.join().unwrap());
     }
 }

@@ -99,6 +99,7 @@ pub struct Meter {
     asked_away: u32,
     hidden: usize,
     sent: Option<Sent>,
+    brought: Option<(f32, f32)>,
     gone: VecDeque<(bool, u32, Instant)>,
     /// In the order they came: a player keeps their number for the whole session.
     players: Vec<Player>,
@@ -118,6 +119,7 @@ impl Meter {
             asked_away: 0,
             hidden: 0,
             sent: None,
+            brought: None,
             gone: VecDeque::new(),
             players: Vec::new(),
         }
@@ -239,6 +241,14 @@ impl Meter {
                 s.load * 100.0,
             );
         }
+        if let Some((took_us, part)) = self.brought.take() {
+            let _ = write!(
+                out,
+                "; the host's things take {:.2} ms an update here, {:.0}% of the room is said",
+                took_us / 1_000.0,
+                part * 100.0,
+            );
+        }
         self.waits = (0, 0);
         (self.cars, self.people) = (Kind::default(), Kind::default());
         (self.left_over, self.asked_away) = (0, 0);
@@ -283,6 +293,11 @@ pub fn own_streets(asked: usize, hidden: usize) {
 /// sent, and how many things.
 pub fn sent(took_us: f32, bytes: f32, load: f32, things: usize) {
     meter().sent = Some(Sent { took_us, bytes, load, things });
+}
+
+/// What a guest's game takes to bring the host's things along, an update, and which part of its room it says.
+pub fn brought(took_us: f32, part: f32) {
+    meter().brought = Some((took_us, part));
 }
 
 /// A place of player `id` came.

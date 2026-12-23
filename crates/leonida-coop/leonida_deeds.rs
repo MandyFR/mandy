@@ -92,11 +92,11 @@ fn deeds() -> std::sync::MutexGuard<'static, Deeds> {
     DEEDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LEONIDA_ONLINE_HARM=0`: whatever happens to the host's cars and people here is announced as this player's doing, as
+/// `LEONIDA_ONLINE_STREET_HARM=0`: whatever happens to the host's cars and people here is announced as this player's doing, as
 /// before.
 fn harm_has_a_doer() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !switched("LEONIDA_ONLINE_HARM", "0"))
+    *ON.get_or_init(|| !switched("LEONIDA_ONLINE_STREET_HARM", "0"))
 }
 
 /// This player fired a round.

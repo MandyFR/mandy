@@ -33,6 +33,8 @@ mod share;
 mod sim_host;
 #[path = "test_player/spoken.rs"]
 mod spoken;
+#[path = "test_player/streets.rs"]
+mod streets;
 #[path = "test_player/throws.rs"]
 mod throws;
 #[path = "test_player/visit.rs"]
@@ -83,6 +85,9 @@ Faux joueur de test pour le multijoueur.
     --port N          port de cette partie (7790)
     --images N        images par seconde du faux hôte : autant de positions envoyées (28)
     --passants 0xCLE  six passants de ce modèle, par sa clé de 64 bits
+    --avion 0xCLE     à 800 m à l'est, un appareil décolle vers le nord toutes les 90 s (roule 18 s, puis
+                      monte) : ce modèle, sinon un hélicoptère
+    --garees N        N voitures garées de plus en cercles, de 45 m à 90 m (0 ; 150 au plus)
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)
@@ -265,6 +270,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut ride = None;
     let mut line = Quality::default();
     let (mut hosts, mut port, mut frames, mut people) = (None, HOSTING_PORT, 28, None);
+    let (mut aircraft, mut parked) = (player::HELICOPTER, 0u32);
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -313,6 +319,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
             "--objet" => object = Some(model(&arg, &value()?)?),
             "--passants" => people = Some(model(&arg, &value()?)?),
+            "--avion" => aircraft = model(&arg, &value()?)?,
+            "--garees" => parked = value()?.parse().map_err(|_| "--garees : un nombre".to_owned())?,
             "--tenue" => {
                 outfit = match value()?.as_str() {
                     "hote" | "hôte" => Outfit::Host,
@@ -339,7 +347,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         }
     }
     if let Some(secret) = hosts {
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people }));
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked: parked.min(150) }));
     }
     let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {

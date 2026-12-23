@@ -29,6 +29,10 @@ const STATE_AGAIN_MS: u64 = 3_000;
 /// One that stands is said again this long after it was said first, in case a word was lost, and after that every so long.
 const SAID_AGAIN_MS: [u64; 2] = [300, 1_200];
 const STANDS_SAID_MS: u64 = 5_000;
+/// How many cars' harm and lamps, and how many people's state, are said at one moment: a packet each, and the first goes
+/// until it came. The rest waits for the next.
+const HARM_AT_ONCE: usize = 6;
+const STATES_AT_ONCE: usize = 10;
 /// Nothing of the ground is seen from higher over it than this, in metres.
 const HIGH_M: f32 = 500.0;
 /// One that is on a guest's list already counts this much nearer.
@@ -345,7 +349,15 @@ impl Views {
         let is_veh = told.sort != SeenSort::Person;
         let pool = if is_veh { rvas.vehicle_pool } else { rvas.ped_pool };
         let known = self.known.get_mut(&number).filter(|k| k.entity == told.entity)?;
-        if entity_number(rvas, told.entity) != number || !trainer::is_entity_live_in_pool(base, rvas, pool, told.entity) {
+        // (Nor one the title is taking away by now, of which parts are gone already.)
+        let whole = entity_number(rvas, told.entity) == number
+            && trainer::is_entity_live_in_pool(base, rvas, pool, told.entity)
+            && if is_veh {
+                standing(base, rvas, told.entity, number) == Standing::Whole
+            } else {
+                !is_ped_destroying_or_missing_ecs_comp(base, rvas, told.entity)
+            };
+        if !whole {
             return None;
         }
         let (_, ahead, _, at) = trainer::read_entity_basis_and_pos(told.entity, rvas)?;
@@ -356,8 +368,13 @@ impl Views {
         }
         let mut goes = read_entity_velocity_direct(base, rvas, told.entity).unwrap_or([0.0; 3]);
         let passed_ms = now_ms.saturating_sub(known.at_ms);
-        if !is_veh && known.at_ms != 0 {
-            goes = resolve_ws_ped_velocity_with_fd_fallback(goes, Some(known.at), at, passed_ms as f32 / 1_000.0);
+        if known.at_ms != 0 {
+            let passed = passed_ms as f32 / 1_000.0;
+            goes = if is_veh {
+                goes_by_its_way(goes, known.at, at, passed)
+            } else {
+                resolve_ws_ped_velocity_with_fd_fallback(goes, Some(known.at), at, passed)
+            };
         }
         if known.at_ms == 0 || passed_ms >= TELL_MS {
             (known.at, known.at_ms) = (at, now_ms.max(1));
@@ -404,7 +421,7 @@ impl Views {
             if word.is_veh {
                 let harm = state.harm.steady_state();
                 let worth = harm.has_any_damage() || harm.doors_open_mask != 0 || harm.lights_state_mask & LAMPS_ON != 0;
-                if harm != one.state.harm && (worth || !first) {
+                if harm != one.state.harm && (worth || !first) && news.harm.len() < HARM_AT_ONCE {
                     let mut said = harm;
                     if one.state.harm.has_any_damage() && !harm.has_any_damage() {
                         said.damage_flags |= crate::coop::VEH_DMG_FLAG_REPAIRED;
@@ -412,8 +429,10 @@ impl Views {
                     news.harm.push((*number, said));
                     one.state.harm = harm;
                 }
-            } else if first || state != one.state || now_ms.saturating_sub(one.state_ms) >= STATE_AGAIN_MS {
-                (one.state, one.state_ms) = (state, now_ms);
+            } else if (one.state_ms == 0 || state != one.state || now_ms.saturating_sub(one.state_ms) >= STATE_AGAIN_MS)
+                && news.states.len() < STATES_AT_ONCE
+            {
+                (one.state, one.state_ms) = (state, now_ms.max(1));
                 news.states.push(crate::coop::WorldNpcCombatStateCmd {
                     net_ent_id: *number,
                     weapon_hash: state.weapon,
@@ -488,6 +507,17 @@ impl Views {
             }
         }
     }
+}
+
+/// How a vehicle goes. The title drives those far from its player without their being in its physics, where they stand
+/// still, and with nobody at the wheel yet: they go as fast as they came from where they were, `passed` seconds ago.
+fn goes_by_its_way(goes: [f32; 3], was: [f32; 3], at: [f32; 3], passed: f32) -> [f32; 3] {
+    if !near(goes, [0.0; 3], 0.2) || !(0.05..=1.5).contains(&passed) {
+        return goes;
+    }
+    let by_way: [f32; 3] = std::array::from_fn(|i| (at[i] - was[i]) / passed);
+    // (Slower it only settles; faster it was put elsewhere.)
+    if near(by_way, [0.0; 3], 1.0) || !near(by_way, [0.0; 3], 90.0) { goes } else { by_way }
 }
 
 /// The lamps a car has on, of those told.
@@ -599,7 +629,43 @@ fn say_room_for_streets(base: u64, rvas: &RvaTable, tick: u64) {
         if room == 0 { 600 } else { room.saturating_sub(taken + 80) + here }
     };
     let room = handles.min(left(rvas.vehicle_pool)).min(left(rvas.ped_pool)).clamp(24, 600);
-    crate::coop::leonida_say_streets((room / 12) as u8);
+    let part = BROUGHT.lock().unwrap_or_else(|e| e.into_inner()).part_that_fits();
+    crate::coop::leonida_say_streets(((room as f32 * part) as u32 / 12).max(2) as u8);
+}
+
+/// How long it takes a guest's game to make the host's things and bring them along, an update.
+struct Brought {
+    took_us: f32,
+    /// The part of the room there is that is said, by that.
+    part: f32,
+}
+
+static BROUGHT: Mutex<Brought> = Mutex::new(Brought { took_us: 0.0, part: 1.0 });
+
+impl Brought {
+    fn note(&mut self, took_us: f32) {
+        self.took_us = self.took_us * 0.98 + took_us * 0.02;
+    }
+
+    fn part_that_fits(&mut self) -> f32 {
+        let over = self.took_us / TAKES_US;
+        if over > 1.0 {
+            self.part = (self.part * 0.85).max(0.1);
+        } else if over < 0.7 {
+            self.part = (self.part + 0.03).min(1.0);
+        }
+        self.part
+    }
+}
+
+/// The update has done with the host's cars and people here, which it began with at `began`.
+fn streets_took(began: Instant) {
+    if !crate::coop::leonida_named_by_the_host() {
+        return;
+    }
+    let mut brought = BROUGHT.lock().unwrap_or_else(|e| e.into_inner());
+    brought.note(began.elapsed().as_micros() as f32);
+    crate::meter::brought(brought.took_us, brought.part);
 }
 
 /// How many of the host's cars and people a guest keeps: as many as the host names, or as the engine has it.
@@ -669,23 +735,49 @@ fn put_aircraft(
     true
 }
 
-/// How far around the guest one of their own goes while the streets are the host's, by its sort: as far as the host's of
-/// that sort are sent, and a little further.
-fn own_goes_from(base: u64, rvas: &RvaTable, entity: u64, person: bool) -> f32 {
+/// How far around the guest a vehicle of their own goes while the streets are the host's: as far as the host's of its sort
+/// are sent, and a little further.
+fn own_goes_from(base: u64, rvas: &RvaTable, veh: u64) -> f32 {
     if !crate::coop::leonida_named_by_the_host() {
         return OWN_STREETS_M;
     }
-    let (sort, moves) = if person {
-        (SeenSort::Person, true)
-    } else {
-        let sort = match read_vehicle_type(entity, rvas) {
-            Some(1 | 5 | 6) => SeenSort::Aircraft,
-            Some(9..=11) => SeenSort::Boat,
-            _ => SeenSort::Car,
-        };
-        (sort, read_veh_driver_ped_safe(base, rvas, entity).is_some())
+    let sort = match read_vehicle_type(veh, rvas) {
+        Some(1 | 5 | 6) => SeenSort::Aircraft,
+        Some(9..=11) => SeenSort::Boat,
+        _ => SeenSort::Car,
     };
-    seen_from(sort, moves).1 + 20.0
+    seen_from(sort, read_veh_driver_ped_safe(base, rvas, veh).is_some()).1 + 20.0
+}
+
+/// When the streets around the guest became the host's; 0: they are the guest's own.
+static SHARED_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// For so long after that one of the guest's own that is this near in front of them stays, so that it does not go before
+/// their eyes: most have left the picture by then.
+const STAYS_IN_VIEW_MS: u64 = 3_000;
+const IN_FRONT_M: f32 = 70.0;
+
+/// Where the camera is and which way it looks, while what it shows is spared.
+fn spared_view(base: u64, rvas: &RvaTable) -> Option<([f32; 3], [f32; 3])> {
+    let now_ms = hook_monotonic_ms().max(1);
+    let since = match SHARED_SINCE_MS.load(Ordering::Relaxed) {
+        0 => {
+            SHARED_SINCE_MS.store(now_ms, Ordering::Relaxed);
+            now_ms
+        }
+        since => since,
+    };
+    if now_ms.saturating_sub(since) >= STAYS_IN_VIEW_MS || !crate::coop::leonida_named_by_the_host() {
+        return None;
+    }
+    trainer::read_camera_mat34(base, rvas).map(|(_, ahead, _, eye)| (eye, ahead))
+}
+
+fn is_in_front(view: Option<([f32; 3], [f32; 3])>, at: [f32; 3]) -> bool {
+    view.is_some_and(|(eye, ahead)| {
+        let way: [f32; 3] = std::array::from_fn(|i| at[i] - eye[i]);
+        let away = dist3m(way, [0.0; 3]);
+        away < IN_FRONT_M && (0..3).map(|i| way[i] * ahead[i]).sum::<f32>() > 0.6 * away
+    })
 }
 
 #[cfg(test)]
@@ -752,6 +844,24 @@ mod leonida_far_tests {
     }
 
     #[test]
+    fn a_car_the_title_drives_without_its_physics_goes_all_the_same() {
+        let (was, at) = ([0.0, 0.0, 0.0], [4.0, 0.0, 0.0]);
+        assert_eq!(goes_by_its_way([0.0; 3], was, at, 0.4), [10.0, 0.0, 0.0]);
+        assert_eq!(goes_by_its_way([9.0, 0.0, 0.0], was, at, 0.4), [9.0, 0.0, 0.0], "its own speed where it has one");
+        assert_eq!(goes_by_its_way([0.0; 3], was, [0.1, 0.0, 0.0], 0.4), [0.0; 3], "it settles");
+        assert_eq!(goes_by_its_way([0.0; 3], was, [80.0, 0.0, 0.0], 0.4), [0.0; 3], "it was put elsewhere");
+    }
+
+    #[test]
+    fn only_what_is_near_and_before_the_camera_is_spared() {
+        let view = Some((HOST, [0.0, 1.0, 0.0]));
+        let at = |x: f32, y: f32| [HOST[0] + x, HOST[1] + y, HOST[2]];
+        assert!(is_in_front(view, at(5.0, 40.0)));
+        assert!(![at(0.0, -20.0), at(40.0, 5.0), at(0.0, 90.0)].into_iter().any(|p| is_in_front(view, p)));
+        assert!(!is_in_front(None, at(0.0, 10.0)));
+    }
+
+    #[test]
     fn a_smaller_room_or_too_much_work_leaves_fewer_and_the_aircraft() {
         assert_eq!(MOST.within(1.0, 94), Most { cars: 40, people: 30, aircraft: 24 });
         assert_eq!(MOST.within(0.5, 1_000), Most { cars: 40, people: 30, aircraft: 24 });
@@ -770,6 +880,21 @@ mod leonida_far_tests {
             views.weigh(4_000.0, s * 1_000);
         }
         assert!(views.load < 0.2, "it takes too long: {}", views.load);
+    }
+
+    #[test]
+    fn a_guest_whose_game_labours_says_it_has_less_room() {
+        let mut brought = Brought { took_us: 0.0, part: 1.0 };
+        for _ in 0..40 {
+            (0..60).for_each(|_| brought.note(4_000.0));
+            brought.part_that_fits();
+        }
+        assert_eq!(brought.part, 0.1);
+        for _ in 0..60 {
+            (0..60).for_each(|_| brought.note(300.0));
+            brought.part_that_fits();
+        }
+        assert_eq!(brought.part, 1.0);
     }
 
     /// The busy street that was counted in the real game, and what a guest in the middle of it is told in a minute.
