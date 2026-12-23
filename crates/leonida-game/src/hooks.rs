@@ -1525,6 +1525,19 @@ pub struct WaterOrder {
     pub turn: Function,
 }
 
+/// The title's software occlusion (`apps/leonida` `occlusion_stats.rs`): the three functions that
+/// rasterise large objects' stand-ins, on its job workers, to find what they hide.
+#[derive(Debug, Clone, Copy)]
+pub struct Occlusion {
+    /// Puts a mesh's triangles in the twelve tiles of a picture: `(picture, vertices, indices,
+    /// index count, vertex count, whether to clip)`, no result.
+    pub bin_mesh: Function,
+    /// Fill a tile with the small and with the large triangles put in it: `(their numbers, how
+    /// many, the triangles, the tile's depth, the tile's place)`, no result.
+    pub small: Function,
+    pub large: Function,
+}
+
 /// The title's weather (`apps/leonida` `weather.rs`): its update and what it keeps.
 #[derive(Debug, Clone, Copy)]
 pub struct Weather {
@@ -1713,6 +1726,7 @@ pub struct Hooks {
     pub child_guard: Option<ChildGuard>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
+    pub occlusion: Option<Occlusion>,
     pub weather: Option<Weather>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
@@ -2231,6 +2245,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
         // push rsi, rdi; sub rsp, 28h.
         turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
+    }),
+    occlusion: Some(Occlusion {
+        // The registers saved and the frame's size, up to the call that probes the stack.
+        bin_mesh: Function { rva: 0x4DE_9760, entry: Code::new(17, 0x2ad7_c028_80fa_121a), rip_relative: &[] },
+        // Up to the first register stored in the frame.
+        small: Function { rva: 0x528_36E0, entry: Code::new(17, 0xb864_8fe0_e90b_2264), rip_relative: &[] },
+        // The registers saved and the frame's allocation.
+        large: Function { rva: 0x528_3BF0, entry: Code::new(19, 0xf97b_bb3d_d92c_82e6), rip_relative: &[] },
     }),
     weather: Some(Weather {
         // push rsi; sub rsp, 50h.
@@ -3056,7 +3078,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 225);
+        assert_eq!(all.len(), 228);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
