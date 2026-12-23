@@ -228,6 +228,13 @@ A friend whose version is older than this one hurts you with theirs once too, an
 grenade is seen leaving the hands of the character that stands for a friend, and is taken out of the air 0.4 s later, before
 it can hit something their player may have missed: only the explosion they tell of bursts.
 
+**What flies and what lies there** - a bottle, a grenade, a charge on a wall, a rocket - is shown to the others where it is
+at who threw it: their game says where each is and how fast it goes, fifteen times a second while one flies, and in the
+others' games an object of the same model goes that way. It hits nothing and never bursts by itself: what it does at its end
+is told as an explosion, and it goes at that moment. A charge stays until it is set off, also for who joins later. 12 a
+player and 24 in all at most, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
+character of a friend throws by itself is seen, for 0.4 s).
+
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
 they go out, and the others' games light one at each place and put it out with theirs. Who joins later, or comes nearer than
 90 m, sees those that still burn. Where the players leave each other alone, a friend's flames do nothing to you nor to the

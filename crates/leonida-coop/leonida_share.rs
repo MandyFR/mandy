@@ -353,6 +353,9 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     if settled {
         step_objects(&title, session, free);
     }
+    if session && settled {
+        step_thrown(&title, me);
+    }
     let own = (session && tick % LOOK_EVERY == 0)
         .then(|| {
             [
