@@ -236,11 +236,16 @@ pub struct Making {
     pub mode: Option<&'static str>,
     /// Neural rendering where it was asked for: whether it runs.
     pub neural: Option<bool>,
+    /// DLSS Ray Reconstruction where it was asked for: whether the last frame had it.
+    pub reconstruction: Option<bool>,
     pub fg: Fg,
 }
 
 /// The name players know neural rendering by.
 const NEURAL: &str = "DLSS 5";
+/// DLSS Ray Reconstruction by the name NVIDIA gives it, and in short.
+const RECONSTRUCTION: &str = "Ray Reconstruction";
+const RR: &str = "RR";
 /// Frame generation in short, as it is written on the boxes of graphics cards.
 const FG: &str = "FG";
 
@@ -267,6 +272,9 @@ impl Making {
         }
         if self.neural == Some(false) {
             out.push((say_with(say, "f3.off", NEURAL), true));
+        }
+        if self.reconstruction == Some(false) {
+            out.push((say_with(say, "f3.off", RR), true));
         }
         out
     }
@@ -693,6 +701,9 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
     if making.neural == Some(false) {
         out.push(wrong(NEURAL, say("menu.choice.off").to_owned()));
     }
+    if making.reconstruction == Some(false) {
+        out.push(wrong(RECONSTRUCTION, say("menu.choice.off").to_owned()));
+    }
     let (generating, ink) = match (making.fg.running.short(), making.fg.off) {
         (Some(name), _) => (name, ink::TEXT),
         (None, Some(why)) => (say(why.key()).to_owned(), ink::WARN),
@@ -863,7 +874,7 @@ mod tests {
         key
     }
     fn making(up: Up, running: FgRun, off: Option<FgOff>) -> Making {
-        Making { up, mode: None, neural: None, fg: Fg { running, off } }
+        Making { up, mode: None, neural: None, reconstruction: None, fg: Fg { running, off } }
     }
     fn four() -> Up {
         Up::Dlss(dlss([310, 9, 16, 0]), false)
@@ -1013,6 +1024,20 @@ mod tests {
         let data = PanelData { making: making(four(), FgRun::Off, None), ..full() };
         assert_eq!(row(&data, "setting.frame_generation.label"), Some(("menu.choice.off".into(), ink::TEXT)));
         assert_eq!(row(&data, "DLSS 5"), None);
+    }
+
+    #[test]
+    fn ray_reconstruction_asked_for_and_not_used_is_said_as_wrong() {
+        let of = |reconstruction| Making { reconstruction, ..making(four(), FgRun::Off, None) };
+        let tags = of(Some(false)).tags(keys);
+        assert_eq!(tags.iter().map(|t| t.1).collect::<Vec<_>>(), [false, true]);
+        let data = PanelData { making: of(Some(false)), ..full() };
+        assert_eq!(row(&data, RECONSTRUCTION), Some(("menu.choice.off".into(), ink::WARN)));
+        // Used, or not asked for: no word of it.
+        for reconstruction in [Some(true), None] {
+            assert_eq!(of(reconstruction).tags(keys).len(), 1);
+            assert_eq!(row(&PanelData { making: of(reconstruction), ..full() }, RECONSTRUCTION), None);
+        }
     }
 
     #[test]

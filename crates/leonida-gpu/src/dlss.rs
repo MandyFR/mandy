@@ -1408,6 +1408,15 @@ impl Drop for Feature {
     }
 }
 
+/// A feature just made on `list`, which holds a share of it from here: its creation is commands of
+/// the list's, that run whether or not the frame evaluates it (the guides' decode may fail in
+/// between).
+fn made_on<T: Send + Sync + 'static>(list: &crate::host::HostList, made: Option<T>) -> Option<Arc<T>> {
+    let made = Arc::new(made?);
+    list.hold(Box::new(made.clone()));
+    Some(made)
+}
+
 /// The features that may be alive when another is made: the one it replaces,
 /// which the lists still to run hold.
 const FEATURES_ALIVE: u64 = 1;
@@ -1619,6 +1628,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         fsr,
     };
     crate::indirect::renders([ctx.max_render, ctx.max_upscale]);
+    crate::rr::gbuffer::try_again();
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -2334,12 +2344,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
             let fov: f32 = read(desc, 0x1A4);
             let found = crate::rr::inputs(render, planes, fov, ctx.flags & FFX_DEPTH_INVERTED != 0).and_then(|(guides, camera)| {
+                let readable = guides.made_readable(list)?;
                 let targets = guides.targets.map(|t| input_resource(list, t));
                 // SAFETY: live host textures.
                 let sizes = targets.map(|t| t.map(|t| unsafe { t.GetDesc() }).map(|d| [d.Width, u64::from(d.Height)]));
                 match targets {
                     [Some(a), Some(n), Some(s)] if crate::rr::gbuffer::guides_cover(sizes, render) => {
-                        Ok(([a, n, s], guides.albedo_srgb, camera))
+                        Ok(([a, n, s], guides.albedo_srgb, camera, readable))
                     }
                     _ => Err("a guide is missing or smaller than the scene"),
                 }
@@ -2403,7 +2414,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if !rr {
                 *refused = made.is_none().then_some(asked);
             }
-            let feature = made.map(Arc::new);
+            let feature = made_on(list, made);
             slot.clone_from(&feature);
             (feature, given_up)
         };
@@ -2413,7 +2424,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature
         });
         // The guides decoded for the frame, where the feature is there.
-        let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, camera))| {
+        let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, camera, [there, back]))| {
             // The reflections' hit distance of this frame, with `LEONIDA_RR_HIT_DISTANCE` and where
             // the title's reflection resolve left one (`crate::rr::hit`): a frame without goes
             // on without, as ray reconstruction does.
@@ -2426,7 +2437,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 [read(desc, 0x19C), read(desc, 0x1A0)],
                 ctx.flags & FFX_DEPTH_INVERTED != 0,
             );
-            match crate::rr::record(list, targets, albedo_srgb, render, &camera, hit) {
+            crate::barriers::record_textures(&list.list, &there);
+            let decoded = crate::rr::record(list, targets, albedo_srgb, render, &camera, hit);
+            crate::barriers::record_textures(&list.list, &back);
+            match decoded {
                 Ok(outputs) => {
                     // With `LEONIDA_RR_WATER`, the water of this frame over what the G-buffer has.
                     crate::rr::water::overlay(list, &outputs, depth_view, ctx.flags & FFX_DEPTH_INVERTED != 0, &camera);
@@ -2959,6 +2973,19 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn a_feature_lives_as_long_as_the_list_it_was_made_on_used_or_not() {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        assert!(super::made_on::<u32>(&list, None).is_none());
+        let made = super::made_on(&list, Some(7u32)).unwrap();
+        let alive = std::sync::Arc::downgrade(&made);
+        // The decode failed: the frame and the context let go of it, the list has not run.
+        drop(made);
+        assert_eq!(alive.strong_count(), 1);
+        drop(list);
+        assert_eq!(alive.strong_count(), 0);
+    }
 
     #[test]
     fn a_third_feature_waits_for_the_first_to_go_and_never_for_ever() {

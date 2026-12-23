@@ -32,10 +32,11 @@ fn main() {
         up: Up::Dlss(dlss(), false),
         mode: Some("menu.choice.quality"),
         neural: None,
+        reconstruction: None,
         fg: Fg { running, off },
     };
     let two = || making(FgRun::Dlss(2, dlss()), None);
-    let own = Making { up: Up::Own, mode: None, neural: None, fg: Fg { running: FgRun::Off, off: None } };
+    let own = Making { up: Up::Own, mode: None, neural: None, reconstruction: None, fg: Fg { running: FgRun::Off, off: None } };
     // Frame times around 29 ms, with the small unevenness of a game and one hitch.
     let times = |ms: f32, hitch: f32| -> Vec<f32> {
         (0..700)

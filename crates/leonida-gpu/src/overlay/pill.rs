@@ -228,6 +228,7 @@ pub(super) fn making(generating: &Generating) -> Making {
     Making {
         mode: dlss_feature().map(|f| mode_key(f.quality)),
         neural: neural(crate::dlssnr::now(matches!(up, Up::Dlss(..)))),
+        reconstruction: matches!(up, Up::Dlss(..)).then(crate::rr::runs).flatten(),
         fg: frame_generation(generating),
         up,
     }
