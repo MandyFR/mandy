@@ -220,6 +220,10 @@ fn check_mycp(p: &MycpPacket) {
             assert_line("weapon", &k.weapon, MAX_KILL_WEAPON_BYTES);
         }
         MycpPacket::Looks(p) => assert!(p.peer_id != 0 && p.lamps < 4),
+        MycpPacket::Doors(p) => {
+            assert!(p.peer_id != 0 && (1..=leonida_mp::doors::MOST).contains(&p.doors.len()));
+            assert!(p.doors.iter().all(|d| d.key != 0 && (-1.0..=1.0).contains(&d.open)));
+        }
         MycpPacket::Sure(p) => {
             assert!(p.peer_id != 0 && p.to != 0 && p.peer_id != p.to);
             assert!(p.inside.len() <= leonida_mp::sure::MAX_INSIDE && (p.number == 0) == p.inside.is_empty());
@@ -346,6 +350,11 @@ fn headers() -> Vec<Vec<u8>> {
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);
     }
+    for doors in [1, 4, leonida_mp::doors::MOST as u8] {
+        let mut h = COOP_MAGIC.to_vec();
+        h.extend([COOP_PROTO_VER, leonida_mp::doors::PKT_DOORS, b'M', 1, 9, 0, 0, 0, 7, 0, 1, doors]);
+        v.push(h);
+    }
     for kind in 1..=RLY_MASTER_SERVERS {
         let mut h = RELAY_MAGIC.to_vec();
         h.extend([RELAY_PROTO_VER, kind]);
@@ -381,6 +390,11 @@ fn hostile(rng: &mut Rng, header: &[u8]) -> Vec<u8> {
     buf.truncate((header.len() + len).min(MAX_UDP_PAYLOAD + 8));
     if header.get(5) == Some(&leonida_mp::time::PKT_TIME) && header.get(6) == Some(&b'M') && rng.below(4) != 0 {
         buf.resize(28, 1);
+    }
+    if header.get(5) == Some(&leonida_mp::doors::PKT_DOORS) && header[..4] == COOP_MAGIC && rng.below(4) != 0 {
+        // To the byte here too.
+        buf.resize(16 + 9 * usize::from(header[15]), 1);
+        return buf;
     }
     if header.get(5) == Some(&PKT_SHARE) && header[..4] == COOP_MAGIC && rng.below(4) != 0 {
         // Its length has to be right to the byte.

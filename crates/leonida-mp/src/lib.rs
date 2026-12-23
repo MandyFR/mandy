@@ -14,6 +14,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod course;
+pub mod doors;
 pub mod looks;
 pub mod math_core;
 pub mod mycp;

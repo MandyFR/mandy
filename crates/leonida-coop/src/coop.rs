@@ -20455,6 +20455,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
             MycpPacket::Sure(_) => {}
             MycpPacket::Looks(heard) => hear_looks(&rt, heard, is_direct_host_relay), // Leonida.
+            MycpPacket::Doors(heard) => hear_doors(&rt, &heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -21749,6 +21750,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     ask_the_time(&mut rt, now_ms); // Leonida.
     say_again(&rt, now_ms);
     say_looks(&rt, now_ms);
+    say_doors(&rt, now_ms);
 
     // 3a. 5 s Relay Heartbeat keeps room & NAT mapping alive + 2 s `RLY_PING` measures live solo/CGNAT RTT & jitter
     //     + seamless `< 2.5 s` direct-UDP failover back to zero-copy `RLY_RELAY_FORWARD` & periodic 3-path re-punch!
@@ -22338,6 +22340,7 @@ include!("../leonida_course.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
+include!("../leonida_doors.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");
@@ -22347,6 +22350,7 @@ include!("../leonida_reach_tests.rs");
 #[cfg(test)]
 mod leonida_duo_tests {
     include!("../leonida_duo_tests.rs");
+    include!("../leonida_doors_tests.rs");
 }
 
 #[cfg(test)]

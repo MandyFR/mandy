@@ -40,6 +40,7 @@ fn packet_speaker(packet: &MycpPacket) -> u32 {
         MycpPacket::Time(p) => p.peer_id,
         MycpPacket::Sure(p) => p.peer_id,
         MycpPacket::Looks(p) => p.peer_id,
+        MycpPacket::Doors(p) => p.peer_id,
         MycpPacket::KillNotice(p) => p.victim_peer_id,
     }
 }
@@ -314,6 +315,8 @@ enum RxClass {
     Shot,
     /// What a player makes appear: four lists, ten times a second at most, and what is asked.
     Share,
+    /// The doors they move: eight times a second, and how all are to who comes later.
+    Doors,
     /// Everything else.
     Any,
 }
@@ -323,6 +326,7 @@ impl RxClass {
         match packet {
             MycpPacket::Chat(_) | MycpPacket::KillNotice(_) => Self::Talk,
             MycpPacket::Share(_) => Self::Share,
+            MycpPacket::Doors(_) => Self::Doors,
             MycpPacket::Event(e) => match e.kind {
                 CoopEventKind::QuickChat { .. }
                 | CoopEventKind::TeleportInvite { .. }
@@ -346,6 +350,7 @@ impl RxClass {
             Self::Blast => 8,
             Self::Shot => 160,
             Self::Share => 50,
+            Self::Doors => 40,
             Self::Any => 600,
         }
     }

@@ -80,6 +80,10 @@ impl Hear {
     fn s(&mut self) -> String {
         String::from_utf8(self.b()).unwrap()
     }
+
+    fn is_over(&self) -> bool {
+        self.1 >= self.0.len()
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ one of the engines
@@ -164,7 +168,7 @@ fn duo_engine() {
     DOORS.store(true, Ordering::Relaxed);
     let mut bodies: Vec<Body> = Vec::new();
     let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot)> = Vec::new();
-    let (mut tick, mut last_ms) = (0u64, 0u64);
+    let (mut tick, mut last_ms, mut looked_ms) = (0u64, 0u64, 0u64);
     while let Ok(mut m) = Hear::from(&mut to) {
         let mut say = Say(Vec::new());
         let ms = m.n();
@@ -236,8 +240,22 @@ fn duo_engine() {
                 flags: WORLD_ENT_FLAG_HAS_DRIVER,
             })
             .collect();
+        let doors: Vec<Here> = (0..m.n())
+            .map(|_| Here {
+                key: m.n(),
+                pos: m.v(),
+                open: m.f(),
+            })
+            .collect();
         let began = std::time::Instant::now();
+        // As often as the title's are read (`leonida_doors_title.rs`).
+        if ms - looked_ms >= 66 {
+            looked_ms = ms;
+            leonida_doors_seen(&doors, me.pos);
+        }
         let did = tick_network_and_peers(&me);
+        let mut moves = Vec::new();
+        leonida_doors_moves(me.pos, 2.0, |door| moves.push(door));
         let took = began.elapsed().as_nanos() as u64;
         if !cars.is_empty() {
             submit_host_world_sync_prioritized(me.pos, &cars, &[]);
@@ -324,6 +342,10 @@ fn duo_engine() {
         }
         let rtt = COOP_RUNTIME.lock().unwrap().last_rtt_ms;
         say.n(rtt.map_or(u64::MAX, u64::from));
+        say.n(moves.len() as u64);
+        for door in &moves {
+            say.n(door.key).f(&[door.open, door.to]).n(u64::from(door.last));
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -349,6 +371,8 @@ struct Me {
     hits: Vec<(u32, f32)>,
     /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
     cars: Vec<Car>,
+    /// The doors around them that are free.
+    doors: Vec<Here>,
 }
 
 /// A packet: when it came, from where.
@@ -380,6 +404,8 @@ struct Seen {
     /// The host's cars: where they are drawn, and where they were drawn before (`WorldSyncJitterSlot`).
     cars: Vec<(u32, [f32; 3], [f32; 3])>,
     rtt_ms: Option<u64>,
+    /// What the title is to do with the doors.
+    doors: Vec<Move>,
 }
 
 struct Engine {
@@ -394,10 +420,17 @@ struct Engine {
     next: f64,
 }
 
+/// This version of the engine: the program the tests are in.
+fn this_program() -> Command {
+    Command::new(std::env::current_exe().unwrap())
+}
+
 impl Engine {
-    fn start(ahead_ms: u64, skew_ppm: i64) -> Self {
+    /// The engine of number `i` of a session, on a PC whose clock is another than the others'.
+    fn start(i: usize, mut program: Command) -> Self {
+        let (ahead_ms, skew_ppm) = (5_000 + 77_123 * i as u64, [0, 60, -45, 30][i % 4]);
         let orders = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let process = Command::new(std::env::current_exe().unwrap())
+        let process = program
             .args(["duo_engine", "--ignored", "--test-threads=1"])
             .env(ORDERS, orders.local_addr().unwrap().to_string())
             .stdout(Stdio::null())
@@ -482,6 +515,10 @@ impl Engine {
         for (id, pos, vel, yaw) in &me.cars {
             say.n(u64::from(*id)).f(pos).f(vel).f(&[*yaw]);
         }
+        say.n(me.doors.len() as u64);
+        for door in &me.doors {
+            say.n(door.key).f(&door.pos).f(&[door.open]);
+        }
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -514,6 +551,16 @@ impl Engine {
             .collect();
         seen.cars = (0..m.n()).map(|_| (m.n() as u32, m.v(), m.v())).collect();
         seen.rtt_ms = Some(m.n()).filter(|ms| *ms != u64::MAX);
+        // (An engine of an older version says nothing of doors.)
+        let doors = if m.is_over() { 0 } else { m.n() };
+        seen.doors = (0..doors)
+            .map(|_| Move {
+                key: m.n(),
+                open: m.f(),
+                to: m.f(),
+                last: m.n() != 0,
+            })
+            .collect();
         (seen, sent)
     }
 }
@@ -556,6 +603,7 @@ type OnTheWay = (u64, usize, SocketAddr, Vec<u8>);
 /// The host and its guests, and what is on the way between them.
 struct Session {
     engines: Vec<Engine>,
+    invite: String,
     net: Net,
     /// Nothing goes either way between this one and the others.
     cut: Option<usize>,
@@ -566,40 +614,58 @@ struct Session {
 
 impl Session {
     fn new(guests: usize, seed: u64) -> Self {
-        let mut engines: Vec<_> = (0..=guests)
-            .map(|i| Engine::start(5_000 + 77_123 * i as u64, [0, 60, -45, 30][i % 4]))
-            .collect();
-        let whole = engines[0].open(0, None);
-        engines[0].at = whole.split_once('#').unwrap().0.parse().unwrap();
-        for (i, e) in engines.iter_mut().enumerate().skip(1) {
-            e.at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1 + i as u8), 40_000 + i as u16));
-            e.open(0, Some(&whole));
-        }
+        Self::of(guests, seed, |_| this_program())
+    }
+
+    /// The same, `program` being the engine of each.
+    fn of(guests: usize, seed: u64, program: impl Fn(usize) -> Command) -> Self {
+        let mut host = Engine::start(0, program(0));
+        let invite = host.open(0, None);
+        host.at = invite.split_once('#').unwrap().0.parse().unwrap();
         let mut s = Self {
-            engines,
+            engines: vec![host],
+            invite,
             net: PERFECT,
             cut: None,
             dice: Dice(seed),
             t: 0,
             on_the_way: Vec::new(),
         };
+        (1..=guests).for_each(|i| s.joins(program(i)));
+        s.meet(|i, _| Some(standing(i)), |_, _, _| {});
+        s
+    }
+
+    /// Another player opens the host's invitation; [`Self::meet`] waits for them.
+    fn joins(&mut self, program: Command) {
+        let i = self.engines.len();
+        let mut e = Engine::start(i, program);
+        e.at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1 + i as u8), 40_000 + i as u16));
+        e.open(self.t, Some(&self.invite));
+        self.engines.push(e);
+    }
+
+    /// Until each sees all the others: `plays` and `looks` as for [`Self::run`].
+    fn meet(
+        &mut self,
+        mut plays: impl FnMut(usize, u64) -> Option<Me>,
+        mut looks: impl FnMut(usize, u64, &Seen),
+    ) {
         // (The invitation is worked on for a fifth of a second of the PC's own time.)
         let began = std::time::Instant::now();
-        let all = s.engines.len();
+        let all = self.engines.len();
         let mut met = vec![0; all];
         while met.iter().any(|m| m + 1 < all) {
             assert!(
                 began.elapsed() < Duration::from_secs(60),
                 "the engines met: {met:?}"
             );
-            s.run(
-                200,
-                |i, _| Some(standing(i)),
-                |i, _, seen| met[i] = seen.peers.len(),
-            );
+            self.run(200, &mut plays, |i, t, seen| {
+                met[i] = seen.peers.len();
+                looks(i, t, seen);
+            });
             std::thread::sleep(Duration::from_millis(10));
         }
-        s
     }
 
     fn frames(&mut self, fps: &[f64]) {
