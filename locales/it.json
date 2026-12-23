@@ -700,6 +700,8 @@
         "setting.frame_rate.label": "Limite di frame rate",
         "setting.frame_warp.about": "Sposta l’ultima immagine con il mouse o la levetta, così girarsi sembra più rapido. Sperimentale: i bordi possono apparire allungati. NVIDIA RTX con DLSS.",
         "setting.frame_warp.label": "Frame Warp (Reflex 2)",
+        "setting.frame_warp_reach.about": "Fino a dove può ruotare un’immagine. Di più sembra più reattivo, ma oltre 1,9 i bordi si deformano di più.",
+        "setting.frame_warp_reach.label": "Frame Warp: portata",
         "setting.fur_display_quality.about": "Qualità del pelo.",
         "setting.fur_display_quality.label": "Qualità del pelo",
         "setting.gamma.about": "Cambia la luminosità dei toni scuri e medi.",

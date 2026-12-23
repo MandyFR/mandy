@@ -493,6 +493,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
         Target::HdrPaperWhite => leonida_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::FrameWarpReach => leonida_gpu::framewarp::parse_reach(&text).map(f64::from),
         Target::Hdr | Target::NeuralAutoMask | Target::NvapiCvv | Target::Trainer | Target::NoVignette | Target::NoLetterbox | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -592,6 +593,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralLocalTone => leonida_gpu::dlssnr::ask_local_tone(value.map(|v| v as f32)),
         Target::NeuralAutoMask => leonida_gpu::dlssnr::ask_auto_mask(value == Some(1.0)),
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
+        Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
@@ -702,6 +704,7 @@ fn ours_status(target: Target) -> String {
         Target::Hdr => leonida_gpu::hdr::status(),
         Target::PicturePreset
         | Target::HdrPaperWhite
+        | Target::FrameWarpReach
         | Target::Language
         | Target::FirstPerson
         | Target::FirstPersonFov
@@ -1413,6 +1416,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -1479,6 +1483,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale

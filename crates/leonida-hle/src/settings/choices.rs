@@ -92,7 +92,7 @@ pub(super) fn name_of(opt: &Opt, i: usize) -> String {
     match opt.def.target {
         Target::OutputSize { .. } => c.text.replacen('x', " \u{d7} ", 1),
         Target::Color(leonida_game::settings::Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
-        Target::FirstPersonFov => format!("{}\u{b0}", c.text),
+        Target::FirstPersonFov | Target::FrameWarpReach => format!("{}\u{b0}", c.text),
         _ if matches!(opt.def.key, "hdr_peak_brightness" | "hdr_paper_white") => format!("{} nits", c.text),
         // (Following another one is no amount.)
         _ if in_percents(opt) && c.text != "auto" => percent(c.value),

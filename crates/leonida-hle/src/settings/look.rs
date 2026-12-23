@@ -253,7 +253,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
             (
                 "look.section.generation",
-                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "sync_interval"],
+                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "frame_warp_reach", "sync_interval"],
             ),
             (
                 "look.section.engine",
@@ -1357,7 +1357,7 @@ mod tests {
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
         "motion_blur_scale", "hud_placement", "hud_scale", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
-        "neural_scale", "neural_local_tone", "neural_auto_mask",
+        "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
     ];
 
     /// The key a row had in the layout's notation.

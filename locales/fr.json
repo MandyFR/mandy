@@ -703,6 +703,8 @@
         "setting.frame_rate.label": "Limite d’images par seconde",
         "setting.frame_warp.about": "Décale la dernière image avec ta souris ou ton stick pour que tourner paraisse plus vif. Expérimental : les bords peuvent sembler étirés. Cartes NVIDIA RTX avec DLSS.",
         "setting.frame_warp.label": "Frame Warp (Reflex 2)",
+        "setting.frame_warp_reach.about": "Jusqu’où il peut tourner une image. Plus loin paraît plus vif, mais au-delà de 1,9 les bords s’étirent plus.",
+        "setting.frame_warp_reach.label": "Frame Warp : portée",
         "setting.fur_display_quality.about": "Qualité de la fourrure.",
         "setting.fur_display_quality.label": "Qualité de la fourrure",
         "setting.gamma.about": "Change la clarté des tons sombres et moyens.",

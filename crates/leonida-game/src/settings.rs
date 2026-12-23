@@ -122,6 +122,9 @@ pub enum Target {
     NeuralAutoMask,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
+    /// The most Frame Warp turns a frame, in degrees
+    /// (`leonida_gpu::framewarp::ask_reach`).
+    FrameWarpReach,
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
     /// (`leonida_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
@@ -202,6 +205,7 @@ impl Target {
             Target::NeuralLocalTone => Some("auto"),
             Target::NeuralAutoMask => Some("off"),
             Target::FrameWarp => Some("off"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
@@ -256,6 +260,7 @@ impl Target {
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -923,6 +928,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("x1", 1.0), c("x2", 2.0), c("x3", 3.0)],
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_LEVEL"),
+    },
+    Setting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp: reach",
+        about: "The most Frame Warp turns a frame, in degrees (less in third person, at the wheel and at low frame rates). Above 1.9 the edges of the screen look more stretched.",
+        target: Target::FrameWarpReach,
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
+        when: When::Now,
+        env: Some("LEONIDA_FRAME_WARP_MAX_DEG"),
     },
     Setting {
         key: "neural_scale",
@@ -1747,6 +1762,18 @@ mod look_tests {
 #[cfg(test)]
 mod neural_tests {
     use super::*;
+
+    #[test]
+    fn frame_warp_s_reach_is_live_and_1_9_degrees_where_nothing_is_said() {
+        let reach = SETTINGS.iter().find(|s| s.key == "frame_warp_reach").unwrap();
+        assert_eq!((reach.page, reach.when), (Page::Picture, When::Now));
+        assert_eq!(reach.target.layer_default(), Some("1.9"));
+        assert_eq!(reach.env, Some("LEONIDA_FRAME_WARP_MAX_DEG"));
+        assert!(!reach.target.in_block() && !reach.at_launch());
+        let values: Vec<f64> = reach.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [1.0, 1.5, 1.9, 2.5, 3.0, 4.0]);
+        assert!(reach.choices.iter().all(|c| c.text.parse::<f64>() == Ok(c.value)));
+    }
 
     /// What a player who touches nothing has is what there was before these three rows: the network at the output's
     /// size, the local contrast with light and colour, no mask.

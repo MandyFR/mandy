@@ -703,6 +703,8 @@
         "setting.frame_rate.label": "帧率上限",
         "setting.frame_warp.about": "随鼠标或摇杆移动最后一帧，转动更灵敏。实验性：边缘可能被拉伸。需 NVIDIA RTX 和 DLSS。",
         "setting.frame_warp.label": "Frame Warp（Reflex 2）",
+        "setting.frame_warp_reach.about": "画面最多可转动的角度。越大越跟手，但超过 1.9 时边缘拉伸更明显。",
+        "setting.frame_warp_reach.label": "Frame Warp：幅度",
         "setting.fur_display_quality.about": "毛发显示品质。",
         "setting.fur_display_quality.label": "毛发显示品质",
         "setting.gamma.about": "改变暗部和中间调的明亮程度。",
