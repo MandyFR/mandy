@@ -43,6 +43,10 @@ time: the game starts, says so, and compiles what is missing while playing. A pi
 listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out until the driver or the
 translation changes.
 
+Which of the 95,000 pipelines the game draws with is learned in play (`early-pipelines.txt`) and has them ready at the
+next start. Until a PC has such a list, one made of other PCs' lists stands in (`apps/leonida/drawn-pipelines.txt`,
+`LEONIDA_DRAWN_FIRST`): the first world of a new player no longer makes each at its first draw.
+
 The launcher shows the progress under PLAY (`MANDY_LAUNCHER=1` makes `leonida.exe` write `@progress` lines for it)
 and in PC Setup's *Shaders* card, where *Compile now* runs the same step alone. The variables of the book and of the
 precompile (`LEONIDA_PIPELINE_BOOK`, `LEONIDA_PIPELINE_LEARN`, `LEONIDA_PIPELINE_RECIPES`,

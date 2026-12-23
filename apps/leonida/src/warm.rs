@@ -171,7 +171,7 @@ fn cleared<'a>(answered: impl IntoIterator<Item = &'a str>, made: &HashSet<&'a s
 /// world leaves 2,000 to 4,000; one that ended at the menu or crashed at the start leaves a few,
 /// and warming only those left every other pipeline to be made while playing (Darner v2026.11.29:
 /// "1 to make" of 60,672, its discussion #3156).
-const USED_LIST_MIN: usize = 1000;
+pub(crate) const USED_LIST_MIN: usize = 1000;
 
 /// `LEONIDA_WARM_AUTO_USED=1` (off by default): a precompile that was not asked for `--used` makes
 /// only the pipelines earlier runs drew with when the list of them holds at least

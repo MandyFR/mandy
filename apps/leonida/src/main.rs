@@ -9,6 +9,8 @@ mod census;
 mod child_guard;
 mod copyback;
 mod draw_records;
+#[cfg(windows)]
+mod drawn_first;
 mod fgtools;
 #[cfg(windows)]
 mod first_start;

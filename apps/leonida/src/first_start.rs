@@ -270,6 +270,8 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     };
     // Leonida (this base): one first start at a time on this folder; the note is read once it is ours.
     let _held = folder_lock(&pipelines, true);
+    // Before the precompile, its driver-blobs step and the game read which pipelines are drawn with.
+    crate::drawn_first::stand_in(&pipelines);
     // Leonida (this base): the list is made for this translation and driver: the note's id also follows the book's
     // fingerprint, and (not Mandy's, review A M2) the source that names the blobs besides the translation and the
     // replacement shaders.
