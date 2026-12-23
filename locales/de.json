@@ -245,6 +245,8 @@
         "look.start.prompts.label": "Tastensymbole",
         "look.start.sensitivity.about": "Wie schnell sich die Kamera mit der Maus dreht.",
         "look.start.sensitivity.label": "Mausempfindlichkeit",
+        "look.start.skip_intro.about": "Das Spiel startet ohne seinen Eröffnungsfilm, etwa 15 Sekunden früher. Solange Shader vorbereitet werden, läuft der Film trotzdem.",
+        "look.start.skip_intro.label": "Eröffnungsfilm überspringen",
         "look.start.steadier_sound.about": "Wenn der Ton im Spiel knistert: Er wird weiter im Voraus vorbereitet und hat Vorrang.",
         "look.start.steadier_sound.label": "Gleichmäßigerer Ton",
         "look.start.stream_budget.about": "Der Speicher für Texturen und Umgebung. Senken, wenn deine Karte knapp wird. Auto stellt ihn passend ein.",

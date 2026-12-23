@@ -243,6 +243,8 @@
         "look.start.prompts.label": "Iconos de botones",
         "look.start.sensitivity.about": "La velocidad con la que gira la cámara con el ratón.",
         "look.start.sensitivity.label": "Sensibilidad del ratón",
+        "look.start.skip_intro.about": "El juego arranca sin su vídeo inicial, unos 15 segundos antes. El vídeo sigue saliendo mientras se preparan shaders.",
+        "look.start.skip_intro.label": "Saltar el vídeo inicial",
         "look.start.steadier_sound.about": "Si el sonido crepita en el juego: se prepara con más antelación y tiene prioridad.",
         "look.start.steadier_sound.label": "Sonido más estable",
         "look.start.stream_budget.about": "La memoria que el juego puede llenar con texturas y decorado. Bájala si a tu tarjeta le falta. Auto la ajusta a tu tarjeta.",

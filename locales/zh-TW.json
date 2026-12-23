@@ -244,6 +244,8 @@
         "look.start.prompts.label": "按鈕圖示",
         "look.start.sensitivity.about": "鏡頭隨滑鼠轉動的速度。",
         "look.start.sensitivity.label": "滑鼠靈敏度",
+        "look.start.skip_intro.about": "遊戲啟動時不播放開場影片，大約快 15 秒。著色器仍在準備時，影片照常播放。",
+        "look.start.skip_intro.label": "跳過開場影片",
         "look.start.steadier_sound.about": "如果遊戲裡的聲音有爆裂聲：會更早準備好聲音，並讓它優先處理。",
         "look.start.steadier_sound.label": "更平穩的聲音",
         "look.start.stream_budget.about": "遊戲可用於紋理和場景的記憶體。顯示記憶體不足時請調低。自動：依顯示卡設定。",

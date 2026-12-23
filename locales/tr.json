@@ -242,6 +242,8 @@
         "look.start.prompts.label": "Düğme simgeleri",
         "look.start.sensitivity.about": "Kameranın fareyle ne kadar hızlı döndüğü.",
         "look.start.sensitivity.label": "Fare hassasiyeti",
+        "look.start.skip_intro.about": "Oyun açılış filmi olmadan, yaklaşık 15 saniye daha erken başlar. Shader’lar hazırlanırken film yine de oynar.",
+        "look.start.skip_intro.label": "Açılış filmini atla",
         "look.start.steadier_sound.about": "Oyunda ses çıtırdıyorsa: daha önceden hazırlanır ve diğer işlerden önce gelir.",
         "look.start.steadier_sound.label": "Daha düzgün ses",
         "look.start.stream_budget.about": "Oyunun doku ve çevreyle doldurabileceği bellek. Kartına yetmiyorsa düşür. Otomatik, kartına göre ayarlar.",

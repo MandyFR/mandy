@@ -242,6 +242,8 @@
         "look.start.prompts.label": "Icone dei pulsanti",
         "look.start.sensitivity.about": "La velocità con cui la telecamera gira con il mouse.",
         "look.start.sensitivity.label": "Sensibilità del mouse",
+        "look.start.skip_intro.about": "Il gioco parte senza il filmato iniziale, circa 15 secondi prima. Il filmato si vede comunque finché si preparano gli shader.",
+        "look.start.skip_intro.label": "Salta il filmato iniziale",
         "look.start.steadier_sound.about": "Se l’audio gracchia nel gioco: viene preparato con più anticipo e ha la precedenza.",
         "look.start.steadier_sound.label": "Audio più regolare",
         "look.start.stream_budget.about": "La memoria che il gioco può riempire di texture e scenari. Riducila se alla scheda manca. Auto la regola per la tua scheda.",

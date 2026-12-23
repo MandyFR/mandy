@@ -241,6 +241,8 @@
         "look.start.prompts.label": "Ícones de botões",
         "look.start.sensitivity.about": "A velocidade com que a câmera gira com o mouse.",
         "look.start.sensitivity.label": "Sensibilidade do mouse",
+        "look.start.skip_intro.about": "O jogo começa sem o filme de abertura, cerca de 15 segundos antes. O filme ainda passa enquanto shaders são preparados.",
+        "look.start.skip_intro.label": "Pular o filme de abertura",
         "look.start.steadier_sound.about": "Se o som estala no jogo: ele é preparado com mais antecedência e tem prioridade.",
         "look.start.steadier_sound.label": "Som mais estável",
         "look.start.stream_budget.about": "A memória que o jogo pode encher com texturas e cenário. Reduza se faltar na sua placa. Auto ajusta para a sua placa.",

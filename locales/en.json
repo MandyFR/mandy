@@ -242,6 +242,8 @@
         "look.start.prompts.label": "Button icons",
         "look.start.sensitivity.about": "How fast the camera turns with the mouse.",
         "look.start.sensitivity.label": "Mouse sensitivity",
+        "look.start.skip_intro.about": "The game starts without its opening film, about 15 seconds sooner. The film still plays while shaders are being prepared.",
+        "look.start.skip_intro.label": "Skip the opening film",
         "look.start.steadier_sound.about": "For sound that crackles in the game: it is prepared further ahead and goes before other work.",
         "look.start.steadier_sound.label": "Steadier sound",
         "look.start.stream_budget.about": "The memory the game may fill with textures and scenery. Lower it if your card runs short. Auto sets it for your card.",

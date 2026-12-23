@@ -7,7 +7,12 @@
 //! dark). `LEONIDA_SKIP_INTRO=1` skips only the intro, straight to the menu:
 //! the title opens its movies from memory, so no name reaches the DLL, and
 //! the intro is the first movie, skipped only when its size and length are
-//! the intro's ([`INTRO`]); no later movie is skipped.
+//! the intro's ([`INTRO`]); no later movie is skipped. The player's own choice
+//! of it is the menu's "Skip the opening film" (`skip_intro`).
+//!
+//! The intro hides one thing: with new shaders the pipelines are still being
+//! made behind it, and the world would come before they are there. While they
+//! are, it plays; once they are made, its rest is skipped ([`Plays::UntilMade`]).
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -95,6 +100,7 @@ const NAMES: [&str; 9] = [
     "BinkGoto",
 ];
 const CLOSE: usize = 0;
+const NEXT_FRAME: usize = 7;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
@@ -114,8 +120,39 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Open movies seen so far, and whether each is skipped.
-static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Open movies seen so far, and how each plays.
+static MOVIES: Mutex<Option<HashMap<usize, Plays>>> = Mutex::new(None);
+
+/// How a movie plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plays {
+    Whole,
+    /// Its rest is skipped once the pipelines are made ([`still_making`]).
+    UntilMade,
+    Skipped,
+}
+
+/// How the movie `wanted` skipped begins, as [`Mode::Intro`] or not, with pipelines still being made or not.
+fn plays(wanted: bool, intro: bool, making: bool) -> Plays {
+    match (wanted, intro && making) {
+        (false, _) => Plays::Whole,
+        (true, true) => Plays::UntilMade,
+        (true, false) => Plays::Skipped,
+    }
+}
+
+/// Whether pipelines wait to be made.
+#[cfg(not(test))]
+fn still_making() -> bool {
+    leonida_gpu::pipeline::still_making()
+}
+
+#[cfg(test)]
+static MAKING: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+fn still_making() -> bool {
+    MAKING.load(Ordering::Relaxed)
+}
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -164,7 +201,7 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, Plays>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -176,7 +213,7 @@ fn skipped(movie: *mut Movie) -> bool {
     }
     let mut movies = movies();
     let movies = movies.get_or_insert_with(HashMap::new);
-    let skip = *movies.entry(movie as usize).or_insert_with(|| {
+    let now = *movies.entry(movie as usize).or_insert_with(|| {
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
@@ -188,17 +225,18 @@ fn skipped(movie: *mut Movie) -> bool {
         } else {
             !looping || mode == Mode::All as u8
         };
-        let skip = m.frames > 0 && wanted;
+        let plays = plays(m.frames > 0 && wanted, mode == Mode::Intro as u8, still_making());
         tracing::info!(
             width = m.width,
             height = m.height,
             frames = m.frames,
             looping,
-            skip,
+            ?plays,
             "Bink movie"
         );
-        skip
+        plays
     });
+    let skip = now == Plays::Skipped;
     if skip {
         // SAFETY: as above; the title reads these fields, the DLL does not
         // run for this movie any more (except to close it).
@@ -209,6 +247,29 @@ fn skipped(movie: *mut Movie) -> bool {
         }
     }
     skip
+}
+
+/// Once the pipelines are made, the rest of a movie that plays until then is
+/// skipped. Asked between two of its frames only: the last is decoded and
+/// shown, the next is not begun.
+fn cut(movie: *mut Movie) {
+    if let Some(now) = movies().as_mut().and_then(|m| m.get_mut(&(movie as usize)))
+        && *now == Plays::UntilMade
+        && !still_making()
+    {
+        *now = Plays::Skipped;
+        // SAFETY: an open movie of the DLL's, seen before (`skipped`).
+        let shown = unsafe { (*movie).frame_num };
+        tracing::info!(shown, "Bink movie: the pipelines are made, its rest is skipped");
+    }
+}
+
+extern "system" fn next_frame(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    cut(movie);
+    if skipped(movie) {
+        return 0;
+    }
+    forward(NEXT_FRAME, movie, a, b, c)
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -240,7 +301,6 @@ wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
-wrapper!(next_frame, 7, 0);
 wrapper!(goto, 8, 0);
 
 /// Resolves through `inner`, binding the title's Bink exports to the
@@ -396,6 +456,30 @@ mod tests {
         for m in [first_ptr, again_ptr, logo_ptr] {
             close(m, 0, 0, 0);
         }
+        // The intro with pipelines still being made: it plays until they are, then its rest is skipped, between two
+        // frames only (one begun is waited for by the DLL itself).
+        FIRST_SEEN.store(false, Ordering::Relaxed);
+        MAKING.store(true, Ordering::Relaxed);
+        let mut first = intro();
+        let first_ptr: *mut Movie = &mut *first;
+        for shown in 1..=3 {
+            assert_eq!(first.frame_num, shown);
+            assert_eq!(wait(first_ptr, 0, 0, 0), 7);
+            assert_eq!(do_async(first_ptr, 0, 0, 0), 7);
+            next(first_ptr, 0, 0, 0);
+        }
+        MAKING.store(false, Ordering::Relaxed);
+        assert_eq!(do_async(first_ptr, 0, 0, 0), 7, "the frame begun is ended");
+        assert_eq!(first.frame_num, 4);
+        assert_eq!(next(first_ptr, 0, 0, 0), 0);
+        assert_eq!((first.frame_num, first.last_frame_num), (450, 450));
+        assert_eq!(wait(first_ptr, 0, 0, 0), 0);
+        // Skipped, it stays so.
+        MAKING.store(true, Ordering::Relaxed);
+        next(first_ptr, 0, 0, 0);
+        assert_eq!(first.frame_num, 450);
+        MAKING.store(false, Ordering::Relaxed);
+        close(first_ptr, 0, 0, 0);
         // A first movie that is not the intro: nothing is skipped.
         FIRST_SEEN.store(false, Ordering::Relaxed);
         let mut logo = movie(450, 0);

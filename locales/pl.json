@@ -241,6 +241,8 @@
         "look.start.prompts.label": "Ikony przycisków",
         "look.start.sensitivity.about": "Jak szybko kamera obraca się za myszą.",
         "look.start.sensitivity.label": "Czułość myszy",
+        "look.start.skip_intro.about": "Gra uruchamia się bez filmu początkowego, około 15 sekund szybciej. Film i tak jest odtwarzany, dopóki przygotowywane są shadery.",
+        "look.start.skip_intro.label": "Pomiń film początkowy",
         "look.start.steadier_sound.about": "Gdy dźwięk trzeszczy w grze: jest przygotowywany z większym wyprzedzeniem i ma pierwszeństwo.",
         "look.start.steadier_sound.label": "Równiejszy dźwięk",
         "look.start.stream_budget.about": "Pamięć na tekstury i otoczenie. Zmniejsz, gdy karcie jej brakuje. Auto dobiera ją do karty.",

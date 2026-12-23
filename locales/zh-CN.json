@@ -245,6 +245,8 @@
         "look.start.prompts.label": "按钮图标",
         "look.start.sensitivity.about": "镜头随鼠标转动的速度。",
         "look.start.sensitivity.label": "鼠标灵敏度",
+        "look.start.skip_intro.about": "游戏启动时不播放开场影片，大约快 15 秒。着色器仍在准备时，影片照常播放。",
+        "look.start.skip_intro.label": "跳过开场影片",
         "look.start.steadier_sound.about": "如果游戏里的声音有爆裂声：会更早准备好声音，并让它优先处理。",
         "look.start.steadier_sound.label": "更平稳的声音",
         "look.start.stream_budget.about": "游戏可用于纹理和场景的内存。显存不足时请调低。自动：按显卡设定。",

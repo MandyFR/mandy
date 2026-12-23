@@ -245,6 +245,8 @@
         "look.start.prompts.label": "Icônes des boutons",
         "look.start.sensitivity.about": "La vitesse à laquelle la caméra tourne avec la souris.",
         "look.start.sensitivity.label": "Sensibilité de la souris",
+        "look.start.skip_intro.about": "Le jeu démarre sans son film d’introduction, environ 15 secondes plus tôt. Le film passe quand même tant que des shaders se préparent.",
+        "look.start.skip_intro.label": "Passer le film d’introduction",
         "look.start.steadier_sound.about": "Si le son grésille dans le jeu : il est préparé plus à l’avance et passe avant le reste.",
         "look.start.steadier_sound.label": "Son plus régulier",
         "look.start.stream_budget.about": "La mémoire que le jeu peut remplir de textures et de décor. À baisser si ta carte en manque. Auto la règle pour ta carte.",
