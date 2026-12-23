@@ -1870,6 +1870,23 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x5bcc,
         to: 0x5bdc,
         words: &[0x7E1A_670D, 0x061A_1AF3, 0xD54B_000D, 0x03CA_850D],
+    // CS_ShadowTileBalanceRTCost (7b2c3c1db2298f44). Its first half fills twelve registers, one for
+    // each of slices 1 to 12 of a volume; its second reads a range from slice 0 and goes round for
+    // each entry of it, first to last, reading the register of that number. Some lanes read a range
+    // that goes past the twelfth, and went round until the loops' limit, a million times. The last
+    // entry is held to the twelfth (v29 = min(v29, 11)) before the loop's entry test, which moves
+    // into the place of a move that wrote what its register held already. A range inside the twelve
+    // is gone round as before.
+    // (Adapted: see docs/credits.md.)
+    Code { len: 11648, fnv: 0xeb7c_72a6_9ce3_49c3, every_host: true, from: 0x114c, to: 0x1150,
+        words: &[
+            0x263A_3A8B,
+        ],
+    },
+    Code { len: 11648, fnv: 0xeb7c_72a6_9ce3_49c3, every_host: true, from: 0x116c, to: 0x1170,
+        words: &[
+            0x7D88_3B1C,
+        ],
     },
 ]
 }

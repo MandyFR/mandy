@@ -35,13 +35,17 @@
 //! ([`Recorder::note`]); [`Recorder::deref`] and [`Recorder::raw`] give the
 //! list itself, so they have what is noted made and end the noting for the
 //! list. A call made often on a title list wants a method of its own here.
+//!
+//! On a list with a pipeline for it ([`Recorder::rest`], `crate::meshrest`:
+//! Intel cards), a mesh pipeline is taken off the list before anything but
+//! state is recorded behind its dispatches, and put back before the next.
 
 #![allow(non_snake_case)] // the D3D12 methods passed on keep their names
 
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::RECT;
@@ -444,7 +448,22 @@ pub(crate) struct Recorder {
     /// What notes the calls on a list of the title's for a thread of ours
     /// (`LEONIDA_DEFERRED_RECORD`); none on any other, or with the switch off.
     stream: Option<Arc<Stream>>,
+    /// What takes a mesh pipeline's place on the list (`crate::meshrest`);
+    /// none on every card but Intel's, and then `mesh` stays [`NO_MESH`].
+    rest: Option<ID3D12PipelineState>,
+    /// Whether a mesh pipeline is the list's, and on it or taken off.
+    mesh: AtomicU8,
+    /// That mesh pipeline.
+    mesh_pipeline: Mutex<Option<ID3D12PipelineState>>,
 }
+
+/// [`Recorder::mesh`]: the pipeline last set is no mesh pipeline, or the list
+/// has no [`Recorder::rest`].
+const NO_MESH: u8 = 0;
+/// It is one, and on the list.
+const MESH_ON: u8 = 1;
+/// It is one, and [`Recorder::rest`] is on the list in its place.
+const MESH_OFF: u8 = 2;
 
 /// The D3D12 list with nothing owed: what is owed is recorded first, and
 /// calls are made directly from here.
@@ -486,13 +505,15 @@ macro_rules! state {
     };
 }
 
-/// Calls that record work: what is owed goes first.
+/// Calls that record work: what is owed goes first, and no mesh pipeline stays
+/// on the list ([`Recorder::leave_mesh`]).
 macro_rules! work {
     ($($name:ident($($arg:ident: $kind:ty),*) => |$chunk:ident| $command:expr;)*) => {
         $(
             #[inline]
             pub(crate) unsafe fn $name(&self, $($arg: $kind),*) {
                 self.settle();
+                self.leave_mesh();
                 if self.note(|$chunk| $command) {
                     return;
                 }
@@ -607,7 +628,16 @@ unsafe impl Send for Pending {}
 
 impl Recorder {
     pub(crate) fn new(raw: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Recorder {
-        Recorder { raw, list7, armed: AtomicBool::new(false), pending: Mutex::default(), stream: None }
+        Recorder {
+            raw,
+            list7,
+            armed: AtomicBool::new(false),
+            pending: Mutex::default(),
+            stream: None,
+            rest: crate::meshrest::pipeline(),
+            mesh: AtomicU8::new(NO_MESH),
+            mesh_pipeline: Mutex::default(),
+        }
     }
 
     /// The list is one of the title's: with `LEONIDA_DEFERRED_RECORD`, its
@@ -662,6 +692,7 @@ impl Recorder {
     /// [`Recorder::finished`].
     pub(crate) fn close(&self, closer: impl FnOnce() -> Option<crate::allocators::Closer>) -> windows::core::Result<bool> {
         self.settle();
+        self.leave_mesh();
         if let Some(stream) = &self.stream {
             if stream.closes_later() {
                 stream.close(closer());
@@ -729,6 +760,7 @@ impl Recorder {
     #[inline]
     #[track_caller]
     pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        self.leave_mesh();
         if let Some(stream) = &self.stream {
             stream.native(Location::caller());
         }
@@ -737,6 +769,7 @@ impl Recorder {
 
     /// One `Barrier` call, made or noted.
     fn emit(&self, globals: &[Global], textures: &[Texture]) {
+        self.leave_mesh();
         let noted = self.note(|_| match (globals, textures) {
             ([one], []) => Command::Global(*one),
             _ => Command::Barriers(Box::new(deferrec::Enhanced::new(globals, textures))),
@@ -756,8 +789,118 @@ impl Recorder {
         if self.armed.swap(false, Ordering::Relaxed) {
             self.pending().clear();
         }
+        self.no_mesh();
         if let Some(stream) = &self.stream {
             self.joined(stream.clear());
+        }
+    }
+
+    /// Binds a pipeline, whatever it is of.
+    #[inline]
+    unsafe fn set_pipeline(&self, pipeline: &ID3D12PipelineState) {
+        if !self.note(|_| Command::Pipeline(pipeline.clone())) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.SetPipelineState(pipeline) }
+        }
+    }
+
+    /// `SetPipelineState` for any pipeline but a mesh one.
+    #[inline]
+    pub(crate) unsafe fn SetPipelineState(&self, pipeline: &ID3D12PipelineState) {
+        self.no_mesh();
+        // SAFETY: the caller's.
+        unsafe { self.set_pipeline(pipeline) }
+    }
+
+    /// `SetPipelineState` for a mesh pipeline: on a list with a
+    /// [`Recorder::rest`] it is on the list for its own dispatches alone.
+    #[inline]
+    pub(crate) unsafe fn set_mesh_pipeline(&self, pipeline: &ID3D12PipelineState) {
+        // SAFETY: the caller's.
+        unsafe { self.set_pipeline(pipeline) }
+        if self.rest.is_some() {
+            *self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()) = Some(pipeline.clone());
+            self.mesh.store(MESH_ON, Ordering::Relaxed);
+            crate::meshrest::bound();
+        }
+    }
+
+    /// The pipeline the list has is no mesh pipeline from here on.
+    #[inline]
+    fn no_mesh(&self) {
+        if self.mesh.load(Ordering::Relaxed) != NO_MESH {
+            self.mesh.store(NO_MESH, Ordering::Relaxed);
+            *self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Ahead of anything but state and a mesh pipeline's own dispatches: a mesh
+    /// pipeline on the list is taken off it. Nothing on a list with no
+    /// [`Recorder::rest`].
+    #[inline]
+    fn leave_mesh(&self) {
+        if self.mesh.load(Ordering::Relaxed) == MESH_ON {
+            self.take_mesh_off();
+        }
+    }
+
+    #[cold]
+    fn take_mesh_off(&self) {
+        if let Some(rest) = &self.rest {
+            self.mesh.store(MESH_OFF, Ordering::Relaxed);
+            // SAFETY: an open list, as for the call that follows; the pipeline lives with the list.
+            unsafe { self.set_pipeline(rest) };
+            crate::meshrest::rested();
+        }
+    }
+
+    /// Ahead of a mesh pipeline's dispatch, with nothing left to record before
+    /// it: the pipeline is put back on the list where it was taken off.
+    #[inline]
+    fn back_to_mesh(&self) {
+        if self.mesh.load(Ordering::Relaxed) == MESH_OFF {
+            let pipeline = self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(pipeline) = pipeline {
+                self.mesh.store(MESH_ON, Ordering::Relaxed);
+                // SAFETY: as `take_mesh_off`.
+                unsafe { self.set_pipeline(&pipeline) };
+            }
+        }
+    }
+
+    /// Ahead of an indirect execution of mesh dispatches, which looks to
+    /// [`Recorder::ExecuteIndirect`] as any other: what is owed is recorded, and
+    /// the mesh pipeline is on the list.
+    #[inline]
+    pub(crate) fn before_mesh_indirect(&self) {
+        self.settle();
+        self.back_to_mesh();
+    }
+
+    /// With a mesh pipeline on the list ([`Recorder::before_mesh_indirect`]) it
+    /// is that pipeline's own, and the pipeline stays.
+    #[inline]
+    pub(crate) unsafe fn ExecuteIndirect(
+        &self,
+        signature: &ID3D12CommandSignature,
+        most: u32,
+        args: &ID3D12Resource,
+        at: u64,
+        count: Option<&ID3D12Resource>,
+        count_at: u64,
+    ) {
+        self.settle();
+        let noted = self.note(|_| Command::Indirect {
+            signature: signature.clone(),
+            most,
+            args: args.clone(),
+            at,
+            count: count.cloned(),
+            count_at,
+        });
+        if !noted {
+            // SAFETY: the caller's.
+            unsafe { self.raw.ExecuteIndirect(signature, most, args, at, count, count_at) }
         }
     }
 
@@ -788,6 +931,7 @@ impl Recorder {
     /// ([`Pending::settle_for_dispatch`]).
     #[inline]
     pub(crate) unsafe fn Dispatch(&self, x: u32, y: u32, z: u32) {
+        self.leave_mesh();
         if self.armed.load(Ordering::Relaxed) {
             if crate::perf_flags::dispatch_scopes() {
                 self.settle_for_dispatch();
@@ -936,9 +1080,6 @@ impl Recorder {
         SetGraphicsRootShaderResourceView(param: u32, address: u64) => |_c| Command::View(Pipe::Graphics, Arg::Srv, param, address);
         SetComputeRootUnorderedAccessView(param: u32, address: u64) => |_c| Command::View(Pipe::Compute, Arg::Uav, param, address);
         SetGraphicsRootUnorderedAccessView(param: u32, address: u64) => |_c| Command::View(Pipe::Graphics, Arg::Uav, param, address);
-        SetPipelineState(pipeline: &ID3D12PipelineState) => |_c| Command::Pipeline(pipeline.clone());
-        SetComputeRootSignature(root: &ID3D12RootSignature) => |_c| Command::Root(Pipe::Compute, root.clone());
-        SetGraphicsRootSignature(root: &ID3D12RootSignature) => |_c| Command::Root(Pipe::Graphics, root.clone());
         SetMarker(metadata: u32, data: Option<*const c_void>, size: u32) => |c| {
             let bytes = data.map_or((std::ptr::NonNull::dangling().as_ptr(), 0), |d| (d.cast_mut().cast::<u8>(), size));
             Command::Marker(metadata, unsafe { c.stash_raw(bytes.0, bytes.1 as usize, bytes.1) }, bytes.1)
@@ -957,14 +1098,6 @@ impl Recorder {
         DrawIndexedInstanced(count: u32, instances: u32, first: u32, base: i32, first_instance: u32) => |_c| {
             Command::DrawIndexed(count, instances, first, base, first_instance)
         };
-        ExecuteIndirect(
-            signature: &ID3D12CommandSignature,
-            most: u32,
-            args: &ID3D12Resource,
-            at: u64,
-            count: Option<&ID3D12Resource>,
-            count_at: u64
-        ) => |_c| Command::Indirect { signature: signature.clone(), most, args: args.clone(), at, count: count.cloned(), count_at };
         ResourceBarrier(barriers: &[D3D12_RESOURCE_BARRIER]) => |_c| {
             Command::Legacy(Box::new(deferrec::OwnedBarriers::new(barriers)))
         };
@@ -991,9 +1124,29 @@ impl Recorder {
         };
     }
 
+    /// (The three below: state, but of what follows a mesh pipeline's run.)
+    #[inline]
+    pub(crate) unsafe fn SetComputeRootSignature(&self, root: &ID3D12RootSignature) {
+        self.leave_mesh();
+        if !self.note(|_| Command::Root(Pipe::Compute, root.clone())) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.SetComputeRootSignature(root) }
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn SetGraphicsRootSignature(&self, root: &ID3D12RootSignature) {
+        self.leave_mesh();
+        if !self.note(|_| Command::Root(Pipe::Graphics, root.clone())) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.SetGraphicsRootSignature(root) }
+        }
+    }
+
     /// The descriptor heaps: one of views, one of samplers, or one of them.
     #[inline]
     pub(crate) unsafe fn SetDescriptorHeaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        self.leave_mesh();
         debug_assert!(heaps.len() <= 2, "a list has one heap of each shader-visible kind");
         let noted = self.note(|_| {
             let mut two = [None, None];
@@ -1010,6 +1163,7 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
         self.settle();
+        self.back_to_mesh();
         if !self.note(|_| Command::Mesh(x, y, z)) {
             // SAFETY: the caller's.
             unsafe { self.list7.DispatchMesh(x, y, z) }
@@ -1019,6 +1173,7 @@ impl Recorder {
     /// `WriteBufferImmediate` in its default mode.
     pub(crate) unsafe fn write_immediate(&self, writes: &[D3D12_WRITEBUFFERIMMEDIATE_PARAMETER]) {
         self.settle();
+        self.leave_mesh();
         if !self.note(|c| Command::Immediate(c.stash(writes))) {
             // SAFETY: the caller's.
             unsafe { self.list7.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None) }
@@ -1063,12 +1218,14 @@ impl Recorder {
     /// are made directly, and the caller makes it.
     pub(crate) fn note_clear_colour(&self, clear: impl FnOnce() -> deferrec::ClearColour) -> bool {
         self.settle();
+        self.leave_mesh();
         self.note(|_| Command::ClearColour(Box::new(clear())))
     }
 
     /// [`Recorder::note_clear_colour`] for a depth target.
     pub(crate) fn note_clear_depth(&self, clear: impl FnOnce() -> deferrec::ClearDepth) -> bool {
         self.settle();
+        self.leave_mesh();
         self.note(|_| Command::ClearDepth(Box::new(clear())))
     }
 }

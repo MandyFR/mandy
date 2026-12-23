@@ -169,15 +169,45 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+///
+/// `LEONIDA_MASKED_BLEND`: a target the title masks whole (write mask 0) is
+/// written with what is there instead ([`KEPT`]), the same picture. Intel's
+/// compiler (`igc-default64.dll`) drops such an output while it compiles a
+/// pixel program that discards, then reads it, and ends the process. By default
+/// on an Intel card on Windows that is not of the A series: there it was not
+/// needed, and pipelines were made again in play for it.
+// (The masked targets adapted: see docs/credits.md.)
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    static KEEPS: OnceLock<bool> = OnceLock::new();
+    let keeps = *KEEPS.get_or_init(|| crate::arc::switch("LEONIDA_MASKED_BLEND", crate::arc::Card::careful));
+    host_blend_for(blend, targets, keeps)
+}
+
+/// All channels written with nothing of the source and all of the target.
+const KEPT: D3D12_RENDER_TARGET_BLEND_DESC = D3D12_RENDER_TARGET_BLEND_DESC {
+    BlendEnable: windows::core::BOOL(1),
+    LogicOpEnable: windows::core::BOOL(0),
+    SrcBlend: D3D12_BLEND_ZERO,
+    DestBlend: D3D12_BLEND_ONE,
+    BlendOp: D3D12_BLEND_OP_ADD,
+    SrcBlendAlpha: D3D12_BLEND_ZERO,
+    DestBlendAlpha: D3D12_BLEND_ONE,
+    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+    LogicOp: D3D12_LOGIC_OP_NOOP,
+    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+};
+
+/// [`host_blend`], masked targets written with what is there or not (`keeps`).
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, keeps: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
+    let own = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
+    // (An unbound slot, of format 0, blends nothing; an integer target may not blend.)
+    let masked = |i: usize| {
+        let format = targets.RTFormats[i];
+        keeps && format != DXGI_FORMAT_UNKNOWN && !integer_format(format) && own(i).RenderTargetWriteMask == 0
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    if !(0..count).any(|i| masked(i) || integer_format(targets.RTFormats[i]) && own(i).BlendEnable.as_bool()) {
         return *blend;
     }
     let mut host = *blend;
@@ -186,7 +216,9 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
     for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
+        if masked(i) {
+            host.RenderTarget[i] = KEPT;
+        } else if integer_format(targets.RTFormats[i]) {
             host.RenderTarget[i].BlendEnable = false.into();
         }
     }
@@ -200,7 +232,7 @@ impl GraphicsState {
         self.rasterizer.DepthBias = if self.title_bias == 0 {
             0
         } else {
-            host_bias(self.title_depth, self.title_bias, depth16_bias())
+            crate::depth16::bias(self.title_depth, host_bias(self.title_depth, self.title_bias, depth16_bias()))
         };
     }
 
@@ -291,7 +323,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(crate::depth16::depth(crate::resource::pc_format(f)) as i32);
                     self.title_depth = f;
                     self.set_bias();
                 }
@@ -727,6 +759,8 @@ pub(crate) struct HostPipeline {
     /// The pixel shader of the distant buildings' lit windows is in it
     /// (`crate::barriers::is_far_windows`).
     pub(crate) far_windows: bool,
+    /// The step of the exposure its program is, if it is one.
+    pub(crate) exposure: Option<crate::barriers::exposure::Step>,
     /// Whether a thread has bound it yet ([`super::first_bind`]).
     pub(crate) first_bind: super::first_bind::FirstBind,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
@@ -1120,6 +1154,7 @@ impl HostPipeline {
                 compute: true,
                 hair_resolve: bound.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)),
                 far_windows: false,
+                exposure: bound.first().and_then(|s| crate::barriers::exposure::step(&s.shader.hash)),
                 first_bind: Default::default(),
                 mesh: false,
                 pso,
@@ -1181,6 +1216,7 @@ impl HostPipeline {
                 compute: false,
                 hair_resolve: false,
                 far_windows: draws_far_windows(&bound),
+                exposure: None,
                 first_bind: Default::default(),
                 mesh: true,
                 pso,
@@ -1312,6 +1348,7 @@ impl HostPipeline {
             compute: false,
             hair_resolve: false,
             far_windows: draws_far_windows(&bound),
+            exposure: None,
             first_bind: Default::default(),
             mesh: false,
             pso,

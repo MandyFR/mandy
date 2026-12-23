@@ -840,3 +840,5 @@ fn a_list_let_go_while_its_calls_are_made_is_waited_for() {
     }
     assert_eq!(objects.held(), 0);
 }
+
+mod mesh_tests;

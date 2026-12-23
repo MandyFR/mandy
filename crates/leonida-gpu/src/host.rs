@@ -4742,6 +4742,7 @@ fn create() -> windows::core::Result<Host> {
         leonida_shader::emit::set_host_rdna3(
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),
         );
+        crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
             let forms: Vec<String> = leonida_shader::emit::amd::forms()
                 .iter()
@@ -10863,6 +10864,8 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // Slots whose texture's views start at another level now (`crate::texevents::filled`).
+        crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -18154,6 +18157,8 @@ impl Meter {
             busy,
         );
         crate::hostmem::second();
+        // What a long session changes, a line a minute.
+        crate::longsession::second(elapsed.as_secs_f64(), fps, gpu, draws);
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         // Why frame generation, asked for, shows nothing.

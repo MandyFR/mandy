@@ -205,6 +205,9 @@ pub fn run(
     // `LEONIDA_HOST_RX_9000=1`: an AMD card that takes fast maths (`leonida_shader::emit::fast_math_card`).
     let rx_9000 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RX_9000").ok().as_deref()) == Some(true);
     leonida_shader::emit::set_host_rx_9000(amd && rx_9000);
+    // `LEONIDA_HOST_INTEL=1`: with the forms of an Intel card under Windows.
+    let intel = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_INTEL").ok().as_deref()) == Some(true);
+    leonida_shader::emit::set_host_intel(intel);
     // `LEONIDA_HOST_NATIVE_16BIT=1`: as for a card with 16-bit operations of its own.
     let native16 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_NATIVE_16BIT").ok().as_deref());
     leonida_shader::emit::set_host_native_16bit(native16 == Some(true));

@@ -60,6 +60,7 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
         Vec::new()
     };
     for f in title.iter().map(|&f| crate::resource::pc_format(f)) {
+        let f = if flags & DEPTH != 0 { crate::depth16::view(f) } else { f };
         if f != 0 && f != format && !casts.contains(&f) {
             casts.push(f);
         }

@@ -140,8 +140,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 // amd-only: begin
 pub use amd::{
-    host_amd, host_rdna2, host_rdna3, host_rx_9000, rdna2_device, rdna3_device, rx_9000_device, set_host_amd,
-    set_host_rdna2, set_host_rdna3, set_host_rx_9000,
+    host_amd, host_intel, host_rdna2, host_rdna3, host_rx_9000, rdna2_device, rdna3_device, rx_9000_device, set_host_amd,
+    set_host_intel, set_host_rdna2, set_host_rdna3, set_host_rx_9000,
 };
 pub use bitcode::opt::shared_values::{Placement, reported as placements_reported};
 pub use shader::SLOT_STRIDE_CBV;
