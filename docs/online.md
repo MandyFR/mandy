@@ -249,6 +249,9 @@ for a round trip first. The game uses Menyoo's public relays.
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.
+  Every half a minute another line, « online, what is alive around », counts what the title has around this player at that
+  moment, by sort and by how far it is, and the room its tables have (`crates/leonida-coop/leonida_census.rs`): what a
+  host's game could show a guest, and what a guest's could take.
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save
