@@ -1,5 +1,5 @@
-//! The motor levels as the PS5 build makes them. Ported from
-//! Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later).
+//! The motor levels as the PS5 build makes them. From a
+//! GPL-3.0-or-later project (docs/credits.md).
 //!
 //! Both builds compute the title's rumble the same way up to three small
 //! functions, which split a strength between the two motors for the pad of

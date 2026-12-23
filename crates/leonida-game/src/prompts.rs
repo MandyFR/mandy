@@ -365,9 +365,8 @@ impl KeyCapLayout {
         if code != 0 {
             return code + 2;
         }
-        // A partial layout can route X to A with no replacement for X
-        // (#1147, #1171). Don't also show Space on X when that key now
-        // presses A. Keep the title's button picture until a route exists.
+        // A partial layout can route X to A with no replacement for X. Don't
+        // also show Space on X when that key now presses A. Keep the title's button picture until a route exists.
         if self.0 != 0
             && let Some(i) = FOOT_SOURCES.iter().position(|&from| from == source)
             && (0..16).any(|to| self.code(to) == FOOT_LOOK + i - 2)

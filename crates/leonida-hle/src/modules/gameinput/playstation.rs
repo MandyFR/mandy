@@ -3558,7 +3558,7 @@ mod tests {
             (Lit(red), true, Some(green), Some(white), Some(red)),
             (Reset, true, Some(green), Some(white), Some(green)),
             (Lit(red), false, Some(green), Some(white), Some(green)),
-            // The launcher's or the variable's is always shown.
+            // `LEONIDA_DS_LIGHTBAR`'s is always shown.
             (Never, true, None, Some(white), Some(white)),
             (Lit(red), true, None, Some(white), Some(white)),
             (Reset, false, None, Some(white), Some(white)),

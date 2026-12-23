@@ -7,7 +7,7 @@
 //! slope feedback, multiple-position vibration) with the parameter bytes in
 //! that order; kind 6 the PS5 ignores. Target 2 is L2, target 3 R2. The PS5 objects hold
 //! the bytes from +0xc, the Xbox build's the same bytes from +0x10.
-//! Ported from Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later; docs/credits.md).
+//! From a GPL-3.0-or-later project (docs/credits.md).
 
 /// How strong the adaptive trigger effects are (the F1 menu's Trigger
 /// Strength, else `LEONIDA_DS_TRIGGER_STRENGTH`): 10 as the title has them, down
@@ -780,7 +780,7 @@ mod tests {
                 above = now;
             }
         }
-        // The launcher's medium and weak as they were, and the strongest
+        // The medium and weak of `LEONIDA_DS_TRIGGER_STRENGTH` as they were, and the strongest
         // effect at every level.
         for s in 1..=8 {
             assert_eq!(Intensity::MEDIUM.scale_strength(s), ((2 * s + 1) / 3).max(1));

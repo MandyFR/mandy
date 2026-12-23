@@ -28,10 +28,10 @@ pub enum ControllerOption {
     /// chosen.
     TouchSpeed,
     /// How strong the adaptive triggers are: 10 as the title has them, 0 off.
-    /// The launcher's choice, else 10, unless chosen.
+    /// `LEONIDA_DS_TRIGGER_STRENGTH`'s, else 10, unless chosen.
     TriggerStrength,
     /// The light bar's colour while the title does not light it: 1 to 7, in the
-    /// menu's order. The controller's own, or the launcher's, unless chosen.
+    /// menu's order. The controller's own, or `LEONIDA_DS_LIGHTBAR`'s, unless chosen.
     LightBarColor,
     /// What a swipe on the touchpad presses during gameplay: 0 nothing, 1 to 16
     /// in the menu's order. Its D-pad direction unless chosen.
