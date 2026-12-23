@@ -42788,7 +42788,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
-    now_in("online: the packets"); // Leonida: so below, before each part.
+    now_in("online: the doors around"); // Leonida: so below, before each part.
+    look_at_doors(base, rvas, local_frame.pos);
+    now_in("online: the packets");
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
@@ -42809,6 +42811,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed),
     );
     COOP_TRANSITION_SETTLE_TICKS.store(next_settle, Ordering::Relaxed);
+    if !coop_world_suspended {
+        now_in("online: the doors the others move");
+        move_doors(base, rvas, local_frame.pos, local_frame.in_vehicle);
+    }
     if world_transition_now {
         if !COOP_TRANSITION_PINS_RELEASED.swap(true, Ordering::AcqRel) || tick % 30 == 0 {
             release_coop_streaming_pins_for_transition(base, rvas);
@@ -57684,6 +57690,7 @@ include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_lamps.rs");
+include!("../leonida_doors_title.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");

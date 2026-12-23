@@ -59,6 +59,7 @@ pub(crate) mod fake_title {
         Speed(f32),
         Stars(i32),
         Radio(u32),
+        Door(u64, f32),
     }
 
     pub(crate) struct Title {
@@ -335,6 +336,26 @@ pub(crate) mod fake_title {
         1
     }
 
+    /// A door's component: what the title keeps of the door is at 0x40, with its number, its flags and how far it stands
+    /// open as [`super`] has them.
+    extern "system" fn door_of(number: u32) -> u64 {
+        by_number(number).map(beside).filter(|b| at::<u64>(*b, 0x40) != 0).unwrap_or(0)
+    }
+
+    extern "system" fn open_to(data: u64, open: f32, _: u8, why: u8) {
+        assert_eq!(why, 0, "as the title gives it");
+        did(Did::Door(at(data, 0x10), open));
+        put(data, 0xEA, half(open));
+    }
+
+    /// A 16-bit float, for what it can hold.
+    fn half(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let exponent = ((bits >> 23) & 0xFF) as i32 - 112;
+        let sign = (bits >> 16) & 0x8000;
+        if exponent <= 0 { sign as u16 } else { (sign | (exponent as u32) << 10 | (bits >> 13) & 0x3FF) as u16 }
+    }
+
     // ---- What the tests do ----
 
     /// The title is taking this vehicle or character away already.
@@ -355,6 +376,15 @@ pub(crate) mod fake_title {
     /// The kind of a vehicle that goes on rails: 12 to 14.
     pub(crate) fn set_rails(vehicle: u64, kind: u8) {
         put(vehicle, RAILS, kind);
+    }
+
+    /// How far a door stands open.
+    pub(crate) fn opening(door: u64) -> f32 {
+        f16_bits_to_f32(at(beside(door) + 0x100, 0xEA))
+    }
+
+    pub(crate) fn set_opening(door: u64, to: f32) {
+        put(beside(door) + 0x100, 0xEA, half(to));
     }
 
     fn table() -> RvaTable {
@@ -419,6 +449,8 @@ pub(crate) mod fake_title {
             wanted_level_off: 4,
             fn_set_wanted_level: of(set_stars as *const ()),
             fn_set_player_radio_station_spec: of(set_radio as *const ()),
+            fn_get_door_comp: of(door_of as *const ()),
+            fn_door_set_open_ratio: of(open_to as *const ()),
             ..RvaTable::default()
         }
     }
@@ -528,6 +560,9 @@ pub(crate) mod fake_title {
             for word in [PARTS_GONE, HAS_TRAIN_PART, GOING, PED_PART + 0x14] {
                 put(beside(entity), word, 0u32);
             }
+            if kind == Kind::Object {
+                put(beside(entity), 0x40, 0u64);
+            }
             // SAFETY: a slot of the block, which nothing else uses.
             unsafe { std::ptr::write_bytes(entity as *mut u8, 0, EACH) };
             // SAFETY: a place in the block that is never freed.
@@ -562,6 +597,22 @@ pub(crate) mod fake_title {
         /// What it is asked for goes later: until then it is in the title's tables, marked.
         pub(crate) fn takes_its_time(&self, on: bool) {
             LATER.store(on, Ordering::SeqCst);
+        }
+
+        /// A door, shut and free, with its number.
+        pub(crate) fn door(&self, to: [f32; 3], key: u64) -> u64 {
+            let door = self.make(Kind::Object, to);
+            let its = beside(door);
+            put(its, 0x40, its + 0x100);
+            put(its + 0x100, 0xEA, 0u16);
+            put(its + 0x100, 0x10, key);
+            put(its + 0x100, 0x34, 0u32);
+            door
+        }
+
+        /// The flags the title has on its lock.
+        pub(crate) fn lock(&self, door: u64, flags: u32) {
+            put(beside(door) + 0x100, 0x34, flags);
         }
 
         /// The player, on foot.

@@ -221,6 +221,16 @@ vehicle away, it is looked at whether it is all there and not on its way out alr
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
 (`crates/leonida-mp/src/looks.rs`).
 
+**The doors** of houses, shops, gates and garages, in free roam (`crates/leonida-mp/src/doors.rs`). The PC of whoever moves a
+door says how far it stands open, twelve times a second while it moves and once more, the sure way, where it came to rest; the
+others' doors follow, to the same side. What follows is not said back, and of two who move one door at once the nearer has it.
+A door waits to close on a player who stands in it. Who joins later is told how the doors were left, and a door out of sight
+is as it was last said once it is there (the last 128). **No lock is touched**: a door that is locked in your game stays so and
+is not moved, whatever a friend does to it in theirs, and so does one whose lock cannot be read for sure. In a story the
+doors are the host's (above). The game's objects are not all gone through at each update: a sixtieth of them is, only
+those within 60 m are asked whether they are doors, and those that are, 64 at most, are read fifteen times a second.
+`LEONIDA_ONLINE_DOORS=0`: your doors are your own. An earlier version leaves the doors out and goes on as before.
+
 `LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
 face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.
 
@@ -281,7 +291,7 @@ game, by the mode **this player** agreed to. In free roam: the players with thei
 (your own come back when the session ends: your time of day as it would be by then, and the weather you had; a save
 written during it has the host's), what the players make appear and give, and what
 [*Share everything*](#share-everything) opens. Everything else the original engine does is left out: a host or server
-setting your money, placing vehicles by command, fading your screen, opening or locking doors, and its story mode, which
+setting your money, placing vehicles by command, fading your screen, locking or unlocking doors, and its story mode, which
 ends the guests' own missions. Joining still takes you next to the host, once.
 
 In a story, a guest who said yes takes these from the host only, during a mission of the host's and within 300 m of the
