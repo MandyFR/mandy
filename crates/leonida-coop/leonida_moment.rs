@@ -49,8 +49,11 @@ fn halt_from_ms(takes_ms: f32) -> u32 {
 /// Slower than this, in m/s, a way says nothing of a time.
 const TELLS_MPS: f32 = 4.0;
 
-/// Looked at so often before anything is taken for known.
-const TOLD_BY: u32 = 50;
+/// Looked at so often before anything is taken for known: a third of a second, and a second and a half in a game of 13
+/// pictures a second, whose car is a metre off until then.
+const TOLD_BY: u32 = 20;
+/// And so often what is seen counts for more than what was.
+const NEW_TO_IT: u32 = 50;
 
 /// How far each of [`MOMENTS`] is from what somebody's way says, in ms, in the mean; how often that was looked at, and which
 /// it is taken for.
@@ -73,7 +76,7 @@ impl Learnt {
         self.looked = self.looked.saturating_add(1);
         for i in 0..4 {
             let off = (are[i].wrapping_sub(were[i]) as i32 as f32 - went_ms).abs().min(30.0);
-            self.off_ms[i] += (off - self.off_ms[i]) * if self.looked < TOLD_BY { 0.1 } else { 0.02 };
+            self.off_ms[i] += (off - self.off_ms[i]) * if self.looked < NEW_TO_IT { 0.1 } else { 0.02 };
         }
         let best = (0..4).min_by(|a, b| self.off_ms[*a].total_cmp(&self.off_ms[*b])).unwrap_or(0);
         // (Not to and fro between two that are as good.)
@@ -302,6 +305,20 @@ mod leonida_moment_tests {
         // Nor before what was said of them meanwhile.
         own.said = Some(t + 420);
         assert_eq!(own.of(t + 417, t + 76, [0.0; 3], [20.0, 0.0, 0.0], 17.0), t + 421);
+    }
+
+    #[test]
+    fn it_is_known_before_a_slow_game_has_driven_for_two_seconds() {
+        // Of 13 pictures a second: 77 ms each, more or less, and what is read is of the one before.
+        let (mut own, mut now, mut before, mut off) = (OwnMoments::new(), 9_000u32, 9_000u32, vec![]);
+        for i in 0..40u32 {
+            now += [70, 84, 76, 65, 88][(i % 5) as usize];
+            let said = own.of(now, 0, [before as f32 * 0.02, 0.0, 0.0], [20.0, 0.0, 0.0], 77.0);
+            off.push((now, said as i32 - before as i32));
+            before = now;
+        }
+        let late: Vec<_> = off.iter().filter(|o| o.0 > 9_000 + 2_000).collect();
+        assert!(late.iter().all(|o| o.1.abs() < 3), "{late:?}");
     }
 
     #[test]
