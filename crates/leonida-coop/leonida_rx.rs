@@ -39,6 +39,7 @@ fn packet_speaker(packet: &MycpPacket) -> u32 {
         MycpPacket::Share(p) => p.peer_id,
         MycpPacket::Time(p) => p.peer_id,
         MycpPacket::Sure(p) => p.peer_id,
+        MycpPacket::Looks(p) => p.peer_id,
         MycpPacket::KillNotice(p) => p.victim_peer_id,
     }
 }

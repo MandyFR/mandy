@@ -42469,6 +42469,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     log_shots(now_mono_ms);
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
+    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), weapon_hash, weapon_said); // Leonida.
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
@@ -45302,6 +45303,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
         }
 
+        // Leonida: and the one they carry and do not hold.
+        if !cutscene_paused && !peer.is_dead && peer.weapon_hash == applied_wep {
+            carries_on_their_back(base, rvas, peer.peer_id, p_ptr, applied_wep);
+        }
+
         // Snapshot freshly spawned/equipped peer state for post-loop gunshot dispatch (`P1-3`).
         peer_live_info.push((peer.peer_id, p_ptr, v_ptr, v_model, applied_wep, peer.is_passive));
 
@@ -46418,6 +46424,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // High-fidelity steering, throttle (incl. reverse!), brake, handbrake, lights, siren, horn, doors, roof & burst tires!
                 let merged_veh_flags =
                     crate::coop::pack_veh_flags_with_door_mask(peer.veh_flags, peer.door_mask);
+                show_lamps(base, rvas, peer.peer_id, v_ptr); // Leonida.
                 apply_remote_veh_controls_and_flags(
                     base,
                     rvas,
@@ -57628,6 +57635,7 @@ include!("../leonida_boarding.rs");
 include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
+include!("../leonida_lamps.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 #[cfg(test)]

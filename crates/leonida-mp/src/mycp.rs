@@ -4019,6 +4019,8 @@ pub enum MycpPacket {
     Time(crate::time::TimePacket),
     /// And `sure.rs`.
     Sure(crate::sure::SurePacket),
+    /// And `looks.rs`.
+    Looks(crate::looks::LooksPacket),
 }
 
 impl MycpPacket {
@@ -4036,6 +4038,7 @@ impl MycpPacket {
             Self::Share(p) => p.encode(),
             Self::Time(p) => p.encode(),
             Self::Sure(p) => p.encode(),
+            Self::Looks(p) => p.encode(),
         }
     }
 
@@ -4057,6 +4060,7 @@ impl MycpPacket {
             PKT_PARTY_SYNC => PartySyncPacket::decode(buf).map(Self::PartySync),
             PKT_CHAT => ChatPacket::decode(buf).map(Self::Chat),
             PKT_KILL_NOTICE => KillNoticePacket::decode(buf).map(Self::KillNotice),
+            crate::looks::PKT_LOOKS => crate::looks::LooksPacket::decode(buf).map(Self::Looks),
             crate::sure::PKT_SURE => crate::sure::SurePacket::decode(buf).map(Self::Sure),
             crate::time::PKT_TIME => crate::time::TimePacket::decode(buf).map(Self::Time),
             crate::share::PKT_SHARE => crate::share::SharePacket::decode(buf).map(Self::Share),

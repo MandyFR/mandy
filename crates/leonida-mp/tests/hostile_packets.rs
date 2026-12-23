@@ -219,6 +219,7 @@ fn check_mycp(p: &MycpPacket) {
             assert_line("victim", &k.victim, MAX_KILL_NAME_BYTES);
             assert_line("weapon", &k.weapon, MAX_KILL_WEAPON_BYTES);
         }
+        MycpPacket::Looks(p) => assert!(p.peer_id != 0 && p.lamps < 4),
         MycpPacket::Sure(p) => {
             assert!(p.peer_id != 0 && p.to != 0 && p.peer_id != p.to);
             assert!(p.inside.len() <= leonida_mp::sure::MAX_INSIDE && (p.number == 0) == p.inside.is_empty());
@@ -340,7 +341,7 @@ fn headers() -> Vec<Vec<u8>> {
         v.push(h);
     }
     // And those that only it has besides.
-    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE] {
+    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);

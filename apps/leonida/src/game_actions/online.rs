@@ -31,10 +31,31 @@ pub fn provide(hash: &str, image: &Arc<LoadedImage>) {
         hook: Box::new(move || hook(&mapped)),
         gets_into,
         gets_out,
+        lamps,
+        set_lamps,
     });
 }
 
+/// The indicators that are on of the vehicle `reference` names, for the others to see: 1 the left one, 2 the right one.
+/// They are in the state word of its lights ([`Game::vehicle_dash`]).
+fn lamps(reference: [u64; 2]) -> Option<u8> {
+    let game = super::GAME.get().filter(|game| super::effects::known_build(game))?;
+    // SAFETY: on the title's thread, in its deferred call ([`step`]), with a reference the title made.
+    let word = (unsafe { game.vehicle_dash(&reference) }.ok()?[3] >> 32) as u32;
+    // (All ones: it was not read.)
+    (word != u32::MAX).then_some(u8::from(word & 0x8000 != 0) | u8::from(word & 0x4000 != 0) << 1)
+}
 
+fn set_lamps(reference: [u64; 2], lamps: u8) {
+    let Some(game) = super::GAME.get().filter(|game| super::effects::known_build(game)) else {
+        return;
+    };
+    for (side, on) in [(1, lamps & 1 != 0), (0, lamps & 2 != 0)] {
+        let args = [reference[0], reference[1], side, u64::from(on)];
+        // SAFETY: as above; the native takes the vehicle's two slots, an int (0 right, 1 left) and a BOOL.
+        let _ = unsafe { game.native(super::effects::SET_VEHICLE_INDICATOR_LIGHTS, &args) };
+    }
+}
 
 /// GET_VEHICLE_PED_IS_ENTERING (Ped, BOOL) -> Vehicle, GET_SEAT_PED_IS_TRYING_TO_ENTER (Ped) -> int and
 /// IS_PED_EXITING_TRANSPORT (Ped, Entity) -> BOOL, of the same database as [`super::effects`]'s.
