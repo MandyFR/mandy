@@ -42,9 +42,15 @@
 //! that module's own private data, so a piece costs two atomic adds and
 //! nothing else. The counts are atomics, read without a lock of the
 //! layer's ([`now`]).
+//!
+//! The texture objects are counted by shape besides ([`Shape`], under a lock
+//! only a texture's making and its end take), for the account's line a minute
+//! (`crate::cardsave::account`): a pool's bytes alone do not say whether a
+//! texture is one the title draws to, a depth texture's twin or a picture.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -176,9 +182,91 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// What a texture object is on the card for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Use {
+    /// Draws or shaders write it: a target with memory of its own.
+    Target,
+    /// The layer's second texture of a depth texture shaders write ([`twin`]).
+    Twin,
+    /// Only read.
+    Picture,
+}
+
+/// The texture objects alike in the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Shape {
+    pub(crate) what: Use,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    /// Depth or layers.
+    pub(crate) layers: u16,
+    pub(crate) mips: u16,
+    pub(crate) samples: u32,
+    pub(crate) format: i32,
+}
+
+impl Shape {
+    fn of(desc: &D3D12_RESOURCE_DESC, twin: bool) -> Self {
+        let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let what = match (twin, (desc.Flags & written).0) {
+            (true, _) => Use::Twin,
+            (false, 0) => Use::Picture,
+            _ => Use::Target,
+        };
+        Self {
+            what,
+            width: desc.Width,
+            height: desc.Height,
+            layers: desc.DepthOrArraySize,
+            mips: desc.MipLevels,
+            samples: desc.SampleDesc.Count,
+            format: desc.Format.0,
+        }
+    }
+}
+
+/// The texture objects alive with memory of their own: how many of each shape,
+/// and their bytes. No lock is asked under it.
+static SHAPES: Mutex<BTreeMap<Shape, [u64; 2]>> = Mutex::new(BTreeMap::new());
+
+fn count_shape(shapes: &mut BTreeMap<Shape, [u64; 2]>, shape: Shape, bytes: u64, made: bool) {
+    let [n, all] = shapes.entry(shape).or_default();
+    if made {
+        (*n, *all) = (*n + 1, *all + bytes);
+    } else {
+        (*n, *all) = (n.saturating_sub(1), all.saturating_sub(bytes));
+        if *n == 0 {
+            shapes.remove(&shape);
+        }
+    }
+}
+
+/// The texture objects by shape, those that take the most first: the shape, how
+/// many, their bytes.
+pub(crate) fn shapes() -> Vec<(Shape, [u64; 2])> {
+    let shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<_> = shapes.iter().map(|(&shape, &counts)| (shape, counts)).collect();
+    drop(shapes);
+    all.sort_by_key(|&(_, [_, bytes])| std::cmp::Reverse(bytes));
+    all
+}
+
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
+    count_committed(pool, heap, resource, false);
+}
+
+/// [`committed`] for a texture the layer keeps beside a depth texture that
+/// shaders write (`crate::resource` `Twin`).
+pub(crate) fn twin(heap: &D3D12_HEAP_PROPERTIES, texture: &ID3D12Resource) {
+    count_committed(Pool::Textures, heap, texture, true);
+}
+
+fn count_committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource, twin: bool) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -188,7 +276,8 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    let texture = pool == Pool::Textures && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+    tag(resource, pool, place_of(heap), bytes, texture.then(|| Shape::of(&desc, twin)));
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -196,7 +285,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, None);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -223,15 +312,20 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
-/// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
+/// Counts `bytes` at `place` into `pool`, and into `shape`'s, until the host
+/// destroys `object`.
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, shape: Option<Shape>) {
     let object_at = object.as_raw() as usize;
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, object: object_at }));
+    let tag =
+        Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, object: object_at, shape }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    if let Some(shape) = shape {
+        count_shape(&mut SHAPES.lock().unwrap_or_else(|e| e.into_inner()), shape, bytes, true);
+    }
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -255,6 +349,8 @@ struct Tag {
     /// The object's address, never read through: for the alias pool's heaps
     /// (`crate::poolheap::heap_destroyed`).
     object: usize,
+    /// A texture object's ([`SHAPES`]).
+    shape: Option<Shape>,
 }
 
 #[repr(C)]
@@ -298,6 +394,9 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if let Some(shape) = tag.shape {
+                count_shape(&mut SHAPES.lock().unwrap_or_else(|e| e.into_inner()), shape, tag.bytes, false);
+            }
             if tag.pool == Pool::AliasPool {
                 crate::poolheap::heap_destroyed(tag.object);
             }
@@ -414,8 +513,10 @@ pub(crate) fn second() {
     if !crate::ram::start() {
         crate::heaps::second();
     }
-    // Where the card's memory goes (`LEONIDA_CARD_POOLS`).
+    // Where the card's memory goes (`LEONIDA_CARD_POOLS`), and the same once a
+    // minute in every run (`LEONIDA_CARD_ACCOUNT`).
     crate::cardsave::line();
+    crate::cardsave::account::second();
     // What no pool names, and how it grows (`LEONIDA_CARD_UNNAMED`).
     crate::unnamed::second();
     let start = *START.get_or_init(Instant::now);
@@ -585,9 +686,39 @@ pub(crate) fn continued(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVERY, MOST, continued, over_budget, take_pass, wanted};
+    use super::{BTreeMap, EVERY, MOST, Shape, Use, continued, count_shape, over_budget, take_pass, wanted};
     use crate::cardmem::Figures;
     use std::sync::atomic::AtomicBool;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn texture_objects_are_counted_by_what_they_are_for_and_leave_with_their_last() {
+        let desc = |flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1707,
+            Height: 960,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Flags: flags,
+            ..Default::default()
+        };
+        let target = Shape::of(&desc(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), false);
+        let depth = Shape::of(&desc(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), false);
+        let written = Shape::of(&desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), false);
+        assert_eq!([target, depth, written].map(|s| s.what), [Use::Target; 3]);
+        let twin = Shape::of(&desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), true);
+        let picture = Shape::of(&desc(D3D12_RESOURCE_FLAG_NONE), false);
+        assert_eq!((twin.what, picture.what), (Use::Twin, Use::Picture));
+        assert_ne!(twin, written, "a twin is not counted with a target of its shape");
+        let mut shapes = BTreeMap::new();
+        for (shape, bytes) in [(target, 7), (twin, 5), (target, 7)] {
+            count_shape(&mut shapes, shape, bytes, true);
+        }
+        assert_eq!((shapes[&target], shapes[&twin]), ([2, 14], [1, 5]));
+        count_shape(&mut shapes, target, 7, false);
+        count_shape(&mut shapes, twin, 5, false);
+        assert_eq!(shapes.into_iter().collect::<Vec<_>>(), [(target, [1, 7])]);
+    }
 
     const E: u64 = EVERY.as_millis() as u64;
 

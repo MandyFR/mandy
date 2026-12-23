@@ -758,6 +758,8 @@ pub(crate) struct Layout {
     get_u32: usize,
     get_i32: usize,
     get_f32: usize,
+    get_u64: usize,
+    get_pointer: usize,
     name: &'static str,
 }
 
@@ -771,6 +773,8 @@ const LAYOUTS: [Layout; 2] = [
         get_u32: 12,
         get_i32: 11,
         get_f32: 14,
+        get_u64: 15,
+        get_pointer: 8,
         name: "overloads in reverse order",
     },
     Layout {
@@ -782,6 +786,8 @@ const LAYOUTS: [Layout; 2] = [
         get_u32: 11,
         get_i32: 12,
         get_f32: 9,
+        get_u64: 8,
+        get_pointer: 15,
         name: "overloads in declared order",
     },
 ];
@@ -861,6 +867,46 @@ impl Map {
     pub(crate) fn get_u32(&self, name: &std::ffi::CStr) -> Option<u32> {
         self.get(self.layout.get_u32, name).map(|v| v as u32)
     }
+
+    fn get_u64(&self, name: &std::ffi::CStr) -> Option<u64> {
+        self.get(self.layout.get_u64, name)
+    }
+
+    /// A pointer the core put in the map, not null.
+    fn get_pointer(&self, name: &std::ffi::CStr) -> Option<usize> {
+        self.get(self.layout.get_pointer, name).map(|v| v as usize).filter(|&v| v != 0)
+    }
+}
+
+/// What the upscaler's features hold on the card by NGX's own count, in bytes,
+/// asked when one is made ([`features_bytes`]); 0: none made, or not said.
+static FEATURE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// For the account (`crate::cardsave::account`): [`FEATURE_BYTES`].
+pub(crate) fn card_bytes() -> Option<u64> {
+    Some(FEATURE_BYTES.load(Relaxed)).filter(|&bytes| bytes != 0)
+}
+
+/// Asks NGX what its features of the kind hold on the card
+/// (`NGX_DLSS_GET_STATS` of `nvsdk_ngx_helpers.h`, `NGX_DLSSD_GET_STATS` of the
+/// ray reconstruction's: a call the capability map holds, then its answer).
+/// Called with [`LOCK`] held.
+fn features_bytes(ngx: &Ngx, rr: bool) -> Option<u64> {
+    let mut caps = std::ptr::null_mut();
+    // SAFETY: the core's export; it writes the map's pointer.
+    if !succeeded(unsafe { (ngx.capability)(&mut caps) }) || caps.is_null() {
+        return None;
+    }
+    let map = Map { params: caps, layout: ngx.layout };
+    let bytes = map.get_pointer(if rr { c"DLSSDGetStatsCallback" } else { c"DLSSGetStatsCallback" }).and_then(|call| {
+        // SAFETY: the core's own function for this map, of that signature.
+        let call: unsafe extern "C" fn(*mut Params) -> u32 = unsafe { std::mem::transmute(call) };
+        // SAFETY: a live map.
+        succeeded(unsafe { call(caps) }).then(|| map.get_u64(c"SizeInBytes")).flatten()
+    });
+    // SAFETY: a map from `capability`, which the caller destroys.
+    unsafe { (ngx.destroy)(caps) };
+    bytes
 }
 
 /// The core's functions and what init gave.
@@ -1927,6 +1973,8 @@ fn make_feature(
     }
     CREATED.fetch_add(1, Relaxed);
     note_feature(render, output, quality, preset);
+    let held = features_bytes(ngx, rr);
+    FEATURE_BYTES.store(held.unwrap_or_default(), Relaxed);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -1938,8 +1986,9 @@ fn make_feature(
     );
     tracing::info!(
         card_mb = took.map(|t| t >> 20),
+        ngx_mb = held.map(|b| b >> 20),
         "DLSS: the feature's cost on the card (card_mb: the card's own memory in use by the system's count, after \
-         its making less before)"
+         its making less before; ngx_mb: what NGX says its features hold)"
     );
     Some(Feature {
         handle: handle as usize,
@@ -2973,6 +3022,43 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    /// `LEONIDA_DLSS_PATH` names the folder of `nvngx_dlss.dll`.
+    #[test]
+    #[ignore = "needs an NVIDIA RTX card and LEONIDA_DLSS_PATH"]
+    fn ngx_says_what_a_feature_holds_on_the_card() {
+        use super::*;
+        println!("{}", prepare().expect("NGX"));
+        let ngx = ngx().expect("NGX ready");
+        assert_eq!({ let _held = lock(); features_bytes(ngx, false) }.unwrap_or_default(), 0, "no feature made yet");
+        let ctx = Context {
+            flags: FFX_HDR | FFX_DEPTH_INVERTED,
+            max_render: [1712, 960],
+            max_upscale: [2560, 1440],
+            feature: Mutex::new(None),
+            rr_feature: Mutex::new(None),
+            dispatches: AtomicU64::new(0),
+            refused: Mutex::new(None),
+            last_rr: Mutex::new(None),
+            fsr: None,
+        };
+        let host = crate::host::host().expect("a device");
+        for (render, output) in [([1712, 960], [2560, 1440]), ([1920, 1080], [3840, 2160])] {
+            let list = host.new_list().expect("a list");
+            let made = {
+                let _held = lock();
+                make_feature(ngx, &ctx, list.list.as_raw(), render, output, false, false)
+            };
+            let feature = made_on(&list, made).expect("a feature");
+            list.close();
+            host.execute(&[&list]);
+            let held = { let _held = lock(); features_bytes(ngx, false) }.expect("a count");
+            println!("{render:?} to {output:?}: {} MB by NGX's count ({:?} said at its making)", held >> 20, card_bytes().map(|b| b >> 20));
+            assert!((20 << 20..2 << 30).contains(&held), "{held}");
+            assert_eq!(card_bytes(), Some(held));
+            drop(feature);
+        }
+    }
 
     #[test]
     fn a_feature_lives_as_long_as_the_list_it_was_made_on_used_or_not() {

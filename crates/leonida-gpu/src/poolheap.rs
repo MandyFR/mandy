@@ -714,8 +714,14 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Whether a layout's line was said at `INFO` once ([`lay_out_with`]).
 static FORMAT_SAID: AtomicBool = AtomicBool::new(false);
 /// Of the layout made last: members, the bytes of a host copy each, the
-/// heaps' bytes.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// heaps' bytes, the title's own pages under the members.
+static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The bytes of the title's pages under the members of the layout made last
+/// (`crate::cardsave::account`).
+pub(crate) fn title_pages() -> u64 {
+    LAST[3].load(Relaxed)
+}
 
 /// The title made `object`, of host description `desc`, at `[address,
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
@@ -1278,6 +1284,17 @@ fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
     apart
 }
 
+/// Whether `a` and `b` have bytes on one page and none of them in common there:
+/// the title may use both at once. (Where they have some in common on every
+/// page they share, it can only use one after the other.)
+fn side_by_side(a: &[Span], b: &[Span]) -> bool {
+    a.iter().any(|&(page, ..)| {
+        let on = |spans: &[Span]| spans.iter().copied().filter(|s| s.0 == page).collect::<Vec<_>>();
+        let theirs = on(b);
+        !theirs.is_empty() && common_bytes(&on(a), &theirs) == 0
+    })
+}
+
 /// The formats whose members share with no other (module comment, "Formats
 /// kept apart"): `LEONIDA_ALIAS_OWN`, DXGI format numbers above 0
 /// separated by commas or spaces; not set, [`Own::DEFAULT`]; empty or an off
@@ -1724,12 +1741,13 @@ fn lay_out_with(
     // In tiles, a pair that overlaps only in part on a page it shares is
     // kept apart ([`kept_apart`]): no heap tile in common. (The placed
     // layout is left as it was by this rule: its image is the reference;
-    // the format rules below hold in both.) With
-    // `LEONIDA_CARD_TIMES` the layout is made without the rule too, for
-    // what it costs.
+    // the format rules below hold in both.) For the first layout's line, and
+    // with `LEONIDA_CARD_TIMES`, the layout is made without the rule too, for
+    // what it costs, and for the pairs side by side alone ([`side_by_side`]).
+    let first_line = !FORMAT_SAID.load(Relaxed);
     let rules = apart::Rules::current();
     let as_pages = rules.any().then(|| shares.clone());
-    let as_title = (tiled && !rules.any() && crate::cardzones::times()).then(|| shares.clone());
+    let as_title = (tiled && !rules.any() && (first_line || crate::cardzones::times())).then(|| shares.clone());
     let apart = if tiled && !rules.limit {
         let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
         kept_apart(&spans, &mut shares)
@@ -1742,7 +1760,6 @@ fn lay_out_with(
     // ([`format_costs`]). With a list for `LEONIDA_ALIAS_OWN` and a member
     // of its formats, the layout is made without the list too, for what it
     // costs against the card's room ([`keeps_own`]).
-    let first_line = !FORMAT_SAID.load(Relaxed);
     let by_format = (first_line || crate::cardzones::times()) && !rules.any();
     let room = room.filter(|_| ones.iter().any(|o| own.contains(&o.desc.Format.0)));
     let formed: Vec<Formed> = ones.iter().map(|o| Formed { desc: o.desc, bytes: o.bytes, spans: &o.spans }).collect();
@@ -1761,8 +1778,8 @@ fn lay_out_with(
     let mut tops: Vec<(u64, u64)> = vec![(0, PAGE as u64); heaps_n];
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let mut uses = None;
-    // Heap tiles the rule costs (`LEONIDA_CARD_TIMES`).
-    let mut apart_cost: Option<i64> = None;
+    // Heap tiles the rule costs, the pairs side by side and what they alone cost.
+    let mut apart_cost: Option<(i64, usize, i64)> = None;
     // What the two rules of [`apart`] cost over the layout without them, and the
     // members the HDR one keeps on their own.
     let mut keeps: Option<(usize, i64)> = None;
@@ -1832,7 +1849,18 @@ fn lay_out_with(
             if let Some(as_title) = &as_title {
                 // The rule's own cost: before the rules by format.
                 let before = layers.before.as_deref().map_or(full, tiles_of);
-                apart_cost = Some(before - tiles_of(as_title));
+                let title = tiles_of(as_title);
+                let mut beside = as_title.clone();
+                let mut pairs = 0;
+                for i in 0..ones.len() {
+                    for j in i + 1..ones.len() {
+                        if beside[i][j] && side_by_side(&ones[i].spans, &ones[j].spans) {
+                            (beside[i][j], beside[j][i]) = (false, false);
+                            pairs += 1;
+                        }
+                    }
+                }
+                apart_cost = Some((before - title, pairs, tiles_of(&beside) - title));
             }
             Some((input, laid))
         } else {
@@ -1962,6 +1990,7 @@ fn lay_out_with(
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own_each, Relaxed);
     LAST[2].store(held, Relaxed);
+    LAST[3].store((by_page.len() * PAGE) as u64, Relaxed);
     // The counter: the reservation, the title's pages under its members,
     // what the host holds for them. A few a run (the start and frame
     // resets): at info with LEONIDA_CARD_TIMES.
@@ -1972,14 +2001,16 @@ fn lay_out_with(
         own_each,
     };
     let whole = if tiled { ones.iter().filter(|o| o.whole).count() } else { ones.len() };
-    // In tiles: the pairs kept apart, and with `LEONIDA_CARD_TIMES` the
-    // heap they cost against the layout without the rule.
+    // In tiles: the pairs kept apart, and where it was measured the heap they
+    // cost against the layout without the rule.
     let apart_text = match (tiled, apart_cost) {
         (false, _) => String::new(),
         (true, None) => format!("; {apart} pairs overlapping in part on a shared page kept apart"),
-        (true, Some(tiles)) => format!(
-            "; {apart} pairs overlapping in part on a shared page kept apart, {} KiB of heap for it",
-            tiles * (PAGE as i64 >> 10)
+        (true, Some((tiles, beside, theirs))) => format!(
+            "; {apart} pairs overlapping in part on a shared page kept apart, {} KiB of heap for it, of them {beside} with \
+             no byte in common on a page, {} KiB for those alone",
+            tiles * (PAGE as i64 >> 10),
+            theirs * (PAGE as i64 >> 10)
         ),
     };
     // By format: the pairs, the list, and the heap they cost where it was
@@ -2791,7 +2822,8 @@ mod tile_tests {
     use super::tiles::{Member, Uses, heap_byte, lay_out, runs, sound};
     use super::{
         Block, D3D12_RESOURCE_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, Pending, Span, buffer_desc, common_bytes,
-        heap_bytes, in_part, kept_apart, largest, pack_placed, page_slots, reserved_desc, tiles_for, whole_in_tiles,
+        heap_bytes, in_part, kept_apart, largest, pack_placed, page_slots, reserved_desc, side_by_side, tiles_for,
+        whole_in_tiles,
     };
 
     const T: u64 = 64 << 10;
@@ -2866,6 +2898,20 @@ mod tile_tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn a_pair_side_by_side_on_a_page_is_told_from_one_that_overlaps_there() {
+        // Pages 1 and 2 whole; the first half of page 2; its second half and
+        // page 3.
+        let whole = full(&[1, 2]);
+        let first = vec![(page(2), 0, P / 2)];
+        let second = vec![(page(2), P / 2, P), (page(3), 0, P)];
+        assert!(side_by_side(&first, &second) && side_by_side(&second, &first));
+        assert!(!side_by_side(&whole, &first) && !side_by_side(&whole, &second));
+        assert!(!side_by_side(&full(&[1]), &full(&[3])), "no page in common");
+        // All three pairs are in part.
+        assert!(in_part(&whole, &first) && in_part(&whole, &second) && in_part(&first, &second));
     }
 
     #[test]

@@ -8,6 +8,8 @@
 
 use std::sync::OnceLock;
 
+pub(crate) mod account;
+
 /// `LEONIDA_CARD_POOLS=1`: [`line`] is written.
 fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
