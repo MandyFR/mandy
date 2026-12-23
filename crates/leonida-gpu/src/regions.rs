@@ -518,6 +518,32 @@ fn taken_met(at: usize, len: usize) -> String {
     met.join(", ")
 }
 
+/// The frames after a buffer was taken in which a view of its memory's
+/// earlier use may still be asked for ([`ask_reaches_taken`]): the lists of
+/// the frame under way and of the one before it, and the slots nothing reads
+/// any more that are made again because the memory changed.
+const JUST_TAKEN: u64 = 3;
+
+/// Whether every taken buffer sharing a byte with `[at, at + len)` was taken
+/// within the last [`JUST_TAKEN`] frames.
+fn met_just_taken(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    let owned = owned_map();
+    let frames = TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    just_taken(
+        crate::frame::current(),
+        meeting(&owned.map, at, end).filter(|r| r.2 == Owner::Taken).map(|r| frames.get(&r.0).copied()),
+    )
+}
+
+/// [`met_just_taken`] of the frames (`None`: not known) the buffers met were
+/// taken in, at frame `now`. Not for no buffer, nor for one of an unknown
+/// frame.
+fn just_taken(now: u64, mut taken_in: impl Iterator<Item = Option<u64>>) -> bool {
+    let recent = |frame: Option<u64>| frame.is_some_and(|frame| now.saturating_sub(frame) <= JUST_TAKEN);
+    taken_in.next().is_some_and(recent) && taken_in.all(recent)
+}
+
 /// How many of a kind of read of bytes the GPU does not keep in title
 /// memory are said one by one ([`stale_read`], [`window_over_taken`]);
 /// after them, each one that doubles the count.
@@ -1693,6 +1719,8 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
 /// Asks through windows of title memory that read part of a taken buffer,
 /// since the start.
 pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones of a view of the memory's use just before.
+static WINDOW_READS_EARLIER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 std::thread_local! {
@@ -1707,11 +1735,35 @@ std::thread_local! {
 /// since the buffer was taken ([`skipped`]), not what the GPU wrote into
 /// the buffer. Counted, and said as an error, the
 /// first [`SAID_EACH`] one by one with the buffers met and the frame.
+///
+/// Not an error while every buffer met was only just taken ([`JUST_TAKEN`]):
+/// the title put the memory to another use (a change of the upscaler's
+/// quality or of a detail level lets a pool go and makes another there), and
+/// the view asked for is of the use before, whose bytes the window still
+/// has. Said once, as a warning: in the test runs with a setting changed in
+/// play every such error was of the frame after. A view that is still asked
+/// for later is said as an error then.
 #[cold]
 pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     #[cfg(test)]
     LAST_WINDOW_READ.with(|last| last.set((at, len)));
-    let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
+    let all = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
+    if met_just_taken(at, len) {
+        if WINDOW_READS_EARLIER.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                len,
+                asker = %asker,
+                frame = crate::frame::current(),
+                buffers = %taken_met(at, len),
+                "memory the GPU owns: a view of what the title kept there before is asked for, right after it put \
+                 the memory to another use (as at a change of settings in play); it shows the bytes of before (said \
+                 once; one asked for later than that is an error)"
+            );
+        }
+        return;
+    }
+    let nth = all - WINDOW_READS_EARLIER.load(Relaxed).min(all - 1);
     if nth <= SAID_EACH || nth.is_power_of_two() {
         tracing::error!(
             at = format_args!("{at:#x}"),
@@ -2003,6 +2055,19 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view asked for right after its memory was put to another use is one of the use before; one asked for later,
+    /// or that also meets a buffer of longer ago (or of an unknown frame), is a wrong read.
+    #[test]
+    fn only_a_view_asked_for_right_after_is_of_the_use_before() {
+        let met = |now, taken: &[Option<u64>]| just_taken(now, taken.iter().copied());
+        assert!(met(5267, &[Some(5266), Some(5266)]), "a change of the upscaler's quality in play");
+        assert!(met(5267, &[Some(5267)]));
+        assert!(met(5269, &[Some(5266)]) && !met(5270, &[Some(5266)]), "the bound");
+        assert!(!met(676_905, &[Some(676_700)]), "still asked for 205 frames later");
+        assert!(!met(5267, &[Some(5266), Some(4000)]));
+        assert!(!met(5267, &[Some(5266), None]) && !met(5267, &[None]) && !met(5267, &[]));
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {
