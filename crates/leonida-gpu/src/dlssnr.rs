@@ -27,8 +27,10 @@
 //! 1. `encode`: the output, tone mapped by its largest channel (hues stay)
 //!    and gamma encoded, into `shown`;
 //! 2. the network, from `shown` into `reworked`;
-//! 3. `decode`: the output times what the network changed (`reworked` over
-//!    `shown`, both linear again), clamped. Black stays black.
+//! 3. `decode`: the network's answer, linear again, times what `encode`
+//!    divided by: the output times what the network changed, in the
+//!    network's own hue. At most eight times as bright as it was, so that
+//!    what the network still answers of a brighter frame before shows little.
 //!
 //! Without the context's FFX_HDR the output is already such a picture: it is
 //! copied as it is, and what the network made of it is written back.
@@ -489,6 +491,9 @@ RWTexture2D<float4> reworked : register(u2);
 static const float GAMMA = 2.2;
 // The linear level the tone map takes to one half.
 static const float HALF = 1.0;
+// How many times brighter than it was the network may make a pixel, and the level below which it counts as this dark.
+static const float BRIGHTER = 8.0;
+static const float DARK = 1e-3;
 float3 to_linear(float3 c) { return pow(saturate(c), GAMMA); }
 
 [numthreads(8, 8, 1)]
@@ -515,14 +520,19 @@ void decode(uint3 id : SV_DispatchThreadID) {
         if (!any(isnan(made)) && !any(isinf(made))) upscaled[id.xy] = float4(saturate(made), c.a);
         return;
     }
-    float3 before = to_linear(shown[id.xy].rgb);
-    float3 after = to_linear(reworked[id.xy].rgb);
-    if (any(isnan(after)) || any(isinf(after))) return;
-    // The change as a ratio; near black as a difference (a ratio there is noise).
-    float3 ratio = clamp(after / max(before, 1e-3), 0.0, 8.0);
-    float3 dark = step(before, 1e-3);
-    float3 rgb = lerp(c.rgb * ratio, c.rgb + (after - before) * HALF, dark);
-    upscaled[id.xy] = float4(max(rgb, 0.0), c.a);
+    float3 made = reworked[id.xy].rgb;
+    if (any(isnan(made)) || any(isinf(made))) return;
+    float3 was = c.rgb;
+    if (any(isnan(was)) || any(isinf(was))) was = 0.0;
+    float largest = max(max(max(was.r, was.g), was.b), 0.0);
+    // The answer taken back by what `encode` divided by: the picture times what the network changed, in one colour.
+    float3 rgb = to_linear(made) * (HALF + largest);
+    // At most so much brighter than it was, all three channels by the same factor: a channel held back or let go by
+    // itself tints the dark edges on which the network still answers the bright picture of a frame before.
+    float most = BRIGHTER * max(largest, DARK);
+    float brightest = max(max(rgb.r, rgb.g), rgb.b);
+    if (brightest > most) rgb *= most / brightest;
+    upscaled[id.xy] = float4(rgb, c.a);
 }
 "#;
 
@@ -572,9 +582,14 @@ struct Passes {
 
 impl Passes {
     fn new(device: &ID3D12Device) -> windows::core::Result<Passes> {
+        Self::of(PASSES, device)
+    }
+
+    /// [`Passes::new`] with `source` for [`PASSES`] (the tests give an earlier one).
+    fn of(source: &str, device: &ID3D12Device) -> windows::core::Result<Passes> {
         use windows::core::s;
-        let encode = crate::host::compile(PASSES, s!("encode"), s!("cs_5_1"))?;
-        let decode = crate::host::compile(PASSES, s!("decode"), s!("cs_5_1"))?;
+        let encode = crate::host::compile(source, s!("encode"), s!("cs_5_1"))?;
+        let decode = crate::host::compile(source, s!("decode"), s!("cs_5_1"))?;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
             NumDescriptors: 3,
@@ -1469,5 +1484,208 @@ mod tests {
         for entry in [s!("encode"), s!("decode")] {
             assert!(crate::host::compile(PASSES, entry, s!("cs_5_1")).is_ok());
         }
+    }
+
+    /// What `encode` then `decode` make of `pixels` (the title's linear colour and what the network answers for it, both
+    /// linear, the answer as a share of the picture shown: `None` gives the picture back as shown), on the software
+    /// device, so that no card is needed.
+    fn through_the_passes(passes: &str, pixels: &[([f32; 3], Option<[f32; 3]>)]) -> Vec<[f32; 3]> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let size = [pixels.len() as u32, 1];
+        let pitch = (size[0] * 16).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        // SAFETY: plain D3D12 calls on objects of this function, which waits for the device before it reads or leaves.
+        unsafe {
+            let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let warp: IDXGIAdapter = dxgi.EnumWarpAdapter().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let buffer = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(pitch),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).unwrap();
+                made.unwrap()
+            };
+            let picture = || {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: FORMAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let state = D3D12_RESOURCE_STATE_COPY_DEST;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).unwrap();
+                made.unwrap()
+            };
+            let fill = |rows: Vec<[f32; 4]>| {
+                let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut at = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut at)).unwrap();
+                std::ptr::copy_nonoverlapping(rows.as_ptr(), at.cast::<[f32; 4]>(), rows.len());
+                up.Unmap(0, None);
+                up
+            };
+            let footprint = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: FORMAT,
+                            Width: size[0],
+                            Height: size[1],
+                            Depth: 1,
+                            RowPitch: pitch,
+                        },
+                    },
+                },
+            };
+            let level = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let passes = super::Passes::of(passes, &device).unwrap();
+            let (upscaled, shown, reworked) = (picture(), picture(), picture());
+            let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let run = |ran: u64, record: &dyn Fn(&ID3D12GraphicsCommandList)| {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, kind, &allocator, None::<&ID3D12PipelineState>).unwrap();
+                record(&list);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                queue.Signal(&fence, ran).unwrap();
+                while fence.GetCompletedValue() < ran {
+                    std::thread::yield_now();
+                }
+            };
+            use windows::core::Interface;
+            // As a list asks for it: `COPY_DEST` before, `WRITTEN` after.
+            let into = |list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, from: &ID3D12Resource| {
+                list.CopyTextureRegion(&level(texture), 0, 0, 0, &footprint(from), None);
+                super::transition(list, texture, [D3D12_RESOURCE_STATE_COPY_DEST, super::WRITTEN]);
+            };
+            let colour = fill(pixels.iter().map(|(c, _)| [c[0], c[1], c[2], 0.25]).collect());
+            // The network's answer, gamma encoded as `shown` is.
+            let answer = fill(
+                pixels
+                    .iter()
+                    .map(|(c, answer)| {
+                        let largest = c.iter().fold(0.0f32, |a, &b| a.max(b));
+                        let answer = answer.unwrap_or_else(|| c.map(|v| v.max(0.0) / (1.0 + largest)));
+                        let [r, g, b] = answer.map(|v| v.powf(1.0 / 2.2));
+                        [r, g, b, 1.0]
+                    })
+                    .collect(),
+            );
+            let three = [(&upscaled, FORMAT), (&shown, FORMAT), (&reworked, FORMAT)];
+            run(1, &|list| {
+                into(list, &upscaled, &colour);
+                into(list, &reworked, &answer);
+                super::transition(list, &shown, [D3D12_RESOURCE_STATE_COPY_DEST, super::WRITTEN]);
+                passes.dispatch(&device, list, &passes.encode, three, size, true);
+            });
+            run(2, &|list| {
+                passes.dispatch(&device, list, &passes.decode, three, size, true);
+                super::transition(list, &upscaled, [super::WRITTEN, D3D12_RESOURCE_STATE_COPY_SOURCE]);
+                list.CopyTextureRegion(&footprint(&back), 0, 0, 0, &level(&upscaled), None);
+            });
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let made = std::slice::from_raw_parts(at.cast::<[f32; 4]>(), pixels.len());
+            assert!(made.iter().all(|c| c[3] == 0.25), "alpha is the title's: {made:?}");
+            let made = made.iter().map(|c| [c[0], c[1], c[2]]).collect();
+            back.Unmap(0, None);
+            made
+        }
+    }
+
+    /// What `decode` made of the network's change up to 2.1.4: each channel of its own, by a ratio of at most 8 or,
+    /// at 0.001 or less, by the whole difference.
+    const DECODE_BEFORE: &str = r#"
+    float3 before = to_linear(shown[id.xy].rgb);
+    float3 after = to_linear(reworked[id.xy].rgb);
+    if (any(isnan(after)) || any(isinf(after))) return;
+    float3 ratio = clamp(after / max(before, 1e-3), 0.0, 8.0);
+    float3 dark = step(before, 1e-3);
+    float3 rgb = lerp(c.rgb * ratio, c.rgb + (after - before) * HALF, dark);
+    upscaled[id.xy] = float4(max(rgb, 0.0), c.a);
+}
+"#;
+
+    /// The green smear along the eaves of a roof as the camera moves (#3858): a dark pixel lit by the blue of the sky,
+    /// for which the network still answers the sky that was there. Blue alone was over 0.001 and held to 8 times what
+    /// it was, red and green took the sky's whole: green. The pixel keeps the colour the network gave it, no more than
+    /// 8 times as bright as it was.
+    #[test]
+    fn a_dark_edge_before_a_bright_sky_takes_no_colour_of_its_own() {
+        let eave = [0.0006, 0.0009, 0.0013];
+        let sky = [0.30, 0.45, 0.60];
+        let cases = [(eave, Some(sky)), ([0.0009, 0.0013, 0.0009], Some(sky)), ([0.004, 0.0009, 0.0009], Some(sky))];
+        // Seen to fail: green is 30 times blue.
+        let old = PASSES.find("void decode(").and_then(|at| PASSES[at..].find("float4 c = ").map(|c| at + c));
+        let old = old.and_then(|at| PASSES[at..].find("        return;\n    }\n").map(|e| at + e + "        return;\n    }\n".len()));
+        let old = format!("{}{DECODE_BEFORE}", &PASSES[..old.expect("the place `decode` goes on at")]);
+        let [r, g, b] = through_the_passes(&old, &cases)[0];
+        assert!(g > 0.4 && b < 0.02 && r > 0.25, "as before: {r} {g} {b}");
+        for ((colour, _), made) in cases.iter().zip(through_the_passes(PASSES, &cases)) {
+            let [r, g, b] = made;
+            assert!((r / b - 0.5).abs() < 0.02 && (g / b - 0.75).abs() < 0.02, "the sky's hue: {made:?}");
+            let was = colour.iter().fold(0.001f32, |a, &c| a.max(c));
+            assert!((b / was - 8.0).abs() < 0.1, "8 times as bright at most: {made:?} from {colour:?}");
+        }
+    }
+
+    /// What the network leaves alone comes back as it was, dark or far above 1, and a change it makes is the one it
+    /// made before; a pixel that is no number, or that the network answers with none, takes no harm.
+    #[test]
+    fn the_networks_change_is_given_to_the_picture_and_nothing_else() {
+        let same = [[0.5, 0.4, 0.3], [10.0, 11.0, 12.0], [900.0, 2.0, 0.1], [0.0005, 0.0002, 0.0001], [2.0, 0.0, 0.0], [0.0; 3]];
+        let shown = |c: [f32; 3], by: [f32; 3]| {
+            let largest = c.iter().fold(0.0f32, |a, &b| a.max(b));
+            Some([0, 1, 2].map(|i| c[i] * by[i] / (1.0 + largest)))
+        };
+        let mut cases: Vec<_> = same.iter().map(|&c| (c, None)).collect();
+        let tint = [1.2, 0.9, 1.05];
+        cases.push(([0.5, 0.4, 0.3], shown([0.5, 0.4, 0.3], tint)));
+        cases.push(([6.0, 7.0, 8.0], shown([6.0, 7.0, 8.0], tint)));
+        cases.push(([f32::NAN, 1.0, 1.0], Some([0.0; 3])));
+        let made = through_the_passes(PASSES, &cases);
+        let near = |made: [f32; 3], want: [f32; 3]| {
+            made.iter().zip(want).all(|(m, w)| (m - w).abs() <= 1e-6 + w * 2e-3)
+        };
+        for (c, m) in same.iter().zip(&made) {
+            assert!(near(*m, *c), "{c:?} came back as {m:?}");
+        }
+        assert!(near(made[6], [0.6, 0.36, 0.315]), "{:?}", made[6]);
+        assert!(near(made[7], [7.2, 6.3, 8.4]), "{:?}", made[7]);
+        assert!(made[8].iter().all(|v| v.is_finite()), "{:?}", made[8]);
     }
 }
