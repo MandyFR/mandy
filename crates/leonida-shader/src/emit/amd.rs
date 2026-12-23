@@ -484,7 +484,7 @@ pub static TABLE_ATOMICS: AmdForm = AmdForm::on_intel("LEONIDA_TABLE_ATOMICS");
 pub(super) const HISTOGRAMS: u64 = 0x214c_ae4f_6e1e_f745;
 
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 19] = [
+static FORMS: [&AmdForm; 22] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
