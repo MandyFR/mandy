@@ -12,7 +12,8 @@
 //! ([`leonida_gpu::betweenruns::Who`]): `between`, the render thread outside its
 //! phases; `waiting`, the render thread in them and in none of its own;
 //! `update`, the update thread while the render thread is outside its phases;
-//! `submit`, the thread in the title's queue calls and present.
+//! `submit`, the thread in the title's queue calls and present; `tick`, the
+//! thread of `LEONIDA_MIP_TICK_BESIDE` while it makes a tick.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,7 +32,12 @@ enum What {
     /// The thread that records a phase.
     Phase(usize),
     Frame(Who),
+    /// The thread that makes the textures' tick (`LEONIDA_MIP_TICK_BESIDE`),
+    /// while it makes one: `tick`.
+    Tick,
 }
+
+const TICK: &str = "tick";
 
 /// The names of the frame's own threads, as asked for and as said.
 const FRAME: [(&str, Who); 4] =
@@ -39,6 +45,9 @@ const FRAME: [(&str, Who); 4] =
 
 impl What {
     fn of(text: &str) -> Option<What> {
+        if text.eq_ignore_ascii_case(TICK) {
+            return Some(What::Tick);
+        }
         let frame = FRAME.iter().find(|f| f.0.eq_ignore_ascii_case(text)).map(|f| What::Frame(f.1));
         frame.or_else(|| text.parse().ok().map(What::Phase))
     }
@@ -49,6 +58,7 @@ impl What {
         match self {
             What::Phase(id) => phasework::recorder(id),
             What::Frame(who) => betweenruns::at(who),
+            What::Tick => crate::mips::ticking(),
         }
     }
 }
@@ -57,6 +67,7 @@ impl std::fmt::Display for What {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             What::Phase(id) => id.fmt(f),
+            What::Tick => f.write_str(TICK),
             What::Frame(who) => f.write_str(FRAME.iter().find(|n| n.1 == *who).map_or("?", |n| n.0)),
         }
     }
@@ -286,6 +297,7 @@ mod tests {
         let named = asked(Some("62,between, Submit,nobody")).unwrap();
         assert_eq!(named, [What::Phase(62), What::Frame(Who::Between), What::Frame(Who::Submit)]);
         assert_eq!(named.iter().map(What::to_string).collect::<Vec<_>>(), ["62", "between", "submit"]);
+        assert_eq!((What::of("tick"), What::Tick.to_string().as_str()), (Some(What::Tick), "tick"));
         assert!(FRAME.iter().all(|&(name, who)| What::of(name) == Some(What::Frame(who))));
     }
 

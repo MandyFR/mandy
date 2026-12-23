@@ -652,6 +652,59 @@ fn prefer(thread: *mut c_void) {
     let Some(mask) = preferred() else { return };
     static IDS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
     let Some(ids) = IDS.get_or_init(|| cpu_sets_of(mask)) else { return };
+    select(thread, ids);
+}
+
+/// The processors of `cores` (class, processors) of the fastest class within
+/// `allowed`; `None` where all are of one class, or none of them is allowed.
+fn fastest_of(cores: &[(u8, u64)], allowed: u64) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    if cores.iter().all(|core| core.0 == fastest) {
+        return None;
+    }
+    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0u64, |all, core| all | core.1) & allowed;
+    (fast != 0).then_some(fast)
+}
+
+/// [`fastest_of`] this processor for this process. Read once.
+fn fastest() -> Option<u64> {
+    static FASTEST: OnceLock<Option<u64>> = OnceLock::new();
+    *FASTEST.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        fastest_of(&classed_cores().ok()?, allowed as u64)
+    })
+}
+
+/// Whether the calling thread is on one of a hybrid processor's slower cores
+/// now; `None` where the processor has one kind of core.
+pub fn on_a_slower_core() -> Option<bool> {
+    let fast = fastest()?;
+    let now = host!("kernel32.dll", "GetCurrentProcessorNumber": extern "system" fn() -> u32)();
+    Some(now >= 64 || fast & 1 << now == 0)
+}
+
+/// Called first by a thread of the layer's that does alone, once a frame, what
+/// one of the title's own threads did, and is waited for: bound as the frame
+/// threads are where the title's threads are (`LEONIDA_CORES`); else a hybrid
+/// processor's fastest cores as a preference (CPU sets, no mask): woken for a few
+/// milliseconds a frame, such a thread may be put on a slower one
+/// ([`on_a_slower_core`]).
+pub fn short_and_waited_for() {
+    if bound_to().is_some() {
+        return frame_thread();
+    }
+    if let Some(ids) = fastest().and_then(cpu_sets_of).filter(|ids| !ids.is_empty()) {
+        select(current_thread(), &ids);
+    }
+}
+
+/// Gives `thread` the CPU sets `ids`.
+fn select(thread: *mut c_void, ids: &[u32]) {
     let Some(set) = crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets") else { return };
     // SAFETY: the host exports it with this signature.
     let set: extern "system" fn(*mut c_void, *const u32, u32) -> i32 = unsafe { std::mem::transmute(set) };
@@ -1042,6 +1095,23 @@ mod tests {
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    /// The fastest class of a hybrid processor, within what the process has;
+    /// nothing on one whose cores are alike.
+    #[test]
+    fn the_fastest_cores_are_told_only_where_there_are_slower_ones() {
+        use super::fastest_of;
+        // Core Ultra 7 155H: performance cores 0-1 and 10-19 (class 2), the
+        // others of class 1.
+        let pairs = [0b11u64].into_iter().chain((0..5).map(|i| 0b11u64 << (10 + 2 * i))).map(|mask| (2u8, mask));
+        let ones = (2..10).chain(20..22).map(|i| (1u8, 1u64 << i));
+        let ultra: Vec<_> = pairs.chain(ones).collect();
+        assert_eq!(fastest_of(&ultra, u64::MAX), Some(0xF_FC03));
+        assert_eq!(fastest_of(&ultra, 0xFFF), Some(0xC03), "within the process's");
+        assert_eq!(fastest_of(&ultra, 0x3FC), None, "none of them the process's");
+        assert_eq!(fastest_of(&[(0, 0b11), (0, 0b1100)], u64::MAX), None);
+        assert_eq!(fastest_of(&[], u64::MAX), None);
+    }
 
     #[test]
     fn few_like_cores_are_sixteen_processors_of_one_class_at_most() {
