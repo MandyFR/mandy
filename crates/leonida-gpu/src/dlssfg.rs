@@ -1249,9 +1249,11 @@ struct Inputs {
 /// the pairs it reads ([`pick_copies`]), up to [`MOST_COPIES`].
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
-/// The most pairs of copies kept apart for Intel's swap chain: the two it
-/// keeps (`crate::xefg`), the one a list of ours names until it has run, and
-/// the one the next dispatch writes.
+/// The most pairs of copies kept apart for Intel's swap chain. With the
+/// title's frames under way the pairs of the last four frames are often all
+/// held (the two Intel's swap chain keeps, `crate::xefg`, let go only once the
+/// card has run what was submitted then; the lists still to run); the next
+/// dispatch then writes the one given the longest ago ([`pick_copies`]).
 const MOST_COPIES: usize = 4;
 
 /// Inputs by the title list their dispatch was recorded into, until that
@@ -1286,9 +1288,9 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
-/// Frames given no inputs since the start: every pair of copies still read
-/// by Intel's swap chain ([`pick_copies`]).
-static COPIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Frames since the start whose dispatch found every pair of copies held and
+/// wrote the one given the longest ago ([`pick_copies`]).
+static COPIES_OLDEST: AtomicU64 = AtomicU64::new(0);
 /// Features made anew after a `PlatformError` ([`remakes_after`]), since the start.
 static PLATFORM_REMADE: AtomicU64 = AtomicU64::new(0);
 
@@ -1429,16 +1431,9 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let keys = [depth_key, vectors_key];
     match pick_copies(&mut set, |c| c.made_for == keys, crate::xefg::keeps_inputs(), MOST_COPIES) {
         Picked::Reused(copies) => return Some(copies),
-        Picked::Full => {
-            COPIES_REFUSED.fetch_add(1, Relaxed);
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    "frame generation: every pair of input copies is still read by Intel's swap chain; this frame \
-                     gives it no inputs (said once; counted)"
-                );
-            }
-            return None;
+        Picked::Oldest(copies) => {
+            COPIES_OLDEST.fetch_add(1, Relaxed);
+            return Some(copies);
         }
         Picked::Make => {}
     }
@@ -1468,10 +1463,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 enum Picked<T> {
     /// A pair that fits, free to be written.
     Reused(Arc<T>),
+    /// All are held and there is no room for another: the one given the longest ago.
+    Oldest(Arc<T>),
     /// None: one is to be made, and pushed.
     Make,
-    /// None, and no room for another.
-    Full,
 }
 
 /// Of `set`, our pairs of copies, one that `fits` the title's textures.
@@ -1480,15 +1475,24 @@ enum Picked<T> {
 /// in the graphics queue's order); else none is left, to make the one.
 /// `apart` (Intel's swap chain may read a pair after the list that tagged it
 /// has run, `crate::xefg::keeps_inputs`): only one nobody else holds, else
-/// one is made while there are fewer than `most`.
+/// one is made while there are fewer than `most`, else the one given the
+/// longest ago (`set` is kept in the order they were given in). That one is
+/// written behind the reads of the frame that named it, `most` presents ago:
+/// they are in lists submitted to the same queue before this frame's. A
+/// holder counts until the card has run its list, so with some frames under
+/// way every pair is held at once; a frame left without inputs for that
+/// turned the generation off and on again several times a second.
 fn pick_copies<T>(set: &mut Vec<Arc<T>>, fits: impl Fn(&T) -> bool, apart: bool, most: usize) -> Picked<T> {
     set.retain(|c| fits(c));
     let free = set.iter().position(|c| !apart || Arc::strong_count(c) == 1);
-    match free {
-        Some(at) => Picked::Reused(set[at].clone()),
-        None if apart && set.len() >= most => Picked::Full,
-        None => Picked::Make,
-    }
+    let at = match free {
+        Some(at) => at,
+        None if apart && !set.is_empty() && set.len() >= most => 0,
+        None => return Picked::Make,
+    };
+    let given = set.remove(at);
+    set.push(given.clone());
+    if free.is_some() { Picked::Reused(given) } else { Picked::Oldest(given) }
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -4346,7 +4350,7 @@ pub(crate) fn report(frames: f64) {
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} DLSS features and {} FSR contexts made, {} input copy pairs ({} frames refused one), {} DLSS \
+         start {} DLSS features and {} FSR contexts made, {} input copy pairs ({} frames wrote one still held), {} DLSS \
          features made anew after a PlatformError",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
@@ -4369,7 +4373,7 @@ pub(crate) fn report(frames: f64) {
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
-        COPIES_REFUSED.load(Relaxed),
+        COPIES_OLDEST.load(Relaxed),
         PLATFORM_REMADE.load(Relaxed),
     );
 }
@@ -5084,8 +5088,8 @@ mod pause_and_remake_tests {
         assert!(set.is_empty(), "the pair of another size is let go");
     }
 
-    /// With Intel's swap chain: a pair still held elsewhere is not written;
-    /// pairs are made up to the most, then the frame gets none.
+    /// With Intel's swap chain: a pair still held elsewhere is not written
+    /// while another can be had; pairs are made up to the most.
     #[test]
     fn a_pair_still_read_is_not_written_when_kept_apart() {
         let mut set: Vec<Arc<u32>> = Vec::new();
@@ -5096,12 +5100,41 @@ mod pause_and_remake_tests {
             set.push(made.clone());
             holders.push(made);
         }
-        assert!(matches!(pick_copies(&mut set, |&c| c == 7, true, 4), Picked::Full));
-        let freed = holders.remove(1);
-        drop(freed);
+        let freed = Arc::as_ptr(&holders.remove(1));
         match pick_copies(&mut set, |&c| c == 7, true, 4) {
-            Picked::Reused(c) => assert!(Arc::ptr_eq(&c, &set[1]), "the one nobody else holds"),
+            Picked::Reused(c) => assert_eq!(Arc::as_ptr(&c), freed, "the one nobody else holds"),
             _ => panic!("a free pair is reused"),
+        }
+    }
+
+    /// The frames of a run with Intel's swap chain: `held` pairs of the last frames always held (what it keeps, and
+    /// the lists the card has not run yet). Every frame gets a pair (none left the generation without inputs, off and
+    /// on again), a pair is not written before `most` other frames were given theirs, and no more than `most` are made.
+    #[test]
+    fn every_frame_gets_a_pair_however_many_frames_are_under_way() {
+        for held in 0..12usize {
+            let mut set: Vec<Arc<u32>> = Vec::new();
+            let mut under_way = std::collections::VecDeque::new();
+            let (mut made, mut last) = (0, std::collections::HashMap::new());
+            for frame in 0..200usize {
+                let pair = match pick_copies(&mut set, |_| true, true, 4) {
+                    Picked::Reused(c) | Picked::Oldest(c) => c,
+                    Picked::Make => {
+                        made += 1;
+                        let c = Arc::new(made);
+                        set.push(c.clone());
+                        c
+                    }
+                };
+                if let Some(before) = last.insert(*pair, frame) {
+                    assert!(frame - before >= held.min(3) + 1, "{held} held: frame {frame} writes frame {before}'s");
+                }
+                under_way.push_back(pair);
+                while under_way.len() > held {
+                    under_way.pop_front();
+                }
+            }
+            assert_eq!(made as usize, (held + 1).min(4), "{held} held");
         }
     }
 }
