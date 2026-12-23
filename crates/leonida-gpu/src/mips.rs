@@ -1002,6 +1002,12 @@ fn open_change(store: &mut Store, r: &mut Record, shape: Option<Arc<Shape>>, fir
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
+    hand_out_asking(range).0
+}
+
+/// [`hand_out`], and what [`wants_reads`] says of the handle's change: known
+/// where it is opened, not asked again under the handles' lock.
+pub fn hand_out_asking(range: &Range) -> (u64, bool) {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
     let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
@@ -1028,7 +1034,8 @@ pub fn hand_out(range: &Range) -> u64 {
     let mips = shape.as_deref().map_or(0, |s| s.layout().desc.mips);
     with_mips(|m| {
         open_change(&mut m.store, &mut record, shape, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
+        let wants = wants_in(&record);
+        (insert(m, record), wants)
     })
 }
 
@@ -1264,17 +1271,20 @@ mod repair_tests {
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+/// What [`wants_reads`] says of the handle from then on.
+pub fn set_levels(handle: u64, first: u32) -> bool {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return true;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return true };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
         let shape = crate::texevents::handle_shape(&r.key, first);
         open_change(&mut m.store, r, shape, first, (first, before.max(first)));
-    });
+        wants_in(r)
+    })
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1283,9 +1293,14 @@ pub fn set_levels(handle: u64, first: u32) {
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => wants_in(r),
         Err(_) => true,
     })
+}
+
+/// [`wants_reads`] of the handle of record `r`.
+fn wants_in(r: &Record) -> bool {
+    kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found)
 }
 
 /// The front end made no read of `len` bytes for a change answered from
@@ -1302,7 +1317,22 @@ pub fn not_read(len: u64) {
 /// handle not known, or with no open change, the bytes are dropped when they
 /// have landed (counted, said once).
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    read_for(handle, offset, len, false)
+}
+
+/// [`read_into`] for the last read of the change, which is [`issued`] with it,
+/// under one lock of the handles where that took another once the read was put
+/// on its queue. Nothing lies between the two: the change waits for this read's
+/// bytes either way.
+pub fn read_last_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    read_for(handle, offset, len, true)
+}
+
+fn read_for(handle: u64, offset: u64, len: u64, last: bool) -> *mut u8 {
     if len == 0 {
+        if last {
+            issued(handle);
+        }
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
     add(READS, 1);
@@ -1380,6 +1410,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
             },
         );
         BUFFERS.fetch_add(1, Relaxed);
+        if last {
+            issue(m, handle);
+        }
         at
     });
     crate::stallcost::add(crate::stallcost::Kind::MipRead, start.elapsed());
@@ -1390,17 +1423,20 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
-    with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("issued({handle:#x})"));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        match r.changes.iter_mut().rev().find(|c| !c.issued) {
-            Some(c) => c.issued = true,
-            None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
-        }
-        advance(&mut m.store, handle, r);
-    });
+    with_mips(|m| issue(m, handle));
+}
+
+/// [`issued`], the handles locked.
+fn issue(m: &mut Mips, handle: u64) {
+    if let Err(kind) = mip_record(m, handle).map(|_| ()) {
+        return premise(kind, || format!("issued({handle:#x})"));
+    }
+    let Ok(r) = record_in(&mut m.slots, handle) else { return };
+    match r.changes.iter_mut().rev().find(|c| !c.issued) {
+        Some(c) => c.issued = true,
+        None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
+    }
+    advance(&mut m.store, handle, r);
 }
 
 /// Whether a read into the handle is still to land (the title's question

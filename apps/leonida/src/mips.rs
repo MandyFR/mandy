@@ -230,6 +230,16 @@ impl At {
             layer::not_read(u64::from(size));
         }
     }
+    /// [`At::read_for`] from the entry's start where that read is all the change
+    /// asks for: the change is issued with it.
+    fn read_all_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, offset: u32, size: u32) {
+        if wants {
+            self.read(texinfo, entry, 0, layer::read_last_into(handle, u64::from(offset), u64::from(size)), size);
+        } else {
+            layer::not_read(u64::from(size));
+            layer::issued(handle);
+        }
+    }
     fn take_storage(&self, texture: u64, from: u64) {
         // SAFETY: `tex_take_storage_or_release_deferred_q(texture, from)`.
         unsafe { self.call2(self.m.calls.take_storage, texture, from) };
@@ -511,9 +521,17 @@ fn small(size: u32) -> bool {
     size as u16 != 0
 }
 
+/// A handle, and whether the reads of its open change are to be made
+/// (`layer::wants_reads`), as the layer said where the change was opened.
+#[derive(Clone, Copy)]
+struct Handed {
+    handle: u64,
+    wants: bool,
+}
+
 /// A handle for the class's texture at `texinfo`: `kind`, from level entry
 /// `first`, of `size` bytes asked; `hash` the texinfo's name hash.
-fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: u32, hash: u64) -> u64 {
+fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: u32, hash: u64) -> Handed {
     let mut desc = Block::<56>::new();
     t.d3d_desc(&mut desc, class.desc(), 8);
     let cpu_read = hash == t.m.globals.readback_hash;
@@ -545,22 +563,22 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         shifted,
         content: t.content(texinfo),
     };
-    let handle = layer::hand_out(&range);
+    let (handle, wants) = layer::hand_out_asking(&range);
     if cpu_read {
         CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
     }
-    handle
+    Handed { handle, wants }
 }
 
 /// A whole handle of `size` (rounded) bytes, counted: a small one at its
 /// size into `counter`.
-fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
-    let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
+fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> Handed {
+    let handed = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
+        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handed.handle, size);
         *counter = counter.wrapping_add(size as i32);
     }
-    handle
+    handed
 }
 
 /// Releases `handle`, a whole range the title gives back at `size`
@@ -598,12 +616,14 @@ fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
-/// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// The in-place handle `handle` holds the levels from entry `first` on;
+/// whether the reads of that change are to be made (`layer::wants_reads`).
+fn set_levels(handle: u64, first: u32) -> bool {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        layer::wants_reads(handle)
     }
 }
 
@@ -665,29 +685,34 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         let first = class.first(w);
                         let bytes = u32::from(class.pages(first)) << 12;
                         let size = t.round_size(bytes);
-                        let handle = hand_out_whole(t, texinfo, class, first, size, t.name_hash(texinfo), &mut counter);
+                        let Handed { handle, wants } =
+                            hand_out_whole(t, texinfo, class, first, size, t.name_hash(texinfo), &mut counter);
                         entry.set_memory(handle);
                         // 0x140122F1B (none for a set the layer has on
                         // the card)
-                        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
-                        layer::issued(handle);
+                        t.read_all_for(handle, wants, texinfo, first, 0, bytes);
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
                 } else {
+                    // The handle handed out for the job, if one was.
+                    let mut handed = None;
                     if cur == 0 {
                         let texture = if n >= w {
                             // 0x140123043: the first residency, whole.
                             let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
-                            fresh_range(t, texinfo, class.first(w), size, class.size(), &mut counter)
+                            let (texture, given) = fresh_range(t, texinfo, class.first(w), size, class.size(), &mut counter);
+                            handed = Some(given);
+                            texture
                         } else {
                             // 0x140122F52: the first residency, in place. The
                             // title placed the texture at its range plus
                             // class+48; nothing is added to a handle.
                             let hash = t.name_hash(texinfo);
-                            let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
+                            let given = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
+                            handed = Some(given);
                             let view = u64::from(class.size().wrapping_sub(u32::from(class.base())));
                             // 0x140122FF3
-                            t.create_texture(hash, class, handle, view)
+                            t.create_texture(hash, class, given.handle, view)
                         };
                         if texture == 0 {
                             unreached(0x1_4012_3060, "tex_create gave no texture for a mip slot");
@@ -696,16 +721,18 @@ extern "system" fn residency_update(job: u64) -> u64 {
                     } else if n >= w {
                         // 0x140123015: whole -> whole.
                         let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
-                        let handle = hand_out_whole(t, texinfo, class, class.first(w), size, t.name_hash(texinfo), &mut counter);
-                        entry.set_memory(handle);
+                        let given = hand_out_whole(t, texinfo, class, class.first(w), size, t.name_hash(texinfo), &mut counter);
+                        handed = Some(given);
+                        entry.set_memory(given.handle);
                     } else if n >= cur {
                         // 0x140122E62: whole -> in place.
                         let hash = t.name_hash(texinfo);
-                        let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
-                        entry.set_memory(handle);
+                        let given = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
+                        handed = Some(given);
+                        entry.set_memory(given.handle);
                     }
                     // 0x14012306D (in place -> in place: the memory as it is).
-                    commit_levels(t, entry.texinfo(), entry);
+                    commit_levels(t, entry.texinfo(), entry, handed);
                 }
                 i += 1;
                 if i == capacity {
@@ -739,14 +766,14 @@ extern "system" fn residency_update(job: u64) -> u64 {
 /// from entry `first` (the residency update's wanted count; the title's
 /// function had no use for it), and the texture placed at it with a view of
 /// `view` bytes (`size` when 0). The title's allocation could fail and give
-/// no texture; a handle is never 0.
-fn fresh_range(t: &At, texinfo: usize, first: u32, size: u32, view: u32, counter: &mut i32) -> u64 {
+/// no texture; a handle is never 0. The texture, and its handle.
+fn fresh_range(t: &At, texinfo: usize, first: u32, size: u32, view: u32, counter: &mut i32) -> (u64, Handed) {
     let class = t.class(texinfo);
     let hash = t.name_hash(texinfo);
-    let handle = hand_out_whole(t, texinfo, class, first, size, hash, counter);
+    let handed = hand_out_whole(t, texinfo, class, first, size, hash, counter);
     let view = if view != 0 { view } else { size };
     // 0x145204E12
-    t.create_texture(hash, class, handle, u64::from(view))
+    (t.create_texture(hash, class, handed.handle, u64::from(view)), handed)
 }
 
 /// The slot takes the job's new texture (the residency update's, at
@@ -770,7 +797,8 @@ fn slot_takes(t: &At, slot: Slot, memory: u64) {
 /// the layer answered from a texture on the card (`layer::wants_reads`)
 /// makes none of the reads; the rest is as the title's (the job's stamp,
 /// lists and the pool's count are the residency update's, unchanged).
-fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
+/// `handed`: what the residency update handed out for the job, if it did.
+fn commit_levels(t: &At, texinfo: usize, entry: Entry, handed: Option<Handed>) {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
@@ -779,6 +807,10 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         slot.set_resident(0);
         return;
     }
+    // Whether the reads of `handle`'s change are to be made: the layer said it
+    // where it opened the change; asked of any other handle.
+    let wants_for =
+        |handle: u64| handed.filter(|h| h.handle == handle).map_or_else(|| layer::wants_reads(handle), |h| h.wants);
     let class = t.class(texinfo);
     let n = class.n();
     if n >= w {
@@ -798,25 +830,25 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let first = class.first(entry.wanted());
         let bytes = u32::from(class.pages(first)) << 12;
         // 0x1443C4BD8
-        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
-        layer::issued(handle);
+        t.read_all_for(handle, wants_for(handle), texinfo, first, 0, bytes);
         return;
     }
-    let (handle, held) = if cur == 0 {
+    // (`wants`: the layer may have the new level set on the card: then no
+    // read.)
+    let (handle, held, wants) = if cur == 0 {
         // 0x1443C48F5: the first residency, in place.
         slot_takes(t, slot, entry.memory());
-        (self::memory(slot.texture()), 0)
+        let handle = self::memory(slot.texture());
+        (handle, 0, wants_for(handle))
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        (handle, cur, set_levels(handle, class.first(w)))
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
-        (entry.memory(), 0)
+        let handle = entry.memory();
+        (handle, 0, wants_for(handle))
     };
-    // The layer may have the new level set on the card: then no read.
-    let wants = layer::wants_reads(handle);
     // 0x1443C4962
     let next = class.first(held + 1);
     let start = if held == 0 { 0 } else { class.offset(next) };
@@ -827,8 +859,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let bytes = u32::from(class.pages(last).wrapping_add(class.offset(last)).wrapping_sub(start)) << 12;
         if slices == 1 {
             // 0x1443C4A7F: the new levels in one read.
-            t.read_for(handle, wants, texinfo, next, 0, to, bytes);
-            layer::issued(handle);
+            t.read_all_for(handle, wants, texinfo, next, to, bytes);
             return;
         }
     }
