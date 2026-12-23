@@ -114,6 +114,36 @@ pub(crate) fn tex_published() -> bool {
     env_default_on(&ON, "LEONIDA_TEX_PUBLISHED", "textures' host copies lent without a lock")
 }
 
+/// How many answers to "which host copy answers for this title memory" a
+/// thread keeps (`LEONIDA_KEPT_ANSWERS`, `crate::shadow` `kept`): 16 by
+/// default, of the fed heap and of any other title buffer, each until a
+/// change told meets it (`crate::answers`), and a draw state's own memo goes
+/// by the changes in the same way. `4`: as before, four of the fed heap
+/// alone, all let go whenever the table of title buffers is opened for a
+/// change. Up to 64. The idea is from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn kept_answers() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("LEONIDA_KEPT_ANSWERS").ok();
+        let most = kept_answers_of(raw.as_deref());
+        tracing::info!(most, "perf: host copies found by address a thread remembers (LEONIDA_KEPT_ANSWERS; 4: as before)");
+        most
+    })
+}
+
+/// [`kept_answers`] for the variable's text.
+fn kept_answers_of(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(16, |most| most.clamp(4, 64))
+}
+
+/// Whether the answers kept are only those from before
+/// [`kept_answers`]: `LEONIDA_KEPT_ANSWERS=4` or less.
+#[inline]
+pub(crate) fn kept_as_before() -> bool {
+    kept_answers() <= 4
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1811,6 +1841,13 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn the_answers_kept_are_four_to_sixty_four() {
+        use super::kept_answers_of as of;
+        assert_eq!([None, Some(""), Some("many"), Some(" 16 ")].map(of), [16; 4]);
+        assert_eq!([Some("0"), Some("4"), Some("32"), Some("1000")].map(of), [4, 4, 32, 64]);
     }
 
     #[test]

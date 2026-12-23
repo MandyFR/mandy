@@ -62,6 +62,7 @@ pub(crate) fn line(frames: f64) {
             made as f64 / frames,
         );
     }
+    crate::shadow::asks_line(frames);
 }
 
 /// Only the pointer index is bounded. The owning references in `State::held`

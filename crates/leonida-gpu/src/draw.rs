@@ -675,7 +675,9 @@ const MEMO_SLOTS: usize = 64;
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
 /// (`crate::descriptor::stage::seq`: every change of what `find` answers
 /// for an address is told, `crate::shadow`), in the frame it was given in.
-/// Emptied when the count moves or the frame changes (at the next ask), and
+/// When the count moves, the answers the changes meet go
+/// ([`Memo::go_through`]; all of them with `LEONIDA_KEPT_ANSWERS=4`); all go
+/// when the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
 /// longer than the list's own refreshes do, and never keeps a window of
 /// memory outside buffers from being let go once its list has run
@@ -689,9 +691,38 @@ struct Memo {
     /// The count of changes and the frame the answers were given at.
     seq: u64,
     frame: u64,
+    /// The count the changes are found by, up to which they were gone
+    /// through.
+    told: u64,
 }
 
 impl Memo {
+    /// The count of changes moved: the answers one of them meets go. An ask
+    /// `[a, b)` that no change meets finds the buffer it found: only one that
+    /// holds all of it can take that one's place, and comes with its whole
+    /// range told (`crate::answers`).
+    fn go_through(&mut self) {
+        use crate::answers::Changes;
+        let told = crate::descriptor::stage::Told;
+        let upto = told.seq();
+        if self.filled > 0 {
+            let (slots, filled) = (&mut self.slots, &mut self.filled);
+            let all = !crate::perf_flags::kept_as_before()
+                && told.each(self.told, upto, |start, end| {
+                    for slot in slots.iter_mut() {
+                        if slot.as_ref().is_some_and(|&(a, len, _)| a < end && start < a.saturating_add(len.max(1))) {
+                            *slot = None;
+                            *filled -= 1;
+                        }
+                    }
+                });
+            if !all {
+                self.clear();
+            }
+        }
+        self.told = upto;
+    }
+
     fn clear(&mut self) {
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
@@ -732,8 +763,11 @@ impl Memo {
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::memory_seq();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if frame != self.frame {
             self.clear();
+        }
+        if seq != self.seq || frame != self.frame {
+            self.go_through();
             self.seq = seq;
             self.frame = frame;
         }
@@ -762,8 +796,10 @@ impl Memo {
                 );
             }
             shadow.used_again();
+            crate::shadow::count_ask(crate::shadow::Answered::Memo);
             return Some(shadow.clone());
         }
+        crate::shadow::count_ask(crate::shadow::Answered::MemoPassed);
         #[cfg(feature = "diagnostics")]
         drawstat::add(
             match asker {
