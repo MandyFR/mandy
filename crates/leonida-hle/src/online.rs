@@ -54,6 +54,14 @@ pub struct Title {
     pub known: bool,
     /// Has the title's update step call [`step`]; asked once, at the first session.
     pub hook: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+    /// The vehicle this player is on their way into and the seat (0 the wheel), with their character before them;
+    /// called in [`step`].
+    pub gets_into: fn() -> Option<(u64, u64, i32)>,
+    /// Whether this player is on their way out of the vehicle they are in; called in [`step`].
+    pub gets_out: fn() -> bool,
+    /// The indicators that are on of the vehicle a script's reference names (1 left, 2 right), and to have them so.
+    pub lamps: fn([u64; 2]) -> Option<u8>,
+    pub set_lamps: fn([u64; 2], u8),
 }
 
 static TITLE: OnceLock<Title> = OnceLock::new();
@@ -127,6 +135,13 @@ pub fn step() {
         tell(why);
     }
     look_at_the_relay();
+    if coop::leonida_host_is_slow() {
+        crate::online_hud::tell(t("online.hud.host_slow").to_owned());
+        tell(t("online.hud.host_slow").to_owned());
+    }
+    if hook::leonida_world_went_on() {
+        crate::online_hud::tell(t("online.hud.goes_on").to_owned());
+    }
     together::step();
     IN_STEP.store(false, Ordering::Release);
 }
@@ -196,6 +211,8 @@ fn attach(settings: &Path) -> Result<(), String> {
         coop::set_lobby_public(false);
         coop::leonida_share_traffic(shares_traffic(shares_everything()));
         hook::leonida_attach(title.base as u64, table);
+        hook::leonida_gets_in_and_out(title.gets_into, title.gets_out);
+        hook::leonida_lamps(title.lamps, title.set_lamps);
         ATTACHED.store(true, Ordering::Release);
         tracing::info!("online: the engine has the title's addresses");
     }
@@ -432,6 +449,8 @@ fn turned_away() -> Option<String> {
         Why::Wrong => "online.err.invite_wrong",
         Why::Full => "online.err.full",
         Why::Over => "online.done.ended",
+        Why::Version => "online.err.version",
+        Why::Silent => "online.err.host_silent",
     };
     Some(t(key).to_owned())
 }
@@ -1209,6 +1228,10 @@ mod tests {
             base: 0x1_0000,
             size: 0,
             known: false,
+            gets_into: || None,
+            gets_out: || false,
+            lamps: |_| None,
+            set_lamps: |_, _| {},
             hook: Box::new(|| Err("not in a test".into())),
         });
         allow_port_mapping(true);

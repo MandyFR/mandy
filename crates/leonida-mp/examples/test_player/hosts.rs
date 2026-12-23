@@ -13,6 +13,7 @@ use leonida_mp::*;
 
 use crate::line::{Line, Quality};
 use crate::player::{CAR, PISTOL, PROTAGONISTS};
+use crate::spoken::Spoken;
 
 const HOST_ID: u32 = 0x00C0_FFEE;
 const SILENCE: Duration = Duration::from_secs(25);
@@ -23,6 +24,9 @@ const BY_CAR_M: f32 = 12.0;
 const ON_FOOT_M: f32 = BY_CAR_M - 1.8;
 /// A car's middle is lower than a standing person's.
 const CAR_DROP_M: f32 = 0.35;
+const CAR_RGB: [u8; 3] = [255, 64, 160];
+/// How far the key that gets into a car reaches.
+const KEY_REACHES_M: f32 = 8.0;
 
 #[derive(Debug, PartialEq)]
 pub struct Hosting {
@@ -193,6 +197,9 @@ impl Me {
         }
         pos[2] += self.height;
         vel[2] = self.rising;
+        let car = self.car();
+        // As a game tells it: in the car from the press of the key on, and not once the seat is taken.
+        let pressed = doing == Doing::ToTheCar && vec3_dist(pos, car.0) < KEY_REACHES_M;
         let mut s = CoopStatePacket {
             flags: FLAG_IS_HOST | FLAG_WORLD_POLICY_AUTH | FLAG_SYNC_WORLD,
             peer_id: HOST_ID,
@@ -210,6 +217,12 @@ impl Me {
         match doing {
             Doing::Walks => s.action_flags = ACT_WALK,
             Doing::Runs => s.action_flags = ACT_RUN,
+            Doing::ToTheCar if pressed => {
+                s.flags |= FLAG_IN_VEHICLE;
+                (s.action_flags, s.seat_idx, s.veh_model) = (ACT_IN_VEH, 0, CAR);
+                (s.veh_pos, s.veh_heading_deg) = car;
+                (s.vel, s.veh_rgb, s.has_veh_rgb) = ([0.0; 3], CAR_RGB, true);
+            }
             Doing::ToTheCar => {
                 s.action_flags = if vec3_len(vel) > 2.2 {
                     ACT_RUN
@@ -231,7 +244,7 @@ impl Me {
                 (s.veh_pos, s.veh_heading_deg, s.heading_deg) = (at, yaw, yaw);
                 (s.pos, s.vel) = ([at[0], at[1], at[2] + CAR_DROP_M], ahead(yaw, self.speed));
                 s.veh_yaw_rate_deg_s = (self.speed / BY_CAR_M).to_degrees();
-                (s.veh_rgb, s.has_veh_rgb) = ([255, 64, 160], true);
+                (s.veh_rgb, s.has_veh_rgb) = (CAR_RGB, true);
                 s.veh_steer_rad = if self.speed > 0.1 { 0.24 } else { 0.0 };
                 s.veh_throttle_brake = if self.speed > 0.1 { 72 } else { 0 };
                 s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
@@ -244,7 +257,7 @@ impl Me {
 
 /// The cars and passers-by of the host's streets, `t` seconds after the start: four cars that drive one behind the
 /// other, three that stand, and people who walk around.
-fn streets(middle: [f32; 3], t: f32, people: Option<u64>) -> Vec<WorldSyncEntity> {
+fn around(middle: [f32; 3], t: f32, people: Option<u64>) -> Vec<WorldSyncEntity> {
     const LOOP_M: f32 = 26.0;
     let mut all = Vec::new();
     let low = [middle[0], middle[1], middle[2] - CAR_DROP_M];
@@ -291,6 +304,7 @@ struct Host {
     door: Door,
     guests: Vec<Guest>,
     born: Instant,
+    spoken: Spoken,
 }
 
 impl Host {
@@ -360,6 +374,25 @@ impl Host {
             return;
         };
         let who = self.guests.iter().position(|g| g.addr == src);
+        // (What is inside was said to this host alone: it passes it on to nobody.)
+        let mut to_all = true;
+        let packet = match self.spoken.hear(HOST_ID, &packet, self.ms(now) as u32) {
+            None => packet,
+            Some(heard) => {
+                for answer in heard.answers {
+                    self.send(src, &answer, now);
+                }
+                let other = self.guests.iter().find(|g| heard.for_another == Some(g.id));
+                if let Some(to) = other.map(|g| g.addr) {
+                    self.send(to, bytes, now);
+                }
+                let Some(inside) = heard.inside.and_then(|b| MycpPacket::decode(&b)) else {
+                    return;
+                };
+                to_all = false;
+                inside
+            }
+        };
         match packet {
             MycpPacket::State(s) if s.kind == PKT_BYE => {
                 if let Some(i) = who {
@@ -411,10 +444,12 @@ impl Host {
                         _ => {}
                     }
                 }
-                self.pass_on(e.peer_id, bytes, now);
+                if to_all {
+                    self.pass_on(e.peer_id, bytes, now);
+                }
             }
             MycpPacket::StateBag(b) => self.pass_on(b.peer_id, bytes, now),
-            MycpPacket::Chat(c) => self.pass_on(c.sender_peer_id, bytes, now),
+            MycpPacket::Chat(c) if to_all => self.pass_on(c.sender_peer_id, bytes, now),
             MycpPacket::Share(p) => self.pass_on(p.peer_id, bytes, now),
             _ => {}
         }
@@ -442,6 +477,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         door,
         guests: Vec::new(),
         born,
+        spoken: Spoken::default(),
     };
     println!(
         "Partie ouverte sur ce PC. Dans le jeu : online join:{}",
@@ -513,11 +549,11 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
                 now,
             );
         }
-        let around = streets(who.middle, t, with.people);
+        let around = around(who.middle, t, with.people);
         let (car_at, car_yaw) = who.car();
         if seq.is_multiple_of((with.frames / 10).max(1) as u16) {
             let (cars, people): (Vec<_>, Vec<_>) = around.iter().partition(|e| e.is_veh);
-            for chunk in encode_world_sync_chunks(HOST_ID, &cars, &people) {
+            for chunk in streets::encode(HOST_ID, &cars, &people, host.ms(now) as u32) {
                 host.pass_on(HOST_ID, &chunk, now);
             }
         }
@@ -579,18 +615,23 @@ mod tests {
         let mut me = Me::new([0.0; 3]);
         let mut was = me.state(Doing::Stands, [0.0; 3]);
         let step = 0.033;
-        let (mut top, mut high) = (0.0f32, 0.0f32);
+        let (mut top, mut high, mut before) = (0.0f32, 0.0f32, Doing::Stands);
         for i in 1..(2.0 * ROUND_S / step) as u32 {
             let (doing, speed) = round(i as f32 * step);
+            let sits_down = before == Doing::ToTheCar && doing != before;
+            before = doing;
             me.step(doing, speed, step);
             let now = me.state(doing, [0.0; 3]);
             // (Into the car and out of it is a way on foot that nobody shows.)
-            if now.seat_idx == was.seat_idx {
+            if now.seat_idx == was.seat_idx && !sits_down {
                 let went = vec3_dist(now.pos, was.pos);
-                assert!(
-                    went <= vec3_len(now.vel).max(vec3_len(was.vel)) * step + 0.05,
-                    "{went} m, {doing:?}"
-                );
+                let on_the_way = doing == Doing::ToTheCar && now.seat_idx == 0;
+                let speed = if on_the_way {
+                    5.0
+                } else {
+                    vec3_len(now.vel).max(vec3_len(was.vel))
+                };
+                assert!(went <= speed * step + 0.05, "{went} m, {doing:?}");
             } else {
                 assert!(
                     vec3_dist(now.pos, was.pos) < 2.5,
@@ -608,8 +649,8 @@ mod tests {
 
     #[test]
     fn the_streets_go_on_and_fit_a_packet() {
-        let now = streets([100.0, 200.0, 30.0], 5.0, Some(1));
-        let then = streets([100.0, 200.0, 30.0], 5.1, Some(1));
+        let now = around([100.0, 200.0, 30.0], 5.0, Some(1));
+        let then = around([100.0, 200.0, 30.0], 5.1, Some(1));
         assert_eq!(
             (
                 now.len(),

@@ -163,6 +163,7 @@ fn duo_engine() {
     to.set_nodelay(true).unwrap();
     DOORS.store(true, Ordering::Relaxed);
     let mut bodies: Vec<Body> = Vec::new();
+    let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot)> = Vec::new();
     let (mut tick, mut last_ms) = (0u64, 0u64);
     while let Ok(mut m) = Hear::from(&mut to) {
         let mut say = Say(Vec::new());
@@ -175,17 +176,25 @@ fn duo_engine() {
             say.send(&mut to).unwrap();
             continue;
         }
-        for _ in 0..m.n() {
-            let (from, at, bytes) = (m.s().parse().unwrap(), m.n(), m.b());
+        let came: Vec<(SocketAddr, u64, Vec<u8>)> = (0..m.n())
+            .map(|_| (m.s().parse().unwrap(), m.n(), m.b()))
+            .collect();
+        for (from, at, bytes) in came {
             // (The session counts from its own start.)
             let at = coop_now_ms() - (ms - at);
-            COOP_RUNTIME
-                .lock()
-                .unwrap()
-                .receiver
-                .as_ref()
-                .unwrap()
-                .give(from, at, &bytes);
+            let rt = COOP_RUNTIME.lock().unwrap();
+            rt.receiver.as_ref().unwrap().give(from, at, &bytes);
+        }
+        if what == 3 {
+            // No update of the game: only the thread beside it runs.
+            watch_for_a_halt();
+            let sent = crate::clock::by_hand::take();
+            say.n(sent.len() as u64);
+            for (dst, bytes) in &sent {
+                say.b(dst.to_string().as_bytes()).b(bytes);
+            }
+            say.send(&mut to).unwrap();
+            continue;
         }
         let dt = (ms - last_ms).min(1_000) as f32 / 1000.0;
         (tick, last_ms) = (tick + 1, ms);
@@ -216,9 +225,32 @@ fn duo_engine() {
             let (who, damage) = (m.n() as u32, m.f());
             send_damage_hit(who, damage, GUN, 0, false);
         }
+        let cars: Vec<_> = (0..m.n())
+            .map(|_| WorldSyncEntity {
+                net_id: m.n() as u32,
+                is_veh: true,
+                model_hash: CAR,
+                pos: m.v(),
+                vel: m.v(),
+                heading_deg: m.f(),
+                flags: WORLD_ENT_FLAG_HAS_DRIVER,
+            })
+            .collect();
         let began = std::time::Instant::now();
         let did = tick_network_and_peers(&me);
         let took = began.elapsed().as_nanos() as u64;
+        if !cars.is_empty() {
+            submit_host_world_sync_prioritized(me.pos, &cars, &[]);
+        }
+        let now = coop_now_ms() as u32;
+        for e in did.world_sync_entities.iter().flatten() {
+            if streets.iter().all(|s| s.0 != e.net_id) {
+                streets.push((e.net_id, StreetWay::new(), WorldSyncJitterSlot::new()));
+            }
+            let (_, way, was) = streets.iter_mut().find(|s| s.0 == e.net_id).unwrap();
+            way.hear(now, streets_age_ms(), e.pos, e.vel, e.heading_deg);
+            was.push(now, e.pos, e.vel, e.heading_deg);
+        }
         let sent = crate::clock::by_hand::take();
         say.n(sent.len() as u64);
         for (dst, bytes) in &sent {
@@ -282,6 +314,14 @@ fn duo_engine() {
         for (from, to, damage) in hits {
             say.n(u64::from(from)).n(u64::from(to)).f(&[damage]);
         }
+        say.n(streets.len() as u64);
+        for (id, way, was) in &mut streets {
+            let (is, was) = (
+                way.look(now).unwrap(),
+                was.sample_monotonic(now, 110).unwrap(),
+            );
+            say.n(u64::from(*id)).f(&is.pos).f(&was.pos);
+        }
         let rtt = COOP_RUNTIME.lock().unwrap().last_rtt_ms;
         say.n(rtt.map_or(u64::MAX, u64::from));
         if say.send(&mut to).is_err() {
@@ -307,7 +347,13 @@ struct Me {
     flags: u16,
     shots: Vec<([f32; 3], [f32; 3])>,
     hits: Vec<(u32, f32)>,
+    /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
+    cars: Vec<Car>,
 }
+
+/// A packet: when it came, from where.
+type Came = (u64, SocketAddr, Vec<u8>);
+type Car = (u32, [f32; 3], [f32; 3], f32);
 
 #[derive(Clone, Debug, Default)]
 struct SeenPeer {
@@ -331,6 +377,8 @@ struct Seen {
     peers: Vec<SeenPeer>,
     shots: Vec<(u32, [f32; 3], [f32; 3])>,
     hits: Vec<(u32, u32, f32)>,
+    /// The host's cars: where they are drawn, and where they were drawn before (`WorldSyncJitterSlot`).
+    cars: Vec<(u32, [f32; 3], [f32; 3])>,
     rtt_ms: Option<u64>,
 }
 
@@ -387,19 +435,32 @@ impl Engine {
         whole
     }
 
-    fn step(
-        &mut self,
-        t: u64,
-        packets: &[(u64, SocketAddr, Vec<u8>)],
-        me: &Me,
-    ) -> (Seen, Vec<(SocketAddr, Vec<u8>)>) {
-        let mut say = Say(Vec::new());
-        say.n(self.clock(t)).n(2).n(packets.len() as u64);
+    /// What came for this engine, and when.
+    fn brings(&self, say: &mut Say, packets: &[Came]) {
+        say.n(packets.len() as u64);
         for (at, from, bytes) in packets {
             say.b(from.to_string().as_bytes())
                 .n(self.clock(*at))
                 .b(bytes);
         }
+    }
+
+    /// The game stands still.
+    fn stands(&mut self, t: u64, packets: &[Came]) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut say = Say(Vec::new());
+        say.n(self.clock(t)).n(3);
+        self.brings(&mut say, packets);
+        say.send(&mut self.link).unwrap();
+        let mut m = Hear::from(&mut self.link).expect("the engine goes on");
+        (0..m.n())
+            .map(|_| (m.s().parse().unwrap(), m.b()))
+            .collect()
+    }
+
+    fn step(&mut self, t: u64, packets: &[Came], me: &Me) -> (Seen, Vec<(SocketAddr, Vec<u8>)>) {
+        let mut say = Say(Vec::new());
+        say.n(self.clock(t)).n(2);
+        self.brings(&mut say, packets);
         say.n(u64::from(me.in_vehicle))
             .n(me.seat as i64 as u64)
             .n(u64::from(me.rides));
@@ -416,6 +477,10 @@ impl Engine {
         say.n(me.hits.len() as u64);
         for (who, damage) in &me.hits {
             say.n(u64::from(*who)).f(&[*damage]);
+        }
+        say.n(me.cars.len() as u64);
+        for (id, pos, vel, yaw) in &me.cars {
+            say.n(u64::from(*id)).f(pos).f(vel).f(&[*yaw]);
         }
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
@@ -447,6 +512,7 @@ impl Engine {
         seen.hits = (0..m.n())
             .map(|_| (m.n() as u32, m.n() as u32, m.f()))
             .collect();
+        seen.cars = (0..m.n()).map(|_| (m.n() as u32, m.v(), m.v())).collect();
         seen.rtt_ms = Some(m.n()).filter(|ms| *ms != u64::MAX);
         (seen, sent)
     }
@@ -565,9 +631,7 @@ impl Session {
             }
             // (No game has all its frames of one length.)
             self.engines[i].next += 1000.0 / self.engines[i].fps * (0.85 + 0.3 * self.dice.part());
-            let Some(me) = plays(i, t) else { continue };
-            self.t = t;
-            let mut here: Vec<_> = Vec::new();
+            let mut here: Vec<Came> = Vec::new();
             self.on_the_way.retain_mut(|p| {
                 let due = p.1 == i && p.0 <= t;
                 if due {
@@ -576,23 +640,34 @@ impl Session {
                 !due
             });
             here.sort_by_key(|p| p.0);
+            let Some(me) = plays(i, t) else {
+                self.engines[i].next = (t + 10) as f64;
+                let sent = self.engines[i].stands(t, &here);
+                self.leave(i, t, sent);
+                continue;
+            };
+            self.t = t;
             let (seen, sent) = self.engines[i].step(t, &here, &me);
             looks(i, t, &seen);
-            for (dst, bytes) in sent {
-                let Some(to) = self.engines.iter().position(|e| e.at == dst) else {
-                    continue;
-                };
-                let cut = self.cut.is_some_and(|c| c == i || c == to);
-                if cut || self.dice.part() * 100.0 < self.net.loss_pct as f64 {
-                    continue;
-                }
-                let way =
-                    self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.part();
-                self.on_the_way
-                    .push((t + way.round() as u64, to, self.engines[i].at, bytes));
-            }
+            self.leave(i, t, sent);
         }
         self.t = end;
+    }
+
+    /// What engine `i` sent at `t` is on its way, or lost.
+    fn leave(&mut self, i: usize, t: u64, sent: Vec<(SocketAddr, Vec<u8>)>) {
+        for (dst, bytes) in sent {
+            let Some(to) = self.engines.iter().position(|e| e.at == dst) else {
+                continue;
+            };
+            let cut = self.cut.is_some_and(|c| c == i || c == to);
+            if cut || self.dice.part() * 100.0 < self.net.loss_pct as f64 {
+                continue;
+            }
+            let way = self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.part();
+            self.on_the_way
+                .push((t + way.round() as u64, to, self.engines[i].at, bytes));
+        }
     }
 }
 
@@ -777,8 +852,10 @@ struct Mark {
     /// How long ago they were where they are drawn, and how far off that way.
     late_ms: f32,
     path_95: f32,
-    /// Frames whose step has nothing to do with how fast they went, a minute.
+    /// What is seen as a jump: frames whose step is more than 10 cm off the one before, a minute; and how many the player
+    /// themselves made (a crash, a bump, a game that stands still).
     jumps: f32,
+    own_jumps: f32,
 }
 
 fn worst_but(all: &mut [f32], part: f32) -> f32 {
@@ -802,22 +879,32 @@ fn mark(looks: &[(i64, [f32; 3])], truth: impl Fn(i64) -> [f32; 3]) -> Mark {
         .unwrap()
         .1;
     let mut now = off(0);
-    let jumps = looks
-        .windows(2)
-        .filter(|w| {
-            let s = (w[1].0 - w[0].0).max(1) as f32 / 1000.0;
-            let (a, b) = (truth(w[0].0 - late), truth(w[1].0 - late));
-            let off: [f32; 3] = std::array::from_fn(|c| (w[1].1[c] - w[0].1[c]) - (b[c] - a[c]));
-            dist3(off, [0.0; 3]) > (6.0 * s).max(0.15)
-        })
-        .count();
+    let jumps = |at: &dyn Fn(&(i64, [f32; 3])) -> [f32; 3]| {
+        let steps: Vec<_> = looks
+            .windows(2)
+            .map(|w| {
+                let s = (w[1].0 - w[0].0).max(1) as f32 / 1000.0;
+                let (a, b) = (at(&w[0]), at(&w[1]));
+                (s, std::array::from_fn(|c| (b[c] - a[c]) / s))
+            })
+            .collect::<Vec<(f32, [f32; 3])>>();
+        // (Not where the PC of who looks stood still itself.)
+        let mut times: Vec<f32> = steps.iter().map(|s| s.0).collect();
+        let usual = worst_but(&mut times, 0.5);
+        let seen = |w: &&[(f32, [f32; 3])]| {
+            w.iter().all(|s| s.0 < 2.5 * usual) && dist3(w[0].1, w[1].1) * w[1].0 > 0.10
+        };
+        steps.windows(2).filter(seen).count() as f32
+    };
+    let (jumps, own_jumps) = (jumps(&|l| l.1), jumps(&|l| truth(l.0)));
     let minutes = (looks[looks.len() - 1].0 - looks[0].0) as f32 / 60_000.0;
     Mark {
         now_m: now.iter().sum::<f32>() / now.len() as f32,
         now_95: worst_but(&mut now, 0.95),
         late_ms: late as f32,
         path_95: worst_but(&mut off(late), 0.95),
-        jumps: jumps as f32 / minutes,
+        jumps: jumps / minutes,
+        own_jumps: own_jumps / minutes,
     }
 }
 
@@ -904,6 +991,7 @@ fn play(s: &mut Session, road: &Road, net: Net, fps: [f64; 2]) -> Sheet {
             late_ms: mean(|m| m.late_ms),
             path_95: mean(|m| m.path_95),
             jumps: mean(|m| m.jumps),
+            own_jumps: mean(|m| m.own_jumps),
         });
     }
     costs.sort_unstable();
@@ -1041,6 +1129,351 @@ const FRAMES: [[f64; 2]; 7] = [
     [5.0, 28.0],
 ];
 
+// ------------------------------------------------------------------------------------------------ what is not to come back
+
+/// Friends far apart on an ordinary line: 80 ms there and back, uneven, two packets of a hundred lost.
+const FRIENDS: Net = Net {
+    ping_ms: 80,
+    jitter_ms: 30,
+    loss_pct: 2,
+};
+
+/// At 28 frames a second, as most play it.
+#[test]
+fn friends_see_each_other_where_they_are_and_nothing_done_is_missed() {
+    let (road, mut s) = (Road::new(), Session::new(1, 3));
+    let sheet = play(&mut s, &road, FRIENDS, [28.0, 28.0]);
+    // (Metres off at that moment, in the mean and at the worst of twenty; it was 0.17 on foot and 3.2 at 23 m/s.)
+    let most = [
+        (Phase::Walk, 0.12, 0.25),
+        (Phase::Zigzag, 0.2, 0.4),
+        (Phase::StopAndGo, 0.2, 0.4),
+        (Phase::Leaps, 0.25, 0.5),
+        (Phase::Straight, 0.4, 0.8),
+        (Phase::Braking, 0.4, 0.8),
+        (Phase::Bends, 0.4, 0.8),
+        (Phase::Flight, 0.6, 1.4),
+    ];
+    for (phase, mean, worst) in most {
+        let at = MEASURED.iter().position(|m| m.0 == phase).unwrap();
+        let mark = &sheet.marks[at];
+        assert!(
+            mark.now_m < mean && mark.now_95 < worst && mark.jumps < 1.0,
+            "{}: {:.2} / {:.2} m, {} jumps a minute",
+            MEASURED[at].1,
+            mark.now_m,
+            mark.now_95,
+            mark.jumps
+        );
+    }
+    for (what, waits, usual, worst) in [
+        ("gets in", &sheet.gets_in, 140, 250),
+        ("gets out", &sheet.gets_out, 140, 250),
+        ("in and out at once", &sheet.again, 140, 250),
+        ("another weapon", &sheet.weapon, 140, 250),
+        ("a shot", &sheet.shots, 160, 300),
+        ("a hit", &sheet.hits, 140, 250),
+    ] {
+        assert!(
+            waits.at(0.5) < usual && waits.at(0.95) < worst && waits.twice == 0,
+            "{what}: {}",
+            waits.text()
+        );
+    }
+    assert_eq!((sheet.shots.lost, sheet.hits.lost), (0, 0));
+}
+
+/// Three friends, the second and the third through the first, who hosts, on a line that loses one packet of ten.
+#[test]
+fn what_one_guest_does_to_another_arrives_once_through_the_host() {
+    let mut s = Session::new(2, 5);
+    (s.net, s.dice) = (
+        Net {
+            loss_pct: 10,
+            ..FRIENDS
+        },
+        Dice(5),
+    );
+    s.frames(&[28.0, 15.0, 60.0]);
+    let ids = [s.engines[1].id, s.engines[2].id];
+    let (from, mut said) = (s.t + 500, 0u32);
+    let last = std::cell::Cell::new(0u32);
+    let mut came = std::collections::HashMap::new();
+    s.run(
+        12_000,
+        |i, t| {
+            let mut me = standing(i);
+            if i == 1 && said < 40 && t >= from + 200 * u64::from(said) {
+                said += 1;
+                last.set(said);
+                me.hits.push((ids[1], said as f32));
+            }
+            Some(me)
+        },
+        |i, _, seen| {
+            for (who, to, n) in &seen.hits {
+                assert_eq!((*who, *to), (ids[0], ids[1]));
+                *came.entry((i, *n as u32)).or_insert(0) += 1;
+            }
+        },
+    );
+    assert_eq!(last.get(), 40);
+    let mut whole: Vec<_> = came.into_iter().collect();
+    whole.sort_unstable();
+    let once: Vec<_> = (1..=40).map(|n| ((2, n), 1)).collect();
+    assert_eq!(whole, once, "each once, and only to the one it was for");
+}
+
+/// A loading, the map, another window in front: the game of one of them stands still, and their line does not.
+#[test]
+fn a_friend_whose_game_stands_still_is_still_there_and_stands() {
+    let mut s = Session::new(1, 9);
+    s.net = FRIENDS;
+    s.frames(&[28.0, 28.0]);
+    let from = s.t;
+    // Walks north at 4 m/s; stands still from the 3rd second to the 28th.
+    let way = |t: u64| 4.0 * (t.min(3_000) + t.max(28_000) - 28_000) as f32 / 1000.0;
+    let mut most = 0.0f32;
+    s.run(
+        32_000,
+        |i, t| {
+            let t = t - from;
+            if i == 1 && (3_000..28_000).contains(&t) {
+                return None;
+            }
+            let mut me = standing(i);
+            if i == 1 {
+                me.pos[1] += way(t);
+                me.vel = [0.0, 4.0, 0.0];
+                me.flags = ACT_RUN;
+            }
+            Some(me)
+        },
+        |i, t, seen| {
+            let t = t - from;
+            if i != 0 || t < 1_000 {
+                return;
+            }
+            let [p] = &seen.peers[..] else {
+                panic!("nobody is there at {t} ms");
+            };
+            // (What a halt is takes 77 ms to know at 28 frames a second, and the line its own time.)
+            let settles = (3_000..3_600).contains(&t) || (28_000..28_600).contains(&t);
+            let off = dist3(p.shown, add(lane(1), [0.0, way(t), 0.0]));
+            most = most.max(off);
+            assert!(off < if settles { 1.2 } else { 0.4 }, "{off} m at {t} ms");
+        },
+    );
+    assert!(most > 0.05, "they were looked at");
+}
+
+/// The guests of a direct session hear each other through its host, whose game loads for a quarter of a minute.
+#[test]
+fn the_guests_go_on_while_the_hosts_game_stands_still() {
+    let mut s = Session::new(2, 13);
+    s.net = FRIENDS;
+    s.frames(&[28.0, 28.0, 28.0]);
+    let from = s.t;
+    let ids: Vec<_> = s.engines.iter().map(|e| e.id).collect();
+    let pos = |i: usize, t: u64| add(lane(i), [0.0, 4.0 * (t - from) as f32 / 1000.0, 0.0]);
+    let mut struck = 0;
+    let said = std::cell::Cell::new(false);
+    s.run(
+        30_000,
+        |i, t| {
+            if i == 0 && (3_000..28_000).contains(&(t - from)) {
+                return None;
+            }
+            let mut me = standing(i);
+            if i > 0 {
+                (me.pos, me.vel, me.flags) = (pos(i, t), [0.0, 4.0, 0.0], ACT_RUN);
+            }
+            if i == 1 && t > from + 15_000 && !said.replace(true) {
+                me.hits.push((ids[2], 7.0));
+            }
+            Some(me)
+        },
+        |i, t, seen| {
+            struck += seen.hits.iter().filter(|h| h.1 == ids[i]).count();
+            if t < from + 1_500 {
+                return;
+            }
+            for (other, id) in ids.iter().enumerate().filter(|(other, _)| *other != i) {
+                let p = seen.peers.iter().find(|p| p.id == *id);
+                let p =
+                    p.unwrap_or_else(|| panic!("{other} is gone from {i}'s at {} ms", t - from));
+                let right = if other == 0 { lane(0) } else { pos(other, t) };
+                // (The host has them where they were for the time of the way, as its game goes on.)
+                let most = if i == 0 && t < from + 28_600 {
+                    100.0
+                } else {
+                    // (Over two lines, 170 ms and more: they are shown late by what is above the longest carried on.)
+                    0.75
+                };
+                let off = dist3(p.shown, right);
+                assert!(off < most, "{i} has {other} {off} m off at {} ms", t - from);
+            }
+        },
+    );
+    assert_eq!(struck, 1, "and what one does to the other comes");
+}
+
+/// A slow PC among three, and one that is cut off for a while: the two others see each other as if they were alone.
+#[test]
+fn neither_a_slow_friend_nor_one_who_is_cut_off_is_felt_by_the_others() {
+    let mut s = Session::new(2, 11);
+    s.net = FRIENDS;
+    s.frames(&[28.0, 28.0, 5.0]);
+    let from = s.t;
+    let ids: Vec<_> = s.engines.iter().map(|e| e.id).collect();
+    let drives = |i: usize, t: u64| {
+        let mut me = standing(i);
+        me.vel = [0.0, 20.0, 0.0];
+        me.pos[1] += 20.0 * (t - from) as f32 / 1000.0;
+        (me.in_vehicle, me.seat, me.flags) = (true, 0, ACT_IN_VEH);
+        Some(me)
+    };
+    let mut third_back = false;
+    for (cut, ms) in [(None, 5_000), (Some(2), 8_000), (None, 6_000)] {
+        s.cut = cut;
+        let began = s.t;
+        s.run(ms, drives, |i, t, seen| {
+            if i == 2 || t < from + 1_500 {
+                return;
+            }
+            let of = |id: u32| seen.peers.iter().find(|p| p.id == id);
+            let p = of(ids[1 - i]).expect("the other of the two");
+            let off = dist3(
+                p.shown,
+                add(lane(1 - i), [0.0, 20.0 * (t - from) as f32 / 1000.0, 0.0]),
+            );
+            assert!(off < 1.0, "{off} m at {} ms", t - from);
+            if cut.is_none() && began > from && t > began + 4_000 {
+                let p = of(ids[2]).expect("who was cut off is back");
+                let off = dist3(
+                    p.shown,
+                    add(lane(2), [0.0, 20.0 * (t - from) as f32 / 1000.0, 0.0]),
+                );
+                assert!(off < 8.0, "{off} m");
+                third_back = true;
+            }
+        });
+    }
+    assert!(third_back);
+}
+
+/// Three cars of the host's streets, 60 m from the players: one goes around at 12 m/s, one straight on at 18, one from
+/// light to light.
+fn street_car(id: u32, ms: u64) -> Car {
+    let s = ms as f32 / 1000.0;
+    let (x, y) = (lane(0)[0] + 60.0, lane(0)[1]);
+    match id {
+        1 => {
+            let (sin, cos) = (s * 12.0 / 25.0).sin_cos();
+            let vel = [-12.0 * sin, 12.0 * cos, 0.0];
+            (
+                1,
+                [x + 25.0 * cos, y + 25.0 * sin, 18.0],
+                vel,
+                heading_of(vel),
+            )
+        }
+        2 => {
+            // There and back again, 8 s each way: only the ways are looked at.
+            let on = (s % 8.0) * 18.0 - 72.0;
+            (2, [x + 30.0, y + on, 18.0], [0.0, 18.0, 0.0], 0.0)
+        }
+        _ => {
+            // 3 s to 12 m/s, 2 s at it, 2 s to a stop, 2 s at the light.
+            let t = s % 9.0;
+            let (at, v) = if t < 3.0 {
+                (2.0 * t * t, 4.0 * t)
+            } else if t < 5.0 {
+                (18.0 + 12.0 * (t - 3.0), 12.0)
+            } else if t < 7.0 {
+                let b = t - 5.0;
+                (42.0 + 12.0 * b - 3.0 * b * b, 12.0 - 6.0 * b)
+            } else {
+                (54.0, 0.0)
+            };
+            (3, [x - 20.0, y - 40.0 + at, 18.0], [0.0, v, 0.0], 0.0)
+        }
+    }
+}
+
+/// The heading of who goes along `way`, 0 north and to the left.
+fn heading_of(way: [f32; 3]) -> f32 {
+    (-way[0]).atan2(way[1]).to_degrees().rem_euclid(360.0)
+}
+
+/// Metres a guest has the host's cars off where the host has them, in the mean and at the worst of twenty: now, and as
+/// they were drawn before.
+fn streets_off(net: Net, fps: f64) -> [[f32; 2]; 2] {
+    let mut s = Session::new(1, 21);
+    (s.net, s.dice) = (net, Dice(21));
+    s.frames(&[fps, fps]);
+    let from = s.t;
+    let mut off = [Vec::new(), Vec::new()];
+    s.run(
+        27_000,
+        |i, t| {
+            let mut me = standing(i);
+            if i == 0 {
+                me.cars = (1..=3).map(|id| street_car(id, t - from)).collect();
+            }
+            Some(me)
+        },
+        |i, t, seen| {
+            let t = t - from;
+            // (Not while the second car is taken back to where it began.)
+            if i == 0 || t < 2_000 || t % 8_000 < 1_200 || t % 8_000 > 7_500 {
+                return;
+            }
+            assert_eq!(seen.cars.len(), 3, "at {t} ms");
+            for (id, is, was) in &seen.cars {
+                let right = street_car(*id, t).1;
+                off[0].push(dist3(*is, right));
+                off[1].push(dist3(*was, right));
+            }
+        },
+    );
+    off.map(|mut all| {
+        all.sort_by(f32::total_cmp);
+        [
+            all.iter().sum::<f32>() / all.len() as f32,
+            all[all.len() * 95 / 100],
+        ]
+    })
+}
+
+#[test]
+fn the_hosts_cars_are_where_the_host_has_them() {
+    let [is, was] = streets_off(FRIENDS, 28.0);
+    assert!(is[0] < 0.6 && is[1] < 1.5, "{is:?} m, and {was:?} m before");
+}
+
+#[test]
+#[ignore = "prints the table of the host's streets"]
+fn duo_the_streets() {
+    println!(
+        "voitures de l'hote chez l'invite, metres d'ecart (moyenne / pire de 20) : maintenant, et avant"
+    );
+    for ping_ms in [20, 80, 200] {
+        for (jitter_ms, loss_pct) in [(0, 0), (30, 2), (60, 10)] {
+            let net = Net {
+                ping_ms,
+                jitter_ms,
+                loss_pct,
+            };
+            let [is, was] = streets_off(net, 28.0);
+            println!(
+                "ping {ping_ms:3} gigue {jitter_ms:2} perte {loss_pct:2} % : {:.2} / {:.2}   avant {:.2} / {:.2}",
+                is[0], is[1], was[0], was[1]
+            );
+        }
+    }
+}
+
 /// The table, on several pairs of engines at once.
 #[test]
 #[ignore = "a minute or two: the table of what each sees of the other"]
@@ -1091,16 +1524,18 @@ fn duo_the_table() {
             net.ping_ms, net.jitter_ms, net.loss_pct, fps[0], fps[1]
         )
     };
-    println!("metres d'ecart a l'instant (moyenne / pire de 20), retard en ms, sauts par minute");
+    println!(
+        "metres d'ecart a l'instant (moyenne / pire de 20), retard en ms, sauts de plus de 10 cm par minute (dont faits par le joueur)"
+    );
     print!("ping gigue perte images");
-    MEASURED.iter().for_each(|m| print!(" | {:^20}", m.1));
+    MEASURED.iter().for_each(|m| print!(" | {:^25}", m.1));
     println!();
     for (_, net, fps, sheet) in &done {
         print!("{:23}", of(net, fps));
         for m in &sheet.marks {
             print!(
-                " | {:5.2}/{:5.2} {:4.0} {:3.0}",
-                m.now_m, m.now_95, m.late_ms, m.jumps
+                " | {:5.2}/{:5.2} {:4.0} {:3.0}({:3.0})",
+                m.now_m, m.now_95, m.late_ms, m.jumps, m.own_jumps
             );
         }
         println!();

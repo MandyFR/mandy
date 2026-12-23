@@ -2022,6 +2022,21 @@ impl Game {
         Ok(unsafe { call_native(self.base + rva as usize, args) })
     }
 
+    /// The object of the entity a native gave a reference of (its first two result slots).
+    ///
+    /// # Safety
+    /// On the title's thread, with a reference the title has just given.
+    unsafe fn object_of(&self, reference: &[u64; 4]) -> Option<u64> {
+        #[repr(C, align(16))]
+        struct Reference([u64; 2]);
+        let (lookup, ..) = self.entity_lookup().ok()?;
+        let reference = Reference([reference[0], reference[1]]);
+        // SAFETY: the function the title's own natives call for this, with a pointer to the two slots.
+        let lookup: unsafe extern "win64" fn(*const u64) -> usize = unsafe { std::mem::transmute(lookup) };
+        // SAFETY: forwarded from this function's contract.
+        Some(unsafe { lookup(reference.0.as_ptr()) } as u64).filter(|object| *object > 0x10000)
+    }
+
     /// The function from a script's entity reference to the entity's object, and where the object keeps its id:
     /// read out of IS_VEHICLE_SIREN_ON's handler as ViceHook does (0x000NULL/vicehook src/gamefields.cpp,
     /// `innerOf` and `decodeSiren`, MIT). Read once.
