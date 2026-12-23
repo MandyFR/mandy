@@ -40,6 +40,61 @@ struct Agreed {
     /// The race whose start was said again, and when its stop is to be.
     race_again: u32,
     stop_again_ms: u64,
+    /// How long this guest has waited for the host's first word.
+    waits: HostWait,
+}
+
+/// A guest who is in a room, or knocks at a host's, and has not heard the host yet: the relay's word says that there is a
+/// room, not that its host is still there. Only the time of this PC's own updates counts.
+#[derive(Clone, Copy, Default)]
+struct HostWait {
+    at_ms: u64,
+    waited_ms: u64,
+    heard: bool,
+    told: bool,
+}
+
+/// A host whose game loads may take this long and more: the guest is told so.
+const HOST_IS_SLOW_MS: u64 = 20_000;
+/// Nobody loads for longer than this.
+const HOST_IS_GONE_MS: u64 = 90_000;
+/// The guest is to be told that it may take a minute.
+static HOST_IS_SLOW: AtomicBool = AtomicBool::new(false);
+
+impl HostWait {
+    /// Whether the host was waited for in vain.
+    fn look(&mut self, heard: bool, now_ms: u64) -> bool {
+        self.heard |= heard;
+        if self.heard {
+            return false;
+        }
+        let since = if self.at_ms == 0 { 0 } else { now_ms.saturating_sub(self.at_ms) };
+        self.waited_ms += since.min(RELAY_STEP_MS);
+        self.at_ms = now_ms.max(1);
+        if self.waited_ms >= HOST_IS_SLOW_MS && !std::mem::replace(&mut self.told, true) {
+            HOST_IS_SLOW.store(true, Ordering::Release);
+        }
+        self.waited_ms >= HOST_IS_GONE_MS
+    }
+}
+
+/// Whether to tell this guest that a host who loads may take a minute: once a session.
+pub fn leonida_host_is_slow() -> bool {
+    HOST_IS_SLOW.swap(false, Ordering::AcqRel) && is_active()
+}
+
+/// The end of a session whose host never said a word to this guest, who is not left to wait for ever.
+fn host_never_came(rt: &mut CoopRuntime, now_ms: u64) -> Option<Why> {
+    if rt.mode != COOP_MODE_CLIENT || !guard::on() {
+        return None;
+    }
+    let host = rt.host_peer_id;
+    let heard = rt.peers.iter().any(|p| (host == 0 || p.peer_id == host) && p.has_valid_pose);
+    let gone = agreed().waits.look(heard, now_ms);
+    gone.then(|| {
+        leave_room_locked(rt);
+        Why::Silent
+    })
 }
 
 static AGREED: Mutex<Agreed> = Mutex::new(Agreed::NEW);
@@ -53,6 +108,7 @@ impl Agreed {
         said_ms: 0,
         race_again: 0,
         stop_again_ms: 0,
+        waits: HostWait { at_ms: 0, waited_ms: 0, heard: false, told: false },
     };
 }
 
@@ -94,6 +150,7 @@ pub fn leonida_over() {
     guard::forget();
     crate::gifts::forget();
     *agreed() = Agreed::NEW;
+    HOST_IS_SLOW.store(false, Ordering::Release);
     COOP_STORY_COOP_ACTIVE_MODE.store(false, Ordering::Release);
     COOP_STORY_MISSION_ACTIVE.store(false, Ordering::Release);
     LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::Release);
@@ -542,6 +599,30 @@ mod leonida_session_tests {
             w.look(1, true, false, at);
         }
         assert!(!w.look(2, true, false, at), "another session begins anew");
+    }
+
+    #[test]
+    fn a_host_who_never_comes_is_not_waited_for_for_ever() {
+        let mut waits = HostWait::default();
+        let mut now = 5_000;
+        let mut updates = |waits: &mut HostWait, ms: u64, heard: bool| {
+            (0..ms / 40).any(|_| {
+                now += 40;
+                waits.look(heard, now)
+            })
+        };
+        assert!(!updates(&mut waits, 19_000, false) && !waits.told);
+        assert!(!updates(&mut waits, 2_000, false) && waits.told, "told that it may take a minute");
+        assert!(!updates(&mut waits, 68_000, false));
+        assert!(updates(&mut waits, 2_000, false));
+        // This PC's own game loads for five minutes: half a second of that counts.
+        let mut waits = HostWait::default();
+        assert!(!waits.look(false, 1_000) && !waits.look(false, 301_000));
+        assert_eq!(waits.waited_ms, RELAY_STEP_MS);
+        // Heard once, and silent since: that is the engine's own affair.
+        waits.look(true, 301_040);
+        assert!((0..10_000).all(|i| !waits.look(false, 301_080 + 40 * i)));
+        HOST_IS_SLOW.store(false, Ordering::Release);
     }
 
     /// Over this PC's own loopback: the relay of a room this PC hosts stops, and the host is told.

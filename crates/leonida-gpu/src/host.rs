@@ -4085,6 +4085,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            crate::refusal::no_device(&e);
             None
         }
     })
@@ -4289,11 +4290,7 @@ fn require_shader_caps(device: &ID3D12Device) {
                 "{}",
                 shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
             );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            crate::refusal::stop(&format!("it has no {}", shader_cap_names(missing_barycentrics, missing_mesh_shaders)));
         }
     }
 }
@@ -4504,18 +4501,10 @@ fn require_ray_queries(device: &ID3D12Device) {
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device below DXR tier 1.0");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            crate::refusal::stop("it has no DirectX ray tracing (DXR)");
         }
     }
 }
-
-/// The process' exit code for a GPU without ray tracing (not 3: that is
-/// `abort()`'s on Windows and under Wine).
-const EXIT_UNSUPPORTED_GPU: i32 = 78;
 
 #[cfg(test)]
 #[test]
@@ -4739,6 +4728,10 @@ fn create() -> windows::core::Result<Host> {
             vendor == Some(0x8086),
         );
         leonida_shader::emit::set_host_rdna2(rdna2);
+        leonida_shader::emit::set_host_rdna3(
+            amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),
+        );
+        crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
             let forms: Vec<String> = leonida_shader::emit::amd::forms()
                 .iter()
@@ -9062,19 +9055,19 @@ fn late_helper() {
 
 /// Starts the threads of [`late`], once: the one that looks at what
 /// queues hold, the lander, and the one that lands flights.
-fn late_threads() {
+pub(crate) fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("leonida-late-wait".into()).spawn(late_helper) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-late-wait".into()).spawn(crate::ending::waited_for(late_helper)) {
             tracing::warn!(error = %e, "submissions: no thread to look at what queues hold once flights land");
         }
         // Without it landed lists would never come back for reuse.
-        if let Err(e) = std::thread::Builder::new().name("leonida-land".into()).spawn(lander) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-land".into()).spawn(crate::ending::waited_for(lander)) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
         }
         tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
-        if let Err(e) = std::thread::Builder::new().name("leonida-relay".into()).spawn(relay_worker) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-relay".into()).spawn(crate::ending::waited_for(relay_worker)) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });
@@ -10860,6 +10853,8 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // Slots whose texture's views start at another level now (`crate::texevents::filled`).
+        crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -13086,6 +13081,7 @@ impl Host {
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
         with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
             crate::reflex::queue_turn();
+            let _noted = crate::stall::in_driver();
             f(&self.queues[queue])
         })
     }
@@ -13118,6 +13114,7 @@ impl Host {
             );
         }
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            let _noted = crate::stall::in_driver();
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(interval, flags) }
         })
@@ -18151,6 +18148,8 @@ impl Meter {
             busy,
         );
         crate::hostmem::second();
+        // What a long session changes, a line a minute.
+        crate::longsession::second(elapsed.as_secs_f64(), fps, gpu, draws);
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         // Why frame generation, asked for, shows nothing.

@@ -1,0 +1,94 @@
+// What is seen of a player besides where they are (`leonida-mp`'s `looks.rs`): the engine's side of it, included into
+// `coop.rs`. Written for Leonida.
+
+use menyoo_mp_proto::looks::LooksPacket;
+
+/// Said again after this, changed or not.
+const LOOKS_EVERY_MS: u64 = 2_000;
+
+/// What this PC's player shows, and what the others do, the last each said.
+#[derive(Default)]
+struct Looks {
+    own: LooksPacket,
+    said: LooksPacket,
+    said_ms: u64,
+    others: Vec<LooksPacket>,
+}
+
+static LOOKS: Mutex<Looks> = Mutex::new(Looks {
+    own: LooksPacket {
+        peer_id: 0,
+        away: 0,
+        seq: 0,
+        lamps: 0,
+    },
+    said: LooksPacket {
+        peer_id: 0,
+        away: 0,
+        seq: 0,
+        lamps: 0,
+    },
+    said_ms: 0,
+    others: Vec::new(),
+});
+
+fn looks() -> std::sync::MutexGuard<'static, Looks> {
+    LOOKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The weapon this PC's player carries and does not hold (0: none), and the lamps of the vehicle they drive.
+pub fn leonida_say_looks(away: u32, lamps: u8) {
+    let mut looks = looks();
+    (looks.own.away, looks.own.lamps) = (away, lamps);
+}
+
+/// The same of player `peer_id`.
+pub fn leonida_looks_of(peer_id: u32) -> Option<(u32, u8)> {
+    looks()
+        .others
+        .iter()
+        .find(|l| l.peer_id == peer_id)
+        .map(|l| (l.away, l.lamps))
+}
+
+/// Says it, when it is time. In a session with a door only: an older engine has no use for the packet.
+fn say_looks(rt: &CoopRuntime, now_ms: u64) {
+    if rt.door.is_none() || rt.peers.is_empty() {
+        return;
+    }
+    let mut looks = looks();
+    looks
+        .others
+        .retain(|l| rt.peers.iter().any(|p| p.peer_id == l.peer_id));
+    let (own, said) = (looks.own, looks.said);
+    let changed = (own.away, own.lamps) != (said.away, said.lamps);
+    if !changed && now_ms.saturating_sub(looks.said_ms) < LOOKS_EVERY_MS {
+        return;
+    }
+    let packet = LooksPacket {
+        peer_id: rt.local_peer_id,
+        seq: said.seq.wrapping_add(1),
+        ..own
+    };
+    (looks.said, looks.said_ms) = (packet, now_ms);
+    drop(looks);
+    send_raw_to_all_locked(rt, &packet.encode());
+}
+
+/// A player said it; a direct host tells the others.
+fn hear_looks(rt: &CoopRuntime, heard: LooksPacket, passes_on: bool) {
+    if rt.peers.iter().all(|p| p.peer_id != heard.peer_id) {
+        return;
+    }
+    if passes_on {
+        for other in rt.peers.iter().filter(|o| o.peer_id != heard.peer_id) {
+            send_udp_locked(rt, &heard.encode(), other.addr);
+        }
+    }
+    let mut looks = looks();
+    match looks.others.iter_mut().find(|l| l.peer_id == heard.peer_id) {
+        Some(last) if heard.seq.wrapping_sub(last.seq) >= 0x8000 => {}
+        Some(last) => *last = heard,
+        None => looks.others.push(heard),
+    }
+}

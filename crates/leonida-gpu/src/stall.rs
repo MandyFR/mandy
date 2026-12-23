@@ -19,7 +19,9 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+pub(crate) mod feed;
 mod freeze;
+mod frozen;
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,11 +54,13 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// In a call of the card's driver that takes work or memory ([`in_driver`]).
+    DriverCall,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 13] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -69,6 +73,7 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::DriverCall,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -183,17 +188,46 @@ fn zone(what: Doing) -> leonida_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::DriverCall => at!("host call: the card's driver"),
     })
 }
 
 impl Drop for Noted {
     fn drop(&mut self) {
-        if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
-            s.what.store(what, Relaxed);
-            s.arg.store(arg, Relaxed);
-            s.since.store(since, Relaxed);
-        }
+        put_back(self.before);
     }
+}
+
+/// This thread's slot has again what it had `before`.
+fn put_back(before: Option<(u32, u64, u64)>) {
+    if let (Some((what, arg, since)), Some(s)) = (before, slot()) {
+        s.what.store(what, Relaxed);
+        s.arg.store(arg, Relaxed);
+        s.since.store(since, Relaxed);
+    }
+}
+
+/// What [`in_driver`] returns: puts the slot back as it was when dropped.
+#[must_use]
+pub(crate) struct InDriver(Option<(u32, u64, u64)>);
+
+impl Drop for InDriver {
+    fn drop(&mut self) {
+        put_back(self.0);
+    }
+}
+
+/// Notes that this thread is in a call of the card's driver that takes work or
+/// memory, until what this returns is dropped: such a call can stand for seconds
+/// while the driver makes room on the card ([`feed`]). As [`doing`], without the
+/// profiler's zone and the count of a wait: the callers have theirs.
+pub(crate) fn in_driver() -> InDriver {
+    let Some(s) = slot() else { return InDriver(None) };
+    let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
+    s.arg.store(0, Relaxed);
+    s.since.store(coarse(), Relaxed);
+    s.what.store(Doing::DriverCall as u32, Relaxed);
+    InDriver(Some(before))
 }
 
 /// Notes in this thread's slot that it is doing `what` (at `arg`) until
@@ -400,6 +434,7 @@ pub(crate) fn start() {
             // The second of the stall the device was last asked at.
             let mut asked = 0;
             let mut freeze = freeze::Freeze::default();
+            let mut frozen = frozen::Frozen::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -409,6 +444,7 @@ pub(crate) fn start() {
                 }
                 let now = crate::frame::current();
                 let ms = since.elapsed().as_millis() as u64;
+                frozen.look(now == frame && card_wait().is_some());
                 if now != frame {
                     if let Some(line) = freeze.ended(frame, ms) {
                         tracing::warn!("{line}");

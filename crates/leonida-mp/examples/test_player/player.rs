@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 use leonida_invite::{Door, News, Way, Why};
 use leonida_mp::*;
 
+use crate::line::Line;
 use crate::race::Race;
 use crate::ride::{Ride, Riding};
 use crate::share::Share;
+use crate::spoken::Spoken;
 use crate::visit::{Borrowed, TURN, Visit};
 use crate::wears::Wears;
 use crate::{Config, Scenario};
@@ -138,7 +140,7 @@ pub struct Player {
     index: usize,
     scenario: Scenario,
     seconds: f32,
-    sock: UdpSocket,
+    line: Line,
     /// The host's address, and the door it is shown the invitation at; without one, an older game.
     to: SocketAddr,
     door: Option<Door>,
@@ -175,6 +177,7 @@ pub struct Player {
     /// Where the player is instead of on the circle.
     placed: Option<[f32; 3]>,
     pub wears: Wears,
+    spoken: Spoken,
     news: Vec<String>,
     /// The model of the car driven.
     car: u64,
@@ -209,7 +212,7 @@ impl Player {
             index,
             scenario: config.scenario,
             seconds: config.seconds as f32,
-            sock,
+            line: Line::new(sock, config.line),
             to: config.to,
             door: config
                 .secret
@@ -243,6 +246,7 @@ impl Player {
             riding: None,
             placed: None,
             wears: Wears::new(config.outfit),
+            spoken: Spoken::default(),
             news: Vec::new(),
             car: CAR,
             sent: 0,
@@ -293,8 +297,8 @@ impl Player {
     }
 
     fn send_as_it_is(&mut self, bytes: &[u8]) {
-        match self.sock.send(bytes) {
-            Ok(_) => self.sent += 1,
+        match self.line.send_to(bytes, self.to, Instant::now()) {
+            Ok(()) => self.sent += 1,
             Err(e) => self.note_error(e.kind()),
         }
     }
@@ -310,10 +314,12 @@ impl Player {
     }
 
     pub fn receive(&mut self, now: Instant) {
-        let mut buf = [0u8; MAX_UDP_PAYLOAD + 64];
+        if let Err(e) = self.line.step(now) {
+            self.note_error(e.kind());
+        }
         for _ in 0..256 {
-            match self.sock.recv(&mut buf) {
-                Ok(n) => self.take(&buf[..n], now),
+            match self.line.recv_from(now) {
+                Ok((bytes, _)) => self.take(&bytes, now),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => self.note_error(e.kind()),
             }
@@ -336,6 +342,8 @@ impl Player {
                     Why::Short | Why::Wrong => "refusé : cette invitation n'est pas celle de la partie",
                     Why::Full => "refusé : la partie est complète",
                     Why::Over => "la partie de cette invitation est finie",
+                    Why::Version => "refusé : l'hôte a une autre version du jeu en ligne",
+                    Why::Silent => "l'hôte ne répond pas",
                 });
             }
         }
@@ -379,6 +387,19 @@ impl Player {
         self.received += 1;
         self.last_rx = Some(now);
         self.port_closed = false;
+        let ms = self.clock_ms(now) as u32;
+        let packet = match self.spoken.hear(self.id, &packet, ms) {
+            None => packet,
+            Some(heard) => {
+                for answer in heard.answers {
+                    self.send(&answer);
+                }
+                let Some(inside) = heard.inside.and_then(|b| MycpPacket::decode(&b)) else {
+                    return;
+                };
+                inside
+            }
+        };
         match packet {
             // The host passes the other players' states on: only its own carries the host flag.
             MycpPacket::State(s) if s.flags & FLAG_IS_HOST != 0 => {

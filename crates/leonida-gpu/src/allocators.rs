@@ -19,6 +19,9 @@
 //! thread that needs one. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
+//!
+//! With `LEONIDA_ALLOCATOR_PER_LIST` ([`per_list`], some Intel cards) an
+//! allocator backs one list between two resets.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -240,6 +243,32 @@ thread_local! {
     static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
 }
 
+/// `LEONIDA_ALLOCATOR_PER_LIST`: each list opened has an allocator of its own,
+/// not the thread's for the frame. By default on an Intel card on Windows that
+/// is not of the A series: an Arc B580 stopped (`DXGI_ERROR_DEVICE_HUNG`),
+/// reading its driver's own memory, once an allocator many lists shared had
+/// grown past its first piece of 64 KiB; with this and the cut of long lists
+/// (`crate::list`) none does. An A750 ran without, and spent half its recording
+/// time in the lists' resets this way.
+// Adapted: see docs/credits.md.
+fn per_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::arc::switch("LEONIDA_ALLOCATOR_PER_LIST", crate::arc::Card::careful);
+        if on {
+            tracing::info!("command allocators: one for each list (LEONIDA_ALLOCATOR_PER_LIST=0: shared, as on other cards)");
+        }
+        on
+    })
+}
+
+/// An allocator of `kind` for the one list that is opened on it, claimed.
+fn alone(kind: usize, frame: u64) -> windows::core::Result<Arc<Pooled>> {
+    let pooled = take(kind, false)?;
+    claim(&pooled, frame);
+    Ok(pooled)
+}
+
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
 /// list onto it, or makes one on it): the lease it holds, and what `with`
 /// gave.
@@ -248,7 +277,7 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
+    let shared = || TAKEN
         .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
             let mut taken = taken.borrow_mut();
             if taken.frame != frame {
@@ -266,12 +295,9 @@ fn open_with<T>(
                 }
             }
         })
-        .unwrap_or_else(|_| {
-            // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
-            claim(&p, frame);
-            Ok(p)
-        })?;
+        // (The thread is ending: one allocator for this list alone.)
+        .unwrap_or_else(|_| alone(kind, frame));
+    let pooled = if per_list() { alone(kind, frame) } else { shared() }?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
@@ -415,4 +441,5 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+    crate::meshrest::log(frames);
 }

@@ -48,6 +48,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -265,65 +266,107 @@ const AMD: u32 = 0x1002;
 
 /// Whether a change of upscaler while the title runs waits for the next
 /// start on this card (`LEONIDA_UPSCALER_RESET_LATER`): `auto` (unset, the
-/// default) on AMD's cards and on 8 GB cards above 1080p ([`overflows`]), `1`
-/// on every card, `0` on none. On AMD a frame reset in play was followed by a
-/// lost device, or kept the old size's memory, in reports of other ports
-/// (docs/credits.md). Known once the host device, the card's first figures and
-/// the swap chain are there; before them, `auto` is no.
+/// default) on AMD's cards, `1` on every card, `0` on none. On AMD a frame reset
+/// in play was followed by a lost device, or kept the old size's memory, in
+/// reports of other ports (docs/credits.md). Known once the host device is there;
+/// before it, `auto` is no. On any card a change the card has no room for waits
+/// ([`no_room`]).
 fn reset_later() -> bool {
     static LATER: OnceLock<bool> = OnceLock::new();
     if let Some(&later) = LATER.get() {
         return later;
     }
+    let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
     // Not `crate::xefg::host_vendor`, which would make the host device here.
     let Some(vendor) = crate::host::host_if_initialized().and_then(|h| h.adapter_vendor_id())
     else {
-        return reset_later_for(
-            std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(),
-            None,
-            false,
-        );
+        return reset_later_for(value.as_deref(), None);
     };
-    let output = crate::host::output_size();
-    if output == 0 || crate::cardmem::figures().is_none() {
-        return reset_later_for(std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(), Some(vendor), false);
-    }
     *LATER.get_or_init(|| {
-        let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
-        let overflows = overflows(crate::cardmem::tight_budget(), output);
-        let later = reset_later_for(value.as_deref(), Some(vendor), overflows);
+        let later = reset_later_for(value.as_deref(), Some(vendor));
         tracing::info!(
             later,
             vendor = format_args!("{vendor:#06x}"),
-            overflows,
             "upscaler: a change while the title runs waits for the next start (LEONIDA_UPSCALER_RESET_LATER)"
         );
         later
     })
 }
 
-/// Whether a change of the render size while the title runs takes the card far
-/// over its budget: `tight` (an 8 GB card's budget) with an `output` (`w << 32 |
-/// h`) above 1080p. The surfaces of both sizes are then on the card for a
-/// moment, and Windows leaves part of the new ones in the PC's memory for as
-/// long as they live: on an RTX 4070 Laptop 8 GB at 1440p most changes were
-/// followed by a minute or more at 0.2 to 0.8 frames a second, also in 2.1.4.
-/// Not measured at 1080p, whose surfaces are half the size.
-fn overflows(tight: bool, output: u64) -> bool {
-    tight && (output >> 32) * (output & 0xffff_ffff) > 1920 * 1080
+/// `LEONIDA_UPSCALER_RESET_LATER=0`: a change never waits, room or not.
+fn never_later() -> bool {
+    static NEVER: OnceLock<bool> = OnceLock::new();
+    // (On AMD's cards only that value says no.)
+    *NEVER.get_or_init(|| !reset_later_for(std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(), Some(AMD)))
+}
+
+/// The choice that is not what the title was answered with, as last looked at,
+/// and since when it stands.
+static LOOKED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+/// That choice, where the card has no room for its surfaces ([`no_room`]);
+/// [`NOT_TAKEN`]: none.
+static NO_ROOM: AtomicU64 = AtomicU64::new(NOT_TAKEN);
+/// A choice is taken once it stands this long: the menu passes through the modes
+/// between two, and a frame reset for each takes about a second.
+const STANDS: Duration = Duration::from_millis(600);
+
+/// Whether the choice `asked` waits for the next start for want of room on the
+/// card: looked at once as it is made ([`due`]), so that it does not come by
+/// surprise minutes later.
+fn no_room(asked: u64) -> bool {
+    NO_ROOM.load(Relaxed) == asked
+}
+
+/// Whether the title's frame reset is to be asked for at `now`, for the choice
+/// `asked` where the title was answered with `taken`: once the choice stands for
+/// [`STANDS`], and never while the card has no room for it (`fits`, asked once).
+fn due(asked: u64, taken: u64, now: Instant, fits: impl FnOnce() -> bool) -> bool {
+    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked == taken {
+        *looked = None;
+        NO_ROOM.store(NOT_TAKEN, Relaxed);
+        return false;
+    }
+    match *looked {
+        Some((of, since)) if of == asked => !no_room(asked) && now.saturating_duration_since(since) >= STANDS,
+        _ => {
+            *looked = Some((asked, now));
+            NO_ROOM.store(if fits() { NOT_TAKEN } else { asked }, Relaxed);
+            false
+        }
+    }
+}
+
+/// The share of the output's sides the title renders at with `choice`; none
+/// where its own upscaler answers, which picks its own.
+fn scale_of(choice: u64) -> Option<f32> {
+    (upscaler_of(choice) != OWN).then(|| f32::from_bits(choice as u32))
 }
 
 /// [`reset_later`] for the value `value` of the variable on a card of
-/// vendor `vendor` where the change `overflows` or not.
-fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>, overflows: bool) -> bool {
+/// vendor `vendor`.
+fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>) -> bool {
     let said = value
         .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
         .unwrap_or_default();
     match said.as_str() {
         "1" | "on" | "true" | "yes" => true,
         "0" | "off" | "false" | "no" => false,
-        _ => vendor == Some(AMD) || overflows,
+        _ => vendor == Some(AMD),
     }
+}
+
+/// The most a DLSS feature made in this run took of the card, in bytes.
+static FEATURE_COST: AtomicU64 = AtomicU64::new(0);
+
+/// What the upscaler of `to` takes that the one of `from` does not give back: a
+/// feature of another kind, 401 MB at 1440p for DLSS's preset K, in proportion to
+/// the `output` (`w << 32 | h`), or more where one was measured to (`cost`).
+fn feature_needs(from: u64, to: u64, output: u64, cost: u64) -> u64 {
+    if upscaler_of(from) == upscaler_of(to) || upscaler_of(to) == OWN {
+        return 0;
+    }
+    ((output >> 32) * (output & 0xffff_ffff) * 114).max(cost)
 }
 
 /// For the settings menu: how the upscaler stands against what was asked
@@ -344,7 +387,7 @@ pub fn status() -> String {
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
-            let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
+            let key = if live() && !no_room(asked_for()) { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(leonida_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
@@ -379,17 +422,42 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::roomfirst::frame_begins();
     if reset_later() {
         return;
     }
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request == 0 || taken == NOT_TAKEN {
+        return;
+    }
+    let asked = asked_for();
+    let fits = || {
+        // (The title's own upscaler picks its size: the change that takes most.)
+        let (from, to) = (scale_of(taken).unwrap_or(0.5), scale_of(asked).unwrap_or(1.0));
+        let feature = feature_needs(taken, asked, crate::host::output_size(), FEATURE_COST.load(Relaxed));
+        never_later() || crate::roomfirst::fits(from, to, feature)
+    };
+    if due(asked, taken, Instant::now(), fits) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
     }
+}
+
+/// Asks the title for its frame reset with nothing changed: it makes its
+/// render targets again (`crate::roomfirst`). On the render thread as it begins
+/// a frame, as the request for a change ([`render_frame_begins`]). `false`: not
+/// where the reset is not hooked, nor where a change waits for the next start.
+pub(crate) fn reset_again() -> bool {
+    let request = RESET_REQUEST.load(Relaxed);
+    if reset_later() || request == 0 || TAKEN.load(Relaxed) == NOT_TAKEN {
+        return false;
+    }
+    // SAFETY: as in `render_frame_begins`.
+    unsafe { (request as *mut u8).write_volatile(1) };
+    true
 }
 
 /// The upscaler that answers as the title was last told, or as asked
@@ -414,14 +482,18 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     let mut asked = asked_for();
     // A reset of the title's own while it runs keeps what was taken where a
-    // change waits for the next start ([`reset_later`]).
-    if reset_later()
+    // change waits for the next start ([`reset_later`], [`no_room`]).
+    if (reset_later() || no_room(asked))
         && let was = TAKEN.load(Relaxed)
         && was != NOT_TAKEN
     {
         asked = was;
     }
+    // (Of an unknown size, as if it grew.)
+    let sides = scale_of(TAKEN.load(Relaxed)).zip(scale_of(asked));
+    crate::roomfirst::reset_begins(sides.is_none_or(|(from, to)| to > from));
     tell_mip_bias(asked);
+    crate::rr::rebuilt();
     let was = TAKEN.swap(asked, Relaxed);
     if upscaler_of(asked) != DLSS {
         // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
@@ -758,6 +830,8 @@ pub(crate) struct Layout {
     get_u32: usize,
     get_i32: usize,
     get_f32: usize,
+    get_u64: usize,
+    get_pointer: usize,
     name: &'static str,
 }
 
@@ -771,6 +845,8 @@ const LAYOUTS: [Layout; 2] = [
         get_u32: 12,
         get_i32: 11,
         get_f32: 14,
+        get_u64: 15,
+        get_pointer: 8,
         name: "overloads in reverse order",
     },
     Layout {
@@ -782,6 +858,8 @@ const LAYOUTS: [Layout; 2] = [
         get_u32: 11,
         get_i32: 12,
         get_f32: 9,
+        get_u64: 8,
+        get_pointer: 15,
         name: "overloads in declared order",
     },
 ];
@@ -861,6 +939,46 @@ impl Map {
     pub(crate) fn get_u32(&self, name: &std::ffi::CStr) -> Option<u32> {
         self.get(self.layout.get_u32, name).map(|v| v as u32)
     }
+
+    fn get_u64(&self, name: &std::ffi::CStr) -> Option<u64> {
+        self.get(self.layout.get_u64, name)
+    }
+
+    /// A pointer the core put in the map, not null.
+    fn get_pointer(&self, name: &std::ffi::CStr) -> Option<usize> {
+        self.get(self.layout.get_pointer, name).map(|v| v as usize).filter(|&v| v != 0)
+    }
+}
+
+/// What the upscaler's features hold on the card by NGX's own count, in bytes,
+/// asked when one is made ([`features_bytes`]); 0: none made, or not said.
+static FEATURE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// For the account (`crate::cardsave::account`): [`FEATURE_BYTES`].
+pub(crate) fn card_bytes() -> Option<u64> {
+    Some(FEATURE_BYTES.load(Relaxed)).filter(|&bytes| bytes != 0)
+}
+
+/// Asks NGX what its features of the kind hold on the card
+/// (`NGX_DLSS_GET_STATS` of `nvsdk_ngx_helpers.h`, `NGX_DLSSD_GET_STATS` of the
+/// ray reconstruction's: a call the capability map holds, then its answer).
+/// Called with [`LOCK`] held.
+fn features_bytes(ngx: &Ngx, rr: bool) -> Option<u64> {
+    let mut caps = std::ptr::null_mut();
+    // SAFETY: the core's export; it writes the map's pointer.
+    if !succeeded(unsafe { (ngx.capability)(&mut caps) }) || caps.is_null() {
+        return None;
+    }
+    let map = Map { params: caps, layout: ngx.layout };
+    let bytes = map.get_pointer(if rr { c"DLSSDGetStatsCallback" } else { c"DLSSGetStatsCallback" }).and_then(|call| {
+        // SAFETY: the core's own function for this map, of that signature.
+        let call: unsafe extern "C" fn(*mut Params) -> u32 = unsafe { std::mem::transmute(call) };
+        // SAFETY: a live map.
+        succeeded(unsafe { call(caps) }).then(|| map.get_u64(c"SizeInBytes")).flatten()
+    });
+    // SAFETY: a map from `capability`, which the caller destroys.
+    unsafe { (ngx.destroy)(caps) };
+    bytes
 }
 
 /// The core's functions and what init gave.
@@ -1344,6 +1462,10 @@ struct Feature {
     /// Ray reconstruction's camera, read by NGX at the evaluation: kept
     /// here so the pointers passed stay valid.
     camera: Mutex<[[[f32; 4]; 4]; 2]>,
+    /// The title's camera at the last dispatch it was evaluated for, and
+    /// that dispatch: what the motion of the reflections goes on from
+    /// ([`crate::rr::motion`]).
+    seen: Mutex<Option<(u64, crate::dlssfg::View)>>,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1914,6 +2036,7 @@ fn make_feature(
     let kind = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
     let result = unsafe { (ngx.create)(list, kind, params, &mut handle) };
     let took = before.zip(own_used()).map(|(b, a)| a as i64 - b as i64);
+    FEATURE_COST.fetch_max(took.unwrap_or(0).max(0) as u64, Relaxed);
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1927,6 +2050,8 @@ fn make_feature(
     }
     CREATED.fetch_add(1, Relaxed);
     note_feature(render, output, quality, preset);
+    let held = features_bytes(ngx, rr);
+    FEATURE_BYTES.store(held.unwrap_or_default(), Relaxed);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -1934,12 +2059,14 @@ fn make_feature(
         preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = rr,
+        others_alive = CREATED.load(Relaxed).saturating_sub(RELEASED.load(Relaxed) + 1),
         "DLSS: feature made"
     );
     tracing::info!(
         card_mb = took.map(|t| t >> 20),
+        ngx_mb = held.map(|b| b >> 20),
         "DLSS: the feature's cost on the card (card_mb: the card's own memory in use by the system's count, after \
-         its making less before)"
+         its making less before; ngx_mb: what NGX says its features hold)"
     );
     Some(Feature {
         handle: handle as usize,
@@ -1949,6 +2076,7 @@ fn make_feature(
         output,
         auto_exposure,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+        seen: Mutex::new(None),
     })
 }
 
@@ -2036,6 +2164,12 @@ const REACTIVE_AT: usize = 0xD8;
 const REACTIVE_STATE_AT: usize = REACTIVE_AT + std::mem::offset_of!(crate::ffx::Resource, state);
 const _: () = assert!(REACTIVE_STATE_AT == 0x100);
 
+/// The same of its transparency mask, the resource behind it: what is seen
+/// through glass and water.
+const GLASS_AT: usize = REACTIVE_AT + size_of::<crate::ffx::Resource>();
+const GLASS_STATE_AT: usize = GLASS_AT + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(GLASS_AT == 0x108);
+
 /// The legacy state DLSS reads the reactive mask in.
 const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 
@@ -2074,7 +2208,7 @@ fn texture_state(state: u32) -> Option<u32> {
     (reads || alone).then(|| crate::ffx::legacy_state(state))
 }
 
-/// What a dispatch does with the title's reactive mask.
+/// What a dispatch does with a mask of the title's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaskPlan {
     /// Nothing given: the switch is off, the title names none, it has no
@@ -2097,7 +2231,7 @@ fn mask_plan(on: bool, named: bool, has_host: bool, alias: bool, state: u32) -> 
     if alias || before & NON_PIXEL_SHADER_RESOURCE != 0 { MaskPlan::AsIs } else { MaskPlan::Moved(before) }
 }
 
-/// The reactive mask held readable for DLSS: dropped, it goes back to the
+/// A mask held readable for DLSS or a pass of ours: dropped, it goes back to the
 /// state the title stated it in (also on an early return).
 struct MaskHeld<'a> {
     list: &'a crate::host::HostList,
@@ -2111,24 +2245,25 @@ impl Drop for MaskHeld<'_> {
     }
 }
 
-/// The reactive mask's host copy for DLSS, by [`mask_plan`], and what puts
-/// it back where it was moved for it. Warned once where the title states it
-/// in a state no texture is in.
-fn reactive_input<'a>(
+/// The host copy of a mask of the title's, by [`mask_plan`], and what puts
+/// it back where it was moved for it; nothing unless `wanted`. Warned once
+/// where the title states one in a state no texture is in.
+fn mask_input<'a>(
     list: &'a crate::host::HostList,
+    wanted: bool,
     resource: This,
     state: u32,
-) -> (Option<*mut c_void>, Option<MaskHeld<'a>>) {
-    let named = !resource.is_null();
+) -> (Option<&'a ID3D12Resource>, Option<MaskHeld<'a>>) {
+    let named = wanted && !resource.is_null();
     let has_host = named && crate::resource::host_side(resource).is_some();
     let alias = has_host && crate::resource::alias_of(resource).is_some();
-    let plan = mask_plan(reactive_wanted(), named, has_host, alias, state);
+    let plan = mask_plan(wanted, named, has_host, alias, state);
     if has_host && texture_state(state).is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
                 state = format_args!("{state:#x}"),
-                "DLSS: the title's reactive mask is stated in a state no texture is in; not given (said once)"
+                "DLSS: a mask of the title's is stated in a state no texture is in; not given (said once)"
             );
         }
     }
@@ -2140,7 +2275,7 @@ fn reactive_input<'a>(
             Some(MaskHeld { list, resource, before })
         }
     };
-    match input(list, resource) {
+    match input_resource(list, resource) {
         Some(mask) => (Some(mask), held),
         // (`held`, dropped here, puts it back.)
         None => (None, None),
@@ -2194,6 +2329,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // The title's reactive mask (what its history should not be kept for:
     // transparencies, particles, smoke) and the state it says it is in.
     let (reactive, reactive_state) = (resource(REACTIVE_AT), read::<u32>(desc, REACTIVE_STATE_AT));
+    let glass = resource(GLASS_AT);
     // The title's jitter, motion vector scale and frame time, as the upscaler
     // and the frame generation behind it are given them: a value that is not
     // finite (or a zero scale, a negative time) would poison the history.
@@ -2220,6 +2356,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    crate::barriers::pictures(render, ctx.max_render, upscale);
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -2258,6 +2395,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    let upscale_no = crate::rr::begin_upscale();
+    if reset {
+        crate::rr::hit::cut(upscale_no);
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -2285,8 +2426,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         // Readable until both evaluations (ray reconstruction's and its
         // Super Resolution fallback) are recorded.
-        let (mask, mask_held) =
-            if reactive_wanted() { reactive_input(list, reactive, reactive_state) } else { (None, None) };
+        let (reactive_mask, mask_held) = mask_input(list, reactive_wanted(), reactive, reactive_state);
+        let mask = reactive_mask.map(ID3D12Resource::as_raw);
         if mask.is_some() {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -2343,14 +2484,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr_inputs = if crate::rr::wanted() {
             let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
             let fov: f32 = read(desc, 0x1A4);
-            let found = crate::rr::inputs(render, planes, fov, ctx.flags & FFX_DEPTH_INVERTED != 0).and_then(|(guides, camera)| {
+            let inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+            let found = crate::rr::inputs(render, planes, fov, inverted, upscale_no).and_then(|(guides, camera)| {
                 let readable = guides.made_readable(list)?;
-                let targets = guides.targets.map(|t| input_resource(list, t));
+                let targets: [_; 3] = std::array::from_fn(|slot| guides.texture(list, slot));
                 // SAFETY: live host textures.
-                let sizes = targets.map(|t| t.map(|t| unsafe { t.GetDesc() }).map(|d| [d.Width, u64::from(d.Height)]));
+                let size = |t: &ID3D12Resource| unsafe { t.GetDesc() };
+                let sizes = targets.each_ref().map(|t| t.as_ref().map(size).map(|d| [d.Width, u64::from(d.Height)]));
                 match targets {
                     [Some(a), Some(n), Some(s)] if crate::rr::gbuffer::guides_cover(sizes, render) => {
-                        Ok(([a, n, s], guides.albedo_srgb, camera, readable))
+                        Ok(([a, n, s], guides.albedo_srgb, camera, camera.matrices(), readable))
                     }
                     _ => Err("a guide is missing or smaller than the scene"),
                 }
@@ -2424,26 +2567,48 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature
         });
         // The guides decoded for the frame, where the feature is there.
-        let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, camera, [there, back]))| {
-            // The reflections' hit distance of this frame, with `LEONIDA_RR_HIT_DISTANCE` and where
-            // the title's reflection resolve left one (`crate::rr::hit`): a frame without goes
-            // on without, as ray reconstruction does.
+        let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, view, camera, [there, back]))| {
             // SAFETY: the host texture of the title's depth, alive while the title's resource is,
             // through this call.
             let depth_view = unsafe { ID3D12Resource::from_raw_borrowed(&depth) };
-            let hit = crate::rr::hit::for_dispatch(
-                depth_view,
-                render,
-                [read(desc, 0x19C), read(desc, 0x1A0)],
-                ctx.flags & FFX_DEPTH_INVERTED != 0,
-            );
+            // How far the reflections' rays went, with `LEONIDA_RR_HIT_DISTANCE` and where the title
+            // left it (`crate::rr::hit`): a frame without goes on without.
+            let given = crate::rr::hit::for_upscale(upscale_no, render);
             crate::barriers::record_textures(&list.list, &there);
-            let decoded = crate::rr::record(list, targets, albedo_srgb, render, &camera, hit);
+            let decoded = crate::rr::record(list, targets.each_ref(), albedo_srgb, render, &camera, given);
             crate::barriers::record_textures(&list.list, &back);
             match decoded {
-                Ok(outputs) => {
+                Ok(mut outputs) => {
+                    let inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
                     // With `LEONIDA_RR_WATER`, the water of this frame over what the G-buffer has.
-                    crate::rr::water::overlay(list, &outputs, depth_view, ctx.flags & FFX_DEPTH_INVERTED != 0, &camera);
+                    crate::rr::water::overlay(list, &mut outputs, depth_view, inverted, &camera, upscale_no);
+                    // With `LEONIDA_RR_SPECULAR_MOTION`, the motion of what the reflections show.
+                    if crate::rr::motion::armed() {
+                        // (The two masks may be one texture, which is readable then.)
+                        let glass_state = read::<u32>(desc, GLASS_STATE_AT);
+                        let (glass, glass_held) = match reactive_mask.filter(|_| glass == reactive) {
+                            Some(mask) => (Some(mask), None),
+                            None => mask_input(list, true, glass, glass_state),
+                        };
+                        let goes_on = !feature.history.needs_reset(dispatch, reset, now_ms());
+                        let before = feature.seen.lock().unwrap_or_else(|e| e.into_inner()).replace((dispatch, view));
+                        // SAFETY: the host texture of the title's motion vectors, alive as the depth is.
+                        let vectors = unsafe { ID3D12Resource::from_raw_borrowed(&vectors) };
+                        if let (Some(depth), Some(vectors)) = (depth_view, vectors) {
+                            let inputs = crate::rr::motion::Inputs {
+                                depth,
+                                vectors,
+                                glass,
+                                to_pixels: scale,
+                                as_known: inverted && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0,
+                                camera: &view,
+                                before: before.filter(|(at, _)| goes_on && at.wrapping_add(1) == dispatch).map(|b| b.1),
+                            };
+                            crate::rr::motion::record(list, &mut outputs, &inputs);
+                        }
+                        // Read: back in the title's state.
+                        drop(glass_held);
+                    }
                     Some((feature, outputs, camera))
                 }
                 Err(why) => {
@@ -2514,7 +2679,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     // earlier evaluation set.
                     map.set_resource(
                         c"DLSSD.SpecularHitDistance",
-                        outputs.hit.as_ref().map_or(std::ptr::null_mut(), crate::rr::hit::Used::as_raw),
+                        outputs.hit.as_ref().map_or(std::ptr::null_mut(), |target| target.texture.as_raw()),
+                    );
+                }
+                if crate::rr::motion::armed() {
+                    // (As above.)
+                    map.set_resource(
+                        c"GBuffer.SpecularMvec",
+                        outputs.motion.as_ref().map_or(std::ptr::null_mut(), |target| target.texture.as_raw()),
                     );
                 }
             }
@@ -2556,7 +2728,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(RrPicture { dispatch, present: crate::queue::presented(), output: out as usize });
                 crate::rr::evaluated();
-                crate::rr::hit::evaluated(decoded.hit.as_ref());
+                crate::rr::hit::evaluated(&decoded.given);
+                crate::rr::check::evaluated(upscale_no, decoded);
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();
@@ -2974,6 +3147,43 @@ mod tests {
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
 
+    /// `LEONIDA_DLSS_PATH` names the folder of `nvngx_dlss.dll`.
+    #[test]
+    #[ignore = "needs an NVIDIA RTX card and LEONIDA_DLSS_PATH"]
+    fn ngx_says_what_a_feature_holds_on_the_card() {
+        use super::*;
+        println!("{}", prepare().expect("NGX"));
+        let ngx = ngx().expect("NGX ready");
+        assert_eq!({ let _held = lock(); features_bytes(ngx, false) }.unwrap_or_default(), 0, "no feature made yet");
+        let ctx = Context {
+            flags: FFX_HDR | FFX_DEPTH_INVERTED,
+            max_render: [1712, 960],
+            max_upscale: [2560, 1440],
+            feature: Mutex::new(None),
+            rr_feature: Mutex::new(None),
+            dispatches: AtomicU64::new(0),
+            refused: Mutex::new(None),
+            last_rr: Mutex::new(None),
+            fsr: None,
+        };
+        let host = crate::host::host().expect("a device");
+        for (render, output) in [([1712, 960], [2560, 1440]), ([1920, 1080], [3840, 2160])] {
+            let list = host.new_list().expect("a list");
+            let made = {
+                let _held = lock();
+                make_feature(ngx, &ctx, list.list.as_raw(), render, output, false, false)
+            };
+            let feature = made_on(&list, made).expect("a feature");
+            list.close();
+            host.execute(&[&list]);
+            let held = { let _held = lock(); features_bytes(ngx, false) }.expect("a count");
+            println!("{render:?} to {output:?}: {} MB by NGX's count ({:?} said at its making)", held >> 20, card_bytes().map(|b| b >> 20));
+            assert!((20 << 20..2 << 30).contains(&held), "{held}");
+            assert_eq!(card_bytes(), Some(held));
+            drop(feature);
+        }
+    }
+
     #[test]
     fn a_feature_lives_as_long_as_the_list_it_was_made_on_used_or_not() {
         let (list, _log) = crate::host::pix_test_support::mock_host_list();
@@ -3168,32 +3378,58 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod reset_later_tests {
-    use super::{AMD, overflows, reset_later_for};
+    use super::{AMD, DLSS, FSR, OWN, STANDS, due, feature_needs, no_room, reset_later_for, scale_of};
     use std::ffi::OsStr;
 
     const NVIDIA: u32 = 0x10DE;
 
     #[test]
-    fn unset_waits_on_amd_and_where_both_sizes_overflow_the_card() {
-        assert!(reset_later_for(None, Some(AMD), false));
-        assert!(!reset_later_for(None, Some(NVIDIA), false));
-        assert!(!reset_later_for(None, None, false));
-        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD), false));
-        assert!(reset_later_for(None, Some(NVIDIA), true));
-        assert!(!reset_later_for(Some(OsStr::new("0")), Some(NVIDIA), true));
+    fn unset_waits_on_amd_alone() {
+        assert!(reset_later_for(None, Some(AMD)));
+        assert!(!reset_later_for(None, Some(NVIDIA)));
+        assert!(!reset_later_for(None, None));
+        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD)));
+    }
+
+    #[test]
+    fn a_feature_of_another_kind_is_counted_by_the_output_or_as_measured() {
+        let of = |upscaler: u32| u64::from(upscaler) << super::UPSCALER_SHIFT;
         let size = |w: u64, h: u64| w << 32 | h;
-        assert!(overflows(true, size(2560, 1440)));
-        assert!(!overflows(true, size(1920, 1080)));
-        assert!(!overflows(false, size(3840, 2160)), "a card with room for both");
+        let mb = |to, output, cost| feature_needs(of(OWN), of(to), output, cost) >> 20;
+        assert_eq!([mb(DLSS, size(2560, 1440), 0), mb(FSR, size(3840, 2160), 0)], [400, 901]);
+        assert_eq!(mb(DLSS, size(2560, 1440), 700 << 20), 700);
+        assert_eq!([mb(OWN, size(2560, 1440), 0), feature_needs(of(DLSS), of(DLSS), size(2560, 1440), 1)], [0, 0]);
+    }
+
+    #[test]
+    fn a_choice_is_taken_once_it_stands_and_never_with_no_room() {
+        let of = |scale: f32| u64::from(DLSS) << super::UPSCALER_SHIFT | u64::from(scale.to_bits());
+        let (quality, balanced, performance, native) = (of(0.667), of(0.58), of(0.5), of(1.0));
+        let (looks, began) = (std::cell::Cell::new(0), std::time::Instant::now());
+        let at = |stands: u32, asked, fits| {
+            due(asked, quality, began + STANDS * stands, || {
+                looks.set(looks.get() + 1);
+                fits
+            })
+        };
+        assert!(!at(0, balanced, true), "on the way to another");
+        assert!(!at(1, performance, true), "the time counts from the last choice");
+        assert!(at(2, performance, true) && at(3, performance, false) && looks.get() == 2, "one look at a choice");
+        assert!(!at(3, native, false) && !at(9, native, true) && no_room(native) && !no_room(performance));
+        assert!(!at(9, quality, true) && !no_room(native) && looks.get() == 3, "what was taken needs no look");
+        assert!(!at(10, native, true) && at(11, native, true) && looks.get() == 4, "chosen again, looked at again");
+        assert!(!at(12, quality, false));
+        assert_eq!(scale_of(quality), Some(0.667));
+        assert_eq!(scale_of(u64::from(OWN) << super::UPSCALER_SHIFT | 7), None);
     }
 
     #[test]
     fn set_values_hold_on_every_card() {
         for on in ["1", "on", "TRUE", " yes "] {
-            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA), false), "{on}");
+            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA)), "{on}");
         }
         for off in ["0", "off", "False", " no "] {
-            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD), true), "{off}");
+            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD)), "{off}");
         }
     }
 }

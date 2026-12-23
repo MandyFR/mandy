@@ -26,6 +26,16 @@ impl CacheKey {
     }
 }
 
+/// What [`Cache::get_or_make`] gives.
+#[derive(Debug)]
+pub enum Made {
+    /// The entry's file: found, or converted and written.
+    Kept(PathBuf),
+    /// Converted, and not written: where it was to go, the output, and why (a full disk, a folder that cannot be
+    /// written).
+    Unwritten { path: PathBuf, output: Vec<u8>, error: std::io::Error },
+}
+
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -48,6 +58,15 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        match self.get_or_make(converter, input)? {
+            Made::Kept(path) => Ok(path),
+            Made::Unwritten { error, .. } => Err(error.into()),
+        }
+    }
+
+    /// [`Self::get_or_convert`], with the output handed over where it could not be written: an error is the
+    /// converter's alone.
+    pub fn get_or_make(&self, converter: &dyn Converter, input: &[u8]) -> Result<Made> {
         let looking = leonida_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
@@ -55,13 +74,13 @@ impl Cache {
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
-            return Ok(path);
+            return Ok(Made::Kept(path));
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
         if is_usable(&path) {
-            return Ok(path.clone());
+            return Ok(Made::Kept(path.clone()));
         }
         // A zero-length entry can only be torn: converter output is renamed
         // into place after a full write, and is never empty. Drop it so the
@@ -75,47 +94,43 @@ impl Cache {
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let _zone = leonida_tracy::zone!("cache: write");
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output. A stale
-        // `.tmp-*` leftover from a previously crashed process must not
-        // poison the conversion: retry with a fresh name on AlreadyExists.
-        let tmp;
-        let mut file = loop {
-            let candidate = tempfile_in(dir);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    tmp = candidate;
-                    break file;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        // Not synced before the rename: a crash can leave an entry renamed
-        // with its bytes missing, truncated or empty, and that costs one
-        // conversion (an empty entry is not a hit; a truncated one is
-        // rejected by the shader cache's decoder, removed and translated
-        // again), where a sync would cost a disk flush for every shader
-        // translated.
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        match publish(&path, &output) {
+            Ok(()) => Ok(Made::Kept(path.clone())),
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
-            if is_usable(&path) {
-                return Ok(path.clone());
-            }
+            Err(_) if is_usable(&path) => Ok(Made::Kept(path.clone())),
+            Err(error) => Ok(Made::Unwritten { path: path.clone(), output, error }),
         }
-        published?;
-        Ok(path.clone())
     }
+}
+
+/// Puts `output` at `path`: written under another name, then renamed, so readers never see partial output.
+fn publish(path: &Path, output: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().expect("hashed path has a parent");
+    std::fs::create_dir_all(dir)?;
+    // A stale `.tmp-*` leftover from a previously crashed process must not
+    // poison the conversion: retry with a fresh name on AlreadyExists.
+    let (tmp, mut file) = loop {
+        let candidate = tempfile_in(dir);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    // Not synced before the rename: a crash can leave an entry renamed
+    // with its bytes missing, truncated or empty, and that costs one
+    // conversion (an empty entry is not a hit; a truncated one is
+    // rejected by the shader cache's decoder, removed and translated
+    // again), where a sync would cost a disk flush for every shader
+    // translated.
+    let written = file.write_all(output);
+    drop(file);
+    let published = written.and_then(|()| std::fs::rename(&tmp, path));
+    if published.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    published
 }
 
 /// Whether `path` holds usable cache output: an existing non-empty file.
@@ -246,6 +261,26 @@ mod tests {
         assert_eq!(std::fs::read(&warm).unwrap(), b"tset");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(!flights().lock().unwrap().contains_key(&warm));
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_written_is_handed_over() {
+        let dir = TestDir::new();
+        let converter = TestConverter(|input: &[u8]| {
+            anyhow::ensure!(input != b"bad", "not converted");
+            Ok(input.to_vec())
+        });
+        let path = dir.0.path_for(&CacheKey::new(&converter, b"test"));
+        // A file where the entry's folder goes.
+        std::fs::write(path.parent().unwrap(), b"in the way").unwrap();
+        match dir.0.get_or_make(&converter, b"test").unwrap() {
+            Made::Unwritten { path: at, output, .. } => assert_eq!((at, output), (path.clone(), b"test".to_vec())),
+            made => panic!("{made:?}"),
+        }
+        assert!(dir.0.get_or_convert(&converter, b"test").is_err(), "a path is asked for, and there is none");
+        assert!(dir.0.get_or_make(&converter, b"bad").is_err(), "the converter's own error");
+        std::fs::remove_file(path.parent().unwrap()).unwrap();
+        assert!(matches!(dir.0.get_or_make(&converter, b"test").unwrap(), Made::Kept(at) if at == path));
     }
 
     #[test]

@@ -4,12 +4,14 @@
 //! for the parts of Menyoo left out (its menu, overlay, plugins and scripts).
 #![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_assignments, unreachable_code, unexpected_cfgs, clippy::all)]
 
+mod clock;
 pub mod config;
 pub mod coop;
 pub mod creation;
 pub mod gifts;
 pub mod guard;
 pub mod hook;
+mod lock;
 pub mod meter;
 pub mod names;
 mod receive;

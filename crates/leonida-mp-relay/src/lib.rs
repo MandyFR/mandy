@@ -3,6 +3,11 @@
 //!
 //! Can be run standalone via the `menyoo-relay` binary or embedded directly into tests and local
 //! loopback harnesses via [`RelayServerHandle::spawn`].
+//!
+//! NOT TO BE PUT ON THE INTERNET AS IT IS: who enters a room, opens one or asks for a list is answered at the address
+//! they give without having to show that it is theirs, and the limits go by address and port. A round trip comes first:
+//! a number sent to that address, to be given back before anything is written down or sent (as `leonida-invite`'s
+//! `Cookies` do for a session). See `docs/online.md`.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;

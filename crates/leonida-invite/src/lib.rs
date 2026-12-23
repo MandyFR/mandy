@@ -44,4 +44,4 @@ mod wire;
 pub use crypto::{ROUNDS, Secret};
 pub use door::{ASKS, Door, News, Way, Why};
 pub use text::{Found, split, whole};
-pub use wire::{KIND, SEALING, is_ours, is_sealed, who_asks};
+pub use wire::{ASKING, KIND, SEALING, is_ours, is_sealed, who_asks};

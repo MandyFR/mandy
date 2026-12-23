@@ -796,8 +796,9 @@ fn resume_created_thread(
 }
 
 /// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// module's text) and with nothing known of its id
+/// (`super::kernel::forget_thread`) before it runs: created suspended, bound,
+/// then let go unless the title asked for it suspended.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -807,12 +808,21 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() && preferred().is_none() {
+    let fresh = super::kernel::fresh_thread_ids();
+    if !fresh && bound_to().is_none() && preferred().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let mut new = 0;
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, &mut new);
     if thread.is_null() {
         return thread;
+    }
+    if fresh {
+        super::kernel::forget_thread(new);
+    }
+    if !id.is_null() {
+        // SAFETY: the title's own room for the id.
+        unsafe { id.write_unaligned(new) };
     }
     bind(thread, Side::Title);
     if !resume_created_thread(

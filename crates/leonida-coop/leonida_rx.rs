@@ -26,18 +26,21 @@ fn own_relay(port: u16) -> std::io::Result<RelayServerHandle> {
     if cfg!(test) { RelayServerHandle::spawn_loopback(port) } else { RelayServerHandle::spawn_local(port) }
 }
 
-/// The player a packet speaks for. A kill notice names two and speaks for neither.
-fn packet_speaker(packet: &MycpPacket) -> Option<u32> {
+/// The player a packet speaks for. Of a death it is the one who died: their own game says so.
+fn packet_speaker(packet: &MycpPacket) -> u32 {
     match packet {
-        MycpPacket::State(p) => Some(p.peer_id),
-        MycpPacket::Event(p) => Some(p.peer_id),
-        MycpPacket::WorldSync(p) => Some(p.host_peer_id),
-        MycpPacket::StateBag(p) => Some(p.peer_id),
-        MycpPacket::StorySync(p) => Some(p.peer_id),
-        MycpPacket::PartySync(p) => Some(p.peer_id),
-        MycpPacket::Chat(p) => Some(p.sender_peer_id),
-        MycpPacket::Share(p) => Some(p.peer_id),
-        MycpPacket::KillNotice(_) => None,
+        MycpPacket::State(p) => p.peer_id,
+        MycpPacket::Event(p) => p.peer_id,
+        MycpPacket::WorldSync(p) => p.host_peer_id,
+        MycpPacket::StateBag(p) => p.peer_id,
+        MycpPacket::StorySync(p) => p.peer_id,
+        MycpPacket::PartySync(p) => p.peer_id,
+        MycpPacket::Chat(p) => p.sender_peer_id,
+        MycpPacket::Share(p) => p.peer_id,
+        MycpPacket::Time(p) => p.peer_id,
+        MycpPacket::Sure(p) => p.peer_id,
+        MycpPacket::Looks(p) => p.peer_id,
+        MycpPacket::KillNotice(p) => p.victim_peer_id,
     }
 }
 
@@ -62,7 +65,7 @@ fn is_server_order(packet: &MycpPacket) -> bool {
 fn relay_vouches_for(sender: u32, packet: &MycpPacket) -> bool {
     sender != 0
         && !is_server_order(packet)
-        && packet_speaker(packet).is_none_or(|id| id == sender)
+        && packet_speaker(packet) == sender
 }
 
 /// Whether this PC is the host of a direct session: anyone may knock at its port.
@@ -139,10 +142,7 @@ fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket) -> b
     if is_server_order(packet) {
         return false;
     }
-    let Some(id) = packet_speaker(packet) else {
-        // A kill notice: from an address of the session.
-        return rt.peers.iter().any(|p| same_ip(Some(p.addr)) || same_ip(p.punch_public_addr));
-    };
+    let id = packet_speaker(packet);
     if let Some(p) = rt.peers.iter().find(|p| p.peer_id == id) {
         return introduced_at(rt, id, ip) || same_ip(Some(p.addr));
     }
@@ -360,7 +360,7 @@ struct RxBudget {
 
 /// Counts a packet against its player's budget; false drops it.
 fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, now_ms: u64) -> bool {
-    let id = packet_speaker(packet).unwrap_or(0);
+    let id = packet_speaker(packet);
     let class = RxClass::of(packet);
     let second = now_ms / 1000;
     if let Some(b) = budgets.iter_mut().find(|b| b.id == id && b.class == class) {
@@ -379,6 +379,42 @@ fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, now_ms: u6
     }
     budgets.push(RxBudget { id, class, second, used: 1 });
     true
+}
+
+/// A word of the relay about a player or, for 0, about the whole room has all of the session said to them again and their
+/// addresses tried: once a second for each at the most.
+fn introduces(rt: &CoopRuntime, peer_id: u32, now_ms: u64) -> bool {
+    let mut lately = rt.introduced.borrow_mut();
+    lately.retain(|(_, at)| now_ms.saturating_sub(*at) < 1_000);
+    let is = lately.len() <= usize::from(MAX_LOBBY_PLAYERS) && lately.iter().all(|(id, _)| *id != peer_id);
+    if is {
+        lately.push((peer_id, now_ms));
+    }
+    is
+}
+
+/// An error of the relay is told, in the log and on the screen, once in five seconds.
+fn relay_error_is_told(rt: &mut CoopRuntime, now_ms: u64) -> bool {
+    let is = rt.last_relay_err_ms == 0 || now_ms.saturating_sub(rt.last_relay_err_ms) >= 5_000;
+    if is {
+        rt.last_relay_err_ms = now_ms.max(1);
+    }
+    is
+}
+
+/// How far a player of a race is. Only of those who are in the session: a host could name new ones for ever.
+fn note_race_progress(rt: &mut CoopRuntime, is: RacePeerProgress, now_ms: u64) {
+    let Some(name) = rt.peers.iter().find(|p| p.peer_id == is.peer_id).map(|p| p.name.clone()) else {
+        return;
+    };
+    if is.finished && rt.race_first_finish_ms == 0 {
+        rt.race_first_finish_ms = now_ms;
+    }
+    let is = RacePeerProgress { name, ..is };
+    match rt.race.peer_progress.iter_mut().find(|e| e.peer_id == is.peer_id) {
+        Some(was) => *was = is,
+        None => rt.race.peer_progress.push(is),
+    }
 }
 
 /// The most a vehicle's claim number may jump by: it grows by one a claim, and one near the top
@@ -495,14 +531,12 @@ fn driver_blip_reach_m(speed_mps: f32) -> f32 {
     2.5 + speed_mps.clamp(0.0, 120.0) * (DRIVER_EXIT_JITTER_GRACE_MS as f32 / 1000.0)
 }
 
-/// How long ago this PC's own boat was where another player saw it when they said where they stand
-/// on it: the way there and back, and what each side waits to smooth what it hears. `None` when the
-/// session is busy.
+/// How long ago this PC's own boat was where another player saw it when they said where they stand on it: each side draws
+/// the other where they are now, but for what is shown late of who is far away. `None` when the session is busy.
 pub fn deck_echo_ms(peer_id: u32) -> Option<u64> {
     let rt = COOP_RUNTIME.try_lock().ok()?;
     let peer = rt.peers.iter().find(|p| p.peer_id == peer_id)?;
-    let wait = peer.net_jitter.interp_delay_u32().clamp(60, 180);
-    Some(u64::from(rt.last_rtt_ms.unwrap_or(0).min(1_000) + 2 * wait))
+    Some(2 * peer.ways.foot.late_ms() as u64)
 }
 
 #[cfg(test)]
@@ -829,7 +863,7 @@ mod leonida_rx_tests {
         let secret = || leonida_invite::Secret::parse("4HTQ-XB7P").unwrap();
         rt.door = leonida_invite::Door::guest(secret(), b"K7M9P2", GUEST, Way::Relay(HOST), HOST);
         let mut ask =
-            [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 3, 1]].concat();
+            [COOP_MAGIC.as_slice(), &[COOP_PROTO_VER, leonida_invite::KIND, b'M', 4, 1]].concat();
         ask.extend([HOST.to_le_bytes(), GUEST.to_le_bytes()].concat());
         ask.extend([0; 64]);
         // (Answered there; asked in turn.)
@@ -891,6 +925,42 @@ mod leonida_rx_tests {
         assert!(!relay_vouches_for(0, &state(0, 0)));
         assert!(!relay_vouches_for(GUEST, &cash(0)));
         assert!(!relay_vouches_for(GUEST, &cash(GUEST)));
+    }
+
+    #[test]
+    fn a_relay_that_repeats_itself_is_heard_once() {
+        let mut rt = session(COOP_MODE_HOST);
+        let told = (0..60_000u64).step_by(30).filter(|ms| relay_error_is_told(&mut rt, 1 + ms)).count();
+        assert_eq!(told, 12, "a minute of errors");
+        // The same player over and over, and as many others as there are numbers.
+        let same = (0..10_000u64).step_by(30).filter(|ms| introduces(&rt, GUEST, 100_000 + ms)).count();
+        assert_eq!(same, 10);
+        assert!(introduces(&rt, 0, 200_000) && introduces(&rt, HOST, 200_010) && !introduces(&rt, HOST, 200_020));
+        let new = (1..5_000).filter(|id| introduces(&rt, 0x5000_0000 + id, 300_000)).count();
+        assert!(new <= usize::from(MAX_LOBBY_PLAYERS) + 1, "{new}");
+        assert!(introduces(&rt, GUEST, 301_000));
+    }
+
+    #[test]
+    fn a_death_is_told_by_who_died() {
+        let died = |victim: u32| {
+            MycpPacket::KillNotice(KillNoticePacket {
+                killer_peer_id: HOST,
+                victim_peer_id: victim,
+                weapon_hash: 1,
+                flags: 0,
+                killer: "A".into(),
+                victim: "B".into(),
+                weapon: "C".into(),
+            })
+        };
+        assert!(relay_vouches_for(GUEST, &died(GUEST)));
+        assert!(!relay_vouches_for(STRANGER, &died(GUEST)) && !relay_vouches_for(HOST, &died(GUEST)));
+        // A guest of a direct session has it from the host, who heard it from the one who died.
+        let mut rt = session(COOP_MODE_CLIENT);
+        rt.host_addr = Some(addr("203.0.113.5:7788"));
+        assert!(direct_sender_ok(&rt, addr("203.0.113.5:7788"), &died(GUEST)));
+        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:7788"), &died(GUEST)));
     }
 
     #[test]

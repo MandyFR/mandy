@@ -62,6 +62,7 @@ const SCOPED: &[&str] = &[
 const AUX: &[&str] = &[
     "emit/bitcode/line.rs",
     "emit/bitcode/opt/own_tests.rs",
+    "emit/bitcode/opt/shared_values/tests.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/hpairs_tests.rs",

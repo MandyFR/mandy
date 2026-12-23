@@ -27,15 +27,6 @@ pub const MIN_ADAPTIVE_INTERP_DELAY_MS: f32 = 60.0;
 /// one-way RTT so playout delay tracks `1.5 * tx_interval_ms + 2.5 * jitter_ms` without double-counting RTT!
 pub const MAX_ADAPTIVE_INTERP_DELAY_MS: f32 = 180.0;
 
-/// The most a remote player is shown late, for how often their game sends: 140 ms, but 180 ms
-/// ([`MAX_ADAPTIVE_INTERP_DELAY_MS`]) for one that sends less than about 22 times a second. At 17
-/// frames a second three sends are 176 ms: with less, their moves would be guessed past the last one
-/// received and corrected at the next.
-#[inline]
-pub fn playout_ceiling_ms(observed_tx_ms: f32) -> u32 {
-    if observed_tx_ms > 45.0 { MAX_ADAPTIVE_INTERP_DELAY_MS as u32 } else { 140 }
-}
-
 /// Baseline 30 Hz state transmit interval (`33.3 ms`) used in `AdaptiveJitterEstimator`.
 pub const DEFAULT_TX_INTERVAL_MS: f32 = 33.3;
 
@@ -794,7 +785,7 @@ impl<const N: usize> SnapshotJitterBuffer<N> {
     /// so high-speed vehicles/motorcycles stay in smooth velocity-blend mode without thrashing into snaps.
     pub fn compute_spring_correction_ex(
         current_pos: [f32; 3],
-        current_vel: [f32; 3],
+        _current_vel: [f32; 3],
         target: &EvaluatedPose,
         dt_s: f32,
         max_snap_m: f32,
@@ -838,18 +829,10 @@ impl<const N: usize> SnapshotJitterBuffer<N> {
                 }
                 return CorrectionMode::VelocityBlend(pull);
             }
-            // Tighter critically-damped spring-damper velocity convergence (omega = 5.2 rad/s, zeta = 1.0)
-            // keeps remote vehicles closer without waiting for a hard snap.
-            let omega = 5.2f32;
-            let vel_err = vec3_sub(target.vel, current_vel);
-            let spring_acc =
-                vec3_add(vec3_scale(delta, omega * omega), vec3_scale(vel_err, 2.0 * omega));
-            let mut blended = vec3_add(current_vel, vec3_scale(spring_acc, dt));
-            // Anchor cleanly to target velocity + stronger proportional pull (4.0 s^-1) so cruise stays tight.
-            blended = vec3_add(
-                vec3_scale(blended, 0.42),
-                vec3_scale(vec3_add(target.vel, vec3_scale(delta, 4.0)), 0.58),
-            );
+            // Leonida: theirs, and a quarter of what is missing by the next update (at 60 a second an eighth). The place
+            // followed is smooth already (`course.rs`): a softer spring here only added its own 0.4 s to every bend, and
+            // the speed the vehicle has says what this PC's road did to it, not where it is to go.
+            let mut blended = vec3_add(target.vel, vec3_scale(delta, (0.25 / dt).min(8.0)));
             let max_speed = target_spd + 10.0;
             let spd = vec3_len(blended);
             if spd > max_speed && spd > 1e-4 {
@@ -1049,7 +1032,7 @@ pub fn spring_converge_pos(
 
 /// Cubic Hermite spline interpolation with automatic linear fallback on sharp velocity spikes,
 /// braking/impact velocity discontinuities, or teleports (zero wall/stop overshoot!).
-fn hermite_or_lerp_pos(
+pub(crate) fn hermite_or_lerp_pos(
     p0: [f32; 3],
     v0: [f32; 3],
     p1: [f32; 3],
@@ -1220,8 +1203,8 @@ impl OffscreenCompassProjector {
             f32::INFINITY
         };
         let s = scale_x.min(scale_y);
-        let screen_x = (cx_scr + dir_x * s).clamp(margin, w - margin);
-        let screen_y = (cy_scr + dir_y * s).clamp(margin, h - margin);
+        let screen_x = (cx_scr + dir_x * s).clamp(margin, (w - margin).max(margin));
+        let screen_y = (cy_scr + dir_y * s).clamp(margin, (h - margin).max(margin));
         let arrow_angle_rad = atan2f(dir_y, dir_x);
 
         CompassProjection {

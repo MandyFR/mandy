@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use leonida_shader::emit::host::{self, Host};
@@ -199,9 +199,15 @@ pub fn run(
     let rdna2 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RDNA2").ok().as_deref()) == Some(true);
     leonida_shader::emit::set_host_amd(amd);
     leonida_shader::emit::set_host_rdna2(amd && rdna2);
+    // `LEONIDA_HOST_RDNA3=1`: an RX 7000 card.
+    let rdna3 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RDNA3").ok().as_deref()) == Some(true);
+    leonida_shader::emit::set_host_rdna3(amd && rdna3);
     // `LEONIDA_HOST_RX_9000=1`: an AMD card that takes fast maths (`leonida_shader::emit::fast_math_card`).
     let rx_9000 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RX_9000").ok().as_deref()) == Some(true);
     leonida_shader::emit::set_host_rx_9000(amd && rx_9000);
+    // `LEONIDA_HOST_INTEL=1`: with the forms of an Intel card under Windows.
+    let intel = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_INTEL").ok().as_deref()) == Some(true);
+    leonida_shader::emit::set_host_intel(intel);
     // `LEONIDA_HOST_NATIVE_16BIT=1`: as for a card with 16-bit operations of its own.
     let native16 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_NATIVE_16BIT").ok().as_deref());
     leonida_shader::emit::set_host_native_16bit(native16 == Some(true));
@@ -255,7 +261,16 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            if !list {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                                continue;
+                            }
+                            let ((), placed) = emit::placements_reported(|| {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            });
+                            t.lines.extend(placed.iter().map(|(hash, what)| {
+                                format!("{hash:016x}  values placed once (LEONIDA_PLACE_VALUES): {what:?}")
+                            }));
                         }
                         lock(&total).merge(t);
                     });
@@ -366,10 +381,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     // On this base: the cache's translations beside the game's pipelines folder, and the replacement
     // shaders opened before the device the first translation makes (`d3d12x::precompile`): the
     // translations' key follows both, as in the game.
-    leonida_hle::modules::d3d12x::use_shader_cache(
-        cfg.cache_subdir("shaders")?,
-        crate::run::pipelines_folder()?,
-    );
+    let kept_in = cfg.cache_subdir("shaders")?;
+    leonida_hle::modules::d3d12x::use_shader_cache(kept_in.clone(), crate::run::pipelines_folder()?);
     shader_replace::open().map_err(anyhow::Error::msg)?;
     let paths = crate::default_paths(paths)?;
     let threads =
@@ -378,6 +391,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let mut unread = None;
+    let no_room = AtomicBool::new(false);
     // The files first, with their sizes: the launcher's bar (`MANDY_LAUNCHER=1`) fills by the kilobytes of them
     // gone through, the shaders' count being known only once all are read. Each file's share moves with its
     // shaders, so one large archive fills the bar as it goes.
@@ -399,11 +414,21 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     };
     for (path, file_kb) in &files {
+        if no_room.load(Ordering::Relaxed) {
+            break;
+        }
         let before_kb = gone_kb.load(Ordering::Relaxed);
         {
-            let Ok(data) = std::fs::read(path) else {
-                gone_kb.store(before_kb + file_kb, Ordering::Relaxed);
-                continue;
+            let data = match std::fs::read(path) {
+                Ok(data) => data,
+                Err(e) => {
+                    // (One found in a folder may be another program's; one asked for by its name is the shaders.)
+                    if paths.contains(path) {
+                        unread = Some(anyhow::Error::from(e).context(format!("{} could not be read", path.display())));
+                    }
+                    gone_kb.store(before_kb + file_kb, Ordering::Relaxed);
+                    continue;
+                }
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
@@ -413,6 +438,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     s.spawn(|| {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let k = jobs_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if no_room.load(Ordering::Relaxed) || k % 64 == 0 && leonida_gpu::disk::gone(&kept_in) {
+                                no_room.store(true, Ordering::Relaxed);
+                                break;
+                            }
                             tell(before_kb + file_kb * k / jobs.len());
                             let Some(bytes) = job.bytes() else { continue };
                             let hash = blake3::hash(&bytes);
@@ -444,12 +473,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         say!("{}", crate::warm::progress_line("shaders", all_kb, all_kb, 0.0, 0.0));
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    say!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
-    );
+    let (done, untranslated) = (done.into_inner(), failed.values().map(|f| f.0).sum::<usize>());
+    say!("{done} shaders in the cache, {untranslated} do not translate, {:.0} s", started.elapsed().as_secs_f64());
     // Each reason a shader does not translate: in a console as before; from the launcher only in the log, so the
     // Output panel keeps the one line above instead of a screen of the translator's own words.
     for (why, (n, hash)) in failed {
@@ -459,6 +484,34 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             say!("  {n:>5}  {why}  (e.g. {hash})");
         }
     }
+    if no_room.into_inner() {
+        let left = crate::room::SHADERS.saturating_sub(done as u64);
+        return Err(crate::room::stopped(&kept_in, left * crate::room::SHADER).into());
+    }
+    all_kept(done, untranslated, unread, leonida_gpu::disk::refused())
+}
+
+/// Whether [`precompile`] did all it was asked for: `done` shaders translated and `untranslated` not, a file asked for
+/// that could not be read (`unread`), and what the caches could not write (`refused`). An error is not a list made: the
+/// first start goes over it again, and what an earlier version made stays until then.
+fn all_kept(
+    done: usize,
+    untranslated: usize,
+    unread: Option<anyhow::Error>,
+    refused: Option<leonida_gpu::disk::Refused>,
+) -> Result<()> {
+    if let Some(why) = unread {
+        return Err(why);
+    }
+    let all = done + untranslated;
+    anyhow::ensure!(all > 0, "no shader was found in the game's files");
+    // (One in a hundred held by an antivirus is translated again when it is asked for.)
+    if let Some(refused) = refused.filter(|refused| refused.full || refused.files as usize * 100 > all) {
+        return Err(refused.error().into());
+    }
+    // Some 200 of the game's 26,000 have no translation, the same ones at every try. One in twenty: the fault is not
+    // the shaders', something the translation needs is missing here.
+    anyhow::ensure!(untranslated * 20 <= all, "{untranslated} of {all} shaders do not translate");
     Ok(())
 }
 
@@ -1023,5 +1076,30 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leonida_gpu::disk::{Refused, is_full};
+
+    fn refused(files: u64, full: bool) -> Option<Refused> {
+        Some(Refused { files, full, drive: "C:".into(), why: "no".into() })
+    }
+
+    /// The preparation went on to say its list made whatever had failed: with the disk full, or the archive not read,
+    /// no later start made what was missing, and what the version before had made was removed.
+    #[test]
+    fn a_preparation_that_lost_something_is_not_whole() {
+        assert!(all_kept(25_694, 195, None, None).is_ok(), "the game's own that have no translation");
+        let full = all_kept(25_694, 195, None, refused(1, true)).unwrap_err();
+        assert!(full.downcast_ref::<std::io::Error>().is_some_and(is_full), "{full:#}");
+        assert!(all_kept(25_694, 195, None, refused(12, false)).is_ok(), "a few held by another program");
+        let denied = all_kept(25_694, 195, None, refused(25_694, false)).unwrap_err();
+        assert!(!denied.downcast_ref::<std::io::Error>().is_some_and(is_full), "{denied:#}");
+        assert!(all_kept(0, 25_889, None, None).is_err(), "nothing translates on this PC");
+        assert!(all_kept(0, 0, None, None).is_err(), "nothing was there to translate");
+        assert!(all_kept(25_694, 195, Some(anyhow::anyhow!("held")), None).is_err());
     }
 }

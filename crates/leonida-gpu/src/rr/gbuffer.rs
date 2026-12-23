@@ -11,11 +11,27 @@
 //!
 //! Only formats and the title's resource addresses are looked at here; the
 //! decode pass ([`super::decode`]) reads the texels.
+//!
+//! It reads them at the upscale, after the title's own passes are done with
+//! them, and the title may let one go before that: its memory may be another
+//! texture's from there. One with memory of its own is left in its layout
+//! ([`keeps_guide_layout`]). One in the alias pool, whose members share their
+//! memory, is copied right ahead of the barrier that lets it go, and the
+//! decode reads the copy ([`copy_let_go`]). One read all the same after it was
+//! let go is found when the list is sent ([`was_read`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use super::hit::{self, HeldTarget, Target};
+use super::pool::{Kind, if_never_sent};
+use crate::barriers::Recorder;
+use crate::host::HostList;
 use crate::object::This;
+use crate::resource::HostTexture;
 
 const RGBA8_UNORM: u32 = 28;
 const RGBA8_UNORM_SRGB: u32 = 29;
@@ -28,6 +44,8 @@ const MOTION: usize = 4;
 const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
 /// Frames a G-buffer seen stays good for (a menu or a load stops binding it).
 const FRESH_FRAMES: u64 = 8;
+/// The sets of targets the title binds its G-buffer to that are remembered (it has two or three).
+const SETS: usize = 8;
 /// Frames the largest G-buffer seen is kept over a smaller one of the same
 /// formats bound meanwhile (a pass of its own at a lower size).
 const REPLACED_AFTER: u64 = 2;
@@ -60,6 +78,22 @@ struct Seen {
     albedo_srgb: bool,
     size: [u32; 2],
     frame: u64,
+}
+
+/// The upscale the G-buffer kept was last bound ahead of ([`super::next_upscale`]), 0 without one:
+/// read by the title's barriers without a lock.
+static BOUND_AT: AtomicU64 = AtomicU64::new(0);
+/// The same of each set of targets, the last bound last.
+static SETS_BOUND: Mutex<Vec<(Set, u64)>> = Mutex::new(Vec::new());
+
+/// `set` is bound ahead of upscale `at`.
+fn bound(sets: &mut Vec<(Set, u64)>, set: Set, at: u64) {
+    if let Some(i) = sets.iter().position(|(known, _)| *known == set) {
+        sets.remove(i);
+    } else if sets.len() == SETS {
+        sets.remove(0);
+    }
+    sets.push((set, at));
 }
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
@@ -105,6 +139,9 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
     for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
         target.store(resource, Relaxed);
     }
+    let at = super::next_upscale();
+    BOUND_AT.store(at, Relaxed);
+    bound(&mut SETS_BOUND.lock().unwrap_or_else(|e| e.into_inner()), Set { slots: seen.slots, size: seen.size }, at);
     *kept = Some(seen);
 }
 
@@ -114,16 +151,26 @@ pub(crate) fn clear() {
     for target in &GUIDE_TARGETS {
         target.store(0, Relaxed);
     }
+    BOUND_AT.store(0, Relaxed);
     *kept = None;
     drop(kept);
     try_again();
+    release();
 }
 
 /// A G-buffer: the title's resources of its guides, and its size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Targets {
+pub(crate) struct Set {
     slots: [usize; 3],
     size: [u32; 2],
+}
+
+/// A G-buffer whose guides an upscale reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Targets {
+    of: Set,
+    /// The upscale's number.
+    upscale: u64,
 }
 
 /// What a guide's host layout says of reading it.
@@ -146,20 +193,90 @@ fn use_of(layout: u32) -> Use {
 }
 
 const LOST: &str = "the title lets a G-buffer guide go before the upscaler reads it";
+const OF_BEFORE: &str = "the title drew no G-buffer for these frames and let the last one go";
 const NOT_READABLE: &str = "a G-buffer guide is in a layout shaders do not read";
 
-/// The G-buffer whose guides were found not to be readable where they are read, and why.
-static UNREADABLE: Mutex<Option<(Targets, &'static str)>> = Mutex::new(None);
-
-/// The guides of a G-buffer found unreadable are looked at anew: turned on again, or the title
-/// made its upscaler's context (its targets are others from then on, maybe at the same addresses).
-pub(crate) fn try_again() {
-    *UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+/// A G-buffer one of whose guides was read in a layout no shader may read it in.
+struct Verdict {
+    of: Set,
+    why: &'static str,
+    /// Not read before this upscale.
+    until: u64,
+    /// How often it was found so in a row, less one.
+    again: usize,
 }
 
-/// A list submitted now read a guide of `of` in host layout `layout`. One no shader may read it
-/// in: Super Resolution from the next frame on, for as long as the title has this G-buffer.
-pub(crate) fn was_read(of: &Targets, layout: u32) {
+/// Upscales a G-buffer found so is not read for, the first time and the times after; then for good.
+/// Once may be a frame like no other (a load, a cut to another place), and the title goes on with
+/// the same targets for minutes.
+const NOT_READ_FOR: [u64; 4] = [64, 256, 1024, u64::MAX];
+
+struct Verdicts(Vec<Verdict>);
+
+impl Verdicts {
+    /// A guide of `of` was read in host layout `layout`, by a list sent now, ahead of upscale `now`:
+    /// what is to be said, and for how many upscales it is not read from here.
+    fn read(&mut self, of: &Set, layout: u32, now: u64) -> Option<(&'static str, u64)> {
+        let known = self.0.iter().position(|v| v.of == *of);
+        let why = match use_of(layout) {
+            Use::Ready => {
+                // Readable for a while since: as if never found so.
+                if let Some(i) = known
+                    && now > self.0[i].until.saturating_add(NOT_READ_FOR[0])
+                {
+                    self.0.swap_remove(i);
+                }
+                return None;
+            }
+            Use::Lost => LOST,
+            Use::Move => NOT_READABLE,
+        };
+        let again = match known {
+            // Of a frame that was recorded before this was known.
+            Some(i) if now < self.0[i].until => return None,
+            Some(i) => self.0.remove(i).again + 1,
+            None => 0,
+        };
+        let wait = NOT_READ_FOR[again.min(NOT_READ_FOR.len() - 1)];
+        if self.0.len() == SETS {
+            self.0.remove(0);
+        }
+        self.0.push(Verdict { of: *of, why, until: now.saturating_add(wait), again });
+        Some((why, wait))
+    }
+
+    /// Why the guides of `of` are not to be read for upscale `now`, if so.
+    fn allow(&self, of: &Set, now: u64) -> Result<(), &'static str> {
+        match self.0.iter().find(|v| v.of == *of && now < v.until) {
+            Some(verdict) => Err(verdict.why),
+            None => Ok(()),
+        }
+    }
+}
+
+static VERDICTS: Mutex<Verdicts> = Mutex::new(Verdicts(Vec::new()));
+
+fn verdicts() -> std::sync::MutexGuard<'static, Verdicts> {
+    VERDICTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The guides of every G-buffer are looked at anew: turned on again, or the title made its
+/// upscaler's context (its targets are others from then on, maybe at the same addresses).
+pub(crate) fn try_again() {
+    verdicts().0.clear();
+}
+
+/// Whether `of` was bound for the upscale that reads it, by the time its list is sent: every list
+/// ahead of it is recorded by then, whatever thread did.
+fn was_bound(sets: &[(Set, u64)], reading: &Targets) -> bool {
+    sets.iter().any(|(set, at)| *set == reading.of && *at >= reading.upscale)
+}
+
+/// A list submitted now read a guide of `reading` in host layout `layout`. One no shader may read
+/// it in: Super Resolution for the next upscales of this G-buffer ([`NOT_READ_FOR`]), but for
+/// those whose guides were copied in time. Not where the title had drawn none for the upscale: the
+/// guides of the frame before were read then, which it had let go as it does.
+pub(crate) fn was_read(reading: &Targets, layout: u32) {
     static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&layout) {
@@ -173,26 +290,142 @@ pub(crate) fn was_read(of: &Targets, layout: u32) {
         );
     }
     drop(said);
-    let why = match use_of(layout) {
-        Use::Ready => return,
-        Use::Lost => LOST,
-        Use::Move => NOT_READABLE,
-    };
-    let mut unreadable = UNREADABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if unreadable.is_none_or(|(known, _)| known != *of) {
-        *unreadable = Some((*of, why));
+    if use_of(layout) == Use::Lost && !was_bound(&SETS_BOUND.lock().unwrap_or_else(|e| e.into_inner()), reading) {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        static SAID_AT: AtomicU64 = AtomicU64::new(0);
+        if let Some(guides) = count_said(&COUNT, &SAID_AT) {
+            tracing::info!(guides, "DLSS Ray Reconstruction: read of a frame the title drew no G-buffer for, the last one's, let go");
+        }
+        return;
+    }
+    let found = verdicts().read(&reading.of, layout, super::next_upscale());
+    if let Some((why, wait)) = found {
+        let upscales = if wait == u64::MAX { "all, until the title makes its targets anew".to_owned() } else { wait.to_string() };
         tracing::warn!(
             layout = layout as i32,
-            "DLSS Ray Reconstruction: {why}; DLSS Super Resolution until the title makes its targets anew"
+            upscales,
+            "DLSS Ray Reconstruction: {why}; DLSS Super Resolution for this G-buffer's next upscales"
         );
     }
 }
 
-/// Why the guides of `of` are not to be read, if they were found so.
-fn unreadable(of: &Targets) -> Result<(), &'static str> {
-    match *UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((known, why)) if known == *of => Err(why),
-        _ => Ok(()),
+/// `LEONIDA_RR_GUIDE_COPY`: on unless `0` (also `off`, `false`, `no`).
+fn copies_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_RR_GUIDE_COPY");
+        tracing::info!(
+            on,
+            source = crate::perf_flags::source(set),
+            "DLSS Ray Reconstruction: guide targets the title lets go ahead of the upscale copied first (LEONIDA_RR_GUIDE_COPY)"
+        );
+        on
+    })
+}
+
+/// Whether a guide target let go now is still to be read: its G-buffer was bound ahead of the next
+/// upscale (`bound_at`, `next`), and not of one already recorded.
+fn too_soon(bound_at: u64, next: u64) -> bool {
+    bound_at == next
+}
+
+/// [`too_soon`], where ray reconstruction is to read it. (Asked where [`keeps_guide_layout`] said no.)
+pub(crate) fn let_go_too_soon() -> bool {
+    too_soon(BOUND_AT.load(Relaxed), super::next_upscale())
+        && super::wanted()
+        && crate::dlss::upscaler() == crate::dlss::DLSS
+        && copies_on()
+}
+
+/// A guide copied ahead of the barrier that let it go.
+struct Copied<T> {
+    /// The upscale it was copied ahead of.
+    at: u64,
+    /// The title's resource it is of.
+    resource: usize,
+    of: T,
+}
+
+impl<T> Copied<T> {
+    /// Whether it is what `resource` held for upscale `now`.
+    fn stands_for(&self, resource: usize, now: u64) -> bool {
+        self.at == now && self.resource == resource
+    }
+}
+
+type CopiedGuides = [Option<Copied<Arc<Target>>>; 3];
+static COPIED: Mutex<CopiedGuides> = Mutex::new([const { None }; 3]);
+/// Their textures: one a guide for all frames, as the copy and the decode that reads it run on one
+/// queue in the order the title sends them in.
+static TEXTURES: [HeldTarget; 3] = [const { Mutex::new(None) }; 3];
+
+fn copied() -> std::sync::MutexGuard<'static, CopiedGuides> {
+    COPIED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The copies' textures go, once the lists that name them have run.
+pub(super) fn release() {
+    let old = std::mem::take(&mut *copied());
+    drop(old);
+    for texture in &TEXTURES {
+        let old = texture.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
+    }
+}
+
+/// The title's next barrier on `list` takes guide `slot` (`resource`, with host texture `texture`)
+/// out of host layout `layout` and lets it go, and the upscale that reads it is still to come: its
+/// texels are copied ahead of that barrier.
+pub(crate) fn copy_let_go(list: &HostList, slot: usize, resource: usize, texture: &Arc<HostTexture>, layout: u32) {
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: a live texture's description.
+    let desc = unsafe { texture.texture.GetDesc() };
+    let known = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    let Ok(width) = u32::try_from(desc.Width) else { return };
+    if !known {
+        return;
+    }
+    // (Of no kind of colour: the decode's view says which, as it does of the title's.)
+    let kind = Kind { size: [width, desc.Height], format: DXGI_FORMAT_R8G8B8A8_TYPELESS };
+    let Some(ours) = hit::target(&TEXTURES[slot], &host.device, kind, D3D12_RESOURCE_FLAG_NONE) else { return };
+    list.hold(Box::new(ours.clone()));
+    list.hold(Box::new(texture.clone()));
+    record_copy(&list.list, &ours.texture, &texture.texture, layout);
+    let at = super::next_upscale();
+    copied()[slot] = Some(Copied { at, resource, of: ours });
+    if_never_sent(list, move || {
+        copied()[slot].take_if(|c| c.stands_for(resource, at));
+    });
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+    if let Some(copies) = count_said(&COUNT, &SAID_AT) {
+        tracing::info!(
+            slot,
+            copies,
+            "DLSS Ray Reconstruction: the title let a guide target go before the guides were read; copied first (LEONIDA_RR_GUIDE_COPY=0 turns this off)"
+        );
+    }
+}
+
+/// The copy itself, of `theirs` in host layout `layout` into `ours` in the state it rests in.
+fn record_copy(list: &Recorder, ours: &ID3D12Resource, theirs: &ID3D12Resource, layout: u32) {
+    use super::decode::READ;
+    use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, around, record_textures};
+    let [to, back] = around(theirs, WHOLE, layout, ACCESS_COPY_SOURCE);
+    let whole = super::water::whole;
+    // SAFETY: an open list; both textures live (the list holds them), of one size and one family of
+    // formats; the title's goes from the layout its barrier says it is in to a copy source and
+    // back, ours from its rest to a copy destination and back.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(ours, READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        record_textures(list, std::slice::from_ref(&to));
+        list.CopyTextureRegion(&whole(ours), 0, 0, 0, &whole(theirs), None);
+        record_textures(list, std::slice::from_ref(&back));
+        list.ResourceBarrier(&[crate::host::transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, READ)]);
     }
 }
 
@@ -244,19 +477,25 @@ fn switch_on() -> bool {
     })
 }
 
-static KEPT: AtomicU64 = AtomicU64::new(0);
-static SAID_AT: AtomicU64 = AtomicU64::new(0);
+/// Counts one more in `count`; at most once a minute by `said_at`, how many since the last time.
+fn count_said(count: &AtomicU64, said_at: &AtomicU64) -> Option<u64> {
+    let n = count.fetch_add(1, Relaxed) + 1;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    // From 1: 0 stands for never said.
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let last = said_at.load(Relaxed);
+    (said_now(last, now) && said_at.compare_exchange(last, now, Relaxed, Relaxed).is_ok()).then(|| {
+        count.fetch_sub(n, Relaxed);
+        n
+    })
+}
 
 /// A guide target's entry was kept ([`keeps_guide_layout`]): counted, and
 /// said at most once a minute with the count since the last line.
 pub(crate) fn guide_layout_kept(slot: usize) {
-    let kept = KEPT.fetch_add(1, Relaxed) + 1;
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    // From 1: 0 stands for never said.
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
-    let last = SAID_AT.load(Relaxed);
-    if said_now(last, now) && SAID_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
-        KEPT.fetch_sub(kept, Relaxed);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+    if let Some(kept) = count_said(&KEPT, &SAID_AT) {
         tracing::info!(
             slot,
             kept,
@@ -291,23 +530,42 @@ pub(crate) fn guides_cover(sizes: [Option<[u64; 2]>; 3], render: [u32; 2]) -> bo
 /// The G-buffer targets the guides come from.
 pub(crate) struct Guides {
     /// Title resources: albedo, normals with smoothness, specular.
-    pub(crate) targets: [This; 3],
+    targets: [This; 3],
+    /// Our copies of those the title let go ahead of this upscale, read in their place.
+    copies: [Option<Arc<Target>>; 3],
     /// The albedo target was bound sRGB.
     pub(crate) albedo_srgb: bool,
-    of: Targets,
+    reading: Targets,
+    /// The title bound none for this upscale nor for the one before.
+    of_before: bool,
 }
 
 impl Guides {
+    /// Guide `slot` for a list that reads it next: our copy, else the title's host texture.
+    pub(crate) fn texture(&self, list: &HostList, slot: usize) -> Option<ID3D12Resource> {
+        match &self.copies[slot] {
+            Some(copy) => {
+                list.hold(Box::new(copy.clone()));
+                Some(copy.texture.clone())
+            }
+            None => crate::dlss::input_resource(list, self.targets[slot]).cloned(),
+        }
+    }
+
     /// The barriers that take the guides to a layout the decode reads them in, and back, for a list
     /// that reads them next. By the list's own barriers where they name a guide; one they do not
     /// name is looked at when the list is submitted ([`was_read`]), and is taken as readable, as
-    /// the title's other inputs of its upscaler are.
+    /// the title's other inputs of its upscaler are. One of frames before that the lists sent so
+    /// far let go is not: nothing brings it back.
     pub(crate) fn made_readable(&self, list: &crate::host::HostList) -> Result<[Vec<crate::barriers::Texture>; 2], &'static str> {
         let (mut there, mut back) = (Vec::new(), Vec::new());
-        for &target in &self.targets {
+        for (&target, _) in self.targets.iter().zip(&self.copies).filter(|(_, copied)| copied.is_none()) {
             let copy = crate::resource::host_copy(target).ok_or("a G-buffer guide has no host copy")?;
             let Some(layout) = list.layout_of_its_own(&copy) else {
-                list.reads_guide(copy, self.of);
+                if self.of_before && list.layout_of_now(&copy, 0) == Some(UNDEFINED) {
+                    return Err(OF_BEFORE);
+                }
+                list.reads_guide(copy, self.reading);
                 continue;
             };
             match use_of(layout) {
@@ -326,8 +584,8 @@ impl Guides {
     }
 }
 
-/// The guides for a `render`-sized frame, or why there are none.
-pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
+/// The guides for upscale `now` of a `render`-sized frame, or why there are none.
+pub(crate) fn guides(render: [u32; 2], now: u64) -> Result<Guides, &'static str> {
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.as_ref().ok_or("no G-buffer bound yet")?;
     usable(seen.frame, crate::frame::current(), seen.size, render)?;
@@ -336,9 +594,17 @@ pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
     if targets.iter().any(|&t| !crate::resource::is_resource(t)) {
         return Err("a G-buffer target is gone");
     }
-    let of = Targets { slots: seen.slots, size: seen.size };
-    unreadable(&of)?;
-    Ok(Guides { targets, albedo_srgb: seen.albedo_srgb, of })
+    let of = Set { slots: seen.slots, size: seen.size };
+    let copies = {
+        let copied = copied();
+        std::array::from_fn(|i| copied[i].as_ref().filter(|c| c.stands_for(seen.slots[i], now)).map(|c| c.of.clone()))
+    };
+    if copies.iter().any(Option::is_none) {
+        verdicts().allow(&of, now)?;
+    }
+    // (One upscale of room: the list that binds it may be recorded behind the one that reads it.)
+    let of_before = BOUND_AT.load(Relaxed) + 1 < now;
+    Ok(Guides { targets, copies, albedo_srgb: seen.albedo_srgb, reading: Targets { of, upscale: now }, of_before })
 }
 
 #[cfg(test)]
@@ -396,26 +662,132 @@ mod tests {
         assert_eq!(use_of(UNDEFINED), Use::Lost);
     }
 
+    const SET: Set = Set { slots: [0x10, 0x20, 0x30], size: [2560, 1440] };
+
     #[test]
-    fn a_gbuffer_read_undefined_guides_no_more_until_the_title_makes_another() {
-        let _held = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        try_again();
-        let of = Targets { slots: [0x10, 0x20, 0x30], size: [2560, 1440] };
-        was_read(&of, 6);
-        assert_eq!(unreadable(&of), Ok(()), "readable");
-        was_read(&of, UNDEFINED);
-        assert_eq!(unreadable(&of), Err(LOST));
-        // Its first reason stays, and a readable guide of the same G-buffer does not clear it.
-        was_read(&of, 2);
-        was_read(&of, 6);
-        assert_eq!(unreadable(&of), Err(LOST));
-        // Another G-buffer, or this one behind a new context of the upscaler: tried.
-        assert_eq!(unreadable(&Targets { size: [1920, 1080], ..of }), Ok(()));
-        try_again();
-        assert_eq!(unreadable(&of), Ok(()));
-        was_read(&of, 2);
-        assert_eq!(unreadable(&of), Err(NOT_READABLE));
-        try_again();
+    fn a_gbuffer_read_undefined_is_left_a_while_and_then_tried_again() {
+        let mut verdicts = Verdicts(Vec::new());
+        assert_eq!(verdicts.read(&SET, 6, 10), None);
+        assert_eq!(verdicts.allow(&SET, 10), Ok(()), "readable");
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 10), Some((LOST, 64)));
+        // Its other guides, and the frames recorded before it was known, change nothing.
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 10), None);
+        assert_eq!(verdicts.read(&SET, 2, 12), None);
+        assert_eq!(verdicts.read(&SET, 6, 12), None);
+        assert_eq!((verdicts.allow(&SET, 73), verdicts.allow(&SET, 74)), (Err(LOST), Ok(())));
+        // The title's other set of targets is another matter.
+        assert_eq!(verdicts.allow(&Set { size: [1920, 1080], ..SET }, 11), Ok(()));
+        // Again and again: longer each time, then for good.
+        assert_eq!(verdicts.read(&SET, 2, 74), Some((NOT_READABLE, 256)));
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 330), Some((LOST, 1024)));
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 1354), Some((LOST, u64::MAX)));
+        assert_eq!(verdicts.allow(&SET, u64::MAX - 1), Err(LOST));
+    }
+
+    #[test]
+    fn a_gbuffer_that_is_readable_again_starts_over() {
+        let mut verdicts = Verdicts(Vec::new());
+        verdicts.read(&SET, UNDEFINED, 10);
+        verdicts.read(&SET, 6, 74);
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 80), Some((LOST, 256)), "too soon to tell");
+        verdicts.read(&SET, 6, 336 + 64);
+        assert_eq!(verdicts.0.len(), 1);
+        verdicts.read(&SET, 6, 336 + 65);
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 5000), Some((LOST, 64)), "a frame like no other, minutes later");
+        // More sets than the title has: the oldest leaves.
+        for i in 0..20 {
+            verdicts.read(&Set { slots: [i, 1, 1], ..SET }, UNDEFINED, 5000);
+        }
+        assert_eq!(verdicts.0.len(), SETS);
+    }
+
+    #[test]
+    fn a_frame_without_a_gbuffer_says_nothing_of_the_last_one_s_targets() {
+        let other = Set { slots: [1, 2, 3], ..SET };
+        let mut sets = Vec::new();
+        bound(&mut sets, SET, 7);
+        bound(&mut sets, other, 8);
+        let at = |upscale| Targets { of: SET, upscale };
+        assert!(was_bound(&sets, &at(7)));
+        assert!(was_bound(&sets, &at(6)), "recorded behind the list that reads it");
+        assert!(!was_bound(&sets, &at(8)), "the other set was bound for that one");
+        bound(&mut sets, SET, 8);
+        assert!(was_bound(&sets, &at(8)) && sets.len() == 2);
+        for i in 0..20 {
+            bound(&mut sets, Set { slots: [i; 3], ..SET }, 9);
+        }
+        assert_eq!(sets.len(), SETS);
+        assert!(!was_bound(&sets, &at(8)), "the oldest left");
+    }
+
+    #[test]
+    fn a_copy_stands_for_its_own_target_and_upscale_alone() {
+        let copy = Copied { at: 7, resource: 0x20, of: () };
+        assert!(copy.stands_for(0x20, 7));
+        assert!(!copy.stands_for(0x20, 8), "the next upscale has its own");
+        assert!(!copy.stands_for(0x20, 6));
+        assert!(!copy.stands_for(0x30, 7), "the title's other set");
+    }
+
+    /// The title's target in each layout it may be let go out of: the copy has its texels though it
+    /// is written over right behind it, as its memory is, and the target is in its layout again.
+    #[test]
+    fn on_the_software_adapter_a_copy_keeps_the_texels_of_a_target_let_go() {
+        use super::super::software::warp;
+        use windows::core::Interface;
+        const SIZE: [u32; 2] = [32, 16];
+        let texels = |of: u8| (0..SIZE[0] * SIZE[1]).flat_map(|i| [i as u8, of, (i >> 8) as u8, 255]).collect::<Vec<u8>>();
+        const SHADER_RESOURCE: u32 = 6;
+        // With GENERIC_READ, COMMON and COPY_DEST, whose texels are there as a target's are.
+        for layout in [SHADER_RESOURCE, 1, 0, 8] {
+            let Some(mut gpu) = warp() else {
+                eprintln!("no WARP adapter: not tested");
+                return;
+            };
+            let Ok(list7) = gpu.list.cast::<ID3D12GraphicsCommandList7>() else {
+                eprintln!("no enhanced barriers on the WARP adapter: not tested");
+                return;
+            };
+            let theirs = gpu.input(SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &texels(1));
+            let other = gpu.input(SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &texels(2));
+            let kind = Kind { size: SIZE, format: DXGI_FORMAT_R8G8B8A8_TYPELESS };
+            let ours = hit::texture(&gpu.device, kind, D3D12_RESOURCE_FLAG_NONE, super::super::decode::READ).unwrap();
+            let list = Recorder::new(gpu.list.clone(), list7);
+            use crate::barriers::{ACCESS_COPY_DEST, WHOLE, around, record_textures};
+            // From one layout to another, by way of a copy's.
+            let taken = |from: u32, to: u32| {
+                let ([out, _], [_, into]) =
+                    (around(&theirs, WHOLE, from, ACCESS_COPY_DEST), around(&theirs, WHOLE, to, ACCESS_COPY_DEST));
+                record_textures(&list, std::slice::from_ref(&out));
+                record_textures(&list, std::slice::from_ref(&into));
+            };
+            taken(SHADER_RESOURCE, layout);
+            record_copy(&list, &ours, &theirs, layout);
+            let [to, back] = around(&theirs, WHOLE, layout, ACCESS_COPY_DEST);
+            record_textures(&list, std::slice::from_ref(&to));
+            // SAFETY: an open list of ours; live textures of one size.
+            unsafe {
+                let moved = |a, b| list.ResourceBarrier(&[crate::host::transition(&other, a, b)]);
+                moved(super::super::decode::READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list.CopyTextureRegion(&super::super::water::whole(&theirs), 0, 0, 0, &super::super::water::whole(&other), None);
+            }
+            record_textures(&list, std::slice::from_ref(&back));
+            taken(layout, SHADER_RESOURCE);
+            drop(list);
+            let [kept, after] = gpu.bytes([(&ours, super::super::decode::READ), (&theirs, super::super::decode::READ)], SIZE, 4);
+            assert_eq!(kept, texels(1), "layout {layout}");
+            assert_eq!(after, texels(2), "layout {layout}: its memory is another's");
+        }
+    }
+
+    #[test]
+    fn a_guide_is_let_go_too_soon_only_between_its_binding_and_the_upscale() {
+        let bound_at = super::super::next_upscale();
+        assert!(too_soon(bound_at, super::super::next_upscale()), "the upscale is still to come");
+        assert_eq!(super::super::begin_upscale(), bound_at, "it is the one the G-buffer was bound ahead of");
+        assert!(!too_soon(bound_at, super::super::next_upscale()), "it is recorded: what the title does behind it is no concern");
+        assert!(!too_soon(0, super::super::next_upscale()), "no G-buffer");
+        assert!(!let_go_too_soon(), "nor where ray reconstruction is not asked for");
     }
 
     #[test]

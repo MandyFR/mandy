@@ -39,6 +39,8 @@ struct Net {
     said: Vec<Said>,
     /// What is lost on the way.
     lose: Box<dyn FnMut(&Said) -> bool>,
+    /// Each hears the others as games of this version.
+    version: Option<u8>,
 }
 
 impl Net {
@@ -66,6 +68,7 @@ impl Net {
             pcs: vec![host],
             said: vec![],
             lose: Box::new(|_| false),
+            version: None,
         }
     }
 
@@ -136,7 +139,10 @@ impl Net {
         }
         // In a room the relay says where each one is; the host of a direct session knows nobody.
         let room = self.pcs.iter().any(|p| !p.door.place.is_empty());
-        for (from, at, way, bytes) in out {
+        for (from, at, way, mut bytes) in out {
+            if let Some(version) = self.version {
+                bytes[7] = version;
+            }
             let known = room && at == addr(from);
             let there = |p: &&mut Pc| match way {
                 Way::Straight(to) => p.at == to,
@@ -225,6 +231,49 @@ fn a_guest_with_another_secret_is_refused_and_stays_out() {
     assert!(!net.door(EVE).is_in() && net.door(HOST).at(addr(EVE)).is_none());
     assert_eq!(net.door(EVE).take_news()[0], News::Refused(Why::Wrong));
     assert!(net.door(HOST).take_news().is_empty() && net.door(HOST).members().count() == 0);
+}
+
+#[test]
+fn a_game_of_another_version_is_told_so_and_is_not_in() {
+    for room in [false, true] {
+        let mut net = if room { Net::room() } else { Net::direct() };
+        net.version = Some(9);
+        if room {
+            net.enters(ANA, secret());
+        } else {
+            net.calls(ANA, secret());
+        }
+        net.run(1_000);
+        let news = net.door(ANA).take_news();
+        assert_eq!(news.first(), Some(&News::Refused(Why::Version)), "{room}");
+        assert!(!net.door(ANA).is_in() && net.door(HOST).members().count() == 0);
+        assert!(net.door(HOST).take_news().is_empty());
+        // The host said no more than it was sent.
+        let most = |who| {
+            let said = net.said.iter().filter(|s| s.0 == who);
+            said.map(|s| s.3.len()).max().unwrap()
+        };
+        assert!(most(HOST) <= most(ANA));
+    }
+    // Nobody else ends it: they do not know what this player said.
+    let mut guest = Door::guest(secret(), &[], ANA, Way::Straight(addr(HOST)), 0).unwrap();
+    guest.step(1_000);
+    for version in [4, 9] {
+        let say = Say::Refuse {
+            echo: [0; ECHO],
+            why: Why::Version.number(),
+        };
+        let mut forged = Packet {
+            from: HOST,
+            to: ANA,
+            say,
+        }
+        .encode();
+        forged[7] = version;
+        guest.hear(Way::Straight(addr(HOST)), false, &forged, 1_016);
+        guest.hear(Way::Straight(addr(HOST)), false, &forged[..16], 1_016);
+        assert!(guest.take_news().is_empty());
+    }
 }
 
 /// They answer the question, from their own address, as anybody can: it was all it took.
@@ -1261,4 +1310,48 @@ fn hostile_packets_change_nothing() {
         assert!(door.trials.len() <= TRIALS && door.strangers.len() <= STRANGERS);
     }
     assert_eq!(net.door(HOST).members().count(), 0);
+}
+
+/// A packet with somebody else's address on it must not have more sent there than it is long.
+#[test]
+fn who_is_not_in_gets_no_more_bytes_than_they_sent() {
+    let mut net = Net::direct();
+    net.calls(ANA, secret());
+    net.calls(EVE, wrong());
+    net.run(2_000);
+    let caught: Vec<Vec<u8>> = net.said.iter().map(|s| s.3.clone()).collect();
+    net.pcs.truncate(1);
+    net.door(HOST).gone(ANA);
+    let mut seed = 0x0DDB_1A5E_5BAD_5EEDu64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut answered = 0;
+    for n in 0..40_000u64 {
+        let mut bytes = caught[random() as usize % caught.len()].clone();
+        for _ in 0..random() % 3 {
+            // The first bytes say what it is.
+            let at = random() as usize % bytes.len().min(if n % 2 == 0 { 18 } else { 400 });
+            bytes[at] = random() as u8;
+        }
+        if n % 4 == 0 {
+            bytes.truncate(random() as usize % (bytes.len() + 1));
+        }
+        let from = SocketAddr::from((Ipv4Addr::from(random() as u32), 4_000));
+        let now = net.now_ms + 60_000 + 20 * n;
+        let door = net.door(HOST);
+        door.step(now);
+        assert!(
+            door.take_out().is_empty(),
+            "nobody is spoken to who does not speak"
+        );
+        door.hear(Way::Straight(from), false, &bytes, now);
+        let said: usize = door.take_out().iter().map(|(_, b)| b.len()).sum();
+        assert!(said <= bytes.len(), "{said} for {}", bytes.len());
+        answered += usize::from(said > 0);
+    }
+    assert!(answered > 2_000, "only {answered} were answered at all");
 }

@@ -52,6 +52,9 @@ mod pressure;
 mod trial;
 mod guarded_facts;
 mod bitcode_passes;
+// amd-only: begin
+pub mod shared_values;
+// amd-only: end
 
 use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V,
@@ -816,6 +819,11 @@ impl Module {
                 }
             }
         }
+        // amd-only: begin
+        if self.place_shared {
+            p.run(self, "place_shared_values", |m| m.place_shared_values(passes));
+        }
+        // amd-only: end
         if passes & DEAD != 0 {
             if passes & (FIXED | FOLD) == (FIXED | FOLD)
                 && !self.blocks.is_empty()
@@ -4374,6 +4382,10 @@ impl Module {
             let mut kept = Vec::with_capacity(body.len());
             let mut barriers = BarrierState::default();
             let mut dropped_kept = false;
+            // amd-only: begin
+            // The lane masks of the block being walked (`Module::local_masks`).
+            let mut masks: HashMap<Key, V> = HashMap::default();
+            // amd-only: end
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
@@ -4407,6 +4419,20 @@ impl Module {
                     changed = true;
                     continue;
                 }
+                // amd-only: begin
+                if self.local_masks && self.is_lane_mask(i) {
+                    if passes & REUSE != 0 && let Some(key) = self.key(i) {
+                        if let Some(&first) = masks.get(&key) {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        masks.insert(key, V::Inst(i));
+                    }
+                    kept.push(i);
+                    continue;
+                }
+                // amd-only: end
                 let class = self.class(&effects, i);
                 let across = if passes & REUSE != 0 && class == Effect::Pure {
                     self.key(i)

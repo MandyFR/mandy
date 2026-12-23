@@ -66,8 +66,26 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// The adapter the GPU tests and `leonida translate --pipelines` are to run on: the first of the PCI vendor id
+/// `LEONIDA_TEST_ADAPTER` names in hexadecimal (`8086`: Intel's), for a PC with two cards. `None` with it unset.
+pub(super) fn asked_adapter(factory: &IDXGIFactory4) -> Option<windows::core::IUnknown> {
+    let asked = std::env::var("LEONIDA_TEST_ADAPTER").ok()?;
+    let vendor = u32::from_str_radix(asked.trim().trim_start_matches("0x"), 16).ok()?;
+    // SAFETY: plain DXGI calls.
+    let found = (0..).map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok()).find(|adapter| {
+        // SAFETY: a live adapter.
+        unsafe { adapter.GetDesc1() }.is_ok_and(|d| d.VendorId == vendor && d.Flags & 2 == 0)
+    });
+    // SAFETY: a live adapter.
+    match found.as_ref().and_then(|adapter| unsafe { adapter.GetDesc1() }.ok()) {
+        Some(d) => eprintln!("on {} ({:#06x}:{:#06x})", String::from_utf16_lossy(&d.Description).trim_end_matches('\0'), d.VendorId, d.DeviceId),
+        None => eprintln!("LEONIDA_TEST_ADAPTER={asked}: no such adapter, the default one is taken"),
+    }
+    found.map(Into::into)
+}
+
 impl Host {
-    /// The default adapter, or WARP with `LEONIDA_WARP=1`.
+    /// The default adapter ([`asked_adapter`]'s where one is asked for), or WARP with `LEONIDA_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LEONIDA_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -89,7 +107,8 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                let asked = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok().and_then(|f| asked_adapter(&f));
+                D3D12CreateDevice(asked.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.

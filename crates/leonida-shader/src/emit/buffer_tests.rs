@@ -452,7 +452,8 @@ mod gpu {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                let asked = super::super::host::asked_adapter(&factory);
+                D3D12CreateDevice(asked.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 if let Some(made) = &device
                     && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                     && let Ok(desc) = adapter.GetDesc1()
@@ -2512,6 +2513,72 @@ mod gpu {
         ops
     }
 
+    /// Translates on this thread as for an Intel card under Windows, or as for an NVIDIA one.
+    fn on_intel<R>(intel: bool, f: impl FnOnce() -> R) -> R {
+        use super::super::amd::TEST_HOST_INTEL;
+        TEST_HOST_INTEL.set(Some(intel));
+        let r = f();
+        TEST_HOST_INTEL.set(None);
+        r
+    }
+
+    /// `LEONIDA_BYTES_APART`: bytes from several distances are taken one by one on an Intel card, and give the console's
+    /// dword; what moves by one distance, or repeats a sign, is made as on every other card.
+    #[test]
+    fn bytes_put_together_apart_give_the_same_dword() {
+        let model = |a: u32, b: u32, sel: u32| {
+            (0..4).fold(0, |sum, i| {
+                let byte = match sel >> (8 * i) & 0xff {
+                    pick @ 0..=3 => b >> (8 * pick) & 0xff,
+                    pick @ 4..=7 => a >> (8 * (pick - 4)) & 0xff,
+                    12 => 0,
+                    13.. => 0xff,
+                    sign => 0xff * ([b, a][(sign as usize - 8) / 2] >> [15, 31][sign as usize % 2] & 1),
+                };
+                sum | byte << (8 * i)
+            })
+        };
+        let cases = [[0x8142_a3c4, 0x1526_f7e8, 0, 0], [0, u32::MAX, 0, 0], [0x0102_0304, 0x7f80_ff00, 0, 0]];
+        for (sel, apart) in [
+            (0x0001_0203, 4), // the bytes of src1 the other way round
+            (0x0405_0607, 4),
+            (0x0504_0706, 4),
+            (0x0c02_0406, 3),
+            (0x0d0c_0301, 2),
+            (0x0605_0201, 4),
+            (0x0c06_0504, 0), // one distance
+            (0x0302_0100, 0),
+            (0x0908_0100, 0), // signs
+        ] {
+            // v_perm_b32 v0, v1, v2, sel
+            let body = [0xd744_0000, 0xff << 18 | 258 << 9 | 257, sel];
+            let build = |intel| on_intel(intel, || super::super::shader::recording(|| build_valu_cs(&body)));
+            let ((shader, ops), (plain, plain_ops)) = (build(true), build(false));
+            let fields = |ops: &[String]| ops.iter().filter(|o| o.as_str() == "tertiary.i32").count();
+            assert_eq!((fields(&ops), fields(&plain_ops)), (apart, 0), "{sel:#010x}");
+            assert_eq!(apart == 0, shader.dxil == plain.dxil, "{sel:#010x}: another program, or the same");
+            run_cases(&shader, &cases, |backend, case, got| {
+                assert_eq!(got, model(case[0], case[1], sel), "{backend}: {sel:#010x} of {case:x?}");
+            });
+        }
+    }
+
+    /// `LEONIDA_TABLE_ATOMICS`: the histograms' program adds through a typed view of the table on an Intel card alone, and
+    /// no other program does on any.
+    #[test]
+    fn the_histograms_add_through_their_typed_views_on_an_intel_card() {
+        use super::super::amd::HISTOGRAMS;
+        for (intel, program, typed) in [(true, HISTOGRAMS, true), (false, HISTOGRAMS, false), (true, HISTOGRAMS + 1, false)] {
+            let _program = super::super::by_hash::enter_hash(program);
+            let ops = on_intel(intel, || atomic_ops(0x32, false));
+            assert_eq!(ops.iter().any(|o| o == "handle 0x100a 0x105"), typed, "Intel {intel}, {program:#x}: {ops:?}");
+            assert_eq!(ops.iter().filter(|o| *o == "atomicBinOp.i32").count(), 1, "{ops:?}");
+            if typed {
+                assert_eq!(after(&ops, "handle 0x100a 0x105").iter().find(|o| o.starts_with("atomic")), Some(&"atomicBinOp.i32"));
+            }
+        }
+    }
+
     fn after<'a>(ops: &'a [String], handle: &str) -> Vec<&'a str> {
         let at = ops.iter().position(|o| o == handle).unwrap_or_else(|| panic!("no {handle} in {ops:?}"));
         ops[at + 1..].iter().map(String::as_str).collect()
@@ -4247,6 +4314,29 @@ mod image_rule_tests {
             "expected disjoint constant-offset LDS accesses to leave out meetings, got {:?}",
             low.lds_meetings
         );
+    }
+
+    /// `LEONIDA_LDS_WAVE_FENCE`: a fence before each access to the group's memory where a console wave is one host wave,
+    /// on an Intel card alone; where the halves of a wave meet around their accesses, the meetings alone.
+    #[test]
+    fn a_wave_of_an_intel_card_fences_each_access_to_the_groups_memory() {
+        use crate::emit::amd::TEST_HOST_INTEL;
+        // ds_write_b32 v1, v2; ds_read_b32 v4, v1; ds_add_u32 v1, v2: three accesses at one place.
+        let mut w = vec![vop1(0x01, 1, int(0)), vop1(0x01, 2, v(0))];
+        w.extend(ds(13, 1, 2, 0, 0, 0));
+        w.extend(ds(54, 1, 0, 4, 0, 0));
+        w.extend(ds(0, 1, 2, 0, 0, 0));
+        w.extend(mubuf_store_raw(4, 3, 0));
+        let barriers = |intel, threads| {
+            TEST_HOST_INTEL.set(Some(intel));
+            let (_, ops) = lower_cs_wave64_threads(&w, 64, [threads, 1, 1], Lowering::default());
+            TEST_HOST_INTEL.set(None);
+            ops.iter().filter(|o| *o == "barrier").count()
+        };
+        assert_eq!((barriers(true, 32), barriers(false, 32)), (3, 0), "one host wave");
+        assert_eq!((barriers(true, 8), barriers(false, 8)), (3, 0), "a part of one");
+        assert_eq!(barriers(true, 64), barriers(false, 64), "two host waves, which meet");
+        assert!(barriers(true, 64) > 0);
     }
 
     /// With its tables in the root, a program reads the word of an entry at a fixed place through

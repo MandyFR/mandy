@@ -1,72 +1,120 @@
-//! The reflections' hit distance for DLSS Ray Reconstruction (`DLSSD.SpecularHitDistance`, a
-//! `R16F` texture at the render size, in metres): how far each reflected ray went, which lets the
-//! denoiser move a reflection with its own depth instead of the surface's and keep a mirror's
-//! reflections sharp. Off by default (`LEONIDA_RR_HIT_DISTANCE`), and with no effect while ray
-//! reconstruction is not asked for and usable ([`super::wanted`]).
+//! How far the title's reflected rays went, for DLSS Ray Reconstruction (`DLSSD.SpecularHitDistance`,
+//! a `R16F` texture at the render size, in metres): what is seen in a mirror moves with its own
+//! depth, not with the mirror's, and only this distance tells it. On by default
+//! (`LEONIDA_RR_HIT_DISTANCE`), and with no effect while ray reconstruction is not asked for and
+//! usable ([`super::wanted`]).
 //!
-//! The title keeps the distance for a moment only: when the program of its reflections' temporal
-//! resolve ([`RESOLVE`]) runs, the view 16 dwords into its second root table ([`VIEW`]) is a
-//! `RGBA16F` texture whose active region holds, in red, the signed distance a reflected ray went
-//! (the title writes 10000 where it lost the ray, or hit the sky), and the first 8 bytes of the
-//! constant buffer 1032 dwords into its first root table ([`REFL_CBV`]) are the active region's
-//! size as two floats: half the render size on the console's settings, all of it at the highest
-//! global illumination quality. Both places were read from that program's code.
-//!
-//! [`snapshot`] copies the active region into a texture of ours, on the list that dispatches the
-//! program, right before the dispatch; the decode pass ([`super::decode`]) filters it into the
+//! The title keeps the distances for a moment only, up to the programs that gather its reflections
+//! over time ([`Source::of`]): one of the opaque scene, two of the water, of which a frame has one.
+//! All three read them through the view 16 dwords into their second root table ([`VIEW`]). [`keep`]
+//! copies them into a texture of ours on the list that dispatches the program, right before the
+//! dispatch, and the decode pass ([`super::decode`]) and the water's overlay write them into the
 //! texture NGX reads. Nothing of the title's shaders, pipelines or denoisers changes.
 //!
-//! What is left out: a view of memory the title placed (a [`crate::descriptor::View::Placed`]) is not
-//! followed, nor is a single-channel hit distance; a frame whose program was not seen gets none.
+//! # What a distance is
 //!
-//! Adapted from a GPL-3.0 port (see docs/credits.md).
+//! Read from the programs that store and load them:
+//! - The scene's texture holds what the reflections' spatial filter leaves: the distance in red,
+//!   10000 where neither the ray nor those beside it found anything. The filter turns its sign
+//!   where it gathered light, and the program behind it takes its absolute value: the sign says
+//!   nothing of the distance.
+//! - The water's holds what its rays left: below zero where a ray found nothing (its reader puts
+//!   10000 there), zero where none was sent.
+//!
+//! # How much of the texture is filled
+//!
+//! All of the screen's size or half of it, by the title's settings; a constant buffer 1032 dwords
+//! into the first root table ([`CONSTANTS`]) has both sizes, the scene's and the water's apart
+//! ([`Source::sizes`]). Shaders of the title's may write that buffer: title memory then holds what
+//! an older frame left at its address. [`filled_size`] reads it where the program itself does, on
+//! the card, without waiting for it: the bytes land once the list has run, and their answer stands
+//! for the frames that follow ([`READ_FRAMES`]), for a texture of the same size, until the title
+//! makes its targets anew ([`rebuilt`]).
+//!
+//! # Which frame a copy is of
+//!
+//! The number of the upscale it is recorded ahead of ([`super::next_upscale`]). The title records
+//! on several threads: the reflections of the frame after may be recorded before an upscale looks
+//! for its own, or its own after it. So two frames' copies are kept, neither passes for the
+//! other's, and an upscale without one takes the last before it, [`super::FRESH_UPSCALES`] at most
+//! ([`recent`]): the rays go about as far from one frame to the next.
+//!
+//! What is left out: a texture that is in no layout a shader reads by what the layer knows of it,
+//! and a size that cannot be told.
+//!
+//! Adapted from GPL-3.0 ports (see docs/credits.md).
 
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::Interface;
 
+use super::pool::{Kind, Pool, Slot, if_never_sent};
 use crate::host::HostList;
 use crate::object::This;
 
-/// The program whose dispatch the snapshot is taken at (`CS_TemporalResolve2_Opaque_FrameStatistics`).
-pub(crate) const RESOLVE: &str = "71883e40620a567a";
-/// Its hit distance view: root table 1, 16 dwords in.
+/// Where the programs read their distances: root table 1, 16 dwords in.
 pub(crate) const VIEW: (usize, u64) = (1, 16);
-/// Its constant buffer view of the active region's size: root table 0, 1032 dwords in
-/// (4128 bytes), the size in the buffer's first 8 bytes.
-pub(crate) const REFL_CBV: (usize, u64) = (0, 1032);
+/// Their constants with the reflections' sizes: root table 0, 1032 dwords in.
+pub(crate) const CONSTANTS: (usize, u64) = (0, 1032);
 /// The bytes of one view descriptor record of the title's heaps.
 const RECORD_BYTES: u64 = 32;
-/// Snapshots in turn: none is written while a list that names it has not run.
-pub(super) const RING: usize = 4;
-/// The snapshots' state between their copies: a shader's read outside the pixel stage (legal on
-/// every queue).
+/// The dwords of those constants that are read.
+const WORDS: usize = 24;
+/// Upscales a size read from the card stays good for: it changes with the title's settings alone.
+const READ_FRAMES: u64 = 8;
+/// The copies' state between lists: a shader's read outside the pixel stage.
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-/// The state the distance texture is in between passes and when handed to NGX.
+/// The state of the texture NGX reads between passes and when it is handed over.
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
-/// The format of the snapshots, and of the sources they are taken of (typeless or not).
-const SNAPSHOT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// Seconds between two lines about frames that lack the distance.
 const SAID_EVERY_SECS: u64 = 10;
 
-/// `LEONIDA_RR_HIT_DISTANCE`: `1`, `on`, `true` or `yes`; off otherwise. Read once.
-pub(super) fn switch_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        super::switch(
-            std::env::var("LEONIDA_RR_HIT_DISTANCE").ok().as_deref(),
-            false,
-        )
-    })
+/// Whose reflections a program of the title's gathers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Scene,
+    Water,
+    /// The water's older program: what the other left for the frame stands.
+    WaterFallback,
 }
 
-/// Ray reconstruction is asked for with the switch on: [`crate::draw`] looks the program up from
+impl Source {
+    /// By the program's fingerprint.
+    pub(crate) fn of(program: &str) -> Option<Source> {
+        match program {
+            // CS_TemporalResolve2_Opaque_FrameStatistics
+            "71883e40620a567a" => Some(Source::Scene),
+            // CS_TemporalResolve2_Water
+            "9a33a94e28209a2f" => Some(Source::Water),
+            // CS_TemporalResolveWater
+            "441c0b3940ddfa2d" => Some(Source::WaterFallback),
+            _ => None,
+        }
+    }
+
+    /// The scene's 0, the water's 1.
+    fn index(self) -> usize {
+        usize::from(self != Source::Scene)
+    }
+
+    /// The dwords of the constants its two sizes start at, each two floats: of what the rays
+    /// filled, and of the screen they are for.
+    fn sizes(self) -> [usize; 2] {
+        if self == Source::Scene { [0, 12] } else { [8, 20] }
+    }
+}
+
+/// `LEONIDA_RR_HIT_DISTANCE`: on unless `0`, `off`, `false` or `no`. Read once.
+pub(super) fn switch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::switch(std::env::var("LEONIDA_RR_HIT_DISTANCE").ok().as_deref(), true))
+}
+
+/// Ray reconstruction is asked for with the switch on: [`crate::draw`] looks the programs up from
 /// then on, and the evaluations set the distance (null where a frame has none).
 static ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -83,8 +131,8 @@ pub(super) fn arm(on: bool) {
     if on && switch_on() {
         if !ARMED.swap(true, Relaxed) {
             tracing::info!(
-                "DLSS Ray Reconstruction: the reflections' hit distance is asked for, given where the title's \
-                 reflection resolve leaves one (LEONIDA_RR_HIT_DISTANCE)"
+                "DLSS Ray Reconstruction: how far the reflections' rays went is asked for, given where the title's \
+                 programs leave it (LEONIDA_RR_HIT_DISTANCE)"
             );
         }
     } else if ARMED.swap(false, Relaxed) {
@@ -92,19 +140,15 @@ pub(super) fn arm(on: bool) {
     }
 }
 
-/// The frame a snapshot is taken for, and one is wanted for: the one being recorded.
-pub(crate) fn current_frame() -> u64 {
-    crate::queue::presented() + 1
-}
-
-/// The format a snapshot of a source of `format` has, if the source is one we copy: the title's
-/// `RGBA16F` texture, typeless or not.
-fn snapshot_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
-    matches!(
-        format,
-        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS
-    )
-    .then_some(SNAPSHOT)
+/// The format the copy of a source of `format` has, its distance in red, and its bytes a texel.
+fn copy_format(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, u64)> {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => Some((DXGI_FORMAT_R16G16B16A16_FLOAT, 8)),
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some((DXGI_FORMAT_R32_FLOAT, 4)),
+        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => Some((DXGI_FORMAT_R16G16_FLOAT, 4)),
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_FLOAT => Some((DXGI_FORMAT_R16_FLOAT, 2)),
+        _ => None,
+    }
 }
 
 /// The format a compute shader reads the title's depth through, if it can.
@@ -118,31 +162,9 @@ pub(super) fn depth_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     }
 }
 
-/// The title's two plane distances (in its order) as `[near, far]`, `far` 0 for none (an infinite
-/// far plane); `None` where they cannot tell a depth's distance.
-pub(super) fn planes(raw: [f32; 2]) -> Option<[f32; 2]> {
-    if raw.iter().any(|v| v.is_nan()) {
-        return None;
-    }
-    let (near, far) = (raw[0].min(raw[1]), raw[0].max(raw[1]));
-    if !(near.is_finite() && near > 0.0) {
-        return None;
-    }
-    // (FLT_MAX stands for infinity too: a sum with it only loses the near plane.)
-    if far >= 1.0e30 {
-        return Some([near, 0.0]);
-    }
-    (far > near).then_some([near, far])
-}
-
 /// The handle of the record `dwords` dwords into the table at `base`, if it and the whole record lie in
 /// the heap `[heap_start, heap_end)` and on a record boundary.
-pub(crate) fn checked_handle(
-    base: u64,
-    dwords: u64,
-    heap_start: u64,
-    heap_end: u64,
-) -> Option<u64> {
+pub(crate) fn checked_handle(base: u64, dwords: u64, heap_start: u64, heap_end: u64) -> Option<u64> {
     if heap_start == 0 || heap_end <= heap_start || base < heap_start || base >= heap_end {
         return None;
     }
@@ -158,563 +180,548 @@ pub(crate) fn checked_handle(
     (end <= heap_end).then_some(handle)
 }
 
-/// The active region's size the resolve's constant buffer at `addr` (`size` bytes) holds, if it can
-/// be read.
-pub(crate) fn read_cbv_size(addr: u64, size: u32) -> Option<[f32; 2]> {
-    if addr == 0 || size < 8 {
-        return None;
-    }
-    // Memory the GPU owns is read on the card, not here (a read there is a stale one, and counted).
-    if crate::regions::touches_taken(addr as usize, 8) {
-        return None;
-    }
-    let mut bytes = [0u8; 8];
-    if !crate::host::read_into(addr as *const u8, &mut bytes) {
-        return None;
-    }
-    Some([
-        f32::from_le_bytes(bytes[0..4].try_into().ok()?),
-        f32::from_le_bytes(bytes[4..8].try_into().ok()?),
-    ])
-}
-
-/// The active region of a source texture of `source` size: the constant buffer's size where it
-/// reads (and is whole and inside the texture); else the texture itself where it is plainly the
-/// reflections' own (no bigger than half the render size); else none. A size that cannot be
-/// told is never guessed: a full-size texture with a quarter of it active would be stretched.
-pub(crate) fn active_size(
-    source: [u32; 2],
-    cbv: Option<[f32; 2]>,
-    render: [u32; 2],
-) -> Option<[u32; 2]> {
-    if source.contains(&0) {
-        return None;
-    }
-    match cbv {
-        Some([w, h]) => {
-            let inside = |v: f32, limit: u32| v.is_finite() && v >= 1.0 && v <= limit as f32 + 0.5;
-            (inside(w, source[0]) && inside(h, source[1])).then(|| {
-                [
-                    (w.round() as u32).clamp(1, source[0]),
-                    (h.round() as u32).clamp(1, source[1]),
-                ]
-            })
-        }
-        None => (0..2)
-            .all(|i| render[i] > 0 && source[i] <= render[i].div_ceil(2))
-            .then_some(source),
-    }
-}
-
-/// Whether an active region of `active` is the reflections' resolution of a frame rendered at
-/// `render`: all of it or half of it (a pixel of room each way, for the rounding).
-pub(crate) fn plausible(active: [u32; 2], render: [u32; 2]) -> bool {
+/// Whether reflections of size `filled` are those of a frame rendered at `render`: all of it or
+/// half of it (a pixel of room each way, for the rounding).
+pub(crate) fn plausible(filled: [u32; 2], render: [u32; 2]) -> bool {
     let near = |a: u32, r: u32| a.abs_diff(r) <= 1;
     let half = |a: u32, r: u32| (u64::from(a) * 2).abs_diff(u64::from(r)) <= 2;
     render.iter().all(|&r| r > 0)
-        && ((0..2).all(|i| active[i] >= 1 && near(active[i], render[i]))
-            || (0..2).all(|i| active[i] >= 1 && half(active[i], render[i])))
+        && ((0..2).all(|i| filled[i] >= 1 && near(filled[i], render[i]))
+            || (0..2).all(|i| filled[i] >= 1 && half(filled[i], render[i])))
 }
 
-/// The snapshots' ring, whatever its slots are.
-struct Newest {
-    index: usize,
-    frame: u64,
-    seq: u64,
-    /// The source's format, for the line said the first time.
-    format: i32,
+/// The size the title's constants `words` say the rays of `source` filled of a texture of
+/// `texture` texels. None where the two sizes in them do not go together or do not fit it: they
+/// are not this frame's constants then, and a wrong size would stretch the distances.
+fn size_in(words: &[u32], source: Source, texture: [u32; 2]) -> Option<[u32; 2]> {
+    let [filled, screen] = source.sizes().map(|at| -> Option<[u32; 2]> {
+        let side = |i: usize| {
+            let v = f32::from_bits(*words.get(at + i)?);
+            (1.0..=16384.0).contains(&v).then(|| v.round() as u32)
+        };
+        Some([side(0)?, side(1)?])
+    });
+    let filled = filled?;
+    ((0..2).all(|i| filled[i] <= texture[i]) && plausible(filled, screen?)).then_some(filled)
 }
 
-pub(super) struct Ring<T> {
+/// A size read back from the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Read {
+    /// The upscale it was read ahead of.
+    at: u64,
+    texture: [u32; 2],
     size: [u32; 2],
-    slots: Vec<Arc<T>>,
-    next: usize,
-    newest: Option<Newest>,
 }
 
-pub(super) struct State<T> {
-    ring: Option<Ring<T>>,
-    /// Bumped by whatever invalidates what is published or recorded: a capture that began before
-    /// it never publishes.
-    generation: u64,
-    seq: u64,
-    /// The latest frame a capture began or was invalidated for: an older one is dropped.
-    latest_frame: u64,
+impl Read {
+    /// Whether it stands for a texture of `texture` texels at upscale `now`.
+    fn good(&self, now: u64, texture: [u32; 2]) -> bool {
+        self.texture == texture && self.at.abs_diff(now) <= READ_FRAMES
+    }
 }
 
-/// A slot taken for a capture. The ring holds one share of every slot, and a list that names it
-/// another until it is reset: a slot with the ring's alone is read and written by nothing.
-pub(super) struct Taken<T> {
-    generation: u64,
-    seq: u64,
-    index: usize,
-    pub(super) slot: Arc<T>,
+/// The scene's size and the water's, and how often the title's targets were made anew: a read
+/// begun before that says nothing of what the rays fill after it.
+struct Sizes {
+    read: [Option<Read>; 2],
+    turn: u64,
 }
 
-pub(super) enum Step<T> {
-    Taken(Taken<T>),
-    /// There is no ring of this size: the caller makes slots (outside the lock) and installs them.
-    Alloc {
-        generation: u64,
-    },
-    /// No slot is free, or the capture is of an older frame than one seen.
+impl Sizes {
+    /// `read`, begun at turn `turn`, landed: kept unless a later one is there, or the targets
+    /// were made anew since.
+    fn landed(&mut self, source: Source, turn: u64, read: Read) {
+        let kept = &mut self.read[source.index()];
+        if turn == self.turn && kept.is_none_or(|old| old.at <= read.at) {
+            *kept = Some(read);
+        }
+    }
+
+    fn rebuilt(&mut self) {
+        self.turn += 1;
+        self.read = [None; 2];
+    }
+}
+
+static SIZES: Mutex<Sizes> = Mutex::new(Sizes { read: [None; 2], turn: 0 });
+
+fn sizes() -> std::sync::MutexGuard<'static, Sizes> {
+    SIZES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The scene's and the water's size last read back ([`super::check`]).
+pub(super) fn sizes_read() -> [Option<[u32; 2]>; 2] {
+    sizes().read.map(|read| read.map(|read| read.size))
+}
+
+/// Constants on their way from the card, held by the list that copies them: they are there once
+/// it has run, and still zeros if it never did.
+struct Landing {
+    source: Source,
+    at: u64,
+    turn: u64,
+    texture: [u32; 2],
+    /// On the heap: the bytes land through a pointer to them while the list holds this.
+    words: Vec<u32>,
+    _buffer: Arc<ID3D12Resource>,
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        if let Some(size) = size_in(&self.words, self.source, self.texture) {
+            sizes().landed(self.source, self.turn, Read { at: self.at, texture: self.texture, size });
+        }
+    }
+}
+
+/// A buffer the constants come back in that no list names.
+fn landing_buffer() -> Option<Arc<ID3D12Resource>> {
+    const MOST: usize = 16;
+    static BUFFERS: Mutex<Vec<Arc<ID3D12Resource>>> = Mutex::new(Vec::new());
+    let mut buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(free) = buffers.iter_mut().position(|b| Arc::get_mut(b).is_some()) {
+        return Some(buffers[free].clone());
+    }
+    if buffers.len() >= MOST {
+        return None;
+    }
+    let made = Arc::new(crate::host::host()?.read_back_buffer(crate::hostmem::Pool::ReadBack, (WORDS * 4) as u64)?);
+    buffers.push(made.clone());
+    Some(made)
+}
+
+/// Where a program reads the constants its view names.
+enum Constants {
+    /// Title memory has them.
+    Title,
+    /// This host copy, on the card.
+    Card(Arc<crate::shadow::Shadow>),
+    /// On the card, in no copy that can be told (a write on its way goes elsewhere).
+    Unknown,
+}
+
+/// Where that is for `[address, address + len)`, as `crate::draw`'s `table_constants` finds it for
+/// the program's own view of them.
+fn constants_of(address: u64, len: u64) -> Constants {
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        return Constants::Card(fed.clone());
+    }
+    let (at, bytes) = (address as usize, len as usize);
+    let Some(end) = at.checked_add(bytes) else { return Constants::Unknown };
+    let in_flight = crate::host::late() && crate::host::flights_write(at, end);
+    if !in_flight
+        && !crate::regions::touches_taken(at, bytes)
+        && !crate::regions::owned(at, bytes)
+        && !crate::pieces::holds(address, len)
+    {
+        return Constants::Title;
+    }
+    match crate::shadow::find(address, len) {
+        Some(copy) if !in_flight || crate::host::flights_write_only(&copy, at, end) => Constants::Card(copy),
+        _ => Constants::Unknown,
+    }
+}
+
+/// The size the rays of `source` filled of a texture of `texture` texels, by the title's constants
+/// at `address` (`len` bytes): from title memory where they are there; else they are read back
+/// from the card behind `list`, and the last size that came back stands for this frame.
+fn filled_size(
+    list: &HostList,
+    source: Source,
+    at: u64,
+    turn: u64,
+    texture: [u32; 2],
+    (address, len): (u64, u32),
+) -> Option<[u32; 2]> {
+    use crate::askwhy::{Ask, Who};
+    const LEN: usize = WORDS * 4;
+    let len = u64::from(len);
+    if address == 0 || len < LEN as u64 {
+        return None;
+    }
+    let copy = match constants_of(address, len) {
+        Constants::Title => {
+            let mut bytes = [0u8; LEN];
+            if !crate::host::read_into(address as *const u8, &mut bytes) {
+                return None;
+            }
+            let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            return size_in(&std::array::from_fn::<_, WORDS, _>(|i| word(i * 4)), source, texture);
+        }
+        Constants::Card(copy) => Some(copy),
+        Constants::Unknown => None,
+    };
+    if let Some(copy) = copy
+        && let Some(offset) = copy.offset_in(address)
+        && copy.left(address) >= LEN as u64
+        && let Some(buffer) = landing_buffer()
+    {
+        copy.refresh(list, address, len, Ask::sized(Who::TableCbv, len));
+        crate::barriers::wait_ahead_of_copy(list);
+        // SAFETY: an open list; both ranges lie in live buffers, which the list holds.
+        unsafe { list.list.CopyBufferRegion(&buffer, 0, &copy.buffer, offset, LEN as u64) };
+        crate::barriers::wait_behind_copy(list);
+        list.hold(Box::new(copy));
+        let back = ID3D12Resource::clone(&buffer);
+        let mut landing = Box::new(Landing { source, at, turn, texture, words: vec![0; WORDS], _buffer: buffer });
+        // (The vector never moves its words, and the list holds it past the landing.)
+        let into = landing.words.as_mut_ptr().cast();
+        list.hold(landing);
+        list.defer_read_back(back, into, [LEN, 1, LEN]);
+    }
+    sizes().read[source.index()].filter(|r| r.good(at, texture)).map(|r| r.size)
+}
+
+/// A copy recorded ahead of an upscale.
+struct Entry<T> {
+    at: u64,
+    source: Source,
+    of: T,
+}
+
+/// Of the last two frames that have one.
+type Recent<T> = [Option<Entry<T>>; 2];
+
+/// Where a copy of `source` for upscale `at` goes: in its frame's place, else in the older's. None:
+/// it is of a frame before both, or its frame has the water's better one.
+fn place_for<T>(entries: &Recent<T>, at: u64, source: Source) -> Option<usize> {
+    let stamp = |i: usize| entries[i].as_ref().map(|e| e.at);
+    if let Some(i) = (0..2).find(|&i| stamp(i) == Some(at)) {
+        let better = entries[i].as_ref().is_some_and(|e| e.source == Source::Water) && source == Source::WaterFallback;
+        return (!better).then_some(i);
+    }
+    // (None is before any number.)
+    let older = usize::from(stamp(1) < stamp(0));
+    (stamp(older) < Some(at)).then_some(older)
+}
+
+/// The copy for upscale `now`: its own, else the last before it, [`super::FRESH_UPSCALES`] at most.
+fn recent<T>(entries: &Recent<T>, now: u64) -> Option<&Entry<T>> {
+    entries
+        .iter()
+        .flatten()
+        .filter(|e| now.checked_sub(e.at).is_some_and(|age| age <= super::FRESH_UPSCALES))
+        .max_by_key(|e| e.at)
+}
+
+type Copied = Arc<Slot<ID3D12Resource>>;
+
+struct Copies {
+    /// Copies for an upscale before this one are of another scene ([`cut`]).
+    first: u64,
+    pools: [Pool<ID3D12Resource>; 2],
+    recent: [Recent<Copied>; 2],
+}
+
+static COPIES: Mutex<Copies> =
+    Mutex::new(Copies { first: 0, pools: [const { Pool::new() }; 2], recent: [const { [const { None }; 2] }; 2] });
+/// Whether a copy or the texture NGX reads is held: [`idle`] looks no further than this.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+/// (Taken before [`SIZES`] where both are.)
+fn copies() -> std::sync::MutexGuard<'static, Copies> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Why a dispatch left no copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotCopied {
+    /// Its texture is not one the copy knows, or not in a layout a shader reads.
+    Texture(&'static str),
+    /// The size the rays filled is not told, or not yet.
+    Size,
+    /// Every texture of ours is named by a list still to run, or none can be made.
     Busy,
 }
 
-impl<T> State<T> {
-    pub(super) const fn new() -> Self {
-        State {
-            ring: None,
-            generation: 0,
-            seq: 0,
-            latest_frame: 0,
-        }
-    }
-
-    /// Takes the ring out, for the caller to drop outside the lock: what began before cannot
-    /// publish into one made later.
-    pub(super) fn clear(&mut self) -> Option<Ring<T>> {
-        self.generation = self.generation.wrapping_add(1);
-        self.latest_frame = 0;
-        self.ring.take()
-    }
-
-    /// Nothing published stands for `frame` or before it, and no capture begun before this can
-    /// publish (ignored for a frame older than one seen).
-    pub(super) fn invalidate(&mut self, frame: u64) {
-        if frame < self.latest_frame {
-            return;
-        }
-        self.latest_frame = frame;
-        self.generation = self.generation.wrapping_add(1);
-        if let Some(ring) = self.ring.as_mut() {
-            ring.newest = None;
-        }
-    }
-
-    pub(super) fn begin(&mut self, size: [u32; 2], frame: u64) -> Step<T> {
-        if frame < self.latest_frame || size.contains(&0) {
-            return Step::Busy;
-        }
-        if self.ring.as_ref().is_none_or(|r| r.size != size) {
-            self.invalidate(frame);
-            return Step::Alloc {
-                generation: self.generation,
-            };
-        }
-        self.take(frame).map_or(Step::Busy, Step::Taken)
-    }
-
-    /// The next slot nothing but the ring holds, in turn. A published one goes unpublished.
-    fn take(&mut self, frame: u64) -> Option<Taken<T>> {
-        let ring = self.ring.as_mut()?;
-        let n = ring.slots.len();
-        for k in 0..n {
-            let index = (ring.next + k) % n;
-            if Arc::strong_count(&ring.slots[index]) != 1 {
-                continue;
-            }
-            if ring.newest.as_ref().is_some_and(|w| w.index == index) {
-                ring.newest = None;
-            }
-            ring.next = (index + 1) % n;
-            self.latest_frame = frame;
-            self.seq = self.seq.wrapping_add(1);
-            return Some(Taken {
-                generation: self.generation,
-                seq: self.seq,
-                index,
-                slot: ring.slots[index].clone(),
-            });
-        }
-        self.invalidate(frame);
-        None
-    }
-
-    /// Puts the slots made for `size` in place of the ring's, if nothing invalidated since `generation`;
-    /// the slot taken, and the old and unused slots (dropped outside the lock by the caller).
-    pub(super) fn install(
-        &mut self,
-        size: [u32; 2],
-        frame: u64,
-        generation: u64,
-        slots: Vec<Arc<T>>,
-    ) -> (Option<Taken<T>>, Vec<Arc<T>>) {
-        if self.generation != generation || frame < self.latest_frame || slots.len() != RING {
-            return (None, slots);
-        }
-        self.generation = self.generation.wrapping_add(1);
-        let old = self
-            .ring
-            .replace(Ring {
-                size,
-                slots,
-                next: 0,
-                newest: None,
-            })
-            .map_or_else(Vec::new, |r| r.slots);
-        (self.take(frame), old)
-    }
-
-    /// Whether the capture `taken` for `frame` is now the newest, unless something invalidated or
-    /// a newer capture is published.
-    pub(super) fn publish(&mut self, taken: &Taken<T>, frame: u64, format: i32) -> bool {
-        if self.generation != taken.generation || frame < self.latest_frame {
-            return false;
-        }
-        let Some(ring) = self.ring.as_mut() else {
-            return false;
-        };
-        if ring
-            .newest
-            .as_ref()
-            .is_some_and(|w| frame < w.frame || taken.seq <= w.seq)
-        {
-            return false;
-        }
-        ring.newest = Some(Newest {
-            index: taken.index,
-            frame,
-            seq: taken.seq,
-            format,
-        });
-        true
-    }
-
-    /// The newest snapshot, if it was taken for `frame` (never one of another frame), with a share
-    /// of its slot for the list that reads it.
-    pub(super) fn newest_for_frame(&self, frame: u64) -> Option<(Arc<T>, [u32; 2], i32)> {
-        let ring = self.ring.as_ref()?;
-        let newest = ring.newest.as_ref().filter(|w| w.frame == frame)?;
-        Some((
-            ring.slots.get(newest.index)?.clone(),
-            ring.size,
-            newest.format,
-        ))
-    }
+/// What of the title's a copy is taken of.
+struct Found {
+    copy: Arc<crate::resource::HostTexture>,
+    layout: u32,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    texel: u64,
 }
 
-/// One snapshot texture.
-pub(super) struct Slot {
-    pub(super) texture: ID3D12Resource,
-}
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Slot {}
-// SAFETY: as above.
-unsafe impl Sync for Slot {}
-
-static RINGS: Mutex<State<Slot>> = Mutex::new(State::new());
-/// Whether the ring or the distance texture holds a texture: [`idle`] looks no further than this.
-static HOLDING: AtomicBool = AtomicBool::new(false);
-
-fn rings() -> std::sync::MutexGuard<'static, State<Slot>> {
-    RINGS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Nothing published stands for `frame` or before it.
-pub(crate) fn invalidate(frame: u64) {
-    rings().invalidate(frame);
-}
-
-fn snapshot_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<Arc<Slot>> {
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(size[0]),
-        Height: size[1],
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: SNAPSHOT,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        ..Default::default()
-    };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: a plain creation into our own out value.
-    unsafe {
-        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made)
-    }
-    .ok()?;
-    let made = made?;
-    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
-    Some(Arc::new(Slot { texture: made }))
-}
-
-/// At the dispatch of the resolve on `list` (its views bound): copies the active region of its
-/// hit distance texture (title resource `source`, whose active size the constant buffer says,
-/// `cbv`) into the next snapshot. In doubt, no copy: what stood for the frame is dropped.
-pub(crate) fn snapshot(list: &HostList, source: usize, cbv: Option<[f32; 2]>, frame: u64) {
-    // (Under another upscaler no evaluation takes it, and [`release`] let the textures go.)
-    if !crate::rr::wanted() || crate::dlss::upscaler() != crate::dlss::DLSS {
-        return;
-    }
-    // Before the first dispatch of the upscaler there is no frame to guide.
-    let Some(render) = crate::dlss::last_render_size() else {
-        return;
-    };
-    let Some(copy) = crate::resource::host_copy(source as This) else {
-        invalidate(frame);
-        return;
-    };
-    // The layout the title's barriers have it in at this point of the list.
-    let Some(layout) = list.layout_of_now(&copy, 0) else {
-        invalidate(frame);
-        return;
-    };
+/// The title texture `resource` a program about to run on `list` reads its distances from.
+fn look(list: &HostList, resource: usize) -> Result<Found, &'static str> {
+    let copy = crate::resource::host_copy(resource as This).ok_or("the texture has no host copy")?;
+    // The program reads it through a shader's view right behind this. By this list's own barriers,
+    // else by the lists sent so far: a layout no shader reads is not the one it is in, and a
+    // barrier out of it would tell the card what is not so.
+    let layout = list
+        .layout_of_its_own(&copy)
+        .or_else(|| list.layout_of_now(&copy, 0))
+        .filter(|&layout| crate::barriers::shader_reads(layout))
+        .ok_or("the texture's layout is not known, or not one a shader reads")?;
     // SAFETY: a live texture's description.
     let desc = unsafe { copy.texture.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.MipLevels == 1
         && desc.DepthOrArraySize == 1
-        && desc.SampleDesc.Count == 1
-        && desc.Width >= 1
-        && desc.Width <= u64::from(u32::MAX)
-        && desc.Height >= 1;
-    if !plain || snapshot_format(desc.Format).is_none() {
-        invalidate(frame);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::info!(
-                format = desc.Format.0,
-                width = desc.Width,
-                height = desc.Height,
-                "DLSS Ray Reconstruction: the reflections' hit distance is not where it was looked for (said once)"
-            );
-        }
+        && desc.SampleDesc.Count == 1;
+    let (format, texel) =
+        copy_format(desc.Format).filter(|_| plain).ok_or("the texture is not one distances are looked for in")?;
+    let size = [u32::try_from(desc.Width).map_err(|_| "the texture is too wide")?, desc.Height];
+    Ok(Found { copy, layout, size, format, texel })
+}
+
+/// A program of the title's that reads its rays' distances is bound for a dispatch on `list`:
+/// copies them from the texture `resource`, by the `constants` (title address and bytes) that say
+/// how much of it the rays filled. Where it cannot, the last frame's copy stands.
+pub(crate) fn keep(list: &HostList, source: Source, resource: Option<usize>, constants: Option<(u64, u32)>) {
+    // (Under another upscaler no evaluation takes it, and [`release`] let the textures go.)
+    if !super::wanted() || crate::dlss::upscaler() != crate::dlss::DLSS {
         return;
     }
-    let source_size = [desc.Width as u32, desc.Height];
-    let Some(active) = active_size(source_size, cbv, render) else {
-        invalidate(frame);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::info!(
-                source = format_args!("{}x{}", source_size[0], source_size[1]),
-                "DLSS Ray Reconstruction: the reflections' hit distance has no active size that can be told (said once)"
-            );
+    // Before the first dispatch of the upscaler there is no frame to guide.
+    let Some(render) = crate::dlss::last_render_size() else { return };
+    if let Err(why) = copy(list, source, resource, constants, render) {
+        not_copied(source, why);
+    }
+}
+
+/// Copies not made since the start, by [`NotCopied`].
+static NOT_COPIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`NOT_COPIED`]: for the texture's sake, the size's, and for want of one of ours.
+pub(super) fn not_copied_so_far() -> [u64; 3] {
+    std::array::from_fn(|i| NOT_COPIED[i].load(Relaxed))
+}
+
+/// Counts a dispatch that left no copy, and says each reason once.
+fn not_copied(source: Source, why: NotCopied) {
+    let (i, why) = match why {
+        NotCopied::Texture(why) => (0, why),
+        NotCopied::Size => (1, "the title's constants do not tell how much of the texture the rays filled (yet)"),
+        NotCopied::Busy => (2, "no texture of ours is free for a copy"),
+    };
+    NOT_COPIED[i].fetch_add(1, Relaxed);
+    static SAID: Mutex<Vec<(Source, &'static str)>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&(source, why)) {
+        said.push((source, why));
+        tracing::info!(?source, "DLSS Ray Reconstruction: the distances of a frame's rays are not copied: {why} (said once)");
+    }
+}
+
+fn copy(
+    list: &HostList,
+    source: Source,
+    resource: Option<usize>,
+    constants: Option<(u64, u32)>,
+    render: [u32; 2],
+) -> Result<(), NotCopied> {
+    let (at, turn) = (super::next_upscale(), sizes().turn);
+    let resource = resource.ok_or(NotCopied::Texture("its view cannot be told"))?;
+    let found = look(list, resource).map_err(NotCopied::Texture)?;
+    // (Before the lock: bringing the constants up to date takes others.)
+    let size = constants
+        .and_then(|constants| filled_size(list, source, at, turn, found.size, constants))
+        // A texture no bigger than half the screen is the reflections' own, and all of it filled.
+        .or_else(|| (0..2).all(|i| found.size[i] <= render[i].div_ceil(2)).then_some(found.size))
+        .ok_or(NotCopied::Size)?;
+    // (A mirror's or a portrait's: it must not take the place of the scene's own.)
+    if !plausible(size, render) {
+        return Err(NotCopied::Texture("they are of a view of another size than the scene's"));
+    }
+    let host = crate::host::host().ok_or(NotCopied::Texture("no host device"))?;
+    let i = source.index();
+    let mut copies = copies();
+    // (The title made its targets anew meanwhile, or cut to another scene.)
+    if turn != sizes().turn || at < copies.first {
+        return Ok(());
+    }
+    let Some(place) = place_for(&copies.recent[i], at, source) else { return Ok(()) };
+    let kind = Kind { size, format: found.format };
+    let bytes = u64::from(size[0]) * u64::from(size[1]) * found.texel;
+    // The copy whose place it takes is written over if nothing but the pool names it besides; else
+    // it stands until there is another.
+    let old = copies.recent[i][place].take();
+    let slot = match &old {
+        Some(old) if old.of.kind == kind && Arc::strong_count(&old.of) == 2 => {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            Some(old.of.clone())
         }
-        return;
-    };
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let step = rings().begin(active, frame);
-    let taken = match step {
-        Step::Taken(taken) => taken,
-        Step::Busy => return,
-        Step::Alloc { generation } => {
-            // Made outside the lock: neither a creation nor a drop runs under it.
-            let made: Option<Vec<Arc<Slot>>> = (0..RING)
-                .map(|_| snapshot_texture(&host.device, active))
-                .collect();
-            let Some(made) = made else {
-                invalidate(frame);
-                return;
-            };
-            let (taken, old) = rings().install(active, frame, generation, made);
-            drop(old);
+        _ => copies.pools[i].take(kind, bytes, || {
             HOLDING.store(true, Relaxed);
-            match taken {
-                Some(taken) => taken,
-                None => return,
-            }
-        }
+            texture(&host.device, kind, D3D12_RESOURCE_FLAG_NONE, REST)
+        }),
     };
-    // The slot is ours until the list is reset (the ring does not reuse a slot a list names),
-    // and the title's texture lives until then too.
-    list.hold(Box::new(taken.slot.clone()));
-    list.hold(Box::new(copy.clone()));
+    let Some(slot) = slot else {
+        copies.recent[i][place] = old;
+        return Err(NotCopied::Busy);
+    };
+    drop(old);
+    record(list, &found, &slot);
+    copies.recent[i][place] = Some(Entry { at, source, of: slot.clone() });
+    drop(copies);
+    // A list given up before it is sent leaves an older frame's distances in the copy.
+    let of = Arc::downgrade(&slot);
+    if_never_sent(list, move || forget(&mut self::copies().recent[i], at, &of));
+    Ok(())
+}
+
+/// The copy `of` for upscale `at` was never made.
+fn forget<T>(entries: &mut Recent<Arc<T>>, at: u64, of: &Weak<T>) {
+    for entry in entries {
+        entry.take_if(|e| e.at == at && std::ptr::eq(Arc::as_ptr(&e.of), of.as_ptr()));
+    }
+}
+
+/// Records the copy of the filled part of `found` into `slot`, which `list` holds from here.
+fn record(list: &HostList, found: &Found, slot: &Copied) {
+    list.hold(Box::new(slot.clone()));
+    list.hold(Box::new(found.copy.clone()));
+    let ours = &slot.of;
     let [to, back] = crate::barriers::around(
-        &copy.texture,
+        &found.copy.texture,
         crate::barriers::WHOLE,
-        layout,
+        found.layout,
         crate::barriers::ACCESS_COPY_SOURCE,
     );
-    let region = D3D12_BOX {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: active[0],
-        bottom: active[1],
-        back: 1,
-    };
+    let [right, bottom] = slot.kind.size;
+    let region = D3D12_BOX { left: 0, top: 0, front: 0, right, bottom, back: 1 };
+    let whole = super::water::whole;
     // SAFETY: an open list; both textures live (the list holds them); the source goes to a copy
     // source layout and back to the layout it was in, ours from its rest state to a copy
     // destination and back; the region lies inside both.
     unsafe {
-        let dst = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&taken.slot.texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
-            },
-        };
-        let src = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&copy.texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
-            },
-        };
-        list.list.ResourceBarrier(&[crate::host::transition(
-            &taken.slot.texture,
-            REST,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )]);
+        list.list.ResourceBarrier(&[crate::host::transition(ours, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
         crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-        list.list
-            .CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
+        list.list.CopyTextureRegion(&whole(ours), 0, 0, 0, &whole(&found.copy.texture), Some(&region));
         crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-        list.list.ResourceBarrier(&[crate::host::transition(
-            &taken.slot.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            REST,
-        )]);
+        list.list.ResourceBarrier(&[crate::host::transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
     }
-    rings().publish(&taken, frame, desc.Format.0);
 }
 
-/// The hit distance texture NGX reads, at a render size: ours, shared by the lists that name it.
-pub(super) struct Distance {
-    pub(super) texture: ID3D12Resource,
-    size: [u32; 2],
-}
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Distance {}
-// SAFETY: as above.
-unsafe impl Sync for Distance {}
-
-static OUTPUT: Mutex<Option<Arc<Distance>>> = Mutex::new(None);
-
-/// The distance texture for a `size` frame, made (again) if there is none of that size. It is in
-/// [`READ`] between passes.
-pub(super) fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<Distance>, &'static str> {
-    let mut slot = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(have) = slot.as_ref().filter(|d| d.size == size) {
-        return Ok(have.clone());
-    }
+/// A texture of ours, made in `state`.
+pub(super) fn texture(
+    device: &ID3D12Device,
+    Kind { size, format }: Kind,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
         Height: size[1],
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R16_FLOAT,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
         ..Default::default()
     };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a plain creation into our own out value.
-    unsafe {
-        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, READ, None, &mut made)
-    }
-    .map_err(|_| "no texture for the hit distance")?;
-    let made = made.ok_or("no texture for the hit distance")?;
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.ok()?;
+    let made = made?;
     crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
-    crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
-    let distance = Arc::new(Distance {
-        texture: made,
-        size,
-    });
+    Some(made)
+}
+
+/// A texture of ours that a pass or a copy writes for the upscale behind it, on the same queue: one
+/// for every frame of its size, shared by the lists that name it, in [`READ`] between passes.
+pub(crate) struct Target {
+    pub(crate) texture: ID3D12Resource,
+    kind: Kind,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Target {}
+// SAFETY: as above.
+unsafe impl Sync for Target {}
+
+pub(super) type HeldTarget = Mutex<Option<Arc<Target>>>;
+
+/// The texture in `held` for `kind`, made (again) if there is none like it.
+pub(super) fn target(
+    held: &HeldTarget,
+    device: &ID3D12Device,
+    kind: Kind,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<Arc<Target>> {
+    let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(have) = held.as_ref().filter(|t| t.kind == kind) {
+        return Some(have.clone());
+    }
+    let texture = texture(device, kind, flags, READ)?;
+    crate::residency::set_resource(device, &texture, crate::residency::Priority::Critical);
+    let made = Arc::new(Target { texture, kind });
     // (The old one goes once the lists that named it have run.)
-    *slot = Some(distance.clone());
+    *held = Some(made.clone());
+    Some(made)
+}
+
+static OUTPUT: HeldTarget = Mutex::new(None);
+
+/// The distance texture for a `size` frame.
+pub(super) fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<Target>, &'static str> {
     HOLDING.store(true, Relaxed);
-    Ok(distance)
+    target(&OUTPUT, device, Kind { size, format: DXGI_FORMAT_R16_FLOAT }, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        .ok_or("no texture for the rays' distances")
 }
 
-/// What the filter pass is given for a frame: a snapshot of this frame, the depth the filter stops
-/// edges at, and what tells the depth's distances.
-pub(crate) struct Given<'a> {
-    pub(super) snapshot: Arc<Slot>,
-    pub(super) active: [u32; 2],
-    /// The source's format, as the title's resource has it.
-    pub(super) format: i32,
-    pub(super) render: [u32; 2],
-    pub(super) depth: &'a ID3D12Resource,
-    pub(super) depth_format: DXGI_FORMAT,
-    pub(super) planes: Option<[f32; 2]>,
-    pub(super) inverted: bool,
+/// The copies an upscale is given, each with the number of the upscale it was made ahead of.
+#[derive(Default, Clone)]
+pub(crate) struct Given {
+    scene: Option<(u64, Copied)>,
+    water: Option<(u64, Copied)>,
 }
 
-/// What an evaluation was given: for NGX, and for the line said the first time.
-pub(crate) struct Used {
-    pub(super) distance: Arc<Distance>,
-    pub(super) active: [u32; 2],
-    pub(super) render: [u32; 2],
-    pub(super) format: i32,
-}
-
-impl Used {
-    /// What `given` was filtered into `distance`.
-    pub(super) fn of(distance: Arc<Distance>, given: &Given<'_>) -> Used {
-        Used {
-            distance,
-            active: given.active,
-            render: given.render,
-            format: given.format,
-        }
+impl Given {
+    pub(super) fn any(&self) -> bool {
+        self.scene.is_some() || self.water.is_some()
     }
 
-    /// The texture, for `DLSSD.SpecularHitDistance`.
-    pub(crate) fn as_raw(&self) -> *mut c_void {
-        self.distance.texture.as_raw()
+    pub(super) fn scene(&self) -> Option<&Copied> {
+        self.scene.as_ref().map(|c| &c.1)
+    }
+
+    pub(super) fn water(&self) -> Option<&Copied> {
+        self.water.as_ref().map(|c| &c.1)
+    }
+
+    /// The upscales the scene's and the water's were made ahead of.
+    pub(super) fn made_at(&self) -> [Option<u64>; 2] {
+        [&self.scene, &self.water].map(|c| c.as_ref().map(|c| c.0))
     }
 }
 
-/// The hit distance for the frame an evaluation is recorded for: this frame's snapshot, where the
-/// switch is on (`None` with no work where it is off) and there is one that fits the frame. Says
-/// why not (at changes). Never stops ray reconstruction: a frame without goes without.
-pub(crate) fn for_dispatch<'a>(
-    depth: Option<&'a ID3D12Resource>,
-    render: [u32; 2],
-    planes_raw: [f32; 2],
-    inverted: bool,
-) -> Option<Given<'a>> {
+/// The distances for upscale `now` of a `render` frame: nothing (and no work) with the switch
+/// off. Says why there are none, at changes. A frame without goes without.
+pub(crate) fn for_upscale(now: u64, render: [u32; 2]) -> Given {
     if !armed() {
-        return None;
+        return Given::default();
     }
-    let Some((snapshot, active, format)) = rings().newest_for_frame(current_frame()) else {
-        lacks("the title's reflection resolve left none for this frame");
-        return None;
-    };
-    if !plausible(active, render) {
-        lacks("its active region is neither the render size nor half of it");
-        return None;
+    let copies = copies();
+    let [scene, water] = copies.recent.each_ref().map(|entries| {
+        recent(entries, now).filter(|e| plausible(e.of.kind.size, render)).map(|e| (e.at, e.of.clone()))
+    });
+    let any = copies.recent[0].iter().any(Option::is_some);
+    drop(copies);
+    if scene.is_none() {
+        lacks(if any {
+            "the last copies are too old, or neither of the render size nor of half of it"
+        } else {
+            "the title's reflections left none to copy"
+        });
     }
-    let Some(depth) = depth else {
-        lacks("there is no depth to stop the filter at edges");
-        return None;
-    };
-    // SAFETY: a live host texture.
-    let depth_desc = unsafe { depth.GetDesc() };
-    let covers = depth_desc.Width >= u64::from(render[0]) && depth_desc.Height >= render[1];
-    let Some(depth_format) = depth_view_format(depth_desc.Format).filter(|_| covers) else {
-        lacks("the depth is smaller than the scene or cannot be read by a shader");
-        return None;
-    };
-    Some(Given {
-        snapshot,
-        active,
-        format,
-        render,
-        depth,
-        depth_format,
-        planes: planes(planes_raw),
-        inverted,
-    })
+    Given { scene, water }
+}
+
+/// Upscale `now` begins another scene: what was copied for the ones before it is not its own.
+pub(crate) fn cut(now: u64) {
+    if !armed() {
+        return;
+    }
+    let mut copies = copies();
+    copies.first = now;
+    let gone: Vec<_> = copies.recent.iter_mut().flatten().filter_map(|e| e.take_if(|e| e.at < now)).collect();
+    drop(copies);
+    drop(gone);
 }
 
 /// What was said last about whether evaluations have the distance, and when.
@@ -736,60 +743,49 @@ fn said_now(last: u64, now: u64) -> bool {
 fn seconds() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     // From 1: 0 stands for never said.
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_secs()
-        + 1
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1
 }
 
 /// The frame has no distance, `why`: said when that is a change (the distance was there, or the
 /// reason is another), at most every few seconds.
 pub(super) fn lacks(why: &'static str) {
-    let was = std::mem::replace(
-        &mut *SAID.lock().unwrap_or_else(|e| e.into_inner()),
-        Said::Lacks(why),
-    );
+    let was = std::mem::replace(&mut *SAID.lock().unwrap_or_else(|e| e.into_inner()), Said::Lacks(why));
     if was == Said::Lacks(why) {
         return;
     }
     let (last, now) = (SAID_AT.load(Relaxed), seconds());
-    if said_now(last, now)
-        && SAID_AT
-            .compare_exchange(last, now, Relaxed, Relaxed)
-            .is_ok()
-    {
-        tracing::info!(
-            "DLSS Ray Reconstruction: no reflection hit distance for the frames that lack one ({why})"
-        );
+    if said_now(last, now) && SAID_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        tracing::info!("DLSS Ray Reconstruction: no distance of the scene's reflections for the frames that lack one ({why})");
     }
 }
 
 static WITH: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// An evaluation of ray reconstruction went through, with `used` as its hit distance (`None`: null).
-pub(crate) fn evaluated(used: Option<&Used>) {
+/// An evaluation of ray reconstruction went through, with the distances of `given`: none where
+/// they were not written for NGX.
+pub(crate) fn evaluated(given: &Given) {
     if !armed() {
         return;
     }
-    let Some(used) = used else {
+    if !given.any() {
         WITHOUT.fetch_add(1, Relaxed);
         return;
-    };
+    }
     WITH.fetch_add(1, Relaxed);
-    let was = std::mem::replace(
-        &mut *SAID.lock().unwrap_or_else(|e| e.into_inner()),
-        Said::Given,
-    );
-    if was != Said::Given {
-        static FIRST: AtomicBool = AtomicBool::new(false);
-        if !FIRST.swap(true, Relaxed) {
+    if given.scene.is_some() {
+        *SAID.lock().unwrap_or_else(|e| e.into_inner()) = Said::Given;
+    }
+    static FIRST: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    for (said, (of, copied)) in FIRST.iter().zip([("scene", given.scene()), ("water", given.water())]) {
+        if let Some(copied) = copied
+            && !said.swap(true, Relaxed)
+        {
+            let Kind { size, format } = copied.kind;
             tracing::info!(
-                active = format_args!("{}x{}", used.active[0], used.active[1]),
-                render = format_args!("{}x{}", used.render[0], used.render[1]),
-                source_format = used.format,
-                "DLSS Ray Reconstruction: the reflections' hit distance is given (LEONIDA_RR_HIT_DISTANCE)"
+                size = format_args!("{}x{}", size[0], size[1]),
+                format = format.0,
+                "DLSS Ray Reconstruction: how far the reflections' rays went is given, of the {of} (LEONIDA_RR_HIT_DISTANCE)"
             );
         }
     }
@@ -810,10 +806,20 @@ pub(crate) fn idle() {
     }
 }
 
-/// Lets go of the ring, the distance texture and what was said. A list that names one holds its
+/// The title makes its targets anew: neither what was copied nor the sizes read, those on their
+/// way among them, say anything of what its rays fill from here.
+pub(super) fn rebuilt() {
+    sizes().rebuilt();
+    idle();
+}
+
+/// Lets go of the copies, the distance texture and what was said. A list that names one holds its
 /// own share, so a texture goes once the lists that name it have run.
 pub(super) fn release() {
-    let old = rings().clear();
+    let old = {
+        let copies = &mut *copies();
+        (std::mem::take(&mut copies.recent), copies.pools.each_mut().map(Pool::clear))
+    };
     drop(old);
     drop(OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take());
     HOLDING.store(false, Relaxed);
@@ -822,136 +828,95 @@ pub(super) fn release() {
 
 #[cfg(test)]
 mod tests {
+    use super::super::FRESH_UPSCALES;
     use super::*;
 
     #[test]
-    fn it_is_off_unless_asked_and_asking_for_ray_reconstruction_alone_arms_nothing() {
-        assert!(!super::super::switch(None, false));
-        assert!(!super::super::switch(Some(""), false));
-        assert!(!super::super::switch(Some("0"), false));
-        assert!(super::super::switch(Some("1"), false));
-        // The switch is not set in the tests' environment: ray reconstruction asked for arms none.
+    fn it_is_on_with_ray_reconstruction_and_off_without_it_or_when_told() {
+        assert!(super::super::switch(None, true));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!super::super::switch(Some(off), true), "{off}");
+        }
         if std::env::var_os("LEONIDA_RR_HIT_DISTANCE").is_none() {
+            let _held = super::super::gbuffer::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!armed(), "nothing is looked at before ray reconstruction is asked for");
+            assert!(!for_upscale(1, [1920, 1080]).any());
+            assert!(!HOLDING.load(Relaxed));
             arm(true);
+            assert!(armed());
+            arm(false);
             assert!(!armed());
         }
-        assert!(for_dispatch(None, [1920, 1080], [0.1, 1000.0], false).is_none());
-        assert!(!HOLDING.load(Relaxed));
     }
 
     #[test]
-    fn the_resolve_s_views_are_at_their_places() {
-        // Root table 1, 64 bytes in.
-        assert_eq!(VIEW.1 * 4, 0x40);
-        // Root table 0, 4128 bytes in.
-        assert_eq!(REFL_CBV.1 * 4, 0x1020);
-        assert_eq!((VIEW.0, REFL_CBV.0), (1, 0));
-        assert_eq!(RESOLVE.len(), 16);
-        // Both lie on a record boundary of the title's heaps.
+    fn the_programs_views_are_at_their_places() {
+        // Root table 1, 64 bytes in; root table 0, 4128 bytes in; both on a record.
+        assert_eq!((VIEW.0, VIEW.1 * 4), (1, 0x40));
+        assert_eq!((CONSTANTS.0, CONSTANTS.1 * 4), (0, 0x1020));
         assert_eq!(VIEW.1 * 4 % RECORD_BYTES, 0);
-        assert_eq!(REFL_CBV.1 * 4 % RECORD_BYTES, 0);
+        assert_eq!(CONSTANTS.1 * 4 % RECORD_BYTES, 0);
+        assert_eq!(Source::of("71883e40620a567a"), Some(Source::Scene));
+        assert_eq!(Source::of("9a33a94e28209a2f"), Some(Source::Water));
+        assert_eq!(Source::of("441c0b3940ddfa2d"), Some(Source::WaterFallback));
+        assert_eq!(Source::of("63381c3250b287fa"), None);
     }
 
     #[test]
     fn a_record_outside_its_heap_or_off_a_boundary_is_not_followed() {
         let (start, end) = (0x1000, 0x1000 + 32 * 100);
         assert_eq!(checked_handle(start, 16, start, end), Some(start + 64));
-        assert_eq!(
-            checked_handle(start + 32 * 3, 1032, start, end),
-            None,
-            "past the end"
-        );
-        assert_eq!(
-            checked_handle(start + 32 * 98, 16, start, end),
-            None,
-            "the record would end past the heap"
-        );
-        assert_eq!(
-            checked_handle(start + 32 * 97, 16, start, end),
-            Some(start + 32 * 99),
-            "the last record of the heap"
-        );
-        assert_eq!(
-            checked_handle(start + 5, 16, start, end),
-            None,
-            "a table off a record"
-        );
-        assert_eq!(
-            checked_handle(start, 15, start, end),
-            None,
-            "an offset off a record"
-        );
-        assert_eq!(
-            checked_handle(start - 32, 16, start, end),
-            None,
-            "a table before the heap"
-        );
-        assert_eq!(
-            checked_handle(end, 0, start, end),
-            None,
-            "a table past the heap"
-        );
+        assert_eq!(checked_handle(start + 32 * 3, 1032, start, end), None, "past the end");
+        assert_eq!(checked_handle(start + 32 * 98, 16, start, end), None, "the record would end past the heap");
+        assert_eq!(checked_handle(start + 32 * 97, 16, start, end), Some(start + 32 * 99), "the last record of the heap");
+        assert_eq!(checked_handle(start + 5, 16, start, end), None, "a table off a record");
+        assert_eq!(checked_handle(start, 15, start, end), None, "an offset off a record");
+        assert_eq!(checked_handle(start - 32, 16, start, end), None, "a table before the heap");
+        assert_eq!(checked_handle(end, 0, start, end), None, "a table past the heap");
         assert_eq!(checked_handle(start, 16, 0, end), None, "no heap");
         assert_eq!(checked_handle(start, 16, end, start), None, "an empty heap");
-        assert_eq!(
-            checked_handle(u64::MAX - 8, 1 << 62, 1, u64::MAX),
-            None,
-            "an overflow"
-        );
+        assert_eq!(checked_handle(u64::MAX - 8, 1 << 62, 1, u64::MAX), None, "an overflow");
+    }
+
+    /// The title's constants with the scene's reflections `scene` for `screen`, and the water's.
+    fn words(scene: [f32; 2], screen: [f32; 2], water: [f32; 2], water_screen: [f32; 2]) -> [u32; WORDS] {
+        let mut words = [0; WORDS];
+        for (at, size) in [(0, scene), (12, screen), (8, water), (20, water_screen)] {
+            words[at..at + 2].copy_from_slice(&size.map(f32::to_bits));
+        }
+        words
     }
 
     #[test]
-    fn the_active_size_is_the_buffers_or_the_textures_when_plainly_half_and_never_a_guess() {
-        let render = [1920, 1080];
-        // The console's settings: half of the render size in the buffer, in a full-size texture.
-        assert_eq!(
-            active_size([1920, 1080], Some([960.0, 540.0]), render),
-            Some([960, 540])
-        );
-        // The highest quality: all of it.
-        assert_eq!(
-            active_size([1920, 1080], Some([1920.0, 1080.0]), render),
-            Some([1920, 1080])
-        );
-        assert_eq!(
-            active_size([2688, 1560], Some([2688.0, 1560.0]), [2688, 1560]),
-            Some([2688, 1560])
-        );
-        // A size a hair over the texture (rounding) is clamped to it.
-        assert_eq!(
-            active_size([1920, 1080], Some([1920.4, 1080.0]), render),
-            Some([1920, 1080])
-        );
-        // No buffer: a texture of half the size is its own active region (odd sizes round up).
-        assert_eq!(active_size([960, 540], None, render), Some([960, 540]));
-        assert_eq!(
-            active_size([961, 541], None, [1921, 1081]),
-            Some([961, 541])
-        );
-        // No buffer and a full-size texture: ambiguous, refused (a quarter of it may be the active part).
-        assert_eq!(active_size([1920, 1080], None, render), None);
-        assert_eq!(active_size([960, 540], None, [0, 0]), None);
-        // A size that cannot be right is refused, not replaced by a guess.
+    fn the_filled_size_is_each_source_s_own_and_only_one_that_fits() {
+        let screen = [1920.0, 1080.0];
+        // The scene's at half the screen's size and the water's at all of it, in textures of the screen's.
+        let w = words([960.0, 540.0], screen, screen, screen);
+        assert_eq!(size_in(&w, Source::Scene, [1920, 1080]), Some([960, 540]));
+        for water in [Source::Water, Source::WaterFallback] {
+            assert_eq!(size_in(&w, water, [1920, 1080]), Some([1920, 1080]));
+            assert_eq!(size_in(&w, water, [960, 540]), None, "more than the texture has");
+        }
+        // Odd sizes, rounded up or down.
+        for half in [[854.0, 480.0], [853.0, 480.0]] {
+            let size = half.map(|v: f32| v as u32);
+            assert_eq!(size_in(&words(half, [1707.0, 960.0], half, screen), Source::Scene, [1712, 960]), Some(size));
+        }
+        // What an older frame or another use of the memory left there: refused, never a guess.
         for bad in [
             [f32::NAN, 540.0],
             [960.0, f32::INFINITY],
             [0.0, 540.0],
-            [0.9, 540.0],
-            [4096.0, 540.0],
-            [960.0, -1.0],
+            [0.4, 540.0],
+            [-960.0, 540.0],
+            [640.0, 360.0],
+            [960.0, 1080.0],
         ] {
-            assert_eq!(
-                active_size([1920, 1080], Some(bad), render),
-                None,
-                "{bad:?}"
-            );
-            assert_eq!(
-                active_size([960, 540], Some(bad), render),
-                None,
-                "{bad:?} in a half-size texture"
-            );
+            assert_eq!(size_in(&words(bad, screen, bad, screen), Source::Scene, [1920, 1080]), None, "{bad:?}");
         }
-        assert_eq!(active_size([0, 1080], Some([960.0, 540.0]), render), None);
+        assert_eq!(size_in(&words([960.0, 540.0], [0.0; 2], screen, screen), Source::Scene, [1920, 1080]), None, "no screen");
+        assert_eq!(size_in(&[0; WORDS], Source::Scene, [1920, 1080]), None, "a list that never ran");
+        assert_eq!(size_in(&w[..8], Source::Water, [1920, 1080]), None, "too few");
     }
 
     #[test]
@@ -970,238 +935,107 @@ mod tests {
     }
 
     #[test]
-    fn planes_are_told_in_either_order_and_a_far_plane_may_be_infinite() {
-        assert_eq!(planes([1000.0, 0.1]), Some([0.1, 1000.0]));
-        assert_eq!(planes([0.1, 1000.0]), Some([0.1, 1000.0]));
-        assert_eq!(planes([0.1, f32::INFINITY]), Some([0.1, 0.0]));
-        assert_eq!(planes([f32::MAX, 0.1]), Some([0.1, 0.0]));
-        for bad in [
-            [0.0, 10.0],
-            [f32::NAN, 10.0],
-            [1.0, 1.0],
-            [-1.0, 10.0],
-            [10.0, f32::NAN],
-            [f32::INFINITY, f32::INFINITY],
-        ] {
-            assert_eq!(planes(bad), None, "{bad:?}");
+    fn a_size_read_stands_for_its_own_texture_a_few_frames_and_until_the_targets_are_new() {
+        let read = |at| Read { at, texture: [1712, 960], size: [856, 480] };
+        assert!(read(100).good(100, [1712, 960]) && read(100).good(108, [1712, 960]));
+        assert!(read(100).good(99, [1712, 960]), "a list recorded ahead of the one it came back with");
+        assert!(!read(100).good(109, [1712, 960]), "too old");
+        assert!(!read(100).good(100, [1280, 720]), "another texture");
+        let mut sizes = Sizes { read: [None; 2], turn: 0 };
+        // One that lands late does not take the place of a later one, nor of the other source's.
+        for (at, stands) in [(5, 5), (4, 5), (6, 6)] {
+            sizes.landed(Source::Scene, 0, read(at));
+            assert_eq!(sizes.read, [Some(read(stands)), None]);
         }
+        sizes.landed(Source::WaterFallback, 0, read(3));
+        assert_eq!(sizes.read[1], Some(read(3)));
+        // Begun before the targets were made anew: nothing, whenever it lands.
+        sizes.rebuilt();
+        sizes.landed(Source::Scene, 0, read(7));
+        assert_eq!(sizes.read, [None; 2]);
+        sizes.landed(Source::Scene, 1, read(8));
+        assert_eq!(sizes.read[0], Some(read(8)));
     }
 
     #[test]
     fn the_depth_is_read_through_its_data_and_other_formats_are_refused() {
-        assert_eq!(
-            depth_view_format(DXGI_FORMAT_R32_TYPELESS),
-            Some(DXGI_FORMAT_R32_FLOAT)
-        );
-        assert_eq!(
-            depth_view_format(DXGI_FORMAT_D32_FLOAT),
-            Some(DXGI_FORMAT_R32_FLOAT)
-        );
-        assert_eq!(
-            depth_view_format(DXGI_FORMAT_R32G8X24_TYPELESS),
-            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
-        );
-        assert_eq!(
-            depth_view_format(DXGI_FORMAT_R24G8_TYPELESS),
-            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
-        );
-        assert_eq!(
-            depth_view_format(DXGI_FORMAT_D16_UNORM),
-            Some(DXGI_FORMAT_R16_UNORM)
-        );
+        for (format, read) in [
+            (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+            (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+            (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM),
+        ] {
+            assert_eq!(depth_view_format(format), Some(read), "{format:?}");
+        }
         assert_eq!(depth_view_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
         assert_eq!(depth_view_format(DXGI_FORMAT_R16G16B16A16_FLOAT), None);
     }
 
     #[test]
-    fn only_the_titles_rgba16f_texture_is_copied() {
-        assert_eq!(
-            snapshot_format(DXGI_FORMAT_R16G16B16A16_FLOAT),
-            Some(SNAPSHOT)
-        );
-        assert_eq!(
-            snapshot_format(DXGI_FORMAT_R16G16B16A16_TYPELESS),
-            Some(SNAPSHOT)
-        );
-        for other in [
-            DXGI_FORMAT_R16_FLOAT,
-            DXGI_FORMAT_R32_FLOAT,
-            DXGI_FORMAT_R32G32B32A32_FLOAT,
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-        ] {
-            assert_eq!(snapshot_format(other), None, "{other:?}");
+    fn only_textures_with_a_float_in_red_are_copied() {
+        assert_eq!(copy_format(DXGI_FORMAT_R16G16B16A16_TYPELESS), Some((DXGI_FORMAT_R16G16B16A16_FLOAT, 8)));
+        assert_eq!(copy_format(DXGI_FORMAT_R16G16_FLOAT), Some((DXGI_FORMAT_R16G16_FLOAT, 4)));
+        assert_eq!(copy_format(DXGI_FORMAT_R16_FLOAT), Some((DXGI_FORMAT_R16_FLOAT, 2)));
+        for other in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R11G11B10_FLOAT] {
+            assert_eq!(copy_format(other), None, "{other:?}");
         }
     }
 
-    fn slots(n: usize) -> Vec<Arc<u32>> {
-        (0..n as u32).map(Arc::new).collect()
+    fn entry(at: u64, source: Source) -> Option<Entry<u64>> {
+        Some(Entry { at, source, of: at })
     }
 
-    /// A ring of four slots of `size`, made as the capture makes it, and the first slot taken.
-    fn ring_of(state: &mut State<u32>, size: [u32; 2], frame: u64) -> Taken<u32> {
-        let Step::Alloc { generation } = state.begin(size, frame) else {
-            panic!("a ring is wanted")
-        };
-        let (taken, old) = state.install(size, frame, generation, slots(RING));
-        assert!(old.len() <= RING);
-        taken.expect("a slot")
+    fn at(entries: &Recent<u64>, now: u64) -> Option<u64> {
+        recent(entries, now).map(|e| e.of)
     }
 
     #[test]
-    fn a_snapshot_of_another_frame_is_never_given() {
-        let mut state = State::<u32>::new();
-        let a = ring_of(&mut state, [960, 540], 10);
-        assert!(
-            state.newest_for_frame(10).is_none(),
-            "taken, not yet published"
-        );
-        assert!(state.publish(&a, 10, 7));
-        assert_eq!(
-            state.newest_for_frame(10).map(|(s, size, f)| (*s, size, f)),
-            Some((0, [960, 540], 7))
-        );
-        assert!(
-            state.newest_for_frame(11).is_none(),
-            "the next frame has none of its own"
-        );
-        assert!(state.newest_for_frame(9).is_none(), "nor an earlier one's");
-    }
-
-    #[test]
-    fn an_older_capture_cannot_replace_a_newer_one_or_begin_after_it() {
-        let mut state = State::<u32>::new();
-        let first = ring_of(&mut state, [960, 540], 10);
-        let Step::Taken(second) = state.begin([960, 540], 10) else {
-            panic!("a slot")
-        };
-        assert!(state.publish(&second, 10, 1));
-        assert!(
-            !state.publish(&first, 10, 2),
-            "an older sequence number, published late"
-        );
-        assert_eq!(state.newest_for_frame(10).map(|(s, ..)| *s), Some(1));
-        // A capture for a frame before one that began is refused outright.
-        let Step::Taken(next) = state.begin([960, 540], 12) else {
-            panic!("a slot")
-        };
-        assert!(matches!(state.begin([960, 540], 11), Step::Busy));
-        assert!(
-            !state.publish(&second, 10, 1),
-            "an older frame than the latest"
-        );
-        assert!(state.publish(&next, 12, 3));
-    }
-
-    #[test]
-    fn a_slot_a_list_names_is_not_written_and_the_ring_gives_up_when_all_are_named() {
-        let mut state = State::<u32>::new();
-        let first = ring_of(&mut state, [64, 64], 1);
-        // Every slot is named by a list (a share held), as lists in flight do.
-        let mut named = vec![first.slot.clone()];
-        for _ in 1..RING {
-            let Step::Taken(t) = state.begin([64, 64], 1) else {
-                panic!("a free slot")
-            };
-            named.push(t.slot.clone());
+    fn an_upscale_takes_its_own_copy_or_the_last_before_it_and_never_a_later_one() {
+        let entries = [entry(11, Source::Scene), None];
+        assert_eq!(at(&entries, 10), None, "recorded ahead of its frame's turn");
+        for now in 11..=11 + FRESH_UPSCALES {
+            assert_eq!(at(&entries, now), Some(11), "{now}");
         }
-        drop(first);
-        let seen: Vec<u32> = named.iter().map(|s| **s).collect();
-        assert_eq!(seen, [0, 1, 2, 3], "four different slots");
-        assert!(
-            matches!(state.begin([64, 64], 1), Step::Busy),
-            "all four are named: no slot is written"
-        );
-        // One list is reset: its slot is free again, and nothing else is given.
-        let freed = named.remove(2);
-        drop(freed);
-        let Step::Taken(t) = state.begin([64, 64], 2) else {
-            panic!("the freed slot")
-        };
-        assert_eq!(*t.slot, 2);
+        assert_eq!(at(&entries, 12 + FRESH_UPSCALES), None, "too old");
+        let entries = [entry(12, Source::Scene), entry(11, Source::Scene)];
+        assert_eq!((at(&entries, 11), at(&entries, 12)), (Some(11), Some(12)));
     }
 
     #[test]
-    fn a_published_snapshot_goes_unpublished_when_its_slot_is_taken_again() {
-        let mut state = State::<u32>::new();
-        let a = ring_of(&mut state, [64, 64], 1);
-        assert!(state.publish(&a, 1, 0));
-        let index = a.index;
-        drop(a);
-        // The ring turns: after four takes the first slot is the next free one.
-        for k in 1..RING {
-            let Step::Taken(t) = state.begin([64, 64], 1) else {
-                panic!("a free slot")
-            };
-            assert_ne!(t.index, index, "take {k}");
+    fn the_next_frame_s_copy_leaves_this_one_s_whatever_the_order_they_are_recorded_in() {
+        for order in [[11, 12], [12, 11]] {
+            let mut entries = [entry(9, Source::Water), entry(10, Source::Water)];
+            for now in order {
+                let place = place_for(&entries, now, Source::Water).unwrap();
+                entries[place] = entry(now, Source::Water);
+            }
+            assert_eq!((at(&entries, 11), at(&entries, 12)), (Some(11), Some(12)), "{order:?}");
+            assert_eq!(place_for(&entries, 10, Source::Water), None, "of a frame before both");
         }
-        assert!(
-            state.newest_for_frame(1).is_some(),
-            "still the newest while its slot is not taken"
-        );
-        let Step::Taken(again) = state.begin([64, 64], 2) else {
-            panic!("a free slot")
-        };
-        assert_eq!(again.index, index);
-        assert!(
-            state.newest_for_frame(1).is_none(),
-            "a slot about to be written is not offered"
-        );
     }
 
     #[test]
-    fn a_new_size_makes_a_new_ring_and_what_began_before_cannot_publish() {
-        let mut state = State::<u32>::new();
-        let old = ring_of(&mut state, [960, 540], 5);
-        assert!(state.publish(&old, 5, 0));
-        // The size changes: the published snapshot stands no more, and a capture that began before cannot publish.
-        let Step::Alloc { generation } = state.begin([1920, 1080], 6) else {
-            panic!("a new ring")
-        };
-        assert!(state.newest_for_frame(5).is_none());
-        let (taken, retired) = state.install([1920, 1080], 6, generation, slots(RING));
-        assert_eq!(
-            retired.len(),
-            RING,
-            "the old slots are handed back to be dropped outside the lock"
-        );
-        let taken = taken.expect("a slot");
-        assert!(!state.publish(&old, 5, 0), "a capture from the old ring");
-        assert!(state.publish(&taken, 6, 0));
-        assert_eq!(
-            state.newest_for_frame(6).map(|(_, size, _)| size),
-            Some([1920, 1080])
-        );
-        // Slots made while another thread invalidated or resized are not installed.
-        let Step::Alloc { generation } = state.begin([640, 360], 7) else {
-            panic!("a new ring")
-        };
-        state.invalidate(7);
-        let (none, unused) = state.install([640, 360], 7, generation, slots(RING));
-        assert!(none.is_none());
-        assert_eq!(unused.len(), RING);
-        // A ring of the wrong number of slots is not installed either.
-        let Step::Alloc { generation } = state.begin([640, 360], 8) else {
-            panic!("a new ring")
-        };
-        let (none, unused) = state.install([640, 360], 8, generation, slots(RING - 1));
-        assert!(none.is_none());
-        assert_eq!(unused.len(), RING - 1);
+    fn the_water_s_older_program_does_not_take_the_place_of_the_other_s() {
+        let entries = [entry(5, Source::Water), entry(4, Source::WaterFallback)];
+        assert_eq!(place_for(&entries, 5, Source::WaterFallback), None);
+        assert_eq!(place_for(&entries, 5, Source::Water), Some(0));
+        assert_eq!(place_for(&entries, 4, Source::WaterFallback), Some(1));
+        assert_eq!(place_for(&entries, 6, Source::WaterFallback), Some(1), "the older of the two");
     }
 
     #[test]
-    fn a_doubt_drops_what_stood_for_the_frame() {
-        let mut state = State::<u32>::new();
-        let a = ring_of(&mut state, [64, 64], 3);
-        assert!(state.publish(&a, 3, 0));
-        state.invalidate(3);
-        assert!(state.newest_for_frame(3).is_none());
-        // An invalidation for an older frame changes nothing.
-        let Step::Taken(b) = state.begin([64, 64], 4) else {
-            panic!("a slot")
-        };
-        assert!(state.publish(&b, 4, 0));
-        state.invalidate(3);
-        assert!(state.newest_for_frame(4).is_some());
+    fn a_copy_never_made_is_forgotten_and_the_one_before_it_stands() {
+        let (seven, eight) = (Arc::new(7u64), Arc::new(8u64));
+        let made = |at, of: &Arc<u64>| Some(Entry { at, source: Source::Scene, of: of.clone() });
+        let mut entries: Recent<Arc<u64>> = [made(7, &seven), made(8, &eight)];
+        // The same texture, taken for another upscale since: not that copy.
+        forget(&mut entries, 9, &Arc::downgrade(&eight));
+        forget(&mut entries, 8, &Arc::downgrade(&seven));
+        assert_eq!(recent(&entries, 8).map(|e| *e.of), Some(8));
+        forget(&mut entries, 8, &Arc::downgrade(&eight));
+        assert_eq!(recent(&entries, 8).map(|e| *e.of), Some(7));
+        assert_eq!(place_for(&entries, 9, Source::Scene), Some(1), "the free place goes first");
     }
 
     #[test]

@@ -167,6 +167,16 @@ impl Title {
     }
 }
 
+/// The package's version in a manifest's `text`: the `Version` of its `Identity`.
+pub fn manifest_version(text: &str) -> Option<String> {
+    let identity = text.split_once("<Identity")?.1.split_once('>')?.0;
+    let at = identity.match_indices("Version").find(|(at, _)| identity[..*at].ends_with(char::is_whitespace))?.0;
+    let value = identity[at + "Version".len()..].trim_start().strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let version = value[1..].split_once(quote)?.0.trim();
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
 /// Each element of an XML text as its path from the root (`Game/TitleId`)
 /// and its trimmed text up to the first child, the predefined entities
 /// decoded; comments, CDATA sections, declarations and attributes are
@@ -271,6 +281,17 @@ mod title_tests {
     fn a_whole_manifest_is_taken_as_it_is() {
         let (title, stood_in) = Title::from_manifest(WHOLE).with_its_own();
         assert_eq!((title.id, title.storage_bytes, stood_in), (0x1234_ABCD, 64 << 20, false));
+    }
+
+    #[test]
+    fn the_packages_version_is_its_identitys() {
+        let of = |identity: &str| super::manifest_version(&format!("<Game configVersion=\"1\">{identity}</Game>"));
+        let whole = "<Identity Name=\"A.B\" Publisher=\"CN=C, O=D\" Version=\"1.0.2.1\"/>";
+        assert_eq!(of(whole).as_deref(), Some("1.0.2.1"));
+        assert_eq!(of("<Identity\r\n  Version = '1.0.3.0'\r\n  Name='A'>").as_deref(), Some("1.0.3.0"));
+        for none in ["", "<Identity Name=\"A\"/>", "<Identity Version=\"\"/>", "<Identity MinVersion=\"3\"/>", "<Identity Version=\"1"] {
+            assert_eq!(of(none), None, "{none}");
+        }
     }
 
     #[test]

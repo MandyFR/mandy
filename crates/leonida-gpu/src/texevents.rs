@@ -101,6 +101,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
+/// (Its levels' names are `crate::texlevels`' too.)
+pub(crate) mod filled;
+
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
@@ -507,10 +510,9 @@ pub(crate) struct Hosted {
     /// none of the pools'): which textures a compaction moves
     /// (`crate::mips`).
     heap: AtomicU64,
-    /// Diagnostics: the first title level from which every level's bytes
-    /// were there at its last read that went into a copy
-    /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
-    #[cfg(feature = "diagnostics")]
+    /// The first title level from which every level's bytes were there at
+    /// its last read that went into a copy ([`filled::NEVER_READ`],
+    /// [`filled::NONE_THERE`]): its views start there ([`filled`]).
     present: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -592,8 +594,7 @@ impl Hosted {
             entries: Default::default(),
             rest: SHADER_READ,
             heap: AtomicU64::new(0),
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            present: std::sync::atomic::AtomicU32::new(filled::NEVER_READ),
         })
     }
 
@@ -631,13 +632,12 @@ impl Hosted {
         self.ready.store(true, Relaxed);
     }
 
-    /// Diagnostics: a read of `shape`'s levels at `address` for a copy into
-    /// it found `missing` bytes of them not there: the first level from
-    /// which all were there is noted ([`complete_from`]).
-    #[cfg(feature = "diagnostics")]
-    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) {
+    /// A read of `shape`'s levels at `address` for a copy into it found
+    /// `missing` bytes of them not there: the first level from which all were
+    /// there is noted ([`complete_from`]). The one noted before.
+    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
         let present = if missing == 0 { shape.held } else { complete_from(address, shape) };
-        self.present.store(present, Relaxed);
+        self.present.swap(present, Relaxed)
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
@@ -756,7 +756,6 @@ impl Hosted {
             entries: Default::default(),
             rest: self.rest,
             heap: AtomicU64::new(heap),
-            #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         };
         hosted.alive(bytes);
@@ -1044,15 +1043,13 @@ mod slot_filter {
 
 static SLOTS_KNOWN: slot_filter::Filter = slot_filter::Filter::new();
 
-/// `LEONIDA_SLOT_FILTER=1`: [`forget_known`] skips the registry's lock for a
-/// slot the filter says it does not know. Off by default.
+/// `LEONIDA_SLOT_FILTER`: [`forget_known`] skips the registry's lock for a
+/// slot the filter says it does not know. On by default, `0` turns it off.
 fn slot_filter_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_SLOT_FILTER");
-        if on {
-            tracing::info!("texture events: slots the registry does not know are forgotten without its lock (LEONIDA_SLOT_FILTER)");
-        }
+        let on = leonida_core::switch::on_by_default("LEONIDA_SLOT_FILTER");
+        tracing::info!(on, "texture events: slots the registry does not know are forgotten without its lock (LEONIDA_SLOT_FILTER)");
         on
     })
 }
@@ -1071,7 +1068,11 @@ fn slot_filter_on() -> bool {
 /// lock (the bucket counts it throughout), [`slot_freed`] claims it, and
 /// [`lingered`] only takes it out.
 fn forget_known(handle: u64) {
-    if slot_filter_on() && !SLOTS_KNOWN.may_know(handle) {
+    forget_known_by(handle, slot_filter_on());
+}
+
+fn forget_known_by(handle: u64, filter: bool) {
+    if filter && !SLOTS_KNOWN.may_know(handle) {
         return;
     }
     with_registry(|r| r.forget_slot(handle));
@@ -1201,7 +1202,7 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+    let (detiled, missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
@@ -1223,10 +1224,10 @@ fn read_late(late: &Late, by_drain: bool) {
     if by_drain {
         add(DEFERRED, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    let before = late.hosted.read_for_copy(late.address, &late.shape, missing);
+    filled::read(late, before);
     // (Bytes not there are counted in diagnostics builds only.)
-    if hash.is_some() || _missing > 0 {
+    if hash.is_some() || cfg!(feature = "diagnostics") && missing > 0 {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
@@ -1237,7 +1238,7 @@ fn read_late(late: &Late, by_drain: bool) {
                 #[cfg(feature = "diagnostics")]
                 {
                     let serial = e.serial;
-                    not_there(r, (late.address, serial), &late.shape, _missing, by_drain, crate::frame::current());
+                    not_there(r, (late.address, serial), &late.shape, missing, by_drain, crate::frame::current());
                 }
             }
         });
@@ -1258,16 +1259,31 @@ fn late_waits(_by_drain: bool) -> bool {
 /// The texture thread's name ([`send_late`]).
 const TEXTURE_THREAD: &str = "leonida-textures";
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the texture thread. Without the thread the drain reads
+/// it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    send(Work::Read(late.clone()));
+}
+
+/// What the texture thread is given.
+enum Work {
+    Read(Arc<Late>),
+    /// Look at the textures that lack levels ([`filled`]).
+    Look,
+}
+
+/// Hands the texture thread its work, started at the first.
+fn send(what: Work) {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Work>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+        let (send, receive) = std::sync::mpsc::channel::<Work>();
         let work = move || {
             crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+            for what in receive {
+                match what {
+                    Work::Read(late) => read_late(&late, false),
+                    Work::Look => filled::look(),
+                }
             }
         };
         match std::thread::Builder::new().name(TEXTURE_THREAD.into()).spawn(work) {
@@ -1279,7 +1295,7 @@ fn send_late(late: &Arc<Late>) {
         }
     });
     if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(what);
     }
 }
 
@@ -1294,6 +1310,9 @@ struct Queue {
     uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
+    /// Title slots showing a texture whose views start at another level now
+    /// ([`filled`]), to make again at the drain, whatever their record.
+    remakes: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
@@ -1723,7 +1742,6 @@ fn with_runs_checked<R>(
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         let mut complete = !runs.is_empty();
         for &(at, len) in runs {
@@ -1736,8 +1754,7 @@ fn with_runs_checked<R>(
             if !crate::host::read_title(from as *const u8, piece) {
                 complete = false;
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
+                if cfg!(feature = "diagnostics") || filled::on() {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
                 }
                 // The piecewise copy skips what is not there: zeros first,
@@ -1779,13 +1796,12 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
     follow(NOT_THERE, entry, None, frame, seen);
 }
 
-/// Diagnostics: the first title level of `shape` from which every level's
+/// The first title level of `shape` from which every level's
 /// bytes at `address` are there now (by 64 KiB block,
 /// `crate::texture::mapped_bytes`), the levels from `l` on being the pieces
 /// [`runs`] gives for `l` (the smaller levels first in each slice). Where
 /// the layout's slices are not the title's (3D, thick), all or nothing.
-/// `crate::texlevels::NONE_THERE`: not even the smallest level.
-#[cfg(feature = "diagnostics")]
+/// [`filled::NONE_THERE`]: not even the smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
     let there = |pieces: &[(u64, u64)]| {
         pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
@@ -1795,7 +1811,7 @@ fn complete_from(address: u64, shape: &Shape) -> u32 {
             Some(pieces) => there(&pieces),
             None => level == shape.held && there(&shape.runs),
         })
-        .unwrap_or(crate::texlevels::NONE_THERE)
+        .unwrap_or(filled::NONE_THERE)
 }
 
 /// Diagnostics, `crate::draw` `readable`: a stage binds `view` (a placed
@@ -2194,7 +2210,9 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
-    if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
+    let held = filled::shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels);
+    // (A view that names no levels, of a multisampled texture, stays as it was where the texture holds them all.)
+    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
@@ -4267,6 +4285,8 @@ pub(crate) struct Drained {
     pub(crate) unbind: Vec<(u64, Arc<Hosted>)>,
     pub(crate) uploads: Vec<Upload>,
     pub(crate) mirrors: Vec<u64>,
+    /// Slots made again whatever their record ([`filled`]), behind `mirrors`.
+    pub(crate) remakes: Vec<u64>,
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -4274,6 +4294,7 @@ pub(crate) struct Drained {
 /// detiled now. None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
     let _zone = leonida_tracy::zone!("texture events: take for a submission");
+    filled::ask();
     #[cfg(feature = "diagnostics")]
     {
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -4289,7 +4310,7 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mirrors, remakes, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
@@ -4301,11 +4322,16 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            if q.uploads.is_empty() && q.mirrors.is_empty() && q.remakes.is_empty() && q.unbind.is_empty() {
                 return Some(None);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Some(Some((
+                std::mem::take(&mut q.uploads),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.remakes),
+                std::mem::take(&mut q.unbind),
+            )))
         });
         match taken {
             Some(taken) => break taken?,
@@ -4334,7 +4360,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors })
+    Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
 /// The host state of the registry's textures after a drain.
@@ -5623,6 +5649,118 @@ mod slot_filter_tests {
         f.raise(shared);
         f.lower(a);
         assert!(f.may_know(shared), "the other slot of the bucket stays known");
+    }
+
+    /// The registry's own functions, turn after turn: slots shown, shown
+    /// again as another texture's, released, let go at the end of their
+    /// linger, forgotten through the filter. After each turn the filter
+    /// knows every slot the maps hold, and once all are gone it knows none:
+    /// no function changes the maps and leaves the count as it was.
+    #[test]
+    fn the_filter_knows_every_slot_the_registry_holds() {
+        use super::*;
+        fn texture() -> Arc<Hosted> {
+            Arc::new(Hosted {
+                desc: Default::default(),
+                title: [0; 14],
+                made: OnceLock::new(),
+                making: Mutex::new(()),
+                kind: 0,
+                ready: AtomicBool::new(false),
+                sent: AtomicU64::new(0),
+                queued: Default::default(),
+                left: AtomicBool::new(false),
+                entries: Default::default(),
+                rest: SHADER_READ,
+                heap: AtomicU64::new(0),
+                present: std::sync::atomic::AtomicU32::new(filled::NEVER_READ),
+            })
+        }
+        // Slots and memory of no other test's.
+        const SLOT: u64 = 0x6_5000_0000;
+        const MEMORY: u64 = 0x6_7000_0000;
+        const SLOTS: u64 = 40;
+        let slot = |k: u64| SLOT + k * 0x20;
+        let place = |k: u64| MEMORY + k * 0x1_0000;
+        let before: Vec<u16> = (0..SLOTS).map(|k| SLOTS_KNOWN.count(slot(k))).collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |most: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 9) % most
+        };
+        let holds = |k: u64| {
+            with_registry(|r| (u16::from(r.by_handle.contains_key(&slot(k))), u16::from(r.lingering.contains_key(&slot(k)))))
+        };
+        let (mut shown, mut lingered_on, mut passed) = (0, 0, 0);
+        for turn in 0..4000 {
+            let k = next(SLOTS);
+            match next(6) {
+                0..=2 => {
+                    let mut words = [0u32; 16];
+                    let at = place(next(8));
+                    (words[10], words[11]) = (at as u32, (at >> 32) as u32);
+                    let view = View::Placed(false, [0; 14], words);
+                    let found = Found { texture: Ok((texture(), [0; 10])), miss: None, clamped: false };
+                    let claim = SLOTS_KNOWN.claim(slot(k));
+                    with_registry(|r| r.show(slot(k), &view, &found));
+                    drop(claim);
+                }
+                3 => {
+                    let first = next(8);
+                    release(place(first), (1 + next(8 - first)) * 0x1_0000, UNMAPS_SEEN);
+                }
+                4 => {
+                    // (What a drain does with the slots a release gave it.)
+                    let slots: Vec<_> = with_registry(|r| {
+                        (0..SLOTS).filter_map(|k| r.lingering.get(&slot(k)).map(|(_, h)| (slot(k), h.clone()))).collect()
+                    });
+                    for (handle, hosted) in slots {
+                        with_registry(|r| {
+                            if r.lingering.get(&handle).is_some_and(|(_, h)| Arc::ptr_eq(h, &hosted)) {
+                                r.lingering.remove(&handle);
+                                SLOTS_KNOWN.lower(handle);
+                            }
+                        });
+                        lingered_on += 1;
+                    }
+                }
+                _ => {
+                    passed += usize::from(!SLOTS_KNOWN.may_know(slot(k)));
+                    forget_known_by(slot(k), true);
+                    assert_eq!(holds(k), (0, 0), "turn {turn}: slot {k} was to be forgotten");
+                }
+            }
+            for k in 0..SLOTS {
+                let (a, b) = holds(k);
+                shown += usize::from(a);
+                assert_eq!(SLOTS_KNOWN.count(slot(k)), before[k as usize] + a + b, "turn {turn}: slot {k}");
+            }
+        }
+        assert!(shown > 1000 && lingered_on > 50 && passed > 50, "{shown} {lingered_on} {passed}");
+        (0..SLOTS).for_each(|k| forget_known_by(slot(k), true));
+        with_queue(|q| q.unbind.retain(|(handle, _)| !(SLOT..slot(SLOTS)).contains(handle)));
+    }
+
+    /// `cargo test --release -p leonida-gpu --lib bench_a_slot_not_known -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_a_slot_not_known_forgotten() {
+        use super::*;
+        // As many slots known as a scene of the title's has.
+        const KNOWN: u64 = 10_000;
+        let slot = |k: u64| 0x6_9000_0000 + k * 0x20;
+        with_registry(|r| {
+            for k in 0..KNOWN {
+                SLOTS_KNOWN.raise(slot(k * 7));
+                r.by_handle.insert(slot(k * 7), Shown { address: k, key: [0; 14], view: [0; 10] });
+            }
+        });
+        // Slots written again are buffers' among them: none is the registry's.
+        let ask = |filter: bool| move |thread: usize, i: usize| forget_known_by(slot((thread * 9001 + i * 7 + 3) as u64), filter);
+        crate::benchtool::compare("a slot the registry does not know, forgotten", 60_000, ask(false), ask(true));
+        with_registry(|r| (0..KNOWN).for_each(|k| r.forget_slot(slot(k * 7))));
     }
 
     /// The registry's own bookkeeping: `forget_slot` lowers what a slot
