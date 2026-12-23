@@ -1587,13 +1587,14 @@ fn half_the_size(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 /// The kinds the title's shaders read before they write them, beside the light
 /// targets of half a size (`half`, one of which `trace` is): the chains of four
-/// mips of RGBA16F shaders write at that size or that size on 8, and the
-/// R8G8_UNORM targets of twice it. By the same tour as those of
+/// mips of RGBA16F shaders write at that size or that size on 8 or on 16 (half of
+/// the render size on 32: 864x480 beside the 856x480 of a render at 1712x960), and
+/// the R8G8_UNORM targets of twice it. By the same tour as those of
 /// `barriers/zeros/kinds.txt` marked `read`, which are given zeros instead with
 /// `LEONIDA_DISCARD_ZERO=need`: here nothing is known of the pictures' sizes, so
 /// they go by the light targets'.
 fn read_first(desc: &D3D12_RESOURCE_DESC, trace: &D3D12_RESOURCE_DESC) -> bool {
-    let on_8 = |side: u64, of: u64| side == of || side == of.next_multiple_of(8);
+    let on_8 = |side: u64, of: u64| [of, of.next_multiple_of(8), of.next_multiple_of(16)].contains(&side);
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 {
         return false;
     }
@@ -4271,6 +4272,9 @@ mod format_tests {
         // The chain on 8 where the half is not.
         let odd = [sized(1706, 960, 1, light), sized(853, 480, 1, light), sized(856, 480, 4, hdr), sized(1706, 960, 1, two)];
         assert_eq!(kept(&odd, Own::READ), [false, true, true, true]);
+        // And on 16 where that is not the size on 8: both are there at 1712x960.
+        let both = [of[0], of[1], of[2], sized(864, 480, 4, hdr), sized(872, 480, 4, hdr)];
+        assert_eq!(kept(&both, Own::READ), [false, true, true, true, false]);
         // No light of half a size: the whole format, and nothing to go by for the others.
         assert_eq!(kept(&of[2..4], Own::READ), [false, false]);
         for format in [DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8_UNORM] {

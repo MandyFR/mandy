@@ -128,7 +128,7 @@ enum Side {
     /// Of the render size, over a number.
     Render(u32),
     Output(u32),
-    /// Of the render size on 16.
+    /// Of the render size on 32.
     Aligned(u32),
     /// Of three eighths of the render size, on 4.
     ThreeEighths(u32),
@@ -154,7 +154,7 @@ impl Side {
             Self::Exactly(n) => (n, 1),
             Self::Render(n) => (render, n),
             Self::Output(n) => (output, n),
-            Self::Aligned(n) => (render.next_multiple_of(16), n),
+            Self::Aligned(n) => (render.next_multiple_of(32), n),
             Self::ThreeEighths(n) => (((render * 3 + 4) / 8).next_multiple_of(4), n),
         };
         (of != 0).then(|| [of / over, of.div_ceil(over)])
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn every_line_of_the_list_reads_and_four_are_of_textures_read_first() {
         let lines = include_str!("kinds.txt").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count();
-        assert_eq!((rows().len(), lines), (lines, 233));
+        assert_eq!((rows().len(), lines), (lines, 234));
         assert_eq!(rows().iter().filter(|r| r.read).count(), 4);
         for wrong in ["", "read - 26 r 1 1 1", "maybe - 26 r 1 1 1 3", "read - 26 z/2 1 1 1 3", "read - 26 r/0 1 1 1 3"] {
             assert!(row(wrong).is_none(), "{wrong:?}");
@@ -346,6 +346,7 @@ mod tests {
         // Light traced at half the size, a chain at half, the two channels drawn.
         assert_eq!(why(kind(26, [856, 480], 1, 3)), Some(Why::Read));
         assert_eq!(why(kind(10, [856, 480], 4, 3)), Some(Why::Read));
+        assert_eq!(why(kind(10, [864, 480], 4, 3)), Some(Why::Read), "half the size on 32");
         assert_eq!(why(kind(49, [1712, 960], 1, 2)), Some(Why::Read));
         // The scene's light, written whole.
         assert_eq!(why(kind(26, [1712, 960], 1, 3)), None);
@@ -387,7 +388,7 @@ mod tests {
     fn a_kind_is_of_the_description_and_of_the_layout_on_any_queue() {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-            Width: 107,
+            Width: 108,
             Height: 60,
             DepthOrArraySize: 68,
             MipLevels: 1,
@@ -396,7 +397,7 @@ mod tests {
         };
         for layout in [3, 20, 26] {
             let of = Kind::of(&desc, layout);
-            assert_eq!(of, Kind { depth: 68, ..kind(26, [107, 60], 1, 3) });
+            assert_eq!(of, Kind { depth: 68, ..kind(26, [108, 60], 1, 3) });
             assert_eq!(why(of, &listed(QUALITY)), None);
         }
         let flat = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, DepthOrArraySize: 6, ..desc };
