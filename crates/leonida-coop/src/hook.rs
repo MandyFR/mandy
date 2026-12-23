@@ -35191,42 +35191,6 @@ fn safe_set_ped_can_ragdoll_direct(base: u64, rvas: &RvaTable, ped: u64, can_rag
     true
 }
 
-/// Null-safe wrapper for `set_ped_ragdoll_direct`, requiring live ped in `ped_pool`, non-zero
-/// `ent_id`, AND BOTH non-null `fn_get_ped_ragdoll_comp(ent_id) > 0x10000` (guards slot `0x32`)
-/// AND non-null `fn_get_ped_ragdoll_state(ent_id) > 0x10000` (guards slot `0x12` unchecked deref
-/// inside internal ragdoll-clear path, `#1608` #4)!
-fn safe_set_ped_ragdoll_direct(base: u64, rvas: &RvaTable, ped: u64, flag_a: u8, flag_b: u8) -> bool {
-    if base <= 0x10000
-        || ped <= 0x10000
-        || rvas.fn_set_ped_ragdoll_direct == 0
-        || rvas.fn_get_ped_ragdoll_comp == 0
-        || rvas.fn_get_ped_ragdoll_state == 0
-        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
-    {
-        return false;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return false;
-    };
-    if ent_id == 0 {
-        return false;
-    }
-    let get_rc: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_comp) as usize) };
-    if get_rc(ent_id) <= 0x10000 {
-        return false;
-    }
-    let get_rs: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_state) as usize) };
-    if get_rs(ent_id) <= 0x10000 {
-        return false;
-    }
-    let do_rag: extern "C" fn(u64, u8, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_ragdoll_direct) as usize) };
-    do_rag(ped, flag_a, flag_b);
-    true
-}
-
 /// Triggers or cleanly recovers ragdoll on a live remote proxy ped via proven NM Relax / ClearTasks
 /// (never invokes raw internal `ragdoll_ctrl_clear` directly on `CPed*`!).
 fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool) {
@@ -35234,12 +35198,9 @@ fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool)
         return;
     }
     if ragdoll {
-        if rvas.fn_give_ped_nm_message != 0 && rvas.nm_relax_task_hash != 0 {
-            trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
-        } else {
-            let _ = safe_set_ped_can_ragdoll_direct(base, rvas, ped, true);
-            let _ = safe_set_ped_ragdoll_direct(base, rvas, ped, 1, 1);
-        }
+        // Leonida: and nothing without that message. What stood in for it (`set_ped_ragdoll_direct` of the table) is the
+        // title's own way to stop all a character does and stand them up.
+        trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
     } else if rvas.fn_clear_ped_tasks_both != 0 {
         let clr_both: extern "system" fn(u64, u8, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize) };
@@ -35796,9 +35757,9 @@ fn apply_network_damage_to_ped(
     let set_hp: extern "system" fn(u64, f32, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
     set_hp(hc, next, 0);
+    // Leonida: no call that stands them up as they die (see `apply_remote_ped_ragdoll`).
     if next <= 0.0 {
         let _ = safe_set_ped_can_ragdoll_direct(base, rvas, target_ped, true);
-        let _ = safe_set_ped_ragdoll_direct(base, rvas, target_ped, 1, 1);
     }
     true
 }
@@ -36364,10 +36325,10 @@ fn apply_local_pvp_hit_impact_feedback(
     if !in_vehicle && !no_hit_react {
         let kb = compute_pvp_hit_knockback_vel(victim_pos, victim_fwd, attacker_pos, damage);
         set_entity_velocity_native(base, rvas, ped, kb);
-        // `v4.2.6` (`GH #101`): Non-lethal hits >= 10 HP (including 18 HP punches & light bullets!)
-        // kick visible NM hit reaction/stagger so ground friction never swallows PvP impact!
-        if damage >= 10.0 && safe_set_ped_can_ragdoll_direct(base, rvas, ped, true) {
-            let _ = safe_set_ped_ragdoll_direct(base, rvas, ped, 1, 0);
+        // Leonida: from 10 points on the player was also stood up and stopped in all they did, by a call that was taken
+        // for the one that makes them stagger (see `apply_remote_ped_ragdoll`). The push is left.
+        if damage >= 10.0 {
+            let _ = safe_set_ped_can_ragdoll_direct(base, rvas, ped, true);
         }
     }
     let dmg_i = damage.clamp(1.0, 9999.0).round() as i32;
