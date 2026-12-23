@@ -545,10 +545,34 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// Whether this player wants to see what the others make appear.
 static SEE: AtomicBool = AtomicBool::new(true);
 
-/// Runs `f` on the shares, made at the first use of a run.
+/// (Also after a test that failed within.)
+#[cfg(debug_assertions)]
+struct Released;
+
+#[cfg(debug_assertions)]
+impl Drop for Released {
+    fn drop(&mut self) {
+        HELD.set(false);
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on the shares, made at the first use of a run. Never from within `f`: it would wait for itself, for ever (a
+/// test says so instead).
 pub(crate) fn with<R>(f: impl FnOnce(&mut Shares) -> R) -> R {
+    #[cfg(debug_assertions)]
+    assert!(!HELD.get(), "the shares are asked for by who holds them");
     let mut guard: MutexGuard<'_, _> = SHARES.lock().unwrap_or_else(|e| e.into_inner());
     let shares = guard.get_or_insert_with(Shares::default);
+    #[cfg(debug_assertions)]
+    let _held = {
+        HELD.set(true);
+        Released
+    };
     let out = f(shares);
     BUSY.store(!shares.theirs.is_empty(), Ordering::Release);
     out

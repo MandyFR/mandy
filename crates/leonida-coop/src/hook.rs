@@ -37879,7 +37879,11 @@ fn request_coop_peer_vehicle_spawn(
         return false;
     }
 
-    empty_the_place(base, rvas, pos, heading_deg); // Leonida.
+    // Leonida: not for a copy: it is made while the shares are held, and what is around is asked of them too: the game
+    // stood still for ever. A copy passes through what is in its place until that has gone (`leonida_through.rs`).
+    if !is_copy_key(peer_id) {
+        empty_the_place(base, rvas, pos, heading_deg);
+    }
     let mut params = VehCreationParams::default();
     let ctor: extern "system" fn(*mut u8) -> *mut u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
