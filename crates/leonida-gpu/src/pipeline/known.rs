@@ -530,14 +530,16 @@ pub fn learned_keys(dir: &Path) -> Vec<String> {
     all
 }
 
-/// `LEONIDA_WARM_BAD_FP=1` (off by default): `warm-bad.txt` lines carry the fingerprint
+/// `LEONIDA_WARM_BAD_FP` (on unless `0`): `warm-bad.txt` lines carry the fingerprint
 /// ([`fingerprint`]) a pipeline ended a process on, and [`bad_keys`] keeps it out only under that
-/// one; the game's guard reads it the same way. Off: every line is out for good, as before.
+/// one; the game's guard reads it the same way. A driver or a translation that mends the pipeline
+/// thus gets it back: without, its draws were left out in every later version. Off: every line is
+/// out for good, as before.
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; author of that file in
 /// Darner's history: trustno1-coder; Darner at https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
 pub fn bad_fp_on() -> bool {
-    std::env::var_os("LEONIDA_WARM_BAD_FP").is_some_and(|v| v == "1")
+    leonida_core::switch::on_by_default("LEONIDA_WARM_BAD_FP")
 }
 
 /// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
@@ -551,19 +553,33 @@ pub fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
 /// One line of `warm-bad.txt` as [`bad_keys`] reads it under `fingerprint`: the key it keeps out
 /// and the reason it gives ([`bad_why`]; none for `<fingerprint> <key>`).
 pub fn bad_entry<'a>(line: &'a str, fingerprint: &str) -> Option<(&'a str, &'a str)> {
-    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
+    let (key, recorded, why) = bad_words(line)?;
+    let ours = recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint));
+    (is_hex(key, 32) && ours && !interrupted(why)).then_some((key, why))
+}
+
+fn is_hex(word: &str, len: usize) -> bool {
+    word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The key of a `warm-bad.txt` line, the fingerprint it names if it names one, and its reason.
+fn bad_words(line: &str) -> Option<(&str, Option<&str>, &str)> {
     let mut words = line.split_whitespace();
     let first = words.next()?;
     let second = words.next();
-    let (key, recorded, why) = match second {
-        Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first), ""),
+    Some(match second {
+        Some(key) if is_hex(first, 16) && is_hex(key, 32) => (key, Some(first), ""),
         _ => {
-            let recorded = second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16));
+            let recorded = second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| is_hex(fp, 16));
             (first, recorded, bad_why(line))
         }
-    };
-    let ours = recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint));
-    (hex(key, 32) && ours && !interrupted(why)).then_some((key, why))
+    })
+}
+
+/// Whether a `warm-bad.txt` line names the translation and driver its pipeline ended a process on. One that does not
+/// (every line up to 2.1.4) may be of a driver or of a translation long gone.
+pub fn bad_names_a_fingerprint(line: &str) -> bool {
+    bad_words(line).is_some_and(|(_, recorded, _)| recorded.is_some())
 }
 
 /// What a `warm-bad.txt` line says after its key, and after the `fp=` that follows the key if it
@@ -582,7 +598,8 @@ pub fn bad_why(line: &str) -> &str {
 pub const BAD_FILE: &str = "warm-bad.txt";
 
 /// What a [`BAD_FILE`] line's reason ends with when its pipeline ended a precompile's process a second time, in a
-/// precompile after the one of its first line: out for good. A line without it (every line an earlier build wrote) is
+/// precompile after the one of its first line: out for good (under the translation and driver the line names,
+/// [`bad_fp_on`]). A line without it (every line an earlier build wrote) is
 /// a first end, which a process ended from outside (Task Manager, `Stop-Process`, a bench that ends the game, the game
 /// itself ended) cannot be told from by its exit code: the next precompile makes that pipeline again, and takes the
 /// line out once it is made. Every line keeps the pipeline out of the game meanwhile, in this build and in earlier
