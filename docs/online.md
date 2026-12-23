@@ -180,7 +180,8 @@ off). No name shows over the pause menu or the map.
   asked only when you host or join. No Rockstar or Xbox service is used.
 - **Nothing starts by itself.** A `menyooStuff\auto_join.json` another program leaves is not read: a session starts
   only from the tab.
-- **Logs.** The default log has no chat, no player's name, no address of a player and nothing of the invite; only a diagnostics build
+- **Logs.** The default log has what a session comes to (below, `leonida_coop::meter`) and the engine's warnings; it has no
+  chat, no player's name, no address of a player and nothing of the invite. Only a diagnostics build
   asked for the engine's debug lines (`LEONIDA_LOG=info,leonida_coop=debug`) has the names. For a player's
   character or vehicle that blinks or goes, `LEONIDA_LOG=info,leonida_coop::proxy=debug` in the same build says each
   time one is made, taken away, put back in place or shown again, and why, with no name and no address. It also says

@@ -54,11 +54,12 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 
 /// The filter without `LEONIDA_LOG`: info, and in a diagnostics build the
 /// debug lines of the layer's own crates (every target starting `leonida`). The online engine only
-/// warns: its other lines hold the chat and the players' addresses, and players share their logs.
+/// warns: its other lines hold the chat and the players' addresses, and players share their logs. What it measures of a
+/// session (`leonida_coop::meter`) holds neither and is said: without it nobody can tell what a player saw go wrong.
 const DEFAULT: &str = if cfg!(feature = "diagnostics") {
-    "info,leonida=debug,leonida_coop=warn"
+    "info,leonida=debug,leonida_coop=warn,leonida_coop::meter=info"
 } else {
-    "info,leonida_coop=warn"
+    "info,leonida_coop=warn,leonida_coop::meter=info"
 };
 
 pub fn init() {

@@ -27327,6 +27327,11 @@ fn apply_vehicle_body_paint_rgb(
         } else {
             0
         };
+        // Leonida: the title's call that puts an item on reads this part of the vehicle without looking whether it is
+        // there, and a vehicle just made has none for some updates.
+        if rvas.fn_get_veh_mod_comp != 0 && mc_ptr == 0 {
+            return;
+        }
         if slot_idx == 3 {
             // Switch `respray_wheel_rim{1,2,3}_type` from raw bare alloy to Painted Finish
             // (when supported on this vehicle) so Black & Vivid colours render rich & opaque
@@ -33042,6 +33047,12 @@ fn apply_remote_veh_controls_and_flags(
     };
     if ent_id == 0 {
         return;
+    }
+
+    // Leonida: at rest nothing below is told, and what was told last goes on: with the foot down when it came to rest, the
+    // copy stood there with its wheels spinning in their smoke.
+    if veh_settled && rvas.fn_get_veh_perf_mod_comp != 0 && vehicle_supports_tire_grip(veh, rvas) {
+        hold_at_rest(base, rvas, ent_id);
     }
 
     // 1. Live steering, signed throttle (forward + reverse + rolling cruise audio floor), brake & handbrake
@@ -57553,6 +57564,7 @@ include!("../leonida_made.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
+include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
