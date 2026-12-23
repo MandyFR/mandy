@@ -35,6 +35,15 @@ pub fn leonida_needs_tick() -> bool {
         || CHARACTER_WAITS.load(Ordering::Acquire)
 }
 
+/// Whether the player said `value` for the switch `name`, once for the run.
+fn switched(name: &str, value: &str) -> bool {
+    let is = std::env::var(name).is_ok_and(|v| v.trim() == value);
+    if is {
+        tracing::info!("online: {name}={value}");
+    }
+    is
+}
+
 /// The next character the session's queue has the title make, for the application's drain (one per
 /// update, the players' before the passers-by: `crate::creation`). The application makes it with the
 /// title's own asynchronous creation and tells the queue how it went (`crate::creation::asked`,
@@ -137,6 +146,7 @@ pub fn leonida_tick() {
         step_outfits(base, &rvas);
         say_what_became_of_the_player(base, &rvas);
         step_census(base, &rvas);
+        try_parked(base, &rvas);
     }
     now_in("online: what the players made appear");
     if has_coop || shares {

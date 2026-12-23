@@ -1,0 +1,453 @@
+// What this player did to the host's cars and people: included into `hook.rs`. Written for Leonida.
+//
+// The host's streets are the host's: what becomes of a car or of somebody there is found in the host's game and told to
+// the others. What stands for them in a guest's game was harmed there like anything of that game's, and every loss of
+// health was announced as the guest's doing, fire included: a car the guest's own tram went through, or that was made
+// where another stood, burned at the host's, where nothing had touched it.
+//
+// So now:
+// - only what this player did is announced: a round of theirs, a blow, somebody run over by the vehicle they drive
+//   ([`Deeds::did`]). A crash of two cars is not: their vehicle runs into the true one at the host's as well;
+// - whatever else happens to one here is undone ([`street_car_harm`], [`street_person_harm`]), and neither flames nor
+//   an explosion harm it: an explosion is told as itself, and harms the true one at the host's;
+// - a round of another player's, fired here so that it is seen and heard, does next to no harm by itself: whoever fired
+//   it says what it hit ([`harm_of_their_round`]). It counted twice.
+
+/// The title's ways to be kept from harm, by their bits: flames, explosions, steam and smoke.
+const STREET_FLAMES: u32 = 1 << 1;
+const STREET_PROOFS: u32 = STREET_FLAMES | 1 << 6 | 1 << 8 | 1 << 9;
+
+/// How long after a round, a blow or a moment at the wheel harm may still be found of it: health is looked at every four
+/// to six updates.
+const ROUND_COUNTS_MS: u64 = 600;
+const BLOW_COUNTS_MS: u64 = 1_000;
+const WHEEL_COUNTS_MS: u64 = 400;
+/// A vehicle slower than this harms nobody, in metres a second.
+const HARMS_M_S: f32 = 2.0;
+/// Rounds spread by this much of the way, and go on this far past what they were aimed at.
+const SPREAD: f32 = 0.09;
+const PAST_THE_MARK_M: f32 = 4.0;
+const BLOW_REACH_M: f32 = 3.2;
+const ROUNDS_KEPT: usize = 12;
+/// Less harm than this is not announced by itself, as before, in points of an engine's health.
+const CAR_HARM_TOLD: f32 = 15.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deed {
+    Round,
+    Blow,
+    Wheel,
+}
+
+/// The last a player did that can harm somebody.
+struct Deeds {
+    rounds: Vec<(u64, [f32; 3], [f32; 3])>,
+    /// When, where from, and which way.
+    blow: Option<(u64, [f32; 3], [f32; 3])>,
+    /// When, where their vehicle was, how far it reaches and how fast it went.
+    wheel: Option<(u64, [f32; 3], f32, f32)>,
+}
+
+impl Deeds {
+    const NONE: Self = Self { rounds: Vec::new(), blow: None, wheel: None };
+
+    fn round(&mut self, now_ms: u64, from: [f32; 3], to: [f32; 3]) {
+        self.rounds.retain(|r| now_ms.saturating_sub(r.0) < ROUND_COUNTS_MS);
+        if self.rounds.len() >= ROUNDS_KEPT {
+            self.rounds.remove(0);
+        }
+        self.rounds.push((now_ms, from, to));
+    }
+
+    /// Which of them can have harmed what is at `at` and reaches `reach` metres from there.
+    fn did(&self, at: [f32; 3], reach: f32, now_ms: u64) -> Option<Deed> {
+        let lately = |when: u64, for_ms: u64| now_ms.saturating_sub(when) < for_ms;
+        let hit = |(when, from, to): &(u64, [f32; 3], [f32; 3])| {
+            let way: [f32; 3] = std::array::from_fn(|i| to[i] - from[i]);
+            let long = dist3m(way, [0.0; 3]).max(0.01);
+            let along = (0..3).map(|i| (at[i] - from[i]) * way[i] / long).sum::<f32>().clamp(0.0, long + PAST_THE_MARK_M);
+            let by: [f32; 3] = std::array::from_fn(|i| from[i] + way[i] / long * along);
+            lately(*when, ROUND_COUNTS_MS) && near(by, at, reach + SPREAD * along)
+        };
+        if self.rounds.iter().any(hit) {
+            return Some(Deed::Round);
+        }
+        let ahead = |from: [f32; 3], way: [f32; 3]| (0..3).map(|i| (at[i] - from[i]) * way[i]).sum::<f32>() > -0.5;
+        if self.blow.is_some_and(|(when, from, way)| {
+            lately(when, BLOW_COUNTS_MS) && near(from, at, reach + BLOW_REACH_M) && ahead(from, way)
+        }) {
+            return Some(Deed::Blow);
+        }
+        self.wheel
+            .is_some_and(|(when, was, half, speed)| {
+                lately(when, WHEEL_COUNTS_MS) && speed >= HARMS_M_S && near(was, at, half + reach + speed * 0.25)
+            })
+            .then_some(Deed::Wheel)
+    }
+}
+
+static DEEDS: Mutex<Deeds> = Mutex::new(Deeds::NONE);
+
+fn deeds() -> std::sync::MutexGuard<'static, Deeds> {
+    DEEDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LEONIDA_ONLINE_HARM=0`: whatever happens to the host's cars and people here is announced as this player's doing, as
+/// before.
+fn harm_has_a_doer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !switched("LEONIDA_ONLINE_HARM", "0"))
+}
+
+/// This player fired a round.
+fn note_round(from: [f32; 3], to: [f32; 3], now_ms: u64) {
+    deeds().round(now_ms, from, to);
+}
+
+/// What they do at this update. `drives`: the vehicle they drive, where it is and how it goes.
+fn note_what_they_do(blow: Option<([f32; 3], [f32; 3])>, drives: Option<(u64, [f32; 3], [f32; 3])>, now_ms: u64) {
+    let mut deeds = deeds();
+    if let Some((from, way)) = blow {
+        deeds.blow = Some((now_ms, from, way));
+    }
+    if let Some((vehicle, at, goes)) = drives {
+        let speed = dist3m(goes, [0.0; 3]);
+        // (The speed before a crash counts, not what is left of it.)
+        if speed >= HARMS_M_S || deeds.wheel.is_none_or(|w| now_ms.saturating_sub(w.0) >= WHEEL_COUNTS_MS) {
+            deeds.wheel = Some((now_ms, at, half_length(vehicle), speed));
+        }
+    }
+}
+
+fn half_length(vehicle: u64) -> f32 {
+    let (low, high) = read_entity_model_bounds(vehicle);
+    ((high[1] - low[1]) / 2.0).clamp(1.0, 12.0)
+}
+
+/// Only this near the player is one of the host's kept from harm: the title makes a part for each, and how many it can
+/// have is not known. Further away what happens to one is undone all the same.
+const KEPT_WITHIN_M: f32 = 60.0;
+/// Those a part was made for, with the title's number of each.
+static KEPT_FROM_HARM: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+fn how_many_are_kept(base: u64, rvas: &RvaTable) -> usize {
+    let mut kept = KEPT_FROM_HARM.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|k| still_stands(base, rvas, k.0, k.1));
+    kept.len()
+}
+
+/// Neither flames nor explosions harm one of the host's here, but for the flames the host has it in.
+fn keep_street_thing(base: u64, rvas: &RvaTable, entity: u64, burns: bool, player: [f32; 3]) {
+    if !harm_has_a_doer() || rvas.fn_set_damage_proof_comp_flag == 0 || rvas.fn_get_or_create_damage_proof_comp == 0 {
+        return;
+    }
+    if !trainer::read_entity_basis_and_pos(entity, rvas).is_some_and(|(_, _, _, at)| near(at, player, KEPT_WITHIN_M)) {
+        return;
+    }
+    let wants = if burns { STREET_PROOFS & !STREET_FLAMES } else { STREET_PROOFS };
+    let has = |comp: u64| trainer::safe_read::<u32>((comp + 0x10) as usize).unwrap_or(0) & STREET_PROOFS;
+    let known = proofs_of(base, rvas, entity_number(rvas, entity));
+    if known.is_some_and(|comp| has(comp) == wants) {
+        return;
+    }
+    // SAFETY: the title's own two calls, as `call_damage_proof` makes them.
+    let (make, set): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
+        (
+            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
+            std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
+        )
+    };
+    let comp = known.unwrap_or_else(|| {
+        let mut kept = KEPT_FROM_HARM.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|k| k.0 != entity && entity_number(rvas, k.0) == k.1);
+        kept.push((entity, entity_number(rvas, entity)));
+        make(entity)
+    });
+    if comp <= 0x10000 {
+        return;
+    }
+    for bit in (0..32).filter(|bit| STREET_PROOFS & (1 << bit) != 0) {
+        set(comp, bit, u8::from(wants & (1 << bit) != 0));
+    }
+}
+
+/// The engine of one of the host's cars here: what this player did to it is announced, and the rest undone.
+fn street_car_harm(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, player: [f32; 3], tick: u64, now_ms: u64) {
+    // (What is left of a wreck burns out by itself.)
+    if slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0 {
+        return;
+    }
+    let burns = slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE != 0;
+    keep_street_thing(base, rvas, slot.ent_ptr, burns, player);
+    let Some(is) = read_veh_engine_hp_direct(base, rvas, slot.ent_ptr) else { return };
+    if slot.spawned_at_tick == 0 || tick.saturating_sub(slot.spawned_at_tick) < 12 || is > slot.last_veh_hp {
+        slot.last_veh_hp = is;
+        return;
+    }
+    let lost = slot.last_veh_hp - is;
+    let theirs = harm_has_a_doer().then(|| {
+        let at = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas).map_or(slot.target_pos, |(_, _, _, at)| at);
+        deeds().did(at, half_length(slot.ent_ptr) + 0.5, now_ms)
+    });
+    match theirs {
+        None if (CAR_HARM_TOLD..=4_000.0).contains(&lost) => {
+            let mut flags = 0u8;
+            if is_entity_on_fire_safe(base, rvas, slot.ent_ptr) {
+                flags |= crate::coop::VEH_DMG_FLAG_ON_FIRE;
+            }
+            if is <= 0.0 {
+                flags |= crate::coop::VEH_DMG_FLAG_WRECKED;
+            }
+            crate::coop::send_world_veh_damage(slot.net_id, lost, flags);
+            slot.last_veh_hp = is;
+        }
+        Some(Some(Deed::Round | Deed::Blow)) if (CAR_HARM_TOLD..=4_000.0).contains(&lost) => {
+            // (Whether it burns or is a wreck by that is found at the host's.)
+            crate::coop::send_world_veh_damage(slot.net_id, lost, 0);
+            slot.last_veh_hp = is;
+        }
+        Some(None | Some(Deed::Wheel)) if lost >= 1.0 => {
+            set_engine_health(base, rvas, slot.ent_ptr, slot.last_veh_hp);
+            note_undone();
+        }
+        _ => {}
+    }
+    if harm_has_a_doer() && !burns && is_entity_on_fire_safe(base, rvas, slot.ent_ptr) {
+        let _ = stop_entity_fire_safe(base, rvas, slot.ent_ptr);
+        note_undone();
+    }
+}
+
+/// One that stood here for less than this, in updates, when the host says it is a wreck may have been one for long.
+const STOOD_HERE: u64 = 30;
+
+/// The host says for the first time that one of its cars is a wreck: the one here blows up too, once, for the host's own
+/// explosion does it nothing. Neither `ped` nor `vehicle`, this player's, are hurt by it: they were by that one.
+fn the_hosts_car_blew_up(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, tick: u64, (ped, vehicle): (u64, u64)) {
+    if !harm_has_a_doer() || tick.saturating_sub(slot.spawned_at_tick) < STOOD_HERE {
+        return;
+    }
+    shield_from_blast(base, rvas, ped, vehicle);
+    blow_up(base, rvas, slot.ent_ptr);
+}
+
+fn set_engine_health(base: u64, rvas: &RvaTable, veh: u64, to: f32) {
+    if rvas.fn_get_veh_damage_comp == 0 {
+        return;
+    }
+    // SAFETY: the title's own look-up, by the number of a vehicle, as `read_veh_engine_hp_direct` makes it.
+    let part_of: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_damage_comp) as usize) };
+    let part = part_of(entity_number(rvas, veh));
+    if part > 0x10000 {
+        let _ = trainer::safe_write::<f32>((part + 0xa4) as usize, to);
+    }
+}
+
+/// One of the host's people here, before their health is announced: what this player did not do to them is undone. True:
+/// they are dead of it, which the host's is not, and are to be made again.
+fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> bool {
+    if !harm_has_a_doer() {
+        return false;
+    }
+    keep_street_thing(base, rvas, slot.ent_ptr, false, player);
+    let dead = is_ped_dead_safe(base, rvas, slot.ent_ptr);
+    let is = read_ped_health(base, rvas, slot.ent_ptr).map(|(is, _)| is);
+    if !dead && is.is_none_or(|is| slot.last_hp - is < 1.0) {
+        return false;
+    }
+    let at = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas).map_or(slot.target_pos, |(_, _, _, at)| at);
+    if deeds().did(at, 1.2, now_ms).is_some() {
+        return false;
+    }
+    note_undone();
+    if !dead {
+        set_character_health(base, rvas, slot.ent_ptr, slot.last_hp);
+    }
+    dead
+}
+
+fn set_character_health(base: u64, rvas: &RvaTable, ped: u64, to: f32) {
+    if rvas.fn_get_ped_health_comp == 0 || rvas.fn_health_comp_set_health == 0 {
+        return;
+    }
+    // SAFETY: the title's own calls, as `apply_network_damage_to_ped` makes them.
+    let (of, set): (extern "system" fn(u64, u8) -> u64, extern "system" fn(u64, f32, u32)) = unsafe {
+        (
+            std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize),
+            std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize),
+        )
+    };
+    let health = of(ped, 0);
+    if health > 0x10000 {
+        set(health, to, 0);
+    }
+}
+
+/// Whether the harm to who drives one of the host's cars here, now at `ped`, is this player's doing.
+fn driver_harm_is_theirs(rvas: &RvaTable, ped: u64, now_ms: u64) -> bool {
+    !harm_has_a_doer()
+        || trainer::read_entity_basis_and_pos(ped, rvas)
+            .is_some_and(|(_, _, _, at)| deeds().did(at, 1.5, now_ms) == Some(Deed::Round))
+}
+
+/// How often something that happened to one of the host's here alone was undone: said at the first, the second, the fourth.
+fn note_undone() {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::info!(target: "leonida_coop::meter", "online: harm to the host's streets that nobody did, undone here: {times} so far");
+    }
+}
+
+/// The harm of a round another player fired, from `from` to `to`, in this game: they say what it hit of the streets, so it
+/// does no more than break what it hits. What it may hit besides is found here: this player, at `me`, where the players
+/// may, and always their vehicle, `mine`: where it is and how far it reaches.
+fn harm_of_their_round(
+    harm: f32,
+    (from, to): ([f32; 3], [f32; 3]),
+    me: [f32; 3],
+    may_hit_me: bool,
+    mine: Option<([f32; 3], f32)>,
+) -> f32 {
+    if !harm_has_a_doer() || !crate::coop::proximity_traffic_sync_enabled() {
+        return harm;
+    }
+    let mut line = Deeds::NONE;
+    line.round(1, from, to);
+    let hits_mine = mine.is_some_and(|(at, reach)| line.did(at, reach, 1).is_some());
+    if hits_mine || may_hit_me && line.did(me, 1.5, 1).is_some() { harm } else { 1.0 }
+}
+
+/// Where this player's vehicle is, the one they are in or were in last, and how far it reaches.
+fn own_vehicle_reach(base: u64, rvas: &RvaTable, local_veh: u64) -> Option<([f32; 3], f32)> {
+    let last = || COOP_LAST_LOCAL_VEH.lock().unwrap_or_else(|e| e.into_inner()).0;
+    // (The one whose harm is told from here, if it is not the one they are in.)
+    let told = crate::coop::leonida_tells_harm_of();
+    let veh = [local_veh, told].into_iter().find(|v| *v > 0x10000).unwrap_or_else(last);
+    if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+        return None;
+    }
+    let (_, _, _, at) = trainer::read_entity_basis_and_pos(veh, rvas)?;
+    Some((at, half_length(veh) + 0.5))
+}
+
+#[cfg(test)]
+mod leonida_deeds_tests {
+    use super::fake_title::{self, BASE, Did, Kind, health, set_health_to, title};
+    use super::*;
+
+    const HERE: [f32; 3] = [100.0, 100.0, 20.0];
+
+    fn at(ahead: f32) -> [f32; 3] {
+        [HERE[0] + ahead, HERE[1], HERE[2]]
+    }
+
+    static WENT_UP: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    extern "system" fn goes_up(vehicle: u64, _: u32, _: u64, _: *const [u64; 3]) {
+        WENT_UP.lock().unwrap().push(vehicle);
+    }
+
+    fn slot(entity: u64, is_veh: bool) -> CoopWorldSyncSlot {
+        let mut slot = leonida_streets_tests::slot(7, at(20.0));
+        (slot.ent_ptr, slot.is_veh, slot.spawned_at_tick, slot.last_hp, slot.last_veh_hp) = (entity, is_veh, 1, 200.0, 1_000.0);
+        slot
+    }
+
+    #[test]
+    fn a_round_harms_what_is_on_its_way_and_a_blow_who_is_in_front() {
+        let mut deeds = Deeds::NONE;
+        deeds.round(1_000, HERE, at(20.0));
+        let person = |place: [f32; 3], now| deeds.did(place, 1.2, now);
+        assert_eq!(person(at(20.0), 1_100), Some(Deed::Round));
+        assert_eq!(person(at(10.0), 1_100), Some(Deed::Round), "in between");
+        assert_eq!(person([HERE[0] + 20.0, HERE[1] + 8.0, HERE[2]], 1_100), None, "beside it");
+        assert_eq!(person(at(40.0), 1_100), None, "behind what it was fired at");
+        assert_eq!(person(at(20.0), 1_700), None, "long ago");
+        deeds = Deeds::NONE;
+        deeds.blow = Some((1_000, HERE, [1.0, 0.0, 0.0]));
+        assert_eq!([at(2.0), at(-3.0), at(9.0)].map(|p| deeds.did(p, 1.2, 1_200)), [Some(Deed::Blow), None, None]);
+        deeds = Deeds::NONE;
+        deeds.wheel = Some((1_000, HERE, 2.4, 14.0));
+        assert_eq!([at(4.0), at(20.0)].map(|p| deeds.did(p, 1.2, 1_200)), [Some(Deed::Wheel), None]);
+    }
+
+    /// The guest's tram went through a car of the host's, or it was made where another stood: at the host's it has nothing.
+    #[test]
+    fn harm_that_nobody_did_is_undone_and_not_announced() {
+        let mut t = title();
+        t.table.leonida_set_rva("vehicle_blow_up", goes_up as *const () as u64 - BASE);
+        WENT_UP.lock().unwrap().clear();
+        *deeds() = Deeds::NONE;
+        t.player(HERE);
+        let car = t.make(Kind::Vehicle, at(20.0));
+        let mut its = slot(car, true);
+        set_health_to(car, 400.0);
+        street_car_harm(BASE, &t.table, &mut its, HERE, 100, 5_000);
+        assert_eq!((health(car), its.last_veh_hp), (1_000.0, 1_000.0));
+        // The guest runs into it: the host's own car is run into there.
+        note_what_they_do(None, Some((car, at(17.0), [15.0, 0.0, 0.0])), 6_000);
+        set_health_to(car, 700.0);
+        street_car_harm(BASE, &t.table, &mut its, HERE, 106, 6_100);
+        assert_eq!(health(car), 1_000.0);
+        // They fire at it: it is announced (its harm stays).
+        note_round(HERE, at(20.0), 7_000);
+        set_health_to(car, 700.0);
+        street_car_harm(BASE, &t.table, &mut its, HERE, 112, 7_100);
+        assert_eq!((health(car), its.last_veh_hp), (700.0, 700.0));
+        assert_eq!(fake_title::proofs(car) & STREET_PROOFS, STREET_PROOFS, "neither flames nor explosions harm it");
+        // The host has it in flames.
+        its.veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE;
+        street_car_harm(BASE, &t.table, &mut its, HERE, 118, 7_200);
+        assert_eq!(fake_title::proofs(car) & STREET_PROOFS, STREET_PROOFS & !STREET_FLAMES);
+        assert_eq!(t.did(), []);
+        assert_eq!(how_many_are_kept(BASE, &t.table), 1);
+        // The host's blew up: so does this one, and its harm is nobody's to undo.
+        its.veh_flags = crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        the_hosts_car_blew_up(BASE, &t.table, &its, 200, (0, 0));
+        assert_eq!(*WENT_UP.lock().unwrap(), [car]);
+        set_health_to(car, 0.0);
+        street_car_harm(BASE, &t.table, &mut its, HERE, 206, 7_300);
+        assert_eq!(health(car), 0.0);
+        // One that was a wreck already when it was made here is not blown up a second time.
+        (its.ent_ptr, its.spawned_at_tick) = (t.make(Kind::Vehicle, at(15.0)), 200);
+        the_hosts_car_blew_up(BASE, &t.table, &its, 206, (0, 0));
+        assert_eq!(*WENT_UP.lock().unwrap(), [car]);
+        // One far down the street has no part made for it.
+        let far = t.make(Kind::Vehicle, at(90.0));
+        street_car_harm(BASE, &t.table, &mut slot(far, true), HERE, 124, 7_300);
+        assert_eq!((fake_title::proofs(far), how_many_are_kept(BASE, &t.table)), (0, 1));
+    }
+
+    #[test]
+    fn somebody_harmed_by_nobody_is_as_before_and_one_dead_of_it_is_made_again() {
+        let t = title();
+        *deeds() = Deeds::NONE;
+        t.player(HERE);
+        let one = t.make(Kind::Ped, at(20.0));
+        let its = slot(one, false);
+        set_health_to(one, 90.0);
+        assert!(!street_person_harm(BASE, &t.table, &its, HERE, 5_000));
+        assert_eq!(health(one), 200.0);
+        set_health_to(one, 0.0);
+        assert!(street_person_harm(BASE, &t.table, &its, HERE, 5_000));
+        // The player ran them over.
+        note_what_they_do(None, Some((one, at(18.0), [15.0, 0.0, 0.0])), 6_000);
+        assert!(!street_person_harm(BASE, &t.table, &its, HERE, 6_100), "announced, and dead");
+        assert_eq!(health(one), 0.0);
+        assert!(t.did().iter().all(|d| !matches!(d, Did::Deleted(_))));
+    }
+
+    #[test]
+    fn another_players_round_breaks_things_and_harms_whom_it_may() {
+        let line = (HERE, at(30.0));
+        assert_eq!(harm_of_their_round(40.0, line, at(12.0), true, None), 40.0, "it may hit this player");
+        assert_eq!(harm_of_their_round(40.0, line, at(12.0), false, None), 1.0);
+        assert_eq!(harm_of_their_round(40.0, line, [0.0, 0.0, 0.0], true, None), 1.0, "it goes elsewhere");
+        // The engine of their car, 3 m ahead of them, or the car they left: whether the players may shoot each other or not.
+        let beside = |m: f32| Some(([HERE[0] + 15.0, HERE[1] + m, HERE[2]], 3.0));
+        assert_eq!(harm_of_their_round(40.0, line, [0.0, 0.0, 0.0], false, beside(2.5)), 40.0);
+        assert_eq!(harm_of_their_round(40.0, line, [0.0, 0.0, 0.0], false, beside(9.0)), 1.0);
+    }
+}

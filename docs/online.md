@@ -204,9 +204,21 @@ The host's cars and passers-by have the host's time as well (`crates/leonida-mp/
 the same way. One the title takes away as soon as it is made (no ground loaded there, no room) is asked for again after half
 a second, a second, two, up to half a minute, and not sixteen times a second (`crates/leonida-coop/leonida_again.rs`).
 **Trains and trams are each game's own**: they go by a timetable, and another game can only make single wagons of them. A
-host does not send its own, and a guest's go on while the streets are the host's. Before the title is asked to take any
-vehicle away, it is looked at whether it is all there and not on its way out already
+host does not send its own, and a guest's go on while the streets are the host's, but are not seen and run into nothing
+meanwhile, except the one the guest is in or stands on (`crates/leonida-coop/leonida_rails.rs`). Before the title is asked
+to take any vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
+
+**Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
+as the host's are sent (120 m), and the title is told that nothing parks there, as its missions tell it; both are undone
+when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the
+way first (`crates/leonida-coop/leonida_parked.rs`).
+
+**The host decides what becomes of its streets.** A guest announces what they did to a car or a passer-by of the host's - a
+round, a blow, somebody run over - and nothing else; what happens to one in the guest's game alone is undone there. A
+crash with one of the host's cars and an explosion happen in the host's game too, and count there. One the host says is a
+wreck blows up at the guest's as well
+(`crates/leonida-coop/leonida_deeds.rs`).
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
 once, however close they come. Where the players may shoot each other, each is hurt by them on their own PC, by what
@@ -285,9 +297,12 @@ for a round trip first. The game uses Menyoo's public relays.
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.
-  Every half a minute another line, « online, what is alive around », counts what the title has around this player at that
-  moment, by sort and by how far it is, and the room its tables have (`crates/leonida-coop/leonida_census.rs`): what a
-  host's game could show a guest, and what a guest's could take.
+  With `LEONIDA_ONLINE_CENSUS=1` another line, « online, what is alive around », counts every half a minute what the title
+  has around this player, by sort and by how far it is, and the room its tables have
+  (`crates/leonida-coop/leonida_census.rs`): what a host's game could show a guest, and what a guest's could take.
+- **What a session asks of the title.** A script's handle of an entity is one of a few hundred the title has; one it
+  cannot give stops the game. The speeds of the cars and people of the streets are read without one, and no more are asked
+  for once three quarters are taken; the log says so, once (`crates/leonida-coop/leonida_handles.rs`).
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save
