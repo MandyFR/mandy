@@ -52,7 +52,7 @@ const ENTITY_BURNS: (u64, u8) = (0xB1, 4);
 /// Said with an explosion's kind: it was a vehicle of who tells of it that blew up.
 pub(crate) const OF_A_VEHICLE: i32 = 0x80;
 /// The one here is this near to where theirs blew up.
-const BLOWS_UP_WITH_M: f32 = 4.0;
+const BLOWS_UP_WITH_M: f32 = 2.0;
 
 /// Whether the title has all of `veh` still: one it is taking away keeps its number and its place in the tables for some
 /// updates while its parts go, and is not to be touched meanwhile (`leonida_removal.rs`).
@@ -111,15 +111,21 @@ fn forget_vehicles(ptrs: &[u64]) {
 }
 
 /// Player `peer` says that a vehicle of theirs blew up at `at`, one they were not in: whether there is one here for it, which
-/// then blows up as well.
-fn blows_up_with(base: u64, rvas: &RvaTable, peer: u32, at: [f32; 3], now_ms: u64) -> bool {
+/// then blows up as well. `told`: what stands here for the one they drive and the one they left last: of these they say
+/// themselves that they are wrecks, and a car that blows up in the next lane is neither.
+fn blows_up_with(base: u64, rvas: &RvaTable, peer: u32, told: [u64; 2], at: [f32; 3], now_ms: u64) -> bool {
     let off = |t: &Theirs| {
         let there = trainer::read_entity_basis_and_pos(t.veh, rvas).map(|(_, _, _, p)| p);
         there.filter(|p| near(*p, at, BLOWS_UP_WITH_M)).map(|p| (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f32>())
     };
     let veh = {
         let mut all = theirs();
-        let its = all.iter_mut().filter(|t| t.owner == peer && t.blown_up_ms.is_none() && is_all_there(base, rvas, t.veh, t.number));
+        let its = all.iter_mut().filter(|t| {
+            t.owner == peer
+                && t.blown_up_ms.is_none()
+                && !told.contains(&t.veh)
+                && is_all_there(base, rvas, t.veh, t.number)
+        });
         let Some((_, t)) = its.filter_map(|t| Some((off(t)?, t))).min_by(|a, b| a.0.total_cmp(&b.0)) else { return false };
         t.blown_up_ms = Some(now_ms);
         t.veh
@@ -1083,11 +1089,14 @@ mod leonida_owner_tests {
         s.by_them = false;
         s.update(16);
         let at = place(s.car);
-        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, [at[0] + 6.0, at[1], at[2]], s.now_ms), "elsewhere");
-        assert!(!blows_up_with(BASE, &s.t.table, FRIEND + 1, at, s.now_ms), "somebody else's");
-        assert!(blows_up_with(BASE, &s.t.table, FRIEND, [at[0] + 0.5, at[1], at[2] + 0.5], s.now_ms));
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, [0; 2], [at[0] + 3.0, at[1], at[2]], s.now_ms), "elsewhere");
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND + 1, [0; 2], at, s.now_ms), "somebody else's");
+        for told in [[s.car, 0], [0, s.car]] {
+            assert!(!blows_up_with(BASE, &s.t.table, FRIEND, told, at, s.now_ms), "one they speak of: a car beside it did");
+        }
+        assert!(blows_up_with(BASE, &s.t.table, FRIEND, [0; 2], [at[0] + 0.5, at[1], at[2] + 0.5], s.now_ms));
         assert_eq!(harm(s.car).blown_up, 1);
-        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, at, s.now_ms), "once");
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, [0; 2], at, s.now_ms), "once");
         (0..100).for_each(|_| s.update(16));
         assert_eq!((harm(s.car).blown_up, harm(s.car).mended), (1, 0), "and it stays a wreck");
     }

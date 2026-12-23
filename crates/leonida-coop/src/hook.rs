@@ -43800,7 +43800,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     shield_from_blast(base, rvas, ped, local_veh); // Leonida: for as long as it lasts.
                 }
                 // Leonida: a vehicle of theirs that nobody was in: the one here blows up, and nothing beside it.
-                if cmd.explosion_tag & OF_A_VEHICLE != 0 && blows_up_with(base, rvas, cmd.peer_id, cmd.pos, now_mono_ms) {
+                let told = owner_info.map_or([0; 2], |p| [p.spawned_veh_ptr, p.parked_veh_ptr]);
+                if cmd.explosion_tag & OF_A_VEHICLE != 0
+                    && blows_up_with(base, rvas, cmd.peer_id, told, cmd.pos, now_mono_ms)
+                {
                     continue;
                 }
                 let _ = spawn_coop_explosion_ex(
