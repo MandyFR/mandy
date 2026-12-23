@@ -213,8 +213,8 @@ once, however close they come. Where the players may shoot each other, each is h
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
 A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours. A rocket or a
-grenade is seen leaving the hands of the character that stands for a friend: what that one does hurts nobody, and it is
-taken out of the air when theirs bursts.
+grenade is seen leaving the hands of the character that stands for a friend, and is taken out of the air 0.4 s later, before
+it can hit something their player may have missed: only the explosion they tell of bursts.
 
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
 they go out, and the others' games light one at each place and put it out with theirs. Who joins later, or comes nearer than

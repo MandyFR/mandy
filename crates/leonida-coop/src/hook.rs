@@ -47182,6 +47182,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
         .collect();
     note_who_stands_for_the_others(others.iter().map(|o| o.character));
+    step_the_air(base, rvas, pos, now_mono_ms);
     let drives = if seat_idx <= 0 { local_veh } else { 0 };
     let now = FlamesNow { me: [ped, drives], at: pos, others: &others, may_burn_me: !blocked(false), now_ms: now_mono_ms };
     step_flames(base, rvas, &now);
