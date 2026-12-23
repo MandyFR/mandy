@@ -1390,12 +1390,28 @@ impl Queue {
 /// the lock). With the switch on, a `may` that refuses then leaves the arena
 /// made installed all the same ([`Queue::install`]): the cuts that waited
 /// for it cut from it. A cut that takes the turn cuts once more first: the
-/// arena may have been installed between its cut and its turn.
+/// arena may have been installed between its cut and its turn. And a cut
+/// whose arena the host refused cuts once more, with nothing made: another cut
+/// may have installed one while it asked, and a texture's bytes are not
+/// dropped while there is room for them.
 fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    upload_then_by(&QUEUE, len, wait, may, then, make_upload)
+}
+
+/// [`upload_then`] on `queue`, with `make` for [`make_upload`] (called once at
+/// most).
+fn upload_then_by<R>(
+    queue: &Mutex<Option<Queue>>,
+    len: u64,
+    wait: bool,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    make: impl FnOnce(Want) -> Option<Made>,
+) -> Option<R> {
     let mut waits = 0;
     let (mut want, turn) = loop {
         let want = {
-            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
             let q = g.get_or_insert_with(Queue::default);
             if !may(q) {
                 return None;
@@ -1418,7 +1434,7 @@ fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl
     if turn.is_some() {
         // An arena installed after the cut above and before the turn was
         // taken may hold this cut: then the turn goes, nothing made.
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
@@ -1433,22 +1449,25 @@ fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl
             Err(again) => want = again,
         }
     }
-    let made = make_upload(want)?;
-    if matches!(made, Made::Arena(_)) && arena_one() {
+    let made = make(want);
+    if made.is_none() && len > OWN_UPLOAD {
+        return None;
+    }
+    if matches!(made, Some(Made::Arena(_))) && arena_one() {
         ARENA_ONE[ONE_MADE].fetch_add(1, Relaxed);
         arena_line();
     }
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         // Switch off: let go, as before.
-        let spare = if arena_one() { q.install(len, made) } else { Some(made) };
+        let spare = made.and_then(|made| if arena_one() { q.install(len, made) } else { Some(made) });
         drop(g);
         drop(turn);
         drop(spare);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = q.cut(len, made).ok()?;
     let r = then(q, cut);
     drop(g);
     // The arena is in the queue: the cuts waiting for it go on.
@@ -5772,6 +5791,65 @@ mod arena_turn_tests {
         // With no arena being made, a cut that may not wait takes the turn.
         drop(held);
         assert!(matches!(arena_step(false, &mut waits), Step::Make(Some(_))));
+    }
+
+    /// An arena with `used` bytes cut, its buffer an object that only takes its
+    /// reference counting and its memory never written: for its offsets.
+    fn arena(used: u64) -> super::Arena {
+        use std::ffi::c_void;
+        use windows::core::Interface;
+        type Method = unsafe extern "system" fn(*mut c_void) -> u32;
+        unsafe extern "system" fn one(_: *mut c_void) -> u32 {
+            1
+        }
+        #[allow(dead_code)] // read by the host's calls
+        struct Stub(*const [Method; 3]);
+        // SAFETY: never written.
+        unsafe impl Sync for Stub {}
+        static METHODS: [Method; 3] = [one; 3];
+        static STUB: Stub = Stub(&raw const METHODS);
+        // SAFETY: a table with the reference counting methods of `IUnknown`
+        // second and third, the only ones a clone and a drop call; static.
+        let buffer = unsafe { super::ID3D12Resource::from_raw((&raw const STUB).cast_mut().cast()) };
+        static MEMORY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let at = MEMORY.get_or_init(|| Vec::<u8>::with_capacity(super::ARENA as usize).leak().as_mut_ptr() as usize);
+        super::Arena { buffer, data: *at as *mut u8, used }
+    }
+
+    #[test]
+    fn a_cut_whose_arena_is_refused_takes_one_made_meanwhile() {
+        use super::{ARENA, Made, PLACEMENT, Queue, Want, upload_then_by};
+        let _serial = serial();
+        let len = PLACEMENT + 1;
+        // Another cut installs an arena while this one asks: with room for it,
+        // full, and none at all; and `may` says no by then.
+        let full = ARENA - PLACEMENT;
+        for (other, allowed, want) in
+            [(Some(0), true, Some(0)), (Some(full), true, None), (None, true, None), (Some(0), false, None)]
+        {
+            let queue = Mutex::new(None::<Queue>);
+            let mut asked = 0;
+            let cut = upload_then_by(
+                &queue,
+                len,
+                false,
+                |q| allowed || q.arena.is_none(),
+                |_, (_, at, _)| at,
+                |what| {
+                    assert!(matches!(what, Want::Arena));
+                    asked += 1;
+                    queue.lock().unwrap().as_mut().unwrap().arena = other.map(arena);
+                    None::<Made>
+                },
+            );
+            assert_eq!((cut, asked), (want, 1), "{other:?} {allowed}");
+            let used = queue.lock().unwrap().as_ref().unwrap().arena.as_ref().map(|a| a.used);
+            assert_eq!(used, if want.is_some() { Some(2 * PLACEMENT) } else { other });
+            assert!(ArenaTurn::take().is_some(), "the turn is not held");
+        }
+        // A buffer of its own that is refused is refused.
+        let queue = Mutex::new(None::<Queue>);
+        assert!(upload_then_by(&queue, super::OWN_UPLOAD + 1, false, |_| true, |_, _| (), |_| None).is_none());
     }
 
     #[test]

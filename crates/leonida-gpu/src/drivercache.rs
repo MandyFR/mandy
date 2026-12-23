@@ -1,5 +1,6 @@
-//! The NVIDIA driver's own shader cache (DXCache) out of the working set
-//! (`LEONIDA_DRIVER_CACHE_TRIM`, off by default).
+//! The NVIDIA driver's own shader cache (DXCache): out of the working set
+//! while the PC is short of RAM (`LEONIDA_DRIVER_CACHE_TRIM`), and read before
+//! the world rather than in it (`LEONIDA_DRIVER_CACHE_WARM`, below).
 //!
 //! The driver maps its cache files (`...\NVIDIA\DXCache\*.nvph`) into the
 //! process and reads the pipelines it makes from them. The pages it read stay
@@ -10,25 +11,44 @@
 //! give, and a page read again comes back from there (or from the file). The
 //! files on disk are not touched, nor what the driver keeps of its own.
 //!
-//! With the switch on, a thread of the lowest priority looks for the views of
+//! A thread of the lowest priority looks for the views of
 //! the cache ([`find`]: every allocation of the process, one query each where
-//! the system answers for a whole allocation) and takes each new one out of
+//! the system answers for a whole allocation) and takes them out of
 //! the working set, 16 MB at a time, each piece checked to still be that view
-//! and to have no page locked in the working set first ([`take_out`]):
+//! and to have no page locked in the working set first ([`take_out`]). By
+//! default it does so only while the PC is short of RAM ([`on_low_ram`], the
+//! first thing `crate::ram` asks for), at most every [`PRESSURE_EVERY_MS`], with
+//! every view, as the driver has read some of their pages again since; it
+//! sleeps otherwise. `LEONIDA_DRIVER_CACHE_TRIM=1` adds, for each view once:
 //!
-//! - at [`LOOKS`] looks a minute apart from the first second of the frame
+//! - [`LOOKS`] looks a minute apart from the first second of the frame
 //!   meter (the views the driver maps as the world loads);
-//! - after a burst of pipelines made without a blob of ours (the driver
+//! - one after a burst of pipelines made without a blob of ours (the driver
 //!   compiles them and may map more of its cache), [`SETTLE`] after its first
 //!   one, and no sooner than [`COOLDOWN`] after the last look.
 //!
-//! A view taken out once is not taken out again (its pages read since stay:
-//! a second pass over gigabytes of views would hold the working set's lock
-//! while the title's threads fault pages in). `LEONIDA_DRIVER_CACHE_TRIM=report`
-//! looks and says, and takes nothing out. One INFO line a look that found a
-//! new view, with the working set before and after it. Not on Wine.
+//! (A second pass over gigabytes of views would hold the working set's lock
+//! while the title's threads fault pages in: worth it only for want of RAM.)
+//! `LEONIDA_DRIVER_CACHE_TRIM=report`
+//! looks and says, and takes nothing out; `0`: none of this. One INFO line a look
+//! that found a new view or was asked for, with the working set before and after
+//! it. Not on Wine.
 //!
-//! Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+//! **Read before the world.** At the first shader it does not know, the driver
+//! can map one of its files and read it whole, 60 s and more for one of 16 GB,
+//! holding every other making of a pipeline meanwhile: the picture stands at the
+//! first new shader met in play. (On an RTX 4070 Laptop, driver 621.40, with the
+//! tests under the game's name: 1.6 s for the first one and 2.8 GB read of a file
+//! of 4, already in the system's cache; 45 ms for the next, 5 to 10 once the view
+//! had left the working set, which gave the 2.8 GB back.) So a tiny shader that is new at every start is
+//! made on a thread of its own as the title makes its first pipelines
+//! ([`warm`]), and that read, if there is one, falls in the loading. Nothing
+//! waits for it. Only where the driver's folder has a file of [`LARGE`] or more
+//! that is not mapped yet, and only with free RAM for what it may read
+//! ([`ram_for`]): read with less, it would push the title's own pages out. The
+//! views it maps are then taken out of the working set.
+//!
+//! Adapted from GPL-3.0-or-later ports (docs/credits.md).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
@@ -42,6 +62,10 @@ const VIEW_LEAST: usize = 4 << 20;
 const PIECE: usize = 16 << 20;
 /// A page of the system's (the working set's unit).
 const PAGE: usize = 4096;
+/// Of a piece's pages, one in this many is asked whether it is locked: a view
+/// is locked whole or not at all, and the question for every page of gigabytes
+/// takes the working set's lock for seconds.
+const ASKED_OF: usize = 256;
 const PIECE_PAUSE: Duration = Duration::from_millis(2);
 /// The scheduled looks and the time between them.
 const LOOKS: u32 = 5;
@@ -50,12 +74,21 @@ const LOOK_EVERY: Duration = Duration::from_secs(60);
 /// goes on meanwhile), and the least time between two looks.
 const SETTLE: Duration = Duration::from_secs(2);
 const COOLDOWN: Duration = Duration::from_secs(5);
+/// The least time between two passes asked for want of RAM, and where the last
+/// look found no view at all.
+const PRESSURE_EVERY_MS: u64 = 60_000;
+const NOTHING_EVERY_MS: u64 = 300_000;
+/// Free RAM under which a pass is asked for. (With commit alone short there is
+/// none: a file's pages take no commit.)
+const LOW_RAM: u64 = 2 << 30;
 
 /// What the switch asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
-    /// Take the views out of the working set.
+    /// Take the views out of the working set while the PC is short of RAM.
+    Pressure,
+    /// That, and each new view once at the scheduled looks and after bursts.
     Trim,
     /// Look and say only.
     Report,
@@ -65,12 +98,13 @@ fn parse_mode(word: Option<&str>) -> Mode {
     match word.map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "on" | "true" | "yes") => Mode::Trim,
         Some("report") => Mode::Report,
-        _ => Mode::Off,
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        _ => Mode::Pressure,
     }
 }
 
-/// `LEONIDA_DRIVER_CACHE_TRIM`: `1` (take out), `report`, or off (unset,
-/// `0`); read once.
+/// `LEONIDA_DRIVER_CACHE_TRIM`: under pressure alone (unset), `1` (each view
+/// once too), `report`, or `0` (off); read once.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -88,6 +122,13 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 /// Since the start: views taken out, their MB, pieces skipped (the range
 /// was no longer the view: must stay 0).
 static TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// A pass is asked for want of RAM, and when the last one was (ms of
+/// `crate::host::now_ms`; 0: none yet).
+static ASKED: AtomicBool = AtomicBool::new(false);
+static ASKED_AT: AtomicU64 = AtomicU64::new(0);
+/// The MB of views the last look found; [`NEVER`]: none was made.
+static MAPPED_MB: AtomicU64 = AtomicU64::new(NEVER);
+const NEVER: u64 = u64::MAX;
 
 /// Starts the worker where the switch asks for it (once; from
 /// `crate::hostmem::second`).
@@ -101,12 +142,15 @@ pub(crate) fn start() {
         match std::thread::Builder::new().name("leonida-driver-cache".into()).spawn(move || run(mode)) {
             Ok(handle) => {
                 let _ = WORKER.set(handle.thread().clone());
-                tracing::info!(
-                    ?mode,
-                    "driver shader cache: its views are taken out of the working set once each, at {LOOKS} looks a \
-                     minute apart and after bursts of pipelines made without a blob; the files stay as they are \
-                     (LEONIDA_DRIVER_CACHE_TRIM)"
-                );
+                match mode {
+                    Mode::Pressure => tracing::debug!("driver shader cache: its views leave the working set only while the RAM is short"),
+                    _ => tracing::info!(
+                        ?mode,
+                        "driver shader cache: its views are taken out of the working set once each, at {LOOKS} looks a \
+                         minute apart and after bursts of pipelines made without a blob; the files stay as they are \
+                         (LEONIDA_DRIVER_CACHE_TRIM)"
+                    ),
+                }
             }
             Err(error) => tracing::warn!(%error, "driver shader cache: its worker could not start"),
         }
@@ -118,10 +162,39 @@ pub(crate) fn start() {
 /// worker once a burst.
 pub(crate) fn uncached_pipeline_made() {
     if let Some(worker) = WORKER.get()
+        && mode() != Mode::Pressure
         && !PENDING.swap(true, Relaxed)
     {
         worker.unpark();
     }
+}
+
+/// The PC is short of memory (`crate::ram`, once a second), with `physical`
+/// bytes of RAM free: asks for a pass over the views where one is due and can
+/// help. Whether it did, and the pass may bring RAM back: what costs more to
+/// have again then waits a moment for it.
+pub(crate) fn on_low_ram(physical: Option<u64>) -> bool {
+    let Some(worker) = WORKER.get() else { return false };
+    let (now, mapped) = (crate::host::now_ms(), MAPPED_MB.load(Relaxed));
+    if mode() == Mode::Report || !pass_due(physical, now, ASKED_AT.load(Relaxed), mapped) {
+        return false;
+    }
+    ASKED_AT.store(now.max(1), Relaxed);
+    ASKED.store(true, Relaxed);
+    worker.unpark();
+    mapped != 0
+}
+
+/// Whether a pass is asked for at `now`, the last having been at `last` (ms; 0:
+/// none) and the last look having found `mapped` MB.
+fn pass_due(physical: Option<u64>, now: u64, last: u64, mapped: u64) -> bool {
+    let every = if mapped == 0 { NOTHING_EVERY_MS } else { PRESSURE_EVERY_MS };
+    physical.is_some_and(|free| free < LOW_RAM) && (last == 0 || now.saturating_sub(last) >= every)
+}
+
+/// The MB of the driver's cache mapped when last looked at.
+pub(crate) fn mapped_mb() -> Option<u64> {
+    Some(MAPPED_MB.load(Relaxed)).filter(|&mb| mb != NEVER)
 }
 
 /// When the look for a burst first seen at `burst` is due, the last look
@@ -140,9 +213,34 @@ struct View {
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
-/// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`).
+/// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`), or
+/// under the folder that one is a link to.
 fn is_driver_cache(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+    static LINKED: OnceLock<Option<String>> = OnceLock::new();
+    let linked = LINKED.get_or_init(|| linked_folder(&std::fs::canonicalize(folder()?).ok()?));
+    in_driver_cache(path, linked.as_deref())
+}
+
+fn in_driver_cache(path: &str, linked: Option<&str>) -> bool {
+    let path = path.to_ascii_lowercase();
+    // The path past the volume's name.
+    let under = path.strip_prefix("\\device\\").and_then(|p| p.find('\\').map(|at| &p[at..]));
+    path.contains("\\nvidia\\dxcache\\") || linked.zip(under).is_some_and(|(folder, path)| path.starts_with(folder))
+}
+
+/// The driver's cache folder.
+fn folder() -> Option<std::path::PathBuf> {
+    Some(std::path::Path::new(&std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache"))
+}
+
+/// `folder`, resolved (`\\?\D:\cache\dx`), as a mapped file's path has it past
+/// its volume's name: `\cache\dx\`. None for a drive's root, which would take
+/// every file on it.
+fn linked_folder(folder: &std::path::Path) -> Option<String> {
+    let text = folder.to_str()?.to_ascii_lowercase();
+    let (_, under) = text.strip_prefix("\\\\?\\")?.split_once(':')?;
+    let under = under.trim_end_matches('\\');
+    (!under.is_empty()).then(|| format!("{under}\\"))
 }
 
 fn run(mode: Mode) {
@@ -153,19 +251,24 @@ fn run(mode: Mode) {
     // for that lock to fault pages in.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
     let mut done: Vec<View> = Vec::new();
-    let mut looks = 0;
+    let mut looks = if mode == Mode::Pressure { LOOKS } else { 0 };
     let mut next_look = Instant::now() + LOOK_EVERY;
     let mut burst: Option<Instant> = None;
     let mut last: Option<Instant> = None;
     loop {
         let now = Instant::now();
+        if ASKED.swap(false, Relaxed) {
+            look(mode, &mut done, When::ShortOfRam);
+            last = Some(Instant::now());
+            continue;
+        }
         if burst.is_none() && PENDING.load(Relaxed) {
             burst = Some(now);
         }
         if looks < LOOKS && now >= next_look {
             looks += 1;
             next_look = now + LOOK_EVERY;
-            look(mode, &mut done, Some(looks));
+            look(mode, &mut done, When::Scheduled(looks));
             last = Some(Instant::now());
             continue;
         }
@@ -174,7 +277,7 @@ fn run(mode: Mode) {
             if now >= due {
                 PENDING.store(false, Relaxed);
                 burst = None;
-                look(mode, &mut done, None);
+                look(mode, &mut done, When::Burst);
                 last = Some(Instant::now());
                 continue;
             }
@@ -187,16 +290,31 @@ fn run(mode: Mode) {
     }
 }
 
+/// Why a look is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    Scheduled(u32),
+    Burst,
+    /// Every view goes, those taken out before too.
+    ShortOfRam,
+    /// The driver was made to read its cache ([`warm`]).
+    Read,
+}
+
 /// One look: the views found, the new ones taken out (or only said, in
-/// report), and its line where a view was new or the look was scheduled.
-fn look(mode: Mode, done: &mut Vec<View>, scheduled: Option<u32>) {
+/// report), and its line where a view was new or the look was no burst's.
+fn look(mode: Mode, done: &mut Vec<View>, when: When) {
     let began = Instant::now();
     let views = find();
+    MAPPED_MB.store(views.iter().map(|v| v.len as u64).sum::<u64>() >> 20, Relaxed);
+    if when == When::ShortOfRam {
+        done.clear();
+    }
     done.retain(|v| views.contains(v));
     let fresh: Vec<View> = views.iter().filter(|v| !done.contains(v)).cloned().collect();
     let before = working_set();
     let (mut skipped, mut locked) = (0, 0);
-    if mode == Mode::Trim {
+    if matches!(mode, Mode::Trim | Mode::Pressure) {
         for view in &fresh {
             let (missed, held) = take_out(view);
             skipped += missed;
@@ -209,13 +327,18 @@ fn look(mode: Mode, done: &mut Vec<View>, scheduled: Option<u32>) {
         }
         TOTAL[2].fetch_add(skipped, Relaxed);
     }
-    if fresh.is_empty() && scheduled.is_none() {
+    if fresh.is_empty() && when == When::Burst {
         return;
     }
     let after = working_set();
     let mb = |b: Option<u64>| b.map_or_else(|| "?".to_owned(), |b| (b >> 20).to_string());
     let mapped: u64 = views.iter().map(|v| v.len as u64).sum();
-    let when = scheduled.map_or_else(|| "after pipelines made without a blob".to_owned(), |n| format!("look {n} of {LOOKS}"));
+    let when = match when {
+        When::Scheduled(n) => format!("look {n} of {LOOKS}"),
+        When::Burst => "after pipelines made without a blob".to_owned(),
+        When::ShortOfRam => "the PC being short of RAM".to_owned(),
+        When::Read => "once read before the world".to_owned(),
+    };
     tracing::info!(
         "driver shader cache (LEONIDA_DRIVER_CACHE_TRIM {mode:?}), {when}: {} views of {} MB mapped, {} new{}; pieces \
          skipped as the range was no longer that view {skipped} (must be 0), left in as some page was locked \
@@ -225,7 +348,7 @@ fn look(mode: Mode, done: &mut Vec<View>, scheduled: Option<u32>) {
         mapped >> 20,
         fresh.len(),
         match mode {
-            Mode::Trim if !fresh.is_empty() => " taken out of the working set",
+            Mode::Trim | Mode::Pressure if !fresh.is_empty() => " taken out of the working set",
             Mode::Report if !fresh.is_empty() => " (report: left in)",
             _ => "",
         },
@@ -357,12 +480,13 @@ fn locked_page(attributes: usize) -> bool {
 }
 
 /// Whether a page of `[at, at + n)` is locked in the working set
-/// (`QueryWorkingSetEx`); a failed query counts as locked (left in).
+/// (`QueryWorkingSetEx`, of the first of every [`ASKED_OF`]); a failed query
+/// counts as locked (left in).
 fn any_locked(at: usize, n: usize, entries: &mut Vec<[usize; 2]>) -> bool {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     entries.clear();
-    entries.extend((0..n.div_ceil(PAGE)).map(|i| [at + i * PAGE, 0]));
+    entries.extend((0..n.div_ceil(PAGE)).step_by(ASKED_OF).map(|i| [at + i * PAGE, 0]));
     // SAFETY: our own process; `entries` holds that many entries of two
     // words (address, attributes), as `PSAPI_WORKING_SET_EX_INFORMATION` is
     // laid out.
@@ -387,7 +511,7 @@ fn any_locked(at: usize, n: usize, entries: &mut Vec<[usize; 2]>) -> bool {
 fn take_out(view: &View) -> (u64, u64) {
     use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualUnlock};
     let Some(end) = view.base.checked_add(view.len) else { return (view.len.div_ceil(PIECE) as u64, 0) };
-    let mut entries = Vec::with_capacity(PIECE / PAGE);
+    let mut entries = Vec::with_capacity((PIECE / PAGE).div_ceil(ASKED_OF));
     let (mut at, mut locked) = (view.base, 0);
     while at < end {
         let n = PIECE.min(end - at);
@@ -413,6 +537,141 @@ fn take_out(view: &View) -> (u64, u64) {
     (0, locked)
 }
 
+/// A file of the driver's worth reading before the world: its read takes
+/// seconds. (Smaller ones are read in passing.)
+const LARGE: u64 = 1 << 30;
+/// Free RAM besides what the driver may read, and besides one file alone.
+const MARGIN: u64 = 512 << 20;
+const ONE_MARGIN: u64 = 256 << 20;
+/// With this much free, and a large file mapped already, the largest of the
+/// others is what the driver reads next, not all of them: seen, not documented
+/// (a PC with two files of 16 GB had 60 s of it at the first new shader, one
+/// being mapped).
+const ONE_FREE: u64 = 16 << 30;
+
+/// What `LEONIDA_DRIVER_CACHE_WARM` asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Warm {
+    Off,
+    /// Whatever the files and the RAM.
+    On,
+    Auto,
+}
+
+fn parse_warm(word: Option<&str>) -> Warm {
+    match word.map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => Warm::Off,
+        Some("1" | "on" | "true" | "yes") => Warm::On,
+        _ => Warm::Auto,
+    }
+}
+
+/// The driver's files of [`LARGE`] or more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Files {
+    /// Whether one is mapped, and of the others the bytes, and the largest's.
+    mapped: bool,
+    others: u64,
+    largest: u64,
+}
+
+impl Files {
+    /// `files` (name, size) of the folder, `views` those mapped. (By their names
+    /// alone: the folder may be a link.)
+    fn of(files: &[(String, u64)], views: &[View]) -> Files {
+        let mut out = Files::default();
+        for (name, size) in files.iter().filter(|(_, size)| *size >= LARGE) {
+            if views.iter().any(|v| v.path.rsplit('\\').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))) {
+                out.mapped = true;
+            } else {
+                out.others = out.others.saturating_add(*size);
+                out.largest = out.largest.max(*size);
+            }
+        }
+        out
+    }
+}
+
+/// The free RAM the driver's read of its `files` needs, `free` being there now;
+/// none where it has nothing large left to read.
+fn ram_for(files: Files, free: u64) -> Option<u64> {
+    if files.others == 0 {
+        return None;
+    }
+    let all = files.others.saturating_add(MARGIN);
+    let one = files.largest.saturating_add(ONE_MARGIN);
+    Some(if files.mapped && free >= ONE_FREE { all.min(one) } else { all })
+}
+
+/// The files of the driver's folder and their sizes; none if it cannot be read.
+fn listed(folder: &std::path::Path) -> Option<Vec<(String, u64)>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let file = |e: std::fs::DirEntry| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len()));
+    Some(entries.flatten().filter_map(file).collect())
+}
+
+/// Has the driver read its cache now, on a thread of its own, where the module
+/// comment says ("Read before the world"): called once, as the title makes its
+/// first pipeline (`crate::pipeline::make`). Nothing waits for it.
+pub(crate) fn warm() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let warm = parse_warm(leonida_core::switch::word(
+            "LEONIDA_DRIVER_CACHE_WARM",
+            &["0", "off", "false", "no", "1", "on", "true", "yes", "auto"],
+        ));
+        if warm == Warm::Off || crate::host::on_wine() {
+            return;
+        }
+        if let Err(error) = std::thread::Builder::new().name("leonida-cache-read".into()).spawn(move || read_ahead(warm)) {
+            tracing::debug!(%error, "driver shader cache: no thread to have it read before the world");
+        }
+    });
+}
+
+fn read_ahead(warm: Warm) {
+    if !crate::host::host().is_some_and(crate::host::Host::is_discrete_nvidia) {
+        return;
+    }
+    let mb = |b: u64| b >> 20;
+    let Some(files) = folder().and_then(|f| listed(&f)) else {
+        tracing::info!("driver shader cache: its folder cannot be read; it is not read before the world (LEONIDA_DRIVER_CACHE_WARM)");
+        return;
+    };
+    let files = Files::of(&files, &find());
+    let free = crate::host::available_physical_ram().unwrap_or(0);
+    if warm == Warm::Auto {
+        let Some(needed) = ram_for(files, free) else { return };
+        if free < needed {
+            tracing::info!(
+                free_mb = mb(free),
+                needed_mb = mb(needed),
+                files_mb = mb(files.others),
+                "driver shader cache: large, and too little RAM free to have it read before the world: the first new \
+                 shader in play can stand for it (LEONIDA_DRIVER_CACHE_WARM)"
+            );
+            return;
+        }
+    }
+    let began = Instant::now();
+    let made = crate::indirect::new_every_start();
+    tracing::info!(
+        ok = made.is_ok(),
+        ms = began.elapsed().as_millis() as u64,
+        files_mb = mb(files.others),
+        largest_mb = mb(files.largest),
+        "driver shader cache: a new shader made before the world, for what the driver reads at the first one \
+         (LEONIDA_DRIVER_CACHE_WARM)"
+    );
+    if matches!(mode(), Mode::Pressure | Mode::Trim) {
+        look(mode(), &mut Vec::new(), When::Read);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,8 +690,8 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_asked() {
-        assert_eq!(parse_mode(None), Mode::Off);
+    fn unset_the_views_leave_only_under_pressure() {
+        assert_eq!(parse_mode(None), Mode::Pressure);
         assert_eq!(parse_mode(Some("0")), Mode::Off);
         assert_eq!(parse_mode(Some("off")), Mode::Off);
         assert_eq!(parse_mode(Some("1")), Mode::Trim);
@@ -446,6 +705,103 @@ mod tests {
         assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\LocalLow\nvidia\dxcache\x.toc"));
         assert!(!is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\GLCache\x.bin"));
         assert!(!is_driver_cache(r"\Device\HarddiskVolume3\Games\leonida\cache\DXCache.bin"));
+    }
+
+    #[test]
+    fn a_cache_moved_behind_a_link_is_still_the_drivers() {
+        let linked = linked_folder(std::path::Path::new(r"\\?\D:\Caches\NV"));
+        assert_eq!(linked.as_deref(), Some(r"\caches\nv\"));
+        let mapped = |path| in_driver_cache(path, linked.as_deref());
+        assert!(mapped(r"\Device\HarddiskVolume7\Caches\NV\abc_0.nvph"));
+        assert!(!mapped(r"\Device\HarddiskVolume7\Caches\NV2\abc_0.nvph"));
+        assert!(!mapped(r"\Device\HarddiskVolume7\Games\Caches\NV\abc_0.nvph"));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Caches\NV\abc_0.nvph", None));
+        // A drive's root would take every file on it; a share has no drive.
+        assert_eq!(linked_folder(std::path::Path::new(r"\\?\D:\")), None);
+        assert_eq!(linked_folder(std::path::Path::new(r"\\?\UNC\server\share\NV")), None);
+    }
+
+    #[test]
+    fn a_pass_for_want_of_ram_is_asked_once_a_minute_at_most() {
+        let low = Some(LOW_RAM - 1);
+        assert!(pass_due(low, 5, 0, NEVER), "the first one");
+        assert!(!pass_due(Some(LOW_RAM), 5, 0, NEVER) && !pass_due(None, 5, 0, NEVER));
+        assert!(!pass_due(low, 1_000 + PRESSURE_EVERY_MS - 1, 1_000, 16_384));
+        assert!(pass_due(low, 1_000 + PRESSURE_EVERY_MS, 1_000, 16_384));
+        // Where there was nothing to take out, less often.
+        assert!(!pass_due(low, 1_000 + PRESSURE_EVERY_MS, 1_000, 0));
+        assert!(pass_due(low, 1_000 + NOTHING_EVERY_MS, 1_000, 0));
+    }
+
+    fn cache_view(path: &str, len: usize) -> View {
+        View { base: 0x10000, len, path: path.into() }
+    }
+
+    #[test]
+    fn only_large_files_not_mapped_yet_are_worth_a_read_with_ram_for_them() {
+        const GB: u64 = 1 << 30;
+        let file = |name: &str, gb: u64| (name.to_owned(), gb * GB);
+        // Small files, or none: nothing to do.
+        let small = Files::of(&[("a.nvph".into(), LARGE - 1), ("b.toc".into(), 4096)], &[]);
+        assert_eq!((small, ram_for(small, 64 * GB)), (Files::default(), None));
+        // None mapped: any of them may be read.
+        let files = [file("a.nvph", 16), file("b.nvph", 16), file("c.nvph", 1)];
+        let first = Files::of(&files, &[]);
+        assert_eq!(first, Files { mapped: false, others: 33 * GB, largest: 16 * GB });
+        assert_eq!(ram_for(first, 64 * GB), Some(33 * GB + MARGIN));
+        // One mapped (a view may be of a part of it): the largest of the others,
+        // where there is much free; else all of them.
+        let views = [cache_view(r"\Device\HarddiskVolume3\x\NVIDIA\DXCache\A.nvph", 64 << 20)];
+        let second = Files::of(&files, &views);
+        assert_eq!(second, Files { mapped: true, others: 17 * GB, largest: 16 * GB });
+        assert_eq!(ram_for(second, 16_808 << 20), Some(16 * GB + ONE_MARGIN));
+        assert!(ram_for(second, ONE_FREE - 1).is_some_and(|needed| needed > ONE_FREE));
+        // All mapped.
+        let views = ["a", "b", "c"].map(|n| cache_view(&format!("\\Device\\v\\NVIDIA\\DXCache\\{n}.nvph"), 1 << 30));
+        assert_eq!(ram_for(Files::of(&files, &views), 64 * GB), None);
+    }
+
+    #[test]
+    fn the_read_before_the_world_is_automatic_unless_said_otherwise() {
+        assert_eq!([None, Some("auto"), Some("0"), Some("OFF"), Some("1")].map(parse_warm), [
+            Warm::Auto,
+            Warm::Auto,
+            Warm::Off,
+            Warm::Off,
+            Warm::On
+        ]);
+    }
+
+    /// On this PC's card (said): what a shader new at every start costs, what the
+    /// driver maps for it, and the RAM its views give back; it makes one more
+    /// after that. The driver's cache goes by the program's name: only a copy of
+    /// the tests named `leonida.exe` meets the game's.
+    #[test]
+    #[ignore = "requires a D3D12 device; reads what the driver reads"]
+    fn a_new_shader_is_made_before_and_after_the_caches_views_leave_the_working_set() {
+        let host = crate::host::host().expect("a D3D12 device");
+        let files = folder().and_then(|f| listed(&f)).unwrap_or_default();
+        let large: Vec<u64> = files.iter().map(|f| f.1 >> 20).filter(|&mb| mb >= LARGE >> 20).collect();
+        eprintln!("NVIDIA {}, large files (MB) {large:?}", host.is_discrete_nvidia());
+        for _ in 0..2 {
+            let before = find().len();
+            let began = Instant::now();
+            crate::indirect::new_every_start().expect("made");
+            let after = find();
+            let mapped = after.iter().map(|v| v.len >> 20).collect::<Vec<_>>();
+            eprintln!("made in {:?}; views {before} before, after (MB) {mapped:?}", began.elapsed());
+        }
+        for view in find() {
+            let (began, before) = (Instant::now(), working_set().unwrap_or(0));
+            let (skipped, locked) = take_out(&view);
+            let after = working_set().unwrap_or(0);
+            let [size, before, after] = [view.len as u64, before, after].map(|b| b >> 20);
+            eprintln!("{size} MB out in {:?}: working set {before} to {after} MB, {locked} pieces locked", began.elapsed());
+            assert_eq!(skipped, 0, "the range is still the view's");
+        }
+        let began = Instant::now();
+        crate::indirect::new_every_start().expect("made after its cache's pages left the working set");
+        eprintln!("made in {:?} after", began.elapsed());
     }
 
     #[test]

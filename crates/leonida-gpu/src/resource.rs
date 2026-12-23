@@ -2380,6 +2380,48 @@ impl HostTexture {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires a D3D12 device and its own process"]
+fn a_slot_lets_a_released_target_of_its_own_memory_go_once_looked_for() {
+    let host = crate::host::host().expect("a D3D12 device");
+    eprintln!("NVIDIA {}", host.is_discrete_nvidia());
+    let heap = crate::descriptor::test_view_heap();
+    let slots = heap.host().expect("a host heap");
+    let on_card = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    // A target of 128 MB, enough by itself, and a texture nothing writes.
+    for (side, flags, cleared) in [([8192, 4096], 5, 1), ([4, 4], 0, 0)] {
+        let memory = vec![0u8; 4096];
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: side[0],
+            height: side[1] as u32,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+        let title = new_resource(desc, on_card, 0, Backing::Address(memory.as_ptr().cast_mut()), 0, std::ptr::null(), &[]);
+        let this: This = std::ptr::from_ref::<Resource>(&title).cast();
+        textures().insert(this as usize);
+        let mut record = [0u64; 4];
+        let handle = record.as_mut_ptr() as u64;
+        crate::descriptor::create_srv(std::ptr::null(), this, std::ptr::null(), handle);
+        let texture = host_resource(this).expect("a host copy").clone();
+        slots.mirror(2, handle, true);
+        assert!(slots.keeps(2), "{side:?}");
+        drop(title);
+        let held = crate::host::references(&texture);
+        assert_eq!(crate::descriptor::unmake_reset_views_in(&heap, &crate::poolheap::waiting_views()), (cleared, 0));
+        assert_eq!(slots.keeps(2), cleared == 0, "{side:?}");
+        assert_eq!(crate::host::references(&texture), held - cleared);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn released_targets_with_memory_of_their_own_rank_last_and_nothing_else_does() {
     const MB: u64 = 1 << 20;
     for flags in [1, 2, 4, 5] {
@@ -2979,6 +3021,11 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        // A target with memory of its own: the slots that show it keep it.
+        let target = made
+            .as_ref()
+            .filter(|(h, _)| !h.pooled && crate::residency::for_texture_flags(h.flags).is_some())
+            .map(|(h, _)| h.bytes);
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -3008,9 +3055,11 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
+        let address = match self.backing {
+            Backing::Address(at) => Some(at as usize),
+            _ => None,
+        };
+        crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, target);
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         // (After its descriptors: a resolve that looks again finds none of it.)

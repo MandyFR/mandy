@@ -874,6 +874,14 @@ pub(crate) fn alias_let_go() -> bool {
     env_default_on(&ON, "LEONIDA_ALIAS_LET_GO", "descriptor slots let go of the alias pool's past placements")
 }
 
+/// Whether the title's descriptor slots let go of released targets with memory
+/// of their own too, not only of the alias pool's (`LEONIDA_RESET_TARGET_VIEWS`,
+/// `crate::poolheap`; on by default, needs `LEONIDA_ALIAS_LET_GO`).
+pub(crate) fn reset_target_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESET_TARGET_VIEWS", "descriptor slots let go of released targets with memory of their own")
+}
+
 /// Whether, at a change of the render size (the title places its alias pool
 /// anew), the memory of the size before goes as soon as no list may name it
 /// (`LEONIDA_RESIZE_LET_GO`; on by default): the staged views are swept whole
@@ -1456,7 +1464,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 58] = [
+        let flags: [(&str, fn() -> bool); 59] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1491,6 +1499,7 @@ mod tests {
             ("LEONIDA_SPARSE_FAST_IDLE", super::sparse_fast_idle),
             ("LEONIDA_ALIAS_LET_GO", super::alias_let_go),
             ("LEONIDA_RESIZE_LET_GO", super::resize_let_go),
+            ("LEONIDA_RESET_TARGET_VIEWS", super::reset_target_views),
             ("LEONIDA_LIST_TAKE_GUARD", super::list_take_guard),
             ("LEONIDA_STAGE_EXITED_THREADS", super::stage_exited_threads),
             ("LEONIDA_PIECES_ROOM_SPLIT", super::pieces_room_split),

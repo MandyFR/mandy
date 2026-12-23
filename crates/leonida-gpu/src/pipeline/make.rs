@@ -2769,6 +2769,9 @@ fn in_world_load(hooked: bool, phases_done: bool, batch_made_ms: u64, now_ms: u6
 /// Leonida (this base): beta's warm manifest, which this loaded, went with Mandy's blobs.
 fn first_creation() {
     progress();
+    // What the driver reads at the first shader it does not know, before the
+    // world rather than in it (`LEONIDA_DRIVER_CACHE_WARM`).
+    crate::drivercache::warm();
 }
 
 /// `LEONIDA_QUAD_PREWARM=1`: [`created`] also prewarms the quad

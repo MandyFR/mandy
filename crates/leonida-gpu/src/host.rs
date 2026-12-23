@@ -2569,7 +2569,10 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
-/// (`LEONIDA_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// (`LEONIDA_HOST_RAM_FLOOR_MB`, unset or `0`: no gate). Asked for only: no run
+/// showed a gain from it, and a copy refused its side on the card is read from
+/// the PC's memory for the rest of its life, long after the RAM is back.
+/// (`crate::ram` is what gives RAM back.)
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
@@ -2580,11 +2583,11 @@ fn host_ram_floor_mb() -> u64 {
 }
 
 /// `LEONIDA_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
-/// (default 768, junk reads as the default).
+/// (default 0, junk reads as the default).
 fn host_ram_floor_from(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(768)
+        .unwrap_or(0)
         .min(1 << 26)
 }
 
@@ -2608,11 +2611,12 @@ mod host_ram_floor_tests {
     use super::*;
 
     #[test]
-    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
-        assert_eq!(host_ram_floor_from(None), 768);
-        assert_eq!(host_ram_floor_from(Some("512")), 512);
-        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
-        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    fn the_ram_floor_is_a_megabyte_count_asked_for() {
+        assert_eq!(host_ram_floor_from(None), 0);
+        assert_eq!(host_ram_floor_from(Some(" 768 ")), 768);
+        assert_eq!(host_ram_floor_from(Some("0")), 0);
+        assert_eq!(host_ram_floor_from(Some("soon")), 0);
+        assert_eq!(host_ram_floor_from(Some("999999999")), 1 << 26);
     }
 
     #[test]

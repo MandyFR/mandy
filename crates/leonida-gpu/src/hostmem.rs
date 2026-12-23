@@ -225,7 +225,8 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    let object_at = object.as_raw() as usize;
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, object: object_at }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -251,6 +252,9 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// The object's address, never read through: for the alias pool's heaps
+    /// (`crate::poolheap::heap_destroyed`).
+    object: usize,
 }
 
 #[repr(C)]
@@ -294,6 +298,9 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.pool == Pool::AliasPool {
+                crate::poolheap::heap_destroyed(tag.object);
+            }
         }
         left
     }
@@ -398,14 +405,19 @@ static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 /// when the frame already looked); the system's two counts the line shows
 /// are asked only when it is written.
 pub(crate) fn second() {
-    // The placed buffers' spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`).
-    crate::heaps::second();
+    // The driver's shader cache out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`),
+    // the first thing given back below.
+    crate::drivercache::start();
+    // The PC's memory, and the placed buffers' spares under pressure, on a
+    // thread of their own (`LEONIDA_RAM_RELIEF`); else the spares here
+    // (`LEONIDA_HEAP_SPARE_TRIM`).
+    if !crate::ram::start() {
+        crate::heaps::second();
+    }
     // Where the card's memory goes (`LEONIDA_CARD_POOLS`).
     crate::cardsave::line();
     // What no pool names, and how it grows (`LEONIDA_CARD_UNNAMED`).
     crate::unnamed::second();
-    // The driver's shader cache out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
-    crate::drivercache::start();
     let start = *START.get_or_init(Instant::now);
     let now = (start.elapsed().as_millis() as u64).max(1);
     let over = over_budget(crate::cardmem::figures());

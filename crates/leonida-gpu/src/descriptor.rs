@@ -144,6 +144,13 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// [`unmake_reset_views`] of `heap` alone, which is in no list: the slots made
+/// null and those left.
+#[cfg(test)]
+pub(crate) fn unmake_reset_views_in(heap: &Heap, keys: &std::collections::HashSet<u64>) -> (u32, u32) {
+    heap.host().expect("a host heap").unmake_reset_views(0, 32, keys, &mut Default::default())
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
@@ -333,8 +340,9 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// queues settled. The list of heaps is held, so none goes meanwhile.
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     let Some(step) = increment(VIEWS_KIND).map(u64::from) else { return 0 };
+    let began = std::time::Instant::now();
     let mut retry = std::collections::HashSet::new();
-    let mut cleared = 0;
+    let (mut cleared, mut left) = (0, 0);
     {
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         for &(start, _, heap) in heaps.iter() {
@@ -343,12 +351,75 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
             if heap.desc.kind == VIEWS_KIND
                 && let Some(Some(host)) = heap.host.get()
             {
-                cleared += host.unmake_reset_views(start, step, keys, &mut retry);
+                let (done, not_yet) = host.unmake_reset_views(start, step, keys, &mut retry);
+                (cleared, left) = (cleared + done, left + not_yet);
             }
         }
     }
-    crate::poolheap::retry_views(retry);
+    crate::poolheap::retry_views(retry, cleared);
+    crate::poolheap::tried(cleared, left, began.elapsed());
     cleared
+}
+
+/// What keeps a heap of the alias pool alive among the title's view slots
+/// ([`holders`]).
+#[derive(Default)]
+pub(crate) struct Holders {
+    /// The views that expired of slots still made from them.
+    pub(crate) expired: std::collections::HashSet<u64>,
+    /// Slots of views of objects that live, of views by address, those made from
+    /// no view of the title's (dynamic slots too), and slots in use when asked.
+    pub(crate) live: usize,
+    pub(crate) placed: usize,
+    pub(crate) other: usize,
+    pub(crate) busy: usize,
+}
+
+impl Holders {
+    /// A slot made from the view numbered `key` (0: none) holds the heap;
+    /// `expired` asks whether an object's view is.
+    fn note(&mut self, key: u64, expired: impl FnOnce(u32, u32) -> bool) {
+        let (i, generation) = (key as u32, (key >> 32) as u32);
+        match generation {
+            0 => self.other += 1,
+            g if g >> KIND_SHIFT != 0 => self.placed += 1,
+            g if expired(i, g) => {
+                self.expired.insert(key);
+            }
+            _ => self.live += 1,
+        }
+    }
+}
+
+/// The view slots that hold a resource lying in the heap at address `heap`
+/// (`crate::poolheap::held_heap`). Asks every slot of every heap, each lock for a
+/// moment and never waited for: not for a frame's thread.
+pub(crate) fn holders(heap: usize) -> Holders {
+    let mut out = Holders::default();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let views = unsafe { &*(at as *const Heap) };
+        if views.desc.kind == VIEWS_KIND
+            && let Some(Some(host)) = views.host.get()
+        {
+            host.holders(heap, &mut out);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn only_slots_of_objects_whose_view_expired_are_looked_for_again() {
+    let mut out = Holders::default();
+    let old = 1u64 << 32 | 11;
+    out.note(old, |i, generation| (i, generation) == (11, 1));
+    out.note(2u64 << 32 | 11, |_, _| false);
+    out.note(u64::from(PLACED) << (KIND_SHIFT + 32), |_, _| panic!("no object's"));
+    out.note(0, |_, _| panic!("no view's"));
+    assert_eq!((out.live, out.placed, out.other), (1, 1, 1));
+    assert_eq!(out.expired, std::collections::HashSet::from([old]));
 }
 
 /// The views of `resource` about to expire in [`forget`], as the slots made
