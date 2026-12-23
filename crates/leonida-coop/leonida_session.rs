@@ -330,6 +330,10 @@ fn look_at_the_relay(rt: &CoopRuntime, heard: bool, now_ms: u64) {
 
 /// Whether the relay of the room says nothing any more: nobody can join by its code, and those who speak through it are
 /// not heard. Those connected straight stay. Lock-free.
+pub(crate) fn leonida_players_there() -> usize {
+    COOP_PEER_COUNT.load(Ordering::Relaxed)
+}
+
 pub fn leonida_relay_gone() -> bool {
     is_active() && RELAY_GONE.load(Ordering::Acquire)
 }

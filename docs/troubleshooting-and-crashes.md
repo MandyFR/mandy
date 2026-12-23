@@ -2,6 +2,8 @@
 
 Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Leonida\logs\play.log` and `Leonida\data\7952987A\crashes.log`.
 
+**The game is gone and `crashes.log` has nothing new?** Then it did not crash: it was ended. `Leonida\data\7952987A\last-steps.txt` says by what, on its last lines (`the end: window closed, Alt and F4 held`, `the end: the title exits`...); with no "the end" in it, it was ended from outside (Task Manager, another program). Its first line says when the title's last update was and where it was: long before the end, the game had frozen first. Those of the three runs before are beside it (`last-steps.1.txt` is the one before this).
+
 ---
 
 ## 1. Quick Exit Code Lookup Table
@@ -206,7 +208,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 
 The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
 
-**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`early-pipelines.txt`, `slow-pipelines.txt`, `warm-bad.txt`, `recipes-done.txt`, `recipes-missing.txt`, `library-failed.txt`, `pipeline-tags.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log`, `settings.ini` and `last-steps.txt` (what the last four runs did last, and how each ended), and the text files beside the compiled pipelines (`early-pipelines.txt`, `slow-pipelines.txt`, `warm-bad.txt`, `recipes-done.txt`, `recipes-missing.txt`, `library-failed.txt`, `pipeline-tags.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
 
 ### What the first lines of `play.log` say
 

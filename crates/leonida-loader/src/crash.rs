@@ -80,6 +80,7 @@ pub fn log_note(line: &str) {
 
 fn append_to_log(text: &str) {
     let Some(file) = LOG.get() else { return };
+    crate::last_steps::said(format_args!("a report goes to the crash log"));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

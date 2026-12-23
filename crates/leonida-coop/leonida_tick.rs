@@ -111,6 +111,7 @@ pub fn leonida_tick() {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     };
+    now_in("online: what was asked");
     step_settle(base, &rvas, hook_monotonic_us());
     let was_in_story = crate::guard::story();
     if crate::coop::leonida_session_step() {
@@ -128,15 +129,20 @@ pub fn leonida_tick() {
         note_a_world_loaded(base, &rvas);
         ensure_update_entity_now_hook(base, &rvas);
         step_updates_left_out(tick);
+        now_in("online: this player");
         step_coop_main_tick(base, &rvas, tick);
+        now_in("online: a character to make");
         step_direct_creation(base, &rvas);
+        say_what_became_of_the_player(base, &rvas);
     }
+    now_in("online: what the players made appear");
     if has_coop || shares {
         step_share(base, &rvas, tick);
     }
     if has_coop {
         step_together(base, &rvas, tick);
     }
+    now_in("online: what is given back");
     step_lent(base, &rvas);
     give_back_to_character(base, &rvas);
     // « Share everything » was turned off: what came of it goes at once.
@@ -152,6 +158,7 @@ pub fn leonida_tick() {
         }
         crate::coop::leonida_over();
     }
+    now_in("the runtime's work, after the session's");
     MAIN_TICKS.store(tick, Ordering::Release);
 }
 

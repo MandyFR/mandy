@@ -64,6 +64,8 @@ extern "win64" fn update_hook() {
     let Some(title) = UPDATE.get() else { return };
     // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
     unsafe { (title.cheats_update)() };
+    static UPDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    leonida_loader::last_steps::update(UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
     if leonida_hle::online::wants_step() {
         let closure = Closure {
             data: TICKET.as_ptr().cast(),
@@ -79,4 +81,5 @@ extern "win64" fn update_hook() {
 
 unsafe extern "win64" fn step(_ticket: *mut u32) {
     leonida_hle::online::step();
+    leonida_loader::last_steps::at("the title's own work");
 }

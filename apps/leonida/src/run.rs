@@ -215,6 +215,7 @@ pub fn run(
     drop(original);
     leonida_loader::report_crashes();
     leonida_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    leonida_loader::last_steps::keep_in(temp.with_file_name("last-steps.txt"));
     leonida_hle::modules::kernel::report_host_aborts();
     leonida_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).

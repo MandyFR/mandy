@@ -2510,6 +2510,7 @@ extern "win64" fn frame_hook() {
     // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
     unsafe { (game.cheats_update)() };
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    leonida_loader::last_steps::update(frame);
     if BROKEN.load(Ordering::Relaxed) || !work_waits(frame) {
         return;
     }
@@ -2537,11 +2538,13 @@ unsafe extern "win64" fn deferred(_ticket: *mut u32) {
         RAN_LATER.fetch_add(1, Ordering::Relaxed);
     }
     WORK_THREAD.store(thread_id(), Ordering::Relaxed);
+    leonida_loader::last_steps::at("the runtime's work (F4, mods)");
     // SAFETY: this is the deferred call, on the title's thread.
     if catch_unwind(AssertUnwindSafe(|| unsafe { game.work() })).is_err() {
         BROKEN.store(true, Ordering::Relaxed);
         log("the runtime's work in the title failed; nothing more is done there");
     }
+    leonida_loader::last_steps::at("the title's own work");
 }
 
 /// Copies the closure's argument into the title's queue.

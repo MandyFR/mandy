@@ -501,6 +501,7 @@ pub(super) fn restart() -> bool {
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
+            leonida_loader::last_steps::said(format_args!("the end: started again from the F1 menu"));
             crate::modules::gameinput::shutdown();
             crate::modules::xgamesave::settle();
             std::process::exit(0);

@@ -644,7 +644,7 @@ pub fn run() -> Result<()> {
         add_file("controls.ini".to_owned(), &controls);
     }
 
-    // 3. data\*\crashes.log & settings.ini
+    // 3. data\*\crashes.log, settings.ini & last-steps.txt, with those of the runs before
     let configured = leonida_core::Config::load().ok().map(|c| c.data_dir);
     let env_set = std::env::var_os("LEONIDA_DATA_DIR").is_some_and(|v| !v.is_empty());
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
@@ -653,7 +653,9 @@ pub fn run() -> Result<()> {
                 let sub = ent.path();
                 if sub.is_dir() {
                     let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                    for fname in ["crashes.log", "settings.ini"] {
+                    for fname in
+                        ["crashes.log", "settings.ini", "last-steps.txt", "last-steps.1.txt", "last-steps.2.txt", "last-steps.3.txt"]
+                    {
                         let p = sub.join(fname);
                         if p.is_file() {
                             add_file(format!("{prefix}/{title_id}/{fname}"), &p);
