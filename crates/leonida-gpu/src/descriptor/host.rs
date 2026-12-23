@@ -2388,7 +2388,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take(), batch);
+                let event = make_event_found(self.cpu(index), found.take(), batch, Some(handle));
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -4358,16 +4358,17 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view), None)
+    make_event_found(at, crate::texevents::lookup(view), None, None)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
-/// (`crate::texevents` `lookup`; a title slot's making: what
-/// `crate::texevents::hold` judged).
+/// (`crate::texevents` `lookup`; the making of the title slot at `slot`:
+/// what `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
     batch: Option<&mut remake::RemakeBatch>,
+    slot: Option<u64>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -4388,6 +4389,10 @@ fn make_event_found(
     let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
+        // (For want of room: made again once there is some.)
+        if let Some(handle) = slot {
+            hosted.missed_by(handle);
+        }
         return None;
     };
     let create = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {

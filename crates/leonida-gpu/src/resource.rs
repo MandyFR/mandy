@@ -5,7 +5,7 @@
 //! buffers a host copy when a draw reads them (`shadow`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-mod askagain;
+pub(crate) mod askagain;
 
 use askagain::NotMade;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -2609,13 +2609,13 @@ fn a_texture_refused_for_want_of_memory_is_there_once_there_is_room() {
     textures().insert(this as usize);
     let there = || host_resource(this).is_some();
     let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
-    askagain::FULL.set(true);
+    askagain::FULL.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(!there() && host_waits(this), "refused; a slot written with a view of it waits");
     crate::descriptor::make_waiting();
     wait(300);
     // Its turn, and the card is still full.
     crate::descriptor::make_waiting();
-    askagain::FULL.set(false);
+    askagain::FULL.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(!there(), "asked for by its turn alone, not by each draw that names it");
     wait(600);
     crate::descriptor::make_waiting();
@@ -2860,7 +2860,13 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = leonida_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state).ok_or(NotMade::ForGood)?;
+        #[cfg(test)]
+        if askagain::refuses() {
+            return Err(NotMade::ForRoom);
+        }
+        // (With no allocator yet it is not this texture that was refused.)
+        let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)
+            .map_err(|error| error.map_or(NotMade::ForRoom, |e| NotMade::of(Some(&e))))?;
         if let Some(out) = placed_bytes {
             *out = bytes;
         }
@@ -3772,12 +3778,14 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state,
 /// and the bytes of the heap's piece it was placed in.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+pub(crate) fn placed_host_texture(
+    desc: &[u32; 14],
+) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64), NotMade> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).ok().map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -5012,7 +5020,6 @@ mod read_back_tests {
 mod hosted_tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering::Relaxed;
 
     /// A title texture (or buffer) at `memory`, in no table.
     fn title_resource(dimension: u32, flags: u32, memory: &mut [u8]) -> Box<Resource> {

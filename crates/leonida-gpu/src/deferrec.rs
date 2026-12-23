@@ -722,6 +722,9 @@ impl Stream {
                 let closer = back.closer.take();
                 let close = !back.panicked;
                 drop(back);
+                if close {
+                    crate::standing::ends(&self.list);
+                }
                 // SAFETY: our open list, which this thread alone uses.
                 let result = if close { unsafe { self.list.Close() } } else { Ok(()) };
                 drop(closer);

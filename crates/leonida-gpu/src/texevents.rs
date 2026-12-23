@@ -103,8 +103,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::byplace::ByPlace;
 use crate::descriptor::View;
 use crate::host::FastMap;
+use crate::resource::askagain::NotMade;
 
 /// (Its levels' names are `crate::texlevels`' too.)
+mod again;
 pub(crate) mod filled;
 
 const BUFFER: u32 = 1;
@@ -545,6 +547,10 @@ pub(crate) struct Hosted {
     /// none of the pools'): which textures a compaction moves
     /// (`crate::mips`).
     heap: AtomicU64,
+    /// It was not made for want of room (or of the allocator).
+    for_room: AtomicBool,
+    /// The title slots whose making had it then ([`again`]).
+    missed: Mutex<Vec<u64>>,
     /// The first title level from which every level's bytes were there at
     /// its last read that went into a copy ([`filled::NEVER_READ`],
     /// [`filled::NONE_THERE`]): its views start there ([`filled`]).
@@ -629,6 +635,8 @@ impl Hosted {
             entries: Default::default(),
             rest: SHADER_READ,
             heap: AtomicU64::new(0),
+            for_room: AtomicBool::new(false),
+            missed: Mutex::default(),
             present: std::sync::atomic::AtomicU32::new(filled::NEVER_READ),
         })
     }
@@ -682,10 +690,10 @@ impl Hosted {
     /// (`crate::texheap::allocator_ready`), and a later ask of this
     /// `Hosted` tries again. On the detile's path (`Maker::Thread`, or
     /// `Maker::Drain` there) such a `None` is still settled as a miss: its
-    /// bytes are not read, `REFUSED` is counted and its entry leaves (the
-    /// registry's `unplace`), as for a texture the host has no memory for.
-    /// It is tried again only if it is asked for elsewhere (a slot showing
-    /// it, `Maker::Slot`, or a drain, `Maker::Drain`), or placed anew.
+    /// bytes are not read and `REFUSED` is counted. For want of room or of
+    /// the allocator its entry waits, and another is made in its place later
+    /// ([`again`]); else, or with `LEONIDA_TEXTURE_RETRY=0`, its entry leaves
+    /// (the registry's `unplace`).
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         if let Some(made) = self.made.get() {
             return made.as_ref().map(|(texture, _)| texture);
@@ -697,6 +705,10 @@ impl Hosted {
         }
         let allocator_was_ready = crate::texheap::allocator_ready();
         let made = self.make_texture(by);
+        if matches!(made, Err(NotMade::ForRoom)) {
+            self.for_room.store(true, Relaxed);
+        }
+        let made = made.ok();
         // A miss with the allocator there before and after the make is the
         // host's want of memory: kept. Without it, the miss says nothing of
         // this texture.
@@ -710,9 +722,9 @@ impl Hosted {
     }
 
     /// Its host texture, made now ([`Hosted::texture`]).
-    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+    fn make_texture(&self, by: Maker) -> Result<(ID3D12Resource, u64), NotMade> {
         let _zone = leonida_tracy::zone!("texture events: a host texture for the placement");
-        let host = crate::host::host()?;
+        let host = crate::host::host().ok_or(NotMade::ForGood)?;
         let (texture, placed) = crate::resource::placed_host_texture(&self.title)?;
         // SAFETY: plain queries on a live resource and device.
         let (made, bytes) = unsafe {
@@ -748,7 +760,7 @@ impl Hosted {
         self.alive(bytes);
         MADE[self.kind].fetch_add(1, Relaxed);
         MADE_BY[by as usize].fetch_add(1, Relaxed);
-        Some((texture, bytes))
+        Ok((texture, bytes))
     }
 
     /// Counts a texture of `bytes` of it made: alive, and by kind.
@@ -791,6 +803,8 @@ impl Hosted {
             entries: Default::default(),
             rest: self.rest,
             heap: AtomicU64::new(heap),
+            for_room: AtomicBool::new(false),
+            missed: Mutex::default(),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         };
         hosted.alive(bytes);
@@ -808,7 +822,7 @@ impl Hosted {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
     }
 
-    /// The host had no memory for it (it never will).
+    /// The host had no memory for it (this one is never made; [`again`]).
     pub(crate) fn unmade(&self) -> bool {
         matches!(self.made.get(), Some(None))
     }
@@ -1196,12 +1210,17 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
-    // copy, and its entry leaves: its views read null. So does one missed
-    // for want of the texture allocator (not settled in `made`): only an
-    // ask elsewhere (a slot, a drain) or a new placement tries it again.
-    if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
+    // copy: its entry waits for room ([`again`]), or leaves and its views
+    // read null. So does one missed for want of the texture allocator (not
+    // settled in `made` until here).
+    if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none()
+        && (!crate::resource::askagain::on() || late.hosted.give_up())
+    {
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);
+            if again::waits(late) {
+                return;
+            }
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
                 if its {
@@ -1291,6 +1310,15 @@ fn late_waits(_by_drain: bool) -> bool {
     false
 }
 
+/// Queues a read of `shape`'s levels at `address` for `hosted`, the texture of the entry there. Under the registry's
+/// lock: the queue's order is the registry's.
+fn queue_read(hosted: &Arc<Hosted>, shape: &Arc<Shape>, address: u64) {
+    hosted.queued.fetch_add(1, Relaxed);
+    let late = Late::new(hosted.clone(), shape.clone(), address);
+    with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame: crate::frame::current() }));
+    send_late(&late);
+}
+
 /// The texture thread's name ([`send_late`]).
 const TEXTURE_THREAD: &str = "leonida-textures";
 
@@ -1305,6 +1333,8 @@ enum Work {
     Read(Arc<Late>),
     /// Look at the textures that lack levels ([`filled`]).
     Look,
+    /// Place those again that the card had no room for ([`again`]).
+    Again,
 }
 
 /// Hands the texture thread its work, started at the first.
@@ -1318,6 +1348,7 @@ fn send(what: Work) {
                 match what {
                     Work::Read(late) => read_late(&late, false),
                     Work::Look => filled::look(),
+                    Work::Again => again::turn(),
                 }
             }
         };
@@ -1959,7 +1990,8 @@ pub(crate) fn placed(view: &View) {
     };
     let (kind, refill, others) = with_registry(|r| {
         let found = match r.entries.get(&address) {
-            Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
+            // (One the card had no room for is not filled again: another takes its place.)
+            Some(e) if e.key == key && e.first == first && !e.hosted.unmade() => (AGAIN, Some(e.hosted.clone())),
             Some(e) if e.key == key => (LEVELS, None),
             Some(_) => (OTHER, None),
             None => (NEW, None),
@@ -2022,6 +2054,7 @@ pub(crate) fn placed(view: &View) {
             );
             if let Some(old) = replaced {
                 old.hosted.leave();
+                again::over(&old.hosted);
             }
             told(address);
         } else if let Some(e) = r.entries.get_mut(&address)
@@ -4338,6 +4371,7 @@ pub(crate) struct Drained {
 pub(crate) fn take() -> Option<Drained> {
     let _zone = leonida_tracy::zone!("texture events: take for a submission");
     filled::ask();
+    again::ask();
     #[cfg(feature = "diagnostics")]
     {
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -5716,6 +5750,8 @@ mod slot_filter_tests {
                 entries: Default::default(),
                 rest: SHADER_READ,
                 heap: AtomicU64::new(0),
+                for_room: AtomicBool::new(false),
+                missed: Mutex::default(),
                 present: std::sync::atomic::AtomicU32::new(filled::NEVER_READ),
             })
         }
