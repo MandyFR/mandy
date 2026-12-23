@@ -143,6 +143,7 @@ pub(crate) mod fg_notice;
 mod fgcap;
 /// The waits of the thread that shows leonida's own generated pictures.
 mod fgclock;
+mod longsession;
 mod low_commit;
 #[cfg(windows)]
 pub mod nvprofile;
