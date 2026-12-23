@@ -813,7 +813,7 @@ pub struct SettingsManager {
 /// it (`leonida_hle::settings` `lod_scale_once`): the scale is a f32 at
 /// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
 /// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
-/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// (+0x5c7c855), while the object detail distance wanted another value
 /// for the whole session. The hold puts that value back where the title's
 /// per-frame consumer divides by it. The metres global at +0x6b520b0 is
 /// written only by the title's settings apply and never clobbered, so the
@@ -1755,7 +1755,7 @@ pub struct Hooks {
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
     /// The title's world LOD scale and the metres global beside it, which
-    /// the layer's `lod_scale` option holds (`apps/leonida` `hooks.rs`
+    /// the object detail distance holds (`apps/leonida` `hooks.rs`
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
