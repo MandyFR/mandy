@@ -2604,6 +2604,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     Some(RrPicture { dispatch, present: crate::queue::presented(), output: out as usize });
                 crate::rr::evaluated();
                 crate::rr::hit::evaluated(&decoded.given);
+                crate::rr::check::evaluated(upscale_no, decoded);
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();

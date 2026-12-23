@@ -25,6 +25,7 @@
 //! With `LEONIDA_RR_WATER` ([`water`], on by default) the title's
 //! water, drawn after its G-buffer, has its own surface in the guides.
 
+pub(crate) mod check;
 mod decode;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;

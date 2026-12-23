@@ -250,6 +250,11 @@ fn sizes() -> std::sync::MutexGuard<'static, Sizes> {
     SIZES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The scene's and the water's size last read back ([`super::check`]).
+pub(super) fn sizes_read() -> [Option<[u32; 2]>; 2] {
+    sizes().read.map(|read| read.map(|read| read.size))
+}
+
 /// Constants on their way from the card, held by the list that copies them: they are there once
 /// it has run, and still zeros if it never did.
 struct Landing {
@@ -468,6 +473,11 @@ pub(crate) fn keep(list: &HostList, source: Source, resource: Option<usize>, con
 /// Copies not made since the start, by [`NotCopied`].
 static NOT_COPIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// [`NOT_COPIED`]: for the texture's sake, the size's, and for want of one of ours.
+pub(super) fn not_copied_so_far() -> [u64; 3] {
+    std::array::from_fn(|i| NOT_COPIED[i].load(Relaxed))
+}
+
 /// Counts a dispatch that left no copy, and says each reason once.
 fn not_copied(source: Source, why: NotCopied) {
     let (i, why) = match why {
@@ -571,7 +581,7 @@ fn record(list: &HostList, found: &Found, slot: &Copied) {
 }
 
 /// A texture of ours, made in `state`.
-fn texture(
+pub(super) fn texture(
     device: &ID3D12Device,
     Kind { size, format }: Kind,
     flags: D3D12_RESOURCE_FLAGS,
@@ -650,6 +660,11 @@ impl Given {
 
     pub(super) fn water(&self) -> Option<&Copied> {
         self.water.as_ref().map(|c| &c.1)
+    }
+
+    /// The upscales the scene's and the water's were made ahead of.
+    pub(super) fn made_at(&self) -> [Option<u64>; 2] {
+        [&self.scene, &self.water].map(|c| c.as_ref().map(|c| c.0))
     }
 }
 

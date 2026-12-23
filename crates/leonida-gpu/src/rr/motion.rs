@@ -38,6 +38,8 @@ const SCENE_RAYS: u32 = 1;
 const WATER_RAYS: u32 = 2;
 const WATER: u32 = 4;
 const CAMERAS: u32 = 8;
+/// Only of the shader made for the check: a pixel in every 16 by 16 is written for it.
+const SAMPLES: u32 = 16;
 
 /// `LEONIDA_RR_SPECULAR_MOTION`: on unless `0`, `off`, `false` or `no`. Read once.
 pub(super) fn switch_on() -> bool {
@@ -77,9 +79,9 @@ pub(super) fn idle() {
     drop(old);
 }
 
-/// The pass's shader.
-fn source() -> String {
-    format!("#define CHECK 0\n{}{}", water::STANDS_HLSL, include_str!("motion.hlsl"))
+/// The pass's shader, with what the check asks of it ([`super::check`]) or without.
+fn source(check: bool) -> String {
+    format!("#define CHECK {}\n{}{}", u32::from(check), water::STANDS_HLSL, include_str!("motion.hlsl"))
 }
 
 /// The pass, made behind the decode pass's on its thread and only with the switch on.
@@ -89,7 +91,7 @@ static MADE: OnceLock<Option<decode::Pass>> = OnceLock::new();
 pub(super) fn make() {
     let _ = MADE.set((|| {
         let host = crate::host::host()?;
-        let code = crate::host::compile(&source(), s!("image_vectors"), s!("cs_5_1"))
+        let code = crate::host::compile(&source(super::check::on()), s!("image_vectors"), s!("cs_5_1"))
             .inspect_err(|e| tracing::warn!(error = %e, "DLSS Ray Reconstruction: the pass for the reflections' motion did not compile"))
             .ok()?;
         decode::build(&host.device, &code)
@@ -228,7 +230,12 @@ fn write(list: &HostList, guides: &Decoded, inputs: &Inputs<'_>) -> Result<std::
     let have = [(guides.given.scene().is_some(), SCENE_RAYS), (guides.given.water().is_some(), WATER_RAYS), (water.is_some(), WATER)]
         .iter()
         .fold(0, |have, (there, bit)| if *there { have | bit } else { have });
-    let words = constants(size, have, inputs.to_pixels, inputs.camera, inputs.before.as_ref());
+    let mut words = constants(size, have, inputs.to_pixels, inputs.camera, inputs.before.as_ref());
+    // (Made for this list alone, once a second, with the check on.)
+    let samples = super::check::wants_pixels().then(|| check_texture(device, size)).flatten();
+    if samples.is_some() {
+        words[2] |= SAMPLES;
+    }
     let views: [(Option<&ID3D12Resource>, DXGI_FORMAT); 7] = [
         (Some(&guides.normal_roughness), DXGI_FORMAT_R16G16B16A16_FLOAT),
         (Some(inputs.depth), depth),
@@ -252,7 +259,7 @@ fn write(list: &HostList, guides: &Decoded, inputs: &Inputs<'_>) -> Result<std::
             device.CreateShaderResourceView(texture, Some(&decode::srv(format)), at(i));
         }
         for (i, (texture, format)) in
-            [(Some(&output.texture), DXGI_FORMAT_R16G16_FLOAT), (None, DXGI_FORMAT_R32G32_FLOAT)].into_iter().enumerate()
+            [(Some(&output.texture), DXGI_FORMAT_R16G16_FLOAT), (samples.as_ref(), DXGI_FORMAT_R32G32_FLOAT)].into_iter().enumerate()
         {
             device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&decode::uav(format)), at(7 + i));
         }
@@ -265,6 +272,9 @@ fn write(list: &HostList, guides: &Decoded, inputs: &Inputs<'_>) -> Result<std::
         l.Dispatch(size[0].div_ceil(decode::GROUP), size[1].div_ceil(decode::GROUP), 1);
         l.ResourceBarrier(&[crate::host::transition(&output.texture, unordered, decode::READ)]);
     }
+    if let Some(samples) = &samples {
+        super::check::read(list, device, samples);
+    }
     list.keep(&heap);
     list.keep(inputs.depth);
     list.keep(inputs.vectors);
@@ -273,6 +283,13 @@ fn write(list: &HostList, guides: &Decoded, inputs: &Inputs<'_>) -> Result<std::
     }
     list.hold(Box::new(output.clone()));
     Ok(output)
+}
+
+/// The texture the pass writes a pixel in every 16 by 16 to, for the check.
+fn check_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let size = size.map(|side| side.div_ceil(super::check::EVERY));
+    let kind = Kind { size, format: DXGI_FORMAT_R32G32_FLOAT };
+    hit::texture(device, kind, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 }
 
 #[cfg(test)]
@@ -338,14 +355,18 @@ mod tests {
 
     #[test]
     fn the_shader_compiles_and_its_constants_are_in_order() {
-        if let Err(e) = crate::host::compile(&source(), s!("image_vectors"), s!("cs_5_1")) {
-            panic!("{e}");
+        for check in [false, true] {
+            if let Err(e) = crate::host::compile(&source(check), s!("image_vectors"), s!("cs_5_1")) {
+                panic!("check {check}: {e}");
+            }
         }
-        let text = source();
+        let text = source(true);
         let order = ["uint2 size;", "uint have;", "float2 to_pixels;", "float2 depth;", "float2 lens;", "float2 lens_before;"];
         let places: Vec<_> = order.iter().map(|m| text.find(m).unwrap_or_else(|| panic!("{m}"))).collect();
         assert!(places.is_sorted());
-        for (name, bit) in [("SCENE_RAYS", SCENE_RAYS), ("WATER_RAYS", WATER_RAYS), ("WATER", WATER), ("CAMERAS", CAMERAS)] {
+        for (name, bit) in
+            [("SCENE_RAYS", SCENE_RAYS), ("WATER_RAYS", WATER_RAYS), ("WATER", WATER), ("CAMERAS", CAMERAS), ("SAMPLES", SAMPLES)]
+        {
             assert!(text.lines().any(|line| line == format!("#define {name} {bit}u")), "{name}");
         }
     }
@@ -370,9 +391,15 @@ mod tests {
     /// The pass over `bands` on the software adapter, the camera a metre further right than before:
     /// the vectors across in the middle columns (7 and 8) of each band, in render pixels.
     fn run(bands: &[Band], have: u32, before: Option<View>) -> Option<Vec<[f32; 2]>> {
+        Some(run_checked(bands, have, before)?.0)
+    }
+
+    /// [`run`], and what the pass writes for the check where `have` asks for it.
+    #[allow(clippy::type_complexity)] // the two outputs
+    fn run_checked(bands: &[Band], have: u32, before: Option<View>) -> Option<(Vec<[f32; 2]>, Vec<[f32; 4]>)> {
         let size = [WIDE, 8 * bands.len() as u32];
         let mut gpu = warp()?;
-        let code = crate::host::compile(&source(), s!("image_vectors"), s!("cs_5_1")).unwrap();
+        let code = crate::host::compile(&source(true), s!("image_vectors"), s!("cs_5_1")).unwrap();
         let pass = decode::build(&gpu.device, &code).unwrap();
         let now = eye([1.0, 0.0, 0.0], 0.0);
         let (a, b) = (now.to_clip[2][2] as f32, now.to_clip[3][2] as f32);
@@ -401,9 +428,10 @@ mod tests {
         // Half a pixel a unit.
         let words = constants(size, have, [0.5, 0.5], &now, before.as_ref());
         let outputs = [two, DXGI_FORMAT_R32G32_FLOAT];
-        let out = &gpu.dispatch(&pass, &words, size, &inputs, &outputs)[0];
-        let middle = |band: usize| [7, 8].map(|x| out[(band * 8 + 4) * WIDE as usize + x][0] * 0.5);
-        Some((0..bands.len()).map(middle).collect())
+        let mut written = gpu.dispatch(&pass, &words, size, &inputs, &outputs);
+        let samples = written.pop()?;
+        let middle = |band: usize| [7, 8].map(|x| written[0][(band * 8 + 4) * WIDE as usize + x][0] * 0.5);
+        Some(((0..bands.len()).map(middle).collect(), samples))
     }
 
     /// Render pixels across of what is `far` metres away, for a metre of the eye.
@@ -471,6 +499,33 @@ mod tests {
         assert!((dry[0][0] - pixels(image(0, 2.0))).abs() < 0.02 && dry[9] == [-15.0; 2], "{dry:?}");
         let wet = run(&bands, WATER_RAYS | WATER, Some(eye([0.0; 3], 0.0))).unwrap();
         assert!((wet[9][0] - pixels(image(9, 2.0))).abs() < 0.02 && (wet[0][0] - 4.0).abs() < 1e-3, "{wet:?}");
+    }
+
+    #[test]
+    fn on_the_software_adapter_the_check_s_pixels_say_what_is_there_and_what_was_moved() {
+        // Pixels (0, 0), (0, 16), .. are looked at: the first row of every other band.
+        let dry = Band { z: 2.0, rough: 0.125, went: [3.0; 2], own: 8.0, glass: 0, water: false };
+        let bands = [
+            dry,
+            dry,
+            Band { rough: 0.75, z: 4.0, ..dry },
+            dry,
+            Band { water: true, glass: 255, z: 3.0, ..dry },
+            dry,
+            // (Its own vector is not the camera's step at this depth.)
+            Band { z: 8.0, ..dry },
+            dry,
+        ];
+        let have = SCENE_RAYS | WATER_RAYS | WATER | SAMPLES;
+        let Some((_, seen)) = run_checked(&bands, have, Some(eye([0.0; 3], 0.0))) else {
+            eprintln!("no WARP adapter: not tested");
+            return;
+        };
+        let two: Vec<[f32; 2]> = (0..4).map(|row| seen[row * WIDE as usize]).map(|p| [p[0], p[1]]).collect();
+        assert_eq!(two, [[-1.0, 1.0], [-2.0, 0.0], [1.0, 1.0], [-1.0, 0.0]]);
+        // Not asked for, nothing is written.
+        let (_, seen) = run_checked(&bands, have & !SAMPLES, Some(eye([0.0; 3], 0.0))).unwrap();
+        assert_eq!(seen[0][..2], [0.25; 2]);
     }
 
     #[test]
