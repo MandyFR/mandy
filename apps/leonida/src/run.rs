@@ -220,6 +220,7 @@ pub fn run(
     leonida_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     leonida_hle::modules::d3d12x::stacks_at_stall(leonida_loader::dump_stacks);
+    script_guard(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -325,6 +326,19 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// `LEONIDA_SCRIPT_GUARD` (on): two known places of the title's scripts that read through nothing go on. The handler
+/// counts, and the stall observer's thread says it.
+fn script_guard(hash: &str, base: usize) {
+    if !leonida_core::switch::on_by_default("LEONIDA_SCRIPT_GUARD") {
+        tracing::info!("script guard: off (LEONIDA_SCRIPT_GUARD)");
+    } else if leonida_loader::enable_script_guard(hash, base) {
+        leonida_hle::modules::d3d12x::notices_from(leonida_loader::script_guard_notice);
+        tracing::info!("script guard: on, for two known crashes of the story's missions");
+    } else {
+        tracing::info!("script guard: none for this build");
+    }
 }
 
 /// The title's caches as the game uses them, set before the title starts:

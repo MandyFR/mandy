@@ -729,6 +729,10 @@ unsafe fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
+    if crate::script_guard::recover(unsafe { &*(*info).ExceptionRecord }, unsafe { &mut *(*info).ContextRecord }) {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
     // SAFETY: as above.
     let (code, at) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ExceptionRecord).ExceptionAddress as usize) };
     if is_fatal(code) {
@@ -1054,6 +1058,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    if let Some(text) = crate::script_guard::for_the_report(record, context) {
+        line(text);
+    }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
@@ -1272,7 +1279,7 @@ fn walk_frames(context: CONTEXT, low: usize, high: usize, room: usize, mut frame
 
 /// Diagnostic pointers may be stale. Let Windows check the source range and
 /// discard partial reads instead of faulting again inside the crash reporter.
-fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
+pub(crate) fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
