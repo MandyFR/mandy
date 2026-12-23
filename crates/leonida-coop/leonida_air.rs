@@ -57,14 +57,26 @@ fn all_that_flies(base: u64, rvas: &RvaTable) -> Vec<Flies> {
     all
 }
 
-/// Takes a thing out of the air: it bursts nowhere. The title takes the object away as it does any of its own.
+/// The objects the title was asked to take away and still has: the object and its number.
+static ASKED_OUT: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+/// Takes a thing out of the air: it bursts nowhere. The title takes the object away as it does any of its own, some
+/// updates later, and has no mark on an object that it was asked, as it has on a vehicle: asked again while it is still
+/// there, it would take it away twice. So it is asked once.
 fn take_away(base: u64, rvas: &RvaTable, object: u64) {
-    if rvas.fn_destroy_entity != 0 && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, object) {
-        // SAFETY: the title's own call, on an object of its that is there.
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        destroy(object, 0);
+    let there = |object| trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, object);
+    let one = (object, entity_number(rvas, object));
+    let mut asked = ASKED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|a| there(a.0) && entity_number(rvas, a.0) == a.1);
+    if rvas.fn_destroy_entity == 0 || one.1 == 0 || !there(object) || asked.contains(&one) {
+        return;
     }
+    asked.push(one);
+    drop(asked);
+    // SAFETY: the title's own call, on an object of its that is there and that it was not asked for.
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    destroy(object, 0);
 }
 
 /// What `character` has in the air goes.
@@ -144,6 +156,8 @@ pub(crate) mod fake_air {
             (*air()).head[5] = &raw const (*air()).marks as u64;
             (*air()).head[6] = 1 << 16;
             (*air()).pool = &raw const (*air()).head as u64;
+            ASKED_OUT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            THEIRS_IN_THE_AIR.lock().unwrap_or_else(|e| e.into_inner()).clear();
             title.table.leonida_set_rva("thrown_pool", &raw const (*air()).pool as u64 - BASE);
         }
     }
@@ -199,6 +213,17 @@ pub(crate) mod fake_air {
         assert!(step(1_399).is_empty());
         assert_eq!(step(1_400), [charge]);
         assert!(others.iter().all(|o| t.live(*o)), "this player's and a passer-by's are the title's business");
+        // The title takes its time: what is still there, and comes nearer, is not asked for again, by whichever way.
+        t.keeps_all(true);
+        let slow = fires(friend, 9.0);
+        assert_eq!(step(2_000), [slow]);
+        assert!(step(2_036).is_empty() && step(3_000).is_empty());
+        take_from_the_air(BASE, &t.table, friend);
+        assert!(t.deleted().is_empty(), "nor when theirs bursts");
+        // Another one at its address is another one.
+        super::fake_title::renumber(slow);
+        assert_eq!(step(3_036), [slow]);
+        t.keeps_all(false);
         note_who_stands_for_the_others(std::iter::empty());
         fires(friend, 58.0);
         assert!(step(9_000).is_empty() && THEIRS_IN_THE_AIR.lock().unwrap().is_empty(), "they left");
