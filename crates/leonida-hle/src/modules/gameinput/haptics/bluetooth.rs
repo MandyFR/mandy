@@ -13,9 +13,8 @@
 //! of every Bluetooth output report. The reports go out evenly on a clock of
 //! our own, only while there is something to hear or feel.
 //!
-//! The report layouts, the buffer depths and the timing follow
-//! vingt-2/dualsense-companion (MIT), which measured them on Windows; the
-//! haptics report was first worked out by egormanga/SAxense.
+//! The report layouts, the buffer depths and the timing are others' measures
+//! (docs/credits.md).
 
 use std::time::Duration;
 

@@ -1,6 +1,6 @@
 //! The motors' part of a DualSense's vibration. It has no motors: it makes
 //! classic rumble on the actuators, and only while the audio haptics are off
-//! ("haptics select" in its reports; vingt-2/dualsense-companion). With them
+//! ("haptics select" in its reports). With them
 //! on, a report's motor bytes are not felt, on the cable or over Bluetooth.
 //! So while the haptics play, the title's motor effects (hits, shots, the
 //! scripts' pad shakes) are played here as part of them.

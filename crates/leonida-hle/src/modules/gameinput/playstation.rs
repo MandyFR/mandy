@@ -4323,6 +4323,9 @@ mod tests {
         let _guard = STATE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The test pads below are the speaker's too.
+        #[cfg(windows)]
+        let _routing = super::super::speaker::ROUTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -4699,6 +4702,9 @@ mod tests {
         let _guard = STATE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The test pads below are the speaker's too.
+        #[cfg(windows)]
+        let _routing = super::super::speaker::ROUTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
         struct Reset;
         impl Drop for Reset {
