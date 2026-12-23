@@ -7,7 +7,9 @@
 // more so the faster it goes, on the best of lines.
 //
 // Which of the title's moments a place belongs to is not taken for granted: the player's own way says it. What they went
-// between two updates, by their speed, is a time, and that of the clocks that shows the same time is the one.
+// between two updates, by their speed, is a time, and that of the clocks that shows the same time is the one. The cars of
+// the host's streets are read at the same update, and are of the same moment: their places are said with it too, and while
+// the host stands about on foot it is their way that tells.
 
 /// `LEONIDA_ONLINE_MOMENT=0`: the time of the update, as before.
 fn says_its_moment() -> bool {
@@ -43,8 +45,51 @@ const NO_HALT_MS: u32 = 90;
 /// Slower than this, in m/s, a way says nothing of a time.
 const TELLS_MPS: f32 = 4.0;
 
-/// How this PC's places get their time.
+/// Looked at so often before anything is taken for known.
+const TOLD_BY: u32 = 50;
+
+/// How far each of [`MOMENTS`] is from what somebody's way says, in ms, in the mean; how often that was looked at, and which
+/// it is taken for.
 #[derive(Clone, Copy, Debug)]
+struct Learnt {
+    off_ms: [f32; 4],
+    looked: u32,
+    is: usize,
+}
+
+impl Learnt {
+    const NOTHING: Self = Self { off_ms: [0.0; 4], looked: 0, is: 0 };
+
+    const fn knows(&self) -> bool {
+        self.looked >= TOLD_BY
+    }
+
+    /// Somebody went for `went_ms`, by their way, from a look when the four times were `were` to one when they are `are`.
+    fn learn(&mut self, went_ms: f32, were: [u32; 4], are: [u32; 4], from: &str) {
+        self.looked = self.looked.saturating_add(1);
+        for i in 0..4 {
+            let off = (are[i].wrapping_sub(were[i]) as i32 as f32 - went_ms).abs().min(30.0);
+            self.off_ms[i] += (off - self.off_ms[i]) * if self.looked < TOLD_BY { 0.1 } else { 0.02 };
+        }
+        let best = (0..4).min_by(|a, b| self.off_ms[*a].total_cmp(&self.off_ms[*b])).unwrap_or(0);
+        // (Not to and fro between two that are as good.)
+        if self.knows() && best != self.is && self.off_ms[best] + 0.3 < 0.7 * self.off_ms[self.is] {
+            tracing::info!(
+                "online: the places of this PC are those of {:?} (off by {:.1} ms; before {:?}, {:.1} ms), by {from}",
+                MOMENTS[best], self.off_ms[best], MOMENTS[self.is], self.off_ms[self.is]
+            );
+            self.is = best;
+        }
+    }
+}
+
+/// A car of the host's streets, as it was said last: its number, the four times then, where it was and how fast.
+type StreetCar = (u32, [u32; 4], [f32; 3], [f32; 3]);
+/// So many are looked at.
+const STREET_CARS: usize = 4;
+
+/// How this PC's places get their time.
+#[derive(Clone, Debug)]
 struct OwnMoments {
     /// The update before: its time, the title's clock, and where the player was, how fast.
     last: Option<(u32, u32, [f32; 3], [f32; 3])>,
@@ -52,16 +97,22 @@ struct OwnMoments {
     were: [u32; 4],
     /// This PC's clock less the title's, brought there little by little.
     ahead_ms: Option<f32>,
-    /// How far each is from what the player's way says, in ms, in the mean; and how often that was looked at.
-    off_ms: [f32; 4],
-    looked: u32,
-    is: usize,
+    /// What the player's own way says, and that of the streets' cars as long as the player's does not.
+    own: Learnt,
+    streets: Learnt,
+    cars: Vec<StreetCar>,
     said: Option<u32>,
 }
 
 impl OwnMoments {
     const fn new() -> Self {
-        Self { last: None, were: [0; 4], ahead_ms: None, off_ms: [0.0; 4], looked: 0, is: 0, said: None }
+        let (own, streets) = (Learnt::NOTHING, Learnt::NOTHING);
+        Self { last: None, were: [0; 4], ahead_ms: None, own, streets, cars: Vec::new(), said: None }
+    }
+
+    /// Which of [`MOMENTS`] the places are of.
+    const fn is(&self) -> usize {
+        if self.own.knows() { self.own.is } else { self.streets.is }
     }
 
     /// The time of what is read at the update of `now`, with the title's clock at `title` (0: not known), of a player at
@@ -89,22 +140,29 @@ impl OwnMoments {
         if let Some((_, _, from, was)) = before
             && let Some(went_ms) = way_in_ms(from, was, pos, vel)
         {
-            self.looked = self.looked.saturating_add(1);
-            for i in 0..4 {
-                let off = (since(are[i], were[i]) as f32 - went_ms).abs().min(30.0);
-                self.off_ms[i] += (off - self.off_ms[i]) * if self.looked < 50 { 0.1 } else { 0.02 };
-            }
-            let best = (0..4).min_by(|a, b| self.off_ms[*a].total_cmp(&self.off_ms[*b])).unwrap_or(0);
-            // (Not to and fro between two that are as good.)
-            if self.looked >= 50 && best != self.is && self.off_ms[best] + 0.3 < 0.7 * self.off_ms[self.is] {
-                tracing::info!(
-                    "online: the places of this PC are those of {:?} (off by {:.1} ms; before {:?}, {:.1} ms)",
-                    MOMENTS[best], self.off_ms[best], MOMENTS[self.is], self.off_ms[self.is]
-                );
-                self.is = best;
+            self.own.learn(went_ms, were, are, "its player's way");
+        }
+        self.say(are[self.is()])
+    }
+
+    /// The time of the places of the streets' cars that are read at this update, `now`; `None` when there was no update of
+    /// the player's just before. `cars`: the number, the place and the speed of each.
+    fn of_the_streets(&mut self, now: u32, cars: impl Iterator<Item = (u32, [f32; 3], [f32; 3])>) -> Option<u32> {
+        let age = |at: u32| now.wrapping_sub(at) as i32;
+        self.last.filter(|l| (0..50).contains(&age(l.0)))?;
+        if !self.own.knows() {
+            let were = std::mem::take(&mut self.cars);
+            for (id, pos, vel) in cars.filter(|c| dist3(c.2, [0.0; 3]) >= TELLS_MPS).take(STREET_CARS) {
+                let was = were.iter().find(|w| w.0 == id);
+                if let Some((_, times, from, was)) = was
+                    && let Some(went_ms) = way_in_ms(*from, *was, pos, vel)
+                {
+                    self.streets.learn(went_ms, *times, self.were, "that of the streets' cars");
+                }
+                self.cars.push((id, self.were, pos, vel));
             }
         }
-        self.say(are[self.is])
+        self.said.filter(|said| (-20..150).contains(&age(*said)))
     }
 
     /// Never before what was said already, or the others take it for an old one.
@@ -140,6 +198,15 @@ fn moment_of_own_place(rt: &mut CoopRuntime, now_ms: u64, local: &LocalCoopFrame
     rt.moments.of(now_ms as u32, title, pos, local.vel)
 }
 
+/// The time the places of the host's cars and people are said with, which this update read.
+fn moment_of_the_streets(rt: &mut CoopRuntime, now_ms: u32, vehs: &[WorldSyncEntity]) -> u32 {
+    if !says_its_moment() {
+        return now_ms;
+    }
+    let cars = vehs.iter().map(|v| (v.net_id, v.pos, v.vel));
+    rt.moments.of_the_streets(now_ms, cars).unwrap_or(now_ms)
+}
+
 #[cfg(test)]
 mod leonida_moment_tests {
     use super::*;
@@ -168,7 +235,7 @@ mod leonida_moment_tests {
         }
         let mean = off.iter().sum::<f32>() / off.len() as f32;
         let most = off.iter().map(|o| (o - mean).abs()).fold(0.0, f32::max);
-        (mean, most, MOMENTS[own.is])
+        (mean, most, MOMENTS[own.is()])
     }
 
     #[test]
@@ -211,6 +278,37 @@ mod leonida_moment_tests {
         // Nor before what was said of them meanwhile.
         own.said = Some(t + 420);
         assert_eq!(own.of(t + 417, t + 76, [0.0; 3], [20.0, 0.0, 0.0]), t + 421);
+    }
+
+    #[test]
+    fn a_host_on_foot_learns_it_from_the_cars_around() {
+        let mut own = OwnMoments::new();
+        let (mut now, mut dice, mut pictures, mut said_ms) = (10_000.0f32, 9u64, vec![], 0u32);
+        let mut part = || (crate::coop::splitmix64_next(&mut dice) >> 40) as f32 / (1u64 << 24) as f32;
+        let mut most = 0.0f32;
+        for i in 0..1_200usize {
+            now += 13.0 + 8.0 * part();
+            pictures.push(now);
+            let update = (now + 3.0 * part()) as u32;
+            // The title's clock is not known: harder still.
+            own.of(update, 0, [0.0; 3], [0.0; 3]);
+            if update - said_ms < 70 {
+                continue;
+            }
+            said_ms = update;
+            let at = pictures[i - 1.min(i)];
+            let car = |id: u32, v: f32| (id, [at * v / 1000.0, id as f32 * 9.0, 0.0], [v, 0.0, 0.0]);
+            let said = own.of_the_streets(update, [car(1, 9.0), car(2, 14.0), car(3, 0.0)].into_iter()).unwrap();
+            if i > 600 {
+                most = most.max((said as f32 - at).abs());
+            }
+        }
+        assert_eq!((MOMENTS[own.is()], own.own.looked), (Moment::UpdateBefore, 0));
+        assert!(most < 5.0, "{most} ms off");
+        // Their own way says more once they drive; and without an update there is no moment of one.
+        own.own = Learnt { looked: TOLD_BY, is: 1, ..Learnt::NOTHING };
+        assert_eq!(MOMENTS[own.is()], Moment::Title);
+        assert_eq!(own.of_the_streets(now as u32 + 5_000, std::iter::empty()), None);
     }
 
     #[test]

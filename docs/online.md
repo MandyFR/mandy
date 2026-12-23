@@ -311,7 +311,8 @@ goes another way than its nose does:
   to a picture off, now more, now less. At 100 km/h that is half a metre, and the car shivered by as much as those times
   differ. Now a place has the time it was made for. Which of the title's moments that is, the player's own way says: what
   they went between two updates, by their speed, is a time, and the clock that shows the same time is the one
-  (`crates/leonida-coop/leonida_moment.rs`; `LEONIDA_ONLINE_MOMENT=0`: as before).
+  (`crates/leonida-coop/leonida_moment.rs`; `LEONIDA_ONLINE_MOMENT=0`: as before). The host's traffic - cars, aircraft,
+  boats, people - is said with it as well, and tells it while the host is on foot.
 - How fast it turns is read from the title, and how that changes is foreseen, up to where the turn ends. What a packet says
   otherwise is made good as a door with a damper closes, and not at once (`crates/leonida-mp/src/course.rs`).
 - What stands here for it turns as fast as theirs, and a quarter of what is missing by the next picture besides, at a stand as

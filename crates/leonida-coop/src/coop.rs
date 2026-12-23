@@ -10189,7 +10189,8 @@ fn submit_host_world_sync_inner(
     if let Some((delta_vehs, delta_peds)) = delta_opt {
         // Leonida: with the time, for who reads it.
         let chunks = if rt.door.is_some() {
-            menyoo_mp_proto::streets::encode(rt.local_peer_id, &delta_vehs, &delta_peds, now_ms)
+            let at_ms = moment_of_the_streets(&mut rt, now_ms, vehs);
+            menyoo_mp_proto::streets::encode(rt.local_peer_id, &delta_vehs, &delta_peds, at_ms)
         } else {
             encode_world_sync_chunks(rt.local_peer_id, &delta_vehs, &delta_peds)
         };
@@ -22368,6 +22369,7 @@ include!("../leonida_reach_tests.rs");
 mod leonida_duo_tests {
     include!("../leonida_duo_tests.rs");
     include!("../leonida_slide_tests.rs");
+    include!("../leonida_traffic_tests.rs");
     include!("../leonida_doors_tests.rs");
     include!("../leonida_wheel_tests.rs");
 }
