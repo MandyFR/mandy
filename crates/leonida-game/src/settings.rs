@@ -159,6 +159,9 @@ pub enum Target {
     CrowdDensity,
     /// How many cars, driving and parked, likewise.
     TrafficDensity,
+    /// When a performance problem, or what holds the frame rate, is said on the picture
+    /// (`leonida_gpu::overlay::advisor`): 0 never, 1 a problem that lasts, 2 at all times.
+    PerfAlerts,
     /// The title's bias for its upscaler, which makes its textures as fine as the picture calls for
     /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Read with the title's first sampler.
     TextureSharpness,
@@ -224,6 +227,7 @@ impl Target {
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::NoLetterbox => Some("off"),
             Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::PerfAlerts => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
@@ -264,6 +268,7 @@ impl Target {
             | Target::HeatHaze
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::PerfAlerts
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -1191,6 +1196,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("LEONIDA_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "perf_alerts",
+        page: Page::Picture,
+        label: "Performance alerts",
+        about: "Auto: a word on the screen when a problem you can do something about lasts (the card's memory full, the memory it shares with the PC nearly gone, many shaders being prepared). Always: also what holds the frame rate, at all times. F11 puts it away. Off by default. At once.",
+        target: Target::PerfAlerts,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
+        when: When::Now,
+        env: Some("LEONIDA_PERF_ALERTS"),
     },
     Setting {
         key: "texture_sharpness",

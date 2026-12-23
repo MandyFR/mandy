@@ -152,7 +152,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["+display_mode", "resolution", "+stretch", "+skip_intro"]),
             ("look.section.sound", &["+steadier_sound"]),
-            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "trainer"]),
+            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
             ("look.section.settings", &["*export", "*import", "*restart"]),
         ],
     ),
@@ -1353,7 +1353,7 @@ mod tests {
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
-        "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
+        "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
     ];
 
     /// The key a row had in the layout's notation.

@@ -906,6 +906,36 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The performance alerts' key (`leonida_gpu::overlay::advisor::hotkey`):
+/// a press puts the alert shown away for the rest of the session, or with
+/// `perf_alerts = always` hides and shows the line. The title keeps the key
+/// when the press did nothing (the option off, or no alert shown), and F1's
+/// menu hears it first.
+const ALERT_KEY: u8 = 0x7A;
+
+fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == ALERT_KEY);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        TAKEN.store(leonida_gpu::overlay::advisor::hotkey(), Ordering::Relaxed);
+    }
+    if held && TAKEN.load(Ordering::Relaxed) {
+        keys.retain(|k| k.virtual_key != ALERT_KEY);
+    }
+    keys
+}
+
+#[test]
+fn the_alert_key_is_the_one_the_alerts_name_and_the_titles_with_nothing_shown() {
+    let name = leonida_menu::input::function_name(ALERT_KEY);
+    assert_eq!(name.as_deref(), Some(leonida_gpu::overlay::advisor::DISMISS_KEY));
+    let key = |virtual_key| KeyState { scan_code: 0, code_point: 0, virtual_key, dead_key: false };
+    let kept = alert_key(vec![key(ALERT_KEY), key(b'W')]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [ALERT_KEY, b'W']);
+    assert_eq!(alert_key(Vec::new()).len(), 0);
+}
+
 /// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
 #[cfg(any(test, feature = "diagnostics"))]
 const RECORD_KEYS: [u8; 2] = [0x76, 0x77];
@@ -1640,6 +1670,8 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay owns input.
         let blocked = menu_input(&for_menu, &keys);
+        // The alerts' key, once the menu had them all (a key being chosen there is its own).
+        let keys = if blocked { keys } else { alert_key(keys) };
         // The buttons the player gave another press, last: the menus read them as they are.
         let wanted = remap::wanted(crate::vehicle::pad_set);
         lock(&self.remaps).apply(&wanted, &mut pads, !blocked, crate::settings::is_open(), crate::vehicle::player_plays);

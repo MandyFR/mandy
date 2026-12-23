@@ -483,6 +483,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        // One of the option's own values, by its text or its number.
+        Target::PerfAlerts => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
         Target::NvapiCvv
         | Target::Trainer
@@ -611,6 +613,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NoVignette | Target::NoLetterbox | Target::DepthOfField | Target::HeatHaze => {}
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::PerfAlerts => {
+            use leonida_gpu::overlay::advisor::{Mode, set_mode};
+            set_mode(Mode::from_setting(value));
+        }
         Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
@@ -653,6 +659,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "always" => Some("menu.choice.always"),
         "unlimited" => Some("menu.choice.unlimited"),
         "red" => Some("menu.choice.red"),
         "orange" => Some("menu.choice.orange"),
@@ -701,6 +708,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => leonida_gpu::nvapi::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
+        Target::PerfAlerts => leonida_gpu::overlay::advisor::status(),
         Target::PicturePreset
         | Target::Language
         | Target::FirstPerson
@@ -1427,6 +1435,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HeatHaze
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::PerfAlerts
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -1492,6 +1501,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HeatHaze
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::PerfAlerts
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
