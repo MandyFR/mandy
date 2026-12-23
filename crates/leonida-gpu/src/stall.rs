@@ -331,9 +331,8 @@ fn ask_the_device(report: u64, s: u64, asked: u64) -> bool {
 /// inside the driver. Never makes the device to ask it. Adapted from a GPL-3.0-or-later port (docs/credits.md).
 fn lost(s: u64, frame: u64) {
     let Some(host) = crate::host::host_if_initialized() else { return };
-    // SAFETY: a plain query.
-    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
-        crate::host::fail(format_args!(
+    if crate::host::removal::gone(host) {
+        crate::host::removal::fail_in_flight(format!(
             "host GPU device removed while no frame began for {s} s (frame {frame}), submissions started {}, finished {}",
             crate::host::started(),
             crate::host::finished()

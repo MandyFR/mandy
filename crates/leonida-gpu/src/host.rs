@@ -865,6 +865,7 @@ impl Spans {
 
 mod cardstand;
 mod copy_stream;
+pub(crate) mod removal;
 pub(crate) mod sendprep;
 pub(crate) mod coldspare;
 
@@ -12238,8 +12239,7 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if removal::gone(self) {
                     crate::ending::claim("host GPU device removed after submissions sent ahead");
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
@@ -13926,7 +13926,7 @@ impl Host {
                     }
                     sent
                 }
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+                Err(e) => removal::fail_sent(runs, format!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
@@ -14055,8 +14055,8 @@ impl Host {
                                     tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                                 }
                                 WaitSlice::Failed(code) => {
-                                    if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
-                                        fail(format_args!("host GPU device removed while a host submission waited for the card"));
+                                    if host_if_initialized().is_some_and(removal::gone) {
+                                        removal::fail_sent(runs, "host GPU device removed while a host submission waited for the card".to_owned());
                                     }
                                     fail(format_args!(
                                         "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
@@ -14070,7 +14070,7 @@ impl Host {
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
                     // is freed on that count, under lists that may run.
-                    Err(e) => fail(format_args!("a synchronous submission could not be sent and waited for ({e})")),
+                    Err(e) => removal::fail_sent(runs, format!("a synchronous submission could not be sent and waited for ({e})")),
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -14137,8 +14137,7 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+        if removal::gone(self) {
             crate::ending::claim("host GPU device removed after a submission");
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
@@ -17043,11 +17042,11 @@ fn wait_long(event: HANDLE, what: &str) {
         match wait_card_bounded(
             60,
             |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
-            || host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()),
+            || host_if_initialized().is_some_and(removal::gone),
         ) {
             CardWaitOutcome::Signaled => return,
             CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!("host GPU device removed while {what} waited for the card"));
+                removal::fail_in_flight(format!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
                 #[cfg(feature = "diagnostics")]
@@ -17090,10 +17089,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 }
                 res
             },
-            || {
-                // SAFETY: a plain query.
-                host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
-            },
+            || host_if_initialized().is_some_and(removal::gone),
         );
         match outcome {
             CardWaitOutcome::Signaled => {
@@ -17103,7 +17099,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 return;
             }
             CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!("host GPU device removed while {what} waited for the card"));
+                removal::fail_in_flight(format!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
                 #[cfg(feature = "diagnostics")]

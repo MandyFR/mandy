@@ -2049,8 +2049,8 @@ fn make_feature(
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_u32(c"DLSS.Roughness.Mode", 1);
         map.set_u32(c"DLSS.Use.HW.Depth", 1);
-        // Ray reconstruction's own presets (D, E): E, its newer model, at
-        // every quality, unless LEONIDA_DLSS_RR_PRESET asks another.
+        // Ray reconstruction's own presets (D, E, F): E at every quality,
+        // unless LEONIDA_DLSS_RR_PRESET asks another.
         let preset = rr_preset();
         for hint in [
             c"RayReconstruction.Hint.Render.Preset.DLAA",
@@ -2104,6 +2104,7 @@ fn make_feature(
         preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = rr,
+        ray_reconstruction_preset = rr.then(|| preset_name(rr_preset())),
         others_alive = CREATED.load(Relaxed).saturating_sub(RELEASED.load(Relaxed) + 1),
         "DLSS: feature made"
     );
@@ -2165,13 +2166,40 @@ fn rr_hold_frames() -> u64 {
     })
 }
 
-/// Ray reconstruction's preset hint: `LEONIDA_DLSS_RR_PRESET` (`D`, `E`, a
-/// number, `0` for NGX's own), else E.
+const RR_PRESET_E: u32 = 5;
+const RR_PRESET_F: u32 = 6;
+/// The first driver with the model F of ray reconstruction, in hundredths (580.00).
+const RR_PRESET_F_MIN_DRIVER: u32 = 58_000;
+
+/// Ray reconstruction's preset hint: `LEONIDA_DLSS_RR_PRESET` (`D`, `E`, `F`,
+/// a number, `0` for NGX's own), else E.
 fn rr_preset() -> u32 {
-    const E: u32 = 5;
-    match std::env::var("LEONIDA_DLSS_RR_PRESET") {
-        Ok(v) => parse_preset(Some(&v)).ok().filter(|_| !v.trim().is_empty()).unwrap_or(E),
-        Err(_) => E,
+    let asked = std::env::var("LEONIDA_DLSS_RR_PRESET").ok();
+    let (preset, fallback) =
+        rr_preset_for(asked.as_deref(), || crate::host::host().and_then(|h| h.nvidia_driver_version()));
+    if let Some(version) = fallback {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "DLSS Ray Reconstruction: NVIDIA driver {}.{:02} is below 580.00, preset E is asked instead of F",
+                version / 100,
+                version % 100
+            );
+        });
+    }
+    preset
+}
+
+/// The hint for what is asked and the driver's version if it forced E instead of F.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn rr_preset_for(asked: Option<&str>, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
+    let preset = asked.filter(|v| !v.trim().is_empty()).and_then(|v| parse_preset(Some(v)).ok()).unwrap_or(RR_PRESET_E);
+    if preset != RR_PRESET_F {
+        return (preset, None);
+    }
+    match driver() {
+        Some(v) if v != 0 && v < RR_PRESET_F_MIN_DRIVER => (RR_PRESET_E, Some(v)),
+        _ => (RR_PRESET_F, None),
     }
 }
 
@@ -3037,7 +3065,7 @@ mod tests {
         assert!(!last.stays(8, 100, 200, 1, false) && !last.stays(8, 101, 199, 1, false));
     }
 
-    use super::{History, Preset, asked_preset, newer_model_of, parse_negate_jitter, parse_preset, perf_quality, preset_for, preset_name};
+    use super::{History, Preset, asked_preset, newer_model_of, parse_negate_jitter, parse_preset, perf_quality, preset_for, preset_name, rr_preset_for};
     use super::{MaskPlan, mask_plan, parse_reactive, texture_state};
 
     #[test]
@@ -3347,6 +3375,27 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn ray_reconstruction_has_a_preset_of_its_own_and_f_needs_its_driver() {
+        for raw in [None, Some(""), Some("  "), Some("E"), Some(" e "), Some("5"), Some("Z")] {
+            assert_eq!(rr_preset_for(raw, || panic!("no probe needed")), (5, None), "{raw:?}");
+        }
+        for (raw, hint) in [("0", 0), ("d", 4), ("4", 4)] {
+            assert_eq!(rr_preset_for(Some(raw), || panic!("no probe needed")), (hint, None));
+        }
+        for raw in ["F", " f ", "6"] {
+            for (driver, expected) in [
+                (None, (6, None)),
+                (Some(0), (6, None)),
+                (Some(58_000), (6, None)),
+                (Some(62_140), (6, None)),
+                (Some(57_999), (5, Some(57_999))),
+            ] {
+                assert_eq!(rr_preset_for(Some(raw), || driver), expected, "{raw} with {driver:?}");
+            }
+        }
     }
 
     #[test]

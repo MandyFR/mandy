@@ -178,7 +178,8 @@ pub fn run(
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
-    leonida_hle::modules::xmem::reserve_low4g_cushion();
+    // `main` reserved its place first of all: this is the second try.
+    leonida_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
     // Release DualSense adaptive triggers and stop pad rumble, and let a save under way be written, if `run`
     // returns normally or unwinds after startup.
     struct PadReleaseGuard;
@@ -1108,6 +1109,36 @@ mod display_mode_var_tests {
     }
 }
 
+/// The model kept by the menu for DLSS Super Resolution, as `LEONIDA_DLSS_PRESET` takes it.
+fn dlss_preset_var(kept: &str) -> Option<&'static str> {
+    ["J", "L", "M", "auto"].into_iter().find(|v| *v == kept)
+}
+
+/// The model kept by the menu for Ray Reconstruction, as `LEONIDA_DLSS_RR_PRESET` takes it.
+fn rr_preset_var(kept: &str) -> Option<&'static str> {
+    ["D", "F"].into_iter().find(|v| *v == kept)
+}
+
+#[cfg(test)]
+#[test]
+fn each_dlss_feature_takes_its_own_model_and_no_shader_is_made_again_for_it() {
+    for kept in ["J", "L", "M", "auto"] {
+        assert_eq!(dlss_preset_var(kept), Some(kept));
+    }
+    for kept in ["D", "F"] {
+        assert_eq!(rr_preset_var(kept), Some(kept));
+        assert_eq!(dlss_preset_var(kept), None, "a model of the other's");
+    }
+    // The defaults, and what no feature has, are passed on to neither.
+    for kept in ["", "K", "E", "A", "13", "default"] {
+        assert_eq!((dlss_preset_var(kept), rr_preset_var(kept)), (None, None), "{kept:?}");
+    }
+    // What the prepared shaders are made for does not take them in.
+    for var in ["LEONIDA_DLSS_PRESET", "LEONIDA_DLSS_RR_PRESET"] {
+        assert!(!leonida_shader::SWITCHES.contains(&var), "{var}");
+    }
+}
+
 /// What `LEONIDA_FG_BACKEND` is given for the frame generation path kept by the
 /// menu: "own" is leonida's own (NGX), as "ngx" written there by hand;
 /// nothing for a menu never touched or on "auto", so that
@@ -1142,7 +1173,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| leonida_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 16] = [
         ("controls", "LEONIDA_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1202,6 +1233,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("skip_intro", "LEONIDA_SKIP_INTRO", |v| (v == "1").then_some("1")),
         ("steadier_sound", "LEONIDA_STEADIER_SOUND", |v| (v == "1").then_some("1")),
         ("display_mode", "LEONIDA_DISPLAY_MODE", display_mode_var),
+        // The models of DLSS Super Resolution and of Ray Reconstruction, apart; the defaults (K, E) are kept nowhere.
+        ("dlss_preset", "LEONIDA_DLSS_PRESET", dlss_preset_var),
+        ("rr_preset", "LEONIDA_DLSS_RR_PRESET", rr_preset_var),
     ];
     for (key, var, to) in vars {
         // An empty variable counts as unset, as for the menu (`settings::extra`'s `fixed`).
