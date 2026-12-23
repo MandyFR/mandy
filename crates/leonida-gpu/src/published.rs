@@ -56,6 +56,12 @@ impl<T> Published<T> {
         }
     }
 
+    /// The value if it is there now. A thread that makes it is not waited for:
+    /// for counts, which may miss one.
+    pub(crate) fn there(&self) -> Option<&T> {
+        self.value.get()
+    }
+
     /// The value, made by `make` if it is not there (`None`: it could not be
     /// made, and the next ask tries again). `published` runs once the value
     /// can be read, still ahead of every thread that waits in [`Self::get`].

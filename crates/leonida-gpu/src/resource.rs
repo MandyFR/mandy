@@ -2059,8 +2059,7 @@ pub(crate) fn own_targets() -> u64 {
         .filter_map(|&at| {
             // SAFETY: a texture leaves the table before it is freed, under the
             // lock held here (`Drop for Resource`).
-            let made = unsafe { &*(at as *const Resource) }.host.made.try_lock().ok()?;
-            let (host, twins) = made.as_ref()?;
+            let (host, twins) = unsafe { &*(at as *const Resource) }.host.made.there()?;
             let own = if host.pooled || crate::residency::for_texture_flags(host.flags).is_none() { 0 } else { host.bytes };
             Some(own + twins.as_ref().map_or(0, twin))
         })
