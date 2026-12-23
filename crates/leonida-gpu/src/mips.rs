@@ -1475,7 +1475,84 @@ pub fn reads_pending(handle: u64) -> bool {
 
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
+///
+/// With `LEONIDA_MIPS_RELEASE_BESIDE` a thread of its own does it ([`going`]):
+/// the title asks for nothing more of the handle, and nothing it does next
+/// waits for what the release undoes. Later than the title's call, never
+/// earlier: the handle's number is no other's until then, its texture is in
+/// the store as a shown one (a change that wants it finds it there), and the
+/// slots that show it still are told released a little later, or show
+/// another by then.
 pub fn release(handle: u64) {
+    if !going::beside(handle) {
+        release_now(handle);
+    }
+}
+
+/// The releases made beside the title's thread (`LEONIDA_MIPS_RELEASE_BESIDE`,
+/// off by default), in the order asked.
+mod going {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Going {
+        handles: Vec<u64>,
+        /// The thread waits for the next: it is to be woken.
+        idle: bool,
+    }
+
+    static GOING: Mutex<Going> = Mutex::new(Going { handles: Vec::new(), idle: false });
+    static ASKED: Condvar = Condvar::new();
+
+    /// Whether the thread runs: asked for, and started at the first release.
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_MIPS_RELEASE_BESIDE")
+                && std::thread::Builder::new().name("leonida-mips-release".into()).spawn(serve).is_ok();
+            if on {
+                tracing::info!("mip handles: released by a thread beside the title's (LEONIDA_MIPS_RELEASE_BESIDE)");
+            }
+            on
+        })
+    }
+
+    /// `handle` left to the thread; false: the caller releases it.
+    pub(super) fn beside(handle: u64) -> bool {
+        if !on() {
+            return false;
+        }
+        let wake = {
+            let mut g = GOING.lock().unwrap_or_else(|e| e.into_inner());
+            g.handles.push(handle);
+            std::mem::take(&mut g.idle)
+        };
+        if wake {
+            ASKED.notify_one();
+        }
+        true
+    }
+
+    fn serve() {
+        let mut batch = Vec::new();
+        loop {
+            {
+                let mut g = GOING.lock().unwrap_or_else(|e| e.into_inner());
+                while g.handles.is_empty() {
+                    g.idle = true;
+                    g = ASKED.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.idle = false;
+                std::mem::swap(&mut g.handles, &mut batch);
+            }
+            for handle in batch.drain(..) {
+                super::release_now(handle);
+            }
+        }
+    }
+}
+
+/// [`release`], now.
+fn release_now(handle: u64) {
     let gone = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
