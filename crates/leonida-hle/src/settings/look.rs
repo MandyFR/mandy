@@ -348,9 +348,9 @@ pub(super) fn key_label(control: usize) -> String {
     leonida_core::i18n::lookup(&format!("look.key.{key}")).unwrap_or(key).to_owned()
 }
 
-/// The keys bound to a control, as shown.
+/// The keys bound to a control, as shown: the player's keyboard's signs.
 pub(super) fn key_text(control: usize) -> String {
-    match mouse::binding_text(mouse::CONTROLS[control].key) {
+    match mouse::shown_binding(mouse::CONTROLS[control].key) {
         Some(text) if text != "none" => text,
         _ => t("look.key.none").to_owned(),
     }

@@ -161,6 +161,9 @@ pub fn run(
                 leonida_game::prompts::use_bound_keys(
                     leonida_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                leonida_game::prompts::use_printed_signs(
+                    leonida_hle::modules::gameinput::mouse::printed_signs(),
+                );
             }
             
             if let Some(b) = build {

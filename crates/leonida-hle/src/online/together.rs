@@ -195,7 +195,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The key that says yes, as shown; none when none does.
 fn key_text() -> Option<String> {
-    mouse::binding_text("online_accept").filter(|key| key != "none" && key != "(unbound)")
+    mouse::shown_binding("online_accept").filter(|key| key != "none" && key != "(unbound)")
 }
 
 /// A poll of the keyboard over the game: the key says yes to what is held out, when it goes down.

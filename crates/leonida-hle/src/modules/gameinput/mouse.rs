@@ -713,6 +713,63 @@ fn vk_name(vk: u8) -> String {
     }
 }
 
+/// What the player's own keyboard prints on key `vk`, where that is a sign of its layout: the keys right of the letters,
+/// left of the 1 and beside the left Shift. Their names here are a US keyboard's: on an AZERTY one `$` was called
+/// "Semicolon", and `!` had no name at all. `to_char` is the layout's (`MapVirtualKeyExW`): the character without
+/// Shift, its highest bit set for an accent that waits for a letter. None for a key with no sign, which keeps its name.
+fn sign_on_key(vk: u8, to_char: impl Fn(u8) -> u32) -> Option<String> {
+    if !matches!(vk, 0xBA..=0xC2 | 0xDB..=0xDF | 0xE1 | 0xE2) {
+        return None;
+    }
+    let sign = char::from_u32(to_char(vk) & 0xFFFF).filter(|c| !c.is_control() && !c.is_whitespace())?;
+    // A letter as the other keys' (`Ù`), unless its capital is two (`ß`).
+    let mut capital = sign.to_uppercase();
+    match (capital.next(), capital.next()) {
+        (Some(one), None) => Some(one.to_string()),
+        _ => Some(sign.to_string()),
+    }
+}
+
+/// What the layout of the window in front (none: this thread's) has on key `vk` ([`sign_on_key`]).
+#[cfg(windows)]
+fn layout_char(vk: u8) -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries; with no window in front the thread is 0, which is this one.
+    unsafe {
+        let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()));
+        MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, layout)
+    }
+}
+
+#[cfg(not(windows))]
+fn layout_char(_: u8) -> u32 {
+    0
+}
+
+/// The keys whose sign is the layout's, with it: for the button pictures of the game (`leonida_game::prompts`).
+pub fn printed_signs() -> Vec<(u8, String)> {
+    (0xBA..=0xE2).filter_map(|vk| Some((vk, sign_on_key(vk, layout_char)?))).collect()
+}
+
+/// `text` ([`binding_text`]) with each key as the player's keyboard has it ([`sign_on_key`]). Signs stand between
+/// points: a comma among commas is not seen.
+fn as_printed(text: &str, to_char: impl Fn(u8) -> u32) -> String {
+    let mut apart = ", ";
+    let keys: Vec<String> = text
+        .split(',')
+        .map(str::trim)
+        .map(|name| match parse_vk(name).and_then(|vk| sign_on_key(vk, &to_char)) {
+            Some(sign) => {
+                apart = " \u{b7} ";
+                sign
+            }
+            None => name.to_owned(),
+        })
+        .collect();
+    keys.join(apart)
+}
+
 fn normalize_rebind_vk(vk: u8) -> u8 {
     match vk {
         0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
@@ -1584,6 +1641,11 @@ pub(crate) fn binding_text(control_key: &str) -> Option<String> {
         "(unbound)" => Some("none".to_owned()),
         _ => Some(shown),
     }
+}
+
+/// [`binding_text`] for the player to read: the keys as their own keyboard has them. The file keeps its names.
+pub(crate) fn shown_binding(control_key: &str) -> Option<String> {
+    binding_text(control_key).map(|text| as_printed(&text, layout_char))
 }
 
 /// A key text from a settings file checked and written the way the file
@@ -4542,6 +4604,66 @@ pub(crate) mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    /// What `MapVirtualKeyExW` answers for a French (AZERTY), a German and a Russian layout.
+    fn on(layout: &'static [(u8, u32)]) -> impl Fn(u8) -> u32 {
+        move |vk| layout.iter().find(|&&(key, _)| key == vk).map_or(0, |&(_, c)| c)
+    }
+    const AZERTY: &[(u8, u32)] = &[
+        (0xBA, '$' as u32),
+        (0xBB, '=' as u32),
+        (0xBC, ',' as u32),
+        (0xBE, ';' as u32),
+        (0xBF, ':' as u32),
+        (0xC0, '\u{f9}' as u32),
+        (0xDB, ')' as u32),
+        (0xDC, '*' as u32),
+        (0xDD, 0x8000_0000 | '^' as u32),
+        (0xDE, '\u{b2}' as u32),
+        (0xDF, '!' as u32),
+        (0xE2, '<' as u32),
+    ];
+
+    #[test]
+    fn a_sign_is_shown_as_the_players_keyboard_has_it() {
+        let shown = |text: &str| as_printed(text, on(AZERTY));
+        assert_eq!(shown("Semicolon"), "$");
+        assert_eq!(shown("0xDF"), "!");
+        assert_eq!(shown("0xE2"), "<");
+        assert_eq!(shown("Grave"), "\u{d9}", "a letter as the others are written");
+        assert_eq!(shown("RBracket"), "^", "an accent that waits for a letter");
+        // The layout has no such key: its name.
+        assert_eq!(shown("Minus"), "Minus");
+        // Keys with no sign of the layout's, and those that are not keys.
+        for text in ["W", "5", "Space", "Num5", "NumAdd", "F6", "Mouse4", "LShift", "none"] {
+            assert_eq!(shown(text), text);
+        }
+        assert_eq!(shown("W, Up"), "W, Up");
+        assert_eq!(shown("C, Comma"), "C \u{b7} ,");
+        // Other layouts; one that answers nothing leaves the names.
+        assert_eq!(as_printed("Semicolon", on(&[(0xBA, 0xFC)])), "\u{dc}");
+        assert_eq!(as_printed("LBracket", on(&[(0xDB, 0xDF)])), "\u{df}", "its capital is two letters");
+        assert_eq!(as_printed("Semicolon", on(&[(0xBA, 0x416)])), "\u{416}");
+        assert_eq!(as_printed("Semicolon, 0xDF", |_| 0), "Semicolon, 0xDF");
+        assert_eq!(as_printed("Slash", |_| 0x20), "Slash");
+    }
+
+    #[test]
+    #[ignore = "prints what this PC's own keyboard layout answers"]
+    fn the_signs_of_this_keyboard() {
+        for (vk, sign) in printed_signs() {
+            println!("{:<10} {vk:#04x} {sign}", vk_name(vk));
+        }
+    }
+
+    /// What is shown is not what is written: the file's names are read on every keyboard.
+    #[test]
+    fn the_file_keeps_the_names_it_is_read_by() {
+        for (vk, _) in AZERTY {
+            assert_eq!(parse_vk(&vk_name(*vk)), Some(*vk));
+            assert_eq!(clean_binding(&vk_name(*vk)), Some(vk_name(*vk)));
+        }
     }
 
     #[test]

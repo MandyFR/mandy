@@ -148,6 +148,8 @@ const LABEL_MARGIN_TWIPS: i32 = 250;
 /// The tallest a row of a label is drawn: half the cell, so that a letter
 /// and a sign of one key are drawn the same height.
 const TALLEST_ROW_TWIPS: f64 = 640.0;
+/// The largest an em is drawn, twice a letter's: a full stop as tall as a letter would be a black disc.
+const LARGEST_EM_TWIPS: f64 = 1830.0;
 /// The distance between a label's two rows, in ems.
 const ROW_EMS: f64 = 1.05;
 
@@ -220,8 +222,18 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             let at = usize::from(letter.wrapping_sub(b'A'));
             LETTERS.get(at..=at)?
         }
-        _ => return None,
+        // The keys whose sign is the layout's ([`use_printed_signs`]).
+        _ => return SIGNS.get()?.iter().find(|(key, _)| *key == virtual_key).map(|(_, sign)| sign.as_str()),
     })
+}
+
+/// What the player's keyboard prints on the keys whose sign each layout has its own of. Unset: those keys have no label.
+static SIGNS: OnceLock<Vec<(u8, String)>> = OnceLock::new();
+
+/// Has the prompts name those keys by `signs`: a control bound to one kept its gamepad picture among the key caps.
+/// Called before the hook is placed; `false` when given already.
+pub fn use_printed_signs(signs: Vec<(u8, String)>) -> bool {
+    SIGNS.set(signs).is_ok()
 }
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
@@ -348,7 +360,8 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
     let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
     let scale = (room / widest)
         .min(room / (bottom - top))
-        .min(TALLEST_ROW_TWIPS / tallest_row);
+        .min(TALLEST_ROW_TWIPS / tallest_row)
+        .min(LARGEST_EM_TWIPS);
     let middle = f64::from(CELL_TWIPS) / 2.0;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
@@ -1068,6 +1081,17 @@ mod tests {
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }
 
+    #[test]
+    fn a_key_of_signs_is_named_by_the_players_keyboard() {
+        use super::{labels_for, use_printed_signs};
+        let bound = vec![(PadControl::B, vec![0xDF]), (PadControl::Y, vec![0xBD, b'F'])];
+        assert_eq!(labels_for(Some(&bound), &[PadControl::B]), None, "not told of the keyboard");
+        assert!(use_printed_signs(vec![(0xBA, "$".into()), (0xDF, "!".into())]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::B]), Some(vec!["!"]));
+        // A key this keyboard has not: the next one bound.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::Y]), Some(vec!["F"]));
+    }
+
     fn line(x: i32, y: i32) -> Edge {
         Edge::Line(Point { x, y })
     }
@@ -1088,6 +1112,17 @@ mod tests {
                 ],
             }])
         );
+    }
+
+    #[test]
+    fn a_small_sign_is_drawn_twice_a_letters_size_at_the_most() {
+        // A full stop: a tenth of an em, not blown up to a letter's height.
+        let edge = |x: f64, y: f64| Edge::Line([x, y]);
+        let stop = Contour { start: [0.0, 0.0], edges: vec![edge(0.0, 0.1), edge(0.1, 0.1), edge(0.1, 0.0), edge(0.0, 0.0)] };
+        let glyphs = HashMap::from([('.', Glyph { contours: vec![stop], advance_ems: 0.3 })]);
+        let label = label(&["."], &glyphs).unwrap();
+        let across: Vec<i32> = label[0].points().map(|p| p.x).collect();
+        assert_eq!(across.iter().max().unwrap() - across.iter().min().unwrap(), 183);
     }
 
     #[test]

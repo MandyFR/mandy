@@ -70,6 +70,8 @@ In an [online session](online.md), **Y** opens the chat over the game (`online_c
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Leonida\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game. Edited with the game open, the file keeps your lines when F1 changes another one.
 
+F1 and the key caps on the screen show the signs of your own keyboard (`$` and `!` on an AZERTY one). The file has names that are the same on every keyboard, those of a US one: `Semicolon`, or the key's number (`0xDF`) where it has none.
+
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LEONIDA_PROMPTS=auto` (the default) key caps are chosen at start when `LEONIDA_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Leonida\bin\launch.ps1`:
 ```powershell

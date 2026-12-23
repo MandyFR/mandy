@@ -929,7 +929,7 @@ pub(crate) fn draft() -> Option<String> {
 
 /// The keys that open the chat, as shown; none when none does.
 pub(crate) fn chat_key() -> Option<String> {
-    mouse::binding_text("online_chat").filter(|key| key != "none")
+    mouse::shown_binding("online_chat").filter(|key| key != "none")
 }
 
 /// What a poll did with the chat over the game.
