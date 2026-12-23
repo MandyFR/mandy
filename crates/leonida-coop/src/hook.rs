@@ -39264,7 +39264,10 @@ fn scan_local_active_explosions_for_coop(
             continue;
         }
         seen.push((id, now));
-        note_who_made_it(base, rvas, &mut reader, e_ptr, [epos4[0], epos4[1], epos4[2]]); // Leonida.
+        // Leonida: one made in a friend's name is theirs to tell.
+        if is_a_friends_blast(base, rvas, &mut reader, e_ptr, [epos4[0], epos4[1], epos4[2]]) {
+            continue;
+        }
         if !is_syncable_coop_explosion_tag(tag) {
             continue;
         }
@@ -41910,6 +41913,7 @@ fn step_after_session(base: u64, rvas: &RvaTable) {
         set_ped_config_flag(base, rvas, local_ped, 9, false);
     }
     clear_all_coop_runtime_caches(base, rvas, local_ped);
+    forget_flames(base, rvas); // Leonida.
     if !pending.is_empty() {
         let local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
         let local_veh = leave_what_goes(base, rvas, &mut pending, local_ped, local_veh);
@@ -47162,6 +47166,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         clear_coop_pvp_ped_table();
     }
     crate::coop::update_peer_live_world_positions(&live_anchors);
+
+    // Leonida: the fires on the ground, this player's and the others' (`leonida_flames.rs`).
+    let blocked = |passive| should_coop_pvp_be_blocked(ff_enabled, cutscene_paused, local_passive, passive);
+    let others: Vec<FlamesOf> = peer_live_info
+        .iter()
+        .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
+        .collect();
+    note_who_stands_for_the_others(others.iter().map(|o| o.character));
+    let drives = if seat_idx <= 0 { local_veh } else { 0 };
+    let now = FlamesNow { me: [ped, drives], at: pos, others: &others, may_burn_me: !blocked(false), now_ms: now_mono_ms };
+    step_flames(base, rvas, &now);
 
     now_in("online: the other players' rounds");
     // `v4.2.8` (`P1-3`): Dispatch `actions.incoming_gunshots` AFTER the peer weapon-equip pass,
@@ -57688,6 +57703,7 @@ include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");
+include!("../leonida_flames.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
 include!("../leonida_walk.rs");
@@ -57699,3 +57715,4 @@ include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
+include!("../leonida_fake_fires.rs");

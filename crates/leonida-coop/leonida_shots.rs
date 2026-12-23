@@ -277,12 +277,13 @@ fn flags_without_own_shots(flags: u16, rounds_come: bool) -> u16 {
     }
 }
 
-/// [`flags_without_own_shots`] for the weapon they hold. A rocket or a grenade is not sent as a round: the character goes on
-/// firing it itself.
+/// [`flags_without_own_shots`] for the weapon they hold. A rocket or a grenade is not sent as a round, and the character went
+/// on firing it itself: a second one, that burst elsewhere. With `blasts_are_found_at_home` it only aims: the one that was
+/// fired is told where it bursts.
 fn flags_for_character(base: u64, rvas: &RvaTable, flags: u16, weapon: u32) -> u16 {
     let rounds_come = (flags & crate::coop::ACT_FIRE) != 0
         && weapon != 0
-        && !is_coop_explosive_or_projectile_weapon(base, rvas, weapon);
+        && (blasts_are_found_at_home() || !is_coop_explosive_or_projectile_weapon(base, rvas, weapon));
     flags_without_own_shots(flags, rounds_come)
 }
 

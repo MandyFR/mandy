@@ -82,14 +82,28 @@ fn blast_id(reader: &mut trainer::FastSafeReader, blast: u64) -> u64 {
     blast ^ u64::from(born).rotate_left(40)
 }
 
-/// Says of an explosion just seen that this player made it, if they did.
-fn note_who_made_it(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) {
+/// The characters that stand for the others here, by address, for what the title does in their name.
+static STAND_FOR_THE_OTHERS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+fn note_who_stands_for_the_others(characters: impl Iterator<Item = u64>) {
+    let mut all = characters.filter(|c| *c > 0x10000);
+    STAND_FOR_THE_OTHERS.iter().for_each(|slot| slot.store(all.next().unwrap_or(0), Ordering::Release));
+}
+
+/// Looks at who made an explosion just seen. Whether it is a friend's, who told of it or will.
+fn is_a_friends_blast(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) -> bool {
     /// Who made it.
     const BY: u64 = 0x08;
     let by = reader.read::<u64>((blast + BY) as usize).unwrap_or(0);
-    if by != 0 && Some(by) == read_local_ped(base, rvas) {
-        crate::coop::leonida_blast_is_mine(at);
+    if by <= 0x10000 {
+        return false;
     }
+    if Some(by) == read_local_ped(base, rvas) {
+        crate::coop::leonida_blast_is_mine(at);
+        note_a_blast_of_mine(at, hook_monotonic_ms());
+        return false;
+    }
+    STAND_FOR_THE_OTHERS.iter().any(|c| c.load(Ordering::Acquire) == by)
 }
 
 #[cfg(test)]
@@ -210,6 +224,17 @@ mod leonida_blasts_tests {
         born(4_000, 9.0);
         scan_local_active_explosions_for_coop(base, &table, [0.0; 3], 180);
         assert_eq!(told(), 2, "three seconds later another one");
+        // One made here in a friend's name is theirs to tell: it came back to them as this player's.
+        let mut reader = trainer::FastSafeReader::new();
+        let mine = |reader: &mut _, by: u64| {
+            // SAFETY: the block of this test, which nothing else has.
+            unsafe { ((slots[3] + 8) as *mut u64).write(by) };
+            is_a_friends_blast(base, &table, reader, slots[3], [9.0, 0.0, 0.0])
+        };
+        note_who_stands_for_the_others([0x20_0000, 0x30_0000].into_iter());
+        assert!(mine(&mut reader, 0x30_0000) && !mine(&mut reader, 0x40_0000) && !mine(&mut reader, 0));
+        note_who_stands_for_the_others(std::iter::empty());
+        assert!(!mine(&mut reader, 0x30_0000), "they left");
         COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
         COOP_EXPLOSION_SCAN_SEEDED.store(false, Ordering::Release);
     }
