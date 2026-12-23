@@ -42196,18 +42196,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     } else {
         weapon_hash
     };
-    let local_wep_group = if weapon_hash != 0 && rvas.fn_get_weapon_info != 0 {
-        let get_wi: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
-        let wd = get_wi(weapon_hash);
-        resolve_inner_weapon_info_ptr(wd)
-            .and_then(|wi| trainer::safe_read::<u32>((wi + 0x2c) as usize))
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let local_wep_group = weapon_group(base, rvas, weapon_hash);
     let is_melee_wep_local =
         is_local_melee_weapon_or_unarmed(weapon_hash, rvas.weapon_unarmed_human, local_wep_group);
+    // Leonida: that is the weapon chosen, in their hand or put away.
+    let in_hand = weapon_is_in_hand(base, rvas, ped, weapon_hash);
     let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
         let is_aim: extern "system" fn(u64) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_ped_aiming) as usize) };
@@ -42219,7 +42212,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     });
     // `v4.3.2` (`GH #197`): Gate `ACT_AIM` on `!is_melee_wep_local` so unarmed LT/RMB lock-on NEVER
     // broadcasts firearm aiming IK to remote peers!
-    let aiming_now = !is_melee_wep_local && (native_aiming || is_player_aiming_firearm(base, rvas, ped));
+    let aiming_now = in_hand && !is_melee_wep_local && (native_aiming || is_player_aiming_firearm(base, rvas, ped));
     if aiming_now {
         action_flags |= crate::coop::ACT_AIM;
     }
@@ -42392,12 +42385,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let fire_state_edge = firing_flag_now && !prev_firing_flag;
     let inf_clip_cadence = firing_flag_now
         && tick.saturating_sub(COOP_LOCAL_LAST_GUNSHOT_EMIT_TICK.load(Ordering::Relaxed)) >= 4;
-    // Leonida: a held trigger is not a round, where the weapon counts its own.
-    let fired_now = round_fired(
-        COOP_SHOT_LAST_CLIP_WEP.load(Ordering::Relaxed),
-        fired_timer || clip_shot_edge,
-        fire_state_edge || inf_clip_cadence,
-    );
+    // Leonida: a held trigger is not a round, where the weapon counts its own, nor where there is none in the hand.
+    let seen = Signs { clip: clip_shot_edge, timer: fired_timer, marks: fire_state_edge || inf_clip_cadence };
+    let signs = signs_that_count(seen, !is_melee_wep_local, in_hand);
+    let native_shooting = native_shooting && in_hand && !is_melee_wep_local;
+    let fired_now = round_fired(COOP_SHOT_LAST_CLIP_WEP.load(Ordering::Relaxed), signs.clip || signs.timer, signs.marks);
+    if signs.clip {
+        round_left_the_magazine();
+    }
+    if !fired_now && (seen.timer || fire_state_edge) && (is_melee_wep_local || !in_hand) {
+        NO_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    }
     let now_mono_ms = hook_monotonic_ms();
     if fired_now || native_shooting {
         LAST_ROUND_MS.store(now_mono_ms, Ordering::Relaxed);
@@ -42438,6 +42436,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     log_shots(now_mono_ms);
+    let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
+    let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
@@ -42611,7 +42611,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         action_flags,
         health_pct,
         aim_pos,
-        weapon_hash,
+        weapon_hash: weapon_said,
         weather_id,
         hour,
         minute,

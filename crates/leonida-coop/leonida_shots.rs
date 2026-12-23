@@ -9,6 +9,8 @@
 //   with a passer-by's skill, at a point renewed twice a second at best;
 // - it is drawn 60 to 180 ms behind, and the round was fired at once, from where the player already was;
 // - rounds nobody fired were sent, one every fourth update of the game, as long as the trigger was held.
+//
+// What a player holds is said here too: the weapon in their hand, and not the one they would draw.
 
 /// How far on a shot is followed, on the shooter's PC.
 const SHOT_REACH_M: f32 = 300.0;
@@ -116,11 +118,112 @@ fn round_fired(weapon: u64, counted: bool, marked: bool) -> bool {
     ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).fired(weapon, counted, marked)
 }
 
+/// How long after a round its weapon is taken for in the hand, whatever the title answers.
+const HELD_AFTER_ROUND_MS: u64 = 1_000;
+
+/// Whether the weapon this PC's player has chosen is in their hand. A weapon put away stays the chosen one: they were seen
+/// with it in hand, and shooting at every press of the trigger. The title is asked for two things, and either can say no:
+/// whether the character holds an object, and whether the weapon in use is one, which it is not once it is put away. `None`:
+/// it cannot be asked.
+fn is_in_hand(bare: bool, object: Option<bool>, in_use: Option<bool>) -> bool {
+    !bare && object != Some(false) && in_use != Some(false)
+}
+
+/// What each of the two said last, and how often it said the hand was empty when a round left the magazine: one that was
+/// wrong so often is not asked again, else its player would aim and shoot with bare hands at the others' for good.
+struct HandSigns {
+    empty: [bool; 2],
+    wrong: [u32; 2],
+}
+
+static HAND_SIGNS: Mutex<HandSigns> = Mutex::new(HandSigns { empty: [false; 2], wrong: [0; 2] });
+const WRONG_MOST: u32 = 3;
+
+impl HandSigns {
+    /// What is left of the two answers.
+    fn heard(&mut self, said: [Option<bool>; 2]) -> [Option<bool>; 2] {
+        self.empty = said.map(|s| s == Some(false));
+        [0, 1].map(|i| said[i].filter(|_| self.wrong[i] < WRONG_MOST))
+    }
+
+    /// A round left the magazine. Whether one of the two is not asked from now on.
+    fn round(&mut self) -> bool {
+        let mut over = false;
+        for (wrong, empty) in self.wrong.iter_mut().zip(self.empty) {
+            *wrong += u32::from(empty && *wrong < WRONG_MOST);
+            over |= empty && *wrong == WRONG_MOST;
+        }
+        over
+    }
+}
+
+fn round_left_the_magazine() {
+    let mut signs = HAND_SIGNS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = signs.wrong;
+    if signs.round() && signs.wrong != before {
+        tracing::info!(
+            target: "leonida_coop::meter",
+            "online: rounds were fired with a hand said to be empty (by its object, by the weapon in use): {:?}",
+            signs.wrong
+        );
+    }
+}
+
+fn weapon_is_in_hand(base: u64, rvas: &RvaTable, ped: u64, chosen: u32) -> bool {
+    let object = (rvas.fn_get_ped_held_weapon_obj != 0).then(|| held_weapon_object(base, rvas, ped).is_some());
+    let in_use = (rvas.fn_get_ped_weapon_mgr != 0 && rvas.wep_item_info_off != 0 && rvas.item_info_hash != 0)
+        .then(|| !is_bare_hands(base, rvas, read_local_player_active_weapon_hash(base, rvas)));
+    let [object, in_use] = HAND_SIGNS.lock().unwrap_or_else(|e| e.into_inner()).heard([object, in_use]);
+    is_in_hand(is_bare_hands(base, rvas, chosen), object, in_use)
+}
+
+/// None, or the fists: each kind of character may have its own, all of one group.
+fn is_bare_hands(base: u64, rvas: &RvaTable, weapon: u32) -> bool {
+    weapon == 0
+        || weapon == rvas.weapon_unarmed_human
+        || (rvas.wep_group_unarmed != 0 && weapon_group(base, rvas, weapon) == rvas.wep_group_unarmed)
+}
+
+/// The title's group of a weapon, 0 when it cannot be read.
+fn weapon_group(base: u64, rvas: &RvaTable, weapon: u32) -> u32 {
+    if weapon == 0 || rvas.fn_get_weapon_info == 0 {
+        return 0;
+    }
+    // SAFETY: the title's own look-up by hash, as the engine calls it each update.
+    let info: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
+    resolve_inner_weapon_info_ptr(info(weapon))
+        .and_then(|at| trainer::safe_read::<u32>((at + 0x2c) as usize))
+        .unwrap_or(0)
+}
+
+/// The signs of a shot of an update of the game: `clip`, a round less in the magazine; `timer`, a new time for the next
+/// round; `marks`, the character's "is firing".
+#[derive(Clone, Copy)]
+struct Signs {
+    clip: bool,
+    timer: bool,
+    marks: bool,
+}
+
+/// Those that count. `gun`: the weapon chosen is neither the fists nor a melee weapon. Only a round less in the magazine is
+/// one whatever the hand holds: the two others go on with a weapon put away, for as long as the trigger is held.
+fn signs_that_count(seen: Signs, gun: bool, in_hand: bool) -> Signs {
+    let held = gun && in_hand;
+    Signs { clip: seen.clip && gun, timer: seen.timer && held, marks: seen.marks && held }
+}
+
 /// When this PC's player last fired (`hook_monotonic_ms`), 0 for never.
 static LAST_ROUND_MS: AtomicU64 = AtomicU64::new(0);
 
 fn still_said_to_fire(last_ms: u64, now_ms: u64) -> bool {
     last_ms != 0 && now_ms.saturating_sub(last_ms) <= FIRING_SAID_MS
+}
+
+/// The weapon the others see in this player's hand: the one in it, or that just fired.
+fn weapon_to_say(chosen: u32, in_hand: bool, last_round_ms: u64, now_ms: u64, fists: u32) -> u32 {
+    let fired = last_round_ms != 0 && now_ms.saturating_sub(last_round_ms) <= HELD_AFTER_ROUND_MS;
+    if in_hand || fired { chosen } else { fists }
 }
 
 /// The others' rounds that wait for their character, with the time each is due.
@@ -276,20 +379,24 @@ fn set_sure_shot(base: u64, rvas: &RvaTable, ped: u64, sure: bool) {
 
 /// For the log: rounds sent, and the others' fired from their character as drawn, and from where they said.
 static SHOT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Signs of a shot of this player's with nothing in hand, or a weapon that fires none: not sent.
+static NO_ROUNDS: AtomicU64 = AtomicU64::new(0);
 
 /// Says the counts once a minute of a session, when they have moved.
 fn log_shots(now_ms: u64) {
-    static SAID: Mutex<(u64, [u64; 3])> = Mutex::new((0, [0; 3]));
+    static SAID: Mutex<(u64, [u64; 4])> = Mutex::new((0, [0; 4]));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    let counts = [0, 1, 2].map(|i: usize| SHOT_COUNTS[i].load(Ordering::Relaxed));
+    let [sent, drawn, as_said] = [0, 1, 2].map(|i: usize| SHOT_COUNTS[i].load(Ordering::Relaxed));
+    let none = NO_ROUNDS.load(Ordering::Relaxed);
+    let counts = [sent, drawn, as_said, none];
     if counts == said.1 || now_ms.saturating_sub(said.0) < 60_000 {
         return;
     }
     *said = (now_ms, counts);
-    let [sent, drawn, as_said] = counts;
     tracing::info!(
-        "online: rounds so far: {sent} of this player's sent; of the others' {drawn} fired from their character as drawn \
-         here and {as_said} from where they said"
+        target: "leonida_coop::meter",
+        "online: rounds so far: {sent} of this player's sent, and {none} signs of one with no gun in hand; of the others' \
+         {drawn} fired from their character as drawn here and {as_said} from where they said"
     );
 }
 
@@ -338,6 +445,49 @@ mod leonida_shots_tests {
         // A weapon that never counted has only its marks; the one before starts anew.
         assert!(r.fired(0xB, false, true) && r.fired(0xB, false, true) && !r.fired(0xB, false, false));
         assert!(r.fired(0xA, false, true));
+    }
+
+    const FISTS: u32 = 0x5595_784F;
+
+    #[test]
+    fn a_weapon_put_away_is_not_in_the_hand() {
+        assert!(is_in_hand(false, Some(true), Some(true)));
+        assert!(is_in_hand(false, None, Some(true)) && is_in_hand(false, Some(true), None), "one of the two cannot be asked");
+        assert!(!is_in_hand(false, Some(false), Some(true)), "nothing in the hand");
+        assert!(!is_in_hand(false, Some(true), Some(false)), "it is on their back");
+        assert!(!is_in_hand(true, Some(true), Some(true)) && !is_in_hand(true, None, None), "the fists are chosen");
+        let table = RvaTable { weapon_unarmed_human: FISTS, ..RvaTable::default() };
+        assert!(is_bare_hands(0, &table, 0) && is_bare_hands(0, &table, FISTS) && !is_bare_hands(0, &table, 0xA));
+        // The others see bare hands then; a weapon in the hand at once, so before its first round.
+        assert_eq!(weapon_to_say(0xA, false, 0, 9_000, FISTS), FISTS);
+        assert_eq!(weapon_to_say(0xA, true, 0, 9_000, FISTS), 0xA);
+        assert_eq!(weapon_to_say(0xA, false, 8_500, 9_000, FISTS), 0xA, "it just fired");
+        assert_eq!(weapon_to_say(0xA, false, 7_500, 9_000, FISTS), FISTS);
+    }
+
+    #[test]
+    fn a_sign_that_is_wrong_is_not_asked_again() {
+        let mut signs = HandSigns { empty: [false; 2], wrong: [0; 2] };
+        let said = [Some(false), Some(true)];
+        for _ in 0..WRONG_MOST {
+            assert_eq!(signs.heard(said), said);
+            signs.round();
+        }
+        assert_eq!(signs.heard(said), [None, Some(true)]);
+        // The other one is still believed, and what is right stays right.
+        assert_eq!(signs.heard([Some(true), Some(false)]), [None, Some(false)]);
+        assert_eq!((signs.wrong, signs.round()), ([3, 0], false));
+    }
+
+    #[test]
+    fn empty_hands_fire_no_round() {
+        let held = Signs { clip: false, timer: true, marks: true };
+        let any = |s: Signs| s.clip || s.timer || s.marks;
+        assert!(!any(signs_that_count(held, true, false)), "the trigger held, the weapon put away");
+        assert!(!any(signs_that_count(Signs { clip: true, ..held }, false, true)), "fists, or a bat");
+        let gun = signs_that_count(held, true, true);
+        assert!(gun.timer && gun.marks && !gun.clip);
+        assert!(signs_that_count(Signs { clip: true, ..held }, true, false).clip, "the magazine is never wrong");
     }
 
     #[test]
