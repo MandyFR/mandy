@@ -385,6 +385,7 @@
         "online.hud.race.won": "{0} kazandı",
         "online.hud.shoot.on": "Oyuncular artık birbirine ateş edebilir",
         "online.hud.shoot.off": "Oyuncular artık birbirine ateş edemez",
+        "online.hud.goes_on": "Arkadaşlar buradayken oyun harita ve menünün arkasında sürer",
         "online.hud.gives": "{0} sana veriyor: {1}",
         "online.hud.calls": "{0} gelmeni istiyor",
         "online.hud.accept": "Kabul: {0}",

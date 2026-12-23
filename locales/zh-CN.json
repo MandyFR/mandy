@@ -388,6 +388,7 @@
         "online.hud.race.won": "{0} 获胜",
         "online.hud.shoot.on": "现在玩家可以互相射击",
         "online.hud.shoot.off": "玩家不能再互相射击了",
+        "online.hud.goes_on": "有朋友在时，打开地图和菜单后游戏仍会继续",
         "online.hud.gives": "{0} 送给你：{1}",
         "online.hud.calls": "{0} 请你过去",
         "online.hud.accept": "按 {0} 接受",

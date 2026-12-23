@@ -132,6 +132,9 @@ pub fn step() {
         tell(why);
     }
     look_at_the_relay();
+    if hook::leonida_world_went_on() {
+        crate::online_hud::tell(t("online.hud.goes_on").to_owned());
+    }
     together::step();
     IN_STEP.store(false, Ordering::Release);
 }

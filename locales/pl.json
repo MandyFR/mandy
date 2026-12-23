@@ -384,6 +384,7 @@
         "online.hud.race.won": "{0} wygrywa",
         "online.hud.shoot.on": "Gracze mogą teraz do siebie strzelać",
         "online.hud.shoot.off": "Gracze nie mogą już do siebie strzelać",
+        "online.hud.goes_on": "Gra toczy się dalej za mapą i menu, dopóki są znajomi",
         "online.hud.gives": "{0} daje ci: {1}",
         "online.hud.calls": "{0} prosi, żebyś przyszedł",
         "online.hud.accept": "{0}, by przyjąć",

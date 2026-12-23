@@ -7545,6 +7545,11 @@ pub fn drives(peer_id: u32, veh: u64) -> Option<bool> {
     }))
 }
 
+/// Leonida: whether there is a session with another player in it.
+pub fn somebody_is_there() -> bool {
+    is_active() && COOP_PEER_COUNT.load(Ordering::Relaxed) > 0
+}
+
 /// Leonida: the player who drives `veh`, as this PC has it.
 pub fn player_at_the_wheel(veh: u64) -> Option<u32> {
     let rt = COOP_RUNTIME.try_lock().ok()?;
@@ -7553,6 +7558,7 @@ pub fn player_at_the_wheel(veh: u64) -> Option<u32> {
     };
     rt.peers.iter().find(drives).map(|p| p.peer_id)
 }
+
 /// Leonida: how far behind a player their character is drawn here, in ms.
 pub fn drawn_behind_ms(peer_id: u32) -> u32 {
     let Ok(rt) = COOP_RUNTIME.try_lock() else {

@@ -49685,23 +49685,8 @@ mod place_hook_tests {
         rva: u64,
         key: &PrologueKey<N>,
     ) -> Result<(), String> {
-        let rva = usize::try_from(rva).map_err(|e| e.to_string())?;
-        if rva == 0 {
-            return Err("no address".into());
-        }
-        let u32_at = |at: usize| -> Option<usize> {
-            Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize)
-        };
-        let pe = u32_at(0x3C).ok_or("no PE header")?;
-        let sections = u32_at(pe + 4).ok_or("no PE header")? >> 16;
-        let table = pe + 24 + (u32_at(pe + 20).ok_or("no PE header")? & 0xFFFF);
-        let at = (0..sections)
-            .find_map(|i| {
-                let s = table + i * 40;
-                let (va, size, raw) = (u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-                (va..va + size).contains(&rva).then(|| rva - va + raw)
-            })
-            .ok_or("outside the file")?;
+        let at = place_in_file(file, rva)?;
+        let rva = rva as usize;
         let code: &[u8; N] = file
             .get(at..at + N)
             .and_then(|b| b.try_into().ok())
@@ -49715,6 +49700,32 @@ mod place_hook_tests {
             return Err("a branch of the function comes back into them".into());
         }
         Ok(())
+    }
+
+    /// The `N` bytes of the title in `file` that are at `rva` once it is loaded.
+    pub(super) fn bytes_in_file<const N: usize>(file: &[u8], rva: u64) -> Option<[u8; N]> {
+        let at = place_in_file(file, rva).ok()?;
+        file.get(at..at + N)?.try_into().ok()
+    }
+
+    fn place_in_file(file: &[u8], rva: u64) -> Result<usize, String> {
+        let rva = usize::try_from(rva).map_err(|e| e.to_string())?;
+        if rva == 0 {
+            return Err("no address".into());
+        }
+        let u32_at = |at: usize| -> Option<usize> {
+            Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize)
+        };
+        let pe = u32_at(0x3C).ok_or("no PE header")?;
+        let sections = u32_at(pe + 4).ok_or("no PE header")? >> 16;
+        let table = pe + 24 + (u32_at(pe + 20).ok_or("no PE header")? & 0xFFFF);
+        (0..sections)
+            .find_map(|i| {
+                let s = table + i * 40;
+                let (va, size, raw) = (u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+                (va..va + size).contains(&rva).then(|| rva - va + raw)
+            })
+            .ok_or_else(|| "outside the file".to_owned())
     }
 }
 
@@ -57615,6 +57626,7 @@ include!("../leonida_shots.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
 include!("../leonida_walk.rs");
+include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");

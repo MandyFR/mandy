@@ -385,6 +385,7 @@
         "online.hud.race.won": "{0} wins",
         "online.hud.shoot.on": "Players can now shoot each other",
         "online.hud.shoot.off": "Players can no longer shoot each other",
+        "online.hud.goes_on": "The game goes on behind the map and the menu while friends are here",
         "online.hud.gives": "{0} gives you: {1}",
         "online.hud.calls": "{0} asks you to come",
         "online.hud.accept": "{0} to accept",
