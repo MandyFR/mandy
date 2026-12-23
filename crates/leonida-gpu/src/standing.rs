@@ -319,6 +319,7 @@ mod tests {
 
     #[test]
     fn the_report_knows_the_list_the_card_began_and_did_not_finish() {
+        let _one = crate::cardwrite::tests::one_device_test();
         // SAFETY: plain DXGI calls.
         let warp = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumWarpAdapter()) };
         told(&warp.expect("the software device"), false).unwrap();
@@ -328,6 +329,7 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 card and its own process, whose devices it removes"]
     fn the_report_knows_it_once_the_device_is_lost() {
+        let _one = crate::cardwrite::tests::one_device_test();
         // SAFETY: plain DXGI calls.
         unsafe {
             let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();

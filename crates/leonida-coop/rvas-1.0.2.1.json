@@ -1716,6 +1716,10 @@
   "parked_within": "0x3103db0",
   "parked_orders": "0xa4a14e0",
   "parked_orders_taken": "0xa4a14d4",
-  "parked_orders_room": "0xa4a14d0"
+  "parked_orders_room": "0xa4a14d0",
+  "ground_fires": "0xab83ed0",
+  "light_ground_fire": "0x3a11dd0",
+  "put_out_ground_fire": "0x3a12360",
+  "end_ground_fire": "0x10ce880"
  }
 }

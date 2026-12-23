@@ -156,6 +156,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LEONIDA_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_STRETCH") },
+    Start { key: "skip_intro", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_SKIP_INTRO") },
     Start { key: "steadier_sound", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_STEADIER_SOUND") },
     Start {
         key: "stream_budget",

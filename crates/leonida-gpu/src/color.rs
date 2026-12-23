@@ -56,12 +56,14 @@
 //! Only the 2.2 curve's top cuts in SDR, as before (a saturation above 1
 //! can take a channel past 1).
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+use crate::finish::Finish;
 
 /// One of the filters' settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// 0.5 to 1.5, 1 unchanged.
+    /// 0 (black and white) to 1.5, 1 unchanged.
     Saturation,
     /// 0.5 to 1.5, 1 unchanged.
     Contrast,
@@ -73,9 +75,26 @@ pub enum Part {
     TintStrength,
     /// The cinema look's strength, 0 (off) to 1.
     Cine,
+    // The finishing filters' (`crate::finish`).
+    /// The early colour film's strength, 0 (off) to 1.
+    TwoStrip,
+    /// The local contrast's, 0 (off) to 1.
+    Clarity,
+    /// The fine sharpening's, 0 (off) to 1.
+    Sharpness,
+    /// The shadows' hue in degrees, 0 to 360.
+    ShadowHue,
+    /// The lights' hue in degrees, 0 to 360.
+    LightHue,
+    /// How much of the two hues, 0 (off) to 1.
+    Split,
+    /// The film grain's strength, 0 (off) to 1.
+    Grain,
+    /// The vignette's strength, 0 (off) to 1.
+    Vignette,
 }
 
-const PARTS: usize = 6;
+const PARTS: usize = 14;
 
 impl Part {
     fn index(self) -> usize {
@@ -86,6 +105,14 @@ impl Part {
             Part::TintHue => 3,
             Part::TintStrength => 4,
             Part::Cine => 5,
+            Part::TwoStrip => 6,
+            Part::Clarity => 7,
+            Part::Sharpness => 8,
+            Part::ShadowHue => 9,
+            Part::LightHue => 10,
+            Part::Split => 11,
+            Part::Grain => 12,
+            Part::Vignette => 13,
         }
     }
 
@@ -93,18 +120,35 @@ impl Part {
     pub const fn default_value(self) -> f32 {
         match self {
             Part::Saturation | Part::Contrast => 1.0,
-            Part::TintHue => 30.0,
-            Part::Warmth | Part::TintStrength | Part::Cine => 0.0,
+            Part::TintHue | Part::LightHue => 30.0,
+            Part::ShadowHue => 180.0,
+            Part::Warmth
+            | Part::TintStrength
+            | Part::Cine
+            | Part::TwoStrip
+            | Part::Clarity
+            | Part::Sharpness
+            | Part::Split
+            | Part::Grain
+            | Part::Vignette => 0.0,
         }
     }
 
     /// The values it takes.
     pub const fn range(self) -> (f32, f32) {
         match self {
-            Part::Saturation | Part::Contrast => (0.5, 1.5),
+            Part::Saturation => (0.0, 1.5),
+            Part::Contrast => (0.5, 1.5),
             Part::Warmth => (-1.0, 1.0),
-            Part::TintHue => (0.0, 360.0),
-            Part::TintStrength | Part::Cine => (0.0, 1.0),
+            Part::TintHue | Part::ShadowHue | Part::LightHue => (0.0, 360.0),
+            Part::TintStrength
+            | Part::Cine
+            | Part::TwoStrip
+            | Part::Clarity
+            | Part::Sharpness
+            | Part::Split
+            | Part::Grain
+            | Part::Vignette => (0.0, 1.0),
         }
     }
 }
@@ -117,7 +161,30 @@ static ASKED: [AtomicU32; PARTS] = [
     AtomicU32::new(0x41F0_0000), // 30.0
     AtomicU32::new(0),
     AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0x4334_0000), // 180.0
+    AtomicU32::new(0x41F0_0000), // 30.0
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
 ];
+
+/// The picture is shown without the filters for now ([`show_before`]).
+static BEFORE: AtomicBool = AtomicBool::new(false);
+
+/// While `on`, the picture is shown as it is without the filters, from the
+/// next present on: the settings menu's "before", held to compare. The
+/// settings stay as they are.
+pub fn show_before(on: bool) {
+    BEFORE.store(on, Relaxed);
+}
+
+/// Whether the picture is shown without the filters for now.
+pub fn before_shown() -> bool {
+    BEFORE.load(Relaxed)
+}
 
 /// Asks for a value of `part` (`None`: its default), taken at the next
 /// present; clamped to its range.
@@ -149,6 +216,8 @@ pub struct Grade {
     pub tint_hue: f32,
     pub tint_strength: f32,
     pub cine: f32,
+    /// The finishing filters.
+    pub finish: Finish,
 }
 
 impl Default for Grade {
@@ -160,6 +229,7 @@ impl Default for Grade {
             tint_hue: Part::TintHue.default_value(),
             tint_strength: Part::TintStrength.default_value(),
             cine: Part::Cine.default_value(),
+            finish: Finish::default(),
         }
     }
 }
@@ -185,13 +255,13 @@ pub const LUMA_2020: [f32; 3] = [0.2627, 0.6780, 0.0593];
 
 /// Rec. 709 to Rec. 2020 primaries, linear (the matrix `crate::planes`
 /// takes the interface to HDR10 with).
-const BT709_TO_2020: [[f32; 3]; 3] = [
+pub(crate) const BT709_TO_2020: [[f32; 3]; 3] = [
     [0.627_403_9, 0.329_283, 0.043_313_1],
     [0.069_097_3, 0.919_540_4, 0.011_362_3],
     [0.016_391_4, 0.088_013_3, 0.895_595_3],
 ];
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -268,8 +338,12 @@ pub(crate) fn tint_colour(hue: f32, hdr: bool) -> [f32; 3] {
 }
 
 impl Grade {
-    /// The settings asked for now.
+    /// The settings the picture is shown with now: those asked for, or none
+    /// of them while the picture before them is shown ([`show_before`]).
     pub fn current() -> Grade {
+        if before_shown() {
+            return Grade::default();
+        }
         Grade {
             saturation: get(Part::Saturation),
             contrast: get(Part::Contrast),
@@ -277,6 +351,16 @@ impl Grade {
             tint_hue: get(Part::TintHue),
             tint_strength: get(Part::TintStrength),
             cine: get(Part::Cine),
+            finish: Finish {
+                two_strip: get(Part::TwoStrip),
+                clarity: get(Part::Clarity),
+                sharpness: get(Part::Sharpness),
+                shadow_hue: get(Part::ShadowHue),
+                light_hue: get(Part::LightHue),
+                split: get(Part::Split),
+                grain: get(Part::Grain),
+                vignette: get(Part::Vignette),
+            },
         }
     }
 
@@ -288,6 +372,7 @@ impl Grade {
             && self.warmth.abs() <= E
             && self.tint_strength <= E
             && self.cine <= E
+            && self.finish.is_identity()
     }
 
     /// What the shader is given in SDR or under HDR10 (`hdr`).
@@ -296,7 +381,7 @@ impl Grade {
         let cine = self.cine.clamp(0.0, 1.0);
         Effective {
             gains: gains(self.warmth + CINE_WARMTH * cine, luma),
-            saturation: self.saturation.clamp(0.5, 1.5),
+            saturation: self.saturation.clamp(0.0, 1.5),
             tint: tint_colour(self.tint_hue, hdr),
             tint_strength: self.tint_strength.clamp(0.0, 1.0),
             luma,
@@ -399,7 +484,7 @@ pub(crate) fn pq_to_nits(pq: f32) -> f32 {
     (num / den).powf(1.0 / 0.159_301_76) * 10000.0
 }
 
-#[cfg(test)]
+/// The PQ signal of a light in nits.
 pub(crate) fn nits_to_pq(nits: f32) -> f32 {
     let y = (nits / 10000.0).clamp(0.0, 1.0);
     let p = y.powf(0.159_301_76);
@@ -500,7 +585,9 @@ mod tests {
     #[test]
     fn a_value_is_held_in_its_range_and_none_is_the_default() {
         assert_eq!(clamp(Part::Saturation, Some(3.0)), 1.5);
-        assert_eq!(clamp(Part::Saturation, Some(0.1)), 0.5);
+        assert_eq!(clamp(Part::Saturation, Some(-0.1)), 0.0);
+        assert_eq!(clamp(Part::Contrast, Some(0.1)), 0.5);
+        assert_eq!(clamp(Part::Grain, Some(2.0)), 1.0);
         assert_eq!(clamp(Part::Warmth, Some(-7.0)), -1.0);
         assert_eq!(clamp(Part::TintHue, Some(400.0)), 360.0);
         assert_eq!(clamp(Part::Cine, Some(f32::NAN)), 0.0);
@@ -513,6 +600,14 @@ mod tests {
             Part::TintHue,
             Part::TintStrength,
             Part::Cine,
+            Part::TwoStrip,
+            Part::Clarity,
+            Part::Sharpness,
+            Part::ShadowHue,
+            Part::LightHue,
+            Part::Split,
+            Part::Grain,
+            Part::Vignette,
         ] {
             assert_eq!(
                 f32::from_bits(ASKED[part.index()].load(Relaxed)),
@@ -753,6 +848,7 @@ mod tests {
             tint_hue: 90.0,
             tint_strength: 0.3,
             cine: 0.5,
+            ..Grade::default()
         }
         .effective(true);
         let k = e.constants().map(f32::from_bits);
@@ -792,7 +888,7 @@ mod tests {
                 warmth: 0.6,
                 tint_hue: 30.0,
                 tint_strength: 0.2,
-                cine: 0.0,
+                ..Grade::default()
             },
             Grade {
                 saturation: 0.6,
@@ -800,7 +896,7 @@ mod tests {
                 warmth: -0.8,
                 tint_hue: 215.0,
                 tint_strength: 0.5,
-                cine: 0.0,
+                ..Grade::default()
             },
             Grade {
                 cine: 1.0,
@@ -813,6 +909,7 @@ mod tests {
                 tint_hue: 330.0,
                 tint_strength: 1.0,
                 cine: 0.5,
+                ..Grade::default()
             },
         ];
         let source = format!(

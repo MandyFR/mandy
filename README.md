@@ -179,7 +179,8 @@ Five pages, in the order of the top bar:
 ### In the game
 
 - **F1** (or on a pad View + Menu, or LB + RB + View; on a PlayStation pad Create + Options, or L1 + R1 + Create, Create
-  being Share on a DualShock 4): the settings menu, over the game. Its *Keys* tab lists every key, and a key is changed
+  being Share on a DualShock 4): the settings menu, over the game. Its *Picture* tab has ready-made styles for the
+  picture; **C** held there (LT on a pad) shows it without them. Its *Keys* tab lists every key, and a key is changed
   there. View is kept from the game for 0.1 s, the time for Menu (or LB + RB) to join it: View first, then Menu
   within 0.1 s, opens F1 without the map behind it. Otherwise View reaches the game 0.1 s late and stays down for as
   long as it is held; a short press is handed back for about 0.15 s. On a PlayStation pad the same goes for Create
