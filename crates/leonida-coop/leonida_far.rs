@@ -725,8 +725,9 @@ fn keep_what_is_named(slots: &mut [CoopWorldSyncSlot], now: Instant) {
         } else if shares {
             slot.last_rx_instant = now.checked_sub(Duration::from_secs(20)).unwrap_or(now);
         } else {
-            // The streets are the guest's own again: it goes in its time, not all of them at once.
-            slot.last_rx_instant = slot.last_rx_instant.min(now);
+            // The streets are the guest's own again: it goes within the next seconds, not all of them at one update.
+            let sooner = Duration::from_millis(u64::from(slot.net_id % 8) * 280);
+            slot.last_rx_instant = slot.last_rx_instant.min(now).checked_sub(sooner).unwrap_or(now);
         }
     }
 }

@@ -37125,7 +37125,7 @@ fn move_coop_vehicle_with_correction(
                         if let Some(e) = v.iter_mut().find(|(p, _)| *p == veh_ptr) {
                             e.1 = now_tick;
                         } else {
-                            if v.len() >= 64 {
+                            if v.len() >= 256 {
                                 v.remove(0);
                             }
                             v.push((veh_ptr, now_tick));
@@ -37219,7 +37219,7 @@ fn move_coop_vehicle_with_correction(
                     if let Some(e) = v.iter_mut().find(|(p, _)| *p == veh_ptr) {
                         e.1 = now_tick;
                     } else {
-                        if v.len() >= 64 {
+                        if v.len() >= 256 {
                             v.remove(0);
                         }
                         v.push((veh_ptr, now_tick));
@@ -49062,7 +49062,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         if let Some(e) = v.iter_mut().find(|(p, _)| *p == slot.ent_ptr) {
                             e.1 = tick;
                         } else {
-                            if v.len() >= 64 {
+                            if v.len() >= 256 {
                                 v.remove(0);
                             }
                             v.push((slot.ent_ptr, tick));
