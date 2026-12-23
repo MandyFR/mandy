@@ -158,8 +158,8 @@ struct Settings {
     fg_field: bool,
     /// `LEONIDA_FRAME_WARP_EDGE_PAD`.
     edge_pad: u32,
-    /// `LEONIDA_FRAME_WARP_MAX_DEG`.
-    reach: f32,
+    /// `LEONIDA_FRAME_WARP_MAX_DEG`; none: the settings' ([`ask_reach`]).
+    reach: Option<f32>,
     /// `LEONIDA_FRAME_WARP_INPUT_DELAY_MS`.
     input_delay_ms: f32,
     /// `LEONIDA_FRAME_WARP_TRACE=1`.
@@ -174,10 +174,7 @@ impl Settings {
             with_fg: switch(get("WITH_FG").as_deref(), true),
             fg_field: switch(get("FG_FIELD").as_deref(), true),
             edge_pad: margin_pixels(get("EDGE_PAD").as_deref()),
-            reach: get("MAX_DEG")
-                .as_deref()
-                .and_then(parse_reach)
-                .unwrap_or(DEFAULT_REACH),
+            reach: get("MAX_DEG").as_deref().and_then(parse_reach),
             input_delay_ms: get("INPUT_DELAY_MS")
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite())
@@ -197,7 +194,7 @@ fn tuning() -> &'static Settings {
             orbit = s.camera.orbit,
             pitch = s.camera.stick_pitch,
             edge_pad = s.edge_pad,
-            max_deg = s.reach,
+            max_deg = reach_of(s.reach, None),
             input_delay_ms = s.input_delay_ms,
             "frame warp: effective tuning (LEONIDA_FRAME_WARP_* applied)"
         );
@@ -205,8 +202,27 @@ fn tuning() -> &'static Settings {
     })
 }
 
+/// The reach `settings.ini` or the menu asks for, as `f32` bits (0: none).
+static REACH: AtomicU32 = AtomicU32::new(0);
+
+/// The most the warp turns a frame, in degrees, from the next frame on (none:
+/// [`DEFAULT_REACH`]). `LEONIDA_FRAME_WARP_MAX_DEG` goes first where it holds
+/// a number. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn ask_reach(degrees: Option<f32>) {
+    let bits = degrees.filter(|d| d.is_finite()).map_or(0, |d| d.clamp(0.5, 15.0).to_bits());
+    if REACH.swap(bits, Relaxed) != bits {
+        tracing::info!(max_deg = degrees, "frame warp: the reach asked for in the settings");
+    }
+}
+
+/// The variable's reach, then the settings', then [`DEFAULT_REACH`], within
+/// 0.5 to 15.
+fn reach_of(variable: Option<f32>, setting: Option<f32>) -> f32 {
+    variable.or(setting.filter(|d| d.is_finite())).unwrap_or(DEFAULT_REACH).clamp(0.5, 15.0)
+}
+
 /// A reach in degrees, kept within 0.5 to 15; none for no number.
-fn parse_reach(text: &str) -> Option<f32> {
+pub fn parse_reach(text: &str) -> Option<f32> {
     text.trim()
         .parse::<f32>()
         .ok()
@@ -217,7 +233,11 @@ fn parse_reach(text: &str) -> Option<f32> {
 /// The most the warp turns a frame, in degrees, before the camera's, frame
 /// rate's and zoom's shares.
 pub(crate) fn reach_degrees() -> f32 {
-    tuning().reach
+    let asked = match REACH.load(Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    };
+    reach_of(tuning().reach, asked)
 }
 
 /// Output pixels a side (96 unless set; 0: none), in whole compute groups
@@ -1476,16 +1496,14 @@ mod tests {
     fn the_defaults_once_on_are_a_pure_turn_of_at_most_1_9_degrees() {
         let s = Settings::read(|_| None);
         assert_eq!((s.camera.orbit, s.camera.stick_pitch), (0.0, 0.0));
-        assert_eq!((s.reach, s.edge_pad, s.input_delay_ms), (1.9, 96, 0.0));
+        assert_eq!((reach_of(s.reach, None), s.edge_pad, s.input_delay_ms), (1.9, 96, 0.0));
         assert!(s.with_fg && s.fg_field && !s.trace);
         let set = |name: &str, value: &str| {
             let (name, value) = (name.to_owned(), value.to_owned());
             Settings::read(move |n| (n == name).then(|| value.clone()))
         };
-        assert_eq!(set("LEONIDA_FRAME_WARP_MAX_DEG", " 2.5 ").reach, 2.5);
-        assert_eq!(set("LEONIDA_FRAME_WARP_MAX_DEG", "bad").reach, 1.9);
-        assert_eq!(set("LEONIDA_FRAME_WARP_MAX_DEG", "40").reach, 15.0);
-        assert_eq!(set("LEONIDA_FRAME_WARP_MAX_DEG", "0.1").reach, 0.5);
+        let reach = |value: &str| reach_of(set("LEONIDA_FRAME_WARP_MAX_DEG", value).reach, None);
+        assert_eq!([" 2.5 ", "bad", "40", "0.1"].map(reach), [2.5, 1.9, 15.0, 0.5]);
         assert_eq!(
             set("LEONIDA_FRAME_WARP_INPUT_DELAY_MS", "80").input_delay_ms,
             50.0
@@ -1494,6 +1512,19 @@ mod tests {
         assert!(!set("LEONIDA_FRAME_WARP_FG_FIELD", "off").fg_field);
         assert_eq!(set("LEONIDA_FRAME_WARP_ORBIT", "0.5").camera.orbit, 0.5);
         assert!(set("LEONIDA_FRAME_WARP_TRACE", "1").trace);
+    }
+
+    #[test]
+    fn reach_prefers_a_valid_variable_then_the_setting_then_1_9() {
+        let variable = |text: &str| parse_reach(text);
+        assert_eq!(reach_of(None, None), 1.9);
+        assert_eq!(reach_of(None, Some(3.0)), 3.0);
+        assert_eq!(reach_of(variable(" 2.5 "), Some(3.0)), 2.5);
+        assert_eq!(reach_of(variable("bad"), Some(3.0)), 3.0);
+        assert_eq!(reach_of(variable("NaN"), None), 1.9);
+        assert_eq!(reach_of(None, Some(f32::INFINITY)), 1.9);
+        assert_eq!(reach_of(None, Some(0.1)), 0.5);
+        assert_eq!(reach_of(variable("40"), None), 15.0);
     }
 
     #[test]

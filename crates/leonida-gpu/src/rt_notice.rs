@@ -99,7 +99,7 @@ fn wanted() -> bool {
 
 /// Whether the player has the world before them: the title in play, with no menu of its own, cutscene or black screen
 /// (not known on another build: no), and none of ours.
-pub(crate) fn in_the_world() -> bool {
+pub fn in_the_world() -> bool {
     crate::pipeline::in_play()
         && leonida_menu::knobs::title_menu() == Some(false)
         && !leonida_menu::knobs::keyboard_elsewhere()

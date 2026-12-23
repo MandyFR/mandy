@@ -45,7 +45,20 @@
 //! as the first: a card of 8 GB or less stays at level 1 ([`level_cap`]), and
 //! an extra pass the card has no room for, or whose making fails, is left out.
 //!
-//! Both pictures of ours are at the output's size and rest in the unordered
+//! # The network's size ([`ask_scale`])
+//!
+//! Below 100% the network works on a smaller picture, which costs less of the
+//! card's time and memory: `encode_scaled` makes it from the output, and
+//! `decode_scaled` lays what the network changed on the output at its own
+//! size, as a ratio of each channel's light, so that the picture keeps its own
+//! detail. At 100% the two passes above run, as before.
+//!
+//! # When the card's memory is short ([`backoff`])
+//!
+//! The extra passes go first, then the feature; it is made again once there
+//! was room for a while.
+//!
+//! Both pictures of ours are at the network's size and rest in the unordered
 //! access state. The output stays in the unordered access layout the title
 //! hands it in. Root signature, pipelines and heap are ours: the title's next
 //! draw or dispatch sets its own again (`crate::draw::State::after_foreign`).
@@ -66,6 +79,7 @@ use windows::core::Interface;
 use crate::dlss::{Map, Ngx, Params, result_text, succeeded};
 use crate::host::HostList;
 
+mod backoff;
 mod caller;
 mod digest;
 mod direct;
@@ -113,6 +127,36 @@ pub const TONE: usize = 1;
 /// Surfaces and fine detail.
 pub const STRUCTURE: usize = 2;
 pub const SKIN: usize = 3;
+/// The skin's strength that follows the surfaces' ([`STRUCTURE`]).
+pub const SKIN_AUTO: f32 = -1.0;
+
+/// The network's sizes, each side as a part of the output's; the largest
+/// first, which wins between two as near ([`ask_scale`]).
+const SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+
+/// The nearest of [`SCALES`]; none, or no number: the output's own size.
+fn scale_of(asked: Option<f32>) -> f32 {
+    let Some(v) = asked.filter(|v| v.is_finite()) else { return SCALES[0] };
+    SCALES[1..].iter().fold(SCALES[0], |best, &s| if (s - v).abs() < (best - v).abs() { s } else { best })
+}
+
+/// A scale as text: a part (`0.5`) or a percentage (`50%`).
+fn scale_text(text: &str) -> Option<f32> {
+    let t = text.trim();
+    match t.strip_suffix('%') {
+        Some(n) => n.trim().parse::<f32>().ok().map(|v| v / 100.0),
+        None => t.parse().ok(),
+    }
+}
+
+/// The network's size for an output of `size` at `scale`: even, and at least
+/// 64 pixels a side (the output's own at 1).
+fn work_size(size: [u32; 2], scale: f32) -> [u32; 2] {
+    if scale >= 1.0 {
+        return size;
+    }
+    size.map(|v| (((v as f32 * scale).round() as u32) & !1).clamp(64.min(v), v))
+}
 
 /// Each strength's variable and what it is where nothing is set.
 const STRENGTHS: [(&str, f32); 4] = [
@@ -145,6 +189,14 @@ struct Look {
     /// `LEONIDA_DLSS_NR_LEVEL`: passes of the network a frame, as asked
     /// (before [`level_cap`]).
     level: u32,
+    /// `LEONIDA_DLSS_NR_SCALE`: one of [`SCALES`].
+    scale: f32,
+    /// `LEONIDA_DLSS_NR_LOCAL_TONE`: the local contrast's strength by itself;
+    /// none: [`TONE`]'s, as before it had one.
+    local_tone: Option<f32>,
+    /// `LEONIDA_DLSS_NR_AUTO_MASK`: the network tells people and what stands
+    /// in front apart by itself.
+    auto_mask: bool,
 }
 
 impl Look {
@@ -152,22 +204,30 @@ impl Look {
     /// always given: the DLL's own are 0, with which it changes nothing.
     fn read(value: impl Fn(&str) -> Option<String>) -> Look {
         Look {
-            strengths: STRENGTHS.map(|(name, default)| {
-                value(name)
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                    .map_or(default, |v| v.clamp(0.0, 1.0))
+            strengths: STRENGTHS.map(|(name, default)| match value(name) {
+                Some(v) if name == STRENGTHS[SKIN].0 && v.trim().eq_ignore_ascii_case("auto") => SKIN_AUTO,
+                v => v.and_then(|v| strength_of(&v)).unwrap_or(default),
             }),
             style: value("LEONIDA_DLSS_NR_STYLE").and_then(|v| v.trim().parse().ok()).filter(|v| *v < 3),
             level: level_of(value("LEONIDA_DLSS_NR_LEVEL").as_deref()),
+            scale: scale_of(value("LEONIDA_DLSS_NR_SCALE").and_then(|v| scale_text(&v))),
+            local_tone: value("LEONIDA_DLSS_NR_LOCAL_TONE").and_then(|v| strength_of(&v)),
+            auto_mask: any_card_of(value("LEONIDA_DLSS_NR_AUTO_MASK").as_deref()),
         }
     }
 
     /// Strength `which` as asked; none, or no number: its default.
     fn set(&mut self, which: usize, value: Option<f32>) {
-        self.strengths[which] =
-            value.filter(|v| v.is_finite()).map_or(STRENGTHS[which].1, |v| v.clamp(0.0, 1.0));
+        self.strengths[which] = match value.filter(|v| v.is_finite()) {
+            Some(v) if which == SKIN && v < 0.0 => SKIN_AUTO,
+            v => v.map_or(STRENGTHS[which].1, |v| v.clamp(0.0, 1.0)),
+        };
     }
+}
+
+/// A strength as text: a number, held to 0 to 1.
+fn strength_of(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
 }
 
 /// The look the next evaluation takes: the variables' until the settings
@@ -183,8 +243,9 @@ fn look() -> Look {
     with_look(|l| *l)
 }
 
-/// Strength `which` ([`INTENSITY`]..[`SKIN`]), 0 to 1, from the next frame
-/// on; none: its default.
+/// Strength `which` ([`INTENSITY`]..[`SKIN`]), 0 to 1 (the skin's also
+/// [`SKIN_AUTO`]), from the next frame on; none: its default. The surfaces'
+/// makes the feature again too ([`Slot::settled`]).
 pub fn ask_strength(which: usize, value: Option<f32>) {
     with_look(|l| l.set(which, value));
 }
@@ -210,8 +271,28 @@ pub fn ask_level(level: Option<u32>) {
     }
 }
 
+/// The network's size, a part of each side of the output's ([`SCALES`], the
+/// nearest); none: the output's own. Another size makes the feature again,
+/// once the choice has stood for a moment ([`Slot::settled`]).
+pub fn ask_scale(scale: Option<f32>) {
+    with_look(|l| l.scale = scale_of(scale));
+}
+
+/// The local contrast's strength by itself, 0 to 1, from the next frame on;
+/// none: that of light and colour ([`TONE`]).
+pub fn ask_local_tone(value: Option<f32>) {
+    with_look(|l| l.local_tone = value.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(1.0)));
+}
+
+/// The network tells people and what stands in front apart by itself, from
+/// the next frame on.
+pub fn ask_auto_mask(on: bool) {
+    with_look(|l| l.auto_mask = on);
+}
+
 /// Passes that ran in this run: lowered when an extra one fails to
-/// evaluate, so the feature is made again without it.
+/// evaluate, so the feature is made again without it, and when the card's
+/// memory is short ([`makes_way`]).
 static LEVEL_ROOM: AtomicU32 = AtomicU32::new(LEVEL_MAX);
 
 /// The level a card of `dedicated` bytes of its own memory runs `asked` at:
@@ -475,6 +556,9 @@ pub fn status() -> String {
         Now::Off => text("status.neural_off").to_owned(),
         Now::Running => text("status.neural_active").to_owned(),
         Now::Waiting if crate::dlss::upscaler() != crate::dlss::DLSS => text("status.neural_needs_dlss").to_owned(),
+        Now::Waiting if PAUSED.load(Relaxed) != 0 => {
+            format("status.neural_paused", &[&PAUSED.load(Relaxed)])
+        }
         Now::Waiting if NO_ROOM.load(Relaxed) => text("status.neural_no_room").to_owned(),
         Now::Waiting => text("status.neural_next_frame").to_owned(),
         Now::Failed => format("status.not_there", &[&GIVEN_UP.get().map_or("", String::as_str)]),
@@ -482,9 +566,11 @@ pub fn status() -> String {
 }
 
 /// u0 the upscaled picture (read and written), u1 `shown`, u2 `reworked`;
-/// b0 the picture's size and whether it is linear HDR (FFX_HDR).
+/// b0 the picture's size, whether it is linear HDR (FFX_HDR), and the size
+/// `shown` and `reworked` are of (the `_scaled` passes; the others are for a
+/// network that works at the picture's own).
 const PASSES: &str = r#"
-cbuffer Picture : register(b0) { uint2 size; uint hdr; };
+cbuffer Picture : register(b0) { uint2 size; uint hdr; uint unused; uint2 work; };
 RWTexture2D<float4> upscaled : register(u0);
 RWTexture2D<float4> shown : register(u1);
 RWTexture2D<float4> reworked : register(u2);
@@ -534,6 +620,55 @@ void decode(uint3 id : SV_DispatchThreadID) {
     if (brightest > most) rgb *= most / brightest;
     upscaled[id.xy] = float4(rgb, c.a);
 }
+
+// The network's picture is smaller than the output.
+// Where the answer goes from a change (below) to a ratio (above), in linear light.
+static const float K = 0.05;
+float3 number_or_black(float3 c) { return any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0); }
+
+[numthreads(8, 8, 1)]
+void encode_scaled(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= work)) return;
+    // Four taps across the pixel's footprint in the picture, averaged as linear light in the network's range.
+    float2 span = float2(size) / float2(work);
+    float2 centre = (float2(id.xy) + 0.5) * span;
+    float3 sum = 0.0;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        float2 offset = float2((i & 1) != 0 ? 0.25 : -0.25, (i & 2) != 0 ? 0.25 : -0.25) * span;
+        uint2 at = uint2(clamp(int2(floor(centre + offset)), int2(0, 0), int2(size) - 1));
+        float3 rgb = number_or_black(upscaled[at].rgb);
+        sum += hdr ? rgb / (HALF + max(max(rgb.r, rgb.g), rgb.b)) : to_linear(rgb);
+    }
+    shown[id.xy] = float4(pow(saturate(sum * 0.25), 1.0 / GAMMA), 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void decode_scaled(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= size)) return;
+    // What the network was shown and what it gave, enlarged alike.
+    float2 at = (float2(id.xy) + 0.5) * float2(work) / float2(size) - 0.5;
+    int2 corner = int2(floor(at));
+    float2 part = at - float2(corner);
+    float3 from = 0.0;
+    float3 to = 0.0;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        int2 next = int2(i & 1, i >> 1);
+        uint2 tap = uint2(clamp(corner + next, int2(0, 0), int2(work) - 1));
+        float2 share = lerp(1.0 - part, part, float2(next));
+        from += shown[tap].rgb * share.x * share.y;
+        to += reworked[tap].rgb * share.x * share.y;
+    }
+    if (any(isnan(to)) || any(isinf(to))) return;
+    float4 c = upscaled[id.xy];
+    float3 was = number_or_black(c.rgb);
+    float3 before = hdr ? was : to_linear(was);
+    float3 rgb = max((before + K) * (to_linear(to) + K) / (to_linear(from) + K) - K, 0.0);
+    // As in `decode`: at most so much brighter, all three channels by the same factor.
+    float most = BRIGHTER * max(max(max(before.r, before.g), before.b), DARK);
+    float brightest = max(max(rgb.r, rgb.g), rgb.b);
+    if (brightest > most) rgb *= most / brightest;
+    upscaled[id.xy] = float4(hdr ? rgb : pow(saturate(rgb), 1.0 / GAMMA), c.a);
+}
 "#;
 
 /// When a feature may be made, while there is none.
@@ -564,8 +699,38 @@ impl Pace {
     }
 }
 
-/// Root constants of the passes: the size, then HDR.
-const CONSTANTS: u32 = 3;
+/// A choice that makes the feature again is taken once it has stood for a
+/// moment: the feature in use goes on while the player goes through the
+/// values.
+struct Debounced<T> {
+    applied: T,
+    pending: Option<(T, Instant)>,
+}
+
+impl<T: Copy + PartialEq> Debounced<T> {
+    fn new(applied: T) -> Self {
+        Self { applied, pending: None }
+    }
+
+    fn update(&mut self, requested: T, now: Instant) -> T {
+        const DEBOUNCE: Duration = Duration::from_millis(250);
+        match self.pending {
+            _ if requested == self.applied => self.pending = None,
+            Some((value, since)) if value == requested => {
+                if now.duration_since(since) >= DEBOUNCE {
+                    self.applied = value;
+                    self.pending = None;
+                }
+            }
+            _ => self.pending = Some((requested, now)),
+        }
+        self.applied
+    }
+}
+
+/// Root constants of the passes: the output's size, HDR, a word unused, the
+/// network's size.
+const CONSTANTS: u32 = 6;
 /// Dispatches whose three views are kept before their slots come round again.
 const RING: u32 = 64;
 
@@ -573,6 +738,8 @@ struct Passes {
     root: ID3D12RootSignature,
     encode: ID3D12PipelineState,
     decode: ID3D12PipelineState,
+    encode_scaled: ID3D12PipelineState,
+    decode_scaled: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -590,6 +757,8 @@ impl Passes {
         use windows::core::s;
         let encode = crate::host::compile(source, s!("encode"), s!("cs_5_1"))?;
         let decode = crate::host::compile(source, s!("decode"), s!("cs_5_1"))?;
+        let encode_scaled = crate::host::compile(source, s!("encode_scaled"), s!("cs_5_1"))?;
+        let decode_scaled = crate::host::compile(source, s!("decode_scaled"), s!("cs_5_1"))?;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
             NumDescriptors: 3,
@@ -628,6 +797,7 @@ impl Passes {
                 })
             };
             let (encode, decode) = (pipeline(&encode)?, pipeline(&decode)?);
+            let (encode_scaled, decode_scaled) = (pipeline(&encode_scaled)?, pipeline(&decode_scaled)?);
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
@@ -639,6 +809,8 @@ impl Passes {
                 root,
                 encode,
                 decode,
+                encode_scaled,
+                decode_scaled,
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
@@ -648,18 +820,27 @@ impl Passes {
         }
     }
 
+    /// The passes before and after a network that works at `work` over an
+    /// output of `size`.
+    fn around(&self, size: [u32; 2], work: [u32; 2]) -> [&ID3D12PipelineState; 2] {
+        if size == work { [&self.encode, &self.decode] } else { [&self.encode_scaled, &self.decode_scaled] }
+    }
+
     /// Records `pipeline` over the three pictures, their views made in the
-    /// ring's next slots.
+    /// ring's next slots. `sizes`: the output's and the network's; it runs
+    /// over `over` pixels, one of the two.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
         pipeline: &ID3D12PipelineState,
         pictures: [(&ID3D12Resource, DXGI_FORMAT); 3],
-        size: [u32; 2],
+        [size, work]: [[u32; 2]; 2],
+        over: [u32; 2],
         hdr: bool,
     ) {
-        let constants = [size[0], size[1], u32::from(hdr)];
+        let constants = [size[0], size[1], u32::from(hdr), 0, work[0], work[1]];
         let slot = self.next.fetch_add(1, Relaxed) % RING * 3;
         // SAFETY: an open list; slots of our heap; live resources; our heap,
         // root signature and pipelines, which live as long as the process.
@@ -680,7 +861,7 @@ impl Passes {
             list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
             let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot) * u64::from(self.step) };
             list.SetComputeRootDescriptorTable(1, table);
-            list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            list.Dispatch(over[0].div_ceil(8), over[1].div_ceil(8), 1);
         }
     }
 }
@@ -706,6 +887,10 @@ struct Feature {
     /// The third picture, for passes two and three; none at level 1.
     ping: Option<ID3D12Resource>,
     output: [u32; 2],
+    /// The network's size, its pictures' too ([`work_size`]).
+    work: [u32; 2],
+    /// The surfaces' strength it was made with.
+    detail: f32,
     /// The level it was made for ([`wanted_level`]); it may have fewer
     /// stages, where the card had no room for more.
     level: u32,
@@ -818,7 +1003,8 @@ impl Drop for Feature {
 
 /// Why, once given up.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-static FEATURE: Mutex<Slot> = Mutex::new(Slot { feature: None, before: Weak::new(), pace: Pace::Now });
+static FEATURE: Mutex<Slot> =
+    Mutex::new(Slot { feature: None, before: Weak::new(), pace: Pace::Now, asked: None });
 
 /// The feature, or when the next one may be made.
 struct Slot {
@@ -826,9 +1012,19 @@ struct Slot {
     /// The feature let go last; lists still to run may hold it.
     before: Weak<Feature>,
     pace: Pace,
+    /// The network's size and the surfaces' strength, which are taken when
+    /// the feature is made.
+    asked: Option<Debounced<(f32, f32)>>,
 }
 
 impl Slot {
+    /// The scale and the surfaces' strength the feature is to be made with:
+    /// those asked for, once they have stood for a moment.
+    fn settled(&mut self, look: &Look, now: Instant) -> (f32, f32) {
+        let asked = (look.scale, look.strengths[STRUCTURE]);
+        self.asked.get_or_insert_with(|| Debounced::new(asked)).update(asked, now)
+    }
+
     /// Takes the feature out, for the caller to drop outside the lock.
     fn let_go(&mut self) -> Option<Arc<Feature>> {
         let old = self.feature.take();
@@ -849,6 +1045,44 @@ impl Slot {
 static NO_ROOM: AtomicBool = AtomicBool::new(false);
 /// [`FEATURE`] may hold one (read at each frame without its lock).
 static HELD: AtomicBool = AtomicBool::new(false);
+
+/// How it makes way for the title when the card's memory is short.
+static BACKOFF: Mutex<backoff::Backoff> = Mutex::new(backoff::Backoff::NEW);
+/// The frames with room it waits for while it does, else 0 (for the menu, and
+/// read at each frame without the lock).
+static PAUSED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether neural rendering stays away this frame for want of card memory,
+/// the network's pictures at `work`. Extra passes go first, for the run (as
+/// one that failed, [`LEVEL_ROOM`]).
+fn makes_way(work: [u32; 2]) -> bool {
+    let frame = crate::frame::current();
+    let memory = crate::cardmem::figures();
+    let (stages, gone) = {
+        let slot = FEATURE.lock().unwrap_or_else(|e| e.into_inner());
+        (slot.feature.as_ref().map(|f| f.stages.len()), slot.before.strong_count() == 0)
+    };
+    let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+    let pressed = backoff.pressed(frame, memory);
+    if pressed && stages.is_some_and(|n| n > 1) {
+        LEVEL_ROOM.store(LEVEL_MIN, Relaxed);
+        backoff.shed();
+        tracing::warn!("DLSS NR: the card's memory is short; the extra passes are left out");
+        return false;
+    }
+    let fits = fits_budget(memory.map(|f| [f.budget, f.used, 0, 0]), work);
+    let blocked = backoff.blocked(frame, pressed, gone, stages.is_none(), fits);
+    let waits = if blocked { backoff.waits_for().unwrap_or(1) } else { 0 };
+    drop(backoff);
+    if PAUSED.swap(waits, Relaxed) != waits {
+        if blocked {
+            tracing::warn!(frames = waits, "DLSS NR: paused, the card's memory is short; back after so many frames with room");
+        } else {
+            tracing::info!("DLSS NR: there is room on the card again");
+        }
+    }
+    blocked
+}
 
 fn give_up(why: std::fmt::Arguments<'_>) {
     LIVE.store(0, Relaxed);
@@ -958,9 +1192,10 @@ enum Unmade {
     Feature(u32),
 }
 
-/// Makes one pass's feature for an output of `output`, recorded into `list`.
-/// The caller holds `crate::dlss::lock`. On a failure the map is destroyed.
-fn make_stage(ngx: &Ngx, via: &Via, list: &HostList, output: [u32; 2]) -> Result<Stage, Unmade> {
+/// Makes one pass's feature for pictures of `work`, recorded into `list`, with
+/// the surfaces' strength `detail`. The caller holds `crate::dlss::lock`. On a
+/// failure the map is destroyed.
+fn make_stage(ngx: &Ngx, via: &Via, list: &HostList, work: [u32; 2], detail: f32) -> Result<Stage, Unmade> {
     let calls = via.calls(ngx);
     let mut params = std::ptr::null_mut();
     // SAFETY: the core's exports; they write the map's pointer. The
@@ -977,14 +1212,22 @@ fn make_stage(ngx: &Ngx, via: &Via, list: &HostList, output: [u32; 2]) -> Result
     let map = Map { params, layout: ngx.layout };
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
-    map.set_u32(c"DLSSNR.Width", output[0]);
-    map.set_u32(c"DLSSNR.Height", output[1]);
+    map.set_u32(c"DLSSNR.Width", work[0]);
+    map.set_u32(c"DLSSNR.Height", work[1]);
     map.set_u32(c"DLSSNR.Hint.Render.Preset", 0);
     map.set_f32(c"DLSSNR.ScalingRatio", 1.0);
     // Its card memory goes with it, at a new size or turned off in the menu.
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
     // Max quality. The DLL takes 2, 4 and 5 only: another fails the making.
     map.set_i32(c"PerfQualityValue", 2);
+    // What the network takes of the look when it is made; nothing is said of
+    // it for a look that leaves both at their defaults, as before.
+    if detail != STRENGTHS[STRUCTURE].1 {
+        map.set_f32(c"DLSSNR.LocalStructureStrength", detail);
+    }
+    if look().auto_mask {
+        map.set_i32(c"DLSSNR.UseAutoMask", 1);
+    }
     // On, and no interface pictures: none is given.
     map.set_u32(c"DLSSNR.Enabled", 1);
     for name in [c"DLSSNR.ControlMask", c"DLSSNR.UI", c"DLSSNR.UIAlpha", c"DLSSNR.Backbuffer"] {
@@ -1022,15 +1265,22 @@ fn fits_extra(memory: Option<[u64; 4]>, output: [u32; 2], ping: bool) -> bool {
     budget.saturating_sub(used) >= EXTRA_PASS + EXTRA_MARGIN + picture
 }
 
-/// Makes the feature for an output of `output`, with up to `level` passes,
+/// Makes the feature for an output of `output`, the network's pictures at
+/// `work` and the surfaces at strength `detail`, with up to `level` passes,
 /// on a list of its own, run and waited for: it is evaluated from the next
 /// frame on. None: given up, or no room on the card yet ([`NO_ROOM`], the
 /// direct route only). The first pass is needed; an extra one the card has
 /// no room for, or whose making fails, is left out.
-fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2], level: u32) -> Option<Feature> {
+fn make(
+    ngx: &Ngx,
+    host: &crate::host::Host,
+    output: [u32; 2],
+    (work, detail): ([u32; 2], f32),
+    level: u32,
+) -> Option<Feature> {
     let device = &host.device;
     let via = via(ngx, device)?;
-    let no_room = matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), output);
+    let no_room = matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), work);
     if NO_ROOM.swap(no_room, Relaxed) != no_room && no_room {
         tracing::warn!(
             output = format_args!("{}x{}", output[0], output[1]),
@@ -1042,7 +1292,7 @@ fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2], level: u32) -> Op
     if no_room {
         return None;
     }
-    let pictures = picture(device, output).and_then(|shown| Ok((shown, picture(device, output)?)));
+    let pictures = picture(device, work).and_then(|shown| Ok((shown, picture(device, work)?)));
     let (shown, reworked) = pictures.map_err(|e| give_up(format_args!("its pictures ({e})"))).ok()?;
     let list = host.new_list().map_err(|e| give_up(format_args!("a list for its making ({e})"))).ok()?;
     let calls = via.calls(ngx);
@@ -1051,15 +1301,15 @@ fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2], level: u32) -> Op
     let held = crate::dlss::lock();
     let mut stages = Vec::with_capacity(level as usize);
     let mut ping = None;
-    let unmade = make_stage(ngx, &via, &list, output).map(|first| stages.push(first)).err();
+    let unmade = make_stage(ngx, &via, &list, work, detail).map(|first| stages.push(first)).err();
     while unmade.is_none() && (stages.len() as u32) < level {
         let pass = stages.len() + 1;
-        if !fits_extra(host.video_memory(), output, ping.is_none()) {
+        if !fits_extra(host.video_memory(), work, ping.is_none()) {
             tracing::warn!(pass, level, "DLSS NR: too little card memory left for another pass; fewer are run");
             break;
         }
         if ping.is_none() {
-            match picture(device, output) {
+            match picture(device, work) {
                 Ok(made) => ping = Some(made),
                 Err(e) => {
                     tracing::warn!(pass, level, "DLSS NR: no third picture for another pass ({e}); fewer are run");
@@ -1067,7 +1317,7 @@ fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2], level: u32) -> Op
                 }
             }
         }
-        match make_stage(ngx, &via, &list, output) {
+        match make_stage(ngx, &via, &list, work, detail) {
             Ok(stage) => stages.push(stage),
             Err(Unmade::Params(result) | Unmade::Feature(result)) => {
                 tracing::warn!(
@@ -1109,16 +1359,29 @@ fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2], level: u32) -> Op
     let pictures = if ping.is_some() { 3 } else { 2 };
     tracing::info!(
         output = format_args!("{}x{}", output[0], output[1]),
+        network = format_args!("{}x{}", work[0], work[1]),
         through = if matches!(via, Via::Direct(_)) { "the compatibility DLL (direct)" } else { "NGX" },
         look = ?look(),
         passes = stages.len(),
         level,
-        pictures_mb = (u64::from(output[0]) * u64::from(output[1]) * 8 * pictures) >> 20,
+        pictures_mb = (u64::from(work[0]) * u64::from(work[1]) * 8 * pictures) >> 20,
         card_mb = before.zip(own_used()).map(|(b, a)| (a as i64 - b as i64) >> 20),
         "DLSS NR: feature made (pictures_mb: our pictures, counted with sharpening; card_mb: what the card's own \
          memory in use grew by around the feature's making, by the system's count)"
     );
-    Some(Feature { stages, release: calls.release, destroy: ngx.destroy, shown, reworked, ping, output, level, via })
+    Some(Feature {
+        stages,
+        release: calls.release,
+        destroy: ngx.destroy,
+        shown,
+        reworked,
+        ping,
+        output,
+        work,
+        detail,
+        level,
+        via,
+    })
 }
 
 /// Turned off, or given up: the feature goes, with its card memory, once the
@@ -1148,8 +1411,10 @@ fn current(ngx: &Ngx, host: &crate::host::Host, size: [u32; 2]) -> Option<Arc<Fe
     let level = wanted_level(host);
     let mut slot = FEATURE.lock().unwrap_or_else(|e| e.into_inner());
     let remake = REMAKE.swap(false, Relaxed);
+    let (scale, detail) = slot.settled(&look(), Instant::now());
+    let work = work_size(size, scale);
     if let Some(f) = &slot.feature {
-        if f.output == size && f.level == level && !remake {
+        if f.output == size && f.work == work && f.detail == detail && f.level == level && !remake {
             return Some(f.clone());
         }
         LIVE.store(0, Relaxed);
@@ -1165,7 +1430,7 @@ fn current(ngx: &Ngx, host: &crate::host::Host, size: [u32; 2]) -> Option<Arc<Fe
         return None;
     }
     // Made on a list of its own: this frame stays as DLSS made it too.
-    slot.feature = make(ngx, host, size, level).map(Arc::new);
+    slot.feature = make(ngx, host, size, (work, detail), level).map(Arc::new);
     HELD.store(slot.feature.is_some(), Relaxed);
     MADE_LEVEL.store(slot.feature.as_ref().map_or(0, |f| f.stages.len() as u32), Relaxed);
     slot.pace = if NO_ROOM.load(Relaxed) { Pace::Short(Instant::now() + SHORT) } else { Pace::Now };
@@ -1177,6 +1442,10 @@ fn current(ngx: &Ngx, host: &crate::host::Host, size: [u32; 2]) -> Option<Arc<Fe
 pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State, inputs: &Inputs) {
     if !asked() || GIVEN_UP.get().is_some() || lacks().is_some() {
         let_go();
+        // (A wait for room is not shortened by turning it off and on.)
+        if PAUSED.load(Relaxed) != 0 {
+            BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).off(crate::frame::current());
+        }
         return;
     }
     // Diagnostics: on and off in turn (`LEONIDA_AB=<s>,LEONIDA_DLSS_NR`).
@@ -1191,6 +1460,10 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
+    if makes_way(work_size(size, look().scale)) {
+        let_go();
+        return;
+    }
     crate::cardzones::own(list, "layer: DLSS neural rendering");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "DLSS neural rendering (ours), over DLSS's output".to_owned());
@@ -1200,7 +1473,9 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     let target = (output, typed(desc.Format));
     writes_done(l);
     let encode = [target, (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
-    passes.dispatch(&host.device, l, &passes.encode, encode, size, inputs.hdr);
+    let work = feature.work;
+    let [before, after] = passes.around(size, work);
+    passes.dispatch(&host.device, l, before, encode, [size, work], work, inputs.hdr);
     // The picture the last pass that ran wrote its answer into.
     let mut answer = None;
     for (at, stage) in feature.stages.iter().enumerate() {
@@ -1209,7 +1484,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
         let result = {
             let _held = crate::dlss::lock();
             let map = Map { params: stage.params as *mut Params, layout: ngx.layout };
-            set_inputs(&map, stage, [from, into], feature.output, inputs);
+            set_inputs(&map, stage, [from, into], [feature.output, work], inputs);
             let evaluate = feature.via.calls(ngx).evaluate;
             // SAFETY: an open host list, a live feature and its map, of the
             // DLL that made it.
@@ -1240,7 +1515,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
         SAID.call_once(|| tracing::info!("DLSS NR: first evaluation recorded"));
         LIVE.store(1, Relaxed);
         let decode = [target, (&feature.shown, PICTURE), (answer, PICTURE)];
-        passes.dispatch(&host.device, l, &passes.decode, decode, size, inputs.hdr);
+        passes.dispatch(&host.device, l, after, decode, [size, work], size, inputs.hdr);
         writes_done(l);
     }
     state.after_foreign(list);
@@ -1248,12 +1523,19 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     list.hold(Box::new(feature));
 }
 
-/// Pass `stage`'s inputs: it reads `from` and writes `into`, both of `output`.
-fn set_inputs(map: &Map, stage: &Stage, [from, into]: [&ID3D12Resource; 2], output: [u32; 2], inputs: &Inputs) {
+/// Pass `stage`'s inputs: it reads `from` and writes `into`, both of `work`,
+/// for a picture of `output`.
+fn set_inputs(
+    map: &Map,
+    stage: &Stage,
+    [from, into]: [&ID3D12Resource; 2],
+    [output, work]: [[u32; 2]; 2],
+    inputs: &Inputs,
+) {
     let vectors = if inputs.vectors_at_output { output } else { inputs.render };
     for (name, resource, size) in [
-        ("DLSSNR.Color", from.as_raw(), output),
-        ("DLSSNR.Output", into.as_raw(), output),
+        ("DLSSNR.Color", from.as_raw(), work),
+        ("DLSSNR.Output", into.as_raw(), work),
         ("DLSSNR.Depth", inputs.depth, inputs.render),
         ("DLSSNR.MVec", inputs.vectors, vectors),
     ] {
@@ -1271,17 +1553,17 @@ fn set_inputs(map: &Map, stage: &Stage, [from, into]: [&ID3D12Resource; 2], outp
     let reset = inputs.reset || stage.next_dispatch.load(Relaxed) != inputs.dispatch;
     map.set_i32(c"DLSSNR.Reset", i32::from(reset));
     map.set_i32(c"DLSSNR.Enabled", 1);
-    map.set_i32(c"DLSSNR.UseAutoMask", 0);
+    let look = look();
+    map.set_i32(c"DLSSNR.UseAutoMask", i32::from(look.auto_mask));
     map.set_u32(c"DLSSNR.MaskBlendMode", 0);
     map.set_i32(c"DLSSNR.UICorrection", 0);
-    let look = look();
     if let Some(style) = look.style {
         map.set_u32(c"DLSSNR.Style", style);
     }
     let strengths: [(&CStr, f32); 5] = [
         (c"DLSSNR.Intensity", look.strengths[INTENSITY]),
         (c"DLSSNR.GlobalToneStrength", look.strengths[TONE]),
-        (c"DLSSNR.LocalToneStrength", look.strengths[TONE]),
+        (c"DLSSNR.LocalToneStrength", look.local_tone.unwrap_or(look.strengths[TONE])),
         (c"DLSSNR.LocalStructureStrength", look.strengths[STRUCTURE]),
         (c"DLSSNR.SkinStructureStrength", look.strengths[SKIN]),
     ];
@@ -1310,7 +1592,9 @@ mod tests {
     #[test]
     fn strengths_are_given_where_nothing_is_set_and_kept_in_range() {
         let unset = Look::read(|_| None);
-        assert_eq!(unset, Look { strengths: [1.0, 0.5, 0.5, 0.5], style: None, level: 1 });
+        let plain =
+            Look { strengths: [1.0, 0.5, 0.5, 0.5], style: None, level: 1, scale: 1.0, local_tone: None, auto_mask: false };
+        assert_eq!(unset, plain);
         let set = Look::read(|name| {
             Some(
                 match name {
@@ -1318,12 +1602,33 @@ mod tests {
                     "LEONIDA_DLSS_NR_TONE" => "7",
                     "LEONIDA_DLSS_NR_STRUCTURE" => "NaN",
                     "LEONIDA_DLSS_NR_SKIN" => "-1",
+                    "LEONIDA_DLSS_NR_SCALE" => " 50% ",
+                    "LEONIDA_DLSS_NR_LOCAL_TONE" => "0.75",
+                    "LEONIDA_DLSS_NR_AUTO_MASK" => "on",
                     _ => "2",
                 }
                 .to_owned(),
             )
         });
-        assert_eq!(set, Look { strengths: [0.25, 1.0, 0.5, 0.0], style: Some(2), level: 2 });
+        let all = Look {
+            strengths: [0.25, 1.0, 0.5, 0.0],
+            style: Some(2),
+            level: 2,
+            scale: 0.5,
+            local_tone: Some(0.75),
+            auto_mask: true,
+        };
+        assert_eq!(set, all);
+        // The skin can follow the surfaces, and the local contrast light and colour.
+        let auto = Look::read(|_| Some("auto".to_owned()));
+        assert_eq!((auto.strengths[SKIN], auto.local_tone, auto.scale), (super::SKIN_AUTO, None, 1.0));
+        let mut look = auto;
+        look.set(SKIN, Some(0.25));
+        assert_eq!(look.strengths[SKIN], 0.25);
+        look.set(SKIN, Some(-1.0));
+        assert_eq!(look.strengths[SKIN], super::SKIN_AUTO);
+        look.set(SKIN, None);
+        assert_eq!(look.strengths[SKIN], 0.5);
         assert_eq!(Look::read(|_| Some("3".to_owned())).style, None);
     }
 
@@ -1342,6 +1647,36 @@ mod tests {
         let level = |text: &'static str| Look::read(move |name| (name == "LEONIDA_DLSS_NR_LEVEL").then(|| text.to_owned())).level;
         assert_eq!(level("x2"), 2);
         assert_eq!(level("nope"), 1);
+    }
+
+    #[test]
+    fn the_networks_size_is_one_of_four_even_and_never_tiny() {
+        use super::{scale_of, scale_text, work_size};
+        let of = |text: &str| scale_of(scale_text(text));
+        assert_eq!(["1", "0.7", "50%", " 25 % ", "0", "9", "x", "NaN"].map(of), [1.0, 0.75, 0.5, 0.25, 0.25, 1.0, 1.0, 1.0]);
+        assert_eq!(scale_of(None), 1.0);
+        assert_eq!(work_size([2560, 1440], 1.0), [2560, 1440]);
+        assert_eq!(work_size([1281, 721], 1.0), [1281, 721]);
+        assert_eq!(work_size([2560, 1440], 0.75), [1920, 1080]);
+        assert_eq!(work_size([1281, 721], 0.5), [640, 360]);
+        assert_eq!(work_size([1366, 768], 0.25), [342, 192]);
+        assert_eq!(work_size([100, 40], 0.25), [64, 40]);
+    }
+
+    #[test]
+    fn scale_edits_coalesce_and_cancel() {
+        use super::Debounced;
+        use std::time::Duration;
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = Debounced::new(1.0_f32);
+        assert_eq!(r.update(0.75, start), 1.0);
+        assert_eq!(r.update(0.5, start + ms(200)), 1.0);
+        assert_eq!(r.update(0.5, start + ms(449)), 1.0);
+        assert_eq!(r.update(0.5, start + ms(450)), 0.5);
+        assert_eq!(r.update(0.75, start + ms(500)), 0.5);
+        assert_eq!(r.update(0.5, start + ms(600)), 0.5, "taken back");
+        assert_eq!(r.update(0.75, start + ms(800)), 0.5, "from its own start");
     }
 
     #[test]
@@ -1481,7 +1816,7 @@ mod tests {
     #[test]
     fn the_passes_around_the_network_compile() {
         use windows::core::s;
-        for entry in [s!("encode"), s!("decode")] {
+        for entry in [s!("encode"), s!("decode"), s!("encode_scaled"), s!("decode_scaled")] {
             assert!(crate::host::compile(PASSES, entry, s!("cs_5_1")).is_ok());
         }
     }
@@ -1490,6 +1825,12 @@ mod tests {
     /// linear, the answer as a share of the picture shown: `None` gives the picture back as shown), on the software
     /// device, so that no card is needed.
     fn through_the_passes(passes: &str, pixels: &[([f32; 3], Option<[f32; 3]>)]) -> Vec<[f32; 3]> {
+        through_a_network_of(pixels.len() as u32, passes, pixels)
+    }
+
+    /// [`through_the_passes`] with a network that works on `work` pixels: where they are fewer than the picture's, the
+    /// first answers are those of its own.
+    fn through_a_network_of(work: u32, passes: &str, pixels: &[([f32; 3], Option<[f32; 3]>)]) -> Vec<[f32; 3]> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1607,14 +1948,16 @@ mod tests {
                     .collect(),
             );
             let three = [(&upscaled, FORMAT), (&shown, FORMAT), (&reworked, FORMAT)];
+            let sizes = [size, [work, 1]];
+            let [encode, decode] = passes.around(size, sizes[1]);
             run(1, &|list| {
                 into(list, &upscaled, &colour);
                 into(list, &reworked, &answer);
                 super::transition(list, &shown, [D3D12_RESOURCE_STATE_COPY_DEST, super::WRITTEN]);
-                passes.dispatch(&device, list, &passes.encode, three, size, true);
+                passes.dispatch(&device, list, encode, three, sizes, sizes[1], true);
             });
             run(2, &|list| {
-                passes.dispatch(&device, list, &passes.decode, three, size, true);
+                passes.dispatch(&device, list, decode, three, sizes, size, true);
                 super::transition(list, &upscaled, [super::WRITTEN, D3D12_RESOURCE_STATE_COPY_SOURCE]);
                 list.CopyTextureRegion(&footprint(&back), 0, 0, 0, &level(&upscaled), None);
             });
@@ -1653,7 +1996,9 @@ mod tests {
         // Seen to fail: green is 30 times blue.
         let old = PASSES.find("void decode(").and_then(|at| PASSES[at..].find("float4 c = ").map(|c| at + c));
         let old = old.and_then(|at| PASSES[at..].find("        return;\n    }\n").map(|e| at + e + "        return;\n    }\n".len()));
-        let old = format!("{}{DECODE_BEFORE}", &PASSES[..old.expect("the place `decode` goes on at")]);
+        // (The passes of a smaller network, behind it, are made with it.)
+        let smaller = PASSES.find("// The network's picture is smaller").expect("the passes of a smaller network");
+        let old = format!("{}{DECODE_BEFORE}{}", &PASSES[..old.expect("the place `decode` goes on at")], &PASSES[smaller..]);
         let [r, g, b] = through_the_passes(&old, &cases)[0];
         assert!(g > 0.4 && b < 0.02 && r > 0.25, "as before: {r} {g} {b}");
         for ((colour, _), made) in cases.iter().zip(through_the_passes(PASSES, &cases)) {
@@ -1688,5 +2033,29 @@ mod tests {
         assert!(near(made[6], [0.6, 0.36, 0.315]), "{:?}", made[6]);
         assert!(near(made[7], [7.2, 6.3, 8.4]), "{:?}", made[7]);
         assert!(made[8].iter().all(|v| v.is_finite()), "{:?}", made[8]);
+    }
+
+    /// A network that works on half the pixels: what it leaves alone comes back as it was, and what it changes is laid
+    /// on the pixels it stands for.
+    #[test]
+    fn a_smaller_network_leaves_the_picture_its_own_detail() {
+        // Two of the picture's pixels to each of the network's, alike, so that what it is shown is known.
+        let pairs = [[0.5, 0.4, 0.3], [10.0, 11.0, 12.0], [0.0005, 0.0002, 0.0001], [2.0, 0.0, 0.0]];
+        let pixels = |change: f32| -> Vec<([f32; 3], Option<[f32; 3]>)> {
+            let answer = |c: &[f32; 3]| {
+                let largest = c.iter().fold(0.0f32, |a, &b| a.max(b));
+                c.map(|v| v * change / (1.0 + largest))
+            };
+            let picture = pairs.iter().flat_map(|c| [*c, *c]).enumerate();
+            picture.map(|(n, c)| (c, Some(pairs.get(n).map_or([0.0; 3], answer)))).collect()
+        };
+        for (c, m) in pixels(1.0).iter().zip(through_a_network_of(4, PASSES, &pixels(1.0))) {
+            assert!(m.iter().zip(c.0).all(|(m, w)| (m - w).abs() <= 1e-4 + w * 5e-3), "{:?} came back as {m:?}", c.0);
+        }
+        let dimmed = through_a_network_of(4, PASSES, &pixels(0.5));
+        for (c, m) in pixels(0.5).iter().zip(&dimmed) {
+            assert!(m.iter().zip(c.0).all(|(m, w)| *m <= w + 1e-4 && *m >= 0.0), "{:?} dimmed to {m:?}", c.0);
+        }
+        assert!((4.0..7.0).contains(&dimmed[2][0]) && (4.0..7.0).contains(&dimmed[3][0]), "{dimmed:?}");
     }
 }

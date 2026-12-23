@@ -435,11 +435,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NeuralStrength(_) => {
+        Target::NeuralStrength(Neural::Skin) | Target::NeuralLocalTone if text.trim().eq_ignore_ascii_case("auto") => {
+            Some(-1.0)
+        }
+        Target::NeuralStrength(_) | Target::NeuralLocalTone => {
             text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         }
         Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
         Target::NeuralLevel => neural_level(&text),
+        // One of the option's own values, by its text, or a part of the output's size.
+        Target::NeuralScale => {
+            let t = text.trim();
+            let named = s.choices.iter().find(|c| c.text == t).map(|c| c.value);
+            named.or_else(|| t.parse::<f64>().ok().filter(|v| (0.25..=1.0).contains(v)))
+        }
         Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -494,7 +503,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text or its number.
         Target::PerfAlerts => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
-        Target::NvapiCvv
+        Target::HdrPaperWhite => leonida_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::FrameWarpReach => leonida_gpu::framewarp::parse_reach(&text).map(f64::from),
+        Target::Hdr
+        | Target::NeuralAutoMask
+        | Target::NvapiCvv
         | Target::Trainer
         | Target::NoVignette
         | Target::NoLetterbox
@@ -606,7 +619,11 @@ fn ours(target: Target, value: Option<f64>) {
         ),
         Target::NeuralStyle => leonida_gpu::dlssnr::ask_style(value.map(|v| v as u32)),
         Target::NeuralLevel => leonida_gpu::dlssnr::ask_level(value.map(|v| v as u32)),
+        Target::NeuralScale => leonida_gpu::dlssnr::ask_scale(value.map(|v| v as f32)),
+        Target::NeuralLocalTone => leonida_gpu::dlssnr::ask_local_tone(value.map(|v| v as f32)),
+        Target::NeuralAutoMask => leonida_gpu::dlssnr::ask_auto_mask(value == Some(1.0)),
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
+        Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
@@ -615,6 +632,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => leonida_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => leonida_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        // Read once, with the title's question for HDR.
+        Target::Hdr => leonida_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => leonida_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
         // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`effects_kept`]).
@@ -704,7 +724,11 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => leonida_gpu::dlss::status(),
         Target::Sharpening => leonida_gpu::sharpen::status(),
         Target::NeuralRendering => leonida_gpu::dlssnr::status(),
-        Target::NeuralStrength(_) | Target::NeuralStyle => String::new(),
+        Target::NeuralStrength(_)
+        | Target::NeuralStyle
+        | Target::NeuralScale
+        | Target::NeuralLocalTone
+        | Target::NeuralAutoMask => String::new(),
         Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
@@ -717,7 +741,10 @@ fn ours_status(target: Target) -> String {
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::PerfAlerts => leonida_gpu::overlay::advisor::status(),
+        Target::Hdr => leonida_gpu::hdr::status(),
         Target::PicturePreset
+        | Target::HdrPaperWhite
+        | Target::FrameWarpReach
         | Target::Language
         | Target::FirstPerson
         | Target::FirstPersonFov
@@ -730,6 +757,22 @@ fn ours_status(target: Target) -> String {
         | Target::Trainer
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// What is said of the rows that count in HDR alone: that it does not run, or
+/// the peak the title was given.
+fn hdr_note(key: &str) -> String {
+    use leonida_core::i18n::{format, text};
+    if !key.starts_with("hdr_") {
+        return String::new();
+    }
+    if !leonida_gpu::hdr::hdr_active() {
+        return text("status.hdr_inactive").to_owned();
+    }
+    match leonida_gpu::hdr::display_info() {
+        Some([_, peak, _]) if key == "hdr_peak_brightness" => format("status.hdr_peak", &[&format!("{peak:.0}")]),
+        _ => String::new(),
     }
 }
 
@@ -1486,7 +1529,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
             | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -1497,6 +1544,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::PicturePreset
+            | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
@@ -1552,7 +1601,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
             | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -1563,6 +1616,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::PicturePreset
+            | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
@@ -1643,6 +1698,12 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        // Never the one-frame step as the title's own ([`hdr_step`]).
+        let was = if o.def.key == "hdr_black_level" {
+            hdr_title_level(was, HDR_STEP.load(Ordering::Acquire), STEP_FROM.load(Ordering::Relaxed))
+        } else {
+            was
+        };
         if first {
             o.title = Some(o.own.unwrap_or(was));
             // A value kept above what holds the option, now that the title's
@@ -1691,6 +1752,26 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
                     );
                 }
             }
+        }
+    }
+    if HDR_STEP.load(Ordering::Acquire) == STEP_GIVEN {
+        if let Some(at) = black_level_at() {
+            // SAFETY: the caller's block, writable; a field of the table.
+            let level = unsafe { read(block, at, Kind::U32) as u32 };
+            let from = STEP_FROM.load(Ordering::Relaxed);
+            if let Some(to) = keep_hdr_step(level, from) {
+                // The apply of our step: our own black level, if set, would undo it.
+                // SAFETY: the caller's block, writable; a field of the table.
+                unsafe { write(block, at, Kind::U32, f64::from(to)) };
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+            } else {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!(
+                    "settings       HDR refresh left the title's changed black level ({level}) alone"
+                );
+            }
+        } else {
+            HDR_STEP.store(STEP_DONE, Ordering::Release);
         }
     }
     // The cap now in the block, ours or the title's: the frame clock's.
@@ -1752,6 +1833,10 @@ pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
+    if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
+        // SAFETY: the caller's.
+        unsafe { hdr_step(manager) };
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1800,28 +1885,242 @@ pub unsafe fn asking(manager: usize) {
     if given.is_empty() {
         return;
     }
-    // SAFETY: the manager's vtable and its set slot (the table); the set
-    // reads the copy (frame_settings_copy into its pending block) and does
-    // not keep it.
-    let changed = unsafe {
-        let vtable = *(manager as *const usize);
-        let set: extern "system" fn(usize, usize) -> u8 =
-            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
-    };
+    // SAFETY: the caller's manager and our aligned copy of its block.
+    let changed = unsafe { give(manager, m, block) };
     #[cfg(feature = "diagnostics")]
-    count::given(changed & 1 != 0);
+    count::given(changed);
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),
-        if changed & 1 != 0 {
-            ""
-        } else {
-            "; it took no change"
-        }
+        if changed { "" } else { "; it took no change" }
     );
     drop(copy);
+}
+
+/// Give the manager a settings block. Its set method copies the block
+/// into pending storage and returns the change bit.
+///
+/// # Safety
+/// As [`asking`]. `m` must describe this manager and `block` must point to
+/// an aligned, readable copy of its current settings with our changes.
+unsafe fn give(manager: usize, m: &SettingsManager, block: *const u8) -> bool {
+    // SAFETY: the manager and vtable slot match the caller's build.
+    unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize) & 1 != 0
+    }
+}
+
+/// Where the one-frame step of the title's HDR black level stands
+/// ([`hdr_step`]).
+static HDR_STEP: AtomicU8 = AtomicU8::new(STEP_WAITING);
+/// For the world to draw.
+const STEP_WAITING: u8 = 0;
+/// Given with the level one step off; [`applying`] keeps the step.
+const STEP_GIVEN: u8 = 1;
+/// Applied; the level goes back at the next frame.
+const STEP_BACK: u8 = 2;
+const STEP_DONE: u8 = 3;
+/// The black level the step went from.
+static STEP_FROM: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingHdrStep {
+    Applied,
+    Restore(u32),
+    Changed(u32),
+    NotApplied(u32),
+}
+
+fn pending_hdr_step(step: u8, level: u32, from: u32) -> PendingHdrStep {
+    let to = stepped(from);
+    match (step, level) {
+        (STEP_GIVEN, level) if level == to => PendingHdrStep::Applied,
+        (STEP_GIVEN, level) if level == from => PendingHdrStep::NotApplied(level),
+        (STEP_GIVEN, level) => PendingHdrStep::Changed(level),
+        (STEP_BACK, level) if level == to => PendingHdrStep::Restore(from),
+        (STEP_BACK, level) => PendingHdrStep::Changed(level),
+        _ => PendingHdrStep::NotApplied(level),
+    }
+}
+
+fn keep_hdr_step(level: u32, from: u32) -> Option<u32> {
+    let to = stepped(from);
+    (level == from || level == to).then_some(to)
+}
+
+fn hdr_title_level(was: f64, step: u8, from: u32) -> f64 {
+    if matches!(step, STEP_GIVEN | STEP_BACK) && was == f64::from(stepped(from)) {
+        f64::from(from)
+    } else {
+        was
+    }
+}
+
+fn parse_hdr_refresh(value: &str) -> bool {
+    !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn hdr_refresh_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LEONIDA_HDR_REFRESH").map_or(true, |v| parse_hdr_refresh(&v));
+        if !enabled {
+            println!("settings       startup HDR refresh disabled by LEONIDA_HDR_REFRESH");
+        }
+        enabled
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HdrStartup {
+    Unavailable,
+    Wait,
+    Ready,
+}
+
+fn hdr_startup(available: bool, active: bool) -> HdrStartup {
+    if !available {
+        HdrStartup::Unavailable
+    } else if !active {
+        HdrStartup::Wait
+    } else {
+        HdrStartup::Ready
+    }
+}
+
+/// Startup workaround for intermittent dim HDR. The display query is cached,
+/// but the title sometimes misses its first HDR settings apply. Replace this
+/// step once the renderer's initialization or listener ordering is understood.
+/// Setting unchanged values has no effect. After two seconds of world draws,
+/// change black level for one frame, then restore it even if HDR goes inactive.
+/// `LEONIDA_HDR_REFRESH=0` disables the workaround for diagnosis.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hdr_step(manager: usize) {
+    let step = HDR_STEP.load(Ordering::Acquire);
+    if step == STEP_DONE {
+        return;
+    }
+    if step == STEP_WAITING {
+        // title_display_info includes the HDR opt-in and turns empty once
+        // the swap chain refused HDR10, so this does not wait for good.
+        // Swap-chain activity can change on resize or Alt+Enter.
+        let available = hdr_refresh_enabled() && leonida_gpu::hdr::title_display_info().is_some();
+        match hdr_startup(available, leonida_gpu::hdr::hdr_active()) {
+            HdrStartup::Unavailable => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                return;
+            }
+            HdrStartup::Wait => return,
+            HdrStartup::Ready if !world_drawn() => return,
+            HdrStartup::Ready => {}
+        }
+    }
+    let Some(at) = black_level_at() else {
+        HDR_STEP.store(STEP_DONE, Ordering::Release);
+        return;
+    };
+    let Some(m) = state().as_ref().and_then(|s| s.manager) else {
+        return;
+    };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        return;
+    }
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes, as in `asking`.
+    unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+    };
+    // SAFETY: our copy.
+    let level = unsafe { read(block, at, Kind::U32) } as u32;
+    let from = STEP_FROM.load(Ordering::Relaxed);
+    let to = if step == STEP_WAITING {
+        STEP_FROM.store(level, Ordering::Relaxed);
+        HDR_STEP.store(STEP_GIVEN, Ordering::Release);
+        stepped(level)
+    } else {
+        match pending_hdr_step(step, level, from) {
+            PendingHdrStep::Applied => {
+                // The apply hook did not run, but the title now holds our
+                // temporary value. Restore it on the next settings pass.
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+                println!(
+                    "settings       HDR refresh apply was observed; restoring on the next pass"
+                );
+                return;
+            }
+            PendingHdrStep::Restore(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                value
+            }
+            PendingHdrStep::Changed(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!(
+                    "settings       HDR refresh kept the title's changed black level ({value})"
+                );
+                return;
+            }
+            PendingHdrStep::NotApplied(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!("settings       HDR refresh was not applied; keeping black level {value}");
+                return;
+            }
+        }
+    };
+    // SAFETY: our copy.
+    unsafe { write(block, at, Kind::U32, f64::from(to)) };
+    // SAFETY: the caller's manager and our aligned copy of its block.
+    let changed = unsafe { give(manager, m, block) };
+    if !changed {
+        // Nothing pending, so no apply comes.
+        HDR_STEP.store(STEP_DONE, Ordering::Release);
+    }
+    println!(
+        "settings       the title's HDR picture: black level {level} -> {to} {}{}",
+        if step == STEP_WAITING {
+            "for a frame, so the picture takes its HDR settings"
+        } else {
+            "(back)"
+        },
+        if changed { "" } else { " (no change)" }
+    );
+    drop(copy);
+}
+
+/// The black level one step off, within 0 to 100.
+fn stepped(level: u32) -> u32 {
+    if level < 100 { level + 1 } else { level - 1 }
+}
+
+/// Where the title's settings block holds its HDR black level.
+fn black_level_at() -> Option<usize> {
+    SETTINGS.iter().find(|s| s.key == "hdr_black_level").and_then(|s| match s.target {
+        Target::Field { at, .. } => Some(at),
+        _ => None,
+    })
+}
+
+/// Whether the title has had its world on the screen for two seconds without a
+/// break, with no menu, cutscene or load.
+fn world_drawn() -> bool {
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if !leonida_gpu::in_the_world() {
+        *since = None;
+        return false;
+    }
+    since.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_secs(2)
 }
 
 /// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
@@ -2507,5 +2806,68 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_refresh_does_not_replace_the_title_default() {
+        for step in [STEP_GIVEN, STEP_BACK] {
+            assert_eq!(hdr_title_level(51.0, step, 50), 50.0);
+            assert_eq!(hdr_title_level(99.0, step, 100), 100.0);
+            assert_eq!(hdr_title_level(55.0, step, 50), 55.0);
+        }
+        assert_eq!(hdr_title_level(51.0, STEP_DONE, 50), 51.0);
+    }
+
+    #[test]
+    fn hdr_refresh_preserves_changes_and_recovers_when_apply_is_missing() {
+        assert_eq!(keep_hdr_step(50, 50), Some(51));
+        assert_eq!(keep_hdr_step(51, 50), Some(51));
+        assert_eq!(keep_hdr_step(55, 50), None);
+        assert_eq!(keep_hdr_step(100, 100), Some(99));
+
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 50, 50),
+            PendingHdrStep::NotApplied(50)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 51, 50),
+            PendingHdrStep::Applied
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 55, 50),
+            PendingHdrStep::Changed(55)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 51, 50),
+            PendingHdrStep::Restore(50)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 55, 50),
+            PendingHdrStep::Changed(55)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 99, 100),
+            PendingHdrStep::Restore(100)
+        );
+    }
+
+    #[test]
+    fn hdr_paper_white_setting_reaches_the_interface_at_once() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::HdrPaperWhite).unwrap();
+        assert!(file::default_text().contains("hdr_paper_white = default\n"));
+        assert_eq!(parse(def, "190"), None);
+        if std::env::var_os("LEONIDA_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
+            return;
+        }
+        for (text, nits) in [("203", 203.0), ("80", 80.0), ("default", 150.0)] {
+            let pick = parse(def, text).unwrap();
+            ours(def.target, pick.map(|i| def.choices[i].value));
+            assert_eq!(leonida_gpu::hdr::paper_white(), nits, "{text}");
+        }
     }
 }

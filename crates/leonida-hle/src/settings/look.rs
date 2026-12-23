@@ -125,6 +125,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette", "*look_reset"]),
+            ("look.section.hdr", &["hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white"]),
         ],
     ),
     (
@@ -258,7 +259,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
             (
                 "look.section.generation",
-                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "sync_interval"],
+                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "frame_warp_reach", "sync_interval"],
             ),
             (
                 "look.section.engine",
@@ -268,7 +269,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.neural",
                 &[
                     "neural_rendering", "neural_level", "neural_style", "neural_intensity", "neural_tone",
-                    "neural_structure", "neural_skin",
+                    "neural_structure", "neural_skin", "neural_local_tone", "neural_auto_mask", "neural_scale",
                 ],
             ),
             ("look.section.wide", &["hud_placement", "hud_scale"]),
@@ -1114,6 +1115,7 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             if says_how_it_runs(opt.def.target) {
                 say(super::ours_status(opt.def.target), Tone::Info);
             }
+            say(super::hdr_note(opt.def.key), Tone::Info);
             if opt.def.page == Page::Untested {
                 say(t("menu.page_about.untested").to_owned(), Tone::Info);
             }
@@ -1186,6 +1188,7 @@ fn says_how_it_runs(target: Target) -> bool {
             | Target::NeuralLevel
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Hdr
     )
 }
 
@@ -1362,6 +1365,8 @@ mod tests {
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
+        "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
+        "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
     ];
 
     /// The key a row had in the layout's notation.
