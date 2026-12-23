@@ -10854,6 +10854,8 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // Slots whose texture's views start at another level now (`crate::texevents::filled`).
+        crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
