@@ -133,6 +133,7 @@ pub fn leonida_tick() {
         step_coop_main_tick(base, &rvas, tick);
         now_in("online: a character to make");
         step_direct_creation(base, &rvas);
+        step_outfits(base, &rvas);
         say_what_became_of_the_player(base, &rvas);
     }
     now_in("online: what the players made appear");

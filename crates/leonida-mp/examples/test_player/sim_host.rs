@@ -48,6 +48,13 @@ pub struct Guest {
     pub offers: Vec<Offer>,
     /// The packets of what it shares that were read.
     pub shared: u32,
+    /// The seat the player said it was in, -1 on foot, each time it changed.
+    pub seats: Vec<i8>,
+    /// The states of a passenger that a game would not send, and how far the vehicle they name was from the host's.
+    pub odd_rides: u32,
+    pub ride_off: f32,
+    /// What the player said it wears, each time it did: the number, and whether it said it again.
+    pub outfits: Vec<(u16, bool, BagKind)>,
     /// Nearest and farthest from the host, flat distance.
     pub near: f32,
     pub far: f32,
@@ -85,11 +92,39 @@ pub enum Plays {
     Car,
     /// Goes to the first player after [`VISITS_AFTER`].
     Visits,
+    /// Gets in a car, stands, drives, stands, gets out and in again ([`rides`]).
+    Rides,
 }
 
 const IN_CAR: Duration = Duration::from_secs(2);
 const VISITS_AFTER: Duration = Duration::from_secs(2);
 pub const HOST_CAR: u64 = 0x0CA2;
+/// How far the host's car goes, and when the host changes clothes.
+pub const DRIVES: f32 = 16.0;
+const CHANGES_AFTER: Duration = Duration::from_secs(5);
+
+/// The host of [`Plays::Rides`], `t` seconds after the first player came: how far the car is, how fast, and whether
+/// they are in it.
+fn rides(t: f32) -> (f32, f32, bool) {
+    let speed = if (7.0..9.0).contains(&t) { DRIVES / 2.0 } else { 0.0 };
+    ((t - 7.0).clamp(0.0, 2.0) * DRIVES / 2.0, speed, (1.0..12.0).contains(&t) || t >= 14.0)
+}
+
+/// What the host wears, before and after it changed: numbers of nothing in the game.
+pub fn clothes(changed: bool) -> BagKind {
+    let pieces = if changed { 7 } else { 5 };
+    BagKind::PedAppearance {
+        ped_model_hash: crate::player::PROTAGONISTS[0],
+        outfit_hash: 0x0F17,
+        walk_arch_hash: 0,
+        items: (1..=pieces).map(|i| OutfitSlotItem { slot_hash: 0, item_hash: 0x0C10_0000 + i }).collect(),
+        body: PedBodyParams::DEFAULT,
+        donor_model_hash: 0,
+        donor_outfit_handle: 0,
+        hair_color_primary: 3,
+        appearance_flags: 0,
+    }
+}
 
 pub struct SimHost {
     pub addr: SocketAddr,
@@ -146,8 +181,13 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
         if plays == Plays::Visits && visiting.is_none() && since.is_some_and(|s| s > VISITS_AFTER) {
             visiting = guests.first().and_then(|g| g.last_pos).map(|[x, y, z]| [x + 2.0, y, z]);
         }
-        let pos = visiting.unwrap_or(strolls);
-        let in_car = plays == Plays::Car && since.is_none_or(|s| s < IN_CAR);
+        let mut pos = visiting.unwrap_or(strolls);
+        let mut in_car = plays == Plays::Car && since.is_none_or(|s| s < IN_CAR);
+        let mut vel = [0.5, 0.0, 0.0];
+        if plays == Plays::Rides {
+            let (x, speed, sits) = rides(since.map_or(0.0, |s| s.as_secs_f32()));
+            (pos, vel, in_car) = ([100.0 + x, 200.0, 10.0], [speed, 0.0, 0.0], sits);
+        }
         let mut answer_now = false;
         for _ in 0..256 {
             // A player that closed its port makes Windows fail a receive: go on with the others.
@@ -231,6 +271,12 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                         g.shots += 1;
                     }
                 }
+                MycpPacket::StateBag(b) => {
+                    pass_on(sock, &door, &guests, b.peer_id, bytes);
+                    if let Some(g) = guests.iter_mut().find(|g| g.id == b.peer_id) {
+                        g.outfits.push((b.bag_seq, b.flags & BAG_FLAG_RETRANSMIT != 0, b.bag));
+                    }
+                }
                 MycpPacket::Chat(c) => {
                     pass_on(sock, &door, &guests, c.sender_peer_id, bytes);
                     if let Some(g) = guests.iter_mut().find(|g| g.id == c.sender_peer_id) {
@@ -301,18 +347,24 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                 let msg = ShareMsg::Things { kind: ThingKind::Vehicle, things: vec![car] };
                 pass_on(sock, &door, &guests, HOST_ID, &SharePacket { peer_id: HOST_ID, seq, msg }.encode());
             }
+            if seq % 30 == 1 {
+                let bag = clothes(since.is_some_and(|s| s > CHANGES_AFTER));
+                let said = StateBagPacket { peer_id: HOST_ID, bag_seq: seq, flags: BAG_FLAG_FULL_SNAPSHOT, bag };
+                pass_on(sock, &door, &guests, HOST_ID, &said.encode());
+            }
             let state = CoopStatePacket {
                 veh_model: if in_car { HOST_CAR } else { 0 },
                 seat_idx: if in_car { 0 } else { -1 },
                 veh_pos: pos,
-                veh_heading_deg: 90.0,
+                // (A car that drives looks where it goes.)
+                veh_heading_deg: if plays == Plays::Rides { -90.0 } else { 90.0 },
                 health_pct: health,
                 flags: FLAG_IS_HOST | FLAG_WORLD_POLICY_AUTH | if in_car { FLAG_IN_VEHICLE } else { 0 },
                 peer_id: HOST_ID,
                 name: "Hote".to_owned(),
                 ped_model: crate::player::PROTAGONISTS[0],
                 pos,
-                vel: [0.5, 0.0, 0.0],
+                vel,
                 tx_stamp_ms: (t * 1000.0) as u32,
                 seq,
                 ..CoopStatePacket::default()
@@ -367,6 +419,10 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         things: Vec::new(),
         offers: Vec::new(),
         shared: 0,
+        seats: Vec::new(),
+        odd_rides: 0,
+        ride_off: 0.0,
+        outfits: Vec::new(),
         near: f32::MAX,
         far: 0.0,
         high: 0.0,
@@ -422,6 +478,17 @@ fn note_state(g: &mut Guest, s: &CoopStatePacket, host: [f32; 3], now: Instant) 
     if s.flags & FLAG_IN_VEHICLE != 0 && s.seat_idx == 0 {
         g.driving += 1;
         note(&mut g.cars, s.veh_model);
+    }
+    if g.seats.last() != Some(&s.seat_idx) {
+        g.seats.push(s.seat_idx);
+    }
+    if s.seat_idx > 0 {
+        let whole = s.flags & (FLAG_IN_VEHICLE | FLAG_PASSENGER) == FLAG_IN_VEHICLE | FLAG_PASSENGER
+            && s.action_flags == ACT_IN_VEH | ACT_PASSENGER
+            && s.ride_host_peer_id == HOST_ID
+            && s.veh_model == HOST_CAR;
+        g.odd_rides += u32::from(!whole);
+        g.ride_off = g.ride_off.max(vec3_dist(s.veh_pos, host));
     }
     if s.weapon_hash != 0 {
         note(&mut g.weapons, s.weapon_hash);

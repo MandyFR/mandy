@@ -10,8 +10,10 @@ use leonida_invite::{Door, News, Way, Why};
 use leonida_mp::*;
 
 use crate::race::Race;
+use crate::ride::{Ride, Riding};
 use crate::share::Share;
 use crate::visit::{Borrowed, TURN, Visit};
+use crate::wears::Wears;
 use crate::{Config, Scenario};
 
 /// The two protagonists' models (`protag_model_hash_0` and `_1` of `leonida-coop`'s address table).
@@ -49,13 +51,14 @@ const TRIGGER_HELD: f32 = 0.2;
 const CHAT_AT: f32 = 3.0;
 const MUTE_AFTER: f32 = 1.0;
 /// A car's origin sits lower than a standing person's.
-const CAR_ORIGIN_DROP: f32 = 0.35;
+pub const CAR_ORIGIN_DROP: f32 = 0.35;
 /// Without a packet from the host for this long, the player calls itself disconnected.
 const HOST_SILENCE: Duration = Duration::from_secs(3);
 
 struct Host {
     pos: [f32; 3],
     model: u64,
+    slot: u8,
 }
 
 /// What the player does at a moment of its scenario.
@@ -67,6 +70,10 @@ enum Doing {
     Drive,
     Fly,
     Jump,
+    /// Where the player is put, at whatever pace that takes.
+    Stand,
+    /// In the host's vehicle, or on the way to its door.
+    Ride,
 }
 
 /// How long the round of heights is; it starts again after that.
@@ -126,7 +133,7 @@ pub fn flight(t: f32, seconds: f32) -> (f32, f32) {
 }
 
 pub struct Player {
-    name: String,
+    pub name: String,
     id: u32,
     index: usize,
     scenario: Scenario,
@@ -163,6 +170,12 @@ pub struct Player {
     pub share: Share,
     pub visit: Visit,
     pub borrowed: Borrowed,
+    pub ride: Ride,
+    riding: Option<Riding>,
+    /// Where the player is instead of on the circle.
+    placed: Option<[f32; 3]>,
+    pub wears: Wears,
+    news: Vec<String>,
     /// The model of the car driven.
     car: u64,
 
@@ -226,6 +239,11 @@ impl Player {
             share: Share::new(config.object),
             visit: Visit::default(),
             borrowed: Borrowed::default(),
+            ride: Ride::new(index, config.places, config.ride),
+            riding: None,
+            placed: None,
+            wears: Wears::new(config.outfit),
+            news: Vec::new(),
             car: CAR,
             sent: 0,
             received: 0,
@@ -374,9 +392,11 @@ impl Player {
                     self.host = Some(Host {
                         pos: s.pos,
                         model: s.ped_model,
+                        slot: s.protag_slot,
                     });
                     self.visit.host(&s, now);
                     self.borrowed.host(&s, now);
+                    self.ride.host(&s, now);
                 }
             }
             MycpPacket::State(s) if s.kind == PKT_BYE => {
@@ -386,7 +406,14 @@ impl Player {
                 }
             }
             MycpPacket::State(s) if s.peer_id != self.id => {
-                self.others.insert(s.peer_id);
+                if self.others.insert(s.peer_id) {
+                    self.wears.somebody_came();
+                }
+            }
+            MycpPacket::StateBag(b) if self.host_id == Some(b.peer_id) => {
+                if let Some(pieces) = self.wears.host(&b.bag) {
+                    self.news.push(format!("tenue de l'hôte entendue, {pieces} pièces mises"));
+                }
             }
             MycpPacket::Event(CoopEvent {
                 kind:
@@ -423,6 +450,7 @@ impl Player {
             Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Fly
             }
+            Scenario::Ride => Doing::Stand,
             Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
@@ -468,7 +496,7 @@ impl Player {
             }
             return;
         };
-        let (host_pos, host_model) = (host.pos, host.model);
+        let (host_pos, host_model, host_slot) = (host.pos, host.model, host.slot);
         let doing = self.doing(t);
         (self.radius, self.height) = match self.scenario {
             Scenario::Drive => (RADIUS_WITH_CAR, 0.0),
@@ -491,6 +519,14 @@ impl Player {
             (self.car, self.angle, self.radius) = (model, angle % TAU, TURN);
             self.center = [middle[0], middle[1], middle[2] + CAR_ORIGIN_DROP];
             doing = Doing::Drive;
+        } else if self.scenario == Scenario::Ride {
+            self.step(host_pos, doing, dt);
+            let (at, riding) = self.ride.step(self.on_the_circle(), now, dt);
+            (self.placed, self.riding) = (Some(at), riding);
+            if riding.is_some() {
+                doing = Doing::Ride;
+            }
+            self.news.extend(self.ride.take_news());
         } else {
             let around = self.visit.place.filter(|_| self.scenario == Scenario::Far);
             self.step(around.unwrap_or(host_pos), doing, dt);
@@ -499,8 +535,16 @@ impl Player {
             let seq = self.seq;
             self.send(&PartySyncPacket { peer_id: self.id, seq, flags: 0, msg }.encode());
         }
-        let state = self.state(doing, host_model, t, dt, now);
+        let mut state = self.state(doing, host_model, t, dt, now);
         self.pos = Some(state.pos);
+        if self.wears.as_the_host() {
+            // Of the same person: a piece made for the other's body is not in the game for this one.
+            (state.ped_model, state.protag_slot) = (host_model, host_slot);
+        }
+        if let Some(bag) = self.wears.due(self.id, self.clock_ms(now) as u32) {
+            self.send(&bag);
+        }
+        state.state_bag_rev = self.wears.revision();
         if self.scenario == Scenario::Heights && heights(t).silent {
             // As if the network had no packet at all: the next one follows the last.
             self.seq = self.seq.wrapping_sub(1);
@@ -567,9 +611,14 @@ impl Player {
             Doing::Run | Doing::Jump => RUN_SPEED,
             Doing::Drive => CAR_SPEED,
             Doing::Fly => HELICOPTER_SPEED,
-            Doing::Aim { .. } => 0.0,
+            Doing::Aim { .. } | Doing::Stand | Doing::Ride => 0.0,
         };
         self.angle = (self.angle + speed / self.radius * dt) % TAU;
+    }
+
+    fn on_the_circle(&self) -> [f32; 3] {
+        let (sin, cos) = self.angle.sin_cos();
+        vec3_add(self.center, [cos * self.radius, sin * self.radius, self.height])
     }
 
     fn blank(&self, kind: u8, now: Instant) -> CoopStatePacket {
@@ -592,11 +641,7 @@ impl Player {
     ) -> CoopStatePacket {
         let (sin, cos) = self.angle.sin_cos();
         let r = self.radius;
-        let pos = [
-            self.center[0] + cos * r,
-            self.center[1] + sin * r,
-            self.center[2] + self.height,
-        ];
+        let pos = self.placed.unwrap_or_else(|| self.on_the_circle());
         let vel = self.pos.map_or([0.0; 3], |was| {
             let v = vec3_scale(vec3_sub(pos, was), 1.0 / dt);
             let fast = vec3_len(v) / 60.0;
@@ -634,6 +679,31 @@ impl Player {
             Doing::Walk => s.action_flags = ACT_WALK,
             Doing::Run => s.action_flags = ACT_RUN,
             Doing::Jump => s.action_flags = ACT_RUN | ACT_JUMP,
+            Doing::Stand => {
+                // (The speeds at which the game says each.)
+                s.action_flags = match speed {
+                    4.6.. => ACT_SPRINT,
+                    2.2.. => ACT_RUN,
+                    0.35.. => ACT_WALK,
+                    _ => 0,
+                }
+            }
+            Doing::Ride => {
+                if let Some(Riding { seat, car, sits }) = self.riding {
+                    s.flags |= FLAG_IN_VEHICLE | FLAG_PASSENGER;
+                    s.action_flags = ACT_IN_VEH | ACT_PASSENGER;
+                    s.seat_idx = seat;
+                    s.ride_host_peer_id = self.host_id.unwrap_or(0);
+                    (s.veh_model, s.veh_pos, s.vel) = (car.model, car.pos, car.vel);
+                    [s.veh_heading_deg, s.veh_pitch_deg, s.veh_roll_deg] = car.turned;
+                    if sits {
+                        self.heading = car.turned[0];
+                        s.heading_deg = self.heading;
+                        s.veh_yaw_rate_deg_s = car.yaw_rate;
+                        (s.veh_rgb, s.has_veh_rgb) = (car.rgb.unwrap_or_default(), car.rgb.is_some());
+                    }
+                }
+            }
             Doing::Aim { trigger } => {
                 s.weapon_hash = PISTOL;
                 s.action_flags = ACT_AIM;
@@ -692,6 +762,11 @@ impl Player {
         }
     }
 
+    /// What happened since the last look, for a line each.
+    pub fn take_news(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.news)
+    }
+
     pub fn status(&self, now: Instant) -> String {
         let link = match (self.out, self.connected(now)) {
             (Some(why), _) => why,
@@ -720,8 +795,10 @@ impl Player {
             Scenario::Far => line.push_str(&format!(" | {}", self.visit.says())),
             Scenario::Borrow if self.index == 0 => line.push_str(&format!(" | {}", self.borrowed.says())),
             Scenario::Borrow => line.push_str(&format!(" | {}", self.share.says_cars())),
+            Scenario::Ride => line.push_str(&format!(" | {}", self.ride.says())),
             _ => {}
         }
+        line.push_str(&self.wears.says());
         for reply in &self.share.answers {
             line.push_str(match reply {
                 Reply::Yes => " | cadeau pris",
@@ -748,8 +825,10 @@ impl Player {
             Scenario::Far => format!(" ; {}", self.visit.says()),
             Scenario::Borrow if self.index == 0 => format!(" ; {}", self.borrowed.says()),
             Scenario::Borrow => format!(" ; {}", self.share.says_cars()),
+            Scenario::Ride => format!(" ; {}", self.ride.says()),
             _ => String::new(),
         };
+        let seen = seen + &self.wears.says();
         format!(
             "{} : {what}{seen} ({} envoyés, {} reçus)",
             self.name, self.sent, self.received
