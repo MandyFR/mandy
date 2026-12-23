@@ -1486,7 +1486,7 @@ fn an_invitation_leads_to_its_room_and_to_no_server_with_the_same_code() {
 /// as they should be. Nobody is moved but them, nothing is where no place is, and the session goes on.
 #[test]
 fn direct_a_friend_who_sends_anything_breaks_nothing() {
-    use menyoo_mp_proto::{looks::LooksPacket, sure::Sure, time::TimePacket};
+    use menyoo_mp_proto::{lives::{Lives, LivesPacket}, looks::LooksPacket, sure::Sure, time::TimePacket};
     let (_shut, host, secret) = Shut::direct();
     let mut friend = Pal::comes(FRIEND, host, Some(secret.clone()));
     let mut other = Pal::comes(OTHER, host, Some(secret));
@@ -1542,6 +1542,7 @@ fn direct_a_friend_who_sends_anything_breaks_nothing() {
             seq: 1,
         }
         .encode(),
+        LivesPacket { peer_id: FRIEND, seq: 3, lives: Lives::of([0, 200, 255]) }.encode(),
         LooksPacket {
             peer_id: FRIEND,
             away: 7,

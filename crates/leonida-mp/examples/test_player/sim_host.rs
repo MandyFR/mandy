@@ -76,6 +76,8 @@ pub struct Guest {
     pub doors: Vec<(u64, f32, bool)>,
     /// The states of a driver whose boot stands open.
     pub boot_open: u32,
+    /// The life of the engine of their vehicle, each time it was said.
+    pub engines: Vec<u8>,
     last_pos: Option<[f32; 3]>,
     pub said_bye: bool,
     pub timed_out: bool,
@@ -319,6 +321,12 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                         g.air.push(p.air());
                     }
                 }
+                MycpPacket::Lives(p) => {
+                    pass_on(sock, &door, &guests, p.peer_id, bytes);
+                    if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id) {
+                        g.engines.push(p.lives.engine);
+                    }
+                }
                 MycpPacket::Doors(p) => {
                     pass_on(sock, &door, &guests, p.peer_id, bytes);
                     if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id) {
@@ -469,6 +477,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         longest_wait: 0.0,
         doors: Vec::new(),
         boot_open: 0,
+        engines: Vec::new(),
         last_pos: None,
         said_bye: false,
         timed_out: false,

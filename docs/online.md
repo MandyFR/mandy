@@ -340,6 +340,10 @@ up - is found in their game alone and told to the others, whose games show it an
 - What you truly do to it counts, at theirs: your rounds and rockets are fired there too (with *Shoot each other* on), and
   your car there runs into their true one. A touch slower than 4 m/s is no crash. With the option off your explosions do
   not hurt them, nor their car, for as long as they burn.
+- How worn its engine, tank and body are is told as well, a byte each (`crates/leonida-mp/src/lives.rs`), and what stands here
+  is given the same: a friend's engine smokes in your game while it does in theirs, and not only once it burns. An engine or
+  a tank is never given less than 6 of 100: the fire is their game's to say (`crates/leonida-coop/leonida_lives.rs`;
+  `LEONIDA_ONLINE_LIVES=0`: as before).
 - It is put where they have it, and something may stand there in your game alone: until its place is free, and for a second
   at least, it runs into nothing. The same for one that is brought back from more than 2.5 m off, for a friend's aircraft
   in flight that you ride in, and for one more than 60 m from you unless you may shoot at each other

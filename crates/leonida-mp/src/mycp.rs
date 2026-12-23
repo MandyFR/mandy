@@ -4021,6 +4021,8 @@ pub enum MycpPacket {
     Sure(crate::sure::SurePacket),
     /// And `looks.rs`.
     Looks(crate::looks::LooksPacket),
+    /// And `lives.rs`.
+    Lives(crate::lives::LivesPacket),
     /// And `doors.rs`.
     Doors(crate::doors::DoorsPacket),
     /// And `burns.rs`.
@@ -4048,6 +4050,7 @@ impl MycpPacket {
             Self::Time(p) => p.encode(),
             Self::Sure(p) => p.encode(),
             Self::Looks(p) => p.encode(),
+            Self::Lives(p) => p.encode(),
             Self::Doors(p) => p.encode(),
             Self::Burns(p) => p.encode(),
             Self::Named(p) => p.encode(),
@@ -4076,6 +4079,7 @@ impl MycpPacket {
             PKT_CHAT => ChatPacket::decode(buf).map(Self::Chat),
             PKT_KILL_NOTICE => KillNoticePacket::decode(buf).map(Self::KillNotice),
             crate::looks::PKT_LOOKS => crate::looks::LooksPacket::decode(buf).map(Self::Looks),
+            crate::lives::PKT_LIVES => crate::lives::LivesPacket::decode(buf).map(Self::Lives),
             crate::doors::PKT_DOORS => crate::doors::DoorsPacket::decode(buf).map(Self::Doors),
             crate::burns::PKT_BURNS => crate::burns::BurnsPacket::decode(buf).map(Self::Burns),
             crate::named::PKT_NAMED => crate::named::NamedPacket::decode(buf).map(Self::Named),

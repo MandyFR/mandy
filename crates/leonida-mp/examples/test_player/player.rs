@@ -214,6 +214,13 @@ pub fn jump(t: f32) -> (f32, f32, u8) {
     (height, -down, air)
 }
 
+/// The life of the engine of the scenario `usure`, `t` seconds after the car was boarded: from 1 to nearly nothing in
+/// half a minute, ten seconds like that, and whole again.
+fn engine_worn(t: f32) -> f32 {
+    let t = t.max(0.0) % 45.0;
+    if t < 40.0 { 1.0 - 0.95 * (t / 30.0).min(1.0) } else { 1.0 }
+}
+
 /// Where the helicopter is `t` seconds into a run of `seconds`: its distance to the host over the
 /// ground and its height. On the ground until it is boarded and again from when it is left.
 pub fn flight(t: f32, seconds: f32) -> (f32, f32) {
@@ -284,6 +291,8 @@ pub struct Player {
     car: u64,
     skid: Skid,
     slid: Option<Slid>,
+    /// When the engine's life was said last.
+    lives_said: Option<f32>,
 
     sent: u64,
     received: u64,
@@ -361,6 +370,7 @@ impl Player {
             car: CAR,
             skid: Skid::default(),
             slid: None,
+            lives_said: None,
             sent: 0,
             received: 0,
             ping_ms: None,
@@ -588,7 +598,7 @@ impl Player {
             Scenario::Aim => Doing::Aim {
                 trigger: t % SHOT_EVERY >= SHOT_EVERY - TRIGGER_HELD,
             },
-            Scenario::Drive if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
+            Scenario::Drive | Scenario::Wear if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Drive
             }
             Scenario::Skid if t >= FOOT_BEFORE_CAR => Doing::Drive,
@@ -598,7 +608,7 @@ impl Player {
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
             Scenario::Skid | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
-            Scenario::Drive | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
+            Scenario::Drive | Scenario::Wear | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
         }
@@ -649,7 +659,7 @@ impl Player {
         let host_looks = host.heading;
         let doing = self.doing(t);
         (self.radius, self.height) = match self.scenario {
-            Scenario::Drive => (RADIUS_WITH_CAR, 0.0),
+            Scenario::Drive | Scenario::Wear => (RADIUS_WITH_CAR, 0.0),
             Scenario::Doors if doing == Doing::Drive => (RADIUS_WITH_CAR, 0.0),
             Scenario::Fly => flight(t, self.seconds),
             Scenario::Heights => (RADIUS_WITH_CAR, heights(t).height),
@@ -763,6 +773,18 @@ impl Player {
         };
         if let Some(packet) = burns {
             self.send(&packet);
+        }
+        if self.scenario == Scenario::Wear && doing == Doing::Drive && self.lives_said.is_none_or(|s| t - s >= 0.25) {
+            let since = t - FOOT_BEFORE_CAR;
+            let engine = engine_worn(since);
+            let quarters = |life: f32| (life * 4.0).ceil() as u8;
+            if self.lives_said.is_none() || quarters(engine) != quarters(engine_worn(since - 0.25)) {
+                self.news.push(format!("moteur à {:.0} %", engine * 100.0));
+            }
+            self.lives_said = Some(t);
+            let lives = lives::Lives { engine: lives::said(Some(engine)), tank: lives::WHOLE, body: lives::WHOLE };
+            let packet = lives::LivesPacket { peer_id: self.id, seq: self.seq, lives };
+            self.send(&packet.encode());
         }
         if doing == (Doing::Aim { trigger: true }) && self.shots <= (t / SHOT_EVERY) as u32 {
             self.shots += 1;

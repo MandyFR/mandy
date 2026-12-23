@@ -89,7 +89,8 @@ fn turn_of(is: [[f32; 3]; 3], to: [[f32; 3]; 3], speed: [f32; 3], goes_deg_s: f3
 /// vehicle, by its number: what a car has proven says nothing of a boat.
 static TURNING_AGREES: AtomicU32 = AtomicU32::new(0);
 static TURNING_OF: AtomicU32 = AtomicU32::new(0);
-const TURNING_PROVEN: u32 = 20;
+/// (Within the first turn of a vehicle, in a slow game as well: one that is no such thing does not agree once.)
+const TURNING_PROVEN: u32 = 8;
 const TURNING_SURE: u32 = 200;
 /// A turn slower than this, in degrees a second, proves nothing.
 const TURN_TELLS_DEG_S: f32 = 15.0;
@@ -231,6 +232,9 @@ mod leonida_turns_tests {
             (0..60).map(|i| if i % 2 == 0 { 160.0 } else { 220.0 }).map(|m| own(Some(of(190.0)), m)).last()
         };
         assert_eq!(drives(|r| r), Some(190.0));
+        TURNING_AGREES.store(0, Ordering::Relaxed);
+        let first: Vec<f32> = (0..9).map(|_| own(Some(190.0), 160.0)).collect();
+        assert_eq!((first[0], first[8]), (160.0, 190.0), "before the first turn is over: {first:?}");
         assert_eq!(own(Some(3.0), 9.0), 3.0, "a slow turn proves nothing, and it is believed still");
         assert_eq!(own(None, 12.0), 12.0);
         // Not in another vehicle, until that one has proven it too; nor ever in an aircraft.
