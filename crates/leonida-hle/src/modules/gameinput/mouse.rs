@@ -3553,6 +3553,22 @@ fn apply_driving_overrides(
     *left_y = on(0x10) - if cinematic && ctrl_goes_back(cfg) { 0.0 } else { on(0x11) };
 }
 
+/// At the wheel with the phone up, Ctrl bound to B (Classic PC's Back) sends it
+/// again and does not lean: it went nowhere in the phone. Gas, brake and the
+/// handbrake keep their keys, as the car goes on. (Shift leans on: its button
+/// at the wheel would be the horn's.)
+fn phone_overrides(cfg: &Bindings, keys: &[KeyState], buttons: &mut u32, left_y: &mut f32) {
+    if !ctrl_goes_back(cfg) {
+        return;
+    }
+    for &(vk, bit) in cfg.buttons.iter().filter(|&&(vk, _)| matches!(vk, 0x11 | 0xA2 | 0xA3)) {
+        if key_held(keys, vk) {
+            *buttons |= bit;
+        }
+    }
+    *left_y = if key_held(keys, 0x10) { 1.0 } else { 0.0 };
+}
+
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
 /// mouse-look curve does) so a small drag already registers its direction.
 const DRAG_DEAD_ZONE: f32 = 0.24;
@@ -3818,6 +3834,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
+        if crate::mousehook::is_phone_open() {
+            phone_overrides(&cfg, keys, &mut buttons, &mut left_y);
+        }
     } else if flying {
         apply_flight_overrides(
             &cfg,
@@ -4691,6 +4710,29 @@ pub(crate) mod tests {
         assert!(!driving_controls(false, Seat::Driver, || false));
         assert!(!driving_controls(true, Seat::Passenger, || false));
         assert!(!driving_controls(true, Seat::None, || false));
+    }
+
+    /// The phone at the wheel (#3849): Ctrl goes back and does not lean, W, S and the handbrake still drive, and
+    /// Shift still leans. A Ctrl that is not Back leans on.
+    #[test]
+    fn ctrl_goes_back_in_the_phone_at_the_wheel() {
+        let hold = |profile: Profile, keys: &[KeyState], phone: bool| {
+            let cfg = build_bindings(&preset_entries(profile));
+            let mut buttons = eval_buttons(&cfg, keys, 0, true, false, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            if phone {
+                phone_overrides(&cfg, keys, &mut buttons, &mut ly);
+            }
+            (buttons, rt, ly)
+        };
+        let classic = |keys: &[KeyState], phone: bool| hold(Profile::Classic, keys, phone);
+        assert_eq!(classic(&[ks(0xA2)], false), (0, 0.0, -1.0), "on the road Ctrl leans");
+        assert_eq!(classic(&[ks(0xA2)], true), (B, 0.0, 0.0), "in the phone it goes back");
+        assert_eq!(classic(&[ks(b'W'), ks(0xA2)], true), (B, 1.0, 0.0), "the gas stays");
+        assert_eq!(classic(&[ks(0x20)], true), classic(&[ks(0x20)], false), "the handbrake stays");
+        assert_eq!(classic(&[ks(0xA0)], true), (0, 0.0, 1.0), "Shift leans, and is no horn");
+        assert_eq!(hold(Profile::Modern, &[ks(0xA2)], true), hold(Profile::Modern, &[ks(0xA2)], false));
     }
 
     #[test]
