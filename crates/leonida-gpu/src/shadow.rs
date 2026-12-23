@@ -2195,6 +2195,15 @@ impl Shadow {
         })
     }
 
+    /// The title's graphics heap `[start, start + len)` fed, for a bench run
+    /// alone: it stays so for the process.
+    #[cfg(test)]
+    pub(crate) fn feed_for_bench(start: u64, len: u64) {
+        let fed = Arc::new(Shadow::fed_copy(start, len, false).expect("the fed copy"));
+        assert!(crate::heapfeed::fill(&fed), "the first fill");
+        assert!(crate::heapfeed::copy_holding(start, len).is_some_and(|f| Arc::ptr_eq(f, &fed)));
+    }
+
     /// A copy of nothing, for a bench of what asks for copies.
     #[cfg(test)]
     pub(crate) fn for_bench(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Shadow {

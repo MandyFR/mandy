@@ -666,6 +666,69 @@ fn bench_the_titles_writes_of_buffer_views() {
     }
 }
 
+/// Where a table's constant view in the fed heap reads its constants, asked
+/// by 1, 4 and 8 recording threads at once, each for a list of its own: as the
+/// draws ask it, against the same with the copy counted and what is noted of
+/// it added to the totals at once, as before.
+/// `cargo test --release -p leonida-gpu --lib bench_a_tables_constants -- --ignored --nocapture`
+#[test]
+#[ignore = "micro-bench; requires D3D12; run alone"]
+fn bench_a_tables_constants() {
+    use crate::object::This;
+    const LEN: u64 = 64 << 20;
+    const EACH: u64 = 20_000;
+    let base = crate::benchtool::title_memory(LEN as usize);
+    crate::shadow::Shadow::feed_for_bench(base, LEN);
+    let desc = [0u32, 1024, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut heap: This = std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &crate::descriptor::HEAP_IIDS[0], &mut heap), 0);
+    let heap = crate::descriptor::heap(heap).host().map(std::ptr::from_ref).unwrap() as usize;
+    for threads in [1usize, 4, 8] {
+        let mut best = [f64::MAX; 2];
+        for _ in 0..12 {
+            for (best, before) in best.iter_mut().zip([true, false]) {
+                let ready = std::sync::Barrier::new(threads);
+                let took: f64 = std::thread::scope(|s| {
+                    let all: Vec<_> = (0..threads as u64)
+                        .map(|t| {
+                            let ready = &ready;
+                            s.spawn(move || {
+                                // SAFETY: the host heap lives as long as the test's heap, which is never let go.
+                                let host = unsafe { &*(heap as *const crate::descriptor::host::HostHeap) };
+                                let list = crate::host::host().unwrap().new_list().unwrap();
+                                let (mut memo, mut once) = (super::Memo::default(), super::constonce::ConstantsOnce::default());
+                                let mut random = Random(0x77 + t);
+                                let mut ask = |n: u64| {
+                                    // (Not in the last windows of the heap view, which do not show all their 64 KiB.)
+                                    let address = base + random.below((LEN >> 8) - 1024) * 256;
+                                    let counted = before.then(|| {
+                                        crate::host::CONSTANTS_IN_PLACE.fetch_add(n & 1, std::sync::atomic::Ordering::Relaxed);
+                                        crate::heapfeed::copy_holding(address, 256).unwrap().clone()
+                                    });
+                                    let at = super::table_constants(&list, host, &mut memo, &mut once, address, 256);
+                                    assert!(matches!(at, Some(super::Constants::InHeap(units)) if u64::from(units) == (address - base) / 16));
+                                    drop(counted);
+                                };
+                                ask(0);
+                                ready.wait();
+                                let began = std::time::Instant::now();
+                                (0..EACH).for_each(&mut ask);
+                                let took = began.elapsed().as_nanos() as f64 / EACH as f64;
+                                list.close();
+                                list.release();
+                                took
+                            })
+                        })
+                        .collect();
+                    all.into_iter().map(|t| t.join().unwrap()).sum::<f64>() / threads as f64
+                });
+                *best = best.min(took);
+            }
+        }
+        println!("a table's constants in the fed heap, {threads} threads: {:.1} -> {:.1} ns", best[0], best[1]);
+    }
+}
+
 /// What the title's writes of views cost beside a pass that makes others on
 /// four threads, by how many locks the heap's slots share
 /// (`LEONIDA_DESCRIPTOR_STRIPES` 0, 1, 2: 64, 1,024, 16,384): three threads,
