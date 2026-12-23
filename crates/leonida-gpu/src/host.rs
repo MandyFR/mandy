@@ -16919,8 +16919,9 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             let count = format!("{} commands noted, ", notes.len());
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
+            let stood = list.list.stood();
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
+                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {stood}{count}pipelines {pipelines:?}",
                 f.number,
                 crate::queues::name(f.queue),
                 f.fence,
