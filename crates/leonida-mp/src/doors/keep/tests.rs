@@ -360,6 +360,32 @@ fn two_at_one_door_end_with_the_same_door() {
     }
 }
 
+/// Somebody stands in a door that wants to shut: it trembles against them, and is said to be where it is and no more.
+#[test]
+fn a_door_held_open_by_somebody_is_not_said_for_ever() {
+    let mut f = Friends::new(vec![pc(5, near(0.3)), pc(9, near(6.0))]);
+    f.run(500, |_, _, _| {});
+    f.run(60_000, |i, ms, pc| {
+        if i == 0 {
+            // From open to them in half a second; then between 4 and 6 %, a little more now and then.
+            let trembling = 0.05 + 0.01 * ((ms / 70) % 3) as f32 - 0.01;
+            let more = if (ms / 5_000) % 4 == 3 { 0.04 } else { 0.0 };
+            pc.title[0].open = (1.0 - ms as f32 / 500.0).max(trembling + more);
+        }
+    });
+    let said = f.pcs[0].said.len();
+    assert!((1..40).contains(&said), "{said} packets in a minute");
+    assert!((f.open(1) - 0.05).abs() < 0.09, "{}", f.open(1));
+    // They go on, and it shuts: that is said.
+    f.run(1_000, |i, _, pc| {
+        if i == 0 {
+            pc.title[0].open = 0.0;
+        }
+    });
+    f.run(2_000, |_, _, _| {});
+    assert!(f.open(1).abs() < 0.02, "{}", f.open(1));
+}
+
 /// A door that does not come where it is told to: told three times, and then left; nothing of it is said back.
 #[test]
 fn a_door_that_is_stuck_is_told_three_times() {

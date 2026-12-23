@@ -43,8 +43,15 @@ impl Lit {
 static LIT: Mutex<Lit> = Mutex::new(Lit { veh: 0, at_ms: [0; 2] });
 
 /// What the others are to see: `drives`, the vehicle this player drives; `chosen`, their weapon, and `said`, the one in
-/// their hand.
-fn say_own_looks(base: u64, rvas: &RvaTable, tick: u64, drives: Option<u64>, chosen: u32, said: u32) {
+/// their hand; `air`, how they are in the air.
+fn say_own_looks(
+    base: u64,
+    rvas: &RvaTable,
+    tick: u64,
+    drives: Option<u64>,
+    (chosen, said): (u32, u32),
+    air: impl FnOnce() -> u8,
+) {
     if tick % 3 != 0 {
         return;
     }
@@ -54,10 +61,10 @@ fn say_own_looks(base: u64, rvas: &RvaTable, tick: u64, drives: Option<u64>, cho
         Some(LIT.lock().unwrap_or_else(|e| e.into_inner()).look(veh, lamps, hook_monotonic_ms()))
     });
     let away = if chosen == said || is_bare_hands(base, rvas, chosen) { 0 } else { chosen };
-    crate::coop::leonida_say_looks(away, lamps.unwrap_or(0));
     if drives.is_none() {
         crate::coop::leonida_say_foot(0);
     }
+    crate::coop::leonida_say_looks(away, lamps.unwrap_or(0), air());
 }
 
 /// The lamps told to a copy: whose, which vehicle, and what.

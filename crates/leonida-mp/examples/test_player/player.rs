@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use leonida_invite::{Door, News, Way, Why};
+use leonida_mp::looks::{AIR_FREE, AIR_NONE, AIR_OPEN, AIR_OPENS, LooksPacket};
 use leonida_mp::*;
 
 use crate::burning::Burning;
@@ -67,6 +68,8 @@ struct Host {
     model: u64,
     slot: u8,
 }
+
+const AIR_SAID_EVERY: Duration = Duration::from_millis(100);
 
 /// What the player does at a moment of its scenario.
 #[derive(Clone, Copy, PartialEq)]
@@ -141,8 +144,8 @@ fn before(pos: [f32; 3], heading: f32) -> [f32; 3] {
     vec3_add(pos, [-sin * FALLS_AHEAD, cos * FALLS_AHEAD, 0.0])
 }
 
-/// What the player does `t` seconds into the scenario `chute`: stands on nothing 6 m up and falls, the same from 15 m and
-/// from [`FALLS_HIGH`], is thrown into the air by a car and gets up, climbs a wall and comes down.
+/// What the player does `t` seconds into the scenario `chute`: is 6 m up at once and falls, the same from 15 m and from
+/// [`FALLS_HIGH`], is thrown into the air by a car and gets up, climbs a wall and comes down.
 fn falls(t: f32) -> Moment {
     let t = t % FALLS_SECONDS;
     let at = |height, rising, doing| Moment {
@@ -157,11 +160,10 @@ fn falls(t: f32) -> Moment {
         (height > 0.0).then(|| at(height, up - GRAVITY * since, doing))
     };
     match t {
-        1.0..3.0 => at(6.0, 0.0, Doing::Stand),
+        // (Up there at once, and falling at once: whoever stood on nothing for two seconds had a character here that had
+        // long begun to fall.)
         3.0..6.0 => thrown(6.0, 0.0, t - 3.0, Doing::Stand).unwrap_or(flat),
-        6.0..8.0 => at(15.0, 0.0, Doing::Stand),
         8.0..12.0 => thrown(15.0, 0.0, t - 8.0, Doing::Stand).unwrap_or(flat),
-        12.0..14.0 => at(FALLS_HIGH, 0.0, Doing::Stand),
         14.0..18.0 => thrown(FALLS_HIGH, 0.0, t - 14.0, Doing::Stand).unwrap_or(flat),
         20.0..23.0 => {
             thrown(0.0, 4.0, t - 20.0, Doing::Tumble).unwrap_or(at(0.0, 0.0, Doing::Tumble))
@@ -170,6 +172,46 @@ fn falls(t: f32) -> Moment {
         26.5..28.0 => thrown(2.5, 0.0, t - 26.5, Doing::Stand).unwrap_or(flat),
         _ => flat,
     }
+}
+
+/// How long the round of the parachute is, and from how high the jump.
+pub const JUMP_SECONDS: f32 = 32.0;
+pub const JUMP_HIGH: f32 = 200.0;
+/// Its moments: when it begins, how the player is in the air from then on, how fast they come down by its end, and how
+/// long that takes to change.
+const JUMP: [(f32, u8, f32, f32); 7] = [
+    (3.0, AIR_FREE, 28.0, 3.0),
+    (6.0, AIR_OPENS, 8.0, 1.0),
+    (7.0, AIR_OPEN, 6.0, 1.0),
+    (12.0, AIR_FREE, 20.0, 1.5),
+    (13.5, AIR_OPENS, 8.0, 1.0),
+    (14.5, AIR_OPEN, 6.0, 1.0),
+    (40.0, AIR_NONE, 0.0, 1.0),
+];
+
+/// How high a player is `t` seconds into the scenario `parachute`, how fast they go up, and how they are in the air.
+pub fn jump(t: f32) -> (f32, f32, u8) {
+    let t = t % JUMP_SECONDS;
+    if t < 1.0 {
+        return (0.0, 0.0, AIR_NONE);
+    }
+    let (mut height, mut down, mut air) = (JUMP_HIGH, 0.0f32, AIR_NONE);
+    for (i, (from, is, to, over)) in JUMP.iter().enumerate() {
+        if t < *from {
+            break;
+        }
+        let ends = JUMP.get(i + 1).map_or(f32::MAX, |next| next.0).min(t);
+        let (was, long) = (down, ends - from);
+        // The speed changes evenly over that time, and then holds.
+        let changes = long.min(*over);
+        down = was + (to - was) * (changes / over);
+        height -= (was + down) / 2.0 * changes + down * (long - changes);
+        air = *is;
+    }
+    if height <= 0.0 {
+        return (0.0, 0.0, AIR_NONE);
+    }
+    (height, -down, air)
 }
 
 /// Where the helicopter is `t` seconds into a run of `seconds`: its distance to the host over the
@@ -228,6 +270,8 @@ pub struct Player {
     pub doors: Doors,
     /// Where they fall, in which round.
     falls_at: Option<(u32, [f32; 3])>,
+    air_said: Instant,
+    air_seq: u16,
     riding: Option<Riding>,
     /// Where the player is instead of on the circle.
     placed: Option<[f32; 3]>,
@@ -305,6 +349,8 @@ impl Player {
             ride: Ride::new(index, config.places, config.ride),
             doors: Doors::default(),
             falls_at: None,
+            air_said: now,
+            air_seq: 0,
             riding: None,
             placed: None,
             wears: Wears::new(config.outfit),
@@ -537,6 +583,8 @@ impl Player {
         match self.scenario {
             Scenario::Heights => heights(t).doing,
             Scenario::Falls => falls(t).doing,
+            Scenario::Parachute if jump(t).0 > 0.0 => Doing::Stand,
+            Scenario::Parachute => Doing::Walk,
             Scenario::Aim => Doing::Aim {
                 trigger: t % SHOT_EVERY >= SHOT_EVERY - TRIGGER_HELD,
             },
@@ -606,6 +654,7 @@ impl Player {
             Scenario::Fly => flight(t, self.seconds),
             Scenario::Heights => (RADIUS_WITH_CAR, heights(t).height),
             Scenario::Falls => (RADIUS_WITH_CAR, falls(t).height),
+            Scenario::Parachute => (RADIUS_WITH_CAR, jump(t).0),
             _ => (RADIUS_ON_FOOT, 0.0),
         };
         let mut doing = doing;
@@ -680,6 +729,13 @@ impl Player {
             self.say_goodbye();
             self.out = Some("parti avec la voiture de l'hôte");
             return;
+        }
+        if self.scenario == Scenario::Parachute && now.duration_since(self.air_said) >= AIR_SAID_EVERY {
+            self.air_said = now;
+            self.air_seq = self.air_seq.wrapping_add(1);
+            let (peer_id, seq) = (self.id, self.air_seq);
+            let looks = LooksPacket { peer_id, seq, ..LooksPacket::default() };
+            self.send(&looks.in_the_air(jump(t).2).encode());
         }
         if self.scenario == Scenario::Doors && t >= drives_until(self.seconds) {
             let (packet, news) = self.doors.due(self.id, now);
@@ -797,6 +853,7 @@ impl Player {
         let vel = match self.scenario {
             Scenario::Heights => [vel[0], vel[1], heights(t).rising],
             Scenario::Falls => [vel[0], vel[1], falls(t).rising],
+            Scenario::Parachute => [vel[0], vel[1], jump(t).1],
             _ => vel,
         };
         let speed = vel[0].hypot(vel[1]);

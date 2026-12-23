@@ -210,11 +210,23 @@ hitch) says so for its player, who then stands at the others' and stays in the s
 them: their character lets go of its walk and gets their speed at every update, with what it takes to come up to them, and
 falls by the game's own fall. It is given no place, unless something holds it up for a fifth of a second. Of falls of 3, 10
 and 40 m, on the engine's own code and a game of the tests: it was moved by hand up to 154 times and as much as 1.4 m off
-its player's height; now once at most, and half a metre. Who is knocked down is known by the state of their body, and their
+its player's height; now once at most, and half a metre. In the game itself it was put by hand up to seven times in 40 m and
+was 5 to 7 m off: the game had it fall with a loose body, which by those numbers takes nothing of the speed it is given. So a
+friend's character goes loose only when its player does (`LEONIDA_ONLINE_FEET=0`: whenever the game has it so). Who is knocked
+down is known by the state of their body, and their
 character, once it tumbles too, is pushed towards them ten times a second when it is more than 35 cm away; it is put where
-they are from 6 m on. Nothing more is sent for any of it. The log has a line for each fall: how high and how long, how far off
-the character was, how often it was put by hand, and what the game's own fall did with it (`begins, falls, lands, over`; `none`
-if the game did not have it fall). `LEONIDA_ONLINE_FALLS=0` turns it off.
+they are from 6 m on. When they get up, their character is let go and gets up by the game's own way, and nothing moves it
+until it stands (it was taken for one under a ledge and lifted, and knelt in the air); one whose body is still loose two
+seconds later is stood up. Nothing more is sent for any of it. The log has a line for each fall: how high and how long, how
+far off the character was, how often it was put by hand, how far it went from the speed it was given, and what the game's own
+falls did with it: `begins, falls, lands, over` for the one, `loose` for the other. `LEONIDA_ONLINE_FALLS=0` turns it off.
+
+**A parachute is seen** (`leonida_parachute.rs`). How a player is in the air - falling free, opening, open, lost - is told as
+their game has it, four times within a quarter of a second when it changes. Their character is told to jump, to open and to
+cut by the game's own means, which the characters of the story follow each other with, and steers to where its player will be
+in three seconds; the game makes the parachute and the landing. It is told again up to five times if it does not, and
+stopped three seconds after its player is down if it still hangs there. An earlier version sees them fall without one.
+`LEONIDA_ONLINE_PARACHUTE=0` turns it off.
 
 What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
@@ -293,7 +305,9 @@ Seen of a friend besides: the indicators of the vehicle they drive, and the weap
 **The doors** of houses, shops, gates and garages, in free roam (`crates/leonida-mp/src/doors.rs`). The PC of whoever moves a
 door says how far it stands open, twelve times a second while it moves and once more, the sure way, where it came to rest; the
 others' doors follow, to the same side. What follows is not said back, and of two who move one door at once the nearer has it.
-A door waits to close on a player who stands in it. Who joins later is told how the doors were left, and a door out of sight
+A door waits to close on a player who stands in it; one that is held open by somebody, and trembles against them, is said to
+be where it is and no more. Many a door opens away from the game's own player whatever side it is asked for: it goes to the
+side the friend had it open to. Who joins later is told how the doors were left, and a door out of sight
 is as it was last said once it is there (the last 128). **No lock is touched**: a door that is locked in your game stays so and
 is not moved, whatever a friend does to it in theirs, and so does one whose lock cannot be read for sure. In a story the
 doors are the host's (above). The game's objects are not all gone through at each update: a sixtieth of them is, only

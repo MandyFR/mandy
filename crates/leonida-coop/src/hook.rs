@@ -35207,6 +35207,7 @@ fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool)
     if ragdoll {
         // Leonida: and nothing without that message. What stood in for it (`set_ped_ragdoll_direct` of the table) is the
         // title's own way to stop all a character does and stand them up.
+        may_go_loose(base, rvas, ped, true);
         trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
     } else if rvas.fn_clear_ped_tasks_both != 0 {
         let clr_both: extern "system" fn(u64, u8, u8) =
@@ -39298,6 +39299,13 @@ fn drive_coop_peer_ped_locomotion(
     {
         return false;
     }
+    // Leonida: on its way up from the ground it is left to the title.
+    if horiz_dist < 2.5
+        && dz_abs < 2.5
+        && is_getting_up(base, rvas, (peer_id, ped_ptr), target_pos[2] - cur_pos[2], fall_clock_ms())
+    {
+        return false;
+    }
 
     // Mode 2: Severe desync (> 12.0 m or > 2.5 m vertical): clean native warp + portal refresh + reset loco cache!
     if mode == 2 {
@@ -42389,7 +42397,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     note_what_they_do(is_melee.then_some((pos, fwd)), drives, now_mono_ms);
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
-    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), weapon_hash, weapon_said); // Leonida.
+    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), (weapon_hash, weapon_said), || {
+        own_air(base, rvas, ped, !in_vehicle, vel[2])
+    }); // Leonida.
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
@@ -46654,8 +46664,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 } else {
                     (false, false, false)
                 };
+            // Leonida: it goes loose with its player and not else (`leonida_fall.rs`).
+            if !remote_rag && !peer.is_dead && getting_up().iter().all(|g| g.0 != peer.peer_id) {
+                may_go_loose(base, rvas, p_ptr, false);
+            }
             if rag_changed {
-                apply_remote_ped_ragdoll(base, rvas, p_ptr, remote_rag);
+                tumbles_or_gets_up(base, rvas, (peer.peer_id, p_ptr), remote_rag, fall_clock_ms()); // Leonida.
                 if remote_rag {
                     let rspd = (peer.ragdoll_vel[0] * peer.ragdoll_vel[0]
                         + peer.ragdoll_vel[1] * peer.ragdoll_vel[1]
@@ -57561,6 +57575,7 @@ include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
 include!("../leonida_fall.rs");
+include!("../leonida_parachute.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");

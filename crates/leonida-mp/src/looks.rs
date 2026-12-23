@@ -1,5 +1,6 @@
-//! What is seen of a player besides where they are: the weapon they carry and do not hold, and the indicators of the
-//! vehicle they drive. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share). Written for Leonida.
+//! What is seen of a player besides where they are: the weapon they carry and do not hold, the indicators of the
+//! vehicle they drive, and their parachute. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share).
+//! Written for Leonida.
 //!
 //! Said when it changes and every two seconds, to everybody: one that is lost is made good by the next.
 
@@ -16,6 +17,14 @@ const SIZE: usize = 20;
 /// The lamps that flash: both at once are the hazard lights.
 pub const LAMP_LEFT: u8 = 1;
 pub const LAMP_RIGHT: u8 = 2;
+
+/// How a player with a parachute is in the air ([`LooksPacket::in_the_air`]).
+pub const AIR_NONE: u8 = 0;
+pub const AIR_FREE: u8 = 1;
+pub const AIR_OPENS: u8 = 2;
+pub const AIR_OPEN: u8 = 3;
+/// It is lost: they fall with what is left of it.
+pub const AIR_LOST: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LooksPacket {
@@ -35,6 +44,27 @@ pub struct LooksPacket {
 pub const FOOT_DOWN: u8 = 8;
 
 impl LooksPacket {
+    /// Who is on foot has neither lamps nor a throttle: both lamps at once and 1 to 4 for the throttle say how they are in
+    /// the air. A version from before parachutes reads that packet as any other, and looks at neither for who is on foot.
+    #[must_use]
+    pub fn in_the_air(self, air: u8) -> Self {
+        if air == AIR_NONE {
+            return self;
+        }
+        Self {
+            lamps: LAMP_LEFT | LAMP_RIGHT,
+            foot: air.min(AIR_LOST),
+            ..self
+        }
+    }
+
+    /// How a player who is on foot is in the air: [`AIR_NONE`] to [`AIR_LOST`].
+    #[must_use]
+    pub fn air(&self) -> u8 {
+        let said = self.lamps == LAMP_LEFT | LAMP_RIGHT && self.foot <= AIR_LOST;
+        if said { self.foot } else { AIR_NONE }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::with_capacity(SIZE);
         w.write_bytes(&COOP_MAGIC);
@@ -91,6 +121,28 @@ mod tests {
             LooksPacket { peer_id: 0, ..one },
         ] {
             assert_eq!(LooksPacket::decode(&wrong.encode()), None);
+        }
+    }
+
+    /// Whatever is said of a parachute is a packet as versions before it take it: no lamp nor throttle beyond what there is.
+    #[test]
+    fn a_parachute_is_said_within_what_there_was() {
+        let one = LooksPacket {
+            peer_id: 7,
+            away: 9,
+            seq: 3,
+            ..LooksPacket::default()
+        };
+        assert_eq!((one.in_the_air(AIR_NONE), one.air()), (one, AIR_NONE));
+        for air in [AIR_FREE, AIR_OPENS, AIR_OPEN, AIR_LOST, 200] {
+            let said = one.in_the_air(air);
+            assert!(said.lamps <= LAMP_LEFT | LAMP_RIGHT && said.foot <= FOOT_DOWN);
+            let read = LooksPacket::decode(&said.encode()).expect("taken");
+            assert_eq!((read.air(), read.away), (air.min(AIR_LOST), 9));
+        }
+        // An indicator, or the whole foot: neither is a parachute.
+        for (lamps, foot) in [(0, 0), (1, 3), (2, 3), (0, 4), (3, 8), (3, 0)] {
+            assert_eq!(LooksPacket { lamps, foot, ..one }.air(), AIR_NONE);
         }
     }
 }
