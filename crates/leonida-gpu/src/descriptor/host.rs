@@ -638,10 +638,7 @@ impl HostHeap {
             }
             pool
         });
-        let mode = std::env::var("LEONIDA_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = stripes::mode_of(std::env::var("LEONIDA_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
