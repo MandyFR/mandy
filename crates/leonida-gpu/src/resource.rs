@@ -546,6 +546,8 @@ fn twin_texture(
             &mut texture,
         )
     };
+    #[cfg(test)]
+    let made = if askagain::NO_TWINS.get() { Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()) } else { made };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
         TWINS[1].fetch_add(1, Relaxed);
@@ -2537,6 +2539,46 @@ fn a_slot_lets_a_released_target_of_its_own_memory_go_once_looked_for() {
         assert_eq!(slots.keeps(2), cleared == 0, "{side:?}");
         assert_eq!(crate::host::references(&texture), held - cleared);
     }
+}
+
+/// A depth texture shaders write, whose colour twin never finds room: missing for some seconds, in which the twin is asked
+/// for again, then there without it, as before there was a wait.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 device and its own process, takes 8 s"]
+fn a_depth_texture_whose_twin_never_finds_room_is_there_without_it() {
+    let host = crate::host::host().expect("a D3D12 device");
+    eprintln!("NVIDIA {}", host.is_discrete_nvidia());
+    let on_card = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let memory = vec![0u8; 4096];
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 256,
+        height: 256,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 39,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 6,
+    };
+    let title = new_resource(desc, on_card, 0, Backing::Address(memory.as_ptr().cast_mut()), 0, std::ptr::null(), &[]);
+    let this: This = std::ptr::from_ref::<Resource>(&title).cast();
+    textures().insert(this as usize);
+    askagain::NO_TWINS.set(true);
+    let began = std::time::Instant::now();
+    assert!(host_resource(this).is_none(), "it waits for its twin");
+    while host_resource(this).is_none() {
+        assert!(began.elapsed().as_secs() < 12, "it waits still");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        crate::descriptor::make_waiting();
+    }
+    let after = began.elapsed().as_millis();
+    eprintln!("there without its twin after {after} ms");
+    assert!((7_000..9_000).contains(&after));
+    assert!(hosted(this, false).expect("its host side").1.is_none());
 }
 
 /// A shadow map asked for while the card is full, as in the seconds after a change of the upscaler's quality: it is

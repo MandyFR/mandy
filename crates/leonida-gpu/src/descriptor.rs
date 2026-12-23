@@ -1372,7 +1372,8 @@ pub(crate) fn make_waiting() {
     // each making notes its texture made, for the slots below.
     let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in stated {
-        crate::resource::host_copy_stated(resource as This);
+        // (This thread submits: it makes no room for them in a frame reset.)
+        crate::roomfirst::apart(|| crate::resource::host_copy_stated(resource as This));
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
