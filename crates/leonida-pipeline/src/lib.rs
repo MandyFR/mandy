@@ -12,7 +12,7 @@
 mod cache;
 pub mod generations;
 
-pub use cache::{Cache, CacheKey};
+pub use cache::{Cache, CacheKey, Made};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

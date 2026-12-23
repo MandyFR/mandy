@@ -95,6 +95,9 @@ pub(crate) fn open(root: &Path, build: &[u8; 32]) -> Option<Cache> {
         Ok(cache) => cache,
         Err(e) => {
             tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+            let other = || std::io::Error::other(format!("{e:#}"));
+            let io = e.root_cause().downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+            crate::disk::not_kept(root, &io.map_or_else(other, std::io::Error::from_raw_os_error));
             return None;
         }
     };

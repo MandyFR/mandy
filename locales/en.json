@@ -290,6 +290,8 @@
         "menu.page_about.untested": "The game reads this value directly. Its effect here has not been checked yet.",
         "menu.status.no_hooks": "This version of the game is not supported: the setting does nothing.",
         "menu.value.default": "default",
+        "notice.disk.free_some": "Free some room on {0} and restart the game: until then it stutters at every start.",
+        "notice.disk.full": "Drive {0} is full: the shaders made for the game cannot be kept.",
         "notice.rt.not_started": "Ray tracing did not start: light and reflections will look wrong.",
         "notice.rt.nothing_built": "Ray tracing runs but has no scene: light and reflections will look wrong.",
         "notice.rt.send_logs": "If it comes back, send us the logs (launcher, Console, logs folder).",

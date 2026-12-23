@@ -131,12 +131,13 @@ fn on_screen() -> bool {
     WATCH.lock().unwrap_or_else(|e| e.into_inner()).shown.is_some()
 }
 
-/// Once a second, from the frame meter. Nothing while the low-commit warning
-/// or the ray tracing notice, whose turn it is first, is on the screen: the
-/// overlay has one place.
+/// Once a second, from the frame meter. Nothing while the low-commit warning,
+/// the full disk's or the ray tracing notice, whose turn it is first, is on the
+/// screen: the overlay has one place.
 pub(crate) fn second() {
-    let low = crate::low_commit::on_screen();
-    let busy = crate::rt_notice::second(low || on_screen()) || low;
+    let mut busy = crate::low_commit::on_screen();
+    busy |= crate::disk::second(busy || on_screen());
+    busy |= crate::rt_notice::second(busy || on_screen());
     if !wanted() {
         return;
     }

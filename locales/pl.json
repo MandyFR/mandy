@@ -289,6 +289,8 @@
         "menu.page_about.untested": "Gra odczytuje tę wartość bezpośrednio. Jej działanie nie zostało jeszcze sprawdzone.",
         "menu.status.no_hooks": "Ta wersja gry nie jest obsługiwana: ustawienie nic nie zmienia.",
         "menu.value.default": "domyślne",
+        "notice.disk.free_some": "Zwolnij miejsce na {0} i uruchom grę ponownie: do tego czasu będzie się przycinać.",
+        "notice.disk.full": "Dysk {0} jest pełny: shaderów przygotowanych dla gry nie da się zapisać.",
         "notice.rt.not_started": "Ray tracing nie uruchomił się: światło i odbicia będą wyglądać źle.",
         "notice.rt.nothing_built": "Ray tracing działa, ale bez sceny: światło i odbicia będą wyglądać źle.",
         "notice.rt.send_logs": "Jeśli to wróci, wyślij nam logi (launcher, Konsola, folder logów).",

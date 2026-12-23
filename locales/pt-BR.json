@@ -289,6 +289,8 @@
         "menu.page_about.untested": "O jogo lê este valor diretamente. O efeito ainda não foi verificado.",
         "menu.status.no_hooks": "Esta versão do jogo não é compatível: a configuração não tem efeito.",
         "menu.value.default": "padrão",
+        "notice.disk.free_some": "Libere espaço em {0} e reinicie o jogo: até lá ele engasga a cada início.",
+        "notice.disk.full": "A unidade {0} está cheia: os shaders criados para o jogo não podem ser guardados.",
         "notice.rt.not_started": "O ray tracing não iniciou: a luz e os reflexos vão ficar errados.",
         "notice.rt.nothing_built": "O ray tracing está ativo, mas sem cena: a luz e os reflexos vão ficar errados.",
         "notice.rt.send_logs": "Se acontecer de novo, envie os logs para nós (launcher, Console, pasta de logs).",

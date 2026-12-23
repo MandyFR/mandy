@@ -292,6 +292,8 @@
         "menu.page_about.untested": "遊戲直接讀取此值，其效果尚未驗證。",
         "menu.status.no_hooks": "不支援此遊戲版本：該設定不起作用。",
         "menu.value.default": "預設",
+        "notice.disk.free_some": "請在 {0} 上騰出空間並重新啟動遊戲：否則每次啟動都會卡頓。",
+        "notice.disk.full": "磁碟 {0} 已滿：為遊戲產生的著色器無法儲存。",
         "notice.rt.not_started": "光線追蹤沒有啟動：光照和反射會顯示錯誤。",
         "notice.rt.nothing_built": "光線追蹤已執行，但沒有場景：光照和反射會顯示錯誤。",
         "notice.rt.send_logs": "如果再次出現，請把記錄檔傳給我們（啟動器，主控台，記錄資料夾）。",

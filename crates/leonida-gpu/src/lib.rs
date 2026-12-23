@@ -103,6 +103,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+mod disk;
 pub mod ending;
 mod deferrec;
 #[cfg(any(test, pgo_gen))]

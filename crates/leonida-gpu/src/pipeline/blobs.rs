@@ -626,6 +626,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
+            crate::disk::not_kept(&path, &e);
             if STATS.write_failed.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::warn!(error = %e, file = %path.display(), "pipeline blobs: a blob was not written (the next run makes that pipeline again)");
             }

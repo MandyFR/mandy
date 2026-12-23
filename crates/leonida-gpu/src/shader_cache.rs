@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use leonida_pipeline::{Cache, Converter};
+use leonida_pipeline::{Cache, Converter, Made};
 use leonida_shader::emit::{HostShader, StaticSampler, UserData};
 use leonida_shader::resource::RootIndexedView;
 use leonida_shader::{HwStage, RootType};
@@ -326,9 +326,20 @@ pub(crate) fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_make(&converter, &input).map_err(|e| format!("{e:#}"))? {
+            Made::Kept(path) => path,
+            // Not kept (a full disk): used from memory, and translated again at the next start (`crate::disk`).
+            Made::Unwritten { path, output, error } => {
+                crate::disk::not_kept(&path, &error);
+                match decode(&output) {
+                    Some(shader) => {
+                        MISSES.fetch_add(1, Ordering::Relaxed);
+                        return Ok(shader);
+                    }
+                    None => break,
+                }
+            }
+        };
         let read = {
             let _zone = leonida_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))

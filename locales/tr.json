@@ -290,6 +290,8 @@
         "menu.page_about.untested": "Oyun bu değeri doğrudan okur. Etkisi henüz denenmedi.",
         "menu.status.no_hooks": "Oyunun bu sürümü desteklenmiyor: ayarın etkisi yok.",
         "menu.value.default": "varsayılan",
+        "notice.disk.free_some": "{0} üzerinde yer açıp oyunu yeniden başlatın: o zamana kadar her açılışta takılır.",
+        "notice.disk.full": "{0} sürücüsü dolu: oyun için hazırlanan shader'lar saklanamıyor.",
         "notice.rt.not_started": "Işın izleme başlamadı: ışık ve yansımalar yanlış görünecek.",
         "notice.rt.nothing_built": "Işın izleme çalışıyor ama sahnesi yok: ışık ve yansımalar yanlış görünecek.",
         "notice.rt.send_logs": "Tekrarlarsa günlükleri bize gönderin (başlatıcı, Konsol, günlük klasörü).",

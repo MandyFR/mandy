@@ -291,6 +291,8 @@
         "menu.page_about.untested": "El juego lee este valor directamente. Su efecto aún no se ha comprobado.",
         "menu.status.no_hooks": "Esta versión del juego no es compatible: el ajuste no hace nada.",
         "menu.value.default": "Por defecto",
+        "notice.disk.free_some": "Libera espacio en {0} y reinicia el juego: hasta entonces dará tirones en cada inicio.",
+        "notice.disk.full": "La unidad {0} está llena: los shaders creados para el juego no se pueden guardar.",
         "notice.rt.not_started": "El trazado de rayos no ha arrancado: la luz y los reflejos se verán mal.",
         "notice.rt.nothing_built": "El trazado de rayos funciona, pero sin escena: la luz y los reflejos se verán mal.",
         "notice.rt.send_logs": "Si vuelve a pasar, envíanos los registros (lanzador, Consola, carpeta de registros).",

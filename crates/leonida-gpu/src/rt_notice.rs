@@ -4,8 +4,8 @@
 //! In plain words, in the player's language: what is wrong, what to do, what to send. Not before [`WAIT`] seconds in a
 //! row in the world with it still so, as a load builds nothing for a while, and never over a menu, a cutscene or a
 //! black screen: it is put away for one and has the rest of its time after it. Once a run, [`SHOWN_FOR`] seconds in all.
-//! It has the place of the other two notices (`crate::low_commit`, which goes first, and `crate::fg_notice`) and waits
-//! for them. `LEONIDA_RT_NOTICE=0`: never.
+//! It has the place of the other notices (`crate::low_commit`, which goes first, `crate::disk` and `crate::fg_notice`)
+//! and waits for them. `LEONIDA_RT_NOTICE=0`: never.
 //!
 //! The idea is a GPL-3.0-or-later port's (docs/credits.md).
 
@@ -48,12 +48,13 @@ impl Why {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Change {
-    Show(Why),
+enum Change<W> {
+    Show(W),
     Hide,
 }
 
-struct Watch {
+/// The turn on the screen of one thing to say, for the reason `W` (this one, and `crate::disk`'s).
+pub(crate) struct Watch {
     /// Seconds in a row in the world with a reason.
     world: u32,
     /// Seconds it has yet to be on the screen.
@@ -62,12 +63,12 @@ struct Watch {
 }
 
 impl Watch {
-    const fn new() -> Watch {
+    pub(crate) const fn new() -> Watch {
         Watch { world: 0, left: SHOWN_FOR, shown: false }
     }
 
     /// A second: `why`, whether the player is in the world, and whether another notice has the place.
-    fn second(&mut self, why: Option<Why>, world: bool, taken: bool) -> Option<Change> {
+    fn second<W>(&mut self, why: Option<W>, world: bool, taken: bool) -> Option<Change<W>> {
         if taken {
             // Its box took the place of ours.
             (self.shown, self.world) = (false, 0);
@@ -111,17 +112,25 @@ pub(crate) fn second(taken: bool) -> bool {
     if !wanted() {
         return false;
     }
-    let why = Why::of(crate::rt::stands());
-    let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    turn(&WATCH, Why::of(crate::rt::stands()), taken, |why| {
+        tracing::warn!(?why, "ray tracing: the player is told on the screen that it does not work (LEONIDA_RT_NOTICE=0: never)");
+        why.lines().map(|line| leonida_core::i18n::text(line).to_owned()).to_vec()
+    })
+}
+
+/// A second of `watch`, `why` its reason now and `lines` what it says: put on the screen, or away. Whether it is there.
+pub(crate) fn turn<W>(watch: &Mutex<Watch>, why: Option<W>, taken: bool, lines: impl FnOnce(W) -> Vec<String>) -> bool {
+    let mut watch = watch.lock().unwrap_or_else(|e| e.into_inner());
     // (The title's own memory is read for it: only where there is something to say.)
-    let change = watch.second(why, why.is_some() && in_the_world(), taken);
+    let world = why.is_some() && in_the_world();
+    let change = watch.second(why, world, taken);
     let shown = watch.shown;
     drop(watch);
     match change {
         None => {}
         Some(Change::Show(why)) => {
-            tracing::warn!(?why, "ray tracing: the player is told on the screen that it does not work (LEONIDA_RT_NOTICE=0: never)");
-            crate::low_commit::show(crate::low_commit::boxed(&why.lines().map(leonida_core::i18n::text)));
+            let lines = lines(why);
+            crate::low_commit::show(crate::low_commit::boxed(&lines.iter().map(String::as_str).collect::<Vec<_>>()));
         }
         Some(Change::Hide) => crate::low_commit::show(Vec::new()),
     }
@@ -129,7 +138,7 @@ pub(crate) fn second(taken: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const WELL: Stands = Stands { hooked: true, started: Some(true), asked: true, built: true };
@@ -180,15 +189,19 @@ mod tests {
         assert_eq!(run(None, false, 600), []);
         // Nothing wrong: nothing ever.
         let mut well = Watch::new();
-        assert!((0..3600).all(|_| well.second(None, true, false).is_none()));
+        assert!((0..3600).all(|_| well.second(None::<Why>, true, false).is_none()));
     }
 
     /// Each language has its own words for every line, and they fit beside a 4:3 picture.
     #[test]
     fn every_line_is_there_in_every_language_and_fits() {
+        fit(&[Why::NotStarted, Why::NothingBuilt].map(Why::lines).concat());
+    }
+
+    /// The lines of `keys` in every language: words of its own, no wider than the place.
+    pub(crate) fn fit(keys: &[&str]) {
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
         let mut languages = 0;
-        let keys = [Why::NotStarted, Why::NothingBuilt].map(Why::lines).concat();
         let line = |text: &str, key: &str| {
             let at = text.find(&format!("\"{key}\": \"")).unwrap_or_else(|| panic!("{key}")) + key.len() + 5;
             text[at..at + text[at..].find('"').unwrap()].to_owned()
@@ -197,7 +210,7 @@ mod tests {
         for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
             let text = std::fs::read_to_string(&file).unwrap();
             languages += 1;
-            for key in &keys {
+            for key in keys {
                 let said = line(&text, key);
                 assert!(file.ends_with("en.json") || said != line(&english, key), "{file:?}: {key}");
                 assert!(crate::low_commit::columns(&said) <= 92, "{file:?}: {said}");

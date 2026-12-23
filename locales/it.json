@@ -290,6 +290,8 @@
         "menu.page_about.untested": "Il gioco legge questo valore direttamente. Il suo effetto non è ancora stato verificato.",
         "menu.status.no_hooks": "Questa versione del gioco non è supportata: l’impostazione non ha effetto.",
         "menu.value.default": "predefinito",
+        "notice.disk.free_some": "Libera spazio su {0} e riavvia il gioco: fino ad allora andrà a scatti a ogni avvio.",
+        "notice.disk.full": "L'unità {0} è piena: gli shader creati per il gioco non possono essere salvati.",
         "notice.rt.not_started": "Il ray tracing non è partito: luce e riflessi saranno sbagliati.",
         "notice.rt.nothing_built": "Il ray tracing è attivo ma senza scena: luce e riflessi saranno sbagliati.",
         "notice.rt.send_logs": "Se succede ancora, inviaci i log (launcher, Console, cartella dei log).",
