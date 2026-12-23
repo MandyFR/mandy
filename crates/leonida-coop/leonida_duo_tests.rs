@@ -1183,6 +1183,112 @@ fn friends_see_each_other_where_they_are_and_nothing_done_is_missed() {
     assert_eq!((sheet.shots.lost, sheet.hits.lost), (0, 0));
 }
 
+/// Two friends who walk side by side at 60 frames a second, near and far apart: how many places a second each gives. By how
+/// far they are, whatever the line: at 26 ms there and back it was half of what it was at 24.
+#[test]
+fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
+    let rate = |ping_ms: u64, away: f32| {
+        let mut s = Session::new(1, 61);
+        s.net = Net {
+            ping_ms,
+            ..PERFECT
+        };
+        s.frames(&[60.0, 60.0]);
+        let (from, sent) = (s.t, std::cell::Cell::new(0));
+        s.run(
+            13_000,
+            |i, t| {
+                let ran = 5.0 * (t - from) as f32 / 1000.0;
+                let [x, y, z] = lane(0);
+                Some(Me {
+                    pos: [x + away * i as f32, y + ran, z],
+                    vel: [0.0, 5.0, 0.0],
+                    ..standing(i)
+                })
+            },
+            |i, t, seen| {
+                if i == 1 && t >= from + 3_000 {
+                    sent.set(sent.get() + seen.sent);
+                }
+            },
+        );
+        sent.get() as f32 / 10.0
+    };
+    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 25.0, 36.0), (200.0, 16.0, 24.0), (400.0, 7.0, 12.0)] {
+        for ping_ms in [10, 24, 28, 80] {
+            let rate = rate(ping_ms, away);
+            println!("{away} m apart, {ping_ms} ms: {rate} packets a second");
+            assert!((least..=most).contains(&rate), "{away} m apart, {ping_ms} ms: {rate} a second");
+        }
+    }
+}
+
+/// A friend comes past at 117 m/s from 700 m away, weaving, on an ordinary line. Past 260 m their place comes eight times a
+/// second; they are made here within 245 m. In their first half second in sight they are where they are, as later on, and
+/// go no step that is not theirs.
+#[test]
+fn a_fast_friend_comes_into_sight_where_they_are() {
+    const FAST: f32 = 117.0;
+    let mut s = Session::new(1, 63);
+    (s.net, s.dice) = (FRIENDS, Dice(63));
+    s.frames(&[60.0, 60.0]);
+    let from = s.t + 1_000;
+    let [x0, y0, z0] = lane(0);
+    // (Two and a half metres to each side, at 10 m/s² across.)
+    let there = |t: u64| {
+        let s = (t as f32 - from as f32) / 1000.0;
+        let (sin, cos) = (2.0 * s).sin_cos();
+        let pos = [x0 + 700.0 - FAST * s, y0 + 6.0 + 2.5 * sin, z0];
+        (pos, [-FAST, 5.0 * cos, 0.0])
+    };
+    let away = |t: u64| dist3(there(t).0, [x0, y0, z0]);
+    let mut seen_at: Vec<(u64, f32, f32, f32)> = Vec::new();
+    let (mut far, mut last) = (0u32, None);
+    s.run(
+        11_000,
+        |i, t| {
+            let (pos, vel) = there(t);
+            Some(if i == 0 {
+                standing(0)
+            } else {
+                Me {
+                    pos,
+                    vel,
+                    yaw: (-vel[0]).atan2(vel[1]).to_degrees(),
+                    in_vehicle: true,
+                    seat: 0,
+                    ..standing(1)
+                }
+            })
+        },
+        |i, t, seen| {
+            if i == 1 {
+                let comes = there(t).0[0] > x0 + 300.0 && away(t) < 600.0;
+                far += seen.sent as u32 * u32::from(comes);
+                return;
+            }
+            let Some(p) = seen.peers.first().filter(|p| p.in_vehicle && t > from) else { return };
+            // How far off along and across the way, and how much more than their speed they went since the last frame.
+            let is = there(t).0;
+            let (along, across) = ((p.shown[0] - is[0]).abs(), (p.shown[1] - is[1]).abs());
+            let step = last.map_or(0.0, |(at, was): (u64, [f32; 3])| {
+                (dist3(p.shown, was) - FAST * (t - at) as f32 / 1000.0).abs()
+            });
+            last = Some((t, p.shown));
+            seen_at.push((t, along, across, step));
+        },
+    );
+    let worst = |near: f32, far: f32| {
+        let mine = seen_at.iter().filter(|s| (near..far).contains(&away(s.0)));
+        mine.fold([0.0f32; 3], |w, s| [w[0].max(s.1), w[1].max(s.2), w[2].max(s.3)])
+    };
+    let (out, first, later) = (worst(300.0, 600.0), worst(186.0, 245.0), worst(20.0, 186.0));
+    println!("{:.1} packets a second past 260 m", far as f32 / (300.0 / FAST));
+    println!("along, across, step: out of sight {out:.2?}, first half second in sight {first:.2?}, later {later:.2?} m");
+    assert!(first[0] < 3.0 && first[1] < 0.5 && first[2] < 1.0, "{first:?}");
+    assert!(first[1] < later[1] + 0.3 && first[2] < later[2] + 0.5, "{first:?}, later {later:?}");
+}
+
 /// Three friends, the second and the third through the first, who hosts, on a line that loses one packet of ten.
 #[test]
 fn what_one_guest_does_to_another_arrives_once_through_the_host() {

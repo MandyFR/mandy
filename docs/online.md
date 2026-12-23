@@ -187,8 +187,11 @@ off). No name shows over the pause menu or the map.
 
 ## Where the others are drawn
 
-A player gives their place at every frame of their game, up to 60 times a second, and each place has the time of their
-own clock. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
+A player gives their place to who is within 50 m at every frame of their game, up to 60 times a second (with more than four
+others, or 120 ms there and back, 25 times), and more seldom from farther: 30 times a second up to 150 m, 20 up to 260 m, 8
+beyond; 10 while nothing of theirs moves. Each place has the time of their own clock. Past 260 m their character and vehicle
+are taken away here, and only the mark says where they are; they are made again, as they are by then, once they are within
+245 m. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
 very moment: with the speed it had and with how that speed was changing (`crates/leonida-mp/src/course.rs`). So a friend's
 car beside yours is where your friend has it, at any speed, and how unevenly the packets come does not show. What was
 foreseen wrong - somebody brakes, turns on the spot - fades within a tenth of a second, and never by a step the eye takes for a jump (6 cm from one frame to the next for a vehicle). Nobody is foreseen
@@ -244,8 +247,8 @@ for a round trip first. The game uses Menyoo's public relays.
   The default log counts the rounds fired, this player's and the others', once a minute, with the times the trigger was
   pulled and no gun was in the hand, and says how the players got into each vehicle: by the door, or put in the seat.
 - **What a session comes to.** Every 10 s of a session with somebody in it the log has one line, « online, the last 10 s »:
-  how long a word takes there and back, the places lost, and for each other player (a number, no name) how many places a
-  second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
+  how long a word takes there and back, the places lost, and for each other player (a number, no name) how far they are, how
+  many places a second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.

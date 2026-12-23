@@ -21475,7 +21475,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     // On `< 25 ms` LAN/Direct (`<= 4` peers, `< 50 m`), transmit at full `16 ms` (`60 Hz`, 1 pkt/frame)
     // so moving players never suffer `25 ms` vs `16.7 ms` beat-frequency stepping; WAN/far peers keep
     // distance-tiered `25/33/66/250 ms` pacing (`-87%` far bandwidth)!
-    let lan_fast_eligible = rtt_now < 25 && peer_cnt <= 4;
+    // Leonida: and so on any line but a very slow one ([`near_at_every_frame`]).
+    let lan_fast_eligible = near_at_every_frame(rtt_now, peer_cnt);
     let mut nearest_peer_tier_ms: u64 = 33;
     let mut has_close_lan_direct_peer = false;
     if is_valid_world_pos(local.pos) && !rt.peers.is_empty() {
@@ -22050,6 +22051,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         if peer.has_valid_pose {
             crate::meter::look(crate::meter::Look {
                 id: peer.peer_id,
+                away_m: dist3(peer.effective_visual_pos(now_ms), local.pos),
                 delay_ms: if peer.in_vehicle { peer.ways.vehicle.late_ms() } else { peer.ways.foot.late_ms() } as u32,
                 ahead_ms: if peer.in_vehicle { peer.ways.vehicle.ahead_ms() } else { peer.ways.foot.ahead_ms() },
                 off_m: dist3(
