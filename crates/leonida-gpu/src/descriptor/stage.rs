@@ -998,11 +998,18 @@ struct Ranged<K, T> {
     /// most changes meet nothing, and a search of every class at each was
     /// what a change cost.
     near: HashMap<(usize, u64), u32, BuildHasherDefault<KeyHasher>>,
+    /// Whether a range that begins at a mip handle was ever of another class
+    /// than [`HANDLE_CLASS`] ([`Ranged::classes`]).
+    odd_handle: bool,
 }
+
+/// The class of the range of a mip handle's view: the handle alone
+/// ([`range`]).
+const HANDLE_CLASS: usize = 1;
 
 impl<K, T> Default for Ranged<K, T> {
     fn default() -> Self {
-        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default(), odd_handle: false }
     }
 }
 
@@ -1026,6 +1033,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             self.by_start.resize_with(class + 1, BTreeSet::new);
         }
         self.by_start[class].insert((from, id));
+        self.odd_handle |= class != HANDLE_CLASS && crate::mips::is_handle(from);
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             *self.near.entry((class, block)).or_default() += 1;
@@ -1051,6 +1059,19 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         Some(with)
     }
 
+    /// The classes a range that meets `[start, _)` may be in: all, or for a
+    /// change told of a mip handle the one class of the handles' views. No
+    /// range of title memory reaches a handle's bit: the other classes, some
+    /// twenty, were each asked in vain at every texture shown or let go.
+    fn classes(&self, start: u64) -> std::ops::Range<usize> {
+        let all = self.by_start.len();
+        if crate::mips::is_handle(start) && !self.odd_handle {
+            HANDLE_CLASS.min(all)..(HANDLE_CLASS + 1).min(all)
+        } else {
+            0..all
+        }
+    }
+
     /// `f` for the ids whose range meets `[start, end)`, with what is kept
     /// with them; the number of ids looked at, and of classes searched.
     fn meeting(&self, start: u64, end: u64, mut f: impl FnMut(K, &T)) -> (u64, u64) {
@@ -1058,7 +1079,8 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         /// block by block: the class's starts are searched.
         const FEW: u64 = 4;
         let (mut looked, mut searched) = (0, 0);
-        for (class, starts) in self.by_start.iter().enumerate() {
+        for class in self.classes(start) {
+            let starts = &self.by_start[class];
             if starts.is_empty() {
                 continue;
             }
@@ -3088,6 +3110,56 @@ mod tests {
         live.end();
         assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
+    }
+
+    /// A change meets the ranges a look at every one of them finds, of memory
+    /// and of mip handles; one told of a handle asks the handles' class alone,
+    /// or all of them once a handle's range was of another.
+    #[test]
+    fn a_change_meets_what_a_look_at_every_range_finds() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let handle = |n: u64| crate::mips::HANDLE | 7 << 24 | n;
+        for odd in [false, true] {
+            let mut ranged = Ranged::<u32, u32>::default();
+            let mut all: HashMap<u32, (u64, u64)> = HashMap::new();
+            for id in 0..4000 {
+                let (from, len) = match next(3) {
+                    0 => (0x1_0000_0000 + (next(1 << 20) << 8), 1 << next(20)),
+                    1 => (0x1_0000_0000 + (next(1 << 20) << 8), 1),
+                    _ => (handle(next(500)), if odd && next(50) == 0 { 1 + next(8) } else { 1 }),
+                };
+                ranged.insert(id, id, from, from + len);
+                all.insert(id, (from, from + len));
+                if next(4) == 0 {
+                    let gone = next(u64::from(id) + 1) as u32;
+                    assert_eq!(ranged.remove(gone).is_some(), all.remove(&gone).is_some());
+                }
+            }
+            assert_eq!(ranged.odd_handle, odd);
+            for _ in 0..4000 {
+                let (from, len) = match next(2) {
+                    0 => (0x1_0000_0000 + next(1 << 28), 1 << next(16)),
+                    _ => (handle(next(500)), 1),
+                };
+                let mut met = Vec::new();
+                let (_, searched) = ranged.meeting(from, from + len, |id, &with| {
+                    assert_eq!(id, with);
+                    met.push(id);
+                });
+                met.sort_unstable();
+                let mut looked: Vec<u32> =
+                    all.iter().filter(|(_, r)| r.0 < from + len && from < r.1).map(|(&id, _)| id).collect();
+                looked.sort_unstable();
+                assert_eq!(met, looked);
+                assert!(odd || !crate::mips::is_handle(from) || searched <= 1);
+            }
+        }
     }
 
     /// What a change for a mip handle is to the kept answers for memory:
