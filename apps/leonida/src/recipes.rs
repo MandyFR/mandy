@@ -102,22 +102,36 @@ fn each_container(paths: &[PathBuf], threads: usize, offer: &(dyn Fn(&[u8]) -> b
 }
 
 /// Before the warm-up: the recipes of `LEONIDA_PIPELINE_RECIPES` the book in `dir` lacks are put into it, with
-/// the containers found in `shaders` (the player's `shaders.rpf` or game folder). Logs once what was done; an
-/// error leaves the book as it was and the warm-up goes on.
-pub fn before_warm(dir: &Path, shaders: &[PathBuf], learn: bool, current: u16) {
+/// the containers found in `shaders` (the player's `shaders.rpf` or game folder). Logs once what was done. A list
+/// that cannot be used leaves the book as it was and the warm-up goes on; a book that cannot be written is an error:
+/// the warm-up would make none of the list's pipelines, and say it is made.
+pub fn before_warm(dir: &Path, shaders: &[PathBuf], learn: bool, current: u16) -> Result<()> {
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     let Some(file) = file_from(std::env::var("LEONIDA_PIPELINE_RECIPES").ok().as_deref(), exe_dir.as_deref()) else {
-        return;
+        return Ok(());
     };
-    if let Err(e) = seed(dir, &file, shaders, learn, current) {
-        say!("LEONIDA_PIPELINE_RECIPES: {} not used: {e:#}", file.display());
-    }
+    let not_used = |why: &dyn std::fmt::Display| say!("LEONIDA_PIPELINE_RECIPES: {} not used: {why}", file.display());
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            not_used(&e);
+            return Ok(());
+        }
+    };
+    seed(dir, &bytes, shaders, learn, current).or_else(|e| {
+        not_used(&format_args!("{e:#}"));
+        if unwritten(&e) { Err(e) } else { Ok(()) }
+    })
 }
 
-fn seed(dir: &Path, file: &Path, shaders: &[PathBuf], learn: bool, current: u16) -> Result<()> {
+/// Whether [`seed`] ended because the book could not be written (or the player's files read), not for the list's own.
+fn unwritten(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<std::io::Error>())
+}
+
+fn seed(dir: &Path, bytes: &[u8], shaders: &[PathBuf], learn: bool, current: u16) -> Result<()> {
     let began = std::time::Instant::now();
-    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-    let all = recipes::read(&bytes).map_err(anyhow::Error::msg)?;
+    let all = recipes::read(bytes).map_err(anyhow::Error::msg)?;
     let total = all.len();
     // Leonida (this base): the recipes an earlier start noted missing hold only for the same shader files.
     let (source, archive) = source_print(shaders);
@@ -250,6 +264,15 @@ mod tests {
         assert_eq!(file_from(Some(" "), Some(exe)), None);
         assert_eq!(file_from(Some("1"), Some(exe)), Some(exe.join(recipes::FILE)));
         assert_eq!(file_from(Some("D:/r.bin"), Some(exe)), Some(PathBuf::from("D:/r.bin")));
+    }
+
+    /// With the disk full the list's pipelines were not put in the book, none of them was made, and the list was noted
+    /// as made.
+    #[test]
+    fn a_book_that_cannot_be_written_is_not_a_list_that_cannot_be_used() {
+        let full = anyhow::Error::from(std::io::Error::from_raw_os_error(112)).context("writing known-shaders.bin");
+        assert!(unwritten(&full));
+        assert!(!unwritten(&anyhow::anyhow!("recipe 3: not a pipeline record")));
     }
 
     /// A container found as is in a file is cut at the size its header gives (hand-made header, no shader).

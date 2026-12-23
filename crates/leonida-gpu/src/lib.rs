@@ -108,6 +108,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+pub mod disk;
 pub mod ending;
 mod deferrec;
 mod depth16;
@@ -144,6 +145,8 @@ mod loopreport;
 mod meshreport;
 mod meshrest;
 pub(crate) mod fg_notice;
+pub mod refusal;
+mod rt_notice;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
 mod fgcap;
 /// The waits of the thread that shows leonida's own generated pictures.

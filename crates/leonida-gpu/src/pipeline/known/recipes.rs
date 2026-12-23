@@ -72,6 +72,11 @@ impl Recipe {
     pub fn shaders(&self) -> &[(u8, [u8; 32])] {
         &self.shaders
     }
+
+    /// Whether it is made under the settings `current`.
+    pub fn matches(&self, current: u16) -> bool {
+        tags::matches(self.tags, current)
+    }
 }
 
 /// The shaders a book record names (stage without the masked bit, container hash) if the record holds the

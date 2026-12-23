@@ -161,6 +161,9 @@ pub fn run(
                 leonida_game::prompts::use_bound_keys(
                     leonida_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                leonida_game::prompts::use_printed_signs(
+                    leonida_hle::modules::gameinput::mouse::printed_signs(),
+                );
             }
             
             if let Some(b) = build {
@@ -213,6 +216,10 @@ pub fn run(
         leonida_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     drop(original);
+    crate::folders::try_all(
+        &leonida_hle::runtime::title().saves(),
+        &[&cfg.cache_dir, &pipelines_dir(&cfg, &settings)?],
+    );
     leonida_loader::report_crashes();
     leonida_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     leonida_loader::last_steps::keep_in(temp.with_file_name("last-steps.txt"));

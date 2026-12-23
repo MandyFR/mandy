@@ -20,6 +20,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 mod freeze;
+mod frozen;
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -400,6 +401,7 @@ pub(crate) fn start() {
             // The second of the stall the device was last asked at.
             let mut asked = 0;
             let mut freeze = freeze::Freeze::default();
+            let mut frozen = frozen::Frozen::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -409,6 +411,7 @@ pub(crate) fn start() {
                 }
                 let now = crate::frame::current();
                 let ms = since.elapsed().as_millis() as u64;
+                frozen.look(now == frame && card_wait().is_some());
                 if now != frame {
                     if let Some(line) = freeze.ended(frame, ms) {
                         tracing::warn!("{line}");
