@@ -1081,12 +1081,21 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 /// that completes on a worker finds the record gone, and shows nothing at
 /// the handle again).
 fn free(m: &mut Mips, handle: u64) {
-    let Some((index, _)) = parts(handle) else { return };
-    let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+    if let Some(record) = take_out(m, handle) {
+        drop(record);
+        crate::texevents::handle_released(handle);
+    }
+}
+
+/// [`free`] but for the registry and the record's own drop, which the caller
+/// sees to: none, with nothing done, for no handle's index.
+fn take_out(m: &mut Mips, handle: u64) -> Option<Option<Record>> {
+    let (index, _) = parts(handle)?;
+    let slot = m.slots.get_mut(index as usize)?;
+    let record = slot.record.take();
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
-    crate::texevents::handle_released(handle);
+    Some(record)
 }
 
 /// Whether the texture shown (its first level `base`, none before the first;
@@ -1465,10 +1474,13 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
-    with_mips(|m| {
+    let gone = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -1477,8 +1489,15 @@ pub fn release(handle: u64) {
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
-        free(m, handle);
+        take_out(m, handle)
     });
+    // Behind the handles' lock, for which the storage workers wait: the record
+    // is out, so no change shows anything at the handle again, and its number,
+    // generation and all, is no other handle's.
+    if let Some(record) = gone {
+        crate::texevents::handle_released(handle);
+        drop(record);
+    }
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
