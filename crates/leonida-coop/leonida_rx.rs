@@ -381,6 +381,20 @@ fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, now_ms: u6
     true
 }
 
+/// How far a player of a race is. Only of those who are in the session: a host could name new ones for ever.
+fn note_race_progress(rt: &mut CoopRuntime, is: RacePeerProgress, now_ms: u64) {
+    let Some(name) = rt.peers.iter().find(|p| p.peer_id == is.peer_id).map(|p| p.name.clone()) else {
+        return;
+    };
+    if is.finished && rt.race_first_finish_ms == 0 {
+        rt.race_first_finish_ms = now_ms;
+    }
+    let is = RacePeerProgress { name, ..is };
+    match rt.race.peer_progress.iter_mut().find(|e| e.peer_id == is.peer_id) {
+        Some(was) => *was = is,
+        None => rt.race.peer_progress.push(is),
+    }
+}
 /// The most a vehicle's claim number may jump by: it grows by one a claim, and one near the top
 /// of its range would keep everybody else from ever claiming the vehicle.
 const MAX_CLAIM_JUMP: u32 = 4096;

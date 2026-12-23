@@ -20382,32 +20382,14 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         elapsed_ms,
                     } => {
                         if race_id == rt.race.race_id && rt.race.phase != RACE_PHASE_IDLE {
-                            if finished && rt.race_first_finish_ms == 0 {
-                                rt.race_first_finish_ms = now_ms;
-                            }
-                            let pname = rt
-                                .peers
-                                .iter()
-                                .find(|p| p.peer_id == party_pkt.peer_id)
-                                .map_or_else(|| "Racer".to_owned(), |p| p.name.clone());
-                            if let Some(entry) = rt
-                                .race
-                                .peer_progress
-                                .iter_mut()
-                                .find(|e| e.peer_id == party_pkt.peer_id)
-                            {
-                                entry.dist_to_finish_m = dist_to_finish_m;
-                                entry.finished = finished;
-                                entry.elapsed_ms = elapsed_ms;
-                            } else {
-                                rt.race.peer_progress.push(RacePeerProgress {
-                                    peer_id: party_pkt.peer_id,
-                                    name: pname,
-                                    finished,
-                                    elapsed_ms,
-                                    dist_to_finish_m,
-                                });
-                            }
+                            let is = RacePeerProgress {
+                                peer_id: party_pkt.peer_id,
+                                name: String::new(),
+                                finished,
+                                elapsed_ms,
+                                dist_to_finish_m,
+                            };
+                            note_race_progress(&mut rt, is, now_ms); // Leonida.
                         }
                     }
                     PartySyncMsg::TagState {
