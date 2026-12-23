@@ -334,7 +334,13 @@ impl Pending {
             }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            // (On an Intel card on Windows nothing the driver made goes while a submission runs, with the command
+            // memory: `crate::list`.)
+            if crate::arc::on_windows().is_some() {
+                crate::host::retire(made);
+            } else {
+                drop(made);
+            }
         }
         {
             let (lock, done) = &DONE;
@@ -3397,7 +3403,8 @@ fn in_game_workers_for(logical: usize, raw: Option<&str>) -> (usize, bool) {
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib).min(vendor_cap(amd_card()));
+    let card = compiling_for();
+    let default = default_workers_for(logical, ram_gib).min(vendor_cap(card, ram_gib));
     let env_val = std::env::var("LEONIDA_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LEONIDA_PRELOAD_CPU"))
         .ok();
@@ -3410,7 +3417,7 @@ fn worker_count() -> usize {
         None => None,
     };
     let workers = asked.unwrap_or(default);
-    tracing::info!(workers, logical, ram_gib = ?ram_gib, amd = amd_card(), "host pipeline workers: started");
+    tracing::info!(workers, logical, ram_gib = ?ram_gib, ?card, "host pipeline workers: started");
     workers
 }
 
@@ -3419,20 +3426,67 @@ fn worker_count() -> usize {
 /// driver, not a refusal). Asked counts (`LEONIDA_PRELOAD_THREADS`) are kept as asked.
 const AMD_COMPILES: usize = 8;
 
-/// [`AMD_COMPILES`] on an AMD card (`amd`), no cap elsewhere.
-fn vendor_cap(amd: bool) -> usize {
-    if amd { AMD_COMPILES } else { usize::MAX }
+/// The most driver compiles at once on an Intel card of a PC with `ram_gib` of memory: each
+/// one of Intel's compiler (`igc-default64.dll`) takes up to 2 GB for itself. Another port saw
+/// six at once page a 16 GB PC to a standstill, and seventeen end the process. A processor's own
+/// graphics (`own_memory` false) shares that memory with the title and the compiler: two.
+/// Asked counts are kept as asked.
+// Adapted: see docs/credits.md.
+fn intel_compiles(ram_gib: Option<u64>, own_memory: bool) -> usize {
+    match ram_gib {
+        _ if !own_memory => 2,
+        Some(gb) if gb <= 16 => 3,
+        Some(gb) if gb <= 24 => 4,
+        _ => 6,
+    }
 }
 
-/// Whether this process compiles for an AMD card: the host device's adapter once it is
-/// made (an NVIDIA or Intel host is never taken for AMD, whatever else the PC holds), else
-/// the card DXGI puts first for performance (`crate::hwinfo`), as a precompile that starts
-/// its processes before any device asks.
-fn amd_card() -> bool {
-    static AMD: OnceLock<bool> = OnceLock::new();
+/// The card this process compiles for, as far as [`vendor_cap`] asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compiler {
+    Amd,
+    /// With memory of its own, or a processor's graphics.
+    Intel { own_memory: bool },
+    Other,
+}
+
+impl Compiler {
+    /// Of a card of `vendor` with `vram_mb` MiB of its own. (An Arc A310 has 4 GB; what a
+    /// processor's graphics keep to themselves is under 2.)
+    fn of(vendor: crate::hwinfo::Vendor, vram_mb: u64) -> Compiler {
+        match vendor {
+            crate::hwinfo::Vendor::Amd => Compiler::Amd,
+            crate::hwinfo::Vendor::Intel => Compiler::Intel { own_memory: vram_mb >= 3 << 10 },
+            _ => Compiler::Other,
+        }
+    }
+}
+
+/// [`AMD_COMPILES`] on an AMD card, [`intel_compiles`] on an Intel one, no cap elsewhere.
+fn vendor_cap(card: Compiler, ram_gib: Option<u64>) -> usize {
+    match card {
+        Compiler::Amd => AMD_COMPILES,
+        Compiler::Intel { own_memory } => intel_compiles(ram_gib, own_memory),
+        Compiler::Other => usize::MAX,
+    }
+}
+
+/// The card this process compiles for: the host device's adapter once it is made (an NVIDIA
+/// host is never taken for another, whatever else the PC holds), else the card DXGI puts
+/// first for performance (`crate::hwinfo`), as a precompile that starts its processes before
+/// any device asks.
+fn compiling_for() -> Compiler {
+    static FIRST: OnceLock<Compiler> = OnceLock::new();
     match crate::host::host_if_initialized() {
-        Some(host) => host.is_amd(),
-        None => *AMD.get_or_init(|| crate::hwinfo::detect().vendor == crate::hwinfo::Vendor::Amd),
+        Some(host) => {
+            let vendor = crate::hwinfo::Vendor::of(host.adapter_vendor_id().unwrap_or(0));
+            // (0x1022, AMD's processors' vendor id, is no graphics card's: as `Host::is_amd`.)
+            Compiler::of(vendor, host.adapter_memory() >> 20)
+        }
+        None => *FIRST.get_or_init(|| {
+            let pc = crate::hwinfo::detect();
+            Compiler::of(pc.vendor, pc.vram_mb)
+        }),
     }
 }
 
@@ -3468,7 +3522,8 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// its installed memory): the precompile before the title caps its
 /// processes by it (`super::precompile::compile_memory_cap`).
 pub(super) fn compile_memory_cap() -> usize {
-    memory_cap(total_ram_gib()).min(vendor_cap(amd_card()))
+    let ram_gib = total_ram_gib();
+    memory_cap(ram_gib).min(vendor_cap(compiling_for(), ram_gib))
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -4430,9 +4485,26 @@ mod tests {
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
         // An AMD card compiles 8 at most, whatever the PC; another card is not capped.
-        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(true)), 8);
-        assert_eq!(default_workers_for(12, Some(15)).min(vendor_cap(true)), 4);
-        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(false)), 24);
+        let on = |card, logical, ram| default_workers_for(logical, ram).min(vendor_cap(card, ram));
+        assert_eq!(on(Compiler::Amd, 32, Some(127)), 8);
+        assert_eq!(on(Compiler::Amd, 12, Some(15)), 4);
+        assert_eq!(on(Compiler::Other, 32, Some(127)), 24);
+        // An Intel card by the PC's memory, and its processors' own graphics by nothing.
+        let arc = Compiler::Intel { own_memory: true };
+        for (ram, most) in [(Some(15), 3), (Some(16), 3), (Some(23), 4), (Some(31), 6), (Some(127), 6), (None, 6)] {
+            assert_eq!(on(arc, 32, ram).min(6), most, "{ram:?}");
+            assert_eq!(on(Compiler::Intel { own_memory: false }, 32, ram), 2, "{ram:?}");
+        }
+    }
+
+    #[test]
+    fn the_card_compiled_for_is_known_by_its_maker_and_its_memory() {
+        use crate::hwinfo::Vendor;
+        assert_eq!(Compiler::of(Vendor::Nvidia, 8188), Compiler::Other);
+        assert_eq!(Compiler::of(Vendor::Amd, 512), Compiler::Amd);
+        assert_eq!(Compiler::of(Vendor::Intel, 4032), Compiler::Intel { own_memory: true }, "Arc A310");
+        assert_eq!(Compiler::of(Vendor::Intel, 12_216), Compiler::Intel { own_memory: true }, "Arc B580");
+        assert_eq!(Compiler::of(Vendor::Intel, 1024), Compiler::Intel { own_memory: false }, "Core Ultra 7 155H");
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {

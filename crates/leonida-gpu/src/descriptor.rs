@@ -407,28 +407,29 @@ impl Drop for Heap {
 
 /// `LEONIDA_HEAP_RETIRE`: a view heap the title lets go of keeps its host heap,
 /// and with it what the slots show, until the submissions running then have
-/// finished, instead of going at once. On an AMD card on Windows by default:
-/// two other ports do so there, after cards stopped by a read of memory already
-/// given back; `0` or `1` says otherwise on any card.
+/// finished, instead of going at once. On an AMD or Intel card on Windows by
+/// default: other ports do so there, after cards stopped by a read of memory
+/// already given back; `0` or `1` says otherwise on any card.
 // Adapted: see docs/credits.md.
 fn heap_retired() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        heap_retired_for(std::env::var("LEONIDA_HEAP_RETIRE").ok().as_deref(), crate::radeon::on_windows().is_some())
+        let card = crate::radeon::on_windows().is_some() || crate::arc::on_windows().is_some();
+        heap_retired_for(std::env::var("LEONIDA_HEAP_RETIRE").ok().as_deref(), card)
     })
 }
 
-/// [`heap_retired`] with the switch saying `asked`, on an AMD card on Windows
-/// (`radeon`) or another.
-fn heap_retired_for(asked: Option<&str>, radeon: bool) -> bool {
-    leonida_shader::emit::amd::switch_word(asked).unwrap_or(radeon)
+/// [`heap_retired`] with the switch saying `asked`, on an AMD or Intel card on
+/// Windows (`card`) or another.
+fn heap_retired_for(asked: Option<&str>, card: bool) -> bool {
+    leonida_shader::emit::amd::switch_word(asked).unwrap_or(card)
 }
 
 #[cfg(test)]
 #[test]
-fn a_heap_let_go_waits_for_the_card_on_a_radeon_and_on_no_other_unless_asked() {
+fn a_heap_let_go_waits_for_a_radeon_or_an_arc_and_for_no_other_unless_asked() {
     assert!(heap_retired_for(None, true));
-    assert!(!heap_retired_for(None, false), "an NVIDIA or Intel card, or Wine: at once, as before");
+    assert!(!heap_retired_for(None, false), "an NVIDIA card, or Wine: at once, as before");
     assert!(!heap_retired_for(Some("0"), true));
     assert!(heap_retired_for(Some("1"), false));
 }

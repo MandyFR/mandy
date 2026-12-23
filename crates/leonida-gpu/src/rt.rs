@@ -267,7 +267,7 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     let (empty, far) = match nothing::make(host, &device, nothing::far_wanted()) {
         Some((top, far)) => (top, Some(far)),
-        None => (make_empty(host, &device)?, None),
+        None => (make_empty(host, &device, empty_apart())?, None),
     };
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -565,7 +565,11 @@ const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+///
+/// Every query that finds no top level of the title's walks this one, from the first frame of the world on. `apart`
+/// ([`empty_apart`]): it and its scratch memory are buffers of their own, not places in a heap of ours, and it stands
+/// built, behind a barrier, when this returns.
+fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5, apart: bool) -> Option<ID3D12Resource> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -574,13 +578,19 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let structure = buffer(
+    let kind = (!apart).then_some(crate::heaps::Kind::Card);
+    let structure = buffer_in(
+        kind,
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let scratch = buffer_in(
+        kind,
+        info.ScratchDataSizeInBytes.max(256),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing scratch",
+    )?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
@@ -593,11 +603,27 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        if apart {
+            list.list.ResourceBarrier(&[uav_barrier()]);
+        }
     }
     list.keep(&scratch);
+    if apart {
+        list.keep(&structure);
+    }
     list.close();
     host.execute(&[&list]);
+    if apart {
+        crate::host::settle_for_fence();
+    }
     Some(structure)
+}
+
+/// `LEONIDA_RT_EMPTY_APART`: whether [`make_empty`] keeps the empty top level apart. By default on an Intel card on
+/// Windows: with others, one of the changes behind which an Arc B580 no longer stopped.
+// Adapted: see docs/credits.md.
+fn empty_apart() -> bool {
+    crate::arc::switch("LEONIDA_RT_EMPTY_APART", crate::arc::any)
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
