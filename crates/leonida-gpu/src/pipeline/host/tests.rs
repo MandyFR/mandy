@@ -542,3 +542,51 @@ fn the_depth_bias_follows_the_title_format_whatever_the_order() {
         assert_eq!(g.rasterizer.DepthBias, 6);
     }
 }
+
+/// `LEONIDA_MASKED_BLEND`: a colour target masked whole is written with what is there; every other target, and every
+/// target with the switch off, is described as it was.
+#[test]
+fn a_target_masked_whole_is_written_with_what_is_there() {
+    use super::{KEPT, host_blend_for};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    // R16G16B16A16_FLOAT, R8G8B8A8_UNORM, R8_UINT, and a slot with no target.
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 4, ..Default::default() };
+    targets.RTFormats[..4].copy_from_slice(&[DXGI_FORMAT(10), DXGI_FORMAT(28), DXGI_FORMAT(62), DXGI_FORMAT(0)]);
+    let same = |a: &D3D12_BLEND_DESC, b: &D3D12_BLEND_DESC| {
+        let words = |d: &D3D12_BLEND_DESC| {
+            d.RenderTarget.map(|t| {
+                (t.BlendEnable.0, t.SrcBlend.0, t.DestBlend.0, t.BlendOp.0, t.SrcBlendAlpha.0, t.DestBlendAlpha.0, t.RenderTargetWriteMask)
+            })
+        };
+        a.IndependentBlendEnable == b.IndependentBlendEnable && words(a) == words(b)
+    };
+    let mut title = GraphicsState::default().blend;
+    title.RenderTarget[0].BlendEnable = true.into();
+    title.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    // Written: nothing changes, whatever the card.
+    for keeps in [false, true] {
+        let mut written = title;
+        written.IndependentBlendEnable = true.into();
+        assert!(same(&host_blend_for(&written, &targets, keeps), &written));
+    }
+    // One description for all, masked: as it was without the switch (but for the integer target's blending), and with it
+    // the two colour targets keep what they hold.
+    title.RenderTarget[0].RenderTargetWriteMask = 0;
+    let off = host_blend_for(&title, &targets, false);
+    assert!(off.RenderTarget[..2].iter().all(|t| t.RenderTargetWriteMask == 0 && t.SrcBlend == D3D12_BLEND_SRC_ALPHA));
+    let on = host_blend_for(&title, &targets, true);
+    assert!(on.IndependentBlendEnable.as_bool());
+    for target in &on.RenderTarget[..2] {
+        assert_eq!((target.SrcBlend, target.DestBlend, target.RenderTargetWriteMask), (KEPT.SrcBlend, KEPT.DestBlend, 15));
+        assert_eq!((target.SrcBlendAlpha, target.DestBlendAlpha, target.BlendEnable.0), (D3D12_BLEND_ZERO, D3D12_BLEND_ONE, 1));
+    }
+    assert_eq!((on.RenderTarget[2].BlendEnable.0, on.RenderTarget[2].RenderTargetWriteMask), (0, 0), "an integer target");
+    assert_eq!(on.RenderTarget[3].RenderTargetWriteMask, 0, "no target");
+    // One target of its own masked: it alone.
+    title.IndependentBlendEnable = true.into();
+    title.RenderTarget[0].RenderTargetWriteMask = 15;
+    title.RenderTarget[1].RenderTargetWriteMask = 0;
+    let on = host_blend_for(&title, &targets, true);
+    assert_eq!((on.RenderTarget[0].SrcBlend, on.RenderTarget[1].SrcBlend), (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ZERO));
+}
