@@ -4081,6 +4081,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            crate::refusal::no_device(&e);
             None
         }
     })
@@ -4285,11 +4286,7 @@ fn require_shader_caps(device: &ID3D12Device) {
                 "{}",
                 shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
             );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            crate::refusal::stop(&format!("it has no {}", shader_cap_names(missing_barycentrics, missing_mesh_shaders)));
         }
     }
 }
@@ -4500,18 +4497,10 @@ fn require_ray_queries(device: &ID3D12Device) {
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device below DXR tier 1.0");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            crate::refusal::stop("it has no DirectX ray tracing (DXR)");
         }
     }
 }
-
-/// The process' exit code for a GPU without ray tracing (not 3: that is
-/// `abort()`'s on Windows and under Wine).
-const EXIT_UNSUPPORTED_GPU: i32 = 78;
 
 #[cfg(test)]
 #[test]
