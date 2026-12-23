@@ -1202,6 +1202,33 @@ fn empty_clears() -> bool {
     })
 }
 
+/// Whether a mapping joins its view to its neighbours ([`map_joined`]):
+/// `LEONIDA_XMEM_JOIN_VIEWS`, read once; unset, only under Wine, which walks
+/// all of a process's views at every change of one. Windows finds a view in a
+/// tree, and a join costs it four calls in place of one or two: the neighbour
+/// taken away, placeholders split and joined, and one view mapped over both.
+/// And every page of the neighbour the title had touched (up to 4 MiB) is
+/// gone from its page tables, so the title's threads fault it in again, 4 KiB
+/// at a time.
+fn join_views() -> bool {
+    #[cfg(test)]
+    match tests::JOIN.load(Ordering::Relaxed) {
+        0 => {}
+        join => return join == 1,
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "LEONIDA_XMEM_JOIN_VIEWS";
+        let value = std::env::var_os(NAME).filter(|v| !v.to_string_lossy().trim().is_empty());
+        let on = match &value {
+            Some(value) => leonida_core::switch::value_on(NAME, Some(value)),
+            None => crate::host::function("ntdll.dll", "wine_get_version").is_some(),
+        };
+        tracing::info!(on, set = value.is_some(), "xmem: a mapping joins its view to its neighbours ({NAME})");
+        on
+    })
+}
+
 /// Whether no view of `views` meets the `n` pages at `base`. Views do not
 /// overlap, so only the last one that starts below the range's end can reach
 /// into it. `false` for any range or view that is not whole pages: those take
@@ -1270,8 +1297,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
+    let join = join_views();
     let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
+    let (from, to) = if pages.is_null() || !join { (from, to) } else { joins(&physical, from, to) };
     let _changing = leonida_gpu::title_memory_remapping(from, to - from);
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
@@ -1308,7 +1336,13 @@ pub extern "system" fn XMemMapPhysicalPages(
             leonida_gpu::title_memory_view_short(why, 1);
         }
         let first = Slice { section: section.clone(), index };
-        if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+        let (at, len) = (base + i * PAGE, run * PAGE);
+        let mapped = if join {
+            map_joined(&mut physical, at, len, first)
+        } else {
+            map(&mut physical, at, len, first, (at, at + len))
+        };
+        if !mapped {
             return std::ptr::null_mut();
         }
         i += run;
@@ -1511,7 +1545,7 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// ends at `base` shows the places just before `slice`'s in the same
 /// section, or the view that starts at the range's end those just after,
 /// that view is taken away and one view is mapped over both, up to
-/// [`VIEW_MOST`]. So the views follow the places whatever the order the
+/// [`VIEW_MOST`] (only with [`join_views`]). So the views follow the places whatever the order the
 /// title maps its pages in: its pool at start-up goes page by page, 47,380
 /// calls, and one view a page left as many views for the system to keep,
 /// which under Wine every later change of mapping walks (the server's list
@@ -2032,6 +2066,10 @@ pub(crate) fn release_module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// What a test asks of [`join_views`] in place of the environment: 0
+    /// nothing, 1 joined, 2 not. (What is shown is the same either way.)
+    pub(super) static JOIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
         committed_private(reservations).expect("a complete walk")
@@ -2385,6 +2423,8 @@ mod tests {
             (state >> 9) as usize % most
         };
         for round in 0..300 {
+            // (Views joined for a while, then not, over what the others left.)
+            JOIN.store(1 + (round / 40 % 2) as u8, Ordering::Relaxed);
             let first = next(N);
             let run = 1 + next(N - first);
             let from = next(2 * N - run);
@@ -2423,6 +2463,7 @@ mod tests {
                 }
             }
         }
+        JOIN.store(0, Ordering::Relaxed);
         assert_ne!(XMemMapPhysicalPages(at as *mut c_void, N, std::ptr::null()) as usize, 0);
         assert_eq!(XMemFreePhysicalPages(2 * N, pages.as_ptr()), 1);
         // SAFETY: the reservation made here, all placeholders again.
@@ -2473,6 +2514,78 @@ mod tests {
         XMemFreePhysicalPages(N, pages.as_ptr());
         // SAFETY: the reservation made here, all placeholders again.
         unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+    }
+
+    /// The title's pool mapped page after page, then runs of it exchanged:
+    /// what the calls cost, and what the title pays to touch its memory again
+    /// after them, with the views joined and not.
+    /// `cargo test --release -p leonida-hle --lib bench_views_joined -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench; run alone"]
+    fn bench_views_joined_and_not() {
+        use std::time::Instant;
+        const N: usize = 2048;
+        let mut pages = vec![0usize; 2 * N];
+        for half in pages.chunks_mut(N) {
+            let mut count = N;
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut count, half.as_mut_ptr()), 1);
+        }
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_NOACCESS) as usize;
+        // Every 4 KiB page of `n` pages from `first` on, as a thread that reads them all.
+        let touch = |first: usize, n: usize| {
+            for page in (at + first * PAGE..at + (first + n) * PAGE).step_by(4096) {
+                // SAFETY: committed pages of the test's own.
+                unsafe { (page as *mut u64).write_volatile((page as *const u64).read_volatile() + 1) };
+            }
+        };
+        for round in 0..3 {
+            for (what, join) in [("joined", 1), ("not joined", 2)] {
+                JOIN.store(join, Ordering::Relaxed);
+                let (mut calls, mut touched) = (0.0, 0.0);
+                for k in 0..N {
+                    let began = Instant::now();
+                    assert!(!XMemMapPhysicalPages((at + k * PAGE) as *mut c_void, 1, &pages[k]).is_null());
+                    calls += began.elapsed().as_nanos() as f64;
+                    touch(k, 1);
+                }
+                let began = Instant::now();
+                touch(0, N);
+                touched += began.elapsed().as_nanos() as f64;
+                println!(
+                    "{what}, round {round}: {N} pages mapped one by one, {:.1} us a call; all touched again, {:.1} us a page",
+                    calls / N as f64 / 1e3,
+                    touched / N as f64 / 1e3
+                );
+                // Runs of 4 pages cleared, then given other pages, in a pool in use.
+                let (mut calls, mut touched, mut n) = (0.0, 0.0, 0);
+                let mut other = N;
+                for k in 0..400 {
+                    let first = k * 613 % (N - 16);
+                    let run = (at + first * PAGE) as *mut c_void;
+                    let began = Instant::now();
+                    assert!(!XMemMapPhysicalPages(run, 4, std::ptr::null()).is_null());
+                    assert!(!XMemMapPhysicalPages(run, 4, &pages[other]).is_null());
+                    calls += began.elapsed().as_nanos() as f64;
+                    other = N + (other - N + 4) % (N - 4);
+                    // What lies around it, which nobody asked to change.
+                    let began = Instant::now();
+                    touch(first.saturating_sub(32), 32.min(first));
+                    touch(first + 4, 12);
+                    touched += began.elapsed().as_nanos() as f64;
+                    n += 1;
+                }
+                println!(
+                    "{what}, round {round}: 4 pages exchanged, {:.1} us the two calls; the memory around them touched, {:.1} us",
+                    calls / f64::from(n) / 1e3,
+                    touched / f64::from(n) / 1e3
+                );
+                assert!(!XMemMapPhysicalPages(at as *mut c_void, N, std::ptr::null()).is_null());
+            }
+        }
+        JOIN.store(0, Ordering::Relaxed);
+        XMemFreePhysicalPages(2 * N, pages.as_ptr());
+        // SAFETY: the reservation made here, all placeholders again.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
     }
 
     /// `XMemAllocDefault` blocks count while they live.
