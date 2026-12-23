@@ -59,7 +59,8 @@
 //! **No deadlock.** No lock is waited for with another held but this module's
 //! own, taken last but for the alias pool's: the gate is tried, not waited for,
 //! and every wait has an end ([`IDLE`]), after which the surfaces are made as
-//! they were before this.
+//! they were before this. The one wait with the alias pool's lock held is made
+//! ahead without it ([`past_waits`]), and looked at again there for [`SOON`].
 //!
 //! **If some stay in the PC's memory all the same** (the new size is larger, a
 //! streamed texture was quicker), making them again is the only cure, and the
@@ -415,7 +416,7 @@ fn enough(at: At, bytes: u64, slack: u64) -> bool {
 /// still to come. How many. No lock of the layer's is held.
 fn let_go() -> usize {
     let mut sent = crate::host::submissions().0;
-    idle(&mut sent, |_| {
+    idle(&mut sent, IDLE, |_| {
         let keys = crate::poolheap::views_now();
         let slots = if keys.is_empty() { 0 } else { crate::descriptor::unmake_reset_views(&keys) };
         slots as usize + crate::descriptor::stage::sweep_now()
@@ -478,6 +479,7 @@ pub(crate) fn before_new(pools: bool) {
             if !r.late {
                 make_room(r, if pools { At::Pool } else { At::Target });
             }
+            r.late = r.late || (pools && !past_waits());
         }
     }
 }
@@ -514,6 +516,9 @@ pub(crate) fn frame_begins() {
 
 /// The longest wait for the card to be idle, and for the memory to be free.
 const IDLE: Duration = Duration::from_millis(300);
+/// The same with the alias pool's lock held ([`past_heap`]), after the wait made
+/// without it ([`past_waits`]): long enough to see that the card is idle still.
+const SOON: Duration = Duration::from_millis(30);
 const FREED: Duration = Duration::from_millis(120);
 /// Memory beside the card that a heap of the pool may be part of.
 const PART: u64 = 32 << 20;
@@ -540,7 +545,7 @@ fn make_room(r: &mut Reset, at: At) {
         if g.texture_bytes > 0 && !enough(at, g.texture_bytes, SLACK.load(Relaxed)) {
             back(g);
         } else if g.texture_bytes > 0 {
-            match take_off(g, &mut r.sent) {
+            match take_off(g, &mut r.sent, IDLE) {
                 Ok(taken) => {
                     let when = match at {
                         At::Begin => "at its begin",
@@ -576,7 +581,7 @@ fn make_room(r: &mut Reset, at: At) {
                 }
             } else {
                 let when = if at == At::Begin { "at its begin" } else { "at the frame's begin, no layout having asked for it" };
-                match take_off(pool, &mut r.sent) {
+                match take_off(pool, &mut r.sent, IDLE) {
                     Ok(taken) => {
                         if at == At::Begin {
                             SLACK.store(taken.destroyed + taken.evicted, Relaxed);
@@ -638,8 +643,8 @@ const LATE: &str = "the card was not idle in time";
 /// shows is evicted where the card has no room for both sizes, and goes later. On
 /// a card of any size. `Err`: why not, and `g` again where the card was not idle.
 /// Takes no lock of the layer's that is held for long, and waits no longer than
-/// [`IDLE`] and [`FREED`].
-fn take_off(g: Gone, sent: &mut u64) -> Result<Taken, (Option<Gone>, String)> {
+/// `longest` ([`IDLE`]) and [`FREED`].
+fn take_off(g: Gone, sent: &mut u64, longest: Duration) -> Result<Taken, (Option<Gone>, String)> {
     let bytes = g.texture_bytes + g.heap_bytes;
     // (About as much as goes is still to be made, and what went at the begin.)
     let to_come = bytes + SLACK.load(Relaxed);
@@ -657,7 +662,7 @@ fn take_off(g: Gone, sent: &mut u64) -> Result<Taken, (Option<Gone>, String)> {
         freed: Duration::ZERO,
     };
     let mut waits = Some(g);
-    let done = idle(sent, |device| {
+    let done = idle(sent, longest, |device| {
         let (destroyed, held) = destroy(waits.take().unwrap_or_default());
         let of_held = held.iter().map(|h| h.1).sum::<u64>();
         taken.destroyed = destroyed;
@@ -761,6 +766,26 @@ fn serves(has: u64, needs: u64) -> bool {
     has >= needs && has - needs <= needs / 4
 }
 
+/// The next pool is about to be laid out: waits for the card for [`past_heap`],
+/// which is asked with the alias pool's lock held. A submission that had begun
+/// waited for that lock, and [`past_heap`] for that submission, until its time was
+/// up and the past heap was given up for a new one. No lock but the reset's own is
+/// held here. Nothing to do once the layout is made. `false`: the card was not idle
+/// in time.
+fn past_waits() -> bool {
+    let mut sent = {
+        let past = past();
+        if past.pool.heaps.is_empty() || (past.idle && crate::host::submissions().0 == past.sent) {
+            return true;
+        }
+        past.sent
+    };
+    let found = idle(&mut sent, IDLE, |_| ()).is_some();
+    let mut past = past();
+    (past.sent, past.idle) = (sent, found);
+    found
+}
+
 /// A past heap of the pool for one of the layout being made in a frame reset,
 /// which is to be as `desc` says: its memory is on the card and stays there,
 /// where what is made anew has to find room among what is on its way out.
@@ -790,7 +815,7 @@ pub(crate) fn past_heap(desc: &D3D12_HEAP_DESC) -> Option<ID3D12Heap> {
     if let Some(at) = found.filter(|_| past.takes()) {
         // (With the card idle, as for an eviction: nothing sent before reads it.)
         if !past.idle || crate::host::submissions().0 != past.sent {
-            past.idle = idle(&mut past.sent, |_| ()).is_some();
+            past.idle = idle(&mut past.sent, SOON, |_| ()).is_some();
         }
         if past.idle {
             let heap = past.pool.heaps.remove(at);
@@ -803,7 +828,7 @@ pub(crate) fn past_heap(desc: &D3D12_HEAP_DESC) -> Option<ID3D12Heap> {
     }
     let rest = std::mem::take(&mut past.pool);
     let began = Instant::now();
-    match take_off(rest, &mut past.sent) {
+    match take_off(rest, &mut past.sent, SOON) {
         Ok(taken) => past.steps.push(taken.step(began, "after that, before a new heap of the pool")),
         Err((_, why)) => past.steps.push(format!("the past pool NOT off the card: {why}")),
     }
@@ -834,19 +859,23 @@ fn pool_whatever() -> bool {
 /// title's submit thread out of lists of the frames before: nothing was sent
 /// since the last look, or for [`QUIET`]. (The title waits for both itself before
 /// it releases anything at a frame reset; this does not take its word for it.)
-/// `None`: not within [`IDLE`].
-fn idle<T>(sent: &mut u64, work: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> T) -> Option<T> {
+/// `None`: not within `longest`.
+fn idle<T>(
+    sent: &mut u64,
+    longest: Duration,
+    work: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12Device) -> T,
+) -> Option<T> {
     const QUIET: Duration = Duration::from_millis(20);
     let began = Instant::now();
     let mut work = Some(work);
-    while began.elapsed() < IDLE {
+    while began.elapsed() < longest {
         let now = crate::host::submissions().0;
         if now != *sent {
             *sent = now;
             std::thread::sleep(QUIET);
             continue;
         }
-        let left = IDLE.saturating_sub(began.elapsed());
+        let left = longest.saturating_sub(began.elapsed());
         match crate::host::sendprep::idle(left, now, |device| work.take().map(|work| work(device))) {
             Ok(done) => return done,
             Err(crate::host::sendprep::Busy::Late) => return None,
