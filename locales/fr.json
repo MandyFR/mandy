@@ -792,6 +792,8 @@
         "setting.depth_of_field.about": "Rend flou ce qui n’est pas au point, en visée et dans les cinématiques. Non : tout reste net.",
         "setting.heat_haze.label": "Air chaud qui ondule",
         "setting.heat_haze.about": "L’air qui ondule sous la chaleur, au loin et au-dessus d’un sol brûlant.",
+        "setting.full_reflections.label": "Reflets en plein détail",
+        "setting.full_reflections.about": "Des reflets plus fins sur l’eau, les vitres et le sol mouillé, quelle que soit la qualité. Coûte des images par seconde.",
         "setting.nvapi_cvv.about": "Laisse le processeur écrire directement dans la mémoire de la carte quand Windows ne le permet pas (RTX 20, ou Windows avant 24H2). Ne change rien ailleurs. Demande Resizable BAR.",
         "setting.nvapi_cvv.label": "Mémoire vidéo NVIDIA visible par le processeur",
         "setting.object_detail_distance.about": "Jusqu’où les objets gardent leurs détails.",

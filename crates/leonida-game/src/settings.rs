@@ -150,6 +150,9 @@ pub enum Target {
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
     /// 1 left out. Applied once, before the title runs.
     NoLetterbox,
+    /// The ray-traced reflections on the full grid at every quality level, as the title's Ultra has them
+    /// (`apps/leonida` `gi_levels.rs`): 0 the level's own, 1 the full grid. Applied once, before the title runs.
+    FullReflections,
     /// The title's depth of field (`leonida_shader::emit::postfx`): 0 left out, 1 kept. Applied once, before
     /// the first translation.
     DepthOfField,
@@ -226,6 +229,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::NoLetterbox => Some("off"),
+            Target::FullReflections => Some("off"),
             Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::PerfAlerts => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
@@ -264,6 +268,7 @@ impl Target {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::FullReflections
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -1179,6 +1184,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_LETTERBOX"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Reflections in full detail",
+        about: "Ray-traced reflections on water, glass, wet ground and paint are traced on the full grid at every quality level of the global illumination, as the game does at Ultra alone. Costs frames a second. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::FullReflections,
+        choices: SWITCH,
+        when: When::Start("the game's table of quality levels is changed once, before it runs"),
+        env: Some("LEONIDA_FULL_REFLECTIONS"),
     },
     Setting {
         key: "depth_of_field",

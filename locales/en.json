@@ -789,6 +789,8 @@
         "setting.depth_of_field.about": "Blurs what is out of focus, when you aim and in cutscenes. Off: everything stays sharp.",
         "setting.heat_haze.label": "Heat haze",
         "setting.heat_haze.about": "The air that shimmers in the heat, far away and above hot ground.",
+        "setting.full_reflections.label": "Reflections in full detail",
+        "setting.full_reflections.about": "Finer reflections on water, glass and wet ground, whatever the quality. Costs frames a second.",
         "setting.nvapi_cvv.about": "Lets the processor write straight into the card’s memory where Windows does not offer it (RTX 20, or Windows before 24H2). Changes nothing elsewhere. Needs Resizable BAR.",
         "setting.nvapi_cvv.label": "NVIDIA CPU-visible video memory",
         "setting.object_detail_distance.about": "How far away objects keep their detail.",

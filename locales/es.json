@@ -790,6 +790,8 @@
         "setting.depth_of_field.about": "Desenfoca lo que no está enfocado, al apuntar y en las cinemáticas. Desactivado: todo queda nítido.",
         "setting.heat_haze.label": "Aire que ondula por el calor",
         "setting.heat_haze.about": "El aire que tiembla con el calor, a lo lejos y sobre el suelo caliente.",
+        "setting.full_reflections.label": "Reflejos con todo el detalle",
+        "setting.full_reflections.about": "Reflejos más finos en el agua, los cristales y el suelo mojado, con cualquier calidad. Cuesta fotogramas.",
         "setting.nvapi_cvv.about": "Permite al procesador escribir directamente en la memoria de la tarjeta donde Windows no lo ofrece (RTX 20 o Windows anterior a 24H2). En el resto no cambia nada. Necesita Resizable BAR.",
         "setting.nvapi_cvv.label": "Memoria de vídeo NVIDIA visible para la CPU",
         "setting.object_detail_distance.about": "Hasta qué distancia los objetos conservan su detalle.",

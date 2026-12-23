@@ -498,6 +498,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::Trainer
         | Target::NoVignette
         | Target::NoLetterbox
+        | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
         | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
@@ -617,8 +618,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`effects_kept`]).
-        Target::NoVignette | Target::NoLetterbox | Target::DepthOfField | Target::HeatHaze => {}
+        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`full_reflections`], [`effects_kept`]).
+        Target::NoVignette | Target::NoLetterbox | Target::FullReflections | Target::DepthOfField | Target::HeatHaze => {}
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PerfAlerts => {
@@ -723,6 +724,7 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPersonFov
         | Target::NoVignette
         | Target::NoLetterbox
+        | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
         | Target::TextureSharpness
@@ -883,6 +885,13 @@ pub fn no_vignette() -> bool {
 pub fn no_letterbox() -> bool {
     let guard = state();
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoLetterbox))
+}
+
+/// Whether this run traces the reflections on the full grid at every level (the `full_reflections` option,
+/// `LEONIDA_FULL_REFLECTIONS`), as [`no_vignette`].
+pub fn full_reflections() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::FullReflections))
 }
 
 /// Whether this run keeps the title's depth of field and its heat haze (the `depth_of_field` and
@@ -1501,6 +1510,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::FullReflections
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -1567,6 +1577,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::FullReflections
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -2142,12 +2153,13 @@ mod tests {
     }
 
     /// What the title draws around its picture (its dark edges, the bars of its
-    /// cutscenes) is kept unless the file or the variable has it left out.
+    /// cutscenes) is kept unless the file or the variable has it left out, and its reflections are its levels' own.
     #[test]
     fn the_picture_s_edges_are_kept_unless_asked() {
         let switches = [
             ("no_vignette", Target::NoVignette, "LEONIDA_NO_VIGNETTE"),
             ("no_letterbox", Target::NoLetterbox, "LEONIDA_NO_LETTERBOX"),
+            ("full_reflections", Target::FullReflections, "LEONIDA_FULL_REFLECTIONS"),
         ];
         for (key, target, variable) in switches {
             assert!(!on_in(&options(), target));
