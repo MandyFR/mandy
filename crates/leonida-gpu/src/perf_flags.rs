@@ -891,6 +891,14 @@ pub(crate) fn card_heap_kinds() -> bool {
     env_default_on(&ON, "LEONIDA_CARD_HEAP_KINDS", "the card's heaps of placed buffers by use")
 }
 
+/// Whether the chunks of streamed geometry and of ray tracing have heaps nearer their
+/// size, so that less of them stands empty (`LEONIDA_CARD_HEAPS_SNUG`, `crate::heaps`; off
+/// by default). Only with [`card_heap_kinds`].
+pub(crate) fn card_heaps_snug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_CARD_HEAPS_SNUG", "heaps nearer the size of geometry's and ray tracing's chunks")
+}
+
 /// Whether the small host copies in the card's memory go to heaps of 4 MiB
 /// (8 on a large card) whose freed ranges are cleared by the card and placed
 /// again (`LEONIDA_COPY_SLAB_REUSE`, `crate::copyslab`; off by default).

@@ -58,6 +58,28 @@
 //! - everything else keeps [`Kind::Card`], in heaps of [`SMALL_HEAP`] on a
 //!   small card (the least that still holds [`MOST`]).
 //!
+//! **Heaps nearer a piece's size** (`LEONIDA_CARD_HEAPS_SNUG`, off until it is
+//! measured in the game). A heap goes back once all of it is free, and geometry's
+//! hold four chunks: after a dense place, some of the four stand on in most. On an 8 GB
+//! card at 1440p, geometry gone from some 900 MB to 670, 134 MB of its heaps stood empty,
+//! and 10 to 75 of ray tracing's. A chunk cannot be moved for nothing (geometry's is a
+//! copy on the card and a mapping; a structure is named by its address, and must be
+//! copied and every top level that names it built again), so nothing is moved: with the
+//! switch
+//! - geometry's chunks take the heaps of [`FIXED_HEAP`] that ray tracing's buffers of
+//!   prebuilt structures have, two to a heap on a small card, so that one's empty heap
+//!   serves the other;
+//! - ray tracing's chunks of [`SNUG_HEAP`] and less, the positions' and the title's
+//!   structure memory, take heaps of that size ([`Kind::CardSmall`]): one of the
+//!   positions' fills one.
+//!
+//! [`SNUG_SPARES`] empty heaps of each, 32 MB and 8, are kept for the next chunks while
+//! the card has room, and go back past its target (`LEONIDA_HEAP_SPARE_TRIM`): chunks
+//! come and go without a heap made each time. One is made under the locks its taker
+//! holds. On an RTX 4070 Laptop the driver takes 1.2 ms for 16 MB (1.6 at the most of 24),
+//! 0.5 for 4 MB (0.6) and 0.4 for 1 MB (0.6): a chunk waits less for its own, but the
+//! same bytes take more heaps, and more time in all.
+//!
 //! What makes a piece safe to take again does not change: the same two ends
 //! give it back (the host's destruction of its buffer, the drop of a
 //! [`Tiles`]), each behind the fence of the submissions that used it, and a
@@ -82,6 +104,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::cardmem::SpareTrim;
 
+#[cfg(test)]
+mod snug;
+
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
@@ -91,6 +116,11 @@ const MOST: u64 = 32 << 20;
 /// of [`Kind::Card`] on a small card (`crate::cardmem::small_host_card`).
 pub(crate) const FIXED_HEAP: u64 = 4 << 20;
 const SMALL_HEAP: u64 = 32 << 20;
+
+/// With `LEONIDA_CARD_HEAPS_SNUG`: a heap of [`Kind::CardSmall`], and how many empty ones
+/// of it and of [`Kind::CardFixed`] are kept.
+const SNUG_HEAP: u64 = 1 << 20;
+const SNUG_SPARES: usize = 8;
 
 /// Whether streamed geometry's memory comes in small chunks and heaps: a
 /// budget under 10 GB, or a small card where the system reports no figures.
@@ -120,6 +150,7 @@ fn heap_size_for(
             let (chunk, tight) = geometry();
             chunk * if tight { 4 } else { 8 }
         }
+        Kind::CardSmall => SNUG_HEAP,
         Kind::Card if small() => SMALL_HEAP,
         Kind::Card | Kind::Upload | Kind::ReadBack | Kind::Shared => HEAP,
     }
@@ -165,13 +196,17 @@ impl Spares {
         Spares { card: card.unwrap_or(own.card), upload: upload.unwrap_or(own.upload) }
     }
 
-    /// How many empty heaps of `kind` stay beside each other.
-    fn kept(self, kind: usize) -> usize {
-        match kind {
-            kind if on_card(kind) => self.card,
-            kind if kind == Kind::Upload as usize => self.upload,
-            _ => 1,
+    /// How many empty heaps of `kind` stay beside each other; with `snug`, [`SNUG_SPARES`] at
+    /// the least of the two kinds that hold a piece or two.
+    fn kept(self, kind: usize, snug: impl FnOnce() -> bool) -> usize {
+        if kind == Kind::Upload as usize {
+            return self.upload;
         }
+        if !on_card(kind) {
+            return 1;
+        }
+        let of_one_piece = kind == Kind::CardFixed as usize || kind == Kind::CardSmall as usize;
+        if of_one_piece && snug() { SNUG_SPARES.max(self.card) } else { self.card }
     }
 }
 
@@ -227,18 +262,23 @@ fn heap_size(kind: Kind) -> u64 {
 
 /// The kind a piece of `len` bytes asked of `kind` for `pool` with no buffer
 /// in it comes from (`by_use`: `LEONIDA_CARD_HEAP_KINDS`; `chunk`: streamed
-/// geometry's, `crate::pieces::chunk_size`).
+/// geometry's, `crate::pieces::chunk_size`; `snug`: `LEONIDA_CARD_HEAPS_SNUG`,
+/// only with the first).
 fn route(
     kind: Kind,
     pool: crate::hostmem::Pool,
     len: u64,
     by_use: bool,
     chunk: impl FnOnce() -> u64,
+    snug: impl Fn() -> bool,
 ) -> Kind {
     use crate::hostmem::Pool;
     match (kind, pool) {
+        (Kind::Card, Pool::RayTracing) if by_use && len <= SNUG_HEAP && snug() => Kind::CardSmall,
         (Kind::Card, Pool::RayTracing) if by_use && len <= FIXED_HEAP => Kind::CardFixed,
-        (Kind::Card, Pool::Geometry) if by_use && len == chunk() => Kind::CardGeometry,
+        (Kind::Card, Pool::Geometry) if by_use && len == chunk() => {
+            if len <= FIXED_HEAP && snug() { Kind::CardFixed } else { Kind::CardGeometry }
+        }
         (kind, _) => kind,
     }
 }
@@ -293,14 +333,16 @@ pub(crate) enum Kind {
     CardFixed = 4,
     /// The card's memory, for streamed geometry's chunks (the same).
     CardGeometry = 5,
+    /// The card's memory, for ray tracing's small chunks (`LEONIDA_CARD_HEAPS_SNUG`).
+    CardSmall = 6,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 /// Whether the kind of this number lies in the card's memory.
 fn on_card(kind: usize) -> bool {
-    kind == Kind::Card as usize || kind == Kind::CardFixed as usize || kind == Kind::CardGeometry as usize
+    [Kind::Card, Kind::CardFixed, Kind::CardGeometry, Kind::CardSmall].iter().any(|&k| k as usize == kind)
 }
 
 impl Kind {
@@ -531,7 +573,8 @@ pub(crate) fn churn_line() {
 
 /// [`churn_line`]'s text; none for a minute that made and let go nothing.
 fn churn_text(did: &[[u64; 5]; KINDS], there: &[[usize; 2]; KINDS]) -> Option<String> {
-    const NAMES: [&str; KINDS] = ["the card's", "upload", "read-back", "shared", "ray tracing's 4 MB", "geometry's"];
+    const NAMES: [&str; KINDS] =
+        ["the card's", "upload", "read-back", "shared", "ray tracing's 4 MB", "geometry's", "ray tracing's 1 MB"];
     let ms = |us: u64| us as f64 / 1e3;
     let kinds: Vec<String> = (0..KINDS)
         .filter(|&k| did[k][0] + did[k][3] != 0)
@@ -548,6 +591,15 @@ fn churn_text(did: &[[u64; 5]; KINDS], there: &[[usize; 2]; KINDS]) -> Option<St
         })
         .collect();
     (!kinds.is_empty()).then(|| format!("placed buffers' heaps in the last minute (LEONIDA_HEAP_SPARES): {}", kinds.join("; ")))
+}
+
+/// Of the card's heaps, those made since [`made_lately`] was last asked, the microseconds
+/// that took, and the longest.
+static LATELY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the line of the card's memory (`crate::cardsave::account`): [`LATELY`], begun again.
+pub(crate) fn made_lately() -> [u64; 3] {
+    LATELY.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
 }
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -652,7 +704,7 @@ fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardFixed | Kind::CardGeometry => {
+            Kind::Card | Kind::CardFixed | Kind::CardGeometry | Kind::CardSmall => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -676,6 +728,11 @@ fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
     CHURN[kind as usize].made(us);
     if us >= LONG_US {
         long_made(kind, size, us);
+    }
+    if on_card(kind as usize) {
+        LATELY[0].fetch_add(1, Ordering::Relaxed);
+        LATELY[1].fetch_add(us, Ordering::Relaxed);
+        LATELY[2].fetch_max(us, Ordering::Relaxed);
     }
     let error = made.as_ref().err().map(windows::core::Error::code);
     let Some(heap) = made.ok().and(heap) else {
@@ -878,7 +935,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         }
         let others_empty = || pool.heaps.iter().enumerate().filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)).count();
         // (An upload heap past the first is not kept while the PC is short of memory.)
-        let kept = if later { 1 } else { spares().kept(kind) };
+        let kept = if later { 1 } else { spares().kept(kind, crate::perf_flags::card_heaps_snug) };
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && goes_beside(others_empty(), kept) {
             left = later;
             if later { None } else { pool.heaps[heap].take() }
@@ -1396,18 +1453,25 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let kind = route(kind, pool, len, crate::perf_flags::card_heap_kinds(), crate::pieces::chunk_size);
+    let kind = route(
+        kind,
+        pool,
+        len,
+        crate::perf_flags::card_heap_kinds(),
+        crate::pieces::chunk_size,
+        crate::perf_flags::card_heaps_snug,
+    );
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
 /// The heaps of the card's memory now, for `crate::cardsave`'s line: for
-/// [`Kind::Card`], [`Kind::CardFixed`] and [`Kind::CardGeometry`], their
-/// number, their bytes and the bytes of their pieces taken.
-pub(crate) fn card_heaps() -> [[u64; 3]; 3] {
+/// [`Kind::Card`], [`Kind::CardFixed`], [`Kind::CardGeometry`] and
+/// [`Kind::CardSmall`], their number, their bytes and the bytes of their pieces taken.
+pub(crate) fn card_heaps() -> [[u64; 3]; 4] {
     let pools = pools();
-    [Kind::Card, Kind::CardFixed, Kind::CardGeometry].map(|kind| {
+    [Kind::Card, Kind::CardFixed, Kind::CardGeometry, Kind::CardSmall].map(|kind| {
         pools[kind as usize].heaps.iter().flatten().fold([0; 3], |[n, bytes, taken], h| {
             [n + 1, bytes + h.size, taken + (h.size - h.free.bytes)]
         })
@@ -1508,8 +1572,15 @@ mod tests {
         }
     }
 
-    const ALL: [Kind; KINDS] =
-        [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardFixed, Kind::CardGeometry];
+    const ALL: [Kind; KINDS] = [
+        Kind::Card,
+        Kind::Upload,
+        Kind::ReadBack,
+        Kind::Shared,
+        Kind::CardFixed,
+        Kind::CardGeometry,
+        Kind::CardSmall,
+    ];
 
     #[test]
     fn the_cards_heaps_are_sized_by_their_use_only_with_the_switch() {
@@ -1524,6 +1595,7 @@ mod tests {
                     let largest = match kind {
                         Kind::CardFixed => FIXED_HEAP,
                         Kind::CardGeometry => chunk,
+                        Kind::CardSmall => SNUG_HEAP,
                         _ => MOST,
                     };
                     assert!(size >= largest, "{kind:?} holds the largest piece asked of it");
@@ -1574,9 +1646,6 @@ mod tests {
         ] {
             assert_eq!(of(Some(asked), 16_303, 32_585), kept, "{asked:?}");
         }
-        // The read-back and the shared heaps keep one.
-        let kept = ALL.map(|kind| Spares { card: 6, upload: 3 }.kept(kind as usize));
-        assert_eq!(kept, [6, 3, 1, 1, 6, 6]);
         assert_eq!([(0, 1), (1, 1), (3, 4), (4, 4)].map(|(others, kept)| goes_beside(others, kept)), [false, true, false, true]);
     }
 
@@ -1609,21 +1678,37 @@ mod tests {
     fn chunks_go_to_the_heaps_of_their_use_and_other_pieces_stay() {
         use crate::hostmem::Pool;
         let not_asked = || -> u64 { panic!("the geometry's chunk was asked of") };
-        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, false, not_asked), Kind::Card);
-        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, true, not_asked), Kind::CardFixed);
-        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP, true, not_asked), Kind::CardFixed);
-        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP + STEP, true, not_asked), Kind::Card);
+        let snug = |on: bool| move || on;
+        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, false, not_asked, snug(false)), Kind::Card);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, true, not_asked, snug(false)), Kind::CardFixed);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP, true, not_asked, snug(false)), Kind::CardFixed);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP + STEP, true, not_asked, snug(false)), Kind::Card);
         for chunk in [1 << 20, crate::pieces::CHUNK_TIGHT, crate::pieces::CHUNK] {
             for kind in [Kind::Card, Kind::Upload] {
-                assert_eq!(route(kind, Pool::Geometry, chunk, false, not_asked), kind);
+                assert_eq!(route(kind, Pool::Geometry, chunk, false, not_asked, snug(false)), kind);
             }
-            assert_eq!(route(Kind::Card, Pool::Geometry, chunk, true, || chunk), Kind::CardGeometry);
+            assert_eq!(route(Kind::Card, Pool::Geometry, chunk, true, || chunk, snug(false)), Kind::CardGeometry);
             for len in [chunk - STEP, chunk + STEP] {
-                assert_eq!(route(Kind::Card, Pool::Geometry, len, true, || chunk), Kind::Card);
+                assert_eq!(route(Kind::Card, Pool::Geometry, len, true, || chunk, snug(false)), Kind::Card);
             }
-            assert_eq!(route(Kind::Card, Pool::Copies, chunk, true, not_asked), Kind::Card);
-            assert_eq!(route(Kind::Upload, Pool::Geometry, chunk, true, not_asked), Kind::Upload);
+            assert_eq!(route(Kind::Card, Pool::Copies, chunk, true, not_asked, snug(false)), Kind::Card);
+            assert_eq!(route(Kind::Upload, Pool::Geometry, chunk, true, not_asked, snug(false)), Kind::Upload);
         }
+        // Heaps no larger than a piece (LEONIDA_CARD_HEAPS_SNUG): a chunk of geometry shares those of
+        // ray tracing's buffers; the positions' have small ones.
+        for chunk in [1 << 20, crate::pieces::CHUNK_TIGHT, crate::pieces::CHUNK] {
+            assert_eq!(route(Kind::Card, Pool::Geometry, chunk, true, || chunk, snug(true)), Kind::CardFixed);
+            assert_eq!(route(Kind::Card, Pool::Geometry, chunk - STEP, true, || chunk, snug(true)), Kind::Card);
+            assert_eq!(route(Kind::Upload, Pool::Geometry, chunk, true, not_asked, snug(true)), Kind::Upload);
+            assert_eq!(route(Kind::Card, Pool::Geometry, chunk, false, not_asked, snug(true)), Kind::Card);
+        }
+        assert_eq!(route(Kind::Card, Pool::Geometry, 2 * FIXED_HEAP, true, || 2 * FIXED_HEAP, snug(true)), Kind::CardGeometry, "one larger than such a heap");
+        assert_eq!([STEP, SNUG_HEAP].map(|len| route(Kind::Card, Pool::RayTracing, len, true, not_asked, snug(true))), [Kind::CardSmall; 2]);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, SNUG_HEAP + STEP, true, not_asked, snug(true)), Kind::CardFixed);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, false, not_asked, snug(true)), Kind::Card);
+        let kept = |on, card, upload| ALL.map(|kind| Spares { card, upload }.kept(kind as usize, snug(on)));
+        assert_eq!((kept(false, 1, 1), kept(true, 1, 1)), ([1; KINDS], [1, 1, 1, 1, SNUG_SPARES, 1, SNUG_SPARES]));
+        assert_eq!((kept(false, 6, 3), kept(true, 16, 1)), ([6, 3, 1, 1, 6, 6, 6], [16, 1, 1, 1, 16, 16, 16]));
         for shared in [false, true] {
             assert_eq!(structures_kind_for(FIXED_HEAP, shared, true), Some(Kind::CardFixed));
             assert_eq!(structures_kind_for(3 << 20, shared, false), Some(Kind::Card));
@@ -1643,7 +1728,7 @@ mod tests {
     fn every_kind_of_the_cards_memory_is_counted_and_trimmed_as_the_cards() {
         for (i, kind) in ALL.into_iter().enumerate() {
             assert_eq!(kind as usize, i);
-            let card = matches!(kind, Kind::Card | Kind::CardFixed | Kind::CardGeometry);
+            let card = matches!(kind, Kind::Card | Kind::CardFixed | Kind::CardGeometry | Kind::CardSmall);
             assert_eq!(on_card(i), card);
             assert_eq!(matches!(kind.place(), crate::hostmem::Place::Card), card);
             assert_eq!(spare_idle_ms(i, Some(7), false, Relief::None), card.then_some(7));
