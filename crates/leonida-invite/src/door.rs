@@ -53,6 +53,8 @@ pub enum Why {
     Over,
     /// The game there has another version, and says other things in a session.
     Version,
+    /// Nobody answers there. The guest's own finding: no host says it.
+    Silent,
 }
 
 impl Why {
@@ -63,6 +65,7 @@ impl Why {
             Why::Full => 3,
             Why::Over => 4,
             Why::Version => 5,
+            Why::Silent => 6,
         }
     }
 

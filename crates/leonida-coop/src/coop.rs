@@ -1891,7 +1891,8 @@ struct CoopRuntime {
     pending_damage_hits: Vec<PendingDamageHit>,
     recent_rx_damage_hits: Vec<RecentDamageHit>,
     // Relay error throttle & NAT-rebind auto-rejoin state
-    last_relay_err_code: Option<RoomErrorCode>,
+    /// Leonida: who the relay introduced in the last second (`leonida_rx.rs`).
+    introduced: std::cell::RefCell<Vec<(u32, u64)>>,
     last_relay_err_ms: u64,
     last_relay_rejoin_ms: u64,
     relay_rejoin_attempts: u8,
@@ -2122,7 +2123,7 @@ impl CoopRuntime {
             damage_hit_seq: 0,
             pending_damage_hits: Vec::new(),
             recent_rx_damage_hits: Vec::new(),
-            last_relay_err_code: None,
+            introduced: std::cell::RefCell::new(Vec::new()),
             last_relay_err_ms: 0,
             last_relay_rejoin_ms: 0,
             relay_rejoin_attempts: 0,
@@ -12726,7 +12727,7 @@ fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.damage_hit_seq = 0;
     rt.pending_damage_hits.clear();
     rt.recent_rx_damage_hits.clear();
-    rt.last_relay_err_code = None;
+    rt.introduced.get_mut().clear();
     rt.last_relay_err_ms = 0;
     rt.last_relay_rejoin_ms = 0;
     rt.relay_rejoin_attempts = 0;
@@ -17439,6 +17440,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 } if from_expected_ctrl => {
                                     rejoined_room = Some(host_peer_id);
                                     observed_public_update = Some(public_addr);
+                                    // Leonida: who is named the host counts each time, the rest once a second.
+                                    if !introduces(&rt, 0, now_ms) {
+                                        continue;
+                                    }
                                     need_punch_sync_broadcast = true;
                                     need_late_join_bag_push = true;
                                     need_immediate_state_tx = true;
@@ -17455,7 +17460,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                         }
                                     }
                                 }
-                                RelayMessage::PeerIntro { peer, .. } if from_expected_ctrl => {
+                                RelayMessage::PeerIntro { peer, .. }
+                                    if from_expected_ctrl && introduces(&rt, peer.peer_id, now_ms) =>
+                                {
                                     tracing::debug!(
                                         "[COOP] PeerIntro {} {} (id={:#x})",
                                         peer.platform.badge(),
@@ -17615,7 +17622,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let mut named = NamedHost { moved: host_migrated, rejoined: rejoined_room };
     let door = door_step(&mut rt, at_door, &mut named, now_ms);
     let NamedHost { moved: host_migrated, rejoined: rejoined_room } = named;
-    if let Some(why) = door.refused {
+    if let Some(why) = door.refused.or_else(|| host_never_came(&mut rt, now_ms)) {
         let embedded =
             teardown_runtime_for_disconnect_locked(&mut rt, &mut actions, turned_away(why));
         drop(rt);
@@ -17888,11 +17895,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 }
             }
             other_code => {
-                let suppressed = rt.last_relay_err_code == Some(other_code)
-                    && now_ms.saturating_sub(rt.last_relay_err_ms) < 5_000;
-                if !suppressed {
-                    rt.last_relay_err_code = Some(other_code);
-                    rt.last_relay_err_ms = now_ms;
+                // Leonida: whatever the error is: two in turn were each told every time.
+                if relay_error_is_told(&mut rt, now_ms) {
                     tracing::warn!("[COOP] Relay error ({other_code:?}): {msg}");
                     engine_says_locked(&mut rt, "Relay".to_owned(), msg);
                 }

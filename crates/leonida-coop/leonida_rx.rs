@@ -381,6 +381,27 @@ fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, now_ms: u6
     true
 }
 
+/// A word of the relay about a player or, for 0, about the whole room has all of the session said to them again and their
+/// addresses tried: once a second for each at the most.
+fn introduces(rt: &CoopRuntime, peer_id: u32, now_ms: u64) -> bool {
+    let mut lately = rt.introduced.borrow_mut();
+    lately.retain(|(_, at)| now_ms.saturating_sub(*at) < 1_000);
+    let is = lately.len() <= usize::from(MAX_LOBBY_PLAYERS) && lately.iter().all(|(id, _)| *id != peer_id);
+    if is {
+        lately.push((peer_id, now_ms));
+    }
+    is
+}
+
+/// An error of the relay is told, in the log and on the screen, once in five seconds.
+fn relay_error_is_told(rt: &mut CoopRuntime, now_ms: u64) -> bool {
+    let is = rt.last_relay_err_ms == 0 || now_ms.saturating_sub(rt.last_relay_err_ms) >= 5_000;
+    if is {
+        rt.last_relay_err_ms = now_ms.max(1);
+    }
+    is
+}
+
 /// How far a player of a race is. Only of those who are in the session: a host could name new ones for ever.
 fn note_race_progress(rt: &mut CoopRuntime, is: RacePeerProgress, now_ms: u64) {
     let Some(name) = rt.peers.iter().find(|p| p.peer_id == is.peer_id).map(|p| p.name.clone()) else {
@@ -395,6 +416,7 @@ fn note_race_progress(rt: &mut CoopRuntime, is: RacePeerProgress, now_ms: u64) {
         None => rt.race.peer_progress.push(is),
     }
 }
+
 /// The most a vehicle's claim number may jump by: it grows by one a claim, and one near the top
 /// of its range would keep everybody else from ever claiming the vehicle.
 const MAX_CLAIM_JUMP: u32 = 4096;
@@ -906,6 +928,20 @@ mod leonida_rx_tests {
     }
 
     #[test]
+    fn a_relay_that_repeats_itself_is_heard_once() {
+        let mut rt = session(COOP_MODE_HOST);
+        let told = (0..60_000u64).step_by(30).filter(|ms| relay_error_is_told(&mut rt, 1 + ms)).count();
+        assert_eq!(told, 12, "a minute of errors");
+        // The same player over and over, and as many others as there are numbers.
+        let same = (0..10_000u64).step_by(30).filter(|ms| introduces(&rt, GUEST, 100_000 + ms)).count();
+        assert_eq!(same, 10);
+        assert!(introduces(&rt, 0, 200_000) && introduces(&rt, HOST, 200_010) && !introduces(&rt, HOST, 200_020));
+        let new = (1..5_000).filter(|id| introduces(&rt, 0x5000_0000 + id, 300_000)).count();
+        assert!(new <= usize::from(MAX_LOBBY_PLAYERS) + 1, "{new}");
+        assert!(introduces(&rt, GUEST, 301_000));
+    }
+
+    #[test]
     fn a_death_is_told_by_who_died() {
         let died = |victim: u32| {
             MycpPacket::KillNotice(KillNoticePacket {
@@ -926,6 +962,7 @@ mod leonida_rx_tests {
         assert!(direct_sender_ok(&rt, addr("203.0.113.5:7788"), &died(GUEST)));
         assert!(!direct_sender_ok(&rt, addr("198.51.100.9:7788"), &died(GUEST)));
     }
+
     #[test]
     fn in_a_room_a_direct_packet_needs_the_address_the_relay_named() {
         let mut rt = session(COOP_MODE_CLIENT);

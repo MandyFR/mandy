@@ -135,6 +135,10 @@ pub fn step() {
         tell(why);
     }
     look_at_the_relay();
+    if coop::leonida_host_is_slow() {
+        crate::online_hud::tell(t("online.hud.host_slow").to_owned());
+        tell(t("online.hud.host_slow").to_owned());
+    }
     if hook::leonida_world_went_on() {
         crate::online_hud::tell(t("online.hud.goes_on").to_owned());
     }
@@ -446,6 +450,7 @@ fn turned_away() -> Option<String> {
         Why::Full => "online.err.full",
         Why::Over => "online.done.ended",
         Why::Version => "online.err.version",
+        Why::Silent => "online.err.host_silent",
     };
     Some(t(key).to_owned())
 }

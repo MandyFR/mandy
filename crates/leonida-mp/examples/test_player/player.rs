@@ -340,6 +340,7 @@ impl Player {
                     Why::Full => "refusé : la partie est complète",
                     Why::Over => "la partie de cette invitation est finie",
                     Why::Version => "refusé : l'hôte a une autre version du jeu en ligne",
+                    Why::Silent => "l'hôte ne répond pas",
                 });
             }
         }
