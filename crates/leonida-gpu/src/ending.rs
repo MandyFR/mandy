@@ -95,6 +95,25 @@ pub(crate) fn report(what: &str) {
     }
 }
 
+/// The work of a thread of ours that others wait for with no limit: its panic ends the run, by the one report. Nobody
+/// takes such a thread's place, and the picture stood with nothing said.
+pub(crate) fn waited_for(work: impl FnOnce() + Send) -> impl FnOnce() + Send {
+    struct Lost;
+    impl Drop for Lost {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("?");
+                crate::host::fail(format_args!("the thread {name}, which others wait for, has panicked (see the crash log)"));
+            }
+        }
+    }
+    move || {
+        let _lost = Lost;
+        work()
+    }
+}
+
 fn this_thread() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
@@ -157,7 +176,7 @@ fn terminate() -> ! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
 
@@ -242,6 +261,70 @@ mod tests {
         // (Its report stands: here.)
         others.into_iter().for_each(|t| t.join().unwrap());
         unreachable!("another thread came back");
+    }
+
+    /// The test at `path` again in a process of its own with `which`, one of whose threads panics there: the run ends
+    /// with one report, that thread's.
+    pub(crate) fn ends_with_the_report(path: &str, which: &str) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", path, "--nocapture"])
+            .env(CHILD, which)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(41), "{which}: {said}");
+        assert_eq!(said.matches("reported: the thread leonida-").count(), 1, "{which}: {said}");
+    }
+
+    /// In that process: `run` with its `which`, on a thread of its own, which may stand; none in the test's own.
+    pub(crate) fn in_child(run: fn(&str)) -> bool {
+        let Ok(which) = std::env::var(CHILD) else { return false };
+        crate::host::on_failure(|what| {
+            eprintln!("reported: {what}");
+            std::process::exit(41)
+        });
+        prepare(|_| {});
+        std::thread::spawn(move || run(&which));
+        std::thread::sleep(Duration::from_secs(5));
+        eprintln!("the run goes on without it");
+        std::process::exit(0)
+    }
+
+    /// Each thread that others wait for with no limit panics in its turn: the run ended without a word, or stood for
+    /// good with its picture.
+    #[test]
+    fn a_thread_that_others_wait_for_ends_the_run_when_it_panics() {
+        in_child(|which| {
+            crate::host::on_frame_thread(|| {
+                let which = std::env::var(CHILD).unwrap();
+                assert!(!std::thread::current().name().is_some_and(|name| name.starts_with(&which)), "a fault of ours");
+            });
+            match which {
+                "leonida-wide" => {
+                    crate::shadow::wide_run((0..64).map(|_| Box::new(|| {}) as Box<dyn FnOnce() + Send>).collect());
+                }
+                "leonida-value-wait" => crate::queue::stands_at_value(true),
+                "leonida-frame-pacer" => crate::dlssfg::start_pacer(),
+                _ => unreachable!("{which}"),
+            }
+        });
+        for thread in ["leonida-wide", "leonida-value-wait", "leonida-frame-pacer"] {
+            ends_with_the_report("ending::tests::a_thread_that_others_wait_for_ends_the_run_when_it_panics", thread);
+        }
+    }
+
+    /// A job shared out panics on a kept thread: its count was never taken down, and who shared it out waited for good.
+    #[test]
+    fn a_shared_job_that_panics_ends_the_run() {
+        in_child(|_| {
+            let caller = std::thread::current().id();
+            let job = move || {
+                assert_eq!(std::thread::current().id(), caller, "a fault of ours");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            crate::shadow::wide_run((0..64).map(|_| Box::new(job) as Box<dyn FnOnce() + Send>).collect());
+        });
+        ends_with_the_report("ending::tests::a_shared_job_that_panics_ends_the_run", "1");
     }
 
     #[test]

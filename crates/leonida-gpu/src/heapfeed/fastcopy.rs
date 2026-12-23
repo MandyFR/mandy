@@ -176,7 +176,7 @@ impl Pool {
                 .filter_map(|i| {
                     std::thread::Builder::new()
                         .name(format!("leonida-heapfeed-copy-{i}"))
-                        .spawn(move || self.serve(seen))
+                        .spawn(crate::ending::waited_for(move || self.serve(seen)))
                         .ok()
                         .map(|h| h.thread().clone())
                 })
@@ -288,6 +288,23 @@ mod tests {
         }
         until("no helper took a piece", || HELPER_STARTED.load(Ordering::SeqCst) > 0);
         plain_copy(card, at, src, len)
+    }
+
+    /// A helper that panics with a piece in its hands: the batch never landed, and who shared it out waited for good.
+    #[test]
+    fn a_helper_that_panics_ends_the_run() {
+        use crate::ending::tests::{ends_with_the_report, in_child};
+        fn faulty(card: &CardBytes, at: usize, src: usize, len: usize) -> Wrote {
+            assert!(!on_helper(), "a fault of ours");
+            std::thread::sleep(Duration::from_millis(20));
+            plain_copy(card, at, src, len)
+        }
+        in_child(|_| {
+            let src = noise(8 * UNIT, 7);
+            let pieces: Vec<Piece> = (0..8).map(|i| Piece { src: src.as_ptr() as usize + i * UNIT, at: i * UNIT, len: UNIT }).collect();
+            leaked(2).run(a_card(src.len(), 0).0, &pieces, faulty);
+        });
+        ends_with_the_report("heapfeed::fastcopy::tests::a_helper_that_panics_ends_the_run", "1");
     }
 
     fn leaked(helpers: usize) -> &'static Pool {

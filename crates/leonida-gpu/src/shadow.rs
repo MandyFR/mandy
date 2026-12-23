@@ -1097,7 +1097,7 @@ fn workers() -> &'static Workers {
     STARTED.call_once(|| {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
-            let _ = std::thread::Builder::new().name(format!("leonida-wide-{i}")).spawn(move || {
+            let work = crate::ending::waited_for(move || {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
@@ -1115,13 +1115,15 @@ fn workers() -> &'static Workers {
                     job();
                 }
             });
+            let _ = std::thread::Builder::new().name(format!("leonida-wide-{i}")).spawn(work);
         }
     });
     workers
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// of them are done. The jobs copy and compare memory; one that panics on a
+/// kept thread ends the run (`crate::ending::waited_for`).
 fn wide(jobs: Vec<Job>) {
     let _zone = leonida_tracy::zone!("refreshes spread over threads");
     if jobs.len() < 2 {

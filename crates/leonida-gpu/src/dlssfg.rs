@@ -3535,10 +3535,7 @@ fn switch(
                 return 0;
             };
             *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("leonida-frame-pacer".into()).spawn(pacer);
-            });
+            start_pacer();
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
@@ -4242,6 +4239,15 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     let slot = interval / (each.max(1) + 1);
     let margin = Duration::from_millis(1).min(slot / 4);
     slot.saturating_sub(margin)
+}
+
+/// Starts [`pacer`], once.
+pub(crate) fn start_pacer() {
+    static PACER: Once = Once::new();
+    PACER.call_once(|| {
+        let work = crate::ending::waited_for(pacer);
+        let _ = std::thread::Builder::new().name("leonida-frame-pacer".into()).spawn(work);
+    });
 }
 
 /// The thread that shows the pictures that wait, each at its time

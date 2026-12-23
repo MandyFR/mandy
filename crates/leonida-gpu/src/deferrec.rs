@@ -947,7 +947,8 @@ impl Pool {
         for index in 0..count {
             let jobs = Arc::clone(&jobs);
             let thread = std::thread::Builder::new().name(format!("leonida-record-{index}"));
-            let spawned = thread.spawn(move || {
+            // (A panic in a list's commands is that list's (`issue`); one past it is the run's.)
+            let spawned = thread.spawn(crate::ending::waited_for(move || {
                 WORKER.set(Some(index));
                 register(index);
                 loop {
@@ -955,7 +956,7 @@ impl Pool {
                     let Ok(job) = next else { break };
                     job();
                 }
-            });
+            }));
             started += usize::from(spawned.is_ok());
         }
         Pool { queue: (started > 0).then_some(queue) }
