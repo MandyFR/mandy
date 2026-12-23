@@ -617,8 +617,12 @@ pub(crate) mod a_menu_without_a_stop {
     pub(crate) fn with<R>(shown: bool, f: impl FnOnce(usize) -> R) -> R {
         let _one = mouse::tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, bits) = title();
-        // SAFETY: the menu's component, made for the run in [`title`]; its bits are read by the known title's readers alone.
-        unsafe { (bits as *mut u64).write_volatile(if shown { 2 << 32 } else { 1 << 32 }) };
+        // SAFETY: the menu's component, made for the run in [`title`]; its bits and its state, 2 for a page that is open,
+        // are read by the known title's readers alone.
+        unsafe {
+            (bits as *mut u64).write_volatile(if shown { 2 << 32 } else { 1 << 32 });
+            ((bits + 8) as *mut u64).write_volatile(if shown { 2 << 16 } else { 0 });
+        }
         KNOWN.store(base, Ordering::Release);
         BASE.store(base, Ordering::Release);
         let done = f(base);
