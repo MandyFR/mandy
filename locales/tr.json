@@ -552,6 +552,8 @@
         "setting.color_grain.label": "Film greni",
         "setting.color_light_tint.about": "Aydınlık bölgelerin aldığı renk. “Gölgeler ve ışıklar” 0’ın üstündeyken görünür.",
         "setting.color_light_tint.label": "Işıkların rengi",
+        "setting.color_neutral_greys.about": "Yollardaki, kaldırımlardaki ve açık renkli duvarlardaki pembeyi alır, öbür renklere dokunmaz.",
+        "setting.color_neutral_greys.label": "Pembesiz griler",
         "setting.color_saturation.about": "Sola daha soluk renkler, sonunda siyah beyaz; sağa daha canlı.",
         "setting.color_saturation.label": "Doygunluk",
         "setting.color_shadow_tint.about": "Karanlık bölgelerin aldığı renk. “Gölgeler ve ışıklar” 0’ın üstündeyken görünür.",

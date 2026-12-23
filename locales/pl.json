@@ -551,6 +551,8 @@
         "setting.color_grain.label": "Ziarno filmowe",
         "setting.color_light_tint.about": "Kolor jasnych części obrazu. Widać go, gdy „Cienie i światła” przekracza 0.",
         "setting.color_light_tint.label": "Kolor świateł",
+        "setting.color_neutral_greys.about": "Usuwa róż z ulic, chodników i jasnych ścian, nie ruszając innych kolorów.",
+        "setting.color_neutral_greys.label": "Szarości bez różu",
         "setting.color_saturation.about": "W lewo bledsze kolory, aż do czerni i bieli, w prawo żywsze.",
         "setting.color_saturation.label": "Nasycenie",
         "setting.color_shadow_tint.about": "Kolor ciemnych części obrazu. Widać go, gdy „Cienie i światła” przekracza 0.",

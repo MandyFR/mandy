@@ -121,7 +121,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &[
                     "*look", "*compare", "exposure", "color_cine", "color_two_strip", "color_saturation",
                     "color_contrast", "color_warmth", "color_tint", "color_tint_strength", "color_shadow_tint",
-                    "color_light_tint", "color_split",
+                    "color_light_tint", "color_split", "color_neutral_greys",
                 ],
             ),
             ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette", "*look_reset"]),
@@ -1282,7 +1282,7 @@ mod tests {
         "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "gamma", "exposure", "no_vignette", "no_letterbox", "texture_sharpness", "anisotropic_16",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "color_two_strip", "color_shadow_tint", "color_light_tint", "color_split", "color_clarity", "color_sharpness",
-        "color_grain", "color_vignette", "*look", "*compare", "*look_reset",
+        "color_grain", "color_vignette", "color_neutral_greys", "*look", "*compare", "*look_reset",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",

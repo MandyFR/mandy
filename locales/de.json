@@ -555,6 +555,8 @@
         "setting.color_grain.label": "Filmkorn",
         "setting.color_light_tint.about": "Die Farbe der hellen Bildteile. Sichtbar, sobald „Schatten und Lichter“ über 0 liegt.",
         "setting.color_light_tint.label": "Farbe der Lichter",
+        "setting.color_neutral_greys.about": "Nimmt Straßen, Gehwegen und hellen Wänden das Rosa, ohne die anderen Farben anzutasten.",
+        "setting.color_neutral_greys.label": "Grau ohne Rosa",
         "setting.color_saturation.about": "Nach links blassere Farben bis zu Schwarz-Weiß, nach rechts kräftigere.",
         "setting.color_saturation.label": "Sättigung",
         "setting.color_shadow_tint.about": "Die Farbe der dunklen Bildteile. Sichtbar, sobald „Schatten und Lichter“ über 0 liegt.",

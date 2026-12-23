@@ -554,6 +554,8 @@
     "setting.color_grain.label": "Зерно плёнки",
     "setting.color_light_tint.about": "Цвет светлых частей картинки. Виден, когда «Тени и света» больше 0.",
     "setting.color_light_tint.label": "Цвет светов",
+    "setting.color_neutral_greys.about": "Убирает розовый с дорог, тротуаров и светлых стен, не трогая остальные цвета.",
+    "setting.color_neutral_greys.label": "Серый без розового",
     "setting.color_saturation.about": "Влево — цвета бледнее, вплоть до чёрно-белого, вправо — ярче.",
     "setting.color_saturation.label": "Насыщенность",
     "setting.color_shadow_tint.about": "Цвет тёмных частей картинки. Виден, когда «Тени и света» больше 0.",

@@ -551,6 +551,8 @@
         "setting.color_grain.label": "Granulado de filme",
         "setting.color_light_tint.about": "A cor das partes claras. Aparece quando “Sombras e luzes” passa de 0.",
         "setting.color_light_tint.label": "Cor das luzes",
+        "setting.color_neutral_greys.about": "Tira o rosa das ruas, calçadas e paredes claras, sem mexer nas outras cores.",
+        "setting.color_neutral_greys.label": "Cinzas sem rosa",
         "setting.color_saturation.about": "À esquerda, cores mais pálidas, até o preto e branco; à direita, mais vivas.",
         "setting.color_saturation.label": "Saturação",
         "setting.color_shadow_tint.about": "A cor das partes escuras. Aparece quando “Sombras e luzes” passa de 0.",

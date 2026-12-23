@@ -552,6 +552,8 @@
         "setting.color_grain.label": "Film grain",
         "setting.color_light_tint.about": "The colour the bright parts take. It shows once “Shadows and lights” is above 0.",
         "setting.color_light_tint.label": "Lights’ colour",
+        "setting.color_neutral_greys.about": "Takes the pink out of roads, pavements and light walls, and leaves the other colours alone.",
+        "setting.color_neutral_greys.label": "Greys without pink",
         "setting.color_saturation.about": "To the left, paler colours, down to black and white; to the right, more vivid ones.",
         "setting.color_saturation.label": "Saturation",
         "setting.color_shadow_tint.about": "The colour the dark parts take. It shows once “Shadows and lights” is above 0.",

@@ -552,6 +552,8 @@
         "setting.color_grain.label": "Grana da pellicola",
         "setting.color_light_tint.about": "Il colore delle parti chiare. Si vede quando «Ombre e luci» supera 0.",
         "setting.color_light_tint.label": "Colore delle luci",
+        "setting.color_neutral_greys.about": "Toglie il rosa da strade, marciapiedi e muri chiari, senza toccare gli altri colori.",
+        "setting.color_neutral_greys.label": "Grigi senza rosa",
         "setting.color_saturation.about": "A sinistra colori più tenui, fino al bianco e nero; a destra più vivaci.",
         "setting.color_saturation.label": "Saturazione",
         "setting.color_shadow_tint.about": "Il colore delle parti scure. Si vede quando «Ombre e luci» supera 0.",

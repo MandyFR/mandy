@@ -555,6 +555,8 @@
         "setting.color_grain.label": "Grain de film",
         "setting.color_light_tint.about": "La couleur que prennent les parties claires. Elle se voit dès que « Ombres et lumières » dépasse 0.",
         "setting.color_light_tint.label": "Couleur des lumières",
+        "setting.color_neutral_greys.about": "Enlève le rose des routes, des trottoirs et des murs clairs, sans toucher aux autres couleurs.",
+        "setting.color_neutral_greys.label": "Gris sans rose",
         "setting.color_saturation.about": "Vers la gauche, des couleurs plus pâles, jusqu’au noir et blanc ; vers la droite, plus vives.",
         "setting.color_saturation.label": "Saturation",
         "setting.color_shadow_tint.about": "La couleur que prennent les parties sombres. Elle se voit dès que « Ombres et lumières » dépasse 0.",
