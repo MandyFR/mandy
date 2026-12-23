@@ -219,7 +219,7 @@ const UNTESTED: [&str; 4] =
 
 /// Whether the title does not look at option `o` as the others stand, so that it has no row: the screen refreshes a frame
 /// lasts count only while the frame-rate cap is 0, which the menu itself does not offer.
-fn unused(s: &State, o: usize) -> bool {
+fn without_row(s: &State, o: usize) -> bool {
     s.opts[o].def.key == "sync_interval"
         && opt_of(s, "frame_rate").and_then(value_of) != Some(0.0)
 }
@@ -302,7 +302,7 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k)?;
                             placed[o] = true;
-                            (!unused(s, o)).then_some(Item::Opt(o))
+                            (!without_row(s, o)).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
