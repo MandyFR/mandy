@@ -8,6 +8,7 @@
 // Built from another checkout into the same target folder, it is built again (`.cargo/config.toml`).
 const _: Option<&str> = option_env!("MANDY_SOURCE_TREE");
 
+pub mod abc;
 pub mod bcpack;
 pub mod bcpack_fast;
 pub mod gfx;

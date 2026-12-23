@@ -81,7 +81,7 @@ In an [online session](online.md), **Y** opens the chat over the game (`online_c
 F1 and the key caps on the screen show the signs of your own keyboard (`$` and `!` on an AZERTY one). The file has names that are the same on every keyboard, those of a US one: `Semicolon`, or the key's number (`0xDF`) where it has none.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LEONIDA_PROMPTS=auto` (the default) key caps are chosen at start when `LEONIDA_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Leonida\bin\launch.ps1`:
+With `LEONIDA_PROMPTS=auto` (the default) the buttons on the screen follow what you have in hand: a key, a click or a moved mouse shows the keys, a button or a moved stick shows the pad's. Until something is touched they are those of the pad connected, else the keys; with `LEONIDA_CONTROLS=mnk` always the keys. Mouse buttons, the mouse's movement, Space, Shift, Enter and the arrow keys are shown as drawings. To force the keys (for example with a pad plugged in), set in `Leonida\bin\launch.ps1`:
 ```powershell
 $env:LEONIDA_PROMPTS = 'keys'
 ```
@@ -94,8 +94,8 @@ Enhanced `leonida.exe` includes **native HID support** over **both USB and Bluet
 
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
-3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `LEONIDA_PROMPTS=auto` detects a PlayStation controller.
-4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `leonida` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected, and `LEONIDA_PROMPTS=auto` is still chosen once at start):
+3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** with `LEONIDA_PROMPTS=auto` as soon as a PlayStation controller is in use, and from the start when one is connected.
+4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `leonida` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected):
    - **Adaptive Triggers** (`LEONIDA_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped when the game exits so triggers do not stay stiff.
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: authentic PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LEONIDA_DS_LIGHTBAR`.
@@ -106,8 +106,19 @@ Enhanced `leonida.exe` includes **native HID support** over **both USB and Bluet
    - **DualSense trigger intensity** (`LEONIDA_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
    - **DualSense light bar** (`LEONIDA_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
    - **DualSense USB haptics & gain** (`LEONIDA_DS_HAPTICS`, `LEONIDA_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F1 → Controls`
+   - **One strength per trigger**: aiming and shooting on foot, braking and gas at the wheel can each have their own, or follow the strength of the triggers; **Triggers always firm** adds a steady resistance where the game sets none (off by default)
+   - **Light bar per character** (Jason, Lucia, with the light on Dynamic; the police lights go first) and **wanted stars** on the DualSense's five small lights (both off by default)
+   - **Touchpad**: map, swipes, both or nothing, its speed, the map's way round, and the button each swipe presses, or holds while the finger stays
+   - **Cable or Bluetooth** for a pad that has both, and how hard its motors shake
+   - While the keyboard and mouse, or another pad, are the ones in use, a PlayStation pad gives no vibration and no trigger resistance; it does again as soon as it is pressed or moved
    - `$env:LEONIDA_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LEONIDA_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
+
+---
+
+### Giving the pad's buttons another press
+
+**`F1 → Keys`** has a row for each button of the pad, Xbox or PlayStation, in four sets: on foot, at the wheel, in a boat and in the air. Each says what the game gets instead while you play. The last three follow the on-foot one until a button of theirs is changed. The game's menus, its map and F1 keep the buttons as they are, and the icons on the screen keep naming the game's own buttons.
 
 ---
 
@@ -125,7 +136,7 @@ Without extra files, `leonida.exe` reads pads through **XInput**, which only see
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
-- **Button prompts are chosen once at start.** If the pad is connected after the game has picked its prompts, `LEONIDA_PROMPTS=auto` can show keyboard key caps. Force the style you want in `launch.ps1`: `$env:LEONIDA_PROMPTS = 'xbox'`. Also make sure `LEONIDA_CONTROLS` is not `mnk`.
+- **Button prompts follow the pad as soon as it is used**, also one connected after the start. To keep one style whatever you use, set it in F1 → Controls, or in `launch.ps1`: `$env:LEONIDA_PROMPTS = 'xbox'`. With `LEONIDA_CONTROLS` at `mnk` they stay on the keys.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 

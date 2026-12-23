@@ -412,6 +412,11 @@ pub fn is_title_menu_open() -> bool {
         }
 }
 
+/// The title's image once it is known to be build 1.0.2.1; 0 else.
+pub(crate) fn known_image() -> usize {
+    KNOWN.load(Ordering::Acquire)
+}
+
 /// Whether the title is paused or shows its own menu over the world (the map
 /// among them): no name of a player belongs over that. Always false on a
 /// build these are not known for.

@@ -415,6 +415,14 @@ impl Source for Taped {
         self.seen.get(slot).copied().flatten()
     }
 
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        self.host.pad_is_playstation(slot)
+    }
+
+    fn played(&self) -> bool {
+        self.replaying() || self.host.played()
+    }
+
     fn keys(&mut self) -> Vec<KeyState> {
         let keys = self.host.keys();
         if !self.replaying() {

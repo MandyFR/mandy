@@ -289,8 +289,6 @@ in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), how the pieces 
   shaders. A pipeline the shipped list does not hold is made in the game the first time it is met, which can stutter
   once; it is made before the game at the next start
   ([troubleshooting](docs/troubleshooting-and-crashes.md), [pipeline list](docs/pipeline-recipes.md)).
-- **Button prompts are chosen once, at start**: a pad connected after that can leave keyboard prompts on screen.
-  `LEONIDA_PROMPTS` forces a style ([controls](docs/controls-and-input.md)).
 - **NVIDIA cards are reset (`0x887A0005`) when the driver's shader heap for `leonida.exe` is left at its default**
   512 MiB: PC Setup raises it when you click its fix (an administrator prompt) ([troubleshooting](docs/troubleshooting-and-crashes.md)).
 - **Cards under 10 GB**: green or red fringes along water edges, or coloured blocks in Focus on the Series S profile,

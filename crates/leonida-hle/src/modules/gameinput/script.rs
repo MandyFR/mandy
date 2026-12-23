@@ -280,6 +280,9 @@ impl Source for Scripted {
         self.advance();
         Some(self.over(host.unwrap_or_default()))
     }
+    fn played(&self) -> bool {
+        true
+    }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }

@@ -1081,6 +1081,7 @@ pub fn load(path: PathBuf) {
         }
     }
     fps_panel::begin(&loaded.path);
+    extra::apply_pad_options(&loaded);
     *state() = Some(loaded);
     leonida_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]

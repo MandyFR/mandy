@@ -27,6 +27,8 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
+        class_lookup: prompts::CodeOffset(0x58f_2b90),
+        class_lookup_entry: leonida_core::title_code::Code::new(7, 0xe38b_b9e4_3fe7_60f2),
     },
 }];
 

@@ -113,6 +113,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
+    out.push(entry(CONTROLS_SECTION, "gas_rise_ms", mouse::gas_rise_ms().to_string()));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
         for m in mouse::CONTROLS.iter().filter(|m| !mouse::is_function_key(m.key)) {
@@ -334,6 +335,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 "keyboard_driving" => match flag(&l.value) {
                     Some(v) => plan.controls.keyboard_driving = Some(v),
+                    None => bad(&mut plan),
+                },
+                "gas_rise_ms" => match l.value.parse::<u16>().ok().filter(|ms| *ms <= mouse::GAS_RAMP_MAX_MS) {
+                    Some(ms) => plan.controls.gas_rise_ms = Some(ms),
                     None => bad(&mut plan),
                 },
                 "vehicle_auto_center" => match AutoCenterMode::parse(&l.value) {
