@@ -15,6 +15,8 @@ const BY_THE_DOOR_MS: u64 = 8_000;
 const CHARACTER_TO_THE_DOOR_MS: u64 = 7_000;
 /// The farthest a player is from a vehicle when the key sends them into it.
 const KEY_REACHES_M: f32 = 12.0;
+/// The engine lets a passenger walk to the door from 8 m, and round the vehicle: a metre of that.
+const PASSENGER_WALKS_M: f32 = 7.0;
 
 /// The title's task, too, has a time after which it does something else: later than any of ours.
 const ENTER_TASK_MS: i32 = 10_000;
@@ -27,6 +29,18 @@ struct Boarding {
     ped: u64,
     seat: i32,
     since_ms: u64,
+    /// How far they were when they set out, in metres.
+    from_m: f32,
+}
+
+impl Boarding {
+    /// [`passenger_still_gets_in`], with half a second more for each metre beyond those the engine gives a passenger.
+    fn still_gets_in(&self, away_m: f32, speed: f32, named: bool, elapsed_ms: u64) -> bool {
+        let more_m = (self.from_m - PASSENGER_WALKS_M).clamp(0.0, KEY_REACHES_M);
+        let more_ms = (more_m * 500.0) as u64;
+        away_m.is_finite()
+            && passenger_still_gets_in((away_m - more_m).max(0.0), speed, named, elapsed_ms.saturating_sub(more_ms))
+    }
 }
 
 static BOARDING: Mutex<Option<Boarding>> = Mutex::new(None);
@@ -124,8 +138,12 @@ fn board(base: u64, rvas: &RvaTable, ped: u64, veh: u64, peer_id: u32, wanted: i
         clear(ped);
     }
     ensure_warped_vehicle_ready(base, rvas, veh);
-    if passenger_still_gets_in(away_m, speed, false, 0) && try_task_enter_vehicle_natural(base, rvas, ped, veh, seat) {
-        *on_the_way = Some(Boarding { peer_id, veh, ped, seat, since_ms: hook_monotonic_ms() });
+    let walks = Boarding { peer_id, veh, ped, seat, since_ms: hook_monotonic_ms(), from_m: away_m };
+    if away_m <= KEY_REACHES_M
+        && walks.still_gets_in(away_m, speed, false, 0)
+        && try_task_enter_vehicle_natural(base, rvas, ped, veh, seat)
+    {
+        *on_the_way = Some(walks);
         return false;
     }
     drop(on_the_way);
@@ -171,7 +189,7 @@ fn step_boarding(base: u64, rvas: &RvaTable) {
     let Some((away_m, speed)) = way_to_vehicle(base, rvas, b.ped, b.veh) else {
         return;
     };
-    if passenger_still_gets_in(away_m, speed, named.is_some(), hook_monotonic_ms().saturating_sub(b.since_ms)) {
+    if b.still_gets_in(away_m, speed, named.is_some(), hook_monotonic_ms().saturating_sub(b.since_ms)) {
         *boarding() = Some(b);
     } else {
         let sits = away_m <= 12.0 && sit_down(base, rvas, b.ped, b.veh, b.peer_id, b.seat);
@@ -207,8 +225,8 @@ const STEPS_OUT_BELOW: f32 = 3.0;
 
 /// The vehicle this PC's player was sent into by the title itself, at the press of the key, and its seat: a free one, of
 /// a vehicle that stands. Who throws a driver out is said to be in when the title says so.
-fn walks_to(base: u64, rvas: &RvaTable, ped: u64) -> Option<Boarding> {
-    let (who, veh, seat) = IN_AND_OUT.get()?.0()?;
+fn walks_to(base: u64, rvas: &RvaTable, ped: u64, sent: Option<(u64, u64, i32)>) -> Option<Boarding> {
+    let (who, veh, seat) = sent?;
     if who != ped || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
         return None;
     }
@@ -217,7 +235,75 @@ fn walks_to(base: u64, rvas: &RvaTable, ped: u64) -> Option<Boarding> {
     let peer_id = crate::coop::player_at_the_wheel(veh).unwrap_or(0);
     let free = taken & (1u16 << seat.clamp(0, 15)) == 0 && (seat > 0 || peer_id == 0);
     (free && away_m <= KEY_REACHES_M && speed < 1.0)
-        .then(|| Boarding { peer_id, veh, ped, seat, since_ms: hook_monotonic_ms() })
+        .then(|| Boarding { peer_id, veh, ped, seat, since_ms: hook_monotonic_ms(), from_m: away_m })
+}
+
+/// Whether the title may go on sending this player, `me`, to the seat `seat` of a vehicle a friend is at the wheel of:
+/// to a free seat beside them. And to the wheel, if both set out for it before either heard of the other (`first`) and
+/// this one has the higher number: of two claims made at once the same one counts.
+fn goes_there(seat: i32, taken: u16, me: u32, friend: u32, first: bool) -> bool {
+    if seat > 0 { taken & (1u16 << seat.min(15)) == 0 } else { first && me > friend }
+}
+
+/// The vehicle to whose wheel the title sends this player, nobody else having been at it when they set out.
+static SET_OUT_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// No friend is thrown out of their vehicle. The title's own way with the key is to drag the driver out, or to sit down
+/// in their place while their character here is still on its way. So the player is sent to a free seat beside them
+/// instead, from as far as the title sends them to the wheel; and when there is none, nothing comes of the key.
+fn keep_off_the_wheel(base: u64, rvas: &RvaTable, ped: u64, sent: Option<(u64, u64, i32)>) {
+    let to = sent.filter(|s| s.0 == ped && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, s.1));
+    let named = read_ped_vehicle_ptr(base, rvas, ped).is_some() || !crate::coop::leonida_wheels_are_kept();
+    let Some((_, veh, seat)) = to.filter(|_| !named && boarding().is_none()) else {
+        SET_OUT_FIRST.store(0, Ordering::Relaxed);
+        return;
+    };
+    let Some(driver) = crate::coop::leonida_wheel_of(veh) else { return };
+    let Some(friend) = driver else {
+        SET_OUT_FIRST.store(if seat == 0 { veh } else { 0 }, Ordering::Relaxed);
+        return;
+    };
+    let (taken, _) = read_veh_occupied_seats_mask(base, rvas, veh, &[ped]);
+    let first = SET_OUT_FIRST.load(Ordering::Relaxed) == veh;
+    if goes_there(seat, taken, crate::coop::local_peer_id(), friend, first) {
+        return;
+    }
+    SET_OUT_FIRST.store(0, Ordering::Relaxed);
+    if !board(base, rvas, ped, veh, friend, 1) && boarding().is_none() {
+        if rvas.fn_clear_ped_tasks != 0 {
+            // SAFETY: the title's own function, called on its thread.
+            let clear: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+            clear(ped);
+        }
+        log_boarding("this player", format_args!("stays out of a friend's vehicle: no free seat"));
+    }
+}
+
+/// How long who gave a wheel up has to be out of the seat before they are sent out of it again.
+const GIVES_UP_MS: u64 = 2_000;
+static GAVE_UP_MS: AtomicU64 = AtomicU64::new(0);
+
+/// This player sits at the wheel of `veh`, and it is a friend's by now: they were there first, or their claim made at the
+/// same moment counts. The player goes on beside them, or gets out of a full vehicle. Whether the wheel is not theirs.
+fn give_up_the_wheel(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
+    if !crate::coop::leonida_wheels_are_kept() {
+        return false;
+    }
+    let Some(friend) = crate::coop::leonida_wheel_is_anothers(veh) else { return false };
+    let now_ms = hook_monotonic_ms();
+    if now_ms.saturating_sub(GAVE_UP_MS.load(Ordering::Relaxed)) < GIVES_UP_MS {
+        return true;
+    }
+    GAVE_UP_MS.store(now_ms, Ordering::Relaxed);
+    let (taken, seats) = read_veh_occupied_seats_mask(base, rvas, veh, &[ped]);
+    let seat = free_passenger_seat(taken, seats, 1);
+    let sits = seat.is_some_and(|seat| sit_down(base, rvas, ped, veh, friend, seat));
+    if !sits && try_task_leave_vehicle_natural(base, rvas, ped, veh) {
+        leaves_by_the_door(veh);
+    }
+    log_boarding("this player", format_args!("gives the wheel back to a friend who had it, and sits beside them: {sits}"));
+    true
 }
 
 /// How long a player whose seat is gone has to be out of it, and how far from the vehicle's middle, to be on foot. Between
@@ -293,8 +379,10 @@ fn say_in_time(base: u64, rvas: &RvaTable, ped: u64, cur_veh: Option<u64>, said:
         return;
     }
     *sitting() = Sitting::default();
+    let sent = IN_AND_OUT.get().and_then(|ask| ask.0());
+    keep_off_the_wheel(base, rvas, ped, sent);
     let on_the_way = *boarding();
-    if let Some(b) = on_the_way.or_else(|| walks_to(base, rvas, ped))
+    if let Some(b) = on_the_way.or_else(|| walks_to(base, rvas, ped, sent))
         && b.ped == ped
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, b.veh)
         && let Some((right, forward, up, at)) = trainer::read_entity_basis_and_pos(b.veh, rvas)
@@ -606,6 +694,30 @@ mod leonida_boarding_tests {
         assert_eq!((updates_to_ms(60, 0.05), updates_to_ms(60, 1.0 / 60.0)), (3_000, 1_000));
     }
 
+    /// Who presses the key ten metres away walks to the seat beside the driver as to the wheel of an empty vehicle.
+    #[test]
+    fn a_passenger_walks_from_as_far_as_the_key_sends_a_driver() {
+        let from = |from_m| Boarding { peer_id: 5, veh: 0x30000, ped: 0x20000, seat: 1, since_ms: 0, from_m };
+        assert!(from(11.0).still_gets_in(11.0, 0.0, false, 0) && from(11.0).still_gets_in(11.9, 0.0, false, 5_900));
+        assert!(!from(11.0).still_gets_in(12.5, 0.0, false, 100), "it is not where it was");
+        assert!(!from(11.0).still_gets_in(2.0, 0.0, false, 6_000) && !from(11.0).still_gets_in(9.0, 3.5, false, 100));
+        // From near by as it was, and what is no distance is none.
+        for (away, ms) in [(4.0, 0), (4.0, 3_999), (4.0, 4_000), (7.9, 100), (8.5, 100)] {
+            assert_eq!(from(4.0).still_gets_in(away, 0.0, false, ms), passenger_still_gets_in(away, 0.0, false, ms), "{away} {ms}");
+        }
+        assert!(!from(f32::NAN).still_gets_in(f32::NAN, 0.0, false, 0));
+    }
+
+    #[test]
+    fn a_friend_at_the_wheel_stays_there() {
+        // To the wheel: never once they are heard of; and of two who set out at once one alone goes on.
+        assert!(!goes_there(0, 0, 9, 5, false) && !goes_there(0, 1, 5, 9, false));
+        assert!(goes_there(0, 0, 9, 5, true) && !goes_there(0, 0, 5, 9, true));
+        // Beside them, where nobody sits.
+        assert!(goes_there(1, 0b0001, 5, 9, false) && goes_there(2, 0b0011, 5, 9, false));
+        assert!(!goes_there(1, 0b0011, 9, 5, true));
+    }
+
     #[test]
     fn nobody_is_taken_off_the_seat_they_are_about_to_sit_in() {
         assert!(passenger_still_gets_in(0.5, 0.1, true, TO_THE_DOOR_MS) && passenger_still_gets_in(0.5, 0.0, true, 7_900));
@@ -664,7 +776,7 @@ mod leonida_boarding_tests {
             seat_idx: -1,
             ..LocalCoopFrame::default()
         };
-        let b = Boarding { peer_id: 5, veh: 0x30000, ped: 0x20000, seat: 1, since_ms: 0 };
+        let b = Boarding { peer_id: 5, veh: 0x30000, ped: 0x20000, seat: 1, since_ms: 0, from_m: 3.0 };
         let mut said = walks.clone();
         say_on_board(&mut said, &b, 77, [12.0, 20.0, 3.0], (90.0, 1.0, 2.0), [0.0; 3]);
         assert!(said.in_vehicle && !said.is_shooting);

@@ -19412,6 +19412,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             continue;
                         }
                         let released = (*flags & VEH_OWN_FLAG_RELEASE) != 0;
+                        // Leonida: nobody is thrown out from behind a wheel.
+                        if !released
+                            && keeps_the_wheel(&mut rt, local, (*veh_net_id, *owner_peer_id, *epoch), now_ms)
+                        {
+                            continue;
+                        }
                         let existing_owner_veh_ptr = if !released {
                             rt.peers
                                 .iter()
@@ -22341,6 +22347,7 @@ include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
 include!("../leonida_doors.rs");
+include!("../leonida_wheel.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
 include!("../leonida_session.rs");
@@ -22351,6 +22358,7 @@ include!("../leonida_reach_tests.rs");
 mod leonida_duo_tests {
     include!("../leonida_duo_tests.rs");
     include!("../leonida_doors_tests.rs");
+    include!("../leonida_wheel_tests.rs");
 }
 
 #[cfg(test)]

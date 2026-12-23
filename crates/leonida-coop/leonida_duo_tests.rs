@@ -19,6 +19,8 @@ const ORDERS: &str = "MANDY_DUO_ORDERS";
 const CAR: u64 = 0x7237_3068_D9E0_599E;
 const GUN: u32 = 0x6370_1876;
 const FIST: u32 = 0xA271_9263;
+/// The place in memory of the one vehicle the engines claim, the same in each.
+const ONE_CAR: u64 = 0x5_0000;
 
 struct Say(Vec<u8>);
 
@@ -169,6 +171,7 @@ fn duo_engine() {
     let mut bodies: Vec<Body> = Vec::new();
     let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot)> = Vec::new();
     let (mut tick, mut last_ms, mut looked_ms) = (0u64, 0u64, 0u64);
+    let mut claimed: Option<u64> = None;
     while let Ok(mut m) = Hear::from(&mut to) {
         let mut say = Say(Vec::new());
         let ms = m.n();
@@ -247,6 +250,17 @@ fn duo_engine() {
                 open: m.f(),
             })
             .collect();
+        let at_it = m.n();
+        let (wheel, insists) = (at_it & 1 != 0, at_it & 2 != 0);
+        // As the game does with the vehicle its player drives; an earlier version asks nobody first.
+        if wheel && (insists || leonida_wheel_is_anothers(ONE_CAR).is_none()) {
+            if claimed.is_none_or(|at| tick - at >= 60) {
+                claimed = Some(tick);
+                claim_local_vehicle_ownership(ONE_CAR, 1);
+            }
+        } else if claimed.take().is_some() {
+            release_local_vehicle_ownership(ONE_CAR);
+        }
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {
@@ -257,6 +271,9 @@ fn duo_engine() {
         let mut moves = Vec::new();
         leonida_doors_moves(me.pos, 2.0, |door| moves.push(door));
         let took = began.elapsed().as_nanos() as u64;
+        for claim in &did.incoming_veh_ownership {
+            bind_local_veh_net_id(claim.veh_net_id, ONE_CAR);
+        }
         if !cars.is_empty() {
             submit_host_world_sync_prioritized(me.pos, &cars, &[]);
         }
@@ -346,6 +363,8 @@ fn duo_engine() {
         for door in &moves {
             say.n(door.key).f(&[door.open, door.to]).n(u64::from(door.last));
         }
+        let anothers = leonida_wheel_is_anothers(ONE_CAR).filter(|_| wheel);
+        say.n(u64::from(anothers.unwrap_or(0)));
         if say.send(&mut to).is_err() {
             break;
         }
@@ -373,6 +392,9 @@ struct Me {
     cars: Vec<Car>,
     /// The doors around them that are free.
     doors: Vec<Here>,
+    /// They sit at the wheel of the one vehicle there is; and claim it whoever has it, as an earlier version does.
+    wheel: bool,
+    insists: bool,
 }
 
 /// A packet: when it came, from where.
@@ -406,6 +428,8 @@ struct Seen {
     rtt_ms: Option<u64>,
     /// What the title is to do with the doors.
     doors: Vec<Move>,
+    /// Whose the wheel is at which this player sits, if it is not theirs.
+    anothers: Option<u32>,
 }
 
 struct Engine {
@@ -519,6 +543,7 @@ impl Engine {
         for door in &me.doors {
             say.n(door.key).f(&door.pos).f(&[door.open]);
         }
+        say.n(u64::from(me.wheel) | u64::from(me.insists) << 1);
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -561,6 +586,7 @@ impl Engine {
                 last: m.n() != 0,
             })
             .collect();
+        seen.anothers = (!m.is_over()).then(|| m.n() as u32).filter(|id| *id != 0);
         (seen, sent)
     }
 }

@@ -42706,7 +42706,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if let Some(lv) = cur_veh {
             let (occ_mask, _max_s) = read_veh_occupied_seats_mask(base, rvas, lv, &[]);
             crate::coop::report_local_veh_occupied_seats(seats_of_strangers(base, rvas, lv));
-            if seat_idx <= 0 {
+            if seat_idx == 0 && give_up_the_wheel(base, rvas, ped, lv) {
+                // Leonida: a friend's, who had it first.
+                crate::coop::release_local_vehicle_ownership(lv);
+                COOP_CLAIMED_LOCAL_VEH.store(0, Ordering::Release);
+            } else if seat_idx <= 0 {
                 let prev_claimed = COOP_CLAIMED_LOCAL_VEH.load(Ordering::Acquire);
                 let last_claim_t = COOP_CLAIMED_LOCAL_VEH_TICK.load(Ordering::Relaxed);
                 if prev_claimed != lv {

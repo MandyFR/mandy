@@ -210,6 +210,12 @@ What is said once - a hit, a word in the chat, who has a vehicle, the start of a
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
 the key, and not once the title has its player in the seat: the others see the way to the door as it is walked.
 
+**Nobody is thrown out of their vehicle** by a friend. The key sends a player who stands by a vehicle a friend drives, or is
+just getting into, to a free seat beside them, from as far as it sends them to the wheel of an empty one; when no seat is
+free nothing comes of it. Who sits at a wheel keeps it, whatever another game made of it meanwhile, and who sat down there
+too goes on beside them; of two who sit down at the same moment one alone drives, the same on both PCs
+(`crates/leonida-coop/leonida_wheel.rs`). A vehicle with nobody at its wheel is anybody's.
+
 The host's cars and passers-by have the host's time as well (`crates/leonida-mp/src/streets.rs`) and are brought to now in
 the same way. One the title takes away as soon as it is made (no ground loaded there, no room) is asked for again after half
 a second, a second, two, up to half a minute, and not sixteen times a second (`crates/leonida-coop/leonida_again.rs`).
