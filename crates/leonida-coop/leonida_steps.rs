@@ -89,4 +89,19 @@ mod leonida_steps_tests {
         );
         assert_eq!(ThisPlayer { others: 0, ..back }.since(&back), ["0 other players, this world is everybody's"]);
     }
+
+    /// A round is fired on both PCs, and its shooter tells what it did: it takes life by one of the two only.
+    #[test]
+    fn a_hit_between_players_counts_where_it_was_fired() {
+        let [me, friend, passer_by] = [0x10_0000, 0x20_0000, 0x30_0000];
+        let there = [friend, 0, 0];
+        assert_eq!(may_hurt_between_players(me, friend, me, &there), Some(true), "found here, and sent");
+        assert_eq!(may_hurt_between_players(friend, me, me, &there), Some(false), "theirs to say");
+        for (attacker, victim) in [(me, passer_by), (passer_by, me), (friend, passer_by), (passer_by, friend), (me, me), (0, me)] {
+            assert_eq!(may_hurt_between_players(attacker, victim, me, &there), None, "{attacker:#x} on {victim:#x}");
+        }
+        // Not while the players leave each other alone: the table is empty then.
+        assert_eq!(may_hurt_between_players(friend, me, 0, &[0; 3]), None);
+        assert_eq!(may_hurt_between_players(friend, me, me, &[0; 3]), None);
+    }
 }

@@ -6361,24 +6361,22 @@ pub(crate) fn is_coop_pvp_proxy_ped_in_slice(ped: u64, proxies: &[u64]) -> bool 
     ped > 0x10000 && proxies.contains(&ped)
 }
 
-/// Pure `v4.2.6` (`GH #101`) Co-Op PvP bypass gate for `can_attacker_damage_victim`:
-/// allows damage strictly between `local_ped` and active non-passive Co-Op proxy peds when
-/// `Friendly Fire` is enabled (never self-damage, never ambient NPCs!).
+/// Whether `attacker` may hurt `victim`, where a player and another's character are concerned (`GH #101`): `None` for
+/// everybody else, whom the title answers for.
+/// Leonida: this player may hurt the others' characters, which is how their hits are found and sent
+/// (`send_damage_hit`). A character of theirs does this player no harm: its rounds and blasts are those already seen on
+/// the shooter's PC, whose word takes the life. Both were counted, and each round took twice what it should.
 #[inline]
-pub(crate) fn should_bypass_can_attacker_damage_victim_coop_pvp(
-    coop_pvp_on: bool,
-    attacker: u64,
-    victim: u64,
-    local_ped: u64,
-    proxies: &[u64],
-) -> bool {
-    coop_pvp_on
-        && attacker > 0x10000
-        && victim > 0x10000
-        && local_ped > 0x10000
-        && attacker != victim
-        && ((attacker == local_ped && is_coop_pvp_proxy_ped_in_slice(victim, proxies))
-            || (is_coop_pvp_proxy_ped_in_slice(attacker, proxies) && victim == local_ped))
+pub(crate) fn may_hurt_between_players(attacker: u64, victim: u64, local_ped: u64, proxies: &[u64]) -> Option<bool> {
+    if local_ped <= 0x10000 || attacker == victim {
+        None
+    } else if attacker == local_ped && is_coop_pvp_proxy_ped_in_slice(victim, proxies) {
+        Some(true)
+    } else if victim == local_ped && is_coop_pvp_proxy_ped_in_slice(attacker, proxies) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn clear_coop_pvp_ped_table() {
@@ -6643,14 +6641,8 @@ extern "system" fn can_attacker_damage_victim_detour(
             for (dst, src) in proxies.iter_mut().zip(COOP_PVP_PROXY_PEDS.iter()) {
                 *dst = src.load(Ordering::Relaxed);
             }
-            if should_bypass_can_attacker_damage_victim_coop_pvp(
-                true,
-                attacker,
-                victim,
-                coop_local,
-                &proxies,
-            ) {
-                return 1;
+            if let Some(may) = may_hurt_between_players(attacker, victim, coop_local, &proxies) {
+                return u8::from(may);
             }
         }
     }
