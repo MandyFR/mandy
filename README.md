@@ -96,7 +96,7 @@ source and let each player supply their own copy.
 
 ### Installing with the Mandy launcher
 
-The [releases page](https://github.com/MandyFR/mandy/releases/latest) offers two ways to the same
+The repository's releases page offers two ways to the same
 install. The release lists the SHA-256 of its files (`SHA256SUMS.txt`): in PowerShell, for example,
 `Get-FileHash .\mandy-win64.zip -Algorithm SHA256`. The launcher is not signed: if Windows SmartScreen stops it,
 choose **More info**, then **Run anyway**.
@@ -132,7 +132,7 @@ On its first start the launcher:
 and then **keeps itself up to date**: at each start it asks the releases page for a newer version and offers it; one
 click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the
 launcher together. Your saves, settings and caches are kept. Releases come from
-[github.com/MandyFR/mandy](https://github.com/MandyFR/mandy) only.
+Mandy's own releases page only.
 
 ### The launcher
 
@@ -220,7 +220,7 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
 #### Already built: the release archive
 
 1. Download **`mandy-win64.zip`** from the
-   [releases page](https://github.com/MandyFR/mandy/releases/latest) and extract it into a folder of its
+   repository's releases page and extract it into a folder of its
    own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list)
    and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
    `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
@@ -252,7 +252,7 @@ fetching. With the toolchain of [`rust-toolchain.toml`](rust-toolchain.toml) (ru
 Visual Studio 2022 Build Tools with *Desktop development with C++*, from the repository root:
 
 ```powershell
-git clone https://github.com/MandyFR/mandy.git
+git clone <address of this repository> mandy
 cd mandy
 cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
