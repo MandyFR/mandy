@@ -498,6 +498,10 @@ pub struct CopyBack {
     /// `tex_water_query_readback_step_q` (state 3): a query target's address,
     /// read right after.
     pub query_read: CallSite,
+    /// Direct calls of `LinearLayout::Init(layout, &item->desc)` where `rdx` is
+    /// `item + 8` and the reader indexes `item + 0x18` directly via
+    /// `LinearLayout::vt+0x10` (image export, full JPEG `GA411`, cropped JPEG `GA811`).
+    pub linear_layout_inits: [CallSite; 3],
     pub calls: CopyBackCalls,
     pub globals: CopyBackGlobals,
     /// The read points the check judges: `tex_water_region_map_sample_q(query,
@@ -620,6 +624,8 @@ pub struct CopyBackCalls {
     pub cmdlist_begin: usize,
     /// `j_j_xmem_free_any_allocator_0(memory)`.
     pub free: usize,
+    /// `tex_linear_layout_init_q(layout, desc)` (`0x141F7A220`).
+    pub linear_layout_init: usize,
 }
 
 /// Title globals and offsets the copy-back replacements read.
@@ -2487,6 +2493,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 30h.
         query_item_create: Function { rva: 0x292_60E0, entry: Code::new(7, 0xe38b_89e4_3fe7_0f62), rip_relative: &[] },
         query_read: CallSite { rva: 0x149_1356, target: 0x4FD_2940 },
+        linear_layout_inits: [
+            CallSite { rva: 0x249_ABBA, target: 0x1F7_A220 },
+            CallSite { rva: 0x249_C28C, target: 0x1F7_A220 },
+            CallSite { rva: 0x249_C75B, target: 0x1F7_A220 },
+        ],
         calls: CopyBackCalls {
             bits_per_element: 0x4D9_F3C0,
             thread_id: 0x63F0,
@@ -2499,6 +2510,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             gpu_address: 0x4EC_C8F0,
             cmdlist_begin: 0x18_8430,
             free: 0x4D9_C130,
+            linear_layout_init: 0x1F7_A220,
         },
         globals: CopyBackGlobals {
             region_map_layout: 0x7EC_8940,
@@ -2971,6 +2983,16 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_photo_readers_call_one_initializer() {
+        let copy = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.copy_back)
+            .unwrap();
+        for site in copy.linear_layout_inits {
+            assert_eq!(site.target, copy.calls.linear_layout_init);
+        }
+    }
+
     /// The GI probe latch keeps the `cmp` and turns only the `cmovae r15d, esi`
     /// into `mov r15d, esi; nop`, same length.
     #[test]
