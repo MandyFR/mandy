@@ -386,7 +386,7 @@ fn headers() -> Vec<Vec<u8>> {
         v.push(h);
     }
     // And those that only it has besides.
-    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS] {
+    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS, leonida_mp::turned::PKT_TURNED, leonida_mp::named::PKT_NAMED] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use crate::wire::{COOP_MAGIC, COOP_PROTO_VER, WireReader, WireWriter};
 
 /// The packet's kind, beside those of [`named`](crate::named) and the others.
-pub const PKT_TURNED: u8 = 0xAE;
+pub const PKT_TURNED: u8 = 0xAF;
 const MARK: u8 = b'M';
 const VERSION: u8 = 1;
 const HEAD: usize = 18;
@@ -102,6 +102,32 @@ mod tests {
         assert!(full.encode().len() <= MAX_RELAY_INNER_PAYLOAD);
         assert_eq!(TurnedPacket::decode(&full.encode()).map(|p| p.things.len()), Some(TURNED_MOST));
         assert_eq!(TurnedPacket::decode(&TurnedPacket { host_peer_id: 0, ..some }.encode()), None);
+    }
+
+    /// Two of them written at the same time in two places had one number: one was never read, and an empty one was taken for
+    /// the other.
+    #[test]
+    fn each_packet_of_leonidas_has_a_number_of_its_own() {
+        use crate::{burns, doors, lives, looks, named, share, sure, time};
+        let all = [
+            sure::PKT_SURE,
+            time::PKT_TIME,
+            share::PKT_SHARE,
+            looks::PKT_LOOKS,
+            doors::PKT_DOORS,
+            burns::PKT_BURNS,
+            named::PKT_NAMED,
+            named::PKT_COLOURS,
+            named::PKT_ROOM,
+            lives::PKT_LIVES,
+            PKT_TURNED,
+        ];
+        for (i, one) in all.iter().enumerate() {
+            assert!(!all[..i].contains(one), "{one:#x} twice");
+        }
+        let empty = TurnedPacket { host_peer_id: 3, at_ms: 123_456, things: Vec::new() }.encode();
+        assert!(matches!(crate::mycp::MycpPacket::decode(&empty), Some(crate::mycp::MycpPacket::Turned(_))));
+        assert_eq!(lives::LivesPacket::decode(&empty), None);
     }
 
     #[test]
