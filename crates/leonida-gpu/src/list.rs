@@ -1325,7 +1325,7 @@ fn host_barrier(
     > {
         let (copy, twin) = crate::resource::host_side(r)?;
         if prefer_twin
-            && let Some(twin) = twin
+            && let Some(twin) = twin.as_ref().and_then(|late| late.there())
         {
             #[cfg(feature = "diagnostics")]
             let _ = crate::resource::twin_resource(r);

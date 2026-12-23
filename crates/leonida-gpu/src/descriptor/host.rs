@@ -4515,8 +4515,14 @@ impl TextureSide {
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
+            // (A depth texture's twin is made if it is not yet: what uses the
+            // view writes it.)
             View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
-                Some((copy, twin)) => TextureSide { copy: Some(copy.clone()), twin: twin.clone(), ..TextureSide::default() },
+                Some((copy, _)) => TextureSide {
+                    copy: Some(copy.clone()),
+                    twin: crate::resource::twin(*resource as crate::object::This).cloned(),
+                    ..TextureSide::default()
+                },
                 None => TextureSide::default(),
             },
             _ => TextureSide::default(),

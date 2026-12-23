@@ -1027,7 +1027,7 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let Some((copy, late)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
             return;
         };
@@ -1065,7 +1065,7 @@ impl Read {
         if let Some(slot) = let_go {
             self.let_go.push((slot, r.resource, at, before.0));
         }
-        if let Some(twin) = twin {
+        if let Some(late) = late {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
@@ -1073,14 +1073,20 @@ impl Read {
             if self.deep == 0 || twin_used(r) {
                 self.take(Global { sync: r.sync, access: r.access });
             }
+            // Shaders use the twin on one side of the entry: it is made if it is
+            // not there (`crate::resource::latetwin`).
+            let used = twin_written(r);
             let [from, to] = r.layout;
-            if any_queue_unordered(to) {
-                twin.taken_into_use();
-            }
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin.clone(), r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin.clone(), r.sub));
+            let enters = unordered_layout(to) && !unordered_layout(from);
+            if let Some(twin) = if used { crate::resource::twin_at(resource, enters) } else { late.there() } {
+                if used {
+                    twin.taken_into_use();
+                }
+                if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                    self.twins.push((true, at, twin.clone(), r.sub));
+                } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                    self.twins.push((false, at, twin.clone(), r.sub));
+                }
             }
         }
         let zeros = self.zeroed.entry(self.textures.len(), r.layout, r.flags, copy);
@@ -1371,10 +1377,15 @@ fn refine(textures: &mut Vec<Texture>, level: u8) -> [u32; 2] {
     [(before - textures.len()) as u32, narrowed]
 }
 
-/// Whether shaders may write a texture in `layout`: UNORDERED_ACCESS, or a queue's
-/// own of that or of any use.
-fn any_queue_unordered(layout: u32) -> bool {
-    matches!(layout, LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26)
+/// Whether `layout` is UNORDERED_ACCESS or a queue's own of it.
+pub(crate) fn unordered_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | 26)
+}
+
+/// Whether an entry `r` of a depth texture has shaders write it, before or after:
+/// in unordered access by its layout or its access.
+fn twin_written(r: &TextureRecord) -> bool {
+    (0..2).any(|i| unordered_layout(r.layout[i]) || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0)
 }
 
 /// Whether an entry `r` of a depth texture with a colour twin needs the
@@ -1384,11 +1395,11 @@ fn any_queue_unordered(layout: u32) -> bool {
 /// depth texture's other layouts names all it orders itself.
 fn twin_used(r: &TextureRecord) -> bool {
     const SHADERS: u32 = SYNC_ALL | SYNC_DRAW | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING;
-    (0..2).any(|i| {
-        any_queue_unordered(r.layout[i])
-            || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0
+    let any = |i: usize| {
+        matches!(r.layout[i], 18 | 24)
             || r.layout[i] == LAYOUT_COMMON && r.access[i] == ACCESS_COMMON && r.sync[i] & SHADERS != 0
-    })
+    };
+    twin_written(r) || any(0) || any(1)
 }
 
 /// A wait of the layer's own: what follows it, and why.
@@ -1785,6 +1796,18 @@ pub(crate) fn title_transitions(list: &HostList, each: &[(usize, u32, u32, u32)]
     let count = u32::try_from(records.len()).unwrap_or(u32::MAX);
     let group = Group { kind: GROUP_TEXTURE, count, records: records.as_ptr().cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
+}
+
+/// For the tests of a depth texture's twin (`crate::resource::latetwin`): the copies
+/// between texture and twin a call asks for that takes `resource` from state `before`
+/// to `after`; `true`: into the twin.
+#[cfg(test)]
+pub(crate) fn test_twin_copies(resource: usize, before: u32, after: u32) -> Vec<bool> {
+    let record = transition_record(resource, u32::MAX, before, after);
+    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    let mut read = Read::default();
+    self::read(1, std::ptr::from_ref(&group).cast(), &mut read);
+    read.twins.iter().map(|t| t.0).collect()
 }
 
 /// The texture barrier a legacy transition of the title's stands for
@@ -2788,7 +2811,12 @@ mod tests {
         for layout in [LAYOUT_UNORDERED_ACCESS, 18, 20] {
             assert!(twin_used(&entry([write, layout], drawn.access, drawn.sync)), "into {layout}");
             assert!(twin_used(&entry([layout, read], drawn.access, drawn.sync)), "out of {layout}");
+            // The twin is made where shaders do write it: not for a layout any use may have.
+            let written = [[write, layout], [layout, read]].map(|l| twin_written(&entry(l, drawn.access, drawn.sync)));
+            assert_eq!(written, [layout != 18; 2], "{layout}");
         }
+        let access = [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS];
+        assert!(!twin_written(&drawn) && twin_written(&entry([write, LAYOUT_COMMON], access, drawn.sync)));
         assert!(twin_used(&entry([LAYOUT_COMMON, read], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [SYNC_ALL, SYNC_PIXEL_SHADING])));
         assert!(!twin_used(&entry(
             [LAYOUT_COMMON, write],

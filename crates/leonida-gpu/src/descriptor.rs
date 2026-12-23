@@ -1243,11 +1243,9 @@ impl View {
     /// view is left null until the texture is first used.
     fn waiting_texture(&self) -> Option<usize> {
         match *self {
-            View::Shader(r, _) | View::Unordered(r, _, _)
-                if crate::resource::host_waits(r as This) =>
-            {
-                Some(r)
-            }
+            View::Shader(r, _) if crate::resource::host_waits(r as This) => Some(r),
+            // Of a depth texture, for its colour twin too.
+            View::Unordered(r, _, _) if crate::resource::host_waits(r as This) || crate::resource::twin_waits(r as This) => Some(r),
             _ => None,
         }
     }
@@ -1351,10 +1349,10 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    if many && crate::resource::host_waits(resource as This) {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
-    } else if !crate::resource::host_waits(resource as This) {
+    } else if !(crate::resource::host_waits(resource as This) || crate::resource::twin_waits(resource as This)) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
@@ -1391,6 +1389,11 @@ pub(crate) fn make_waiting() {
                 continue;
             };
             let same = match view(handle) {
+                // Its host copy alone was made: it waits for the twin.
+                Some(View::Unordered(r, _, _)) if r == resource && crate::resource::twin_waits(r as This) => {
+                    wait_for(r, handle);
+                    continue;
+                }
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };

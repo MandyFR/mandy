@@ -12,8 +12,8 @@
 //! runs then compare part by part.
 //!
 //! Of the depth textures' twins it says how many the title ever took into use, and
-//! how many in the last minute: a twin is made with every depth texture shaders may
-//! write, and holds nothing outside of that use.
+//! how many in the last minute, and what making them in play took
+//! (`crate::resource::latetwin`).
 //!
 //! It reads counts kept anyway, and the texture objects by shape under their own
 //! lock, once a minute.
@@ -99,6 +99,7 @@ pub(crate) fn second() {
         upscaler: crate::dlss::card_bytes(),
         shapes: crate::hostmem::shapes(),
         twins: TWINS.look(),
+        late: crate::resource::latetwin::made(),
         heaps: crate::heaps::card_heaps().map(|[_, bytes, taken]| bytes.saturating_sub(taken)),
     };
     tracing::info!("{}", crate::hostmem::continued(&text(&seen)));
@@ -132,6 +133,8 @@ struct Seen {
     shapes: Vec<(Shape, [u64; 2])>,
     /// Of the twins, those used since they were made and since the last line.
     twins: [u64; 2],
+    /// `crate::resource::latetwin::made`.
+    late: [u64; 3],
     /// The free space of `crate::heaps`' card heaps: any buffer's, ray tracing's,
     /// geometry's.
     heaps: [u64; 3],
@@ -162,10 +165,14 @@ fn text(seen: &Seen) -> String {
         ),
         format!("targets {}: {shared}{} on their own", mb(pool + targets), mb(targets)),
         format!(
-            "depth textures' twins {} ({} of it ever used, {} since the last line), buffers to copy through {}",
+            "depth textures' twins {} ({} of it ever used, {} since the last line, {} made at their first use in {:.1} ms, \
+             the longest {:.1}), buffers to copy through {}",
             mb(twins),
             mb(seen.twins[0]),
             mb(seen.twins[1]),
+            seen.late[0],
+            seen.late[1] as f64 / 1e3,
+            seen.late[2] as f64 / 1e3,
             mb(card(Pool::Textures).saturating_sub(targets + twins + pictures))
         ),
         format!(
@@ -264,6 +271,7 @@ mod tests {
                 (shape(Use::Twin, 1_707, 960, 39), [2, 200 * MB]),
             ],
             twins: [30 * MB, 9 * MB],
+            late: [3, 1_260, 700],
             heaps: [5 * MB, 20 * MB, 40 * MB],
         }
     }
@@ -279,7 +287,7 @@ mod tests {
         let parts: Vec<&str> = said.split("; ").collect();
         assert_eq!(parts[0], "where the card's memory is, MB (LEONIDA_CARD_ACCOUNT): in use 7110 of the system's 7099, the layer aims at 6175");
         assert_eq!(parts[1], "targets 1539: 939 in the shared pool for 397 of the title's pages, 600 on their own");
-        assert_eq!(parts[2], "depth textures' twins 200 (30 of it ever used, 9 since the last line), buffers to copy through 65");
+        assert_eq!(parts[2], "depth textures' twins 200 (30 of it ever used, 9 since the last line, 3 made at their first use in 1.3 ms, the longest 0.7), buffers to copy through 65");
         assert_eq!(parts[3], "textures 1679: 1128 streamed (4 of it shown by nothing), 151 unused in their 40 heaps, 400 made as objects");
         assert!(parts[5].ends_with("unused in the buffers' heaps 75 (40 geometry's, 20 ray tracing's, 10 the copies')"), "{said}");
         assert_eq!(parts[7], "in no pool 878, 148 of it the upscaler's (the driver, pipelines, the swap chain, the upscaler)");
