@@ -5075,6 +5075,15 @@ fn lately_place(address: usize, places: usize) -> usize {
     ((address >> 6) ^ (address >> 13) ^ (address >> 20)) & (places - 1)
 }
 
+/// A guide of ray reconstruction read by a list ([`HostList::reads_guide`]).
+struct GuideRead {
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    /// The G-buffer it is of.
+    of: crate::rr::gbuffer::Targets,
+    /// How many of the list's barrier entries come before the read.
+    after: usize,
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -5119,6 +5128,9 @@ pub(crate) struct HostList {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// The guides of ray reconstruction the list reads whose layout its own
+    /// barriers do not say ([`HostList::reads_guide`]).
+    guides_read: Mutex<Vec<GuideRead>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -9807,6 +9819,7 @@ impl Host {
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                guides_read: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -14673,6 +14686,7 @@ impl HostList {
             }
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -14845,9 +14859,37 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // The layout each guide was read in is known here, and not while the
+        // list was recorded: the lists ahead of it are submitted by now.
+        for read in self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let own = entries[..read.after].iter().filter(|e| std::sync::Arc::ptr_eq(&e.0, &read.copy));
+            if let Some(layout) = read.copy.layout_after(own.map(|&(_, sub, layout)| (sub, layout)), 0) {
+                crate::rr::gbuffer::was_read(&read.of, layout);
+            }
+        }
+        for (copy, sub, layout) in entries.iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    /// The host layout the list's own barriers so far leave `copy` in; none
+    /// where they do not name it (a list recorded beside this one may, so
+    /// what the lists submitted so far left is no answer), or for a texture
+    /// of more than one subresource.
+    pub(crate) fn layout_of_its_own(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        if copy.shape() != [1, 1, 1] {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().rev().find(|e| std::sync::Arc::ptr_eq(&e.0, copy)).map(|e| e.2)
+    }
+
+    /// The list reads `copy`, a guide of the G-buffer `of`, from here: the
+    /// layout it is in is looked at when the list is submitted.
+    pub(crate) fn reads_guide(&self, copy: std::sync::Arc<crate::resource::HostTexture>, of: crate::rr::gbuffer::Targets) {
+        let after = self.entries.lock().unwrap_or_else(|e| e.into_inner()).len();
+        self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).push(GuideRead { copy, of, after });
     }
 
     /// The host layout `copy` is in at this point of the list's recording:
@@ -23408,6 +23450,7 @@ pub(crate) mod pix_test_support {
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
+            guides_read: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),

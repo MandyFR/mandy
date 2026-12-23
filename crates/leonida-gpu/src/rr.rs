@@ -113,12 +113,36 @@ pub(crate) fn broke(why: &str, detail: impl std::fmt::Display) {
     }
 }
 
+/// Frames that asked for ray reconstruction and got Super Resolution, since the last line that
+/// counts them and since the last report.
+static FELL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts such a frame; said at most once a minute, the first one with its reason alone
+/// ([`fell_back`]).
+fn count_fallen(why: &'static str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static SAID_AT: AtomicU64 = AtomicU64::new(1);
+    FELL[1].fetch_add(1, Relaxed);
+    let fallen = FELL[0].fetch_add(1, Relaxed) + 1;
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let last = SAID_AT.load(Relaxed);
+    if gbuffer::said_now(last, now) && SAID_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        FELL[0].fetch_sub(fallen, Relaxed);
+        tracing::info!(
+            frames = fallen,
+            "DLSS Ray Reconstruction: asked for, and these frames had Super Resolution since the last such line \
+             (the last one: {why})"
+        );
+    }
+}
+
 /// What the last dispatch that asked for ray reconstruction got: said
 /// when it changes.
 pub(crate) fn fell_back(why: Option<&'static str>) {
     let was = std::mem::replace(&mut *FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()), why);
     match why {
         Some(why) => {
+            count_fallen(why);
             SAID_ACTIVE.store(false, Relaxed);
             if was != Some(why) {
                 tracing::info!("DLSS Ray Reconstruction: Super Resolution this frame ({why})");
@@ -164,6 +188,15 @@ pub(crate) fn inputs(
     Ok((guides, camera))
 }
 
+/// For the F3 display: none while it is not asked for, else whether the last frame had it.
+pub(crate) fn runs() -> Option<bool> {
+    asked().then(|| {
+        wanted()
+            && crate::dlss::upscaler() == crate::dlss::DLSS
+            && FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    })
+}
+
 /// For the settings menu.
 pub fn status() -> String {
     if !asked() {
@@ -192,6 +225,7 @@ pub(crate) fn report() {
         let (with_hit, without_hit) = hit::take_counts();
         tracing::info!(
             reconstructed = n,
+            super_resolution_instead = FELL[1].swap(0, Relaxed),
             with_hit_distance = with_hit,
             without_hit_distance = without_hit,
             broken = BROKEN.load(Relaxed),

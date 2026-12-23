@@ -354,6 +354,20 @@ fn holds(layout: u32, access: u32) -> bool {
     }
 }
 
+/// Whether a shader reads a texture in host layout `layout` as it is.
+pub(crate) fn shader_reads(layout: u32) -> bool {
+    holds(layout, ACCESS_SHADER_RESOURCE)
+}
+
+/// The host side, in place of UNDEFINED, of an entry that lets go of a
+/// texture a shader of the layer's reads later in the frame: its layout
+/// `layout` where that holds the read, else (a target's) GENERIC_READ, and
+/// in both the read made visible to it.
+fn let_go_readable(layout: u32) -> (u32, u32, u32) {
+    let layout = if shader_reads(layout) { layout } else { LAYOUT_GENERIC_READ };
+    (layout, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING)
+}
+
 /// The texture barriers that take host texture `texture` of a title
 /// texture, at a submission (ahead of or behind its lists: the layouts it
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
@@ -1012,13 +1026,13 @@ impl Read {
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         // A ray reconstruction guide target let go before the guides are read
-        // (`crate::rr::gbuffer::keeps_guide_layout`): left in its layout.
+        // (`crate::rr::gbuffer::keeps_guide_layout`): left where a shader reads it.
         if r.layout[1] == LAYOUT_UNDEFINED
             && r.layout[0] != LAYOUT_UNDEFINED
             && let Some(slot) = crate::rr::gbuffer::guide_slot(r.resource)
             && crate::rr::gbuffer::keeps_guide_layout(r.layout, r.flags, copy.pooled(), crate::resource::alias_of(resource).is_some())
         {
-            after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
+            after = let_go_readable(before.0);
             crate::rr::gbuffer::guide_layout_kept(slot);
         }
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
@@ -2692,6 +2706,19 @@ mod tests {
         assert_eq!(refine(&mut barriers, 1), [0, 2]);
         let before: Vec<u32> = barriers.iter().map(|t| t.sync[0]).collect();
         assert_eq!(before, [SYNC_RENDER_TARGET, SYNC_DEPTH_STENCIL, SYNC_RENDER_TARGET, SYNC_ALL, SYNC_ALL, SYNC_ALL]);
+    }
+
+    #[test]
+    fn a_guide_let_go_is_left_where_a_shader_reads_it() {
+        let read = |layout| (layout, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING);
+        // In a layout a shader reads: it stays there.
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert_eq!(let_go_readable(layout), read(layout));
+        }
+        // Out of a target's or a copy's: taken to one.
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST, LAYOUT_RESOLVE_SOURCE] {
+            assert_eq!(let_go_readable(layout), read(LAYOUT_GENERIC_READ));
+        }
     }
 
     #[test]

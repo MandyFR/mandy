@@ -115,6 +115,85 @@ pub(crate) fn clear() {
         target.store(0, Relaxed);
     }
     *kept = None;
+    drop(kept);
+    try_again();
+}
+
+/// A G-buffer: the title's resources of its guides, and its size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Targets {
+    slots: [usize; 3],
+    size: [u32; 2],
+}
+
+/// What a guide's host layout says of reading it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Use {
+    /// A shader reads it as it is.
+    Ready,
+    /// Its texels are there, in a layout shaders do not read (a target's): a barrier takes it to one.
+    Move,
+    /// UNDEFINED: the title let it go, and nothing says what it holds.
+    Lost,
+}
+
+fn use_of(layout: u32) -> Use {
+    match layout {
+        UNDEFINED => Use::Lost,
+        layout if crate::barriers::shader_reads(layout) => Use::Ready,
+        _ => Use::Move,
+    }
+}
+
+const LOST: &str = "the title lets a G-buffer guide go before the upscaler reads it";
+const NOT_READABLE: &str = "a G-buffer guide is in a layout shaders do not read";
+
+/// The G-buffer whose guides were found not to be readable where they are read, and why.
+static UNREADABLE: Mutex<Option<(Targets, &'static str)>> = Mutex::new(None);
+
+/// The guides of a G-buffer found unreadable are looked at anew: turned on again, or the title
+/// made its upscaler's context (its targets are others from then on, maybe at the same addresses).
+pub(crate) fn try_again() {
+    *UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// A list submitted now read a guide of `of` in host layout `layout`. One no shader may read it
+/// in: Super Resolution from the next frame on, for as long as the title has this G-buffer.
+pub(crate) fn was_read(of: &Targets, layout: u32) {
+    static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&layout) {
+        said.push(layout);
+        let undefined = layout == UNDEFINED;
+        tracing::info!(
+            layout = layout as i32,
+            undefined,
+            readable = use_of(layout) == Use::Ready,
+            "DLSS Ray Reconstruction: a guide was read in this host layout (D3D12_BARRIER_LAYOUT; each said once)"
+        );
+    }
+    drop(said);
+    let why = match use_of(layout) {
+        Use::Ready => return,
+        Use::Lost => LOST,
+        Use::Move => NOT_READABLE,
+    };
+    let mut unreadable = UNREADABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if unreadable.is_none_or(|(known, _)| known != *of) {
+        *unreadable = Some((*of, why));
+        tracing::warn!(
+            layout = layout as i32,
+            "DLSS Ray Reconstruction: {why}; DLSS Super Resolution until the title makes its targets anew"
+        );
+    }
+}
+
+/// Why the guides of `of` are not to be read, if they were found so.
+fn unreadable(of: &Targets) -> Result<(), &'static str> {
+    match *UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((known, why)) if known == *of => Err(why),
+        _ => Ok(()),
+    }
 }
 
 /// The title resources of the guide slots of the G-buffer kept (0: none),
@@ -136,7 +215,8 @@ const DISCARD: u32 = 1;
 
 /// Whether a title texture barrier entry (`layout` before and after, its
 /// `flags`) that takes a guide target out of use is given to the host as
-/// leaving the texture where it is (its layout, with no access after).
+/// leaving the texture where a shader reads it (its layout, or a readable one
+/// out of a target's: `crate::barriers`).
 ///
 /// The guide decode (`super::decode`) reads these targets at the title's
 /// upscaler dispatch, after the title's own passes are done with them. Where
@@ -187,7 +267,7 @@ pub(crate) fn guide_layout_kept(slot: usize) {
 
 /// Whether a line last said at second `last` (0: never) is said again at
 /// second `now`: the first time, then at most once a minute.
-fn said_now(last: u64, now: u64) -> bool {
+pub(super) fn said_now(last: u64, now: u64) -> bool {
     last == 0 || now.saturating_sub(last) >= 60
 }
 
@@ -214,6 +294,36 @@ pub(crate) struct Guides {
     pub(crate) targets: [This; 3],
     /// The albedo target was bound sRGB.
     pub(crate) albedo_srgb: bool,
+    of: Targets,
+}
+
+impl Guides {
+    /// The barriers that take the guides to a layout the decode reads them in, and back, for a list
+    /// that reads them next. By the list's own barriers where they name a guide; one they do not
+    /// name is looked at when the list is submitted ([`was_read`]), and is taken as readable, as
+    /// the title's other inputs of its upscaler are.
+    pub(crate) fn made_readable(&self, list: &crate::host::HostList) -> Result<[Vec<crate::barriers::Texture>; 2], &'static str> {
+        let (mut there, mut back) = (Vec::new(), Vec::new());
+        for &target in &self.targets {
+            let copy = crate::resource::host_copy(target).ok_or("a G-buffer guide has no host copy")?;
+            let Some(layout) = list.layout_of_its_own(&copy) else {
+                list.reads_guide(copy, self.of);
+                continue;
+            };
+            match use_of(layout) {
+                Use::Ready => {}
+                Use::Lost => return Err(LOST),
+                Use::Move => {
+                    use crate::barriers::{ACCESS_SHADER_RESOURCE, WHOLE, around};
+                    let [to, from] = around(&copy.texture, WHOLE, layout, ACCESS_SHADER_RESOURCE);
+                    there.push(to);
+                    back.push(from);
+                    list.hold(Box::new(copy));
+                }
+            }
+        }
+        Ok([there, back])
+    }
 }
 
 /// The guides for a `render`-sized frame, or why there are none.
@@ -226,7 +336,9 @@ pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
     if targets.iter().any(|&t| !crate::resource::is_resource(t)) {
         return Err("a G-buffer target is gone");
     }
-    Ok(Guides { targets, albedo_srgb: seen.albedo_srgb })
+    let of = Targets { slots: seen.slots, size: seen.size };
+    unreadable(&of)?;
+    Ok(Guides { targets, albedo_srgb: seen.albedo_srgb, of })
 }
 
 #[cfg(test)]
@@ -269,6 +381,41 @@ mod tests {
         assert!(!keeps_guide_layout([undefined, undefined], 0, false, false));
         assert!(!keeps_guide_layout([undefined, 2], 0, false, false));
         assert!(!keeps_guide_layout([2, 6], 0, false, false));
+    }
+
+    #[test]
+    fn each_layout_of_a_guide_is_read_moved_or_left() {
+        // COMMON, GENERIC_READ, SHADER_RESOURCE and the direct queue's of these.
+        for layout in [0, 1, 6, 18, 19, 21] {
+            assert_eq!(use_of(layout), Use::Ready, "{layout}");
+        }
+        // Targets, unordered access, copies and resolves: their texels are there.
+        for layout in [2, 3, 7, 8, 9, 10] {
+            assert_eq!(use_of(layout), Use::Move, "{layout}");
+        }
+        assert_eq!(use_of(UNDEFINED), Use::Lost);
+    }
+
+    #[test]
+    fn a_gbuffer_read_undefined_guides_no_more_until_the_title_makes_another() {
+        let _held = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        try_again();
+        let of = Targets { slots: [0x10, 0x20, 0x30], size: [2560, 1440] };
+        was_read(&of, 6);
+        assert_eq!(unreadable(&of), Ok(()), "readable");
+        was_read(&of, UNDEFINED);
+        assert_eq!(unreadable(&of), Err(LOST));
+        // Its first reason stays, and a readable guide of the same G-buffer does not clear it.
+        was_read(&of, 2);
+        was_read(&of, 6);
+        assert_eq!(unreadable(&of), Err(LOST));
+        // Another G-buffer, or this one behind a new context of the upscaler: tried.
+        assert_eq!(unreadable(&Targets { size: [1920, 1080], ..of }), Ok(()));
+        try_again();
+        assert_eq!(unreadable(&of), Ok(()));
+        was_read(&of, 2);
+        assert_eq!(unreadable(&of), Err(NOT_READABLE));
+        try_again();
     }
 
     #[test]
