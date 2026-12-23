@@ -103,9 +103,17 @@ fn replaces(new: &MycpPacket, old: &[u8]) -> bool {
     }
 }
 
+/// Whether there is somebody and each can be told apart. Who is let in and has said nothing yet is no player here: what
+/// is said then goes to all, as the engine sends it.
+fn every_one_is_known(rt: &CoopRuntime) -> bool {
+    rt.door.is_some() && !rt.peers.is_empty() && !door_waits(rt)
+}
+
 /// Sends `packet` the sure way, if it is one of those and the session has it. Whether something was sent.
 fn say_surely(rt: &CoopRuntime, packet: &[u8]) -> Option<bool> {
-    rt.door.as_ref()?;
+    if !every_one_is_known(rt) {
+        return None;
+    }
     let MustArrive { only, lives_ms } = must_arrive(rt, packet)?;
     let (me, now_ms) = (rt.local_peer_id, coop_now_ms() as u32);
     let new = MycpPacket::decode(packet);
@@ -144,7 +152,7 @@ fn say_again(rt: &CoopRuntime, now_ms: u64) {
 
 /// The engine sends an event of its own choice two or three times over: not one that goes until it is there.
 fn no_second_copies(rt: &mut CoopRuntime) {
-    if rt.door.is_some() {
+    if every_one_is_known(rt) {
         let mut events = std::mem::take(&mut rt.pending_reliable_events);
         let mut hits = std::mem::take(&mut rt.pending_damage_hits);
         events.retain(|e| must_arrive(rt, &e.encoded).is_none());
