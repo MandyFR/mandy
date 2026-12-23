@@ -9,7 +9,8 @@
 // runs into them there as well: whether they are moved by it ([`look_for_a_friends_shock`]). And how far from the host its
 // cars are in the title's physics at all: one that is not would not be moved by anything ([`Views::in_the_physics`]).
 //
-// `LEONIDA_ONLINE_SHOCKS=0`: none of it. It goes once the shock itself is told.
+// A tool of research, off for players: the host's looks through all the title's vehicles at every update for each friend who
+// drives. `LEONIDA_ONLINE_SHOCKS=1`, on the PC whose log is wanted, has it. It goes once the shock itself is told.
 
 /// Off by up to so much, in metres a second.
 const OFF_BY: [f32; 7] = [0.1, 0.25, 0.5, 1.0, 1.5, 2.5, 4.0];
@@ -31,7 +32,7 @@ const FRIENDS_REACH_M: f32 = 7.5;
 
 fn shocks_are_measured() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    leonida_stays_on(&ON, "LEONIDA_ONLINE_SHOCKS")
+    cfg!(test) || *ON.get_or_init(|| switched("LEONIDA_ONLINE_SHOCKS", "1"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
