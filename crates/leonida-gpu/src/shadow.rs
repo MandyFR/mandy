@@ -2299,9 +2299,9 @@ impl Shadow {
                 // Reserved, its tiles mapped on the graphics queue before
                 // anything uses it, the copy queue's copies of its bytes
                 // included (`crate::poolheap`, "Tiles and the queues").
-                crate::poolheap::Where::Tiled(heap, tiles) => host()?
+                crate::poolheap::Where::Tiled(pieces, tiles) => host()?
                     .owned_title_buffer_reserved(size)
-                    .filter(|buffer| crate::poolheap::map(start as usize, buffer, heap, tiles)),
+                    .filter(|buffer| crate::poolheap::map(start as usize, buffer, pieces, tiles)),
             };
             if buffer.is_none() {
                 crate::poolheap::refused();

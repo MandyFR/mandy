@@ -144,6 +144,12 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// `heap` is one of the title's, for the life of the process.
+#[cfg(test)]
+pub(crate) fn test_shader_visible(heap: &'static Heap) {
+    shader_heaps_change(|heaps| heaps.push((0, 0, std::ptr::from_ref(heap) as usize)));
+}
+
 /// [`unmake_reset_views`] of `heap` alone, which is in no list: the slots made
 /// null and those left.
 #[cfg(test)]

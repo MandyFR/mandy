@@ -111,6 +111,7 @@ mod drivercache;
 pub mod disk;
 pub mod ending;
 mod deferrec;
+mod demoted;
 mod depth16;
 #[cfg(any(test, pgo_gen))]
 mod pgo_gate;
@@ -169,6 +170,7 @@ pub mod reflex;
 mod reflex_cpu;
 pub mod regions;
 mod residency;
+mod roomfirst;
 pub mod resource;
 mod cache_generations;
 pub mod root;

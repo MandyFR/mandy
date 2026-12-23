@@ -71,6 +71,11 @@ fn memory() -> Option<Memory> {
     })
 }
 
+/// Windows' commit still free, in bytes: with none left, allocations fail.
+pub(crate) fn commit_free() -> Option<u64> {
+    memory().map(|m| m.commit_free)
+}
+
 /// The process's working set and commit, in bytes (0: not known).
 fn process() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
