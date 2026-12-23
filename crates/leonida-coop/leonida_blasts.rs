@@ -19,17 +19,69 @@ fn blasts_are_found_at_home() -> bool {
 }
 
 /// The title's kinds of harm that come of an explosion, of fire, and of smoke or gas.
-const BY_BLAST: [u32; 3] = [7, 8, 15];
+const EXPLODES: u32 = 7;
+const BY_BLAST: [u32; 3] = [EXPLODES, 8, 15];
 
 /// Whether a weapon hurts by exploding, burning or its smoke. `weapon_info`: as the title keeps it.
 fn hurts_by_blast(weapon_info: u64) -> bool {
     read_weapon_info_damage_type(weapon_info).is_some_and(|kind| BY_BLAST.contains(&kind))
 }
 
-/// [`may_hurt_between_players`] for such a weapon; `None` for every other.
-fn may_blast_between_players(attacker: u64, weapon_info: u64, victim: u64, local_ped: u64, proxies: &[u64]) -> Option<bool> {
+/// [`may_hurt_between_players`] for such a weapon; `None` for every other. `told`: whether the friend `attacker` stands for
+/// has told of an explosion where `victim` is, just now: the character fires a rocket or throws a grenade by itself too, to
+/// be seen doing it, and what that one does here is nothing their player did.
+fn may_blast_between_players(
+    (attacker, weapon_info, victim): (u64, u64, u64),
+    local_ped: u64,
+    proxies: &[u64],
+    told: impl FnOnce() -> bool,
+) -> Option<bool> {
     let by_a_round = may_hurt_between_players(attacker, victim, local_ped, proxies)?;
-    (blasts_are_found_at_home() && hurts_by_blast(weapon_info)).then_some(!by_a_round)
+    if !blasts_are_found_at_home() || !hurts_by_blast(weapon_info) {
+        return None;
+    }
+    let explodes = read_weapon_info_damage_type(weapon_info) == Some(EXPLODES);
+    Some(!by_a_round && (!explodes || told()))
+}
+
+/// The explosions friends told of that were made here near this player: in whose name, and when.
+static TOLD_BLASTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// One hurts for this long, within this far of it.
+const TOLD_FOR_MS: u64 = 1_200;
+const TOLD_WITHIN_M: f32 = 40.0;
+
+/// A friend's explosion is about to be made here, in the name of the character that stands for them. What that character
+/// has in the air goes: it would burst a second time.
+fn note_a_told_blast(base: u64, rvas: &RvaTable, character: u64, at: [f32; 3]) {
+    if character <= 0x10000 || !blasts_are_found_at_home() {
+        return;
+    }
+    let me = read_local_ped(base, rvas).and_then(|ped| trainer::read_entity_basis_and_pos(ped, rvas));
+    if me.is_some_and(|(_, _, _, me)| length(minus(me, at)) <= TOLD_WITHIN_M) {
+        let now_ms = hook_monotonic_ms();
+        let mut told = TOLD_BLASTS.lock().unwrap_or_else(|e| e.into_inner());
+        told.retain(|t| t.0 != character && now_ms.saturating_sub(t.1) < TOLD_FOR_MS);
+        told.push((character, now_ms));
+    }
+    take_from_the_air(base, rvas, character);
+}
+
+/// Whether the friend `character` stands for told of an explosion near this player just now. The title asks on any thread;
+/// the list is never held over a call of its.
+fn is_told_blast(character: u64, now_ms: u64) -> bool {
+    let told = TOLD_BLASTS.lock().unwrap_or_else(|e| e.into_inner());
+    told.iter().any(|(by, ms)| *by == character && now_ms.saturating_sub(*ms) < TOLD_FOR_MS)
+}
+
+/// How near a friend's explosion is to be for a death right after it to be theirs.
+const CREDITED_WITHIN_M: f32 = 12.0;
+
+/// A friend's explosion `m` metres from this player: who dies of it dies by that friend, and is said to.
+fn credit_a_blast(peer: u32, name: &str, weapon: u32, m: f32) {
+    if m <= CREDITED_WITHIN_M && blasts_are_found_at_home() {
+        *COOP_LAST_ATTACKER.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((peer, name.to_owned(), weapon, false, Instant::now()));
+    }
 }
 
 /// Whether what a player loses by `weapon` is theirs to find, on their own PC: it explodes, burns or smokes. Of this
@@ -43,6 +95,17 @@ fn is_theirs_to_find(base: u64, rvas: &RvaTable, weapon: u32) -> bool {
     let info: extern "system" fn(u32) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
     hurts_by_blast(info(weapon))
+}
+
+/// Whether `weapon` burns or smokes: what the character of a friend is not to throw by itself.
+fn leaves_fire_or_smoke(base: u64, rvas: &RvaTable, weapon: u32) -> bool {
+    if weapon == 0 || rvas.fn_get_weapon_info == 0 {
+        return false;
+    }
+    // SAFETY: the title's own look-up by hash, as the engine calls it each update.
+    let info: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_weapon_info) as usize) };
+    read_weapon_info_damage_type(info(weapon)).is_some_and(|kind| kind != EXPLODES && BY_BLAST.contains(&kind))
 }
 
 /// The title's ways to be spared: by flames, by explosions, by smoke.
@@ -90,20 +153,28 @@ fn note_who_stands_for_the_others(characters: impl Iterator<Item = u64>) {
     STAND_FOR_THE_OTHERS.iter().for_each(|slot| slot.store(all.next().unwrap_or(0), Ordering::Release));
 }
 
-/// Looks at who made an explosion just seen. Whether it is a friend's, who told of it or will.
-fn is_a_friends_blast(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MadeBy {
+    Me,
+    /// The character that stands for a friend: they told of it, or it is one of its own that nobody is to hear of.
+    Friend,
+    Other,
+}
+
+/// Who made an explosion just seen.
+fn made_by(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) -> MadeBy {
     /// Who made it.
     const BY: u64 = 0x08;
     let by = reader.read::<u64>((blast + BY) as usize).unwrap_or(0);
     if by <= 0x10000 {
-        return false;
+        return MadeBy::Other;
     }
     if Some(by) == read_local_ped(base, rvas) {
         crate::coop::leonida_blast_is_mine(at);
         note_a_blast_of_mine(at, hook_monotonic_ms());
-        return false;
+        return MadeBy::Me;
     }
-    STAND_FOR_THE_OTHERS.iter().any(|c| c.load(Ordering::Acquire) == by)
+    if STAND_FOR_THE_OTHERS.iter().any(|c| c.load(Ordering::Acquire) == by) { MadeBy::Friend } else { MadeBy::Other }
 }
 
 #[cfg(test)]
@@ -137,18 +208,21 @@ mod leonida_blasts_tests {
         let there = [friend, 0, 0];
         for kind in BY_BLAST {
             let w = weapon(kind);
-            let may = |by, whom| may_blast_between_players(by, w.info.as_ptr() as u64, whom, me, &there);
+            let may = |by, whom| may_blast_between_players((by, w.info.as_ptr() as u64, whom), me, &there, || true);
             assert_eq!(may(me, friend), Some(false), "{kind}: my fire does nothing to who stands here for them");
             assert_eq!(may(friend, me), Some(true), "{kind}: theirs burns me here, where I see it");
+            let untold = may_blast_between_players((friend, w.info.as_ptr() as u64, me), me, &there, || false);
+            assert_eq!(untold, Some(kind != EXPLODES), "{kind}: a second rocket, of the character's own, does nothing");
             for (by, whom) in [(me, passer_by), (passer_by, me), (friend, passer_by), (me, me), (0, me)] {
                 assert_eq!(may(by, whom), None);
             }
         }
         for kind in [2, 4, 5, 6] {
             let w = weapon(kind);
-            assert_eq!(may_blast_between_players(me, w.info.as_ptr() as u64, friend, me, &there), None, "{kind}: a round, a blow");
+            let may = may_blast_between_players((me, w.info.as_ptr() as u64, friend), me, &there, || true);
+            assert_eq!(may, None, "{kind}: a round, a blow");
         }
-        assert_eq!(may_blast_between_players(me, 0, friend, me, &there), None, "with nothing");
+        assert_eq!(may_blast_between_players((me, 0, friend), me, &there, || true), None, "with nothing");
     }
 
     /// The title asks before it takes a life. In a session with the shooting on:
@@ -159,14 +233,22 @@ mod leonida_blasts_tests {
         crate::coop::host_lobby(0, "BlastHost").expect("a session");
         crate::coop::set_friendly_fire(true);
         update_coop_pvp_ped_table(me, &[friend]);
-        let (fire, gun) = (weapon(8), weapon(4));
+        let (fire, gun, rocket) = (weapon(8), weapon(4), weapon(EXPLODES));
         let asks = |by, with: &Weapon, whom| can_attacker_damage_victim_detour(by, with.info.as_ptr() as u64, whom);
         let burns = [asks(friend, &fire, me), asks(me, &fire, friend)];
         let shot = [asks(friend, &gun, me), asks(me, &gun, friend)];
+        // Their character fires a rocket of its own; then theirs bursts, far away; then beside me.
+        let mut blown_up = vec![asks(friend, &rocket, me)];
+        for far in [90.0, 6.0] {
+            note_a_told_blast(super::fake_title::BASE, &t.table, friend, [far, 0.0, 0.0]);
+            blown_up.push(asks(friend, &rocket, me));
+        }
+        TOLD_BLASTS.lock().unwrap().clear();
         clear_coop_pvp_ped_table();
         crate::coop::leave_lobby();
         assert_eq!(burns, [1, 0], "their fire burns me, mine does nothing to who stands here for them");
         assert_eq!(shot, [0, 1], "a round is the other way round");
+        assert_eq!(blown_up, [0, 0, 1], "only by what they told of");
     }
 
     #[test]
@@ -188,16 +270,62 @@ mod leonida_blasts_tests {
 
     #[test]
     fn a_weapon_that_burns_or_explodes_sends_no_hit() {
-        static WEAPONS: OnceLock<[usize; 2]> = OnceLock::new();
+        static WEAPONS: OnceLock<[usize; 3]> = OnceLock::new();
         extern "system" fn info(hash: u32) -> u64 {
-            WEAPONS.get().unwrap()[usize::from(hash == 0xB077)] as u64
+            WEAPONS.get().unwrap()[[0x6370, 0xB077, 0x60C4].iter().position(|w| *w == hash).unwrap()] as u64
         }
-        let _ = WEAPONS.set([4, 8].map(|kind| Box::leak(Box::new(weapon(kind))).info.as_ptr() as usize));
+        let _ = WEAPONS.set([4, 8, EXPLODES].map(|kind| Box::leak(Box::new(weapon(kind))).info.as_ptr() as usize));
         let base = super::fake_title::BASE;
         let table = RvaTable { fn_get_weapon_info: info as *const () as u64 - base, ..RvaTable::default() };
         assert!(is_theirs_to_find(base, &table, 0xB077), "a bottle");
         assert!(!is_theirs_to_find(base, &table, 0x6370), "a pistol");
         assert!(!is_theirs_to_find(base, &table, 0));
+        // Their character fires a rocket to be seen doing it, and throws no bottle of its own.
+        let fires = |weapon| flags_for_character(base, &table, crate::coop::ACT_FIRE, weapon) & crate::coop::ACT_FIRE != 0;
+        assert!(leaves_fire_or_smoke(base, &table, 0xB077) && !leaves_fire_or_smoke(base, &table, 0x6370));
+        assert!(!fires(0xB077) && fires(0x60C4) && !fires(0x6370));
+    }
+
+    /// A rocket fired from the air bursts beside a friend, 300 m from who fired it: nobody else can tell them of it.
+    #[test]
+    fn this_players_own_explosion_is_told_however_far_it_is() {
+        let t = title();
+        let (me, passer_by) = (t.player([200.0, 100.0, 20.0]), t.make(Kind::Ped, [220.0, 100.0, 20.0]));
+        let mut slots = Box::new([0u64; 32]);
+        let base = super::fake_title::BASE;
+        let table = RvaTable { g_active_explosions: slots.as_ptr() as u64 - base, ..t.table.clone() };
+        crate::coop::host_lobby(0, "FarHost").expect("a session");
+        COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
+        COOP_EXPLOSION_SCAN_SEEDED.store(true, Ordering::Release);
+        let mut all = Vec::new();
+        let mut told = |by: u64, m: f32| {
+            let mut blast = vec![0u8; 0x1B00];
+            blast[0x08..0x10].copy_from_slice(&by.to_le_bytes());
+            for (at, v) in [(0x60, 200.0 + m), (0x64, 100.0), (0x68, 20.0), (0x110C, 1.0f32)] {
+                blast[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            slots[all.len()] = blast.as_ptr() as u64;
+            all.push(blast);
+            let before = crate::coop::leonida_blasts_told();
+            scan_local_active_explosions_for_coop(base, &table, [200.0, 100.0, 20.0], 0);
+            crate::coop::leonida_blasts_told() - before
+        };
+        let told = [told(me, 300.0), told(passer_by, 300.0), told(passer_by, 90.0)];
+        crate::coop::leave_lobby();
+        COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
+        COOP_EXPLOSION_SCAN_SEEDED.store(false, Ordering::Release);
+        assert_eq!(told, [1, 0, 1]);
+    }
+
+    #[test]
+    fn a_death_by_a_friends_explosion_is_that_friends() {
+        let _alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let by = || COOP_LAST_ATTACKER.lock().unwrap().take().map(|a| (a.0, a.1, a.2));
+        by();
+        credit_a_blast(7, "Tweek", 0xB077, 30.0);
+        assert_eq!(by(), None, "too far to have done it");
+        credit_a_blast(7, "Tweek", 0xB077, 6.0);
+        assert_eq!(by(), Some((7, "Tweek".to_owned(), 0xB077)));
     }
 
     /// The title's list of explosions, and one that is over: the next one is kept in the same place.
@@ -229,12 +357,13 @@ mod leonida_blasts_tests {
         let mine = |reader: &mut _, by: u64| {
             // SAFETY: the block of this test, which nothing else has.
             unsafe { ((slots[3] + 8) as *mut u64).write(by) };
-            is_a_friends_blast(base, &table, reader, slots[3], [9.0, 0.0, 0.0])
+            made_by(base, &table, reader, slots[3], [9.0, 0.0, 0.0])
         };
         note_who_stands_for_the_others([0x20_0000, 0x30_0000].into_iter());
-        assert!(mine(&mut reader, 0x30_0000) && !mine(&mut reader, 0x40_0000) && !mine(&mut reader, 0));
+        let who = [0x30_0000, 0x40_0000, 0].map(|by| mine(&mut reader, by));
+        assert_eq!(who, [MadeBy::Friend, MadeBy::Other, MadeBy::Other]);
         note_who_stands_for_the_others(std::iter::empty());
-        assert!(!mine(&mut reader, 0x30_0000), "they left");
+        assert_eq!(mine(&mut reader, 0x30_0000), MadeBy::Other, "they left");
         COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
         COOP_EXPLOSION_SCAN_SEEDED.store(false, Ordering::Release);
     }

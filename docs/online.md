@@ -212,7 +212,9 @@ vehicle away, it is looked at whether it is all there and not on its way out alr
 once, however close they come. Where the players may shoot each other, each is hurt by them on their own PC, by what
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
-A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours.
+A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours. A rocket or a
+grenade is seen leaving the hands of the character that stands for a friend: what that one does hurts nobody, and it is
+taken out of the air when theirs bursts.
 
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
 they go out, and the others' games light one at each place and put it out with theirs. Who joins later, or comes nearer than
@@ -385,7 +387,7 @@ of the first tries, so that friends take several attempts to get in.
 
 - **To a direct host.** Anyone may knock at the port. They get a question, no longer than what they sent, a few times,
   and the sentence for an older player; no place in the session, nobody's position.
-- **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second. For 3
+- **To a player.** Explosions count only within 500 m of the character of the player who sends them, four a second. For 3
   seconds after a character jumped further than it could go - on foot, driven, flown, or caught up after a cut - its
   explosions do not count: a player cannot appear beside everyone in turn. Being brought to a friend is such a jump too,
   and changes nothing else.

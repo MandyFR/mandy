@@ -24,9 +24,11 @@ fn flames_are_shared() -> bool {
 const LIST_TAKEN: u64 = 0x08;
 const LIST_PLACES: u64 = 0x20;
 const PLACES_MOST: u32 = 4_096;
-/// In one of them: where it burns, who lit it, its number if a script did, and its marks.
+/// In one of them: where it burns, what it burns on if that is a thing and not the ground, who lit it, its number if a
+/// script did, and its marks. (Not by its kind, at 0xC4: the ground's own are 6 and 10.)
 const FIRE_EACH: u64 = 0x250;
 const FIRE_AT: u64 = 0x20;
+const FIRE_ON: u64 = 0x90;
 const FIRE_BY: u64 = 0xA0;
 const FIRE_NUMBER: u64 = 0x110;
 const FIRE_MARKS: u64 = 0x124;
@@ -69,7 +71,8 @@ struct FireHere {
     number: Option<u32>,
 }
 
-/// All that burn. Read, and nothing else.
+/// All that burn on the ground: those on a vehicle or another thing go with it, and are its owner's to say. Read, and
+/// nothing else.
 fn fires_here(base: u64, rvas: &RvaTable) -> Vec<FireHere> {
     let list = rvas.leonida_rva("ground_fires");
     if list == 0 {
@@ -92,6 +95,9 @@ fn fires_here(base: u64, rvas: &RvaTable) -> Vec<FireHere> {
             let kept = first + u64::from(place) * FIRE_EACH;
             let marks = reader.read::<u32>((kept + FIRE_MARKS) as usize).unwrap_or(0);
             let Some(at) = reader.read::<[f32; 3]>((kept + FIRE_AT) as usize) else { continue };
+            if reader.read::<u32>((kept + FIRE_ON) as usize).is_none_or(|thing| thing & NOBODY != NOBODY) {
+                continue;
+            }
             if place >= places || marks & BURNS == 0 || !at.iter().all(|c| c.is_finite()) || length(at) < 1.0 {
                 continue;
             }
@@ -558,6 +564,22 @@ mod leonida_flames_tests {
         assert_eq!(places(), [off(8.3)]);
         plays(&t, [me, friend], false, 2_500, 4_000);
         assert!(places().is_empty());
+    }
+
+    /// A car a friend's explosion set on fire: its flames go with it, and are neither put out here nor told as fires of the
+    /// ground.
+    #[test]
+    fn the_flames_on_a_car_are_left_alone() {
+        let (t, me, friend) = world();
+        let car = t.make(Kind::Vehicle, off(6.0));
+        let word = |ped| title_word(BASE, &t.table, t.table.ped_pool, ped);
+        let on = title_word(BASE, &t.table, t.table.vehicle_pool, car).unwrap();
+        super::fake_fires::begins_on(off(6.5), word(friend), on);
+        super::fake_fires::begins_on(off(7.0), word(me), on);
+        says(&[(1, 20.0)]);
+        plays(&t, [me, friend], false, 1_000, 6_000);
+        assert_eq!(places(), [off(6.5), off(7.0), off(20.0)]);
+        assert!(told().is_empty());
     }
 
     /// Who comes to a fire that has burnt for a while sees it, and one the title lets go is lit again, not for ever.
