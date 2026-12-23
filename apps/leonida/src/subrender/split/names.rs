@@ -23,7 +23,10 @@
 //! the phase is looked at in steps (`super::steps`): at each step's end the
 //! names that changed are noted ([`look`]), in whole phases and in pieces, for
 //! good. A reader waits until the earlier pieces are past the last step any
-//! frame so far had the name bound in. A name no earlier step was ever seen to
+//! frame so far had the name bound in, and then reads what was noted at the end
+//! of the piece's last step, never the context while its thread writes it: within
+//! a step a pass may bind something else and put back what was there, which no
+//! step's end shows. A name no earlier step was ever seen to
 //! bind, and which the whole phase was never seen to read as nothing there, is
 //! waited for until every earlier piece has ended: then what is there is
 //! certain.
@@ -91,7 +94,7 @@ pub(super) const LEARN: u32 = 120;
 const AGAIN: u32 = 30;
 const AGAIN_MOST: u32 = 3_840;
 
-/// `LEONIDA_PHASE_SPLIT_NAMES=0`: a name is given as it stands in the earlier
+/// `LEONIDA_PHASE_SPLIT_NAMES=0`: a name is given as it last stood in the earlier
 /// pieces, waited for no more than until the first has begun, and what turns out
 /// wrong is only counted. It says what the waits cost; the picture may be wrong.
 #[cfg(not(test))]
@@ -285,17 +288,27 @@ unsafe fn descriptor(name: usize, at: usize) -> [u64; 4] {
     }
 }
 
-/// The first word of the descriptor of the view that stands under `name` (0: there
-/// is none, or the title's own bytes).
+/// What the view at `at` under `name` shows, in one word: another view of the same
+/// memory (its part, its format) is another.
+///
+/// # Safety
+/// As [`descriptor`].
+unsafe fn view_word(name: usize, at: usize) -> u64 {
+    // SAFETY: by contract.
+    unsafe { descriptor(name, at) }.iter().fold(7, |hash, &word| mix(hash, word))
+}
+
+/// [`view_word`] of the view that stands under `name` (0: there is none, or the
+/// title's own bytes).
 ///
 /// # Safety
 /// `context` is this thread's; what stands under the name was just bound or read.
-unsafe fn first_word(context: usize, name: usize) -> u64 {
+unsafe fn word_under(context: usize, name: usize) -> u64 {
     // SAFETY: by contract.
     unsafe {
         let at = slot(context, name).read();
         let bytes = length_at(context, name).is_some_and(|len| len.read() != 0);
-        if at == 0 || at == unbound() || bytes { 0 } else { descriptor(name, at)[0] }
+        if at == 0 || at == unbound() || bytes { 0 } else { view_word(name, at) }
     }
 }
 
@@ -309,20 +322,31 @@ unsafe fn first_word(context: usize, name: usize) -> u64 {
 unsafe fn value_at(context: usize, name: usize, uploads: Option<&Uploads>) -> Value {
     // SAFETY: by contract.
     unsafe {
-        let at = slot(context, name).read_volatile();
-        if at == 0 {
-            return Value::Nothing;
-        }
-        if at == unbound() {
-            return Value::Unbound;
-        }
-        let len = length_at(context, name).map_or(0, |len| len.read_volatile());
-        if len != 0 {
-            return Value::Bytes { at, len };
-        }
-        if !is_own(context, at) {
-            return Value::View(at);
-        }
+        let len = length_at(context, name).map_or(0, |len| len.read());
+        value_of(context, name, (slot(context, name).read(), len), uploads)
+    }
+}
+
+/// What the address `at` with the length `len` beside it is, that stands or stood
+/// under `name` in the context at `context`.
+///
+/// # Safety
+/// As [`value_at`]; a view of the context's own shows what it showed then.
+unsafe fn value_of(context: usize, name: usize, (at, len): (usize, u16), uploads: Option<&Uploads>) -> Value {
+    if at == 0 {
+        return Value::Nothing;
+    }
+    if at == unbound() {
+        return Value::Unbound;
+    }
+    if len != 0 {
+        return Value::Bytes { at, len };
+    }
+    if !is_own(context, at) {
+        return Value::View(at);
+    }
+    // SAFETY: by contract.
+    unsafe {
         let bytes = descriptor(name, at);
         let (from, len) = shown(&bytes);
         let shows = uploads
@@ -343,8 +367,8 @@ struct Given {
     /// the fill has uploaded them.
     says: u64,
     uploaded: u64,
-    /// What stands under the name since, and the first word of what that view
-    /// shows. (Of the context's own: another when the piece binds its own. Of the
+    /// What stands under the name since, and what that view shows ([`view_word`]).
+    /// (Of the context's own: another when the piece binds its own. Of the
     /// title's: another if it was made anew behind the same address.)
     stands: usize,
     word: u64,
@@ -357,12 +381,13 @@ struct Kept {
     context: usize,
     ended: bool,
     /// Its names as last looked at, and those that are the context's own with
-    /// the first word of what they show.
+    /// what they show ([`view_word`]).
     seen: [usize; NAMES],
     own: Vec<(u16, u64)>,
     /// Its names at its end: what stands there, what it is, and those of the
     /// context's own whole.
     at_end: [usize; NAMES],
+    /// The lengths beside its names, as last looked at or at its end.
     lengths: [u16; NAMES],
     says: [u64; NAMES],
     made: Vec<(u16, Value)>,
@@ -412,8 +437,10 @@ impl Kept {
     /// Under the piece's lock: [`end`] takes it before the context goes.
     unsafe fn value(&self, name: usize, uploads: Option<&Uploads>) -> Option<Value> {
         if !self.ended {
+            // As last looked at, not as it is this moment: a pass may bind something
+            // for a draw and put back what was there, and no step's end shows it.
             // SAFETY: by contract.
-            return (self.context != 0).then(|| unsafe { value_at(self.context, name, uploads) });
+            return (self.context != 0).then(|| unsafe { value_of(self.context, name, (self.seen[name], self.lengths[name]), uploads) });
         }
         Some(match (self.at_end[name], self.lengths[name]) {
             (0, _) => Value::Nothing,
@@ -666,7 +693,7 @@ impl Phase {
                 // A view of the title's that is no more what it was when it was given. (Read by a fill of
                 // this frame: it is still there.)
                 // SAFETY: as said.
-                let anew = given.says != 0 && given.says & HASHED == 0 && unsafe { descriptor(name, given.stands)[0] } != given.word;
+                let anew = given.says != 0 && given.says & HASHED == 0 && unsafe { view_word(name, given.stands) } != given.word;
                 if (!right || anew) && !wrong.names.contains(&given.name) {
                     wrong.names.push(given.name);
                 }
@@ -871,9 +898,23 @@ unsafe fn viewport_now(to: &mut [u64; VIEWPORT]) {
 
 /// # Safety
 /// `context` is live: the three arrays, one behind the other.
-unsafe fn names_now(context: usize, to: &mut [usize; NAMES]) {
+unsafe fn names_now(context: usize, to: &mut [usize; NAMES], lengths: &mut [u16; NAMES]) {
     // SAFETY: by contract.
-    unsafe { std::ptr::copy_nonoverlapping(slot(context, 0), to.as_mut_ptr(), NAMES) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(slot(context, 0), to.as_mut_ptr(), NAMES);
+        lengths_now(context, lengths);
+    }
+}
+
+/// The lengths beside the names (0 for a view that is written: it has none).
+///
+/// # Safety
+/// As [`names_now`].
+unsafe fn lengths_now(context: usize, to: &mut [u16; NAMES]) {
+    for (at, from, many) in [(SRV_LENGTHS_AT, 0, SRVS), (CBV_LENGTHS_AT, SRVS + UAVS, CBVS)] {
+        // SAFETY: by contract.
+        unsafe { std::ptr::copy_nonoverlapping((context + at) as *const u16, to[from..from + many].as_mut_ptr(), many) };
+    }
 }
 
 /// This thread begins to record `here` in `context`.
@@ -894,7 +935,8 @@ pub(super) unsafe fn begin(here: &Here, context: usize) {
     if context != 0 {
         // SAFETY: by contract.
         unsafe {
-            names_now(context, &mut me.seen);
+            let me = &mut *me;
+            names_now(context, &mut me.seen, &mut me.lengths);
             me.tables[1] = tables_of(context);
         }
     }
@@ -969,7 +1011,7 @@ pub(super) unsafe fn start_empty(here: &Here) {
         }
         let moves = phase.tables_move[cut].load(Relaxed);
         for k in (0..TABLES).filter(|k| moves & 1 << k != 0) {
-            let table = before(here, phase.tables[k].load(Relaxed), |piece| if piece.ended { piece.tables[1][k] } else { tables_of(piece.context)[k] });
+            let table = before(here, phase.tables[k].load(Relaxed), |piece| piece.tables[1][k]);
             ((context + TABLES_AT + k * 8) as *mut usize).write(table);
             let changed = (context + NAMES_CHANGED_AT) as *mut u64;
             changed.write(changed.read() | TABLE_CHANGED << k);
@@ -992,7 +1034,8 @@ pub(super) unsafe fn start_empty(here: &Here) {
         me.tables = [tables_of(context); 2];
         viewport_now(&mut me.viewport[0]);
         me.viewport[1] = me.viewport[0];
-        names_now(context, &mut me.seen);
+        let me = &mut *me;
+        names_now(context, &mut me.seen, &mut me.lengths);
     }
     me.context = context;
 }
@@ -1022,7 +1065,8 @@ pub(super) unsafe fn bound_at_the_cut(here: &Here, uploads: Option<&Uploads>) {
             if now != me.seen[name] {
                 let says = value_at(context, name, uploads).says();
                 me.seen[name] = now;
-                let word = first_word(context, name);
+                me.lengths[name] = length_at(context, name).map_or(0, |len| len.read());
+                let word = word_under(context, name);
                 me.given.push(Given { name: name as u16, says, uploaded: says, stands: now, word });
             }
         }
@@ -1057,11 +1101,20 @@ pub(super) fn look(here: &Here) {
                 }
             }
         }
+        // The same address with another length.
+        let mut lengths = [0; NAMES];
+        lengths_now(context, &mut lengths);
+        if lengths != me.lengths {
+            for (name, _) in lengths.iter().zip(&me.lengths).enumerate().filter(|(_, (now, seen))| now != seen) {
+                set(&phase.bound[name], bit);
+            }
+            me.lengths = lengths;
+        }
         // The same view with something else in it.
         for (name, word) in &mut me.own {
             let at = me.seen[usize::from(*name)];
             if is_own(context, at) {
-                let now = descriptor((*name).into(), at)[0];
+                let now = view_word((*name).into(), at);
                 if now != *word {
                     *word = now;
                     set(&phase.bound[usize::from(*name)], bit);
@@ -1091,7 +1144,7 @@ pub(super) fn look(here: &Here) {
 /// `at` is a view of a live context's own that stands under `name`.
 unsafe fn note_own(own: &mut Vec<(u16, u64)>, name: usize, at: usize) {
     // SAFETY: by contract.
-    let word = unsafe { descriptor(name, at)[0] };
+    let word = unsafe { view_word(name, at) };
     match own.iter_mut().find(|o| usize::from(o.0) == name) {
         Some(known) => known.1 = word,
         None => own.push((name as u16, word)),
@@ -1164,7 +1217,7 @@ pub(super) unsafe fn end(here: &Here, uploads: Option<&Uploads>) {
     for given in &me.given {
         let (name, at) = (usize::from(given.name), given.stands);
         // SAFETY: by contract: a view that stands there is live.
-        if me.at_end[name] == at && (!is_own(context, at) || unsafe { descriptor(name, at)[0] } == given.word) {
+        if me.at_end[name] == at && (!is_own(context, at) || unsafe { view_word(name, at) } == given.word) {
             me.says[name] = given.says;
         }
     }
@@ -1428,7 +1481,8 @@ pub(crate) fn table_filled() {
             let now = slot(context, name).read();
             given.stands = now;
             me.seen[name] = now;
-            given.word = first_word(context, name);
+            me.lengths[name] = length_at(context, name).map_or(0, |len| len.read());
+            given.word = word_under(context, name);
             if is_own(context, now) {
                 note_own(&mut me.own, name, now);
                 if length_at(context, name).is_none_or(|len| len.read() == 0) {

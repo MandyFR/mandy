@@ -389,7 +389,7 @@ impl Thread<'_> {
                 Op::Upload(name, n) if is_written(*name) => {
                     let (view, to) = own_view(context, *name);
                     let bytes = descriptors(word(context + WHICH_AT).read()) + name * 32;
-                    (bytes as *mut [u64; 4]).write([(arena() + FURTHER + usize::from(*n) * 16) as u64, 16, self.frame.into(), 0]);
+                    (bytes as *mut [u64; 4]).write([(arena() + FURTHER + usize::from(*n / 64) * 16) as u64, 16, self.frame.into(), u64::from(*n % 64)]);
                     word(view + to).write(bytes);
                     slot(context, *name).write(view);
                 }
@@ -587,7 +587,12 @@ impl<'a> Frames<'a> {
         });
         known.frame_ended(self.phase, pieces, "test");
         let wrong = known.counts[Count::Wrong as usize].swap(0, Relaxed) + known.counts[Count::WrongState as usize].swap(0, Relaxed);
-        let same = recorded == self.unseen();
+        let whole = self.unseen();
+        let same = recorded == whole;
+        if !same {
+            let at = recorded.iter().zip(&whole).position(|(piece, whole)| piece != whole);
+            println!("frame {} differs at {at:?} of {}: {:?}", self.frame, whole.len(), at.map(|at| (&recorded[at], &whole[at])));
+        }
         self.frame += 1;
         (same, wrong)
     }
@@ -616,7 +621,8 @@ fn in_every_order(programs: &[(u64, bool)], orders: u64) {
 #[test]
 fn a_phase_in_pieces_records_what_the_whole_phase_does_whatever_the_threads_do() {
     let _one = one_at_a_time();
-    in_every_order(&[(3, false), (77, true), (1234, true)], 400);
+    // (5000 binds a shared table for a moment, which a later piece read in one order of a hundred.)
+    in_every_order(&[(3, false), (77, true), (1234, true), (5000, false)], 400);
 }
 
 /// The same for longer: 60 phases, 72 000 orders.
@@ -705,6 +711,53 @@ fn with_the_waits_off_the_pieces_go_through_and_what_is_wrong_is_counted() {
 }
 
 #[test]
+fn what_a_pass_binds_for_a_moment_is_read_by_no_other_piece() {
+    let _one = one_at_a_time();
+    let known = forget(0);
+    // (Two the prologue leaves alone.)
+    let (view, bytes, table) = (some_names()[2], some_names()[6], 1);
+    // Bound early for good; then, in every later step of the first pieces, something else for a moment.
+    let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+    let last = [Op::Bind(view, 3), Op::Bytes(bytes, 5), Op::Table(table, 1)];
+    let other = [Op::Unbind(view), Op::Bind(bytes, 4), Op::Table(table, 2)];
+    program[2].extend(last.iter().cloned().map(Pass::always));
+    let later = usize::from(steps::CUT_C);
+    for step in &mut program[3..later] {
+        let ops = other.iter().chain([&Op::Pause(20)]).chain(&last).cloned().collect();
+        step.push(Pass { ops, every: 1, rest: 0 });
+    }
+    program[later].push(Pass::always(Op::Draw(vec![view, bytes])));
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    assert_eq!(known.stays_whole(0, 1..4), None);
+    // No step's end shows it. (The title's own bytes are uploaded where they are read.)
+    assert_eq!(known.bound[view].load(Relaxed), 1 << 2);
+    assert_eq!(known.bound[bytes].load(Relaxed), 1 << 2 | 1 << later);
+    for n in 0..400 {
+        assert_eq!(frames.pieces(4, n), (true, 0), "frame {n}");
+    }
+}
+
+#[test]
+fn another_view_of_the_same_memory_is_bound_anew() {
+    let _one = one_at_a_time();
+    let known = forget(0);
+    let name = SRVS + 3;
+    let mut program: Program = vec![Vec::new(); STEPS_IN_LIGHTING];
+    for (step, n) in [(2, 1), (9, 2)] {
+        program[step].push(Pass::always(Op::Upload(name, n)));
+        program[step].push(Pass::always(Op::Draw(vec![name])));
+    }
+    program[36].push(Pass::always(Op::Draw(vec![name])));
+    let mut frames = Frames::new(0, &program);
+    (0..LEARN).for_each(|_| frames.whole());
+    assert_eq!(known.bound[name].load(Relaxed), 1 << 2 | 1 << 9);
+    for n in 0..200 {
+        assert_eq!(frames.pieces(4, n), (true, 0), "frame {n}");
+    }
+}
+
+#[test]
 fn a_view_made_anew_behind_its_address_is_seen() {
     let _one = one_at_a_time();
     let known = forget(0);
@@ -722,7 +775,7 @@ fn a_view_made_anew_behind_its_address_is_seen() {
         kept(0, 1).says[5] = SAYS_UNBOUND;
         let mut me = kept(0, 2);
         for (name, n) in [(5, 11), (6, 12)] {
-            let word = descriptor_of_title_view(n).read();
+            let word = view_word(name.into(), title_view(n));
             me.given.push(Given { name, says: title_view(n) as u64, uploaded: title_view(n) as u64, stands: title_view(n), word });
         }
         drop(me);
