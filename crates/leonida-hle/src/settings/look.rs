@@ -3,7 +3,7 @@
 //! it. What a row can be set to is `super::choices`'s; how it all looks is the
 //! cards' (`super::cards`).
 
-use leonida_game::settings::{Page, Target, When};
+use leonida_game::settings::{Color, Page, Target, When};
 use leonida_menu::settings::{Detail, Tone};
 
 use crate::modules::gameinput::mouse;
@@ -109,10 +109,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             (
                 "look.section.colors",
                 &[
-                    "exposure", "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint",
-                    "color_tint_strength",
+                    "exposure", "color_cine", "color_two_strip", "color_saturation", "color_contrast", "color_warmth",
+                    "color_tint", "color_tint_strength", "color_shadow_tint", "color_light_tint", "color_split",
                 ],
             ),
+            ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette"]),
         ],
     ),
     (
@@ -958,6 +959,14 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             if opt.def.target == Target::UpscalerScale && waits_for_room(opt.def.target) {
                 say(t("status.upscaler_no_room").to_owned(), Tone::Warn);
             }
+            if let Target::Color(part) = opt.def.target {
+                if part == Color::Sharpness && sharpened_twice(s) {
+                    say(t("status.sharpened_twice").to_owned(), Tone::Warn);
+                }
+                if value_of(opt).is_some_and(|v| v != 0.0) && is_finish(part) {
+                    say(interface_filtered().to_owned(), Tone::Info);
+                }
+            }
             if says_how_it_runs(opt.def.target) {
                 say(super::ours_status(opt.def.target), Tone::Info);
             }
@@ -990,6 +999,25 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
         _ => {}
     }
     out
+}
+
+/// The filters that change the picture's texture rather than its colours.
+fn is_finish(part: Color) -> bool {
+    matches!(part, Color::Clarity | Color::Sharpness | Color::Grain | Color::Vignette)
+}
+
+/// Whether the picture is sharpened by the upscaler too: the final sharpening
+/// adds to that.
+fn sharpened_twice(s: &State) -> bool {
+    let on = |key: &str| opt_of(s, key).and_then(value_of).is_some_and(|v| v != 0.0);
+    on("color_sharpness") && on("upscaler_sharpening") && upscaler_on(s)
+}
+
+/// What becomes of the title's interface under the filters: left as it is
+/// where the title gives it apart, else filtered with the picture it is in.
+fn interface_filtered() -> &'static str {
+    let apart = leonida_gpu::planes::interface_apart();
+    leonida_core::i18n::text(if apart { "status.color_interface_apart" } else { "status.color_interface_in" })
 }
 
 /// The layer's options that can say how they run (which upscaler answers, what
@@ -1165,6 +1193,8 @@ mod tests {
     const BEFORE: &[&str] = &[
         "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "gamma", "exposure", "no_vignette", "no_letterbox", "texture_sharpness", "anisotropic_16",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
+        "color_two_strip", "color_shadow_tint", "color_light_tint", "color_split", "color_clarity", "color_sharpness",
+        "color_grain", "color_vignette",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",

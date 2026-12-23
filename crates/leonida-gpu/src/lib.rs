@@ -209,6 +209,7 @@ mod texture;
 mod titleviews;
 pub mod planes;
 pub mod color;
+pub mod finish;
 mod standing;
 mod stall;
 pub use stall::card_wait;

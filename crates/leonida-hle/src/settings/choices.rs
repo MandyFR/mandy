@@ -66,10 +66,9 @@ pub(super) fn percent(share: f64) -> String {
 
 /// Whether the option's numbers are parts of a whole, shown as percents.
 fn in_percents(opt: &Opt) -> bool {
-    use leonida_game::settings::Color;
     match opt.def.target {
         Target::Sharpening | Target::NeuralStrength(Neural::Intensity | Neural::Tone | Neural::Structure | Neural::Skin) => true,
-        Target::Color(part) => !matches!(part, Color::TintHue),
+        Target::Color(part) => !part.is_hue(),
         _ => {
             let key = opt.def.key;
             key.starts_with("texture_distance_") || matches!(key, "motion_blur_scale" | "grass_lod" | "object_detail_distance")

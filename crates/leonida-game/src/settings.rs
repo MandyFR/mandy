@@ -38,7 +38,7 @@ pub enum Neural {
 /// ([`Target::Color`], `leonida_gpu::color`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
-    /// 0.5 to 1.5, 1 unchanged.
+    /// 0 (black and white) to 1.5, 1 unchanged.
     Saturation,
     /// 0.5 to 1.5, 1 unchanged.
     Contrast,
@@ -50,6 +50,34 @@ pub enum Color {
     TintStrength,
     /// The cinema look's strength, 0 (off) to 1.
     Cine,
+    /// The early colour film's strength, 0 (off) to 1.
+    TwoStrip,
+    /// The local contrast's strength, 0 (off) to 1.
+    Clarity,
+    /// The fine sharpening's strength, 0 (off) to 1.
+    Sharpness,
+    /// The shadows' hue in degrees.
+    ShadowHue,
+    /// The lights' hue in degrees.
+    LightHue,
+    /// How much of the two hues, 0 (off) to 1.
+    Split,
+    /// The film grain's strength, 0 (off) to 1.
+    Grain,
+    /// The vignette's strength, 0 (off) to 1.
+    Vignette,
+}
+
+impl Color {
+    /// Whether it is a colour (a hue in degrees) rather than an amount.
+    pub const fn is_hue(self) -> bool {
+        matches!(self, Color::TintHue | Color::ShadowHue | Color::LightHue)
+    }
+
+    /// Whether it is a strength, 0 being off.
+    pub const fn is_strength(self) -> bool {
+        !self.is_hue() && !matches!(self, Color::Saturation | Color::Contrast | Color::Warmth)
+    }
 }
 
 /// What an option sets.
@@ -159,8 +187,18 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
             Target::Color(Color::Warmth) => Some("0.0"),
-            Target::Color(Color::TintHue) => Some("orange"),
-            Target::Color(Color::TintStrength | Color::Cine) => Some("off"),
+            Target::Color(Color::TintHue | Color::LightHue) => Some("orange"),
+            Target::Color(Color::ShadowHue) => Some("teal"),
+            Target::Color(
+                Color::TintStrength
+                | Color::Cine
+                | Color::TwoStrip
+                | Color::Clarity
+                | Color::Sharpness
+                | Color::Split
+                | Color::Grain
+                | Color::Vignette,
+            ) => Some("off"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -335,7 +373,7 @@ const fn c(text: &'static str, value: f64) -> Choice {
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 const TEXTURE_SHARPNESS: &[Choice] = &[c("off", 0.0), c("soft", 1.0), c("full", 2.0)];
-/// The colour filters' saturation and contrast.
+/// The colour filters' contrast.
 const COLOR_SCALE: &[Choice] = &[
     c("0.5", 0.5),
     c("0.6", 0.6),
@@ -348,6 +386,39 @@ const COLOR_SCALE: &[Choice] = &[
     c("1.3", 1.3),
     c("1.4", 1.4),
     c("1.5", 1.5),
+];
+/// The saturation: [`COLOR_SCALE`], and down to black and white.
+const SATURATION: &[Choice] = &[
+    c("0", 0.0),
+    c("0.1", 0.1),
+    c("0.2", 0.2),
+    c("0.3", 0.3),
+    c("0.4", 0.4),
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1.0", 1.0),
+    c("1.1", 1.1),
+    c("1.2", 1.2),
+    c("1.3", 1.3),
+    c("1.4", 1.4),
+    c("1.5", 1.5),
+];
+/// The strengths the finishing filters are offered at.
+const STRENGTH: &[Choice] = &[
+    c("off", 0.0),
+    c("0.1", 0.1),
+    c("0.2", 0.2),
+    c("0.3", 0.3),
+    c("0.4", 0.4),
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1", 1.0),
 ];
 /// The tint colours, by their hue in degrees.
 pub const TINT_COLOURS: &[Choice] = &[
@@ -778,9 +849,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "color_saturation",
         page: Page::Picture,
         label: "Saturation",
-        about: "How strong the colours are on the finished picture: below 1 paler, above 1 more vivid. 1 leaves them as they are. Live.",
+        about: "How strong the colours are on the finished picture: below 1 paler, above 1 more vivid, 0 a black and white picture. 1 leaves them as they are. Live.",
         target: Target::Color(Color::Saturation),
-        choices: COLOR_SCALE,
+        choices: SATURATION,
         when: When::Now,
         env: Some("LEONIDA_COLOR_SATURATION"),
     },
@@ -845,6 +916,86 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LEONIDA_COLOR_TINT_STRENGTH"),
+    },
+    Setting {
+        key: "color_two_strip",
+        page: Page::Picture,
+        label: "Early colour film",
+        about: "The look of the first colour films, printed in two inks: skins and reds go to orange-red, skies and trees to blue-green, greys stay grey. Live; off by default.",
+        target: Target::Color(Color::TwoStrip),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_TWO_STRIP"),
+    },
+    Setting {
+        key: "color_shadow_tint",
+        page: Page::Picture,
+        label: "Shadows' colour",
+        about: "The colour the dark parts of the picture take, once Shadows and lights is above off. Live.",
+        target: Target::Color(Color::ShadowHue),
+        choices: TINT_COLOURS,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SHADOW_TINT"),
+    },
+    Setting {
+        key: "color_light_tint",
+        page: Page::Picture,
+        label: "Lights' colour",
+        about: "The colour the bright parts of the picture take, once Shadows and lights is above off. Live.",
+        target: Target::Color(Color::LightHue),
+        choices: TINT_COLOURS,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_LIGHT_TINT"),
+    },
+    Setting {
+        key: "color_split",
+        page: Page::Picture,
+        label: "Shadows and lights",
+        about: "How much of the two colours above goes into the picture: one in the shadows, the other in the lights, at the same brightness. Live; off by default.",
+        target: Target::Color(Color::Split),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SPLIT"),
+    },
+    Setting {
+        key: "color_clarity",
+        page: Page::Picture,
+        label: "Clarity",
+        about: "Brings out the relief: walls, foliage, faces, without lines around things. A little of the card's time. Live; off by default.",
+        target: Target::Color(Color::Clarity),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_CLARITY"),
+    },
+    Setting {
+        key: "color_sharpness",
+        page: Page::Picture,
+        label: "Final sharpness",
+        about: "Sharpens the finished picture, whatever the upscaler. It adds to the upscaler's own sharpening (upscaler_sharpening): one of the two is enough. Live; off by default.",
+        target: Target::Color(Color::Sharpness),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SHARPNESS"),
+    },
+    Setting {
+        key: "color_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "A fine grain over the picture, as on film: none in black nor in white. Live; off by default.",
+        target: Target::Color(Color::Grain),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_GRAIN"),
+    },
+    Setting {
+        key: "color_vignette",
+        page: Page::Picture,
+        label: "Darker corners",
+        about: "Darkens the picture towards its corners, as a camera's lens does. The game's own can be taken away (no_vignette). Live; off by default.",
+        target: Target::Color(Color::Vignette),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_VIGNETTE"),
     },
     Setting {
         key: "no_vignette",
