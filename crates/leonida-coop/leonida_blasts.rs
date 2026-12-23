@@ -6,8 +6,8 @@
 // there may have been none, or where they had long stepped out of them. A round is found on the shooter's PC, for they
 // aim; nobody aims a fire. So with these a player is hurt by what is there in their own game, where they truly are, by
 // their own title, once:
-// - what stands here for a friend is spared by all of it, and nothing of it is sent ([`spare_from_blasts`],
-//   [`is_theirs_to_find`]);
+// - what stands here for a friend is spared by all of it, and nothing of it is sent ([`is_theirs_to_find`],
+//   and `keep_character_from_harm` in `leonida_owner.rs`);
 // - a friend's explosion here hurts this player, and a friend's rounds here still do not ([`may_blast_between_players`]).
 //
 // `LEONIDA_ONLINE_BLASTS=0`: as before.
@@ -64,6 +64,9 @@ fn note_a_told_blast(base: u64, rvas: &RvaTable, character: u64, at: [f32; 3]) {
         told.push((character, now_ms));
     }
     take_from_the_air(base, rvas, character);
+    if let Some(peer) = player_of(character) {
+        thrown_bursts(base, rvas, peer, at);
+    }
 }
 
 /// Whether the friend `character` stands for told of an explosion near this player just now. The title asks on any thread;
@@ -108,34 +111,6 @@ fn leaves_fire_or_smoke(base: u64, rvas: &RvaTable, weapon: u32) -> bool {
     read_weapon_info_damage_type(info(weapon)).is_some_and(|kind| kind != EXPLODES && BY_BLAST.contains(&kind))
 }
 
-/// The title's ways to be spared: by flames, by explosions, by smoke.
-const SPARED_BY_BLASTS: u32 = 1 << 1 | 1 << 6 | 1 << 9;
-
-/// The character that stands for a friend is spared by explosions and fire here, while this player's rounds do hurt it.
-/// Each update: the engine takes off what spares it twice a second.
-fn spare_from_blasts(base: u64, rvas: &RvaTable, ped: u64, hurt_by_rounds: bool) {
-    if !hurt_by_rounds || !blasts_are_found_at_home() || ped <= 0x10000 || rvas.fn_set_damage_proof_comp_flag == 0 {
-        return;
-    }
-    let has = proofs_of(base, rvas, entity_number(rvas, ped));
-    let now = has.and_then(|comp| trainer::safe_read::<u32>((comp + 0x10) as usize)).unwrap_or(0);
-    let wanting = SPARED_BY_BLASTS & !now;
-    if wanting == 0 || (has.is_none() && rvas.fn_get_or_create_damage_proof_comp == 0) {
-        return;
-    }
-    // SAFETY: the title's own calls, as `call_damage_proof` makes them.
-    let (get_or_create, set): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
-        (
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
-            std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
-        )
-    };
-    let comp = has.unwrap_or_else(|| get_or_create(ped));
-    if comp > 0x10000 {
-        (0..32u32).filter(|bit| wanting & (1 << bit) != 0).for_each(|bit| set(comp, bit, 1));
-    }
-}
-
 /// An explosion of the title's by where it is kept and when it was born: the next one takes the place of one that is
 /// over, and was taken for the same, for eight seconds, and told to nobody.
 fn blast_id(reader: &mut trainer::FastSafeReader, blast: u64) -> u64 {
@@ -145,12 +120,23 @@ fn blast_id(reader: &mut trainer::FastSafeReader, blast: u64) -> u64 {
     blast ^ u64::from(born).rotate_left(40)
 }
 
-/// The characters that stand for the others here, by address, for what the title does in their name.
+/// The characters that stand for the others here, by address, for what the title does in their name; and whose each is.
 static STAND_FOR_THE_OTHERS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static STAND_FOR: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
-fn note_who_stands_for_the_others(characters: impl Iterator<Item = u64>) {
-    let mut all = characters.filter(|c| *c > 0x10000);
-    STAND_FOR_THE_OTHERS.iter().for_each(|slot| slot.store(all.next().unwrap_or(0), Ordering::Release));
+fn note_who_stands_for_the_others(characters: impl Iterator<Item = (u32, u64)>) {
+    let mut all = characters.filter(|c| c.1 > 0x10000);
+    for (slot, whose) in STAND_FOR_THE_OTHERS.iter().zip(&STAND_FOR) {
+        let (peer, character) = all.next().unwrap_or((0, 0));
+        whose.store(peer, Ordering::Release);
+        slot.store(character, Ordering::Release);
+    }
+}
+
+/// The player `character` stands for, on the title's main thread.
+fn player_of(character: u64) -> Option<u32> {
+    let i = STAND_FOR_THE_OTHERS.iter().position(|c| character > 0x10000 && c.load(Ordering::Acquire) == character)?;
+    Some(STAND_FOR[i].load(Ordering::Acquire))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,18 +239,19 @@ mod leonida_blasts_tests {
 
     #[test]
     fn a_friends_character_is_spared_by_fire_and_not_by_rounds() {
+        const ALL: u32 = FIRE | BLASTS | STEAM_AND_SMOKE;
         let t = title();
         let friend = t.make(Kind::Ped, [10.0, 0.0, 0.0]);
-        spare_from_blasts(super::fake_title::BASE, &t.table, friend, true);
-        assert_eq!(proofs(friend), SPARED_BY_BLASTS);
-        assert_eq!(proofs(friend) & 1, 0, "rounds");
-        // The engine takes it all off now and then: it is there again by the next update.
-        set_proofs(friend, 1 << 3);
-        spare_from_blasts(super::fake_title::BASE, &t.table, friend, true);
-        assert_eq!(proofs(friend), SPARED_BY_BLASTS | 1 << 3, "and what was there stays");
+        for before in [0, FIRE, 1 << 7] {
+            // (The engine takes it all off now and then: it is there again by the next update.)
+            set_proofs(friend, before);
+            keep_character_from_harm(super::fake_title::BASE, &t.table, friend, true);
+            assert_eq!(proofs(friend) & ALL, ALL);
+            assert_eq!(proofs(friend) & 1, 0, "rounds");
+        }
         // With the shooting off it is spared by everything already (`call_damage_proof`).
         set_proofs(friend, 0);
-        spare_from_blasts(super::fake_title::BASE, &t.table, friend, false);
+        keep_character_from_harm(super::fake_title::BASE, &t.table, friend, false);
         assert_eq!(proofs(friend), 0);
     }
 
@@ -359,7 +346,7 @@ mod leonida_blasts_tests {
             unsafe { ((slots[3] + 8) as *mut u64).write(by) };
             made_by(base, &table, reader, slots[3], [9.0, 0.0, 0.0])
         };
-        note_who_stands_for_the_others([0x20_0000, 0x30_0000].into_iter());
+        note_who_stands_for_the_others([(1, 0x20_0000), (2, 0x30_0000)].into_iter());
         let who = [0x30_0000, 0x40_0000, 0].map(|by| mine(&mut reader, by));
         assert_eq!(who, [MadeBy::Friend, MadeBy::Other, MadeBy::Other]);
         note_who_stands_for_the_others(std::iter::empty());

@@ -610,13 +610,18 @@ fn keep_from(base: u64, rvas: &RvaTable, entity: u64, bits: u32) {
 /// Another player's character here is hurt by this player's rounds and blows alone, and only where that is found and sent:
 /// never by a fall, a car, fire, or an explosion, which each finds at home.
 fn keep_character_from_harm(base: u64, rvas: &RvaTable, ped: u64, hurt_by_me: bool) {
-    if !hurt_by_me || !harm_is_the_owners() {
-        return;
+    let mut bits = 0;
+    if harm_is_the_owners() {
+        let sits = read_ped_vehicle_ptr(base, rvas, ped).is_some();
+        bits |= FIRE | CRASHES | STEAM_AND_SMOKE | if sits { BLASTS } else { 0 };
     }
-    let sits = read_ped_vehicle_ptr(base, rvas, ped).is_some();
-    // (A blast is found by who stands in it: `leonida_blasts.rs`.)
-    let bits = FIRE | CRASHES | STEAM_AND_SMOKE | if sits || blasts_are_found_at_home() { BLASTS } else { 0 };
-    keep_from(base, rvas, ped, bits);
+    // A blast and a fire are found by who stands in them (`leonida_blasts.rs`).
+    if blasts_are_found_at_home() {
+        bits |= FIRE | BLASTS | STEAM_AND_SMOKE;
+    }
+    if hurt_by_me && bits != 0 {
+        keep_from(base, rvas, ped, bits);
+    }
 }
 
 /// Whether the vehicle of player `peer` is blowing up here, by their word: what becomes of their character in it is no hit
@@ -783,7 +788,8 @@ fn step_shields(base: u64, rvas: &RvaTable, now: &HarmNow) {
         && trainer::read_entity_basis_and_pos(now.local_veh, rvas)
             .zip(read_entity_velocity_direct(base, rvas, now.local_veh))
             .is_some_and(|((_, _, _, at), mine)| {
-                now.vehicles.iter().any(|v| near(v.at, at, IN_REACH_M) && light_touch(mine, v.goes))
+                // (Not the very one they drive, which the other has left.)
+                now.vehicles.iter().any(|v| v.veh != now.local_veh && near(v.at, at, IN_REACH_M) && light_touch(mine, v.goes))
             });
     let own_veh = if now.drives { now.local_veh } else { 0 };
     shield(base, rvas, 0, now.local_ped, blast | me);

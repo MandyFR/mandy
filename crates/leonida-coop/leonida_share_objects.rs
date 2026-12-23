@@ -228,6 +228,7 @@ fn step_objects(title: &Title<'_>, session: bool, free: bool) {
                 true
             }
             0 => false,
+            uid if uid & THROWN_UID != 0 => thrown_is_there(title, uid, entity),
             uid => crate::share::with(|s| s.theirs.made(uid, entity, title.number(entity))),
         };
         if !wanted {

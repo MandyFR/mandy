@@ -162,7 +162,8 @@ impl World for Title<'_> {
     fn room(&self, kind: ThingKind, thing: &Thing) -> bool {
         // A vehicle made inside another throws both about.
         let nothing_near = |pool, metres| {
-            trainer::find_nearby_entities_in_pool(self.base, self.rvas, pool, thing.pos, metres, &[], 1).is_empty()
+            let hidden = those_out_of_sight();
+            trainer::find_nearby_entities_in_pool(self.base, self.rvas, pool, thing.pos, metres, &hidden, 1).is_empty()
         };
         // (It runs into nothing until there is none: `leonida_through.rs`.)
         kind != ThingKind::Vehicle
@@ -351,6 +352,9 @@ fn step_share(base: u64, rvas: &RvaTable, tick: u64) {
     let free = settled && !crate::creation::queued() && no_vehicle_asked();
     if settled {
         step_objects(&title, session, free);
+    }
+    if session && settled {
+        step_thrown(&title, me);
     }
     let own = (session && tick % LOOK_EVERY == 0)
         .then(|| {

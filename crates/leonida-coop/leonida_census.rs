@@ -3,7 +3,7 @@
 //
 // What a guest can be shown of the host's world is what the host's game has at that moment, and a guest's game has room for
 // so many more. Neither is known but from the title's own tables while it runs. The line also says how long it takes to
-// read all of it, the way the streets are read for a guest. Nothing is changed.
+// read all of it. Nothing is changed. Only when asked for (`LEONIDA_ONLINE_CENSUS=1`): downtown it takes a few milliseconds.
 
 const CENSUS_EVERY_MS: u64 = 30_000;
 /// Where one ring around the player ends and the next begins, in metres; the last has no end.
@@ -69,7 +69,6 @@ fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
             continue;
         }
         read += 1;
-        let _ = std::hint::black_box((read_entity_model_hash64(veh), read_veh_damage_snapshot(base, rvas, veh, true)));
         let has_driver = read_veh_driver_ped_safe(base, rvas, veh).is_some();
         let sort = match read_vehicle_type(veh, rvas) {
             _ if is_mission_entity(base, rvas, veh) => &mut missions,
@@ -89,6 +88,9 @@ fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
     let [mut walk, mut stand, mut ride, mut dead, mut animals] =
         ["people who walk", "who stand or sit", "in vehicles", "dead", "animals"].map(Sort::new);
     for (away, ped) in all(rvas.ped_pool) {
+        if is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) {
+            continue;
+        }
         if in_view(ped) && read_ped_vehicle_ptr(base, rvas, ped).is_none() {
             seen_people.away_m.push(away);
         }
@@ -128,6 +130,7 @@ fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
         ("people", rvas.ped_pool),
         ("objects", rvas.object_pool),
         ("held by scripts", rvas.g_script_entity_ext_pool),
+        ("script handles", rvas.leonida_rva("script_handles")),
     ]
     .map(|(name, pool)| {
         let (has, most) = census_room(base, rvas, pool);
@@ -138,10 +141,11 @@ fn census(base: u64, rvas: &RvaTable, me: [f32; 3]) -> String {
         &things, &bodies, &moving,
     ];
     format!(
-        "{} (0-50/50-100/100-150/150-300/300-600 m/beyond); the title's room: {}; read in {} us, {read} vehicles in {} us, the \
+        "{} (0-50/50-100/100-150/150-300/300-600 m/beyond); the title's room: {}, {} kept from harm; read in {} us, {read} vehicles in {} us, the \
          people in {} us, the objects in {} us",
         sorts.map(Sort::says).join(", "),
         rooms.join(", "),
+        how_many_are_kept(base, rvas),
         looked.as_micros(),
         cars_read.as_micros(),
         people_read.as_micros(),
@@ -156,6 +160,10 @@ fn dist3m(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// Says it when it is time.
 fn step_census(base: u64, rvas: &RvaTable) {
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| switched("LEONIDA_ONLINE_CENSUS", "1")) {
+        return;
+    }
     let now_ms = hook_monotonic_ms();
     if !crate::coop::is_active() || now_ms.saturating_sub(LAST_MS.load(Ordering::Relaxed)) < CENSUS_EVERY_MS {
         return;
@@ -188,7 +196,7 @@ mod leonida_census_tests {
             "2 who stand or sit (1/1/0/0/0/0; 60 m at most)",
             "1 in vehicles (1/0/0/0/0/0; 10 m at most)",
             "1 objects (0/1/0/0/0/0; 70 m at most)",
-            " of 24 vehicles, ",
+            " of 700 vehicles, ",
         ] {
             assert!(line.contains(part), "{part:?} is not in {line:?}");
         }
