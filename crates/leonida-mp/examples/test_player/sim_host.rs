@@ -41,6 +41,8 @@ pub struct Guest {
     pub climbing: u32,
     /// The states on the way down at more than 5 m/s.
     pub falling: u32,
+    /// How they were in the air, one after the other.
+    pub air: Vec<u8>,
     pub shots: u32,
     pub cars: Vec<u64>,
     pub weapons: Vec<u32>,
@@ -309,6 +311,14 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                         g.race.push((dist_to_finish_m, finished, elapsed_ms));
                     }
                 }
+                MycpPacket::Looks(p) => {
+                    pass_on(sock, &door, &guests, p.peer_id, bytes);
+                    if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id)
+                        && g.air.last().copied().unwrap_or(0) != p.air()
+                    {
+                        g.air.push(p.air());
+                    }
+                }
                 MycpPacket::Doors(p) => {
                     pass_on(sock, &door, &guests, p.peer_id, bytes);
                     if let Some(g) = guests.iter_mut().find(|g| g.id == p.peer_id) {
@@ -437,6 +447,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         tumbling: 0,
         climbing: 0,
         falling: 0,
+        air: Vec::new(),
         shots: 0,
         cars: Vec::new(),
         weapons: Vec::new(),

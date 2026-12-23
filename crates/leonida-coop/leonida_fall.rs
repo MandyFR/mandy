@@ -104,20 +104,24 @@ fn falls_with_its_player(
     if !falls_are_shown() {
         return false;
     }
+    let air = if parachutes_are_shown() { crate::coop::leonida_air_of(peer_id) } else { 0 };
     let mut all = FALLS.lock().unwrap_or_else(|e| e.into_inner());
     let at = all.iter().position(|x| (x.peer_id, x.ped) == (peer_id, ped));
     let was = at.is_some_and(|i| all[i].down_ms.is_none());
-    let falling = is_falling(was, f.vel[2], || has_floor(base, rvas, ped, f.to));
+    // (Under a parachute they may come down as slowly as they like.)
+    let floor = || has_floor(base, rvas, ped, f.to);
+    let falling = (air != 0 && (was || !floor())) || is_falling(was, f.vel[2], floor);
     watch_a_fall(base, rvas, (peer_id, ped), f, falling, now_ms);
+    if at.is_none() && falling {
+        all.retain(|x| x.peer_id != peer_id);
+        all.push(Fall { peer_id, ped, since_ms: now_ms, down_ms: None });
+        stops_walking(base, rvas, peer_id, ped);
+    }
+    glides_with_its_player(base, rvas, (peer_id, ped), air, f, now_ms); // (`leonida_parachute.rs`)
     let i = match at {
         Some(i) => i,
         None if !falling => return false,
-        None => {
-            all.retain(|x| x.peer_id != peer_id);
-            all.push(Fall { peer_id, ped, since_ms: now_ms, down_ms: None });
-            stops_walking(base, rvas, peer_id, ped);
-            all.len() - 1
-        }
+        None => all.len() - 1,
     };
     if falling {
         all[i].down_ms = None;

@@ -121,6 +121,9 @@ Faux joueur de test pour le multijoueur.
                                  40 m à 14 s, sans s'être tenu en l'air avant ; renversé à
                                  20 s, se relève à 23 s ; grimpe de 2,5 m à 25 s et redescend ; un
                                  tour de 29 s, recommencé
+                      parachute  à 12 m de l'hôte, saute de 200 m à 3 s, ouvre à 6 s, se laisse porter,
+                                 largue à 12 s, ouvre l'autre à 13,5 s et se pose vers 26 s ; marche ;
+                                 un tour de 32 s, recommencé
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate
@@ -168,6 +171,7 @@ pub enum Scenario {
     Race,
     Heights,
     Falls,
+    Parachute,
     Things,
     Gift,
     Throw,
@@ -203,6 +207,7 @@ impl Scenario {
             "course" => Self::Race,
             "hauteur" => Self::Heights,
             "chute" => Self::Falls,
+            "parachute" => Self::Parachute,
             "objets" => Self::Things,
             "cadeau" => Self::Gift,
             "lance" => Self::Throw,

@@ -75,6 +75,8 @@ pub(crate) mod fake_title {
         Loose(i32, i32),
         StoodUp,
         MayGoLoose(bool),
+        /// What was done with a parachute.
+        Air(&'static str),
     }
 
     pub(crate) struct Title {
@@ -627,6 +629,10 @@ pub(crate) mod fake_title {
         let least = floor(is);
         if is[2] <= least {
             (is[2], goes[2]) = (least, 0.0);
+            if at::<u32>(beside(entity), AIR) != 0 {
+                set_air(entity, 0);
+                did(Did::Air("lands"));
+            }
         }
         set_place(entity, is);
         set_speed_of(entity, goes);
@@ -648,12 +654,17 @@ pub(crate) mod fake_title {
 
     extern "system" fn tasks_of(number: u32) -> u64 {
         let Some(ped) = by_number(number).filter(|e| slot(*e).0 == Kind::Ped) else { return 0 };
+        put(beside(ped) + 0x200, 0x660, beside(ped));
         put(beside(ped) + 0x200, 0x668, beside(ped));
         beside(ped) + 0x200
     }
 
-    /// It begins for two updates, falls, and lands for twenty.
+    /// The parachute's, while there is one; and the fall: it begins for two updates, falls, and lands for twenty.
     extern "system" fn find_task(tasks: u64, which: u32) -> u64 {
+        if which == 0x44 {
+            put(tasks, CHUTE_TASK, find_task as *const () as u64);
+            return if at::<u32>(tasks, AIR) == 0 { 0 } else { tasks + CHUTE_TASK as u64 };
+        }
         let (falls, since) = (at::<u32>(tasks, FALL) != 0, at::<u32>(tasks, FALL_SINCE));
         let state = match (falls, since) {
             (true, 0..=1) => 0u32,
@@ -675,6 +686,58 @@ pub(crate) mod fake_title {
         put(beside(ped) + 0x828, 0, u64::from(at::<u32>(beside(ped), FALL)) << 3);
         put(beside(ped) + 0x828, 0x18, 0u64);
         beside(ped) + 0x828 - 0xE40
+    }
+
+    // ---- Parachutes ----
+
+    /// How a character is in the air, as [`super::own_air`] tells it, behind it; its task, and where that steers to.
+    const AIR: usize = 0x700;
+    const CHUTE_TASK: usize = 0x710;
+    const STEERED: usize = 0x720;
+
+    pub(crate) fn set_air(ped: u64, air: u8) {
+        put(beside(ped), AIR, u32::from(air));
+    }
+
+    pub(crate) fn steered(ped: u64) -> [f32; 3] {
+        at(beside(ped), STEERED)
+    }
+
+    /// The title looks at none of this: a character without tasks ends the game.
+    extern "system" fn air_state(ped: u64) -> i32 {
+        assert_ne!(at::<u64>(beside(ped) + 0x200, 0x660), 0, "it was looked at first");
+        at::<i32>(beside(ped), AIR) - 1
+    }
+
+    extern "system" fn jumps(handle: *const trainer::ScriptHandle) {
+        // SAFETY: what the engine gives the title.
+        set_air(unsafe { (*handle).0[0] }, 1);
+        did(Did::Air("jumps"));
+    }
+
+    extern "system" fn free_fall(ped: u64, on: u8, _: u16) {
+        if on == 0 {
+            set_air(ped, 0);
+            did(Did::Air("stops"));
+        }
+    }
+
+    extern "system" fn opens(ped: u64, on: u8, _: u16) {
+        let is = at::<u32>(beside(ped), AIR);
+        if on == 0 && is != 0 {
+            set_air(ped, 1);
+            did(Did::Air("shut"));
+        } else if on != 0 && is == 1 {
+            set_air(ped, 3);
+            did(Did::Air("open"));
+        }
+    }
+
+    extern "system" fn steers(task: u64, whom: u64, to: *const trainer::Vec4A) {
+        assert!(whom == 0 && to.is_aligned(), "as the title reads it");
+        // SAFETY: what the engine gives the title.
+        let [x, y, z, _] = unsafe { (*to).0 };
+        put(task - CHUTE_TASK as u64, STEERED, [x, y, z]);
     }
 
     // ---- What the tests do ----
@@ -992,6 +1055,23 @@ pub(crate) mod fake_title {
             self.table.leonida_set_rva("ped_tasks_of", of(tasks_of as *const ()));
             self.table.leonida_set_rva("find_task", of(find_task as *const ()));
             self.table.fn_get_ped_slot25_comp = of(marks_of as *const ());
+        }
+
+        /// The characters can jump out of an aeroplane. One that comes to the ground has landed ([`falls_for`]).
+        pub(crate) fn has_parachutes(&mut self) {
+            let of = |f: *const ()| f as u64 - BASE;
+            for (name, f) in [
+                ("ped_parachute_state", air_state as *const ()),
+                ("task_parachute", jumps as *const ()),
+                ("ped_set_free_fall", free_fall as *const ()),
+                ("ped_open_parachute", opens as *const ()),
+                ("ped_tasks_of", tasks_of as *const ()),
+                ("find_task", find_task as *const ()),
+                ("parachute_target", steers as *const ()),
+                ("parachute_task_table", find_task as *const ()),
+            ] {
+                self.table.leonida_set_rva(name, of(f));
+            }
         }
 
         /// The characters have bodies whose state can be read ([`set_body`]).

@@ -7,7 +7,7 @@ use leonida_invite::Secret;
 use leonida_mp::{BagKind, Offer, OfferKind, PED_APPEARANCE_FLAG_STRIPPED, Reply, ThingKind};
 
 use crate::player::{
-    CAR, FALLS_HIGH, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
+    CAR, FALLS_HIGH, HEIGHTS_STEP, HELICOPTER, JUMP_HIGH, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
     RADIUS_WITH_HELICOPTER,
 };
 use crate::sim_host::{DRIVES, Guest, HOST_CAR, HOSTS_DOOR, Plays, RACE_LENGTH, SILENCE, SimHost, clothes};
@@ -88,6 +88,13 @@ const CASES: &[Case] = &[
         seconds: 30,
         players: 1,
         check: falls,
+    },
+    Case {
+        title: "parachute",
+        scenario: Scenario::Parachute,
+        seconds: 32,
+        players: 1,
+        check: parachute,
     },
     Case {
         title: "course",
@@ -296,6 +303,7 @@ fn common(guests: &[Guest], case: &Case) -> Result<(), String> {
     let step = match case.scenario {
         Scenario::Heights => HEIGHTS_STEP + 2.0,
         Scenario::Falls => FALLS_HIGH + 2.0,
+        Scenario::Parachute => JUMP_HIGH + 2.0,
         // (From beside the host into their car.)
         Scenario::Borrow | Scenario::Doors => 15.0,
         _ => 2.0,
@@ -542,6 +550,19 @@ fn falls(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     ensure(
         (75..=100).contains(&g.tumbling) && (35..=55).contains(&g.climbing),
         &format!("{} états à terre, {} en escalade", g.tumbling, g.climbing),
+    )?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn parachute(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(
+        (g.high - JUMP_HIGH).abs() < 0.1,
+        &format!("monté à {:.1} m", g.high),
+    )?;
+    ensure(
+        g.air == [1, 2, 3, 1, 2, 3, 0],
+        &format!("en l'air : {:?}", g.air),
     )?;
     ensure(g.said_bye, "départ non annoncé")
 }

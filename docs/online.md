@@ -221,6 +221,13 @@ seconds later is stood up. Nothing more is sent for any of it. The log has a lin
 far off the character was, how often it was put by hand, how far it went from the speed it was given, and what the game's own
 falls did with it: `begins, falls, lands, over` for the one, `loose` for the other. `LEONIDA_ONLINE_FALLS=0` turns it off.
 
+**A parachute is seen** (`leonida_parachute.rs`). How a player is in the air - falling free, opening, open, lost - is told as
+their game has it, four times within a quarter of a second when it changes. Their character is told to jump, to open and to
+cut by the game's own means, which the characters of the story follow each other with, and steers to where its player will be
+in three seconds; the game makes the parachute and the landing. It is told again up to five times if it does not, and
+stopped three seconds after its player is down if it still hangs there. An earlier version sees them fall without one.
+`LEONIDA_ONLINE_PARACHUTE=0` turns it off.
+
 What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
 the key, and not once the title has its player in the seat: the others see the way to the door as it is walked.

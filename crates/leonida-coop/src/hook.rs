@@ -42394,7 +42394,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     note_what_they_do(is_melee.then_some((pos, fwd)), drives, now_mono_ms);
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
-    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), weapon_hash, weapon_said); // Leonida.
+    say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), (weapon_hash, weapon_said), || {
+        own_air(base, rvas, ped, !in_vehicle, vel[2])
+    }); // Leonida.
     if crate::coop::is_active() && tick % 3 == 0 {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
@@ -57570,6 +57572,7 @@ include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
 include!("../leonida_fall.rs");
+include!("../leonida_parachute.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");
