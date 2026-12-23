@@ -467,7 +467,7 @@ fn door_speaks(rt: &CoopRuntime, door: &Door, src: SocketAddr, packet: &MycpPack
     if rt.relay_addr.is_none() && rt.mode == COOP_MODE_CLIENT {
         return id == rt.host_peer_id;
     }
-    packet_speaker(packet).is_none_or(|who| who == id)
+    packet_speaker(packet) == id
 }
 
 /// Goodbye to who is in, before the sockets close.

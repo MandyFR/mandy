@@ -26,20 +26,20 @@ fn own_relay(port: u16) -> std::io::Result<RelayServerHandle> {
     if cfg!(test) { RelayServerHandle::spawn_loopback(port) } else { RelayServerHandle::spawn_local(port) }
 }
 
-/// The player a packet speaks for. A kill notice names two and speaks for neither.
-fn packet_speaker(packet: &MycpPacket) -> Option<u32> {
+/// The player a packet speaks for. Of a death it is the one who died: their own game says so.
+fn packet_speaker(packet: &MycpPacket) -> u32 {
     match packet {
-        MycpPacket::State(p) => Some(p.peer_id),
-        MycpPacket::Event(p) => Some(p.peer_id),
-        MycpPacket::WorldSync(p) => Some(p.host_peer_id),
-        MycpPacket::StateBag(p) => Some(p.peer_id),
-        MycpPacket::StorySync(p) => Some(p.peer_id),
-        MycpPacket::PartySync(p) => Some(p.peer_id),
-        MycpPacket::Chat(p) => Some(p.sender_peer_id),
-        MycpPacket::Share(p) => Some(p.peer_id),
-        MycpPacket::Time(p) => Some(p.peer_id),
-        MycpPacket::Sure(p) => Some(p.peer_id),
-        MycpPacket::KillNotice(_) => None,
+        MycpPacket::State(p) => p.peer_id,
+        MycpPacket::Event(p) => p.peer_id,
+        MycpPacket::WorldSync(p) => p.host_peer_id,
+        MycpPacket::StateBag(p) => p.peer_id,
+        MycpPacket::StorySync(p) => p.peer_id,
+        MycpPacket::PartySync(p) => p.peer_id,
+        MycpPacket::Chat(p) => p.sender_peer_id,
+        MycpPacket::Share(p) => p.peer_id,
+        MycpPacket::Time(p) => p.peer_id,
+        MycpPacket::Sure(p) => p.peer_id,
+        MycpPacket::KillNotice(p) => p.victim_peer_id,
     }
 }
 
@@ -64,7 +64,7 @@ fn is_server_order(packet: &MycpPacket) -> bool {
 fn relay_vouches_for(sender: u32, packet: &MycpPacket) -> bool {
     sender != 0
         && !is_server_order(packet)
-        && packet_speaker(packet).is_none_or(|id| id == sender)
+        && packet_speaker(packet) == sender
 }
 
 /// Whether this PC is the host of a direct session: anyone may knock at its port.
@@ -141,10 +141,7 @@ fn direct_sender_ok(rt: &CoopRuntime, src: SocketAddr, packet: &MycpPacket) -> b
     if is_server_order(packet) {
         return false;
     }
-    let Some(id) = packet_speaker(packet) else {
-        // A kill notice: from an address of the session.
-        return rt.peers.iter().any(|p| same_ip(Some(p.addr)) || same_ip(p.punch_public_addr));
-    };
+    let id = packet_speaker(packet);
     if let Some(p) = rt.peers.iter().find(|p| p.peer_id == id) {
         return introduced_at(rt, id, ip) || same_ip(Some(p.addr));
     }
@@ -362,7 +359,7 @@ struct RxBudget {
 
 /// Counts a packet against its player's budget; false drops it.
 fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, now_ms: u64) -> bool {
-    let id = packet_speaker(packet).unwrap_or(0);
+    let id = packet_speaker(packet);
     let class = RxClass::of(packet);
     let second = now_ms / 1000;
     if let Some(b) = budgets.iter_mut().find(|b| b.id == id && b.class == class) {
@@ -893,6 +890,27 @@ mod leonida_rx_tests {
         assert!(!relay_vouches_for(GUEST, &cash(GUEST)));
     }
 
+    #[test]
+    fn a_death_is_told_by_who_died() {
+        let died = |victim: u32| {
+            MycpPacket::KillNotice(KillNoticePacket {
+                killer_peer_id: HOST,
+                victim_peer_id: victim,
+                weapon_hash: 1,
+                flags: 0,
+                killer: "A".into(),
+                victim: "B".into(),
+                weapon: "C".into(),
+            })
+        };
+        assert!(relay_vouches_for(GUEST, &died(GUEST)));
+        assert!(!relay_vouches_for(STRANGER, &died(GUEST)) && !relay_vouches_for(HOST, &died(GUEST)));
+        // A guest of a direct session has it from the host, who heard it from the one who died.
+        let mut rt = session(COOP_MODE_CLIENT);
+        rt.host_addr = Some(addr("203.0.113.5:7788"));
+        assert!(direct_sender_ok(&rt, addr("203.0.113.5:7788"), &died(GUEST)));
+        assert!(!direct_sender_ok(&rt, addr("198.51.100.9:7788"), &died(GUEST)));
+    }
     #[test]
     fn in_a_room_a_direct_packet_needs_the_address_the_relay_named() {
         let mut rt = session(COOP_MODE_CLIENT);

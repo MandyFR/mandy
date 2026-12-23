@@ -175,7 +175,7 @@ fn hear_surely(rt: &CoopRuntime, packet: SurePacket) -> Option<(Vec<u8>, MycpPac
     let inside = peer.sure.borrow_mut().hear(packet)?;
     let what = MycpPacket::decode(&inside)?;
     // Nobody speaks for another here either, and nothing else is brought in this way.
-    let theirs = packet_speaker(&what).is_none_or(|id| id == who) && !is_server_order(&what);
+    let theirs = packet_speaker(&what) == who && !is_server_order(&what);
     let once = must_arrive(rt, &inside).is_some();
     (theirs && once).then_some((inside, what))
 }
