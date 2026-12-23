@@ -1870,6 +1870,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         from: 0x5bcc,
         to: 0x5bdc,
         words: &[0x7E1A_670D, 0x061A_1AF3, 0xD54B_000D, 0x03CA_850D],
+    },
     // CS_ShadowTileBalanceRTCost (7b2c3c1db2298f44). Its first half fills twelve registers, one for
     // each of slices 1 to 12 of a volume; its second reads a range from slice 0 and goes round for
     // each entry of it, first to last, reading the register of that number. Some lanes read a range
