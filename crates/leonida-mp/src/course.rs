@@ -294,8 +294,9 @@ impl Course {
             *off = wrap_angle_deg(*off + shortest_angle_delta_deg(right, before));
         }
         if reach.hardest_turn > 0.0 {
-            // (Its heading goes there by itself: `goes_on_turning`.)
-            self.turned[0] = 0.0;
+            // (Its heading goes there by itself: `goes_on_turning`; one put right at once - an aircraft over the top of a
+            // loop looks the other way, and stands on its head - has the rest of it at once as well.)
+            self.turned = if self.turned[0].abs() > TURN_JUMP_DEG { [0.0; 3] } else { [0.0, self.turned[1], self.turned[2]] };
         }
     }
 
@@ -528,6 +529,11 @@ impl Course {
         let held = (pos, [0.0; 3]);
         self.drawn = goes_on(held, &right, self.step_ms, reach).unwrap_or((right.pos, right.vel));
         (self.drawn.0, vec3_sub(self.drawn.1, right.vel))
+    }
+
+    /// How fast they turned at the last place known, by what they said, in degrees a second.
+    pub const fn turned_at(&self) -> f32 {
+        self.turning.0
     }
 
     /// How far past the last place known they were shown last.
@@ -805,11 +811,11 @@ mod tests {
     #[test]
     fn a_half_turn_is_seen_as_it_is_and_ends_where_it_does() {
         let (worst, past, hard) = half_turn_seen(&IN_VEHICLE);
-        // It was carried on as fast as last heard, and what that was off by came at once.
+        // It was carried on as fast as last heard, and what that was off by came at once: no farther off, but with a jerk.
         let before = half_turn_seen(&Reach { hardest_turn: 0.0, ..IN_VEHICLE });
         // (The car's own turning changes by 16 degrees a second from one look to the next.)
         assert!(worst < 5.0 && past < 2.0 && hard < 32.0, "{worst} off, {past} too far, {hard} at once; {before:?} before");
-        assert!(before.1 > past && before.2 > 1.3 * hard, "{before:?} before, {:?}", (worst, past, hard));
+        assert!(before.2 > 1.2 * hard, "{before:?} before, {:?}", (worst, past, hard));
     }
 
     #[test]

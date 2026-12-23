@@ -35,6 +35,15 @@ pub fn leonida_needs_tick() -> bool {
         || CHARACTER_WAITS.load(Ordering::Acquire)
 }
 
+/// Whether the player said `value` for the switch `name`, once for the run.
+fn switched(name: &str, value: &str) -> bool {
+    let is = std::env::var(name).is_ok_and(|v| v.trim() == value);
+    if is {
+        tracing::info!("online: {name}={value}");
+    }
+    is
+}
+
 /// The next character the session's queue has the title make, for the application's drain (one per
 /// update, the players' before the passers-by: `crate::creation`). The application makes it with the
 /// title's own asynchronous creation and tells the queue how it went (`crate::creation::asked`,
@@ -137,6 +146,7 @@ pub fn leonida_tick() {
         step_outfits(base, &rvas);
         say_what_became_of_the_player(base, &rvas);
         step_census(base, &rvas);
+        try_parked(base, &rvas);
     }
     now_in("online: what the players made appear");
     if has_coop || shares {
@@ -154,6 +164,11 @@ pub fn leonida_tick() {
     if WAS_ALL.swap(all, Ordering::AcqRel) && !all {
         leonida_give_back(base, &rvas, false);
     }
+    // The host keeps their time and weather to themselves from now on: this player's own are back.
+    let world = crate::coop::effective_sync_world();
+    if WAS_WORLD.swap(world, Ordering::AcqRel) && !world {
+        own_world_again(base, &rvas);
+    }
     // The engine's own step took the session away: nothing of its mode is left either.
     if crate::coop::leonida_just_ended() {
         leonida_give_back(base, &rvas, true);
@@ -168,6 +183,8 @@ pub fn leonida_tick() {
 
 /// Everything was shared at the last step.
 static WAS_ALL: AtomicBool = AtomicBool::new(true);
+/// The host's time and weather were everybody's.
+static WAS_WORLD: AtomicBool = AtomicBool::new(true);
 
 /// The host's story ended and the session goes on: its marks and things go now.
 fn leonida_forget_story(base: u64, rvas: &RvaTable) {

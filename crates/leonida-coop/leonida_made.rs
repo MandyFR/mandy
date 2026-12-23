@@ -182,26 +182,22 @@ static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
 /// Who and what is around in the guest's own streets: address, number, and the updates it was seen at first and last. One
 /// that was there already when another was asked for is not that one made again, wherever it goes: the cars of a queue
 /// come by the same place one after the other.
-static SEEN: Mutex<Vec<(u64, u32, u64, u64)>> = Mutex::new(Vec::new());
+static SEEN: Mutex<std::collections::BTreeMap<(u64, u32), (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 /// How long one is remembered that is not around any more, in updates.
 const SEEN_FOR: u64 = 600;
 
 fn note_seen(rvas: &RvaTable, around: impl Iterator<Item = u64>, tick: u64) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    seen.retain(|s| tick.saturating_sub(s.3) < SEEN_FOR);
+    seen.retain(|_, s| tick.saturating_sub(s.1) < SEEN_FOR);
     for entity in around {
-        let number = entity_number(rvas, entity);
-        match seen.iter_mut().find(|s| (s.0, s.1) == (entity, number)) {
-            Some(s) => s.3 = tick,
-            None => seen.push((entity, number, tick, tick)),
-        }
+        seen.entry((entity, entity_number(rvas, entity))).or_insert((tick, tick)).1 = tick;
     }
 }
 
 /// Since when `entity` is around; since now, if it was not seen before.
 fn seen_since(entity: u64, number: u32, tick: u64) -> u64 {
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    seen.iter().find(|s| (s.0, s.1) == (entity, number)).map_or(tick, |s| s.2)
+    seen.get(&(entity, number)).map_or(tick, |s| s.0)
 }
 /// In updates of the title: how long one asked for is waited for before it is asked again, after how many one that is still
 /// there is kept out of sight meanwhile, and for how long the title is not asked again after [`ASK_TIMES`].

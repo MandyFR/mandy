@@ -289,6 +289,10 @@ pub struct Rules {
     pub players: u8,
     /// Whether the players may shoot each other.
     pub shoot: bool,
+    /// Whether the stars of one, the passers-by and traffic, and the time and weather are everybody's.
+    pub stars: bool,
+    pub streets: bool,
+    pub world: bool,
 }
 
 impl Default for Rules {
@@ -297,6 +301,9 @@ impl Default for Rules {
             mode: Mode::Free,
             players: PLAYERS_MOST,
             shoot: false,
+            stars: false,
+            streets: true,
+            world: true,
         }
     }
 }
@@ -312,6 +319,9 @@ impl Rules {
             story,
             players: self.players.clamp(PLAYERS_LEAST, PLAYERS_MOST),
             shoot: self.shoot,
+            stars: self.stars,
+            streets: self.streets,
+            world: self.world,
         }
     }
 }
@@ -679,6 +689,24 @@ pub fn shooting() -> bool {
 pub fn set_shooting(on: bool) {
     if hosting() {
         coop::set_friendly_fire(on);
+    }
+}
+
+/// The host's passers-by and traffic are everybody's, or their own: the choice, which *Share everything* goes before.
+pub fn streets_chosen() -> bool {
+    coop::leonida_host_streets()
+}
+
+pub fn set_streets(on: bool) {
+    if hosting() {
+        coop::leonida_host_shares_streets(on);
+    }
+}
+
+/// The host's time and weather are everybody's, or their own. A story has the host's.
+pub fn set_world(on: bool) {
+    if hosting() && mode() == Some(Mode::Free) {
+        coop::set_sync_world(on);
     }
 }
 
@@ -1144,18 +1172,23 @@ mod tests {
     #[test]
     fn the_story_is_open_unless_it_is_turned_off() {
         assert!(story_open_with(None) && !story_open_with(Some("0")) && story_open_with(Some("1")));
-        let rules = |mode, players| Rules { mode, players, shoot: true }.for_engine();
+        let rules = |mode, players| Rules { mode, players, shoot: true, ..Rules::default() }.for_engine();
         let story = rules(Mode::Story(2), 8).story;
         assert_eq!(story, story_open().then_some(2), "closed, it is hosted as free roam");
         assert_eq!(rules(Mode::Free, 1).players, PLAYERS_LEAST);
         assert_eq!(rules(Mode::Free, 99).players, PLAYERS_MOST);
-        assert_eq!(Rules::default().for_engine(), coop::HostRules { story: None, players: 8, shoot: false });
+        let all = coop::HostRules { story: None, players: 8, shoot: false, stars: false, streets: true, world: true };
+        assert_eq!(Rules::default().for_engine(), all);
     }
 
     /// Without a session no rule can be set and no race asked for.
     #[test]
     fn no_rule_acts_without_a_session() {
         set_shooting(true);
+        set_streets(false);
+        set_world(false);
+        together::share_stars(true);
+        assert!(streets_chosen() && coop::effective_sync_world() && !coop::shared_wanted_enabled());
         set_untouched(true);
         race(true);
         race(false);

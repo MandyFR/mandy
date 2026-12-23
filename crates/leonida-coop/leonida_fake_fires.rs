@@ -46,6 +46,7 @@ pub(crate) mod fake_fires {
         let i = (0..PLACES).find(|i| taken[i / 32] & 1 << (i % 32) == 0).expect("room for a fire");
         taken[i / 32] |= 1 << (i % 32);
         put(place(i), FIRE_AT, pos);
+        put(place(i), FIRE_ON, NOBODY);
         put(place(i), FIRE_BY, by);
         put(place(i), FIRE_NUMBER, number);
         put(place(i), FIRE_MARKS, marks);
@@ -114,6 +115,13 @@ pub(crate) mod fake_fires {
     /// The title lights one itself: `by` its word for who did, or nobody.
     pub(crate) fn begins(pos: [f32; 3], by: Option<u32>) -> u64 {
         begin(pos, by.unwrap_or(NOBODY), 0, BURNS)
+    }
+
+    /// The same on a thing, by the title's word for it.
+    pub(crate) fn begins_on(pos: [f32; 3], by: Option<u32>, thing: u32) -> u64 {
+        let fire = begins(pos, by);
+        put(fire, FIRE_ON, thing);
+        fire
     }
 
     pub(crate) fn goes_out(fire: u64) {

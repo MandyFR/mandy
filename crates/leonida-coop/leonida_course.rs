@@ -300,9 +300,10 @@ fn draw_now(peer: &mut RemotePeer, now_ms: u64) -> Drawn {
         .max(turned(peer.interp_veh_roll_deg, pose.roll_deg));
     peer.veh_parked_settled = update_stationary_vehicle_settle(was, off, speed, turns);
     if let Some(turning) = turning {
-        // As it turns as shown, and not as they said last; who turns on the spot, however slowly, does not stand.
+        // As it turns as shown, and not as they said last; who turns on the spot, by their word, does not stand. (A heading
+        // that is a quarter of a degree to and fro says nothing of the kind.)
         peer.veh_yaw_rate_deg_s = turning;
-        peer.veh_parked_settled &= turning.abs() < TURNS_ON_THE_SPOT_DEG_S;
+        peer.veh_parked_settled &= peer.ways.vehicle.turned_at().abs() < TURNS_ON_THE_SPOT_DEG_S;
     }
     if peer.veh_parked_settled {
         peer.veh_yaw_rate_deg_s = 0.0;
@@ -382,6 +383,14 @@ fn hear_the_time(rt: &mut CoopRuntime, heard: &TimePacket, came_ms: u64) {
             }
         }
     }
+}
+
+/// Whether who is within fifty metres is told this player's place at every frame, as far as the line goes: with four others
+/// at most. How long a word takes says nothing of how many may be sent, and 60 places a second are 13 kB. It was so below
+/// 25 ms alone, and a line of 24 to 26 ms had 60 a second or 30, from one second to the next. From 120 ms on the engine
+/// sends less by itself.
+fn near_at_every_frame(rtt_ms: u32, others: usize) -> bool {
+    rtt_ms < 120 && others <= 4
 }
 
 /// Whether a packet is due after `every_ms`, `since_ms` after the last one, in a game whose frame took `frame_s`: a frame

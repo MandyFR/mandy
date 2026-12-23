@@ -62,6 +62,8 @@ pub enum Color {
     LightHue,
     /// How much of the two hues, 0 (off) to 1.
     Split,
+    /// How much of the pink goes out of the greys, 0 (off) to 1.
+    NeutralGreys,
     /// The film grain's strength, 0 (off) to 1.
     Grain,
     /// The vignette's strength, 0 (off) to 1.
@@ -196,6 +198,7 @@ impl Target {
                 | Color::Clarity
                 | Color::Sharpness
                 | Color::Split
+                | Color::NeutralGreys
                 | Color::Grain
                 | Color::Vignette,
             ) => Some("off"),
@@ -492,6 +495,7 @@ pub const LOOKS: &[Look] = &[
             ("color_shadow_tint", "blue"),
             ("color_light_tint", "rose"),
             ("color_split", "0.3"),
+            ("color_neutral_greys", "0.5"),
             ("color_clarity", "0.3"),
         ],
     },
@@ -1043,6 +1047,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: STRENGTH,
         when: When::Now,
         env: Some("LEONIDA_COLOR_SPLIT"),
+    },
+    Setting {
+        key: "color_neutral_greys",
+        page: Page::Picture,
+        label: "Greys without pink",
+        about: "Takes the pink out of roads, pavements and light walls, which a vivid look brings out, and leaves the other colours alone. Live; off by default.",
+        target: Target::Color(Color::NeutralGreys),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_NEUTRAL_GREYS"),
     },
     Setting {
         key: "color_clarity",

@@ -1,8 +1,8 @@
 //! The finishing filters of ours on the finished picture, beside the colour
 //! filters of `crate::color`: an early colour film of two strips, local
 //! contrast, fine sharpening, one hue for the shadows and another for the
-//! lights, film grain and a vignette. Each is off by default and written
-//! here from the general maths.
+//! lights, greys without pink, film grain and a vignette. Each is off by
+//! default and written here from the general maths.
 //!
 //! # Where they run, and what they cost while off
 //!
@@ -43,10 +43,15 @@
 //! 4. The colour filters (`crate::color::graded`).
 //! 5. The two tones: a blend towards the pixel's luminance in a hue, the
 //!    shadows' at black, the lights' at white, the two mixed between.
-//! 6. The vignette: the light over `(1 + s r^2)^2`, `r` 1 in the corners, the
+//! 6. The greys without pink: where the plane's own pixel was nearly grey and
+//!    not dark, what red and blue both have over green goes down, the
+//!    luminance put back. The title's sunlit roads are a little mauve, which
+//!    the saturation and the cinema look make pink. A blue, a red or a green
+//!    has none of it and is left to the bit, whatever its strength.
+//! 7. The vignette: the light over `(1 + s r^2)^2`, `r` 1 in the corners, the
 //!    shape of a lens's natural falloff (the cosine's fourth power).
-//! 7. The contrast and the encoding, as `crate::color`'s.
-//! 8. The grain: the encoded colour times `1 + g n (1 - x)`, `n` one draw a
+//! 8. The contrast and the encoding, as `crate::color`'s.
+//! 9. The grain: the encoded colour times `1 + g n (1 - x)`, `n` one draw a
 //!    grain ([`noise`]): none in black, none in white. The pattern holds for a
 //!    twenty-fourth of a second ([`seed_now`]), whatever the frame rate, so
 //!    generated frames wear their neighbours' grain and a high frame rate does
@@ -71,6 +76,8 @@ pub struct Finish {
     pub light_hue: f32,
     /// How much of the two hues, 0 (off) to 1.
     pub split: f32,
+    /// How much of the pink goes out of the greys, 0 (off) to 1.
+    pub neutral_greys: f32,
     /// The grain, 0 (off) to 1.
     pub grain: f32,
     /// The vignette, 0 (off) to 1.
@@ -87,6 +94,7 @@ impl Default for Finish {
             shadow_hue: Part::ShadowHue.default_value(),
             light_hue: Part::LightHue.default_value(),
             split: Part::Split.default_value(),
+            neutral_greys: Part::NeutralGreys.default_value(),
             grain: Part::Grain.default_value(),
             vignette: Part::Vignette.default_value(),
         }
@@ -104,6 +112,7 @@ impl Finish {
             self.clarity,
             self.sharpness,
             self.split,
+            self.neutral_greys,
             self.grain,
             self.vignette,
         ]
@@ -130,6 +139,11 @@ pub(crate) const FINE_LIMIT: f32 = 0.06;
 pub(crate) const SPLIT_MOST: f32 = 0.5;
 /// The grain's largest swing at full strength, as a part of the encoded light.
 pub(crate) const GRAIN_MOST: f32 = 0.5;
+/// Up to here a pixel is a grey to the filter of the pink (what its smallest
+/// channel lacks of its largest, on linear light), and from there it is a
+/// colour, which that filter leaves alone.
+pub(crate) const GREY: f32 = 0.25;
+pub(crate) const COLOURED: f32 = 0.6;
 /// Grains a second: a film's frames.
 const GRAINS_A_SECOND: u128 = 24;
 
@@ -182,6 +196,7 @@ const STRIPS: u32 = 2;
 const TWO_TONES: u32 = 4;
 const VIGNETTE: u32 = 8;
 const GRAIN: u32 = 16;
+const GREYS: u32 = 32;
 
 /// The picture the filters run on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,7 +214,7 @@ pub(crate) struct Frame {
 
 /// How many root constants the filters take, after the draw's and the colour
 /// filters'.
-pub(crate) const CONSTANTS: usize = 29;
+pub(crate) const CONSTANTS: usize = 30;
 
 /// What the shader is given ([`hlsl`]'s `Finish`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -224,6 +239,7 @@ pub(crate) struct Effective {
     /// Pixels a side of a grain.
     pub cell: u32,
     pub parts: u32,
+    pub greys: f32,
 }
 
 impl Finish {
@@ -259,7 +275,9 @@ impl Finish {
                 | on(self.two_strip, STRIPS)
                 | on(self.split, TWO_TONES)
                 | on(self.vignette, VIGNETTE)
-                | on(self.grain, GRAIN),
+                | on(self.grain, GRAIN)
+                | on(self.neutral_greys, GREYS),
+            greys: strength(self.neutral_greys),
         }
     }
 }
@@ -287,7 +305,8 @@ impl Effective {
         for (i, v) in rows.iter().flatten().enumerate() {
             out[i] = *v;
         }
-        out[CONSTANTS - 1] = self.parts;
+        out[CONSTANTS - 2] = self.parts;
+        out[CONSTANTS - 1] = f(self.greys);
         out
     }
 }
@@ -308,7 +327,7 @@ fn seed_at(run: std::time::Duration) -> u32 {
 pub(crate) fn hlsl() -> String {
     let [[a, b], [c, d]] = RINGS;
     format!(
-        "#define REACH {REACH:?}\n#define FINE_LIMIT {FINE_LIMIT:?}\n#define A {a:?}\n#define B {b:?}\n#define C {c:?}\n#define D {d:?}\n{HLSL}"
+        "#define REACH {REACH:?}\n#define FINE_LIMIT {FINE_LIMIT:?}\n#define GREY {GREY:?}\n#define COLOURED {COLOURED:?}\n#define A {a:?}\n#define B {b:?}\n#define C {c:?}\n#define D {d:?}\n{HLSL}"
     )
 }
 
@@ -322,7 +341,7 @@ cbuffer Finish : register(b1)
     float3 light_tint; float vignette;
     float2 texel_size; float spread; float code_white;
     float2 across; uint seed; uint cell;
-    uint parts;
+    uint parts; float greys;
 };
 float light_at(float2 uv)
 {
@@ -380,6 +399,7 @@ float4 finished(Corner c) : SV_Target
         }
     }
     float3 lin = hdr ? pq_to_linear(col.rgb) * (gain / paper_white_nits) : pow(max(col.rgb, 0.0), 2.2) * gain;
+    const float3 own = lin;
     [branch] if ((parts & 2u) != 0u)
     {
         const float y = dot(lin, grade_luma);
@@ -393,6 +413,16 @@ float4 finished(Corner c) : SV_Target
         const float y = dot(lin, grade_luma);
         const float at = pow(saturate(y), 1.0 / 2.2);
         lin = lerp(lin, y * lerp(shadow_tint, light_tint, at * at * (3.0 - 2.0 * at)), split);
+    }
+    [branch] if ((parts & 32u) != 0u)
+    {
+        const float top = max(own.r, max(own.g, own.b));
+        const float low = min(own.r, min(own.g, own.b));
+        const float grey = 1.0 - smoothstep(GREY, COLOURED, (top - low) / max(top, 1e-6));
+        const float lit = smoothstep(0.1, 0.4, pow(saturate(dot(own, grade_luma)), 1.0 / 2.2));
+        const float pink = greys * grey * lit * max(min(lin.r, lin.b) - lin.g, 0.0);
+        const float3 clean = lin - float3(pink, 0.0, pink);
+        lin = clean * (dot(lin, grade_luma) / max(dot(clean, grade_luma), 1e-6));
     }
     [branch] if ((parts & 8u) != 0u)
     {
@@ -472,6 +502,21 @@ pub(crate) mod reference {
         })
     }
 
+    /// The colour `c` of a pixel that was `own` before the filters.
+    pub(crate) fn no_pink(c: [f32; 3], own: [f32; 3], e: &Effective, luma: [f32; 3]) -> [f32; 3] {
+        let step = |low: f32, high: f32, x: f32| {
+            let t = ((x - low) / (high - low)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let top = own[0].max(own[1]).max(own[2]);
+        let low = own[0].min(own[1]).min(own[2]);
+        let grey = 1.0 - step(GREY, COLOURED, (top - low) / top.max(1e-6));
+        let lit = step(0.1, 0.4, dot(own, luma).clamp(0.0, 1.0).powf(1.0 / 2.2));
+        let pink = e.greys * grey * lit * (c[0].min(c[2]) - c[1]).max(0.0);
+        let clean = [c[0] - pink, c[1], c[2] - pink];
+        clean.map(|v| v * (dot(c, luma) / dot(clean, luma).max(1e-6)))
+    }
+
     /// The light's divisor at `uv` of the picture.
     pub(crate) fn falloff(uv: [f32; 2], e: &Effective) -> f32 {
         let from = [0, 1].map(|i| (uv[i] * 2.0 - 1.0) * e.across[i]);
@@ -529,12 +574,16 @@ pub(crate) mod reference {
         } else {
             encoded.map(|v| v.max(0.0).powf(2.2) * gain)
         };
+        let own = lin;
         if e.parts & STRIPS != 0 {
             lin = two_strip(lin, &e.strips, colour.luma);
         }
         lin = graded(lin, &colour);
         if e.parts & TWO_TONES != 0 {
             lin = two_tones(lin, &e, colour.luma);
+        }
+        if e.parts & GREYS != 0 {
+            lin = no_pink(lin, own, &e, colour.luma);
         }
         if e.parts & VIGNETTE != 0 {
             let fall = falloff(uv, &e);

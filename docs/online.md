@@ -30,6 +30,12 @@ codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touch
   - **Share everything**, on: cars and things from the F4 menu, teleporting, wanted stars, radio, games and effects
     pass from one player to another ([what exactly](#share-everything)). Turn it off to play with strangers
     (`share = 0` in `online.ini`, beside `settings.ini`).
+  - **Shared wanted stars**, off: when one of you is wanted, all of you are (`stars = 1`). The F4 menu's *Together* page
+    has it too, for the session on.
+  - **Shared traffic and people**, on: your passers-by and traffic are in your friends' streets, as long as *Share
+    everything* is on too. Off, each has their own (`traffic = 0`).
+  - **Shared time and weather**, on: yours, for everybody. Off, your friends' own come back at once (`world = 0`). Not in a
+    story, which has the host's.
   - **Host directly**: friends join your PC itself, with the same kind of invite (`192.168.1.20:7788#4HTQ-XB7P`). On the
     same network the one shown is enough; over the internet put your public address in the place of that one, before the
     `#`, and open UDP port 7788 on your router (`port = ...` in `online.ini` for another). Windows asks whether the game
@@ -37,7 +43,8 @@ codes, Cloudflare and Google see your IP address ([who sees what](#what-it-touch
     first, and only answers come in.
   - **Open the port on my router (UPnP)**: off unless you turn it on (`upnp = 1` in `online.ini`). On, hosting with a
     code asks your router to open a UDP port for the session.
-- In a session: **Do not get hit**, **Share everything**, and what is shown in game.
+- In a session: **Do not get hit**, **Share everything**, for the host the stars, the traffic and the time and weather as
+  above, which take effect at once, and what is shown in game.
 
 F puts the whole tab back to its defaults, folded rows included; your name stays, and so does *Do not get hit*.
 
@@ -187,8 +194,11 @@ off). No name shows over the pause menu or the map.
 
 ## Where the others are drawn
 
-A player gives their place at every frame of their game, up to 60 times a second, and each place has the time of their
-own clock. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
+A player gives their place to who is within 50 m at every frame of their game, up to 60 times a second (with more than four
+others, or 120 ms there and back, 25 times), and more seldom from farther: 30 times a second up to 150 m, 20 up to 260 m, 8
+beyond; 10 while nothing of theirs moves. Each place has the time of their own clock. Past 260 m their character and vehicle
+are taken away here, and only the mark says where they are; they are made again, as they are by then, once they are within
+245 m. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
 very moment: with the speed it had and with how that speed was changing (`crates/leonida-mp/src/course.rs`). So a friend's
 car beside yours is where your friend has it, at any speed, and how unevenly the packets come does not show. What was
 foreseen wrong - somebody brakes, turns on the spot - fades within a tenth of a second, and never by a step the eye takes for a jump (6 cm from one frame to the next for a vehicle). Nobody is foreseen
@@ -200,19 +210,46 @@ What is said once - a hit, a word in the chat, who has a vehicle, the start of a
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
 the key, and not once the title has its player in the seat: the others see the way to the door as it is walked.
 
+**Nobody is thrown out of their vehicle** by a friend. The key sends a player who stands by a vehicle a friend drives, or is
+just getting into, to a free seat beside them, from as far as it sends them to the wheel of an empty one; when no seat is
+free nothing comes of it. Who sits at a wheel keeps it, whatever another game made of it meanwhile, and who sat down there
+too goes on beside them; of two who sit down at the same moment one alone drives, the same on both PCs
+(`crates/leonida-coop/leonida_wheel.rs`). A vehicle with nobody at its wheel is anybody's.
+
 The host's cars and passers-by have the host's time as well (`crates/leonida-mp/src/streets.rs`) and are brought to now in
 the same way. One the title takes away as soon as it is made (no ground loaded there, no room) is asked for again after half
 a second, a second, two, up to half a minute, and not sixteen times a second (`crates/leonida-coop/leonida_again.rs`).
 **Trains and trams are each game's own**: they go by a timetable, and another game can only make single wagons of them. A
-host does not send its own, and a guest's go on while the streets are the host's. Before the title is asked to take any
-vehicle away, it is looked at whether it is all there and not on its way out already
+host does not send its own, and a guest's go on while the streets are the host's, but are not seen and run into nothing
+meanwhile, except the one the guest is in or stands on (`crates/leonida-coop/leonida_rails.rs`). Before the title is asked
+to take any vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
+
+**Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
+as the host's are sent (120 m), and the title is told that nothing parks there, as its missions tell it; both are undone
+when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the
+way first (`crates/leonida-coop/leonida_parked.rs`).
+
+**The host decides what becomes of its streets.** A guest announces what they did to a car or a passer-by of the host's - a
+round, a blow, somebody run over - and nothing else; what happens to one in the guest's game alone is undone there. A
+crash with one of the host's cars and an explosion happen in the host's game too, and count there. One the host says is a
+wreck blows up at the guest's as well
+(`crates/leonida-coop/leonida_deeds.rs`).
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
 once, however close they come. Where the players may shoot each other, each is hurt by them on their own PC, by what
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
-A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours.
+A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours. A rocket or a
+grenade is seen leaving the hands of the character that stands for a friend, and is taken out of the air 0.4 s later, before
+it can hit something their player may have missed: only the explosion they tell of bursts.
+
+**What flies and what lies there** - a bottle, a grenade, a charge on a wall, a rocket - is shown to the others where it is
+at who threw it: their game says where each is and how fast it goes, fifteen times a second while one flies, and in the
+others' games an object of the same model goes that way. It hits nothing and never bursts by itself: what it does at its end
+is told as an explosion, and it goes at that moment. A charge stays until it is set off, also for who joins later. 12 a
+player and 24 in all at most, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
+character of a friend throws by itself is seen, for 0.4 s).
 
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
 they go out, and the others' games light one at each place and put it out with theirs. Who joins later, or comes nearer than
@@ -222,6 +259,16 @@ vehicle you drive. 48 a player at most, in one packet of 738 bytes, said once a 
 
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
 (`crates/leonida-mp/src/looks.rs`).
+
+**The doors** of houses, shops, gates and garages, in free roam (`crates/leonida-mp/src/doors.rs`). The PC of whoever moves a
+door says how far it stands open, twelve times a second while it moves and once more, the sure way, where it came to rest; the
+others' doors follow, to the same side. What follows is not said back, and of two who move one door at once the nearer has it.
+A door waits to close on a player who stands in it. Who joins later is told how the doors were left, and a door out of sight
+is as it was last said once it is there (the last 128). **No lock is touched**: a door that is locked in your game stays so and
+is not moved, whatever a friend does to it in theirs, and so does one whose lock cannot be read for sure. In a story the
+doors are the host's (above). The game's objects are not all gone through at each update: a sixtieth of them is, only
+those within 60 m are asked whether they are doors, and those that are, 64 at most, are read fifteen times a second.
+`LEONIDA_ONLINE_DOORS=0`: your doors are your own. An earlier version leaves the doors out and goes on as before.
 
 **A vehicle belongs to who drives it, and after that to who left it.** What it suffers - a door, a tyre, fire, that it blows
 up - is found in their game alone and told to the others, whose games show it and find nothing of their own
@@ -294,14 +341,17 @@ for a round trip first. The game uses Menyoo's public relays.
   The default log counts the rounds fired, this player's and the others', once a minute, with the times the trigger was
   pulled and no gun was in the hand, and says how the players got into each vehicle: by the door, or put in the seat.
 - **What a session comes to.** Every 10 s of a session with somebody in it the log has one line, « online, the last 10 s »:
-  how long a word takes there and back, the places lost, and for each other player (a number, no name) how many places a
-  second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
+  how long a word takes there and back, the places lost, and for each other player (a number, no name) how far they are, how
+  many places a second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.
-  Every half a minute another line, « online, what is alive around », counts what the title has around this player at that
-  moment, by sort and by how far it is, and the room its tables have (`crates/leonida-coop/leonida_census.rs`): what a
-  host's game could show a guest, and what a guest's could take.
+  With `LEONIDA_ONLINE_CENSUS=1` another line, « online, what is alive around », counts every half a minute what the title
+  has around this player, by sort and by how far it is, and the room its tables have
+  (`crates/leonida-coop/leonida_census.rs`): what a host's game could show a guest, and what a guest's could take.
+- **What a session asks of the title.** A script's handle of an entity is one of a few hundred the title has; one it
+  cannot give stops the game. The speeds of the cars and people of the streets are read without one, and no more are asked
+  for once three quarters are taken; the log says so, once (`crates/leonida-coop/leonida_handles.rs`).
 - **Same game for all.** Only build 1.0.2.1 is accepted; any other is refused with a message.
 
 ## Your save
@@ -324,7 +374,7 @@ game, by the mode **this player** agreed to. In free roam: the players with thei
 (your own come back when the session ends: your time of day as it would be by then, and the weather you had; a save
 written during it has the host's), what the players make appear and give, and what
 [*Share everything*](#share-everything) opens. Everything else the original engine does is left out: a host or server
-setting your money, placing vehicles by command, fading your screen, opening or locking doors, and its story mode, which
+setting your money, placing vehicles by command, fading your screen, locking or unlocking doors, and its story mode, which
 ends the guests' own missions. Joining still takes you next to the host, once.
 
 In a story, a guest who said yes takes these from the host only, during a mission of the host's and within 300 m of the
@@ -423,7 +473,7 @@ of the first tries, so that friends take several attempts to get in.
 
 - **To a direct host.** Anyone may knock at the port. They get a question, no longer than what they sent, a few times,
   and the sentence for an older player; no place in the session, nobody's position.
-- **To a player.** Explosions count only within 100 m of the character of the player who sends them, four a second. For 3
+- **To a player.** Explosions count only within 500 m of the character of the player who sends them, four a second. For 3
   seconds after a character jumped further than it could go - on foot, driven, flown, or caught up after a cut - its
   explosions do not count: a player cannot appear beside everyone in turn. Being brought to a friend is such a jump too,
   and changes nothing else.

@@ -40,6 +40,11 @@ fn must_arrive(rt: &CoopRuntime, packet: &[u8]) -> Option<MustArrive> {
     };
     match *packet.get(5)? {
         PKT_CHAT | PKT_KILL_NOTICE => to_all(WORD_LIVES_MS),
+        // (Where a door came to rest; on its way it is said again and again.)
+        PKT_DOORS => DoorsPacket::decode(packet)?.still.then_some(MustArrive {
+            only: None,
+            lives_ms: WORD_LIVES_MS,
+        }),
         PKT_STORY_SYNC => {
             // (Its kind is the byte after the protocol's head.)
             STORY.contains(packet.get(6)?).then_some(MustArrive {
@@ -111,10 +116,16 @@ fn every_one_is_known(rt: &CoopRuntime) -> bool {
 
 /// Sends `packet` the sure way, if it is one of those and the session has it. Whether something was sent.
 fn say_surely(rt: &CoopRuntime, packet: &[u8]) -> Option<bool> {
+    say_surely_to(rt, None, packet)
+}
+
+/// The same to one player alone, whomever it is for.
+fn say_surely_to(rt: &CoopRuntime, to: Option<u32>, packet: &[u8]) -> Option<bool> {
     if !every_one_is_known(rt) {
         return None;
     }
     let MustArrive { only, lives_ms } = must_arrive(rt, packet)?;
+    let only = to.or(only);
     let (me, now_ms) = (rt.local_peer_id, coop_now_ms() as u32);
     let new = MycpPacket::decode(packet);
     let mut sent = false;

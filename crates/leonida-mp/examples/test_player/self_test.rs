@@ -10,7 +10,7 @@ use crate::player::{
     CAR, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
     RADIUS_WITH_HELICOPTER,
 };
-use crate::sim_host::{DRIVES, Guest, HOST_CAR, Plays, RACE_LENGTH, SILENCE, SimHost, clothes};
+use crate::sim_host::{DRIVES, Guest, HOST_CAR, HOSTS_DOOR, Plays, RACE_LENGTH, SILENCE, SimHost, clothes};
 use crate::skid::AWAY;
 use crate::visit::{DRIVEN_FOR, FAR, HIT, HITS};
 use crate::{Config, Outfit, Scenario, run};
@@ -37,6 +37,13 @@ const CASES: &[Case] = &[
         seconds: 12,
         players: 1,
         check: walk,
+    },
+    Case {
+        title: "portes",
+        scenario: Scenario::Doors,
+        seconds: 18,
+        players: 1,
+        check: doors,
     },
     Case {
         title: "visee",
@@ -213,6 +220,7 @@ fn run_case(case: &Case) -> Result<String, String> {
         Scenario::Far => Plays::Visits,
         Scenario::Borrow => Plays::Car,
         Scenario::Ride => Plays::Rides,
+        Scenario::Doors => Plays::Door,
         _ => Plays::Nothing,
     };
     let secret = Secret::random();
@@ -281,7 +289,7 @@ fn common(guests: &[Guest], case: &Case) -> Result<(), String> {
     let step = match case.scenario {
         Scenario::Heights => HEIGHTS_STEP + 2.0,
         // (From beside the host into their car.)
-        Scenario::Borrow => 15.0,
+        Scenario::Borrow | Scenario::Doors => 15.0,
         _ => 2.0,
     };
     ensure(
@@ -366,6 +374,19 @@ fn skid(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     ensure(g.driving > 200 && g.walking > 30, "il doit conduire, à pied avant")?;
     ensure(g.near < AWAY + 1.0 && g.far < 60.0, &format!("de {:.0} à {:.0} m de l'hôte", g.near, g.far))?;
     ensure(g.cars == [CAR] && g.said_bye, "véhicule inattendu, ou départ non annoncé")
+}
+
+fn doors(players: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(g.boot_open > 100 && g.boot_open == g.driving, "il doit conduire coffre ouvert")?;
+    ensure(g.doors.iter().all(|d| d.0 == HOSTS_DOOR), "une autre porte que celle de l'hôte")?;
+    let mut rests: Vec<f32> = g.doors.iter().filter(|d| d.2).map(|d| d.1).collect();
+    rests.dedup();
+    ensure(rests.first() == Some(&0.0) && rests.len() >= 2, &format!("elle s'est arrêtée à {rests:?}"))?;
+    let on_its_way = g.doors.iter().filter(|d| !d.2 && (0.1..0.75).contains(&d.1)).count();
+    ensure(on_its_way >= 3, "elle doit bouger peu à peu")?;
+    ensure(players[0].doors.heard >= 1, &players[0].doors.says())?;
+    ensure(g.said_bye, "départ non annoncé")
 }
 
 fn far(players: &[Player], guests: &[Guest]) -> Result<(), String> {

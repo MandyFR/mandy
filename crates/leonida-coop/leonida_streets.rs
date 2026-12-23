@@ -10,8 +10,8 @@
 // - a car a player gets out of was forgotten, and the host's traffic, which has it from then on, was given another at its
 //   place: now it takes that very car ([`Left`]).
 
-/// How near the player a car of their own streets is left alone, so that none goes from under their hand; not where one of
-/// the host's is to stand, but for those in reach.
+/// How near the player a car of their own streets is left alone, so that none goes from under their hand: those in reach.
+/// (With `LEONIDA_ONLINE_PARKED=1` further, but not where one of the host's is to stand.)
 const OWN_CAR_NEAR_M: f32 = 8.0;
 const OWN_CAR_IN_REACH_M: f32 = 3.0;
 /// Two cars whose middles are nearer than this are in one place: side by side in a car park they are 2.6 m apart.
@@ -29,7 +29,11 @@ fn near(a: [f32; 3], b: [f32; 3], metres: f32) -> bool {
 
 /// Whether a car of the guest's own streets goes: it is `dist` metres from them, and `wanted` are the places of the host's.
 fn own_car_goes(dist: f32, at: [f32; 3], wanted: &[[f32; 3]]) -> bool {
-    let near_m = if crate::coop::effective_empty_world() { 4.5 } else { OWN_CAR_NEAR_M };
+    let near_m = match (crate::coop::effective_empty_world(), parked_cars_stay()) {
+        (true, _) => 4.5,
+        (false, true) => OWN_CAR_NEAR_M,
+        (false, false) => OWN_CAR_IN_REACH_M,
+    };
     dist >= near_m || dist >= OWN_CAR_IN_REACH_M && wanted.iter().any(|w| near(*w, at, ONE_PLACE_M))
 }
 
@@ -85,6 +89,10 @@ fn put_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) {
         return;
     }
     for one in all {
+        // (The title has something unseen by a script's handle: with none left, it stays as it is.)
+        if get_entity_script_handle(base, rvas, one).is_none() {
+            continue;
+        }
         let known = (one, entity_number(rvas, one));
         let mut hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
         let going = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, one)
@@ -113,6 +121,8 @@ fn out_of_sight(base: u64, rvas: &RvaTable, local_veh: u64) -> Vec<u64> {
 
 /// The streets are the guest's own again, or the session is over: what was out of sight is as it was.
 fn show_own_streets(base: u64, rvas: &RvaTable) {
+    show_own_trains(base, rvas);
+    cars_park_again(base, rvas);
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
@@ -271,7 +281,7 @@ mod leonida_streets_tests {
         [HERE[0] + ahead, HERE[1], HERE[2]]
     }
 
-    fn slot(net_id: u32, target_pos: [f32; 3]) -> CoopWorldSyncSlot {
+    pub(super) fn slot(net_id: u32, target_pos: [f32; 3]) -> CoopWorldSyncSlot {
         CoopWorldSyncSlot {
             net_id,
             is_veh: true,
@@ -408,7 +418,7 @@ mod leonida_streets_tests {
         }
         leonida_own_vehicle(0);
         COOP_WORLD_SYNC_ENTS.lock().unwrap().clear();
-        assert_eq!([near_by, in_the_way, in_reach, far].map(|c| t.live(c)), [true, false, true, false]);
+        assert_eq!([near_by, in_the_way, in_reach, far].map(|c| t.live(c)), [false, false, true, false]);
         assert_eq!([last, theirs, a_missions, mine].map(|c| t.live(c)), [true; 4]);
     }
 

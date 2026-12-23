@@ -28,9 +28,11 @@ fn is_worth_telling(rt: &mut CoopRuntime, pos: [f32; 3], tag: i32, now_ms: u64) 
         let i = all.iter().position(|at| dist3(*at, pos) < 0.01);
         i.map(|i| all.swap_remove(i)).is_some()
     };
-    // Where a friend's was, what it set off (a car, a tank) blows up in their game as well.
+    // Where a friend's was, what it set off (a tank) blows up in their game as well; but not a vehicle of this one: what
+    // stands for it there is kept from harm.
     let theirs = |e: &([f32; 3], i32, u64)| dist3(e.0, pos) <= 5.0;
-    if !mine && rt.recent_remote_explosions.iter().any(theirs) {
+    let of_a_vehicle = tag & crate::hook::OF_A_VEHICLE != 0;
+    if !mine && !of_a_vehicle && rt.recent_remote_explosions.iter().any(theirs) {
         return false;
     }
     rt.recent_local_explosions.retain(|e| now_ms.saturating_sub(e.2) < 1_000);
@@ -126,6 +128,12 @@ pub(crate) fn leonida_heard_fires(peer_id: u32, fires: Vec<Fire>) {
     burns.others.retain(|o| o.peer_id != peer_id);
     let (thrown, fires_stamp) = (Vec::new(), Some(1));
     burns.others.push(TheirBurns { peer_id, fires, fires_stamp, thrown, thrown_stamp: None, thrown_ms: 0 });
+}
+
+/// How many explosions of this game's were told lately.
+#[cfg(test)]
+pub(crate) fn leonida_blasts_told() -> usize {
+    COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).recent_local_explosions.len()
 }
 
 #[cfg(test)]

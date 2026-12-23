@@ -55,6 +55,17 @@ fn turn_of(is: [[f32; 3]; 3], to: [[f32; 3]; 3], speed: [f32; 3], goes_deg_s: f3
     let long = dot_of(sum, sum).sqrt();
     let missing = if long > 1e-5 && off_rad.is_finite() { sum.map(|c| c * off_rad / long) } else { [0.0; 3] };
     let gain = (0.25 / dt_s.clamp(0.001, 0.1)).min(8.0);
+    if !leans {
+        // An aircraft banks: its heading turns around the vertical, wherever its own up is.
+        let vertical = [0.0, 0.0, if goes_deg_s.is_finite() { goes_deg_s.to_radians() } else { 0.0 }];
+        let speed = std::array::from_fn(|c| {
+            let c = vertical[c] + missing[c] * gain;
+            if c.is_finite() { c.clamp(-TURN_MOST, TURN_MOST) } else { 0.0 }
+        });
+        // (One that stands stands on its own wheels, up to what the engine let be.)
+        let turned = missing[2].abs() > TURN_LEAST_DEG.to_radians() || goes_deg_s.abs() > TURN_SLOWEST_DEG_S;
+        return TurnOf { off_rad, speed, at_a_stand: turned || off_rad > crate::coop::VEH_ORIENT_SNAP_DEADBAND_RAD };
+    }
     let up = to[2];
     let (turn, lean) = (dot_of(missing, up), cross_of(up, cross_of(missing, up)));
     let goes = if goes_deg_s.is_finite() { goes_deg_s.to_radians() } else { 0.0 };
@@ -63,17 +74,14 @@ fn turn_of(is: [[f32; 3]; 3], to: [[f32; 3]; 3], speed: [f32; 3], goes_deg_s: f3
     let speed_up = dot_of(speed, up);
     let leaning: [f32; 3] = std::array::from_fn(|c| speed[c] - up[c] * speed_up);
     let far_over = dot_of(lean, lean).sqrt() > crate::coop::VEH_ORIENT_SNAP_DEADBAND_RAD;
-    let lean = match (leans, far_over) {
-        // (As the engine did.)
-        (true, false) => leaning.map(|c| c * 0.85),
-        (true, true) => std::array::from_fn(|c| lean[c] * 5.5 - leaning[c] * 0.35),
-        (false, _) => lean.map(|c| c * gain),
-    };
+    // (As the engine did.)
+    let lean: [f32; 3] =
+        if far_over { std::array::from_fn(|c| lean[c] * 5.5 - leaning[c] * 0.35) } else { leaning.map(|c| c * 0.85) };
     let speed = std::array::from_fn(|c| {
         let c = up[c] * around + lean[c];
         if c.is_finite() { c.clamp(-TURN_MOST, TURN_MOST) } else { 0.0 }
     });
-    TurnOf { off_rad, speed, at_a_stand: least || !leans && off_rad > TURN_LEAST_DEG.to_radians() }
+    TurnOf { off_rad, speed, at_a_stand: least }
 }
 
 /// How often what the title says of a vehicle's turning was what its headings say: it is believed from
@@ -182,6 +190,28 @@ mod leonida_turns_tests {
         let around = dot_of(turning, up);
         let besides = cross_of(turning, up);
         assert!(around > 2.0 && dot_of(besides, besides).sqrt() < 0.01, "{turning:?}");
+    }
+
+    #[test]
+    fn an_aircraft_that_banks_turns_around_the_vertical_and_is_where_it_should_be() {
+        // On its side by 50 degrees, half a turn in three seconds.
+        const S: f32 = 1.0 / 60.0;
+        let (mut here, mut theirs) = (axes(0.0, 50.0), 0.0f32);
+        let mut worst = 0.0f32;
+        for _ in 0..180 {
+            let turn = turn_of(here, axes(theirs, 50.0), FLAT, 60.0, S, false);
+            theirs += 60.0 * S;
+            // (Turned by its speed, as the physics does: exactly around the axis.)
+            let fast = dot_of(turn.speed, turn.speed).sqrt();
+            let (axis, by) = (turn.speed.map(|c| c / fast.max(1e-6)), fast * S);
+            here = here.map(|v| {
+                let (aside, over) = (cross_of(axis, v), dot_of(axis, v) * (1.0 - by.cos()));
+                std::array::from_fn(|c| v[c] * by.cos() + aside[c] * by.sin() + axis[c] * over)
+            });
+            let to = axes(theirs, 50.0);
+            worst = worst.max((0..3).map(|i| dot_of(here[i], to[i]).clamp(-1.0, 1.0).acos().to_degrees()).fold(0.0, f32::max));
+        }
+        assert!(worst < 0.5, "{worst} degrees off");
     }
 
     #[test]

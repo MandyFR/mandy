@@ -50,14 +50,21 @@ const PROOFS_OF_ONE_THAT_BURNS: u32 = PROOFS & !(FIRE | ANYTHING);
 const ENTITY_BURNS: (u64, u8) = (0xB1, 4);
 
 /// Said with an explosion's kind: it was a vehicle of who tells of it that blew up.
-const OF_A_VEHICLE: i32 = 0x80;
+pub(crate) const OF_A_VEHICLE: i32 = 0x80;
 /// The one here is this near to where theirs blew up.
-const BLOWS_UP_WITH_M: f32 = 4.0;
+const BLOWS_UP_WITH_M: f32 = 2.0;
 
 /// Whether the title has all of `veh` still: one it is taking away keeps its number and its place in the tables for some
 /// updates while its parts go, and is not to be touched meanwhile (`leonida_removal.rs`).
 fn is_all_there(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
     stays(base, rvas, veh, number) && PartsOf::of(base, rvas).vehicle.is_none_or(|part_of| part_of(number) > 0x10000)
+}
+
+/// Whether a vehicle of this game may stand for a friend's from now on: all there, and in sight.
+fn may_be_taken_over(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    let number = entity_number(rvas, veh);
+    let hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(&(veh, number));
+    !hidden && is_all_there(base, rvas, veh, number)
 }
 
 /// The same of one just made, which may not have all its parts yet: nobody has asked it away.
@@ -104,15 +111,21 @@ fn forget_vehicles(ptrs: &[u64]) {
 }
 
 /// Player `peer` says that a vehicle of theirs blew up at `at`, one they were not in: whether there is one here for it, which
-/// then blows up as well.
-fn blows_up_with(base: u64, rvas: &RvaTable, peer: u32, at: [f32; 3], now_ms: u64) -> bool {
+/// then blows up as well. `told`: what stands here for the one they drive and the one they left last: of these they say
+/// themselves that they are wrecks, and a car that blows up in the next lane is neither.
+fn blows_up_with(base: u64, rvas: &RvaTable, peer: u32, told: [u64; 2], at: [f32; 3], now_ms: u64) -> bool {
     let off = |t: &Theirs| {
         let there = trainer::read_entity_basis_and_pos(t.veh, rvas).map(|(_, _, _, p)| p);
         there.filter(|p| near(*p, at, BLOWS_UP_WITH_M)).map(|p| (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f32>())
     };
     let veh = {
         let mut all = theirs();
-        let its = all.iter_mut().filter(|t| t.owner == peer && t.blown_up_ms.is_none() && is_all_there(base, rvas, t.veh, t.number));
+        let its = all.iter_mut().filter(|t| {
+            t.owner == peer
+                && t.blown_up_ms.is_none()
+                && !told.contains(&t.veh)
+                && is_all_there(base, rvas, t.veh, t.number)
+        });
         let Some((_, t)) = its.filter_map(|t| Some((off(t)?, t))).min_by(|a, b| a.0.total_cmp(&b.0)) else { return false };
         t.blown_up_ms = Some(now_ms);
         t.veh
@@ -602,13 +615,18 @@ fn keep_from(base: u64, rvas: &RvaTable, entity: u64, bits: u32) {
 /// Another player's character here is hurt by this player's rounds and blows alone, and only where that is found and sent:
 /// never by a fall, a car, fire, or an explosion, which each finds at home.
 fn keep_character_from_harm(base: u64, rvas: &RvaTable, ped: u64, hurt_by_me: bool) {
-    if !hurt_by_me || !harm_is_the_owners() {
-        return;
+    let mut bits = 0;
+    if harm_is_the_owners() {
+        let sits = read_ped_vehicle_ptr(base, rvas, ped).is_some();
+        bits |= FIRE | CRASHES | STEAM_AND_SMOKE | if sits { BLASTS } else { 0 };
     }
-    let sits = read_ped_vehicle_ptr(base, rvas, ped).is_some();
-    // (A blast is found by who stands in it: `leonida_blasts.rs`.)
-    let bits = FIRE | CRASHES | STEAM_AND_SMOKE | if sits || blasts_are_found_at_home() { BLASTS } else { 0 };
-    keep_from(base, rvas, ped, bits);
+    // A blast and a fire are found by who stands in them (`leonida_blasts.rs`).
+    if blasts_are_found_at_home() {
+        bits |= FIRE | BLASTS | STEAM_AND_SMOKE;
+    }
+    if hurt_by_me && bits != 0 {
+        keep_from(base, rvas, ped, bits);
+    }
 }
 
 /// Whether the vehicle of player `peer` is blowing up here, by their word: what becomes of their character in it is no hit
@@ -775,7 +793,8 @@ fn step_shields(base: u64, rvas: &RvaTable, now: &HarmNow) {
         && trainer::read_entity_basis_and_pos(now.local_veh, rvas)
             .zip(read_entity_velocity_direct(base, rvas, now.local_veh))
             .is_some_and(|((_, _, _, at), mine)| {
-                now.vehicles.iter().any(|v| near(v.at, at, IN_REACH_M) && light_touch(mine, v.goes))
+                // (Not the very one they drive, which the other has left.)
+                now.vehicles.iter().any(|v| v.veh != now.local_veh && near(v.at, at, IN_REACH_M) && light_touch(mine, v.goes))
             });
     let own_veh = if now.drives { now.local_veh } else { 0 };
     shield(base, rvas, 0, now.local_ped, blast | me);
@@ -1081,11 +1100,14 @@ mod leonida_owner_tests {
         s.by_them = false;
         s.update(16);
         let at = place(s.car);
-        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, [at[0] + 6.0, at[1], at[2]], s.now_ms), "elsewhere");
-        assert!(!blows_up_with(BASE, &s.t.table, FRIEND + 1, at, s.now_ms), "somebody else's");
-        assert!(blows_up_with(BASE, &s.t.table, FRIEND, [at[0] + 0.5, at[1], at[2] + 0.5], s.now_ms));
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, [0; 2], [at[0] + 3.0, at[1], at[2]], s.now_ms), "elsewhere");
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND + 1, [0; 2], at, s.now_ms), "somebody else's");
+        for told in [[s.car, 0], [0, s.car]] {
+            assert!(!blows_up_with(BASE, &s.t.table, FRIEND, told, at, s.now_ms), "one they speak of: a car beside it did");
+        }
+        assert!(blows_up_with(BASE, &s.t.table, FRIEND, [0; 2], [at[0] + 0.5, at[1], at[2] + 0.5], s.now_ms));
         assert_eq!(harm(s.car).blown_up, 1);
-        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, at, s.now_ms), "once");
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, [0; 2], at, s.now_ms), "once");
         (0..100).for_each(|_| s.update(16));
         assert_eq!((harm(s.car).blown_up, harm(s.car).mended), (1, 0), "and it stays a wreck");
     }

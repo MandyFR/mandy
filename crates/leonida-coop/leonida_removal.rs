@@ -8,7 +8,8 @@
 //
 // So there is one gate ([`may_be_taken`]) before the title's call, for whoever wants a vehicle gone: it is still the one
 // that was seen, it is all there, nobody asked for it yet, and if it is a wagon so is its train. What does not pass is left
-// to the title, or out of sight where the title could not take it.
+// to the title, or out of sight where the title could not take it. A wagon that is of no train at all, which is what
+// another player's train is here, goes by the call the title itself makes for each wagon, once it has found them.
 //
 // The trains and trams of a guest's own game are not asked away at all, and a host does not send its own as traffic: they
 // go on rails and by a timetable, each game's its own, and another game can only make single wagons of them.
@@ -76,6 +77,8 @@ enum Standing {
     Gone,
     /// A wagon whose train is not all there: the title could not take it away.
     Loose,
+    /// A wagon that is of no train: the title's removal of a vehicle would look for one ([`take_lone_wagon`]).
+    Alone,
 }
 
 /// The title's kind of a vehicle.
@@ -109,15 +112,21 @@ fn standing(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> Standing {
         _ => {}
     }
     if on_rails && !train_is_whole(base, rvas, parts, veh) {
-        return Standing::Loose;
+        let of_no_train = parts.vehicle.is_some() && parts.train.is_some_and(|part_of| part_of(number) <= 0x10000);
+        return if of_no_train { Standing::Alone } else { Standing::Loose };
     }
     Standing::Whole
 }
 
 /// Whether each wagon of the train that `veh` is of has what the title's removal goes by, from the first to the last.
 fn train_is_whole(base: u64, rvas: &RvaTable, parts: PartsOf, veh: u64) -> bool {
+    wagons_of(base, rvas, parts, veh).is_some()
+}
+
+/// The wagons of the train that `veh` is of, from the first to the last, if each has what the title goes by.
+fn wagons_of(base: u64, rvas: &RvaTable, parts: PartsOf, veh: u64) -> Option<Vec<u64>> {
     // Without either look-up nothing is known of it.
-    let (Some(of), Some(_)) = (parts.train, parts.vehicle) else { return false };
+    let (Some(of), Some(_)) = (parts.train, parts.vehicle) else { return None };
     let neighbour = |wagon: u64, which: u64| -> Option<u64> {
         if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, wagon) {
             return None;
@@ -125,17 +134,17 @@ fn train_is_whole(base: u64, rvas: &RvaTable, parts: PartsOf, veh: u64) -> bool 
         let part = Some(of(entity_number(rvas, wagon))).filter(|part| *part > 0x10000)?;
         trainer::safe_read::<u64>((part + which) as usize)
     };
-    let end = |from: u64, which: u64| -> Option<u64> {
-        let mut at = from;
+    let way = |from: u64, which: u64| -> Option<Vec<u64>> {
+        let mut all = vec![from];
         for _ in 0..WAGONS_MOST {
-            match neighbour(at, which)? {
-                0 => return Some(at),
-                next => at = next,
+            match neighbour(*all.last()?, which)? {
+                0 => return Some(all),
+                next => all.push(next),
             }
         }
         None
     };
-    end(veh, WAGON_BEFORE).and_then(|first| end(first, NEXT_WAGON)).is_some()
+    way(veh, WAGON_BEFORE).and_then(|before| way(*before.last()?, NEXT_WAGON))
 }
 
 /// The vehicles the title was asked for, with their numbers, for as long as they stand there: of one whose mark cannot be
@@ -159,12 +168,30 @@ fn may_be_taken(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
             leave_loose_wagon(base, rvas, veh, number);
             false
         }
-        Standing::Whole if asked_already(base, rvas, veh, number) => false,
+        Standing::Whole | Standing::Alone if asked_already(base, rvas, veh, number) => false,
+        Standing::Alone => {
+            ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).push((veh, number));
+            take_lone_wagon(base, rvas, veh);
+            false
+        }
         Standing::Whole => {
             ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).push((veh, number));
             true
         }
     }
+}
+
+/// Has the title take away a wagon that is of no train. Its removal of a train asks this of each wagon, and nothing in it
+/// looks for a train: it marks the vehicle and puts it with those that go.
+fn take_lone_wagon(base: u64, rvas: &RvaTable, veh: u64) {
+    if rvas.fn_destroy_entity == 0 || read_current_vehicle(base, rvas) == Some(veh) {
+        return;
+    }
+    tracing::info!("online: a wagon of no train goes");
+    // SAFETY: the title's own call, on its thread, for a vehicle just found whole but for a train.
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    destroy(veh, 0);
 }
 
 /// Whether a character may be taken away, or a thing: still the one that was seen, and of a character that the title is
@@ -186,7 +213,7 @@ fn that_can_go(base: u64, rvas: &RvaTable, ptrs: &[u64]) -> Vec<(u64, u32)> {
             if is == Standing::Loose {
                 leave_loose_wagon(base, rvas, ptr, number);
             }
-            is == Standing::Whole && !asked_already(base, rvas, ptr, number)
+            matches!(is, Standing::Whole | Standing::Alone) && !asked_already(base, rvas, ptr, number)
         } else {
             can_go_as(base, rvas, ptr, number)
         };
@@ -307,12 +334,12 @@ mod leonida_removal_tests {
         for _ in 0..3 {
             despawn_any_entities(BASE, &t.table, &[alone, train[0]], me, 0, &[]);
         }
+        // (The one by itself goes, by the title's call for a wagon; it was never out of sight, with a place lost for good.)
         let did = t.did();
-        assert!(!did.iter().any(|d| matches!(d, Did::Deleted(_))), "{did:?}");
+        assert_eq!(did.iter().filter(|d| matches!(d, Did::Deleted(_))).collect::<Vec<_>>(), [&Did::Deleted(alone)]);
         let frozen = |veh| did.iter().filter(|d| **d == Did::Froze(veh)).count();
-        assert_eq!([alone, train[0]].map(frozen), [1, 1], "once each");
+        assert_eq!([alone, train[0]].map(frozen), [0, 1], "once");
         // Its place in memory is another vehicle's later: that one goes.
-        fake_title::remove(alone);
         let car = t.make(Kind::Vehicle, at(10.0));
         assert_eq!(car, alone);
         despawn_any_entities(BASE, &t.table, &[car], me, 0, &[]);

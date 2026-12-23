@@ -1,5 +1,6 @@
-// The small things that are seen of a player: the indicators of their vehicle and the weapon on their back. Included into
-// `hook.rs`; what is said of them is in `leonida_looks.rs`. Written for Leonida.
+// The small things that are seen of a player: the indicators of their vehicle, the weapon on their back, and what stands
+// open of the vehicle they left. Included into `hook.rs`; what is said of the first two is in `leonida_looks.rs`. Written
+// for Leonida.
 
 /// The lamps that flash on the vehicle of a reference, and the call that has them flash: the title's own natives, which
 /// the application calls (`leonida_hle::online::Title`).
@@ -123,8 +124,22 @@ fn carries_on_their_back(base: u64, rvas: &RvaTable, peer_id: u32, ped: u64, hol
     }
 }
 
+/// The doors, bonnet and boot that stand open of the vehicle this player left: told while they are within twenty metres of
+/// it. From farther they stay as they were told last: nothing said was all of them shut, and the boot closed at the
+/// friends' as its owner walked away.
+fn doors_of_the_vehicle_left(base: u64, rvas: &RvaTable, veh: u64, from: [f32; 3]) -> Option<u8> {
+    const SEEN_FROM_M: f32 = 20.0;
+    if veh <= 0x10000 {
+        return None;
+    }
+    let near = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        && trainer::read_entity_basis_and_pos(veh, rvas).is_some_and(|(_, _, _, at)| length(minus(at, from)) <= SEEN_FROM_M);
+    if near { Some(read_vehicle_doors_open_mask(base, rvas, veh)) } else { crate::coop::local_veh_door_mask_override() }
+}
+
 #[cfg(test)]
 mod leonida_lamps_tests {
+    use super::fake_title::{self, Kind, title};
     use super::*;
 
     #[test]
@@ -138,5 +153,21 @@ mod leonida_lamps_tests {
         assert_eq!(lit.look(7, 2, 6_100), 3);
         assert_eq!((lit.look(7, 0, 6_900), lit.look(7, 0, 7_100)), (2, 0));
         assert_eq!((lit.look(7, 3, 8_000), lit.look(8, 0, 8_036)), (3, 0), "another vehicle");
+    }
+
+    #[test]
+    fn a_boot_left_open_stays_open_as_its_owner_walks_away() {
+        use crate::coop::{DOOR_BIT_FL, set_local_veh_door_mask};
+        let t = title();
+        let car = t.make(Kind::Vehicle, [0.0; 3]);
+        let seen = |veh, from: [f32; 3]| doors_of_the_vehicle_left(fake_title::BASE, &t.table, veh, from);
+        set_local_veh_door_mask(Some(DOOR_BIT_FL));
+        assert_eq!(seen(car, [25.0, 0.0, 0.0]), Some(DOOR_BIT_FL), "as it was told last");
+        fake_title::remove(car);
+        assert_eq!(seen(car, [0.0; 3]), Some(DOOR_BIT_FL), "the title took it away here");
+        assert_eq!(seen(0, [0.0; 3]), None, "there is none");
+        let car = t.make(Kind::Vehicle, [0.0; 3]);
+        assert_eq!(seen(car, [10.0, 0.0, 0.0]), Some(0), "looked at from near by");
+        set_local_veh_door_mask(None);
     }
 }

@@ -9,7 +9,9 @@ pub(crate) mod fake_title {
 
     /// Low enough for every function and every block of memory here to be over it.
     pub(crate) const BASE: u64 = 0x2_0000;
-    const SLOTS: usize = 24;
+    const SLOTS: usize = 700;
+    /// The script handles it has room for.
+    const HANDLES: u32 = 400;
     /// Bytes of an entity, of what goes with it (a character's seat, a vehicle's seats), and its places.
     const EACH: usize = 0x200;
     const BESIDE: usize = 0x900;
@@ -18,6 +20,8 @@ pub(crate) mod fake_title {
     const NUMBER: usize = 0x9C;
     const INSTANCE: usize = 0xB0;
     const PROOFS: usize = 0x100;
+    /// The part it is in was made.
+    const HAS_PROOFS: usize = 0x118;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Kind {
@@ -43,6 +47,13 @@ pub(crate) mod fake_title {
         points: [u64; 8],
         /// The time of day in hours, minutes and seconds; how many weathers there are, and the one that comes.
         world: [i32; 5],
+        /// The points nothing parks around, as the title keeps them, how many there are and how many there can be.
+        orders: [[u32; 24]; 16],
+        orders_taken: u32,
+        orders_room: u32,
+        /// The script handles: a pool's head, of which only how many are taken and can be is read.
+        handles: [u32; 12],
+        handles_at: u64,
         calls: [u64; 128],
     }
 
@@ -59,6 +70,7 @@ pub(crate) mod fake_title {
         Speed(f32),
         Stars(i32),
         Radio(u32),
+        Door(u64, f32),
     }
 
     pub(crate) struct Title {
@@ -83,6 +95,15 @@ pub(crate) mod fake_title {
     const PARTS_GONE: usize = 0x1F0;
     const HAS_TRAIN_PART: usize = 0x1F4;
     const RAILS: usize = 0xFA;
+    /// In an entity: a character's health and a vehicle's engine, with what they can be at the most; and whether the title
+    /// was told that nothing runs into it, and that it is not to be seen.
+    const HEALTH: usize = 0x120;
+    const HOLLOW: usize = 0x1F0;
+    const UNSEEN: usize = 0x1F4;
+    const HAS_HANDLE: usize = 0x1F8;
+    /// How fast it goes, and its body, which is in the physics by the entity's own number.
+    const SPEED: usize = 0x140;
+    const BODY: usize = 0x1D8;
     /// Beside a character: the part whose two lowest bits at 0x14 say that they are going.
     const PED_PART: usize = 0x300;
     static NEXT_NUMBER: AtomicU32 = AtomicU32::new(1);
@@ -129,9 +150,18 @@ pub(crate) mod fake_title {
         unsafe { &raw const (*memory()).pools[kind as usize].flags[i] as u64 }
     }
 
+    /// Who had each number last.
+    static NUMBERS: Mutex<std::collections::BTreeMap<u32, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
     fn by_number(number: u32) -> Option<u64> {
-        let all = KINDS.into_iter().flat_map(|k| (0..SLOTS).map(move |i| entity_at(k, i)));
-        all.into_iter().find(|e| number != 0 && at::<u32>(*e, NUMBER) == number && at::<u32>(flag(*e), 0) != 0)
+        let e = *NUMBERS.lock().unwrap_or_else(|e| e.into_inner()).get(&number)?;
+        (at::<u32>(e, NUMBER) == number && at::<u32>(flag(e), 0) != 0).then_some(e)
+    }
+
+    fn give_number(entity: u64) {
+        let number = NEXT_NUMBER.fetch_add(1, Ordering::SeqCst);
+        put(entity, NUMBER, number);
+        NUMBERS.lock().unwrap_or_else(|e| e.into_inner()).insert(number, entity);
     }
 
     fn entity_at(kind: Kind, i: usize) -> u64 {
@@ -242,11 +272,12 @@ pub(crate) mod fake_title {
     }
 
     extern "system" fn proofs_of(entity: u64) -> u64 {
+        put(entity, HAS_PROOFS, 1u32);
         entity + PROOFS as u64
     }
 
     extern "system" fn proofs_by_number(number: u32) -> u64 {
-        by_number(number).map_or(0, |e| e + PROOFS as u64)
+        by_number(number).filter(|e| at::<u32>(*e, HAS_PROOFS) != 0).map_or(0, |e| e + PROOFS as u64)
     }
 
     extern "system" fn set_proof(proofs: u64, bit: u32, on: u8) {
@@ -260,6 +291,84 @@ pub(crate) mod fake_title {
 
     extern "system" fn unfreeze(entity: u64) {
         did(Did::Freed(entity));
+    }
+
+    extern "system" fn collides(entity: u64, on: u8, _: u8, _: u8) {
+        put(entity, HOLLOW, u32::from(on == 0));
+    }
+
+    fn handles() -> u64 {
+        // SAFETY: a place in the block that is never freed.
+        unsafe { &raw const (*memory()).handles as u64 }
+    }
+
+    /// 0: the handle there is; 2: one is made, and with no room left the title ends the game.
+    extern "system" fn handle_of(entity: u64, to: *mut trainer::ScriptHandle, how: u32) {
+        if at::<u32>(entity, HAS_HANDLE) == 0 {
+            if how != 2 {
+                return;
+            }
+            let taken = at::<u32>(handles(), 40);
+            assert!(taken < HANDLES, "no handle is left: this is where the game ended");
+            put(handles(), 40, taken + 1);
+            put(entity, HAS_HANDLE, 1u32);
+        }
+        // SAFETY: what the engine gives the title.
+        unsafe { (*to).0 = [entity, 1] };
+    }
+
+    /// So many handles are taken by others.
+    pub(crate) fn take_handles(taken: u32) {
+        put(handles(), 40, taken);
+    }
+
+    extern "system" fn speed_at(to: *mut trainer::Vec4A, body: u32, _: *const trainer::Vec4A) {
+        let goes = by_number(body).map_or([0.0; 3], |e| at::<[f32; 3]>(e, SPEED));
+        // SAFETY: what the engine gives the title.
+        unsafe { (*to).0 = [goes[0], goes[1], goes[2], 0.0] };
+    }
+
+    /// The same by an entity's handle, as the title has it for its scripts.
+    extern "system" fn speed_by_handle(to: *mut [f32; 4], handle: *const trainer::ScriptHandle, _: i32) {
+        // SAFETY: what the engine gives the title.
+        let goes = at::<[f32; 3]>(unsafe { (*handle).0[0] }, SPEED);
+        // SAFETY: as above.
+        unsafe { *to = [goes[0], goes[1], goes[2], 0.0] };
+    }
+
+    extern "system" fn is_tyre_burst(_: *const trainer::ScriptHandle, _: i32, _: u8) -> u8 {
+        0
+    }
+
+    extern "system" fn moves(number: u32) -> u64 {
+        by_number(number).unwrap_or(0)
+    }
+
+    pub(crate) fn set_speed_of(entity: u64, to: [f32; 3]) {
+        put(entity, SPEED, to);
+        put(entity, BODY, number(entity));
+        put(entity, INSTANCE, entity + BODY as u64 - BODY_NUMBER);
+    }
+
+    extern "system" fn shows(handle: *const trainer::ScriptHandle, on: u8) {
+        // SAFETY: as above.
+        put(unsafe { (*handle).0[0] }, UNSEEN, u32::from(on == 0));
+    }
+
+    extern "system" fn health_of(ped: u64, _: u8) -> u64 {
+        ped + HEALTH as u64
+    }
+
+    extern "system" fn is_dead(number: u32) -> u8 {
+        u8::from(by_number(number).is_some_and(|ped| health(ped) <= 0.0))
+    }
+
+    extern "system" fn set_health(health: u64, to: f32, _: u32) {
+        put(health, 0x40, to);
+    }
+
+    extern "system" fn engine_of(number: u32) -> u64 {
+        by_number(number).map_or(0, |v| v + HEALTH as u64)
     }
 
     extern "system" fn ragdoll_of(number: u32) -> u64 {
@@ -335,7 +444,74 @@ pub(crate) mod fake_title {
         1
     }
 
+    /// A door's component: what the title keeps of the door is at 0x40, with its number, its flags and how far it stands
+    /// open as [`super`] has them.
+    extern "system" fn door_of(number: u32) -> u64 {
+        by_number(number).map(beside).filter(|b| at::<u64>(*b, 0x40) != 0).unwrap_or(0)
+    }
+
+    extern "system" fn open_to(data: u64, open: f32, _: u8, why: u8) {
+        assert_eq!(why, 0, "as the title gives it");
+        did(Did::Door(at(data, 0x10), open));
+        put(data, 0xEA, half(open));
+    }
+
+    /// A 16-bit float, for what it can hold.
+    fn half(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let exponent = ((bits >> 23) & 0xFF) as i32 - 112;
+        let sign = (bits >> 16) & 0x8000;
+        if exponent <= 0 { sign as u16 } else { (sign | (exponent as u32) << 10 | (bits >> 13) & 0x3FF) as u16 }
+    }
+
+    fn order(i: usize) -> u64 {
+        // SAFETY: a place in the block that is never freed.
+        unsafe { &raw const (*memory()).orders[i] as u64 }
+    }
+
+    fn orders_word(room: bool) -> u64 {
+        // SAFETY: as above.
+        unsafe { if room { &raw const (*memory()).orders_room as u64 } else { &raw const (*memory()).orders_taken as u64 } }
+    }
+
+    extern "system" fn parked_within(point: *const trainer::Vec4A, far: f32, parks: u8) -> u32 {
+        assert!(point.is_aligned(), "the title reads it as one that is");
+        // SAFETY: what the engine gives the title.
+        let point = unsafe { (*point).0 };
+        let taken = at::<u32>(orders_word(false), 0);
+        let same = (0..taken as usize).find(|i| at::<[f32; 4]>(order(*i), 0x40) == point && at::<f32>(order(*i), 0x50) == far);
+        if parks != 0 {
+            if let Some(i) = same {
+                let last = at::<[u32; 24]>(order(taken as usize - 1), 0);
+                put(order(i), 0, last);
+                put(orders_word(false), 0, taken - 1);
+            }
+            return 0;
+        }
+        if taken == at::<u32>(orders_word(true), 0) {
+            return 0;
+        }
+        put(order(taken as usize), 0, 2u32);
+        put(order(taken as usize), 0x40, point);
+        put(order(taken as usize), 0x50, far);
+        put(orders_word(false), 0, taken + 1);
+        taken + 1
+    }
+
     // ---- What the tests do ----
+
+    /// The points nothing parks around, and how far.
+    pub(crate) fn orders_given() -> Vec<([f32; 3], f32)> {
+        (0..at::<u32>(orders_word(false), 0) as usize).map(|i| (at(order(i), 0x40), at(order(i), 0x50))).collect()
+    }
+
+    pub(crate) fn forget_orders() {
+        put(orders_word(false), 0, 0u32);
+    }
+
+    pub(crate) fn room_for_orders(room: u32) {
+        put(orders_word(true), 0, room);
+    }
 
     /// The title is taking this vehicle or character away already.
     pub(crate) fn mark_going(entity: u64) {
@@ -357,8 +533,24 @@ pub(crate) mod fake_title {
         put(vehicle, RAILS, kind);
     }
 
+    /// How far a door stands open.
+    pub(crate) fn opening(door: u64) -> f32 {
+        f16_bits_to_f32(at(beside(door) + 0x100, 0xEA))
+    }
+
+    pub(crate) fn set_opening(door: u64, to: f32) {
+        put(beside(door) + 0x100, 0xEA, half(to));
+    }
+
     fn table() -> RvaTable {
         let mut table = places();
+        table.leonida_set_rva("speed_at", speed_at as *const () as u64 - BASE);
+        // SAFETY: a place in the block that is never freed.
+        table.leonida_set_rva("script_handles", unsafe { &raw const (*memory()).handles_at as u64 } - BASE);
+        table.leonida_set_rva("parked_within", parked_within as *const () as u64 - BASE);
+        table.leonida_set_rva("parked_orders", order(0) - BASE);
+        table.leonida_set_rva("parked_orders_taken", orders_word(false) - BASE);
+        table.leonida_set_rva("parked_orders_room", orders_word(true) - BASE);
         table.leonida_set_rva("vehicle_component_of", vehicle_part_of as *const () as u64 - BASE);
         table.leonida_set_rva("train_component_of", train_part_of as *const () as u64 - BASE);
         table
@@ -387,6 +579,10 @@ pub(crate) mod fake_title {
             pool_storage: 0,
             pool_elem_size: 8,
             pool_max_count: 16,
+            pool_active_count: 40,
+            fn_get_phys_sync_comp: of(moves as *const ()),
+            fn_get_entity_velocity_inner: of(speed_by_handle as *const ()),
+            fn_veh_is_tyre_burst: of(is_tyre_burst as *const ()),
             pool_flags: 24,
             ped_right_vec: RIGHT as u64,
             ped_forward_vec: RIGHT as u64 + 0x10,
@@ -407,6 +603,15 @@ pub(crate) mod fake_title {
             fn_get_or_create_damage_proof_comp: of(proofs_of as *const ()),
             fn_get_damage_proof_comp: of(proofs_by_number as *const ()),
             fn_set_damage_proof_comp_flag: of(set_proof as *const ()),
+            fn_set_entity_collision: of(collides as *const ()),
+            fn_get_script_handle_for_entity: of(handle_of as *const ()),
+            fn_entity_set_visible: of(shows as *const ()),
+            fn_get_ped_health_comp: of(health_of as *const ()),
+            fn_health_comp_set_health: of(set_health as *const ()),
+            fn_is_ped_dead: of(is_dead as *const ()),
+            health_comp_cur_off: 0x40,
+            health_comp_max_off: 0x38,
+            fn_get_veh_damage_comp: of(engine_of as *const ()),
             fn_phys_freeze: of(freeze as *const ()),
             fn_phys_unfreeze: of(unfreeze as *const ()),
             fn_get_ped_ragdoll_comp: of(ragdoll_of as *const ()),
@@ -419,6 +624,8 @@ pub(crate) mod fake_title {
             wanted_level_off: 4,
             fn_set_wanted_level: of(set_stars as *const ()),
             fn_set_player_radio_station_spec: of(set_radio as *const ()),
+            fn_get_door_comp: of(door_of as *const ()),
+            fn_door_set_open_ratio: of(open_to as *const ()),
             ..RvaTable::default()
         }
     }
@@ -432,6 +639,9 @@ pub(crate) mod fake_title {
             std::ptr::write_bytes(m, 0, 1);
             (*m).calls = [move_other as *const () as u64; 128];
             (*m).world = [12, 0, 0, 10, 0];
+            (*m).orders_room = 16;
+            (*m).handles_at = handles();
+            (*m).handles[4] = HANDLES;
             for kind in KINDS {
                 let pool = &raw mut (*m).pools[kind as usize];
                 (*pool).head[0] = &raw const (*pool).entities as u64;
@@ -466,6 +676,10 @@ pub(crate) mod fake_title {
     }
 
     pub(crate) fn remove(entity: u64) {
+        if at::<u32>(entity, HAS_HANDLE) != 0 {
+            put(entity, HAS_HANDLE, 0u32);
+            put(handles(), 40, at::<u32>(handles(), 40) - 1);
+        }
         put(flag(entity), 0, 0u32);
     }
 
@@ -496,6 +710,24 @@ pub(crate) mod fake_title {
         }
     }
 
+    /// Whether other things run into it, and whether it is seen.
+    pub(crate) fn is_there_for_all(entity: u64) -> [bool; 2] {
+        [HOLLOW, UNSEEN].map(|mark| at::<u32>(entity, mark) == 0)
+    }
+
+    fn health_at(entity: u64) -> usize {
+        HEALTH + if slot(entity).0 == Kind::Ped { 0x40 } else { 0xA4 }
+    }
+
+    /// A character's health, or a vehicle's engine's.
+    pub(crate) fn health(entity: u64) -> f32 {
+        at(entity, health_at(entity))
+    }
+
+    pub(crate) fn set_health_to(entity: u64, to: f32) {
+        put(entity, health_at(entity), to);
+    }
+
     pub(crate) fn number(entity: u64) -> u32 {
         at(entity, NUMBER)
     }
@@ -506,12 +738,13 @@ pub(crate) mod fake_title {
     }
 
     pub(crate) fn set_proofs(entity: u64, bits: u32) {
+        put(entity, HAS_PROOFS, 1u32);
         put(entity, PROOFS + 0x10, bits);
     }
 
     /// Another one at the same address.
     pub(crate) fn renumber(entity: u64) {
-        put(entity, NUMBER, NEXT_NUMBER.fetch_add(1, Ordering::SeqCst));
+        give_number(entity);
     }
 
     /// What the title takes it for: traffic (5), one it keeps (6), a mission's (7).
@@ -530,14 +763,22 @@ pub(crate) mod fake_title {
             for word in [PARTS_GONE, HAS_TRAIN_PART, GOING, PED_PART + 0x14] {
                 put(beside(entity), word, 0u32);
             }
+            if kind == Kind::Object {
+                put(beside(entity), 0x40, 0u64);
+            }
             // SAFETY: a slot of the block, which nothing else uses.
             unsafe { std::ptr::write_bytes(entity as *mut u8, 0, EACH) };
             // SAFETY: a place in the block that is never freed.
             put(entity, 0, unsafe { &raw const (*memory()).calls as u64 });
             put(entity, 0x30, if kind == Kind::Ped { 3u8 } else { 2 });
-            put(entity, NUMBER, NEXT_NUMBER.fetch_add(1, Ordering::SeqCst));
+            give_number(entity);
             for i in 0..3 {
                 put(entity, RIGHT + 0x14 * i, 1.0f32);
+            }
+            match kind {
+                Kind::Ped => [0x38, 0x40].iter().for_each(|off| put(entity, HEALTH + off, 200.0f32)),
+                Kind::Vehicle => [0xA4, 0xA8].iter().for_each(|off| put(entity, HEALTH + off, 1_000.0f32)),
+                Kind::Object => {}
             }
             put(flag(entity), 0, 1u32);
             set_place(entity, to);
@@ -564,6 +805,22 @@ pub(crate) mod fake_title {
         /// What it is asked for goes later: until then it is in the title's tables, marked.
         pub(crate) fn takes_its_time(&self, on: bool) {
             LATER.store(on, Ordering::SeqCst);
+        }
+
+        /// A door, shut and free, with its number.
+        pub(crate) fn door(&self, to: [f32; 3], key: u64) -> u64 {
+            let door = self.make(Kind::Object, to);
+            let its = beside(door);
+            put(its, 0x40, its + 0x100);
+            put(its + 0x100, 0xEA, 0u16);
+            put(its + 0x100, 0x10, key);
+            put(its + 0x100, 0x34, 0u32);
+            door
+        }
+
+        /// The flags the title has on its lock.
+        pub(crate) fn lock(&self, door: u64, flags: u32) {
+            put(beside(door) + 0x100, 0x34, flags);
         }
 
         /// The player, on foot.
