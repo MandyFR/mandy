@@ -164,7 +164,20 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.pad", &["+controls", "+prompts"]),
             (
                 "look.section.dualsense",
-                &["+ds_triggers", "+ds_trigger_strength", "+ds_haptics", "+haptics_gain", "+ds_lightbar"],
+                &[
+                    "+ds_connection", "+ds_triggers", "+ds_trigger_strength",
+                    "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake", "+ds_trigger_gas",
+                    "+ds_stiffness", "+ds_vibration", "+ds_haptics", "+haptics_gain", "+ds_lightbar", "+ds_light_jason",
+                    "+ds_light_lucia", "+ds_stars",
+                ],
+            ),
+            (
+                "look.section.touchpad",
+                &[
+                    "+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert",
+                    "+ds_swipe_up", "+ds_swipe_down", "+ds_swipe_left", "+ds_swipe_right",
+                    "+ds_swipe_up_hold", "+ds_swipe_down_hold", "+ds_swipe_left_hold", "+ds_swipe_right_hold",
+                ],
             ),
         ],
     ),
@@ -866,6 +879,7 @@ pub(super) fn start_is_live(key: &str) -> bool {
         "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "sensitivity" | "invert_y" | "wheel_invert"
             | "gas_rise_ms"
     )
+        || super::extra::pad_option(key).is_some()
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
         || (key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
 }
@@ -1287,6 +1301,11 @@ mod tests {
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+gas_rise_ms", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",
+        "+ds_connection", "+ds_vibration", "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake",
+        "+ds_trigger_gas", "+ds_stiffness", "+ds_light_jason", "+ds_light_lucia", "+ds_stars",
+        "+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert", "+ds_swipe_up", "+ds_swipe_down",
+        "+ds_swipe_left", "+ds_swipe_right", "+ds_swipe_up_hold", "+ds_swipe_down_hold", "+ds_swipe_left_hold",
+        "+ds_swipe_right_hold",
         "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
         "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr",
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",

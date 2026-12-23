@@ -55,6 +55,8 @@ use std::sync::Mutex;
 
 use leonida_core::title_code::{Code, Expected};
 
+pub(super) mod usb;
+
 /// The mixer's per-group output step (title offset) and its first 17 bytes'
 /// code (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`,
 /// all position independent).

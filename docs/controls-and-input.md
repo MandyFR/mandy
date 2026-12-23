@@ -106,6 +106,11 @@ Enhanced `leonida.exe` includes **native HID support** over **both USB and Bluet
    - **DualSense trigger intensity** (`LEONIDA_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
    - **DualSense light bar** (`LEONIDA_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
    - **DualSense USB haptics & gain** (`LEONIDA_DS_HAPTICS`, `LEONIDA_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F1 → Controls`
+   - **One strength per trigger**: aiming and shooting on foot, braking and gas at the wheel can each have their own, or follow the strength of the triggers; **Triggers always firm** adds a steady resistance where the game sets none (off by default)
+   - **Light bar per character** (Jason, Lucia, with the light on Dynamic; the police lights go first) and **wanted stars** on the DualSense's five small lights (both off by default)
+   - **Touchpad**: map, swipes, both or nothing, its speed, the map's way round, and the button each swipe presses, or holds while the finger stays
+   - **Cable or Bluetooth** for a pad that has both, and how hard its motors shake
+   - While the keyboard and mouse, or another pad, are the ones in use, a PlayStation pad gives no vibration and no trigger resistance; it does again as soon as it is pressed or moved
    - `$env:LEONIDA_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LEONIDA_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 

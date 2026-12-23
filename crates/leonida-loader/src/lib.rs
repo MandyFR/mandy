@@ -28,7 +28,6 @@ mod hooks;
 pub mod last_steps;
 mod live_patch;
 pub mod prepare;
-pub mod ps5_rumble;
 mod after;
 pub mod callhook;
 mod relocate;

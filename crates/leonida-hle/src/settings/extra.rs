@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use super::State;
 use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::options::{self, ControllerOption};
 use super::menu;
 
 /// Where a start option is kept.
@@ -34,6 +35,47 @@ pub(super) struct Start {
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+/// A trigger's own strength: the levels of `gameinput::ps5_trigger::Intensity`, 10 as the title has them.
+const TRIGGER: &[(&str, &str)] = &[
+    ("", "look.trigger.same"),
+    ("0", "menu.choice.off"),
+    ("3", "look.intensity.weak"),
+    ("7", "look.intensity.medium"),
+    ("10", "look.intensity.strong"),
+    ("15", "look.intensity.stronger"),
+    ("20", "look.intensity.max"),
+];
+/// The light bar's colours (`gameinput::options::ControllerOption::LightBarColor`).
+const COLOUR: &[(&str, &str)] = &[
+    ("", "look.lightbar.same"),
+    ("1", "look.lightbar.blue"),
+    ("2", "look.lightbar.red"),
+    ("3", "look.lightbar.amber"),
+    ("4", "look.lightbar.magenta"),
+    ("5", "look.lightbar.green"),
+    ("6", "look.lightbar.purple"),
+    ("7", "look.lightbar.white"),
+];
+/// The button a swipe holds: none, then the pad's in `gameinput::touchpad`'s order.
+const HELD: &[(&str, &str)] = &[
+    ("0", "look.pad.none"),
+    ("1", "look.pad.cross"),
+    ("2", "look.pad.circle"),
+    ("3", "look.pad.square"),
+    ("4", "look.pad.triangle"),
+    ("5", "L1"),
+    ("6", "R1"),
+    ("7", "L2"),
+    ("8", "R2"),
+    ("9", "L3"),
+    ("10", "R3"),
+    ("11", "look.pad.up"),
+    ("12", "look.pad.down"),
+    ("13", "look.pad.left"),
+    ("14", "look.pad.right"),
+    ("15", "Options"),
+    ("16", "look.pad.touchpad"),
+];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -103,8 +145,235 @@ pub(super) const STARTS: &[Start] = &[
             ("medium", "look.intensity.medium"),
             ("weak", "look.intensity.weak"),
             ("off", "menu.choice.off"),
+            ("stronger", "look.intensity.stronger"),
+            ("max", "look.intensity.max"),
         ],
         first: Some("LEONIDA_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_connection",
+        store: Store::Menu,
+        values: &[
+            ("", "menu.choice.auto"),
+            ("1", "look.link.bluetooth"),
+            ("2", "look.link.usb"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_vibration",
+        store: Store::Menu,
+        values: &[
+            ("1", "100 %"),
+            ("0", "menu.choice.off"),
+            ("0.25", "25 %"),
+            ("0.5", "50 %"),
+            ("0.75", "75 %"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_trigger_aim",
+        store: Store::Menu,
+        values: TRIGGER,
+        first: None,
+    },
+    Start {
+        key: "ds_trigger_shoot",
+        store: Store::Menu,
+        values: TRIGGER,
+        first: None,
+    },
+    Start {
+        key: "ds_trigger_brake",
+        store: Store::Menu,
+        values: TRIGGER,
+        first: None,
+    },
+    Start {
+        key: "ds_trigger_gas",
+        store: Store::Menu,
+        values: TRIGGER,
+        first: None,
+    },
+    Start {
+        key: "ds_stiffness",
+        store: Store::Menu,
+        values: &[
+            ("0", "menu.choice.off"),
+            ("3", "look.intensity.weak"),
+            ("6", "look.intensity.medium"),
+            ("10", "look.intensity.strong"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_light_jason",
+        store: Store::Menu,
+        values: COLOUR,
+        first: None,
+    },
+    Start {
+        key: "ds_light_lucia",
+        store: Store::Menu,
+        values: COLOUR,
+        first: None,
+    },
+    Start {
+        key: "ds_stars",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: None,
+    },
+    Start {
+        key: "ds_touchpad",
+        store: Store::Menu,
+        values: &[
+            ("", "look.touchpad.both"),
+            ("0", "menu.choice.off"),
+            ("1", "look.touchpad.map"),
+            ("3", "look.touchpad.swipes"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_touch_speed",
+        store: Store::Menu,
+        values: &[
+            ("1", "100 %"),
+            ("0.3", "30 %"),
+            ("0.6", "60 %"),
+            ("1.5", "150 %"),
+            ("2", "200 %"),
+            ("3", "300 %"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_touch_invert",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_up",
+        store: Store::Menu,
+        values: &[
+            ("11", "look.pad.up"),
+            ("0", "look.pad.none"),
+            ("1", "look.pad.cross"),
+            ("2", "look.pad.circle"),
+            ("3", "look.pad.square"),
+            ("4", "look.pad.triangle"),
+            ("5", "L1"),
+            ("6", "R1"),
+            ("7", "L2"),
+            ("8", "R2"),
+            ("9", "L3"),
+            ("10", "R3"),
+            ("12", "look.pad.down"),
+            ("13", "look.pad.left"),
+            ("14", "look.pad.right"),
+            ("15", "Options"),
+            ("16", "look.pad.touchpad"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_down",
+        store: Store::Menu,
+        values: &[
+            ("12", "look.pad.down"),
+            ("0", "look.pad.none"),
+            ("1", "look.pad.cross"),
+            ("2", "look.pad.circle"),
+            ("3", "look.pad.square"),
+            ("4", "look.pad.triangle"),
+            ("5", "L1"),
+            ("6", "R1"),
+            ("7", "L2"),
+            ("8", "R2"),
+            ("9", "L3"),
+            ("10", "R3"),
+            ("11", "look.pad.up"),
+            ("13", "look.pad.left"),
+            ("14", "look.pad.right"),
+            ("15", "Options"),
+            ("16", "look.pad.touchpad"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_left",
+        store: Store::Menu,
+        values: &[
+            ("13", "look.pad.left"),
+            ("0", "look.pad.none"),
+            ("1", "look.pad.cross"),
+            ("2", "look.pad.circle"),
+            ("3", "look.pad.square"),
+            ("4", "look.pad.triangle"),
+            ("5", "L1"),
+            ("6", "R1"),
+            ("7", "L2"),
+            ("8", "R2"),
+            ("9", "L3"),
+            ("10", "R3"),
+            ("11", "look.pad.up"),
+            ("12", "look.pad.down"),
+            ("14", "look.pad.right"),
+            ("15", "Options"),
+            ("16", "look.pad.touchpad"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_right",
+        store: Store::Menu,
+        values: &[
+            ("14", "look.pad.right"),
+            ("0", "look.pad.none"),
+            ("1", "look.pad.cross"),
+            ("2", "look.pad.circle"),
+            ("3", "look.pad.square"),
+            ("4", "look.pad.triangle"),
+            ("5", "L1"),
+            ("6", "R1"),
+            ("7", "L2"),
+            ("8", "R2"),
+            ("9", "L3"),
+            ("10", "R3"),
+            ("11", "look.pad.up"),
+            ("12", "look.pad.down"),
+            ("13", "look.pad.left"),
+            ("15", "Options"),
+            ("16", "look.pad.touchpad"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_up_hold",
+        store: Store::Menu,
+        values: HELD,
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_down_hold",
+        store: Store::Menu,
+        values: HELD,
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_left_hold",
+        store: Store::Menu,
+        values: HELD,
+        first: None,
+    },
+    Start {
+        key: "ds_swipe_right_hold",
+        store: Store::Menu,
+        values: HELD,
+        first: None,
     },
     Start {
         key: "ds_lightbar",
@@ -193,6 +462,44 @@ pub(super) const STARTS: &[Start] = &[
         first: None,
     },
 ];
+
+/// The pad's option a row sets (`gameinput::options`), at once; none for the other rows.
+pub(super) fn pad_option(key: &str) -> Option<ControllerOption> {
+    use ControllerOption::*;
+    Some(match key {
+        "ds_connection" => Connection,
+        "ds_vibration" => VibrationStrength,
+        "ds_trigger_aim" => AimTrigger,
+        "ds_trigger_shoot" => ShootTrigger,
+        "ds_trigger_brake" => BrakeTrigger,
+        "ds_trigger_gas" => GasTrigger,
+        "ds_stiffness" => AlwaysOnStiffness,
+        "ds_light_jason" => JasonLightBar,
+        "ds_light_lucia" => LuciaLightBar,
+        "ds_stars" => WantedStars,
+        "ds_touchpad" => Touchpad,
+        "ds_touch_speed" => TouchSpeed,
+        "ds_touch_invert" => TouchInvert,
+        "ds_swipe_up" => SwipeUp,
+        "ds_swipe_down" => SwipeDown,
+        "ds_swipe_left" => SwipeLeft,
+        "ds_swipe_right" => SwipeRight,
+        "ds_swipe_up_hold" => SwipeHoldUp,
+        "ds_swipe_down_hold" => SwipeHoldDown,
+        "ds_swipe_left_hold" => SwipeHoldLeft,
+        "ds_swipe_right_hold" => SwipeHoldRight,
+        _ => return None,
+    })
+}
+
+/// Gives the pads what the menu's file keeps of their options, as it is read.
+pub(super) fn apply_pad_options(s: &State) {
+    for (i, o) in STARTS.iter().enumerate() {
+        if let Some(option) = pad_option(o.key) {
+            options::set(option, o.values[current(s, i)].0.parse().ok().filter(|_| current(s, i) != 0));
+        }
+    }
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -377,6 +684,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
         println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if let Some(option) = pad_option(o.key) {
+        options::set(option, value.parse().ok().filter(|_| to != 0));
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
     if o.key == "ds_lightbar" {

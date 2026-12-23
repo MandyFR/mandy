@@ -180,7 +180,7 @@ pub fn run(
                 Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
-        leonida_hle::modules::gameinput::install_dualsense_triggers();
+        leonida_hle::modules::gameinput::install_dualsense_triggers(&hash);
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
@@ -1132,6 +1132,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("ds_trigger_strength", "LEONIDA_DS_TRIGGER_STRENGTH", |v| match v {
             "medium" => Some("medium"),
             "weak" => Some("weak"),
+            "stronger" => Some("stronger"),
+            "max" => Some("max"),
             "off" => Some("off"),
             _ => None,
         }),
