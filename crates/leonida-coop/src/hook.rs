@@ -33049,6 +33049,12 @@ fn apply_remote_veh_controls_and_flags(
         return;
     }
 
+    // Leonida: at rest nothing below is told, and what was told last goes on: with the foot down when it came to rest, the
+    // copy stood there with its wheels spinning in their smoke.
+    if veh_settled && rvas.fn_get_veh_perf_mod_comp != 0 && vehicle_supports_tire_grip(veh, rvas) {
+        hold_at_rest(base, rvas, ent_id);
+    }
+
     // 1. Live steering, signed throttle (forward + reverse + rolling cruise audio floor), brake & handbrake
     //    on wheeled road vehicles (guards boats/planes/helis AND skips drive control writes when parked,
     //    and skips unbuffered steering/brake/handbrake overrides when riding as a high-speed passenger!).
@@ -57558,6 +57564,7 @@ include!("../leonida_made.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
+include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
