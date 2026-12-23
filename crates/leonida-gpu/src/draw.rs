@@ -996,7 +996,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
         for (_, mut b) in self.persistent.drain() {
             b.reuse();
             if self.built_pool.len() < BUILT_POOL_MOST {
@@ -1220,7 +1220,15 @@ struct SlotTable {
     table: u64,
     described: Described,
     built: Box<Built>,
+    /// The lists of the last tables of other layouts bound here
+    /// ([`SlotTable::turn_to`]), one of a layout at most.
+    others: Vec<Box<Built>>,
+    /// The place in `others` whose list goes next.
+    turn: usize,
 }
+
+/// The most of [`SlotTable::others`].
+const OTHER_LAYOUTS: usize = 3;
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
@@ -1265,6 +1273,46 @@ impl SlotTable {
     /// Its lists are emptied, their room kept ([`Built::reuse`]).
     fn reuse(&mut self) {
         self.built.reuse();
+        self.others.iter_mut().for_each(|b| b.reuse());
+    }
+
+    /// A new table of `layout` was filled and is bound here: `built` becomes
+    /// the list of the last table of that layout, if it is kept, for the new
+    /// one's to be built from ([`State::stand`]); the list that was there is
+    /// kept beside it if it stood. The title's draws go back and forth between
+    /// two or three layouts at a root slot, and a list built from one of
+    /// another layout takes nothing of it: every second table of the lighting
+    /// was built whole. What a list is taken over under does not ask that it
+    /// is of the fill just before: the same part of the title's list, host
+    /// list, live serial and heap, no staged slot moved since, and by entry
+    /// the same 32 bytes of record; what its counts say was emptied since is
+    /// owed again. Whether another list took its place.
+    fn turn_to(&mut self, layout: u64) -> bool {
+        if self.built.made && self.built.layout == layout {
+            return false;
+        }
+        if let Some(kept) = self.others.iter_mut().find(|b| b.made && b.layout == layout) {
+            std::mem::swap(&mut self.built, kept);
+            return true;
+        }
+        if self.built.made {
+            // (A list bound and never read is not one: its place is taken.)
+            let place = match self.others.iter().position(|b| !b.made) {
+                Some(free) => free,
+                None if self.others.len() < OTHER_LAYOUTS => {
+                    self.others.push(Box::default());
+                    self.others.len() - 1
+                }
+                None => {
+                    self.turn = (self.turn + 1) % OTHER_LAYOUTS;
+                    self.turn
+                }
+            };
+            std::mem::swap(&mut self.built, &mut self.others[place]);
+            // (What stood in that place is of a layout not asked for.)
+            self.built.made = false;
+        }
+        false
     }
 }
 
@@ -3732,6 +3780,10 @@ impl State {
         let at = &mut slots[s];
         crate::phasework::count(crate::phasework::Count::SameTable, u32::from(at.table == handle));
         if let Some(layout) = crate::tablefill::noted(handle) {
+            if crate::perf_flags::tables_by_layout() {
+                let other = at.turn_to(layout);
+                crate::phasework::count(crate::phasework::Count::LayoutKept, u32::from(other));
+            }
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -9395,13 +9447,17 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
     MADE.get((kind, stride), || host_signature_made(kind, stride))
 }
 
-/// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+/// Command signatures by the kind of their argument and its stride: each set
+/// once, at the first place that is empty, under the lock of the others (more
+/// than there are places: none seen).
+struct Signatures<T: 'static = ID3D12CommandSignature> {
+    made: [std::sync::OnceLock<((u32, u32), T)>; 32],
+    more: std::sync::Mutex<Vec<&'static ((u32, u32), T)>>,
+}
+
+impl<T> Signatures<T> {
+    fn find(&self, key: (u32, u32)) -> Option<&T> {
+        self.made.iter().map_while(|m| m.get()).find(|(k, _)| *k == key).map(|(_, s)| s)
     }
 
     /// The one of `key`, made now by `make` if it is not there.
@@ -10472,6 +10528,94 @@ mod tests {
 
     /// Asking first whether a program takes any entry as a slot gives what
     /// looking at every entry gives, whichever entries those are.
+    /// The list a new table is built from is that of the last table of its
+    /// layout bound at the slot, or none of that layout: never an older one,
+    /// and never one of a table nothing was drawn with.
+    #[test]
+    fn a_slot_keeps_the_last_list_of_each_layout() {
+        use super::{OTHER_LAYOUTS, SlotTable};
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) % n
+        };
+        for layouts in [1u64, 2, 3, 4, 5, 9] {
+            let mut slot = SlotTable::default();
+            // By layout, the number of the last table of it drawn with.
+            let mut last = std::collections::HashMap::<u64, u32>::new();
+            let (mut found, mut whole) = (0, 0);
+            for table in 1..4_000u32 {
+                let layout = 0x1000 * (1 + next(layouts));
+                let fresh = slot.built.made && slot.built.layout == layout;
+                let other = slot.turn_to(layout);
+                assert!(!(fresh && other));
+                let prior = std::mem::take(&mut slot.built.made);
+                assert!(slot.others.len() <= OTHER_LAYOUTS);
+                let mut kept: Vec<u64> = slot.others.iter().filter(|b| b.made).map(|b| b.layout).collect();
+                kept.sort_unstable();
+                assert!(kept.windows(2).all(|w| w[0] != w[1]) && !kept.contains(&layout), "one of a layout: {kept:x?}");
+                if prior && slot.built.layout == layout {
+                    assert_eq!(slot.built.words, [last[&layout]], "table {table}");
+                    found += 1;
+                } else {
+                    whole += 1;
+                }
+                // One in ten is bound and never read: the list is as it was, and stands for nothing.
+                if next(10) != 0 {
+                    (slot.built.layout, slot.built.words) = (layout, vec![table]);
+                    slot.built.made = true;
+                    last.insert(layout, table);
+                }
+            }
+            if layouts <= OTHER_LAYOUTS as u64 + 1 {
+                assert!(found > whole * 4, "{layouts} layouts: {found} found, {whole} built whole");
+            }
+            // A list's end: nothing of it is taken over, the room stays.
+            slot.reuse();
+            assert!(!slot.built.made && slot.others.iter().all(|b| !b.made && b.words.is_empty()));
+            assert!(!slot.turn_to(0x1000) && !slot.built.made);
+        }
+    }
+
+    /// Threads that ask for the same signatures at once are lent the same
+    /// ones, each made once; one refused is asked for again, and what there is
+    /// no place for is found all the same.
+    #[test]
+    fn a_signature_is_made_once_and_lent() {
+        use super::Signatures;
+        use std::sync::{Mutex, OnceLock};
+        static MADE: Signatures<u32> = Signatures { made: [const { OnceLock::new() }; 32], more: Mutex::new(Vec::new()) };
+        let made = AtomicU64::new(0);
+        assert!(MADE.get((9, 9), || None).is_none());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for i in 0..2_000u32 {
+                        let key = (i % 5, 16);
+                        let lent = MADE.get(key, || {
+                            made.fetch_add(1, Ordering::Relaxed);
+                            Some(key.0 * 100)
+                        });
+                        let lent = lent.expect("made");
+                        assert_eq!(*lent, key.0 * 100);
+                        assert!(std::ptr::eq(lent, MADE.get(key, || unreachable!("made already")).unwrap()));
+                    }
+                });
+            }
+        });
+        assert_eq!(made.load(Ordering::Relaxed), 5);
+        for again in [false, true] {
+            for key in 0..40 {
+                let lent = MADE.get((key, 0), || (!again).then_some(key));
+                assert_eq!(lent, Some(&key), "{key}, asked again: {again}");
+            }
+        }
+        assert_eq!(MADE.get((9, 9), || Some(7)), Some(&7), "refused once, asked again");
+        assert_eq!(MADE.find((3, 16)), Some(&300));
+    }
+
     #[test]
     fn slot_views_asked_first_are_those_looked_for() {
         use super::{Built, Reads, TableSlot, slot_views};

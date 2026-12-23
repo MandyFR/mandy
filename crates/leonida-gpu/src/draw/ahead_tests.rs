@@ -666,6 +666,158 @@ fn bench_the_titles_writes_of_buffer_views() {
     }
 }
 
+/// A root slot whose tables go back and forth between layouts: the list of
+/// each new table, built from the last one of its layout, is word for word the
+/// one built whole, with as much owed, whatever records changed since, whatever
+/// view the title's memory changed under, and in every host list anew.
+/// `cargo test --release -p leonida-gpu --lib ahead_tests::a_table_built_from -- --ignored --nocapture`
+#[test]
+#[ignore = "requires D3D12; run alone"]
+fn a_table_built_from_the_last_of_its_layout_is_the_one_built_whole() {
+    use super::{At, Counts, Reads, ResourceType, State};
+    use crate::object::This;
+    const VIEWS: u32 = 16_384;
+    const SOURCES: u64 = 400;
+    const SLOTS: u32 = 48;
+    const COPIES: u64 = 64;
+    const BYTES: u64 = 0x1_0000;
+    let desc = [0u32, VIEWS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut heap: This = std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &crate::descriptor::HEAP_IIDS[0], &mut heap), 0);
+    let start = crate::descriptor::heap(heap).start;
+    let base = crate::benchtool::title_memory((COPIES * BYTES) as usize);
+    for i in 0..COPIES {
+        crate::shadow::register(0x7400_0000 + i as usize, base + i * BYTES, BYTES);
+    }
+    let mut random = Random(0x51ab_3377);
+    // The records tables are filled from: structured views and typed ones, and slots with none.
+    for slot in 0..SOURCES {
+        if slot % 9 == 0 {
+            continue;
+        }
+        let at = base + random.below(COPIES) * BYTES;
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4], resource[6], resource[7]) = (1, BYTES as u32, 1, 1);
+        let mut view = [0u32; 16];
+        (view[1], view[2], view[4], view[6]) = (1, 0x1688, random.below(64) as u32, 1 + random.below(64) as u32);
+        if slot % 5 == 0 {
+            view[0] = 41; // R32_FLOAT
+        } else {
+            view[7] = 16;
+        }
+        (view[10], view[11]) = (at as u32, (at >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start + slot * 32);
+    }
+    // Five layouts, one more than a slot keeps: a count of slots, the entries named.
+    let layouts: Vec<&'static [u32]> = (0..5u32)
+        .map(|l| {
+            let named: Vec<u32> = (0..SLOTS).filter(|k| (k * 7 + l * 3) % 5 < 2 + l % 2).collect();
+            let mut words = vec![0u32; 6];
+            (words[2], words[3]) = (SLOTS | (named.len() as u32) << 24, 0);
+            words.extend(named.iter().map(|k| k << 16));
+            &*words.leak()
+        })
+        .collect();
+    let named: Vec<Option<ResourceType>> = vec![Some(ResourceType::Srv); SLOTS as usize];
+    let bits = [(1u64 << SLOTS) - 1];
+    let stand = |state: &mut State, list: &crate::host::HostList, table: u64| {
+        let heap = crate::descriptor::heap(heap);
+        let host = heap.host().unwrap();
+        let live = state.live.begin();
+        state.seen.begin(list, live);
+        let moved = crate::descriptor::stage::moved();
+        state.seen.refreshes_now(list);
+        state.seen.textures_now(list);
+        state.seen.objects_now();
+        let now = Counts {
+            moved,
+            buffers: state.seen.buffers_emptied,
+            textures: state.seen.textures_emptied,
+            objects: state.seen.objects_emptied,
+        };
+        // (As `State::stage_lists` before a stage's tables.)
+        state.staged_memo.sync(super::StagedScope {
+            heap_key: std::ptr::from_ref(heap) as usize,
+            list_id: list.id(),
+            live_serial: live,
+            moved,
+            seq: super::stagedmemo::told(),
+        });
+        let reads = Reads { named: &named, bits: &bits, picks: &[], rooted: false, plain: false };
+        let what = (table, heap.index(table).unwrap(), state.table_slots[0][0].described);
+        let lent = state.lent.take().unwrap_or_default();
+        let mut built = std::mem::replace(state.built_mut(false, At::Slot(0)), lent);
+        let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        assert!(staged_here);
+        let stood = state.stand(list, host, heap, std::ptr::from_ref(heap) as usize, staged_here, what, now, reads, &mut built);
+        state.lent = Some(std::mem::replace(state.built_mut(false, At::Slot(0)), built));
+        assert!(stood.is_some());
+    };
+    let (mut kept, mut whole) = (Box::<State>::default(), Box::<State>::default());
+    let mut last: Vec<Vec<u64>> = vec![vec![0; SLOTS as usize]; layouts.len()];
+    let (mut taken_over, mut tables, mut changes) = (0u32, 0u64, 0u32);
+    for _ in 0..12 {
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        for state in [&mut kept, &mut whole] {
+            state.set_heaps(&[heap]);
+        }
+        for n in 0..400u64 {
+            // Mostly two layouts in turn, as the title's draws go.
+            let l = if random.below(4) != 0 { (n % 2) as usize } else { random.below(5) as usize };
+            for source in &mut last[l] {
+                if random.below(4) == 0 {
+                    *source = random.below(SOURCES);
+                }
+            }
+            tables += 1;
+            let first = 1024 + tables % 200 * u64::from(SLOTS);
+            let table = start + first * 32;
+            for (k, &source) in last[l].iter().enumerate() {
+                // SAFETY: two records of the heap's memory, as the title's own fill copies them.
+                unsafe { std::ptr::copy_nonoverlapping((start + source * 32) as *const u8, (table + k as u64 * 32) as *mut u8, 32) };
+            }
+            // A change of the memory some views show: their staged slots go.
+            if random.below(40) == 0 {
+                let at = base + random.below(COPIES) * BYTES;
+                crate::descriptor::stage::changed(at, at + BYTES);
+                changes += 1;
+            }
+            let layout = layouts[l].as_ptr() as u64;
+            for (state, keeps) in [(&mut kept, true), (&mut whole, false)] {
+                crate::tablefill::filled(table, layout);
+                state.set_table(false, 0, table);
+                state.transient_tables.invalidate();
+                let slot = &mut state.table_slots[0][0];
+                if keeps {
+                    taken_over += u32::from(slot.built.prior && slot.built.layout == layout);
+                } else {
+                    slot.built.prior = false;
+                }
+            }
+            // (Bound and never read, now and then.)
+            if random.below(20) == 0 {
+                continue;
+            }
+            for state in [&mut kept, &mut whole] {
+                stand(state, &list, table);
+            }
+            let [a, b] = [&kept, &whole].map(|s| s.built_ref(false, At::Slot(0)));
+            assert!(a.made && b.made && a.layout == layout && b.layout == layout);
+            assert_eq!(a.words, b.words, "table {tables}, layout {l}");
+            assert_eq!((&a.at, &a.sizes, &a.bytes, a.owed), (&b.at, &b.sizes, &b.bytes, b.owed), "table {tables}, layout {l}");
+            assert!(a.records == b.records, "table {tables}, layout {l}");
+            assert!(a.words.iter().any(|&w| w != a.words[0]), "views were found");
+        }
+        for state in [&mut kept, &mut whole] {
+            state.tables_done();
+        }
+        list.close();
+        list.release();
+    }
+    println!("{taken_over} of {tables} tables had a list of their layout, {changes} changes of memory");
+    assert!(u64::from(taken_over) * 10 > tables * 6 && changes > 50);
+}
+
 /// Where a table's constant view in the fed heap reads its constants, asked
 /// by 1, 4 and 8 recording threads at once, each for a list of its own: as the
 /// draws ask it, against the same with the copy counted and what is noted of

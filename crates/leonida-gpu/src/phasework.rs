@@ -119,9 +119,12 @@ pub(crate) enum Count {
     ConstantViews,
     /// The title bound the table it had bound there before.
     SameTable,
+    /// Tables of another layout than the one before, whose layout's last list
+    /// was kept (`crate::draw`, `SlotTable::turn_to`).
+    LayoutKept,
 }
 
-pub(crate) const COUNTS: usize = 11;
+pub(crate) const COUNTS: usize = 12;
 const COUNT_NAMES: [&str; COUNTS] = [
     "entries",
     "entries carried",
@@ -134,6 +137,7 @@ const COUNT_NAMES: [&str; COUNTS] = [
     "other names",
     "constant views",
     "same table bound again",
+    "of a layout whose last list was kept",
 ];
 
 /// Adds `n` to `what` of the job this thread is in.
@@ -590,6 +594,6 @@ mod tests {
     fn every_kind_has_a_name() {
         assert_eq!(Kind::Wait as usize + 1, KINDS);
         assert!(NAMES.iter().all(|n| !n.is_empty()));
-        assert_eq!(Count::SameTable as usize + 1, COUNTS);
+        assert_eq!(Count::LayoutKept as usize + 1, COUNTS);
     }
 }

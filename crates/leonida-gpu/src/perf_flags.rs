@@ -1290,6 +1290,15 @@ pub(crate) fn counts_together() -> bool {
     env_default_on(&ON, "LEONIDA_COUNTS_TOGETHER", "the recording threads' counts go to the totals 256 at a time")
 }
 
+/// Whether a root slot keeps the last list of each table layout bound there,
+/// for the next table of that layout to be built from (`crate::draw`
+/// `SlotTable::turn_to`; on by default, `0` turns it off).
+#[inline]
+pub(crate) fn tables_by_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TABLES_BY_LAYOUT", "a table's list is built from the last one of its layout at the root slot")
+}
+
 /// Whether the tables of a layout none of which was found again lately are
 /// built without a look (`crate::draw::transient` `worth`; on by default, `0`
 /// turns it off).
@@ -1543,7 +1552,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 61] = [
+        let flags: [(&str, fn() -> bool); 62] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1595,6 +1604,7 @@ mod tests {
             ("LEONIDA_STAND_PREFETCH", super::stand_prefetch),
             ("LEONIDA_STAGE_TOUCH_SELDOM", super::stage_touch_seldom),
             ("LEONIDA_TRANSIENT_LEARN", super::transient_learn),
+            ("LEONIDA_TABLES_BY_LAYOUT", super::tables_by_layout),
             ("LEONIDA_COUNTS_TOGETHER", super::counts_together),
             ("LEONIDA_DESCRIPTOR_COARSE_STRIPES", super::coarse_stripes),
             ("LEONIDA_PIECES_READ_IN_PLACE", super::pieces_read_in_place),
