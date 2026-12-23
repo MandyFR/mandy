@@ -125,6 +125,49 @@ pub(crate) fn leonida_forget_vehicle(entity: u64) {
     }
 }
 
+/// The addresses of the vehicles the engine has a shared number for; `None` when the session is held by another thread.
+pub(crate) fn leonida_bound_vehicles() -> Option<Vec<u64>> {
+    let rt = COOP_RUNTIME.try_lock().ok()?;
+    Some(rt.veh_ownership.iter().map(|r| r.local_veh_ptr).filter(|&v| v != 0).collect())
+}
+
+/// Those of `gone` are no longer where their shared numbers say: the numbers stay, without an address. `false` when the
+/// session is held by another thread, and nothing was done.
+pub(crate) fn leonida_unbind_vehicles(gone: &[u64]) -> bool {
+    #[cfg(test)]
+    if LEONIDA_TEST_HELD.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(mut rt) = COOP_RUNTIME.try_lock() else { return false };
+    for r in rt.veh_ownership.iter_mut().filter(|r| gone.contains(&r.local_veh_ptr)) {
+        r.local_veh_ptr = 0;
+    }
+    true
+}
+
+/// For the tests of `hook.rs`: the session is held by another thread when an address is to be taken back.
+#[cfg(test)]
+pub(crate) static LEONIDA_TEST_HELD: AtomicBool = AtomicBool::new(false);
+
+/// For the tests of `hook.rs`: gives `veh_net_id` an address, and the one it has now.
+#[cfg(test)]
+pub(crate) fn leonida_test_binding(veh_net_id: u64, bind: Option<u64>) -> u64 {
+    let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(veh) = bind {
+        rt.veh_ownership.retain(|r| r.veh_net_id != veh_net_id);
+        rt.veh_ownership.push(VehOwnershipRecord {
+            veh_net_id,
+            owner_peer_id: 0,
+            epoch: 0,
+            seat_mask: 0,
+            local_veh_ptr: veh,
+            released: false,
+            updated_ms: 0,
+        });
+    }
+    rt.veh_ownership.iter().find(|r| r.veh_net_id == veh_net_id).map_or(0, |r| r.local_veh_ptr)
+}
+
 #[cfg(test)]
 mod leonida_share_net_tests {
     use super::*;

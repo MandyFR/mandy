@@ -2534,7 +2534,7 @@ static PENDING_COOP_SESSION_RESET_CLEANUP: AtomicBool = AtomicBool::new(false);
 
 /// Host/Authority `O(1)` lookup map `net_ent_id -> (is_veh, ent_ptr)` populated during World-Sync
 /// broadcasts so Guest NPC/vehicle damage and mission vehicle claims resolve at ANY range (`> 120 m`).
-static COOP_WS_HOST_NET_MAP: Mutex<Option<std::collections::HashMap<u32, (bool, u64)>>> =
+static COOP_WS_HOST_NET_MAP: Mutex<Option<std::collections::HashMap<u32, (bool, u64, u32)>>> =
     Mutex::new(None);
 
 /// Active remote peer proxy pointers (`p_ptr` & `v_ptr`) tracked each tick so `is_mission_entity`
@@ -17700,7 +17700,14 @@ fn read_ped_vehicle_ptr(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
 /// `veh` via native `fn_set_ped_into_vehicle_direct(ped, veh, find_any_pass=1, 0)`.
 /// Automatically skips the driver seat, skips occupied/unusable seats, and safely no-ops on full or 1-seat vehicles!
 fn seat_ped_in_any_passenger_seat(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
-    if ped <= 0x10000 || veh <= 0x10000 || rvas.fn_set_ped_into_vehicle_direct == 0 || !ped_can_be_seated(base, rvas, ped, veh) {
+    if ped <= 0x10000
+        || veh <= 0x10000
+        || rvas.fn_set_ped_into_vehicle_direct == 0
+        // Leonida: still in the title's tables, as `warp_any_ped_into_vehicle` asks.
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        || !ped_can_be_seated(base, rvas, ped, veh)
+    {
         return false;
     }
     let set_in: extern "system" fn(u64, u64, u8, i32) =
@@ -31605,6 +31612,7 @@ fn despawn_coop_entities(
     purge_coop_entity_pointer_caches(ptrs);
     let mut ours = ptrs.to_vec();
     keep_own(base, rvas, &mut ours);
+    forget_what_goes(base, rvas, &ours, local_ped, local_veh);
     despawn_any_entities(base, rvas, &ours, local_ped, local_veh, active_peer_peds);
 }
 
@@ -41897,6 +41905,7 @@ fn step_after_session(base: u64, rvas: &RvaTable) {
 /// Main-thread 60 Hz tick pump for Multiplayer v4 (`0.00 ms` when OFF!).
 fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     COOP_LAST_MAIN_TICK.store(tick, Ordering::Relaxed);
+    forget_gone_vehicles(base, rvas); // Leonida: before anything reads an address kept from before.
 
     // Process deferred main-thread session-reset cleanup (`v4.2.6`). Leonida: armed by `note_a_world_loaded`, once the
     // title has loaded another world under a session (a save); the original engine's hook that armed it is not here.
@@ -43338,6 +43347,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if cand_v > 0x10000
                         && cand_v != veh_ptr
                         && cand_v != local_veh
+                        && !is_going(cand_v) // Leonida.
                         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, cand_v)
                         && (eff_model == 0 || read_entity_model_hash64(cand_v) == eff_model)
                         && !coop_vehicle_has_other_driver(
@@ -43933,17 +43943,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if cmd.net_ent_id == 0 || cmd.damage <= 0.0 {
                 continue;
             }
-            let mut target_ped = COOP_WS_HOST_NET_MAP
-                .try_lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|m| m.get(&cmd.net_ent_id).copied()))
-                .filter(|&(is_v, pp)| {
-                    !is_v
-                        && pp > 0x10000
-                        && pp != ped
-                        && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, pp)
-                })
-                .map(|(_, pp)| pp)
+            let mut target_ped = host_net_entity(base, rvas, cmd.net_ent_id, false)
+                .filter(|&pp| pp != ped)
                 .unwrap_or(0);
             if target_ped == 0 {
                 let peds_list = fallback_peds.get_or_insert_with(|| {
@@ -44009,13 +44010,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if ws_net_id == 0 {
                 continue;
             }
-            if let Some(vp) = COOP_WS_HOST_NET_MAP
-                .try_lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|m| m.get(&ws_net_id).copied()))
-                .filter(|&(is_v, p)| is_v && p > 0x10000)
-                .map(|(_, p)| p)
-            {
+            if let Some(vp) = host_net_entity(base, rvas, ws_net_id, true) {
                 apply_world_veh_damage_delta(base, rvas, vp, hp_delta, dflags);
             }
         }
@@ -44212,24 +44207,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         .flatten();
     // `#1127` Track local player's most recent vehicle for 60 s (`3600` ticks) after exit so
     // `WORLD_SYNC` NEVER spawns a duplicate car on top of it or launches the player into the air!
-    let mut last_local_veh_opt: Option<(u64, [f32; 3])> = None;
-    if let Ok(mut lv) = COOP_LAST_LOCAL_VEH.try_lock() {
-        if local_veh > 0x10000
-            && let Some(lvp) = local_veh_pos
-        {
-            *lv = (local_veh, lvp, tick);
-            last_local_veh_opt = Some((local_veh, lvp));
-        } else if lv.0 > 0x10000 && tick.saturating_sub(lv.2) <= 3600 {
-            if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, lv.0)
-                && let Some((_, _, _, live_p)) = trainer::read_entity_basis_and_pos(lv.0, rvas)
-            {
-                lv.1 = live_p;
-            }
-            last_local_veh_opt = Some((lv.0, lv.1));
-        } else {
-            *lv = (0, [0.0; 3], 0);
-        }
-    }
+    // Leonida: no address once that very vehicle is gone, its place all the same.
+    let last_local_veh_opt = last_local_vehicle(base, rvas, local_veh, local_veh_pos, tick);
     // `#1127` Collect authoritative driven + parked peer vehicles from `coop.rs` into `peer_exclusions`
     // so neither World Sync nor nearby vehicle adoption ever touches or duplicates a peer's car!
     let coop_peer_veh_exclusions = crate::coop::active_peer_vehicle_exclusions();
@@ -45417,17 +45396,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         .try_lock()
                         .ok()
                         .and_then(|hc| hc.iter().find(|e| e.0 == peer.peer_id).map(|e| e.1))
-                        .and_then(|nid| {
-                            COOP_WS_HOST_NET_MAP
-                                .try_lock()
-                                .ok()
-                                .and_then(|g| g.as_ref().and_then(|m| m.get(&nid).copied()))
-                        })
-                        .filter(|&(is_v, vp)| {
-                            is_v && vp > 0x10000
-                                && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, vp)
-                        })
-                        .map(|(_, vp)| vp);
+                        .and_then(|nid| host_net_entity(base, rvas, nid, true));
                     if let Some(cv) = claimed_cand {
                         return Some((cv, seat_pref));
                     }
@@ -45460,6 +45429,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         } else {
             None
         };
+        // Leonida: nor one of the shared traffic, or found beside them, that was taken away earlier in this update.
+        let shared_target = shared_target.filter(|&(veh, _)| !is_going(veh));
         if let Some((shared_veh, resolved_seat)) = shared_target {
             // Leonida: they have a vehicle: the wait for one starts over when it is gone.
             if let Ok(mut wt) = COOP_PEER_VEH_WAIT_SINCE.try_lock() {
@@ -45739,17 +45710,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     })
                     .unwrap_or(0);
                 if claimed_ws_nid != 0
-                    && let Some(mveh) = COOP_WS_HOST_NET_MAP
-                        .try_lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().and_then(|m| m.get(&claimed_ws_nid).copied()))
-                        .filter(|&(is_v, vp)| {
-                            is_v
-                                && vp > 0x10000
-                                && vp != local_veh
-                                && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, vp)
-                        })
-                        .map(|(_, vp)| vp)
+                    && let Some(mveh) =
+                        host_net_entity(base, rvas, claimed_ws_nid, true).filter(|&vp| vp != local_veh)
                 {
                     if v_live && v_ptr > 0x10000 && v_ptr != mveh {
                         let old_v = v_ptr;
@@ -45962,6 +45924,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         last_local_veh_opt.map_or(0, |(p, _)| p),
                     ] {
                         if extra_vp > 0x10000
+                            && !is_going(extra_vp) // Leonida: asked away since the update began.
                             && !adopt_exclusions.contains(&extra_vp)
                             && !explicit_cands.iter().any(|&(p, _, _, _)| p == extra_vp)
                             && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, extra_vp)
@@ -47919,13 +47882,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // `v4.3.0` (`#1783` §3b): NEVER `.clear()` `COOP_WS_HOST_NET_MAP` mid-fight! Evict ONLY
             // dead/non-live pool entries when map grows large so active mission NPCs never drop kills!
             if map.len() > 384 {
-                map.retain(|_, &mut (is_v, ptr)| {
+                map.retain(|_, &mut (is_v, ptr, number)| {
                     let pool_rva = if is_v { rvas.vehicle_pool } else { rvas.ped_pool };
-                    ptr > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, pool_rva, ptr)
+                    ptr > 0x10000
+                        && trainer::is_entity_live_in_pool(base, rvas, pool_rva, ptr)
+                        && number != 0
+                        && entity_number(rvas, ptr) == number
                 });
             }
             for (nid, is_v, ptr) in next_host_net_map {
-                map.insert(nid, (is_v, ptr));
+                map.insert(nid, (is_v, ptr, entity_number(rvas, ptr)));
             }
         }
         if (!seated_mission_occs.is_empty() || (story_mission_now && tick % 24 == 0))
@@ -52041,6 +52007,8 @@ pub(crate) fn resolve_shared_vehicle_target_ex(
     } else {
         0
     };
+    // Leonida: the title takes a vehicle away later: one asked for in this update still looks as before.
+    let last_local_veh = last_local_veh.filter(|&(veh, _)| !is_going(veh));
     // 1. Explicit `ride_host_peer_id` match (local car, recently-exited local car, or another driver peer's car).
     if peer_ride_host != 0 {
         if my_peer_id != 0 && peer_ride_host == my_peer_id {
@@ -52060,7 +52028,7 @@ pub(crate) fn resolve_shared_vehicle_target_ex(
         }
         if let Some(&(_, dv, _)) = driver_vehs
             .iter()
-            .find(|&&(dp, dv, _)| dp == peer_ride_host && dp != peer_id && dv > 0x10000)
+            .find(|&&(dp, dv, _)| dp == peer_ride_host && dp != peer_id && dv > 0x10000 && !is_going(dv))
         {
             return Some((dv, seat_pref));
         }
@@ -52089,7 +52057,7 @@ pub(crate) fn resolve_shared_vehicle_target_ex(
             }
         }
         for &(dp, dv, dp_pos) in driver_vehs {
-            if dp == peer_id || dv <= 0x10000 {
+            if dp == peer_id || dv <= 0x10000 || is_going(dv) {
                 continue;
             }
             let d2 = (peer_veh_pos[0] - dp_pos[0]).powi(2)
@@ -57674,5 +57642,6 @@ include!("../leonida_lamps.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
+include!("../leonida_remembered.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
