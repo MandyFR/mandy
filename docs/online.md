@@ -209,6 +209,11 @@ meanwhile, except the one the guest is in or stands on (`crates/leonida-coop/leo
 to take any vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
 
+**The host decides what becomes of its streets.** A guest announces what they did to a car or a passer-by of the host's - a
+round, a blow, somebody run over - and nothing else; what happens to one in the guest's game alone is undone there. A
+crash with one of the host's cars and an explosion happen in the host's game too, and count there
+(`crates/leonida-coop/leonida_deeds.rs`).
+
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
 (`crates/leonida-mp/src/looks.rs`).
 

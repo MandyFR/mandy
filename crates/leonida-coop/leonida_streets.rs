@@ -269,7 +269,7 @@ mod leonida_streets_tests {
         [HERE[0] + ahead, HERE[1], HERE[2]]
     }
 
-    fn slot(net_id: u32, target_pos: [f32; 3]) -> CoopWorldSyncSlot {
+    pub(super) fn slot(net_id: u32, target_pos: [f32; 3]) -> CoopWorldSyncSlot {
         CoopWorldSyncSlot {
             net_id,
             is_veh: true,

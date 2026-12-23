@@ -42489,11 +42489,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         COOP_LOCAL_LAST_GUNSHOT_EMIT_TICK.store(tick, Ordering::Relaxed);
         let hit_end = sighted.as_ref().map_or(aim_pos, |s| s.end);
         let shot_dmg = read_weapon_info_damage(base, rvas, weapon_hash);
+        note_round(muzzle, hit_end, now_mono_ms); // Leonida.
         if crate::coop::report_local_gunshot(muzzle, hit_end, weapon_hash, shot_dmg) {
             SHOT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         }
     }
     log_shots(now_mono_ms);
+    // Leonida: what of the host's people and cars they may have harmed (`leonida_deeds.rs`).
+    let drives = cur_veh.filter(|_| seat_idx <= 0).map(|veh| (veh, veh_pos, read_entity_velocity_direct(base, rvas, veh).unwrap_or([0.0; 3])));
+    note_what_they_do(is_melee.then_some((pos, fwd)), drives, now_mono_ms);
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
     say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), weapon_hash, weapon_said); // Leonida.
@@ -44015,6 +44019,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 .filter(|&(is_v, p)| is_v && p > 0x10000)
                 .map(|(_, p)| p)
             {
+                // Leonida: whether it burns or is a wreck by that is found here, by its health.
+                let dflags = if harm_has_a_doer() { 0 } else { dflags };
                 apply_world_veh_damage_delta(base, rvas, vp, hp_delta, dflags);
             }
         }
@@ -47207,7 +47213,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 from,
                 to,
                 eff_wh,
-                cmd.damage,
+                harm_of_their_round(cmd.damage, (from, to), pos, bullet_ff), // Leonida: who fired says what it hit.
                 bullet_ff,
             );
             if shooter_ped > 0x10000 {
@@ -48762,6 +48768,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // `v4.3.0` (`#1783` §3b): Poll mission ped HP EVERY TICK (ambient every 4 ticks) so
                 // lethal headshots are NEVER overwritten by a 10 Hz Host snapshot!
                 if !slot.is_veh && (slot.is_mission || tick % 4 == 0) {
+                    // Leonida: what this player did not do to them is undone, not announced (`leonida_deeds.rs`).
+                    if street_person_harm(base, rvas, slot, now_mono_ms) {
+                        expired_ws_ptrs.push(slot.ent_ptr);
+                        host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
+                        slot.ent_ptr = 0;
+                        continue;
+                    }
                     let dead_now = is_ped_dead_safe(base, rvas, slot.ent_ptr);
                     if let Some((cur_hp, _)) = read_ped_health(base, rvas, slot.ent_ptr) {
                         let delta = slot.last_hp - cur_hp;
@@ -48857,27 +48870,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     // `v4.2.6` Guest->Host Synced Vehicle Damage forwarding: watch engine HP drops &
                     // fire/wreck transitions on synced mission/world cars and forward to Authority!
-                    if tick % 6 == 0
-                        && let Some(cur_ehp) = read_veh_engine_hp_direct(base, rvas, slot.ent_ptr)
-                    {
-                        if slot.spawned_at_tick == 0 || tick.saturating_sub(slot.spawned_at_tick) < 12 {
-                            slot.last_veh_hp = cur_ehp;
-                        } else {
-                            let vdrop = slot.last_veh_hp - cur_ehp;
-                            if vdrop >= 15.0 && vdrop <= 4000.0 {
-                                let mut dflags = 0u8;
-                                if is_entity_on_fire_safe(base, rvas, slot.ent_ptr) {
-                                    dflags |= crate::coop::VEH_DMG_FLAG_ON_FIRE;
-                                }
-                                if cur_ehp <= 0.0 {
-                                    dflags |= crate::coop::VEH_DMG_FLAG_WRECKED;
-                                }
-                                crate::coop::send_world_veh_damage(slot.net_id, vdrop, dflags);
-                                slot.last_veh_hp = cur_ehp;
-                            } else if cur_ehp > slot.last_veh_hp {
-                                slot.last_veh_hp = cur_ehp;
-                            }
-                        }
+                    // Leonida: that of what this player did to them, and no other (`leonida_deeds.rs`).
+                    if tick % 6 == 0 {
+                        street_car_harm(base, rvas, slot, tick, now_mono_ms);
                     }
                     // Mirror Host NPC vehicle destruction, fire & burst tires (`WorldSyncEntity.flags`)!
                     let vdiff = slot.veh_flags & !slot.applied_veh_flags;
@@ -49292,6 +49287,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     return false;
                 }
                 let dead_now = is_ped_dead_safe(base, rvas, *drv_ped);
+                // Leonida: harm this player did not do is not told, and what is left of them counts from here.
+                if !driver_harm_is_theirs(rvas, *drv_ped, now_mono_ms) {
+                    if let Some((cur_hp, _)) = read_ped_health(base, rvas, *drv_ped) {
+                        *last_hp = cur_hp;
+                    }
+                    return !dead_now;
+                }
                 if let Some((cur_hp, _)) = read_ped_health(base, rvas, *drv_ped) {
                     let drop = *last_hp - cur_hp;
                     if (drop >= 1.0 && drop <= 5000.0) || dead_now {
@@ -57675,6 +57677,7 @@ include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 include!("../leonida_census.rs");
 include!("../leonida_rails.rs");
+include!("../leonida_deeds.rs");
 include!("../leonida_handles.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
