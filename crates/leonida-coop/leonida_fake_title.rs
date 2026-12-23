@@ -453,6 +453,8 @@ pub(crate) mod fake_title {
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ANY_LENT.store(false, Ordering::SeqCst);
+        THEIRS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        THROUGH.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Taken::NOTHING;
         CHARACTER_WAITS.store(false, Ordering::SeqCst);
         *PENDING_WP_SETTLE.lock().unwrap_or_else(|e| e.into_inner()) = None;

@@ -9908,7 +9908,7 @@ pub fn submit_local_veh_damage(veh_ptr: u64, snap: VehDamageSnapshot) -> bool {
     let mut wire = steady;
     match rt.last_local_veh_damage {
         Some((prev_ptr, prev_steady)) if prev_ptr == veh_ptr => {
-            if prev_steady == steady {
+            if prev_steady == steady && !harm_is_said_again(steady, coop_now_ms()) {
                 return false;
             }
             if prev_steady.has_any_damage() && !steady.has_any_damage() {
@@ -9923,6 +9923,7 @@ pub fn submit_local_veh_damage(veh_ptr: u64, snap: VehDamageSnapshot) -> bool {
             }
         }
     }
+    HARM_SAID_MS.store(coop_now_ms(), Ordering::Relaxed);
     let evt = CoopEvent {
         peer_id: rt.local_peer_id,
         kind: CoopEventKind::VehDamage {

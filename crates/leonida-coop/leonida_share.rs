@@ -164,8 +164,9 @@ impl World for Title<'_> {
         let nothing_near = |pool, metres| {
             trainer::find_nearby_entities_in_pool(self.base, self.rvas, pool, thing.pos, metres, &[], 1).is_empty()
         };
+        // (It runs into nothing until there is none: `leonida_through.rs`.)
         kind != ThingKind::Vehicle
-            || nothing_near(self.rvas.vehicle_pool, 2.5) && nothing_near(self.rvas.ped_pool, 1.5)
+            || (lets_through() || nothing_near(self.rvas.vehicle_pool, 2.5)) && nothing_near(self.rvas.ped_pool, 1.5)
     }
 
     fn make(&mut self, uid: u32, kind: ThingKind, thing: &Thing) -> Make {
@@ -195,7 +196,8 @@ impl World for Title<'_> {
 
     fn put(&mut self, _kind: ThingKind, entity: u64, thing: &Thing) {
         let [heading, pitch, roll] = thing.turn;
-        let (right, fwd, _) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
+        let (right, fwd, up) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
+        stands_there(entity, Stand { axes: [right, fwd, up], at: thing.pos });
         let still = thing.vel.iter().all(|v| v.abs() < 0.3);
         if teleport_entity_native(self.base, self.rvas, entity, thing.pos, Some((right, fwd)), still) && !still {
             set_entity_velocity_native(self.base, self.rvas, entity, thing.vel);
@@ -240,6 +242,9 @@ fn copy_made(base: u64, rvas: &RvaTable, key: u64, entity: u64) -> bool {
     ensure_coop_vehicle_visible_and_lod0(base, rvas, entity, false);
     let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, entity, false);
     paint_later(entity, entity_number(rvas, entity), &thing);
+    let [heading, pitch, roll] = thing.turn;
+    let (right, fwd, up) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
+    made_in_its_place(base, rvas, entity, Stand { axes: [right, fwd, up], at: thing.pos });
     if thing.flags & (THING_COLOUR | THING_COLOUR_2) != 0 {
         made_unpainted(base, rvas, entity);
     }

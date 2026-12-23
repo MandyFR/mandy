@@ -211,6 +211,23 @@ vehicle away, it is looked at whether it is all there and not on its way out alr
 Seen of a friend besides: the indicators of the vehicle they drive, and the weapon they carry and do not hold
 (`crates/leonida-mp/src/looks.rs`).
 
+**A vehicle belongs to who drives it, and after that to who left it.** What it suffers - a door, a tyre, fire, that it blows
+up - is found in their game alone and told to the others, whose games show it and find nothing of their own
+(`crates/leonida-coop/leonida_owner.rs`):
+
+- What stands for a friend's vehicle takes no harm by itself: not from a wall it is put back through, a fall, water or fire,
+  whether the players shoot each other or not. The two functions of the title by which a vehicle, or its tank, blows up are
+  kept from it until its owner says that it has; then each game blows up the one it has, once. A fire or a missing door
+  their vehicle has not is taken off again within a quarter of a second.
+- Its explosion is told to nobody. Before, a friend's car could burn and blow up in your game alone, and that explosion was
+  told to them as one beside them: they died in a car that had nothing.
+- What you truly do to it counts, at theirs: your rounds and rockets are fired there too (with *Shoot each other* on), and
+  your car there runs into their true one. A touch slower than 4 m/s is no crash. With the option off your explosions do
+  not hurt them, nor their car, for as long as they burn.
+- It is put where they have it, and something may stand there in your game alone: until its place is free, and for a second
+  at least, it runs into nothing. The same for one that is brought back from more than 2.5 m off, and for a friend's
+  aircraft in flight more than 60 m from you, or that you ride in (`crates/leonida-coop/leonida_through.rs`).
+
 `LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
 face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.
 

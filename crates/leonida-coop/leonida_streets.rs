@@ -228,6 +228,7 @@ fn becomes_traffic(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, veh
     if let Ok(mut proof) = COOP_PEER_VEH_FF_PROOF.try_lock() {
         proof.retain(|p| p.1 != veh);
     }
+    no_longer_theirs(base, rvas, veh);
     let _ = call_damage_proof(base, rvas, veh, false);
     if made_here(rvas, veh) {
         let _ = set_vehicle_pop_type_safe(base, rvas, veh, VEH_POP_TYPE_PERMANENT);
