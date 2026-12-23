@@ -48730,6 +48730,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     && slot.ent_ptr != last_local_ptr
                     && !peer_exclusions.contains(&slot.ent_ptr)
                     && street_car_is_lost(base, rvas, slot, pos, now_mono_ms)
+                    && makes_room_for_the_hosts(base, rvas, slot.ent_ptr)
                 {
                     despawn_ws_driver_for_vehicle(base, rvas, slot.ent_ptr, ped, local_veh, &peer_exclusions);
                     purge_coop_entity_pointer_caches(&[slot.ent_ptr]);

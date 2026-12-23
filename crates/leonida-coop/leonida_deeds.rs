@@ -259,10 +259,12 @@ const WRECK_WAITS_MS: u64 = 2_000;
 /// the time.
 const REMADE_WITHIN_M: f32 = 120.0;
 const REMADE_EVERY_MS: u64 = 500;
+static REMADE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// Nor one the player stands beside, on foot: they may have its door in their hand.
+const AT_ITS_DOOR_M: f32 = 3.0;
 
 /// Whether one of the host's cars blew up here alone. Its health can be given back, but it stays black, and drove on so.
 fn street_car_is_lost(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> bool {
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
     if !harm_has_a_doer()
         || !near(slot.target_pos, player, REMADE_WITHIN_M)
         || slot.is_mission
@@ -272,6 +274,9 @@ fn street_car_is_lost(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
     {
         return false;
     }
+    if near(slot.target_pos, player, AT_ITS_DOOR_M) && read_current_vehicle(base, rvas).unwrap_or(0) == 0 {
+        return false;
+    }
     let number = entity_number(rvas, slot.ent_ptr);
     // SAFETY: the title's own look-up, by the number of a vehicle, as in `set_engine_health`.
     let part_of: extern "system" fn(u32) -> u64 =
@@ -279,12 +284,23 @@ fn street_car_is_lost(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
     let part = if number == 0 { 0 } else { part_of(number) };
     let is = part > 0x10000 && trainer::safe_read::<u8>((part + 0x10) as usize).is_some_and(|marks| marks & 4 != 0);
     let lost = otherwise_for(number, Otherwise::Wreck, is, now_ms) >= WRECK_WAITS_MS
-        && now_ms.saturating_sub(LAST_MS.load(Ordering::Relaxed)) >= REMADE_EVERY_MS;
+        && now_ms.saturating_sub(REMADE_LAST_MS.load(Ordering::Relaxed)) >= REMADE_EVERY_MS;
     if lost {
-        LAST_MS.store(now_ms, Ordering::Relaxed);
+        REMADE_LAST_MS.store(now_ms, Ordering::Relaxed);
         note_undone();
     }
     lost
+}
+
+/// Whether the host's car can be made where this wreck stands. One made for the session goes. One of this game's own world
+/// that a player had left, and that stood for the host's since, stays, as everything of that world does, and as long as it
+/// was there none was made: it is out of sight until the streets are the guest's own again.
+fn makes_room_for_the_hosts(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    if made_here(rvas, veh) {
+        return true;
+    }
+    put_out_of_sight(base, rvas, veh);
+    those_out_of_sight().contains(&veh)
 }
 
 /// One that is driven faster than this at the host's stands on its wheels there, in metres a second: how it is turned is
@@ -548,6 +564,7 @@ mod leonida_deeds_tests {
     fn a_wreck_that_is_none_at_the_hosts_is_made_again() {
         let t = title();
         OTHERWISE.lock().unwrap().clear();
+        REMADE_LAST_MS.store(0, Ordering::Relaxed);
         let car = t.make(Kind::Vehicle, at(20.0));
         let mut its = slot(car, true);
         let looks = |its: &CoopWorldSyncSlot, from: u64, to: u64| {
@@ -565,6 +582,43 @@ mod leonida_deeds_tests {
         assert_eq!(looks(&its, 20_000, 30_000), None);
         (its.veh_flags, its.is_mission) = (0, true);
         assert_eq!(looks(&its, 30_000, 40_000), None);
+    }
+
+    /// The wreck is a car of the guest's own world, left by a player and the host's since: it is out of sight, and the
+    /// host's is made in its place.
+    #[test]
+    fn a_wreck_of_the_guests_own_world_makes_room_too() {
+        let t = title();
+        OUT_OF_SIGHT.lock().unwrap().clear();
+        t.player(HERE);
+        let car = t.make(Kind::Vehicle, at(20.0));
+        let what_for = || {
+            let around = cars_of_others(BASE, &t.table, at(20.0), 30.0, &[]);
+            for_the_hosts_car(BASE, &t.table, (7, 11, at(20.0)), (HERE, 0), &around)
+        };
+        assert_eq!(what_for(), ForIt::NotYet, "it stands in the way");
+        assert!(makes_room_for_the_hosts(BASE, &t.table, car));
+        assert_eq!(what_for(), ForIt::Nothing);
+        assert!(t.live(car) && fake_title::is_there_for_all(car) == [false; 2], "it is there, unseen and hollow");
+        show_own_streets(BASE, &t.table);
+        assert_eq!(fake_title::is_there_for_all(car), [true; 2], "and is the guest's again afterwards");
+    }
+
+    #[test]
+    fn a_wreck_is_not_made_again_from_under_the_players_hand() {
+        let t = title();
+        OTHERWISE.lock().unwrap().clear();
+        REMADE_LAST_MS.store(0, Ordering::Relaxed);
+        t.player(HERE);
+        let car = t.make(Kind::Vehicle, at(2.0));
+        let mut its = slot(car, true);
+        its.target_pos = at(2.0);
+        fake_title::set_wreck(car, true);
+        let lost = |from: u64| (from..from + 6_000).step_by(200).any(|ms| street_car_is_lost(BASE, &t.table, &its, HERE, ms));
+        assert!(!lost(100_000), "they stand beside it");
+        let their_own = t.make(Kind::Vehicle, HERE);
+        t.sit(read_local_ped(BASE, &t.table).unwrap(), their_own, 0);
+        assert!(lost(110_000), "at the wheel of another");
     }
 
     #[test]
