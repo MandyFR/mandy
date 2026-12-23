@@ -28,9 +28,11 @@ fn is_worth_telling(rt: &mut CoopRuntime, pos: [f32; 3], tag: i32, now_ms: u64) 
         let i = all.iter().position(|at| dist3(*at, pos) < 0.01);
         i.map(|i| all.swap_remove(i)).is_some()
     };
-    // Where a friend's was, what it set off (a car, a tank) blows up in their game as well.
+    // Where a friend's was, what it set off (a tank) blows up in their game as well; but not a vehicle of this one: what
+    // stands for it there is kept from harm.
     let theirs = |e: &([f32; 3], i32, u64)| dist3(e.0, pos) <= 5.0;
-    if !mine && rt.recent_remote_explosions.iter().any(theirs) {
+    let of_a_vehicle = tag & crate::hook::OF_A_VEHICLE != 0;
+    if !mine && !of_a_vehicle && rt.recent_remote_explosions.iter().any(theirs) {
         return false;
     }
     rt.recent_local_explosions.retain(|e| now_ms.saturating_sub(e.2) < 1_000);

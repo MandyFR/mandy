@@ -50,7 +50,7 @@ const PROOFS_OF_ONE_THAT_BURNS: u32 = PROOFS & !(FIRE | ANYTHING);
 const ENTITY_BURNS: (u64, u8) = (0xB1, 4);
 
 /// Said with an explosion's kind: it was a vehicle of who tells of it that blew up.
-const OF_A_VEHICLE: i32 = 0x80;
+pub(crate) const OF_A_VEHICLE: i32 = 0x80;
 /// The one here is this near to where theirs blew up.
 const BLOWS_UP_WITH_M: f32 = 4.0;
 
@@ -58,6 +58,13 @@ const BLOWS_UP_WITH_M: f32 = 4.0;
 /// updates while its parts go, and is not to be touched meanwhile (`leonida_removal.rs`).
 fn is_all_there(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
     stays(base, rvas, veh, number) && PartsOf::of(base, rvas).vehicle.is_none_or(|part_of| part_of(number) > 0x10000)
+}
+
+/// Whether a vehicle of this game may stand for a friend's from now on: all there, and in sight.
+fn may_be_taken_over(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    let number = entity_number(rvas, veh);
+    let hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(&(veh, number));
+    !hidden && is_all_there(base, rvas, veh, number)
 }
 
 /// The same of one just made, which may not have all its parts yet: nobody has asked it away.
