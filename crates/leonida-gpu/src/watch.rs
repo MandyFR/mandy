@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
+use crate::shadow::cold_skip::Written;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -30,8 +32,13 @@ const KERNEL_PAGE: usize = 4096;
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
-    /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    /// Page number → the asking that last found it written, with marks of the
+    /// chunks written (`LEONIDA_COLD_SKIP`).
+    written: Written,
+    /// With `LEONIDA_DIRTY_4K`, for a page the kernel's answers found written:
+    /// its last asking, the one before, and which of its 4 KiB pieces the last
+    /// names.
+    pieces: Pieces,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -45,9 +52,72 @@ struct Journal {
     kept: bool,
 }
 
+type Pieces = BTreeMap<usize, (u64, u64, u16)>;
+
+/// `LEONIDA_DIRTY_4K` (on by default): a refresh copies of a written page only
+/// the 4 KiB pieces the kernel names. Taken over (whose it is: `docs/credits.md`,
+/// GPL-3.0-or-later).
+pub(crate) fn dirty4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DIRTY_4K"))
+}
+
+/// `(page, last asking, the one before, pieces)` in page order for the pages of
+/// `[start, end)`: what the pages' last writes are made of, to be used only where
+/// the last asking is the one [`writes_into`] gave for the page.
+pub(crate) fn subpages(start: usize, end: usize) -> Vec<(usize, u64, u64, u16)> {
+    let j = journal_read();
+    j.pieces.range(start / PAGE..end.div_ceil(PAGE)).map(|(&p, &(a, b, m))| (p, a, b, m)).collect()
+}
+
+/// Notes the kernel's answer `found` (4 KiB pages) at the asking `now`.
+fn note_found(written: &mut Written, pieces: &mut Pieces, found: &[usize], now: u64) {
+    let mut rest = found;
+    while let Some(&at) = rest.first() {
+        let page = at / PAGE;
+        let n = rest.iter().take_while(|&&at| at / PAGE == page).count();
+        let mask = rest[..n].iter().fold(0u16, |m, &at| m | 1 << (at % PAGE / KERNEL_PAGE));
+        rest = &rest[n..];
+        let before = written.insert(page, now).unwrap_or(0);
+        if dirty4k() {
+            record_sub_entry(pieces, page, now, before, mask);
+        }
+    }
+}
+
+/// Notes `page` written at the asking `now` in a way the kernel did not say.
+fn note_whole(written: &mut Written, pieces: &mut Pieces, page: usize, now: u64) {
+    let before = written.insert(page, now).unwrap_or(0);
+    if dirty4k() {
+        promote_sub_whole(pieces, page, now, before);
+    }
+}
+
+fn record_sub_entry(sub: &mut Pieces, page: usize, now: u64, before: u64, mask: u16) {
+    if before == now {
+        if let Some(entry) = sub.get_mut(&page)
+            && entry.0 == now
+        {
+            entry.2 |= mask;
+        }
+    } else {
+        sub.insert(page, (now, before, mask));
+    }
+}
+
+/// Promotes or resets sub-page tracking on non-kernel whole-page writes so a
+/// dirty byte can never be skipped by a stale 4 KiB bitmask.
+fn promote_sub_whole(sub: &mut Pieces, page: usize, now: u64, before: u64) {
+    if let Some(entry) = sub.get_mut(&page) {
+        let prev = if entry.0 == now { entry.1 } else { before };
+        *entry = (now, prev, u16::MAX);
+    }
+}
+
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
-    written: BTreeMap::new(),
+    written: Written::new(),
+    pieces: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -340,8 +410,9 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.asked += 1;
     let now = j.asked;
     j.ahead_asked = now;
+    let Journal { written, pieces, .. } = &mut *j;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        note_whole(written, pieces, page, now);
     }
 }
 
@@ -402,15 +473,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
-        }
-    }
+    let Journal { found, written, pieces, .. } = j;
+    note_found(written, pieces, &found[..count], now);
     true
 }
 
@@ -435,16 +499,26 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 #[cfg(test)]
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let mut written = Vec::new();
-    writes_into(start, end, &mut written).map(|now| (now, written))
+    writes_into(start, end, None, &mut written).map(|now| (now, written))
 }
 
 /// [`writes`] into a list the caller keeps, so that a refresh asking at
 /// every submission allocates nothing once the list has room: `out` is
 /// emptied, then holds what [`writes`] would give, and the asking's number
 /// is returned. `None` (and `out` empty) where [`writes`] gives `None`.
-pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+/// `marks`, if asked for, is emptied and holds the range's chunk marks as
+/// they stood with that answer (`crate::shadow::cold_skip`).
+pub(crate) fn writes_into(
+    start: usize,
+    end: usize,
+    mut marks: Option<&mut Vec<(usize, u64)>>,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
     let _zone = leonida_tracy::zone_fine!("write watch: writes in a range");
     out.clear();
+    if let Some(marks) = marks.as_deref_mut() {
+        marks.clear();
+    }
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -453,7 +527,7 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            j.written.extend_noted(first, last, marks, out);
             return Some(j.ahead_asked);
         }
     }
@@ -461,7 +535,7 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        j.written.extend_noted(first, last, marks, out);
         return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -513,19 +587,12 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
-        }
-    }
+    let Journal { found, written, pieces, .. } = j;
+    note_found(written, pieces, &found[..count], now);
     for page in guarded {
-        written.insert(page, now);
+        note_whole(written, pieces, page, now);
     }
-    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    written.extend_noted(first, last, marks, out);
     Some(now)
 }
 
@@ -583,22 +650,18 @@ pub(crate) fn written_spans(start: usize, len: usize, since: u64) -> Option<(u64
             spans.push((a - start, b - start));
         }
     };
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, pieces, .. } = j;
     if since > 0 {
         for (&page, _) in written.range(start / PAGE..end.div_ceil(PAGE)).filter(|(_, w)| **w > since) {
             add(page * PAGE, (page + 1) * PAGE);
         }
     }
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        if since > 0 {
+    if since > 0 {
+        for &at in &found[..count] {
             add(at, at + KERNEL_PAGE);
         }
-        if at / PAGE != last_page {
-            last_page = at / PAGE;
-            written.insert(last_page, now);
-        }
     }
+    note_found(written, pieces, &found[..count], now);
     drop(journal);
     Some((now, joined(spans)))
 }
@@ -2252,7 +2315,7 @@ mod tests {
             list.iter().filter(|&&(_, w)| w == now).map(|&(p, _)| p).collect()
         };
         let mut list = vec![(usize::MAX, 7u64); 9];
-        let now = writes_into(base, base + LEN, &mut list).expect("write-watched memory");
+        let now = writes_into(base, base + LEN, None, &mut list).expect("write-watched memory");
         assert_eq!(at_asking(&list, now), [base / PAGE, base / PAGE + 2]);
         // Nothing written since: the journal's answer, as `writes` gives it.
         let (later, fresh) = writes(base, base + LEN).unwrap();
@@ -2260,7 +2323,7 @@ mod tests {
         assert_eq!(list, fresh);
         // A page written again, asked into the same list over a part.
         write(2 * PAGE);
-        let at = writes_into(base + PAGE, base + LEN, &mut list).unwrap();
+        let at = writes_into(base + PAGE, base + LEN, None, &mut list).unwrap();
         assert_eq!(at_asking(&list, at), [base / PAGE + 2]);
         assert!(!list.iter().any(|&(p, _)| p == base / PAGE), "cut to the range");
         assert_eq!(writes(base + PAGE, base + LEN).unwrap().1, list);
@@ -2270,8 +2333,73 @@ mod tests {
         let (from, to) = (plain.as_ptr() as usize, plain.as_ptr() as usize + plain.len());
         list.push((1, 1));
         assert_eq!(writes(from, to), None);
-        assert_eq!(writes_into(from, to, &mut list), None);
+        assert_eq!(writes_into(from, to, None, &mut list), None);
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn subpages_accumulate_and_conservatively_promote_on_whole_page_write() {
+        assert!(dirty4k());
+        let (mut written, mut pieces) = (Written::new(), Pieces::new());
+        let at = |page: usize, bits: &[usize]| bits.iter().map(|b| page * PAGE + b * KERNEL_PAGE).collect::<Vec<_>>();
+        let first = 0x30_0000usize;
+        note_found(&mut written, &mut pieces, &at(first, &[1]), 10);
+        // The same asking adds pieces instead of replacing them.
+        note_found(&mut written, &mut pieces, &at(first, &[6]), 10);
+        assert_eq!(pieces[&first], (10, 0, 0x0042));
+        // A new one starts over, and says when the one before was.
+        note_found(&mut written, &mut pieces, &at(first, &[3]), 11);
+        assert_eq!(pieces[&first], (11, 10, 0x0008));
+        // A write the kernel did not name is of the whole page, at another asking or at the same.
+        note_whole(&mut written, &mut pieces, first, 12);
+        assert_eq!(pieces[&first], (12, 11, u16::MAX));
+        note_found(&mut written, &mut pieces, &[at(first, &[15]), at(first + 1, &[0, 2])].concat(), 13);
+        assert_eq!((pieces[&first], pieces[&(first + 1)]), ((13, 12, 0x8000), (13, 0, 0x0005)));
+        note_whole(&mut written, &mut pieces, first + 1, 13);
+        assert_eq!(pieces[&(first + 1)], (13, 0, u16::MAX));
+        // Of a page only ever written so, nothing is known: whoever asks finds no pieces.
+        note_whole(&mut written, &mut pieces, first + 2, 14);
+        note_found(&mut written, &mut pieces, &at(first + 2, &[4]), 14);
+        assert!(!pieces.contains_key(&(first + 2)));
+        assert_eq!(written.get(&(first + 2)), Some(&14));
+    }
+
+    /// The kernel's own answer on write-watched memory: the pieces written, whichever asking took them,
+    /// and none for a page written in another way.
+    #[cfg(windows)]
+    #[test]
+    fn the_pieces_of_a_written_page_are_the_kernels() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const LEN: usize = 4 * PAGE;
+        // SAFETY: new memory, write-watched as the title's is.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        let base = base as usize;
+        assert_ne!(base, 0);
+        // SAFETY: inside the memory just made, written by this thread only.
+        let write = |at: usize| unsafe { ((base + at) as *mut u8).write_volatile(1) };
+        let page = base / PAGE;
+        let of = |n: usize| subpages(base, base + LEN).into_iter().find(|s| s.0 == page + n);
+        let last = |list: &[(usize, u64)], n: usize| list.iter().find(|w| w.0 == page + n).map(|w| w.1);
+        write(5 * 4096 + 9);
+        write(PAGE);
+        write(2 * PAGE - 1);
+        let mut list = Vec::new();
+        let now = writes_into(base, base + LEN, None, &mut list).unwrap();
+        assert_eq!(of(0).map(|s| (s.1, s.3)), Some((now, 1 << 5)));
+        assert_eq!(of(1).map(|s| (s.1, s.3)), Some((now, 1 << 15 | 1)));
+        // An object's asking over a part of a page takes that part, and says when the page was found before.
+        write(5 * 4096);
+        write(9 * 4096);
+        let (then, _) = written_spans(base + 4 * 4096, 2 * 4096, now).unwrap();
+        assert_eq!(of(0), Some((page, then, now, 1 << 5)));
+        // The rest of the page comes with the next asking.
+        let after = writes_into(base, base + LEN, None, &mut list).unwrap();
+        assert_eq!((of(0), last(&list, 0)), (Some((page, after, then, 1 << 9)), Some(after)));
+        // SAFETY: the memory made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

@@ -52,6 +52,10 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod cold_skip;
+mod plan;
+use plan::{plan_stale_piece_spans, plan_stale_spans};
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -66,6 +70,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Per chunk of [`cold_skip`]: the journal's mark behind which a refresh left
+    /// all its pages as last written, plus one; 0 none. Emptied where pages are
+    /// noted never copied. Locked inside `copied`'s lock.
+    verified: Mutex<Vec<u64>>,
     /// The taken buffers (`crate::wcheap`) whose bytes the pages noted in
     /// `copied` may lack ([`Shadow::takes_noted`]), as `[start, end)`.
     /// Locked inside `copied`'s lock.
@@ -161,6 +169,8 @@ pub(crate) struct Shadow {
     /// (`crate::watch::writes_into`), kept from one asking to the next so
     /// that a refresh allocates none ([`Shadow::lend_asking_list`]).
     asking_list: Mutex<Vec<(usize, u64)>>,
+    /// Likewise the marks that come with them ([`cold_skip`]).
+    marks_list: Mutex<Vec<(usize, u64)>>,
 }
 
 /// Entries of [`Shadow::asking_list`] kept between askings: a list grown
@@ -1218,6 +1228,20 @@ pub(crate) fn take_snapshots() {
     wide(copy_jobs(snaps));
 }
 
+/// With [`cold_skip`], since the last frame-rate line: pages of 64 KiB refreshes
+/// looked at one by one, and those they passed over.
+static COLD_SKIP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Tells the diagnostics which ranges a refresh copies, and whether for the
+/// first time.
+#[cfg(feature = "diagnostics")]
+fn said_why(why: &[(usize, usize, bool)]) {
+    for &(x, y, first) in why {
+        crate::regions::why(x, y, if first { crate::regions::Why::First } else { crate::regions::Why::Written });
+        crate::askwhy::said(y - x);
+    }
+}
+
 /// Diagnostics, since the last frame-rate line: refreshes around declared
 /// ranges ([`Shadow::update`]) and the gaps they refreshed.
 #[cfg(feature = "diagnostics")]
@@ -1437,6 +1461,11 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search ([`CARD_LEAST`]); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    let [looked, passed] = COLD_SKIP.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::debug!(
+        "refreshes of host copies per frame: {looked:.0} pages of 64 KiB looked at, {passed:.0} passed over with nothing \
+         written near them (LEONIDA_COLD_SKIP)"
+    );
     #[cfg(feature = "diagnostics")]
     {
         let s = STORED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
@@ -2230,6 +2259,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            verified: Mutex::default(),
             around: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -2259,6 +2289,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             asking_list: Mutex::default(),
+            marks_list: Mutex::default(),
         }
     }
 
@@ -3067,8 +3098,12 @@ impl Shadow {
     /// ([`AskingList`]): [`Shadow::asking_list`] if no other thread holds
     /// it, else a new one, as with `LEONIDA_WATCH_LIST_REUSE=0`.
     fn lend_asking_list(&self) -> AskingList<'_> {
+        self.lend(&self.asking_list)
+    }
+
+    fn lend<'a>(&self, list: &'a Mutex<Vec<(usize, u64)>>) -> AskingList<'a> {
         if crate::perf_flags::watch_list_reuse()
-            && let Ok(list) = self.asking_list.try_lock()
+            && let Ok(list) = list.try_lock()
         {
             return AskingList::Kept(list);
         }
@@ -3143,7 +3178,7 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
+            let Some(now) = crate::watch::writes_into(a, e, None, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
@@ -3359,7 +3394,7 @@ impl Shadow {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
                 let mut written = self.lend_asking_list();
-                if let Some(now) = crate::watch::writes_into(first, last, &mut written) {
+                if let Some(now) = crate::watch::writes_into(first, last, None, &mut written) {
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3387,59 +3422,32 @@ impl Shadow {
         bytes
     }
 
+    /// With `LEONIDA_DIRTY_4K`, the 4 KiB pieces of the pages of `written` in
+    /// `[from, to)` (`crate::watch::subpages`), where one of them is stale and was
+    /// copied before: only then are they of use.
+    fn pieces_of(&self, from: usize, to: usize, copied: &[u64], written: &[(usize, u64)]) -> Vec<(usize, u64, u64, u16)> {
+        let base = self.start as usize / PAGE;
+        let again = |&(page, write): &(usize, u64)| {
+            page.checked_sub(base).and_then(|n| copied.get(n)).is_some_and(|&at| at != 0 && write > at)
+        };
+        if crate::watch::dirty4k() && written.iter().any(again) { crate::watch::subpages(from, to) } else { Vec::new() }
+    }
+
     /// [`Shadow::copy_stale`] of the pieces of one asking (in order, apart,
     /// in the gap `span`): which pages are stale is decided for all of
     /// them before any page is noted, so a page two pieces share is copied
     /// in both; a page is noted copied at `now` if `span` holds all of it
     /// that is in the copy.
     fn copy_stale_pieces(&self, pieces: &[(usize, usize)], span: (usize, usize), now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let first = pieces[0].0 / PAGE;
-        let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
+        let (first, last) = (pieces[0].0, pieces[pieces.len() - 1].1);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let takes = self.takes_noted((first * PAGE).max(start), ((last + 1) * PAGE).min(end), &mut copied);
-        let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
-        // Per page of the pieces: stale, and why.
-        let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
-        for page in first..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                stale.push(Some(*at == 0));
-                if (page * PAGE).max(start) >= span.0 && ((page + 1) * PAGE).min(end) <= span.1 {
-                    *at = now;
-                }
-            } else {
-                stale.push(None);
-            }
-        }
-        let mut bytes = 0;
-        for &(a, b) in pieces {
-            let mut run: Option<usize> = None;
-            let (lo, hi) = (a / PAGE, (b - 1) / PAGE);
-            for page in lo..=hi + 1 {
-                let is_stale = page <= hi && stale[page - first].is_some();
-                #[cfg(feature = "diagnostics")]
-                if let Some(Some(never)) = (page <= hi).then(|| stale[page - first]) {
-                    let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
-                    crate::regions::why(x, y, if never { crate::regions::Why::First } else { crate::regions::Why::Written });
-                    crate::askwhy::said(y - x);
-                }
-                if is_stale {
-                    run.get_or_insert(page);
-                } else if let Some(r) = run.take() {
-                    bytes += self.copy_around((r * PAGE).max(a), (page * PAGE).min(b), &takes);
-                }
-            }
-        }
-        bytes
+        let takes = self.takes_noted((first / PAGE * PAGE).max(start), last.next_multiple_of(PAGE).min(end), &mut copied);
+        let subs = self.pieces_of(first, last, &copied, written);
+        let (runs, _why) = plan_stale_piece_spans(start, self.len as usize, &mut copied, pieces, span, now, written, &subs);
+        #[cfg(feature = "diagnostics")]
+        said_why(&_why);
+        runs.into_iter().map(|(a, b)| self.copy_around(a, b, &takes)).sum()
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -3449,7 +3457,8 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
             let mut written = self.lend_asking_list();
-            if let Some(now) = crate::watch::writes_into(from, to, &mut written) {
+            let mut marks = cold_skip::on().then(|| self.lend(&self.marks_list));
+            if let Some(now) = crate::watch::writes_into(from, to, marks.as_deref_mut(), &mut written) {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3458,7 +3467,7 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, &written, marks.as_deref().map(Vec::as_slice));
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3485,46 +3494,24 @@ impl Shadow {
 
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
+    /// asking), whole pages within the buffer or the 4 KiB pieces of them that
+    /// were written; with `marks`, chunks with no write since are passed over
+    /// ([`cold_skip`]). (What is copied is cut to the range: next to it shaders
+    /// may be writing the copy.)
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], marks: Option<&[(usize, u64)]>) -> usize {
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let takes = self.takes_noted(from, to, &mut copied);
-        let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                    crate::regions::why(x, y, if *at == 0 { crate::regions::Why::First } else { crate::regions::Why::Written });
-                    crate::askwhy::said(y - x);
-                }
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy_around((first * PAGE).max(from), (page * PAGE).min(to), &takes);
-            }
-        }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some(first) = run {
-            bytes += self.copy_around((first * PAGE).max(from), ((last + 1) * PAGE).min(to), &takes);
-        }
-        bytes
+        let subs = self.pieces_of(from, to, &copied, written);
+        let plan = {
+            let mut verified = marks.map(|_| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
+            let (start, len) = (self.start as usize, self.len as usize);
+            plan_stale_spans(start, len, &mut copied, verified.as_deref_mut(), from, to, now, written, &subs, marks)
+        };
+        #[cfg(feature = "diagnostics")]
+        said_why(&plan.why);
+        COLD_SKIP[0].fetch_add(plan.walked as u64, Ordering::Relaxed);
+        COLD_SKIP[1].fetch_add(plan.passed as u64, Ordering::Relaxed);
+        plan.runs.into_iter().map(|(a, b)| self.copy_around(a, b, &takes)).sum()
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
@@ -3619,6 +3606,8 @@ impl Shadow {
             if !outside && takes.binary_search(span).is_err() {
                 let (first, last) = (span.0.max(start) / PAGE, (span.1.min(end) - 1) / PAGE);
                 copied[first - start / PAGE..=last - start / PAGE].fill(0);
+                // Written or not, they are to be looked at again.
+                self.verified.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
             outside
         });
@@ -8967,7 +8956,14 @@ mod around_takes_tests {
         /// the bytes it copied.
         fn refresh(&self, now: u64, written: &[(usize, u64)]) -> usize {
             let written: Vec<(usize, u64)> = written.iter().map(|&(p, w)| (self.at(0) / PAGE + p, w)).collect();
-            self.copy.copy_stale(self.at(0), self.at(LEN), now, &written)
+            let mut marks: Vec<(usize, u64)> = Vec::new();
+            for &(page, w) in &written {
+                match marks.last_mut().filter(|m| m.0 == page / cold_skip::CHUNK_PAGES) {
+                    Some(mark) => mark.1 = mark.1.max(w),
+                    None => marks.push((page / cold_skip::CHUNK_PAGES, w)),
+                }
+            }
+            self.copy.copy_stale(self.at(0), self.at(LEN), now, &written, Some(&marks))
         }
 
         /// The refresh of a submission, of the whole copy.
@@ -9111,7 +9107,7 @@ mod around_takes_tests {
     fn a_refresh_of_some_of_a_taken_buffers_pages() {
         let w = Window::new();
         let (a, b) = (PAGE / 2, 3 * PAGE + PAGE / 2);
-        let part = |now| w.copy.copy_stale(w.at(PAGE + 0x100), w.at(2 * PAGE + 0x200), now, &[]);
+        let part = |now| w.copy.copy_stale(w.at(PAGE + 0x100), w.at(2 * PAGE + 0x200), now, &[], Some(&[]));
         assert!(take(w.at(a), b - a));
         assert_eq!(part(1), 0);
         assert_eq!(w.refresh(2, &[]), LEN - (b - a));
@@ -9207,6 +9203,95 @@ mod around_takes_tests {
             assert_eq!((whole, w.old()), (LEN, vec![]), "{exact}");
             assert_eq!(once, 0, "{exact}");
         }
+    }
+
+    /// One byte written: its 4 KiB are copied, once; the rest of the page is not.
+    #[test]
+    fn a_refresh_copies_the_pieces_the_title_wrote() {
+        let w = Window::new();
+        assert_eq!(w.copy.update(w.at(0), LEN), LEN);
+        // (`new` wrote all of it, which this asking may find.)
+        w.update();
+        assert_eq!(w.copy.update(w.at(0), LEN), 0);
+        // SAFETY: the title memory of the test.
+        let write = |at: usize| unsafe { w.title.add(at).write_volatile(OLD) };
+        write(PAGE + 3 * 4096 + 5);
+        write(PAGE + 9 * 4096);
+        write(3 * PAGE + 4095);
+        assert_eq!(w.copy.update(w.at(0), LEN), 3 * 4096);
+        assert_eq!(w.old(), [PAGE + 3 * 4096 + 5, PAGE + 9 * 4096, 3 * PAGE + 4095].map(|at| (at, at + 1)));
+        assert_eq!(w.copy.update(w.at(0), LEN), 0);
+        // A range that holds a part of the page takes its part, and the page is not done with.
+        write(PAGE + 100);
+        write(PAGE + 0xA000);
+        assert_eq!(w.copy.update(w.at(PAGE), 0x8000), 4096);
+        assert_eq!(w.copy.update(w.at(PAGE + 0x8000), 0x8000), 4096);
+        assert_eq!(w.copy.update(w.at(0), LEN), 2 * 4096);
+    }
+
+    /// Copies of the same memory that begin and end anywhere, refreshed over ranges and at times drawn
+    /// at random between the title's writes, with a third asking that takes answers off the kernel: what
+    /// a refresh was asked for is what title memory holds, every time.
+    #[test]
+    fn whoever_asks_and_whenever_a_refreshed_range_holds_the_title_s_bytes() {
+        const ALL: usize = 90 * PAGE;
+        // SAFETY: new memory, write-watched as the title's is.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), ALL, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        let base = title as usize;
+        assert_ne!(base, 0);
+        // The byte at `at` of title memory, and `n` bytes of a copy's.
+        // SAFETY (here and below): this thread's memory, inside it.
+        let bytes = |from: usize, n: usize| unsafe { std::slice::from_raw_parts(from as *const u8, n) };
+        let mut copies = Vec::new();
+        for (from, to) in [(0, ALL), (0x1234, 70 * PAGE + 0x777), (31 * PAGE + 0x8000, ALL - 1)] {
+            let mut held = vec![OLD; to - from].into_boxed_slice();
+            // SAFETY: an object whose only method called is its release.
+            let buffer = unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) };
+            let copy = Shadow::new(buffer, held.as_mut_ptr(), 0, (base + from) as u64, (to - from) as u64);
+            copies.push((from, to, held.as_ptr() as usize, copy, held));
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut asked, mut copied, mut since) = (0usize, 0usize, 1);
+        for step in 0..12_000u32 {
+            match below(10) {
+                0..=4 => {
+                    // Mostly around a few places, as a title writes.
+                    let at = if below(3) > 0 { below(4) * 23 * PAGE + below(3 * PAGE) } else { below(ALL) };
+                    let most = 1 << (1 + below(14));
+                    let n = (1 + below(most)).min(ALL - at);
+                    // SAFETY: as above.
+                    unsafe { ((base + at) as *mut u8).write_bytes(step as u8 ^ 0x5a, n) };
+                }
+                5 => {
+                    let at = below(ALL - 1);
+                    if let Some((now, _)) = crate::watch::written_spans(base + at, 1 + below(ALL - at - 1), since) {
+                        since = now;
+                    }
+                }
+                _ => {
+                    let (from, to, held, copy, _) = &copies[below(3)];
+                    let at = below(to - from);
+                    let n = if below(4) == 0 { to - from - at } else { 1 + below((to - from - at).min(3 * PAGE)) };
+                    asked += n;
+                    copied += copy.update(base + from + at, n);
+                    assert!(bytes(held + at, n) == bytes(base + from + at, n), "step {step}: {at:#x}+{n:#x} of the copy at {from:#x}");
+                }
+            }
+        }
+        assert!(copied * 4 < asked, "{copied} of {asked} bytes copied");
+        for (from, to, held, copy, _) in &copies {
+            copy.update(base + from, to - from);
+            assert!(bytes(*held, to - from) == bytes(base + from, to - from));
+        }
+        drop(copies);
+        // SAFETY: the memory made above.
+        unsafe { VirtualFree(title, 0, MEM_RELEASE) };
     }
 
     /// Buffers taken and given back on another thread while refreshes run:
