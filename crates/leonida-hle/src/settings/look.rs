@@ -263,7 +263,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.neural",
                 &[
                     "neural_rendering", "neural_level", "neural_style", "neural_intensity", "neural_tone",
-                    "neural_structure", "neural_skin",
+                    "neural_structure", "neural_skin", "neural_local_tone", "neural_auto_mask", "neural_scale",
                 ],
             ),
             ("look.section.wide", &["hud_placement", "hud_scale"]),
@@ -1357,6 +1357,7 @@ mod tests {
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
         "motion_blur_scale", "hud_placement", "hud_scale", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
+        "neural_scale", "neural_local_tone", "neural_auto_mask",
     ];
 
     /// The key a row had in the layout's notation.

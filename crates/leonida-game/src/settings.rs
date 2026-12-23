@@ -111,6 +111,15 @@ pub enum Target {
     NeuralStyle,
     /// Passes of its network a frame, 1 to 3 (`leonida_gpu::dlssnr::ask_level`).
     NeuralLevel,
+    /// The size its network works at, a part of each side of the output's
+    /// (`leonida_gpu::dlssnr::ask_scale`).
+    NeuralScale,
+    /// Its local contrast's strength, 0 to 1; below 0: that of light and
+    /// colour.
+    NeuralLocalTone,
+    /// Whether it tells people and what stands in front apart by itself: 0
+    /// off, 1 on.
+    NeuralAutoMask,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
@@ -189,6 +198,9 @@ impl Target {
             Target::NeuralStrength(_) => Some("0.5"),
             Target::NeuralStyle => Some("the DLL's own"),
             Target::NeuralLevel => Some("x1"),
+            Target::NeuralScale => Some("100%"),
+            Target::NeuralLocalTone => Some("auto"),
+            Target::NeuralAutoMask => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -240,6 +252,9 @@ impl Target {
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
             | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -549,6 +564,9 @@ pub const LOOKS: &[Look] = &[
 
 /// The strengths neural rendering is offered at.
 const NEURAL_STRENGTH: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
+/// [`NEURAL_STRENGTH`], and following another one.
+const NEURAL_STRENGTH_OR_AUTO: &[Choice] =
+    &[c("auto", -1.0), c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -880,9 +898,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_skin",
         page: Page::Picture,
         label: "Neural rendering: skin",
-        about: "How strongly neural rendering changes skin.",
+        about: "How strongly neural rendering changes skin; auto as strongly as surfaces.",
         target: Target::NeuralStrength(Neural::Skin),
-        choices: NEURAL_STRENGTH,
+        choices: NEURAL_STRENGTH_OR_AUTO,
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_SKIN"),
     },
@@ -905,6 +923,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("x1", 1.0), c("x2", 2.0), c("x3", 3.0)],
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_LEVEL"),
+    },
+    Setting {
+        key: "neural_scale",
+        page: Page::Picture,
+        label: "Neural rendering: resolution",
+        about: "Size of the picture neural rendering works on, each side as a part of the output's. Smaller costs less frame rate and card memory, for less fine detail in what it changes; the picture keeps its own.",
+        target: Target::NeuralScale,
+        choices: &[c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_SCALE"),
+    },
+    Setting {
+        key: "neural_local_tone",
+        page: Page::Picture,
+        label: "Neural rendering: local contrast",
+        about: "How strongly neural rendering changes the contrast from place to place; auto as strongly as light and colour.",
+        target: Target::NeuralLocalTone,
+        choices: NEURAL_STRENGTH_OR_AUTO,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_LOCAL_TONE"),
+    },
+    Setting {
+        key: "neural_auto_mask",
+        page: Page::Picture,
+        label: "Neural rendering: automatic mask",
+        about: "Lets neural rendering tell people and what stands in front apart from the rest by itself.",
+        target: Target::NeuralAutoMask,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_AUTO_MASK"),
     },
     Setting {
         key: "hdr",
@@ -1692,6 +1740,25 @@ mod look_tests {
         }
         for (i, look) in LOOKS.iter().enumerate() {
             assert!(LOOKS[..i].iter().all(|other| other.key != look.key), "{} twice", look.key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod neural_tests {
+    use super::*;
+
+    /// What a player who touches nothing has is what there was before these three rows: the network at the output's
+    /// size, the local contrast with light and colour, no mask.
+    #[test]
+    fn neural_rendering_controls_are_live_and_default_to_what_there_was() {
+        for (key, default) in [("neural_scale", "100%"), ("neural_local_tone", "auto"), ("neural_auto_mask", "off"), ("neural_skin", "0.5")] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
+            assert_eq!(def.target.layer_default(), Some(default), "{key}");
+            assert!(def.choices.iter().any(|c| c.text == default), "{key}");
+            assert!(!def.target.in_block() && !def.at_launch(), "{key}");
+            assert!(def.env.is_some_and(|e| e.starts_with("LEONIDA_DLSS_NR_")), "{key}");
         }
     }
 }

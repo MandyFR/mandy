@@ -67,7 +67,9 @@ pub(super) fn percent(share: f64) -> String {
 /// Whether the option's numbers are parts of a whole, shown as percents.
 fn in_percents(opt: &Opt) -> bool {
     match opt.def.target {
-        Target::Sharpening | Target::NeuralStrength(Neural::Intensity | Neural::Tone | Neural::Structure | Neural::Skin) => true,
+        Target::Sharpening
+        | Target::NeuralStrength(Neural::Intensity | Neural::Tone | Neural::Structure | Neural::Skin)
+        | Target::NeuralLocalTone => true,
         Target::Color(part) => !part.is_hue(),
         _ => {
             let key = opt.def.key;
@@ -92,7 +94,8 @@ pub(super) fn name_of(opt: &Opt, i: usize) -> String {
         Target::Color(leonida_game::settings::Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
         Target::FirstPersonFov => format!("{}\u{b0}", c.text),
         _ if matches!(opt.def.key, "hdr_peak_brightness" | "hdr_paper_white") => format!("{} nits", c.text),
-        _ if in_percents(opt) => percent(c.value),
+        // (Following another one is no amount.)
+        _ if in_percents(opt) && c.text != "auto" => percent(c.value),
         target => super::display_choice(target, c.text),
     }
 }

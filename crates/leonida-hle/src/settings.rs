@@ -427,11 +427,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NeuralStrength(_) => {
+        Target::NeuralStrength(Neural::Skin) | Target::NeuralLocalTone if text.trim().eq_ignore_ascii_case("auto") => {
+            Some(-1.0)
+        }
+        Target::NeuralStrength(_) | Target::NeuralLocalTone => {
             text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         }
         Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
         Target::NeuralLevel => neural_level(&text),
+        // One of the option's own values, by its text, or a part of the output's size.
+        Target::NeuralScale => {
+            let t = text.trim();
+            let named = s.choices.iter().find(|c| c.text == t).map(|c| c.value);
+            named.or_else(|| t.parse::<f64>().ok().filter(|v| (0.25..=1.0).contains(v)))
+        }
         Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -484,7 +493,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
         Target::HdrPaperWhite => leonida_gpu::hdr::parse_paper_white(&text).map(f64::from),
-        Target::Hdr | Target::NvapiCvv | Target::Trainer | Target::NoVignette | Target::NoLetterbox | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
+        Target::Hdr | Target::NeuralAutoMask | Target::NvapiCvv | Target::Trainer | Target::NoVignette | Target::NoLetterbox | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -579,6 +588,9 @@ fn ours(target: Target, value: Option<f64>) {
         ),
         Target::NeuralStyle => leonida_gpu::dlssnr::ask_style(value.map(|v| v as u32)),
         Target::NeuralLevel => leonida_gpu::dlssnr::ask_level(value.map(|v| v as u32)),
+        Target::NeuralScale => leonida_gpu::dlssnr::ask_scale(value.map(|v| v as f32)),
+        Target::NeuralLocalTone => leonida_gpu::dlssnr::ask_local_tone(value.map(|v| v as f32)),
+        Target::NeuralAutoMask => leonida_gpu::dlssnr::ask_auto_mask(value == Some(1.0)),
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -673,7 +685,11 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => leonida_gpu::dlss::status(),
         Target::Sharpening => leonida_gpu::sharpen::status(),
         Target::NeuralRendering => leonida_gpu::dlssnr::status(),
-        Target::NeuralStrength(_) | Target::NeuralStyle => String::new(),
+        Target::NeuralStrength(_)
+        | Target::NeuralStyle
+        | Target::NeuralScale
+        | Target::NeuralLocalTone
+        | Target::NeuralAutoMask => String::new(),
         Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
@@ -1393,6 +1409,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
             | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
@@ -1456,6 +1475,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
             | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
