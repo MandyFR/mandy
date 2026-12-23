@@ -3,13 +3,14 @@
 //! The game goes on without: a translation is used from memory, a compiled pipeline is made again at the next start.
 //! That costs stutters at every start, and nothing said why. Said here once, in the log, and on the screen where the
 //! disk is full, with what to do ([`second`]). The preparation before the game asks here whether all it made was kept
-//! ([`refused`]).
+//! ([`refused`]). A folder found at the start to take no file, the saves' before all, is said the same way
+//! ([`unwritable`]).
 
 use std::io;
 use std::path::{Component, Path};
 use std::sync::Mutex;
 
-use leonida_core::i18n::format;
+use leonida_core::i18n::{format, text};
 
 use crate::rt_notice::{self, Watch};
 
@@ -133,6 +134,50 @@ pub fn unprepared(why: Unprepared) {
     *UNPREPARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
 }
 
+/// What a folder keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeps {
+    Saves,
+    Shaders,
+}
+
+/// The lines for the first folder of each that takes no file.
+static UNWRITABLE: [Mutex<Option<Vec<String>>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// `dir`, which keeps `what`, takes no file: said in the log, and on the screen once a run.
+pub fn unwritable(what: Keeps, dir: &Path, error: &io::Error) {
+    let mut lines = UNWRITABLE[what as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if lines.is_none() {
+        *lines = Some(unwritable_lines(what, dir, error));
+        drop(lines);
+        let lost = match what {
+            Keeps::Saves => "what is played now is lost",
+            Keeps::Shaders => "the shaders are made again at every start",
+        };
+        tracing::error!(folder = %dir.display(), "no file can be written there ({error}): {lost}");
+    }
+}
+
+fn unwritable_lines(what: Keeps, dir: &Path, error: &io::Error) -> Vec<String> {
+    let what = match what {
+        Keeps::Saves => "notice.folder.saves",
+        Keeps::Shaders => "notice.folder.shaders",
+    };
+    let to_do = if is_full(error) { "notice.folder.free" } else { "notice.folder.allow" };
+    vec![text(what).to_owned(), short(&dir.display().to_string()), text(to_do).to_owned()]
+}
+
+/// `path`, its middle left out where it is wider than the notices.
+fn short(path: &str) -> String {
+    const WIDEST: usize = 80;
+    let letters: Vec<char> = path.chars().collect();
+    if letters.len() <= WIDEST {
+        return path.to_owned();
+    }
+    let (head, tail) = (&letters[..20], &letters[letters.len() - (WIDEST - 23)..]);
+    format!("{}...{}", head.iter().collect::<String>(), tail.iter().collect::<String>())
+}
+
 /// What the player is told on the screen: of the shaders not made before the game, else of a disk that is full.
 fn lines(unprepared: Option<Unprepared>, refused: Option<Refused>) -> Option<Vec<String>> {
     let (what, to_do, args) = match (unprepared, refused) {
@@ -151,9 +196,13 @@ fn lines(unprepared: Option<Unprepared>, refused: Option<Refused>) -> Option<Vec
 /// Once a second, by the notices' turn (`crate::fg_notice::second`), `taken` when another has the place: said once a
 /// run, in the world. Whether it is on the screen.
 pub(crate) fn second(taken: bool) -> bool {
-    static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
+    // (A turn of their own for the saves: another word said before is not theirs.)
+    static WATCHES: [Mutex<Watch>; 2] = [const { Mutex::new(Watch::new()) }; 2];
+    let [saves, shaders] = UNWRITABLE.each_ref().map(|lines| lines.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let shown = rt_notice::turn(&WATCHES[0], saves, taken, |lines| lines);
     let unprepared = UNPREPARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    rt_notice::turn(&WATCH, lines(unprepared, refused()), taken, |lines| lines)
+    let other = lines(unprepared, refused()).or(shaders);
+    shown | rt_notice::turn(&WATCHES[1], other, taken || shown, |lines| lines)
 }
 
 #[cfg(test)]
@@ -194,6 +243,21 @@ mod tests {
     fn every_line_is_there_in_every_language_and_fits() {
         let disk = ["notice.disk.full", "notice.disk.lacks", "notice.disk.free_some"];
         rt_notice::tests::fit(&[&disk[..], &["notice.prepare.gave_up", "notice.prepare.try_again"]].concat());
+    }
+
+    #[test]
+    fn a_folder_that_takes_no_file_is_named_with_what_is_lost_and_what_to_do() {
+        rt_notice::tests::fit(&["notice.folder.saves", "notice.folder.shaders", "notice.folder.allow", "notice.folder.free"]);
+        let (denied, full) = (io::Error::from_raw_os_error(5), io::Error::from_raw_os_error(112));
+        let dir = Path::new(r"C:\Users\someone\Documents\game\data\7952987A");
+        let saves = unwritable_lines(Keeps::Saves, dir, &denied);
+        assert_eq!(saves[1], dir.display().to_string());
+        assert_eq!([&*saves[0], &*saves[2]], [text("notice.folder.saves"), text("notice.folder.allow")]);
+        let shaders = unwritable_lines(Keeps::Shaders, dir, &full);
+        assert_eq!([&*shaders[0], &*shaders[2]], [text("notice.folder.shaders"), text("notice.folder.free")]);
+        let long = format!(r"C:\{}\saves", "a folder\\".repeat(20));
+        let kept = short(&long);
+        assert!(kept.chars().count() == 80 && kept.starts_with(r"C:\a folder") && kept.ends_with(r"\saves"), "{kept}");
     }
 
     /// The fault of a full disk during the preparation: the translation was made, could not be written, and was an

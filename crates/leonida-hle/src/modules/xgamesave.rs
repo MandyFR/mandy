@@ -1077,8 +1077,24 @@ impl Update {
         place.wait();
         match self.apply() {
             Ok(()) => S_OK,
-            Err(refusal) => refusal.said("submit", &self.name),
+            Err(refusal) => {
+                self.lost(refusal.code);
+                refusal.said("submit", &self.name)
+            }
         }
+    }
+
+    /// The game says that the save failed, not why: the player is told of the folder, where it takes no file.
+    fn lost(&self, code: HRESULT) {
+        let kind = match code {
+            OUT_OF_LOCAL_STORAGE => std::io::ErrorKind::StorageFull,
+            NO_ACCESS => std::io::ErrorKind::PermissionDenied,
+            _ => return,
+        };
+        #[cfg(not(test))]
+        leonida_gpu::disk::unwritable(leonida_gpu::disk::Keeps::Saves, &self.dir, &kind.into());
+        #[cfg(test)]
+        let _ = kind;
     }
 
     /// Applies the update as one new version of the container, in its turn.

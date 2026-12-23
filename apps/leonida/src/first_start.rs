@@ -305,6 +305,15 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     let Some(pipelines) = path.parent().map(Path::to_path_buf) else {
         return;
     };
+    // Nothing made would be kept: half an hour for nothing, at every start. (The game says it on its screen,
+    // `crate::folders`.)
+    if let Err(e) = leonida_core::config::try_write(&pipelines) {
+        say!(
+            "The pipeline list's precompile could not be set up (no file can be written in {}: {e}); the game starts without it.",
+            pipelines.display()
+        );
+        return;
+    }
     // Leonida (this base): one first start at a time on this folder; the note is read once it is ours.
     let _held = folder_lock(&pipelines, true);
     // Leonida (this base): the list is made for this translation and driver: the note's id also follows the book's
