@@ -13,6 +13,8 @@
 //! does, which a host of today turns away. The invitation is not in what it prints.
 //! Only 127.0.0.1 and private IPv4 addresses are accepted. Its texts are French, like its options.
 
+#[path = "test_player/doors.rs"]
+mod doors;
 #[path = "test_player/hosts.rs"]
 mod hosts;
 #[path = "test_player/line.rs"]
@@ -126,6 +128,9 @@ Faux joueur de test pour le multijoueur.
                                      l'hôte ne les dit pas ; qui n'en a pas reste à pied
                         --trajet N   descend N secondes après s'être assis, dès que le véhicule est
                                      arrêté, même si l'hôte reste au volant
+                      portes     roule coffre ouvert (12 s), puis à pied : 4 s après que l'hôte a
+                                 ouvert ou fermé une porte du jeu, la referme ou la rouvre, et
+                                 recommence, d'un côté puis de l'autre
                       hostile-partage  tout ce qu'un mauvais joueur peut envoyer au partage :
                                  trop, trop loin, trop souvent, faux modèles, paquets abîmés
                       chat       envoie un message
@@ -150,6 +155,7 @@ pub enum Scenario {
     Far,
     Borrow,
     Ride,
+    Doors,
     HostileShare,
     Chat,
     Mute,
@@ -182,6 +188,7 @@ impl Scenario {
             "loin" => Self::Far,
             "emprunt" => Self::Borrow,
             "passager" => Self::Ride,
+            "portes" => Self::Doors,
             "hostile-partage" => Self::HostileShare,
             "chat" => Self::Chat,
             "muet" => Self::Mute,

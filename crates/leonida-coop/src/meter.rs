@@ -48,6 +48,7 @@ struct Player {
     gap: Duration,
     ahead_ms: u32,
     delay_ms: u32,
+    away_m: f32,
     off_m: Vec<f32>,
     jumps: u32,
 }
@@ -56,6 +57,8 @@ struct Player {
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
     pub id: u32,
+    /// How far they are from this player, in metres: places come more seldom from afar.
+    pub away_m: f32,
     /// How far behind they are shown on purpose, and how much of where they are is foreseen, in milliseconds.
     pub delay_ms: u32,
     pub ahead_ms: u32,
@@ -158,7 +161,7 @@ impl Meter {
 
     fn look(&mut self, look: Look) {
         let p = self.player(look.id);
-        p.delay_ms = look.delay_ms;
+        (p.delay_ms, p.away_m) = (look.delay_ms, look.away_m);
         p.ahead_ms = p.ahead_ms.max(look.ahead_ms);
         if look.off_m.is_finite() && p.off_m.len() < LOOKS {
             p.off_m.push(look.off_m);
@@ -196,16 +199,17 @@ impl Meter {
                 (p.off_m.get(p.off_m.len() / 2).copied().unwrap_or(0.0), p.off_m.last().copied().unwrap_or(0.0));
             let _ = write!(
                 out,
-                "; player {}: {:.0} places a second, {} ms at most without one, shown {} ms late, {} ms foreseen at \
-                 most, drawn {median:.1} m from the last place ({most:.1} at most), {} jumps",
+                "; player {}: {:.0} m away, {:.0} places a second, {} ms at most without one, shown {} ms late, {} ms \
+                 foreseen at most, drawn {median:.1} m from the last place ({most:.1} at most), {} jumps",
                 i + 1,
+                p.away_m,
                 p.heard as f32 / s,
                 p.gap.as_millis(),
                 p.delay_ms,
                 p.ahead_ms,
                 p.jumps,
             );
-            *p = Player { id: p.id, last: p.last, delay_ms: p.delay_ms, ..Player::default() };
+            *p = Player { id: p.id, last: p.last, delay_ms: p.delay_ms, away_m: p.away_m, ..Player::default() };
         }
         let kinds = [("cars", self.cars, self.alive[0]), ("people", self.people, self.alive[1])];
         for (name, k, alive) in kinds {
@@ -328,7 +332,8 @@ mod tests {
         m.made(false, 7, at(1_500));
         for (i, ms) in [0, 40, 80, 400].into_iter().enumerate() {
             m.heard(0xC0FFEE, at(ms));
-            m.look(Look { id: 0xC0FFEE, delay_ms: 120, ahead_ms: 10 * i as u32, off_m: [0.5, 9.0, 1.0, 0.0][i] });
+            let off_m = [0.5, 9.0, 1.0, 0.0][i];
+            m.look(Look { id: 0xC0FFEE, away_m: 310.0 + i as f32, delay_ms: 120, ahead_ms: 10 * i as u32, off_m });
         }
         m.alive = [14, 9];
         let says = Now { rtt_ms: Some(42), jitter_ms: None, expected: 200, lost: 3, waits: (2, 1) };
@@ -336,7 +341,7 @@ mod tests {
         let line = m.line(says, at(10_000)).expect("the line");
         for part in [
             "there and back 42 ms (varies by ?), 1.5% of the places lost",
-            "player 1: 0 places a second, 320 ms at most without one, shown 120 ms late, 30 ms foreseen",
+            "player 1: 313 m away, 0 places a second, 320 ms at most without one, shown 120 ms late, 30 ms foreseen",
             "drawn 1.0 m from the last place (9.0 at most), 0 jumps",
             "the host's cars: 14 here, 3 made, 1 of them within 5 s of going, 2 gone (no word 1, no room 1,",
             "the host's people: 9 here, 1 made, 0 of them",

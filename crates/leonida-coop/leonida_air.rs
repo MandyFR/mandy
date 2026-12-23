@@ -22,6 +22,11 @@ struct Flies {
 
 /// All that are out of a hand. Read, and nothing else.
 fn all_that_flies(base: u64, rvas: &RvaTable) -> Vec<Flies> {
+    all_that_is_thrown(base, rvas).into_iter().filter_map(|(f, marks)| (marks & (IS_OUT | IS_OVER) == IS_OUT).then_some(f)).collect()
+}
+
+/// All in the title's list, with their marks: in a hand, in the air, or over.
+fn all_that_is_thrown(base: u64, rvas: &RvaTable) -> Vec<(Flies, u32)> {
     let list = rvas.leonida_rva("thrown_pool");
     let mut reader = trainer::FastSafeReader::new();
     let pool = if list == 0 { None } else { reader.read::<u64>((base + list) as usize) };
@@ -42,16 +47,13 @@ fn all_that_flies(base: u64, rvas: &RvaTable) -> Vec<Flies> {
         }
         let one = first + i * u64::from(each);
         let its = reader.read::<u32>((one + FLIES_MARKS) as usize).unwrap_or(0);
-        if its & IS_OUT == 0 || its & IS_OVER != 0 {
-            continue;
-        }
         let read = (
             reader.read::<u64>((one + FLIES_OBJECT) as usize).map(|o| o & !0xF).filter(|o| *o > 0x10000),
             reader.read::<u32>((one + FLIES_BY) as usize),
             reader.read::<u32>((one + FLIES_WEAPON) as usize),
         );
         if let (Some(object), Some(by), Some(weapon)) = read {
-            all.push(Flies { object, by, weapon });
+            all.push((Flies { object, by, weapon }, its));
         }
     }
     all
@@ -101,20 +103,26 @@ fn step_the_air(base: u64, rvas: &RvaTable, me: [f32; 3], now_ms: u64) {
     if !blasts_are_found_at_home() {
         return;
     }
-    let word = |c: &AtomicU64| title_word(base, rvas, rvas.ped_pool, c.load(Ordering::Acquire));
-    let theirs: Vec<u32> = STAND_FOR_THE_OTHERS.iter().filter_map(word).collect();
+    let word = |(c, peer): (&AtomicU64, &AtomicU32)| {
+        Some((title_word(base, rvas, rvas.ped_pool, c.load(Ordering::Acquire))?, peer.load(Ordering::Acquire)))
+    };
+    let theirs: Vec<(u32, u32)> = STAND_FOR_THE_OTHERS.iter().zip(&STAND_FOR).filter_map(word).collect();
     let mut seen = THEIRS_IN_THE_AIR.lock().unwrap_or_else(|e| e.into_inner());
     if theirs.is_empty() {
         seen.clear();
         return;
     }
     let mut now = Vec::new();
-    for f in all_that_flies(base, rvas).iter().filter(|f| theirs.contains(&f.by)) {
+    for f in all_that_flies(base, rvas) {
+        let Some((_, peer)) = theirs.iter().find(|t| t.0 == f.by) else { continue };
         let number = entity_number(rvas, f.object);
         let Some((_, _, _, at)) = trainer::read_entity_basis_and_pos(f.object, rvas) else { continue };
         let known = seen.iter().find(|s| (s.0, s.1) == (f.object, number)).copied();
         let one @ (_, _, from, since) = known.unwrap_or((f.object, number, at, now_ms));
-        let over = now_ms.saturating_sub(since) >= SEEN_FOR_MS || length(minus(at, from)) >= SEEN_FOR_M;
+        // (Not beside the picture of the one their player threw.)
+        let over = now_ms.saturating_sub(since) >= SEEN_FOR_MS
+            || length(minus(at, from)) >= SEEN_FOR_M
+            || is_pictured(*peer);
         if over || length(minus(at, me)) <= TOO_NEAR_M {
             take_away(base, rvas, f.object);
         } else {
@@ -201,7 +209,7 @@ pub(crate) mod fake_air {
             step_the_air(BASE, &t.table, [0.0; 3], now_ms);
             t.deleted()
         };
-        note_who_stands_for_the_others([friend].into_iter());
+        note_who_stands_for_the_others([(7, friend)].into_iter());
         let others = [fires(me, 3.0), fires(passer_by, 5.0)];
         // A charge that lies there, a rocket, one that is fired beside this player.
         let [charge, rocket, near] = [58.0, 57.0, 9.0].map(|x| fires(friend, x));
@@ -213,6 +221,11 @@ pub(crate) mod fake_air {
         assert!(step(1_399).is_empty());
         assert_eq!(step(1_400), [charge]);
         assert!(others.iter().all(|o| t.live(*o)), "this player's and a passer-by's are the title's business");
+        // The one their player threw is shown here: none beside it.
+        *PICTURED.lock().unwrap() = vec![3, 7];
+        let second = fires(friend, 58.0);
+        assert_eq!(step(1_900), [second]);
+        PICTURED.lock().unwrap().clear();
         // The title takes its time: what is still there, and comes nearer, is not asked for again, by whichever way.
         t.keeps_all(true);
         let slow = fires(friend, 9.0);

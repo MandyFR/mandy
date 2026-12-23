@@ -18,6 +18,12 @@ pub struct HostRules {
     pub players: u8,
     /// Whether the players may shoot each other.
     pub shoot: bool,
+    /// Whether the stars of one are everybody's.
+    pub stars: bool,
+    /// Whether the host's passers-by and traffic are.
+    pub streets: bool,
+    /// Whether the host's time and weather are; in a story they always are.
+    pub world: bool,
 }
 
 /// The host's story, as far as a guest was told: for how many, and who has the partner's place.
@@ -142,6 +148,9 @@ pub fn leonida_begin(host: Option<HostRules>, story_open: bool) {
     COOP_STORY_COOP_MAX_PLAYERS.store(story.unwrap_or(2), Ordering::Release);
     set_lobby_max_players(story.unwrap_or(rules.players));
     set_friendly_fire(rules.shoot);
+    set_shared_wanted(rules.stars);
+    leonida_host_shares_streets(rules.streets);
+    set_sync_world(rules.world || story.is_some());
     guard::enter(if story.is_some() { guard::Mode::StoryHost } else { guard::Mode::Free });
 }
 
@@ -161,6 +170,8 @@ pub fn leonida_over() {
     COOP_PASSIVE_MODE.store(false, Ordering::Release);
     COOP_FRIENDLY_FIRE.store(false, Ordering::Release);
     COOP_SHARED_WANTED.store(false, Ordering::Release);
+    leonida_host_shares_streets(true);
+    COOP_SYNC_WORLD.store(true, Ordering::Release);
     set_story_sync(true);
 }
 
@@ -515,6 +526,29 @@ mod leonida_session_tests {
         LEONIDA_HOST_TRAFFIC_MS.store(coop_now_ms().max(1), Ordering::SeqCst);
         assert!(leonida_host_traffic_comes());
         LEONIDA_HOST_TRAFFIC_MS.store(0, Ordering::SeqCst);
+    }
+
+    /// What the host chose for everybody holds in their session alone; in a story the time and the weather are the host's.
+    #[test]
+    fn a_hosts_word_on_stars_streets_and_weather_goes_with_the_session() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        let now = || (shared_wanted_enabled(), leonida_host_streets(), effective_sync_world());
+        let rules = HostRules { story: None, players: 8, shoot: false, stars: true, streets: false, world: false };
+        leonida_begin(Some(rules), true);
+        assert_eq!(now(), (true, false, false));
+        assert!(proximity_traffic_sync_enabled(), "no host yet: a guest has what their host sends");
+        let _ = host_lobby_ephemeral("Host").expect("host");
+        assert!(!proximity_traffic_sync_enabled());
+        leonida_host_shares_streets(true);
+        assert!(proximity_traffic_sync_enabled() && !effective_sync_world(), "one without the other");
+        let _ = leave_lobby();
+        leonida_begin(Some(HostRules { story: Some(2), ..rules }), true);
+        assert!(effective_sync_world());
+        leonida_over();
+        assert_eq!(now(), (false, true, true));
+        // (For the next test: a story's two players are no limit of theirs.)
+        set_lobby_max_players(8);
     }
 
     /// Over this PC's own loopback: of a host in a mission who keeps their streets, only the mission's cars go out.

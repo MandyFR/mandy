@@ -1647,6 +1647,8 @@ struct VehOwnershipRecord {
     epoch: u32,
     seat_mask: u16,
     local_veh_ptr: u64,
+    /// Leonida: the title's number of the vehicle there (`leonida_wheel.rs`).
+    local_veh_number: u32,
     released: bool,
     updated_ms: u64,
 }
@@ -2301,6 +2303,18 @@ static LEONIDA_SHARE_TRAFFIC: AtomicBool = AtomicBool::new(true);
 /// weather are shared as before.
 pub fn leonida_share_traffic(on: bool) {
     LEONIDA_SHARE_TRAFFIC.store(on, Ordering::Relaxed);
+}
+
+/// Leonida: the host's word on their passers-by and traffic, everybody's or their own. It says nothing of a guest's, whose
+/// host sends them or does not.
+static LEONIDA_HOST_STREETS: AtomicBool = AtomicBool::new(true);
+
+pub fn leonida_host_shares_streets(on: bool) {
+    LEONIDA_HOST_STREETS.store(on, Ordering::Relaxed);
+}
+
+pub fn leonida_host_streets() -> bool {
+    LEONIDA_HOST_STREETS.load(Ordering::Relaxed)
 }
 
 /// Leonida: when a guest last heard of a passer-by or a car of the host's that is no mission's, by [`coop_now_ms`];
@@ -3061,12 +3075,15 @@ pub fn set_proximity_traffic_sync(on: bool) {
 #[inline]
 pub fn proximity_traffic_sync_enabled() -> bool {
     // Leonida: in a story too, whose missions still bring their own (`story_mission_active` where this is asked).
-    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed) {
+    if !LEONIDA_SHARE_TRAFFIC.load(Ordering::Relaxed)
+        || (current_mode() == COOP_MODE_HOST && !leonida_host_streets())
+    {
         return false;
     }
-    let (locked, host_sync, host_empty) = coop_world_policy_status();
+    // (Leonida: a host's streets are apart from their time and weather, and one who keeps them sends none.)
+    let (locked, _, host_empty) = coop_world_policy_status();
     if locked {
-        return host_sync && !host_empty;
+        return !host_empty;
     }
     COOP_PROXIMITY_TRAFFIC_SYNC.load(Ordering::Relaxed)
         && !COOP_EMPTY_WORLD.load(Ordering::Relaxed)
@@ -3608,6 +3625,8 @@ pub fn claim_local_vehicle_ownership(veh_ptr: u64, seat_mask: u16) -> u64 {
         return cur_net_id;
     }
     // Check if this vehicle pointer already carries a known `veh_net_id` (e.g. stealing another peer's car!).
+    // Leonida: that very vehicle, and not one the title has put where it was.
+    forget_who_was_at(&mut rt, veh_ptr);
     let (veh_net_id, new_epoch) = if let Some(rec) = rt
         .veh_ownership
         .iter_mut()
@@ -3628,6 +3647,7 @@ pub fn claim_local_vehicle_ownership(veh_ptr: u64, seat_mask: u16) -> u64 {
             epoch: 1,
             seat_mask,
             local_veh_ptr: veh_ptr,
+            local_veh_number: number_of_vehicle(veh_ptr),
             released: false,
             updated_ms: now_ms,
         });
@@ -3717,12 +3737,13 @@ pub fn bind_local_veh_net_id(veh_net_id: u64, veh_ptr: u64) {
     }
     if let Ok(mut rt) = COOP_RUNTIME.try_lock() {
         let now_ms = coop_now_ms();
+        forget_who_was_at(&mut rt, 0);
         if let Some(rec) = rt
             .veh_ownership
             .iter_mut()
             .find(|r| r.veh_net_id == veh_net_id)
         {
-            rec.local_veh_ptr = veh_ptr;
+            rec.is_here(veh_ptr);
             rec.updated_ms = now_ms;
         } else {
             rt.veh_ownership.push(VehOwnershipRecord {
@@ -3731,6 +3752,7 @@ pub fn bind_local_veh_net_id(veh_net_id: u64, veh_ptr: u64) {
                 epoch: 0,
                 seat_mask: 0,
                 local_veh_ptr: veh_ptr,
+                local_veh_number: number_of_vehicle(veh_ptr),
                 released: false,
                 updated_ms: now_ms,
             });
@@ -14488,7 +14510,7 @@ pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-fn host_lobby_ephemeral(player_name: &str) -> Result<(String, u16), String> {
+pub(crate) fn host_lobby_ephemeral(player_name: &str) -> Result<(String, u16), String> {
     host_lobby_inner(0, player_name)
 }
 
@@ -17201,6 +17223,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
         return actions;
     };
+    forget_who_was_at(&mut rt, 0);
     if rt.mode == COOP_MODE_OFF {
         return actions;
     }
@@ -18688,7 +18711,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             if (vnid != 0 && rec.veh_net_id == vnid)
                                 || (rec.owner_peer_id == pid && !rec.released && rec.local_veh_ptr == 0)
                             {
-                                rec.local_veh_ptr = vptr;
+                                rec.is_here(vptr);
                             }
                         }
                     }
@@ -19395,6 +19418,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             continue;
                         }
                         let released = (*flags & VEH_OWN_FLAG_RELEASE) != 0;
+                        // Leonida: nobody is thrown out from behind a wheel.
+                        if !released
+                            && keeps_the_wheel(&mut rt, local, (*veh_net_id, *owner_peer_id, *epoch), now_ms)
+                        {
+                            continue;
+                        }
                         let existing_owner_veh_ptr = if !released {
                             rt.peers
                                 .iter()
@@ -19432,7 +19461,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 rec.released = released;
                                 rec.updated_ms = now_ms;
                                 if existing_owner_veh_ptr > 0x10000 && rec.local_veh_ptr == 0 {
-                                    rec.local_veh_ptr = existing_owner_veh_ptr;
+                                    rec.is_here(existing_owner_veh_ptr);
                                 }
                                 true
                             } else {
@@ -19445,6 +19474,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 epoch: *epoch,
                                 seat_mask: if released { 0 } else { *seat_mask },
                                 local_veh_ptr: existing_owner_veh_ptr,
+                                local_veh_number: number_of_vehicle(existing_owner_veh_ptr),
                                 released,
                                 updated_ms: now_ms,
                             });
@@ -19518,7 +19548,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                         .iter_mut()
                                         .find(|r| r.veh_net_id == *veh_net_id)
                                 {
-                                    rec.local_veh_ptr = vptr;
+                                    rec.is_here(vptr);
                                 }
                             } else if released {
                                 for p in &mut rt.peers {
@@ -20438,6 +20468,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
             MycpPacket::Sure(_) => {}
             MycpPacket::Looks(heard) => hear_looks(&rt, heard, is_direct_host_relay), // Leonida.
+            MycpPacket::Doors(heard) => hear_doors(&rt, &heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Burns(heard) => hear_burns(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Named(heard) => hear_named(&rt, heard, now_ms),               // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
@@ -21478,7 +21509,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     // On `< 25 ms` LAN/Direct (`<= 4` peers, `< 50 m`), transmit at full `16 ms` (`60 Hz`, 1 pkt/frame)
     // so moving players never suffer `25 ms` vs `16.7 ms` beat-frequency stepping; WAN/far peers keep
     // distance-tiered `25/33/66/250 ms` pacing (`-87%` far bandwidth)!
-    let lan_fast_eligible = rtt_now < 25 && peer_cnt <= 4;
+    // Leonida: and so on any line but a very slow one ([`near_at_every_frame`]).
+    let lan_fast_eligible = near_at_every_frame(rtt_now, peer_cnt);
     let mut nearest_peer_tier_ms: u64 = 33;
     let mut has_close_lan_direct_peer = false;
     if is_valid_world_pos(local.pos) && !rt.peers.is_empty() {
@@ -21736,6 +21768,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     ask_the_time(&mut rt, now_ms); // Leonida.
     say_again(&rt, now_ms);
     say_looks(&rt, now_ms);
+    say_doors(&rt, now_ms);
     say_burns(&rt, now_ms);
 
     // 3a. 5 s Relay Heartbeat keeps room & NAT mapping alive + 2 s `RLY_PING` measures live solo/CGNAT RTT & jitter
@@ -22054,6 +22087,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         if peer.has_valid_pose {
             crate::meter::look(crate::meter::Look {
                 id: peer.peer_id,
+                away_m: dist3(peer.effective_visual_pos(now_ms), local.pos),
                 delay_ms: if peer.in_vehicle { peer.ways.vehicle.late_ms() } else { peer.ways.foot.late_ms() } as u32,
                 ahead_ms: if peer.in_vehicle { peer.ways.vehicle.ahead_ms() } else { peer.ways.foot.ahead_ms() },
                 off_m: dist3(
@@ -22325,6 +22359,8 @@ include!("../leonida_course.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
 include!("../leonida_looks.rs");
+include!("../leonida_doors.rs");
+include!("../leonida_wheel.rs");
 include!("../leonida_burns_net.rs");
 include!("../leonida_sight.rs");
 include!("../leonida_door.rs");
@@ -22336,6 +22372,8 @@ include!("../leonida_reach_tests.rs");
 #[cfg(test)]
 mod leonida_duo_tests {
     include!("../leonida_duo_tests.rs");
+    include!("../leonida_doors_tests.rs");
+    include!("../leonida_wheel_tests.rs");
 }
 
 #[cfg(test)]

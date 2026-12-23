@@ -610,13 +610,18 @@ fn keep_from(base: u64, rvas: &RvaTable, entity: u64, bits: u32) {
 /// Another player's character here is hurt by this player's rounds and blows alone, and only where that is found and sent:
 /// never by a fall, a car, fire, or an explosion, which each finds at home.
 fn keep_character_from_harm(base: u64, rvas: &RvaTable, ped: u64, hurt_by_me: bool) {
-    if !hurt_by_me || !harm_is_the_owners() {
-        return;
+    let mut bits = 0;
+    if harm_is_the_owners() {
+        let sits = read_ped_vehicle_ptr(base, rvas, ped).is_some();
+        bits |= FIRE | CRASHES | STEAM_AND_SMOKE | if sits { BLASTS } else { 0 };
     }
-    let sits = read_ped_vehicle_ptr(base, rvas, ped).is_some();
-    // (A blast is found by who stands in it: `leonida_blasts.rs`.)
-    let bits = FIRE | CRASHES | STEAM_AND_SMOKE | if sits || blasts_are_found_at_home() { BLASTS } else { 0 };
-    keep_from(base, rvas, ped, bits);
+    // A blast and a fire are found by who stands in them (`leonida_blasts.rs`).
+    if blasts_are_found_at_home() {
+        bits |= FIRE | BLASTS | STEAM_AND_SMOKE;
+    }
+    if hurt_by_me && bits != 0 {
+        keep_from(base, rvas, ped, bits);
+    }
 }
 
 /// Whether the vehicle of player `peer` is blowing up here, by their word: what becomes of their character in it is no hit

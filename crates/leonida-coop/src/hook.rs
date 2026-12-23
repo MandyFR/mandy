@@ -31542,6 +31542,14 @@ fn purge_coop_entity_pointer_caches(ptrs: &[u64]) {
     if ptrs.is_empty() {
         return;
     }
+    // Leonida: whose vehicle it was goes with it (`leonida_wheel.rs`).
+    crate::coop::leonida_vehicles_are_gone(ptrs);
+    purge_what_was_noted_of(ptrs);
+}
+
+/// Leonida: the same for one that stays where it is, and only passes from the host's traffic to a player: whose it is
+/// is kept.
+fn purge_what_was_noted_of(ptrs: &[u64]) {
     if let Ok(mut vi) = COOP_VEH_VIS_INIT.try_lock() {
         vi.retain(|p| !ptrs.contains(p));
     }
@@ -41779,6 +41787,7 @@ fn step_after_session(base: u64, rvas: &RvaTable) {
     }
     clear_all_coop_runtime_caches(base, rvas, local_ped);
     forget_flames(base, rvas); // Leonida.
+    forget_thrown(base, rvas);
     if !pending.is_empty() {
         let local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
         let local_veh = leave_what_goes(base, rvas, &mut pending, local_ped, local_veh);
@@ -42279,22 +42288,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         // `#1159`: While on-foot near our last driven vehicle (`<= 20 m`), keep mirroring hood/trunk/
         // door open states so opening your trunk or doors outside the car syncs live to friends!
-        let mut nearby_door_mask: Option<u8> = None;
+        // Leonida: and further away they stay as they were.
         if let Ok(lv) = COOP_LAST_LOCAL_VEH.try_lock() {
-            let (last_v, _, _) = *lv;
-            if last_v > 0x10000
-                && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, last_v)
-                && let Some((_, _, _, vpos)) = trainer::read_entity_basis_and_pos(last_v, rvas)
-            {
-                let d2 = (vpos[0] - pos[0]).powi(2)
-                    + (vpos[1] - pos[1]).powi(2)
-                    + (vpos[2] - pos[2]).powi(2);
-                if d2 <= 20.0 * 20.0 {
-                    nearby_door_mask = Some(read_vehicle_doors_open_mask(base, rvas, last_v));
-                }
-            }
+            crate::coop::set_local_veh_door_mask(doors_of_the_vehicle_left(base, rvas, lv.0, pos));
         }
-        crate::coop::set_local_veh_door_mask(nearby_door_mask);
         (0.0, 0, 0, 0.0)
     };
 
@@ -42596,10 +42593,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // `tick_network_and_peers` so conflict-free passenger seat resolution, vehicle theft handoffs,
     // and `EVT_VEH_RADIO` broadcasts stay frame-accurate!
     if crate::coop::is_active() {
+        crate::coop::leonida_numbers_are_at(rvas.ped_entity_id);
         if let Some(lv) = cur_veh {
             let (occ_mask, _max_s) = read_veh_occupied_seats_mask(base, rvas, lv, &[]);
             crate::coop::report_local_veh_occupied_seats(seats_of_strangers(base, rvas, lv));
-            if seat_idx <= 0 {
+            if seat_idx == 0 && give_up_the_wheel(base, rvas, ped, lv) {
+                // Leonida: a friend's, who had it first.
+                crate::coop::release_local_vehicle_ownership(lv);
+                COOP_CLAIMED_LOCAL_VEH.store(0, Ordering::Release);
+            } else if seat_idx <= 0 {
                 let prev_claimed = COOP_CLAIMED_LOCAL_VEH.load(Ordering::Acquire);
                 let last_claim_t = COOP_CLAIMED_LOCAL_VEH_TICK.load(Ordering::Relaxed);
                 if prev_claimed != lv {
@@ -42670,7 +42672,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
-    now_in("online: the packets"); // Leonida: so below, before each part.
+    now_in("online: the doors around"); // Leonida: so below, before each part.
+    look_at_doors(base, rvas, local_frame.pos);
+    now_in("online: the packets");
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
@@ -42691,6 +42695,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed),
     );
     COOP_TRANSITION_SETTLE_TICKS.store(next_settle, Ordering::Relaxed);
+    if !coop_world_suspended {
+        now_in("online: the doors the others move");
+        move_doors(base, rvas, local_frame.pos, local_frame.in_vehicle);
+    }
     if world_transition_now {
         if !COOP_TRANSITION_PINS_RELEASED.swap(true, Ordering::AcqRel) || tick % 30 == 0 {
             release_coop_streaming_pins_for_transition(base, rvas);
@@ -44862,7 +44870,6 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 hp_map.push((peer.peer_id, p_ptr, cur_hp));
             }
         }
-        spare_from_blasts(base, rvas, p_ptr, !peer_pvp_blocked); // Leonida.
         // Bounded 0..=180 ms melee-impact fallback window (`GH #101` `v4.2.6`): if local player swings
         // melee facing a live proxy ped within `<= 2.8 m` (`max(body_dot, cam_dot) > 0.30`) with
         // `friendly_fire = true` and engine HP didn't drop, deliver strictly 1 hit per swing!
@@ -47007,7 +47014,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         .iter()
         .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
         .collect();
-    note_who_stands_for_the_others(others.iter().map(|o| o.character));
+    note_who_stands_for_the_others(others.iter().map(|o| (o.peer, o.character)));
     step_the_air(base, rvas, pos, now_mono_ms);
     let drives = if seat_idx <= 0 { local_veh } else { 0 };
     let now = FlamesNow { me: [ped, drives], at: pos, others: &others, may_burn_me: !blocked(false), now_ms: now_mono_ms };
@@ -48614,7 +48621,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if let Ok(mut dp) = COOP_WS_DRIVER_PEDS.try_lock() {
                         dp.retain(|&(id, vp, _)| id != slot.net_id && vp != old_ptr);
                     }
-                    purge_coop_entity_pointer_caches(&[old_ptr]);
+                    // Leonida: it stays, and it is this player's now: whatever happens to it does.
+                    purge_what_was_noted_of(&[old_ptr]);
+                    if old_ptr == local_veh && seat_idx <= 0 {
+                        no_longer_kept_from_harm(base, rvas, old_ptr);
+                    }
                     slot.ent_ptr = 0;
                     continue;
                 }
@@ -57530,6 +57541,7 @@ include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");
 include!("../leonida_air.rs");
+include!("../leonida_thrown.rs");
 include!("../leonida_flames.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
@@ -57539,6 +57551,7 @@ include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_lamps.rs");
+include!("../leonida_doors_title.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
