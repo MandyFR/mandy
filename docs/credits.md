@@ -412,6 +412,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   algorithm of `LEONIDA_SHARPENING_MODE=cas` (`crates/leonida-gpu/src/sharpen.rs`), written again there, no file of
   AMD's taken. Written here: the shader, its linear HDR mapping and the isolated-pixel guard
   (`LEONIDA_SHARPEN_ISOLATED_GUARD`).
+- The film grain (`LEONIDA_COLOR_GRAIN`, `noise` in `crates/leonida-gpu/src/finish.rs`) draws its numbers with two
+  published integer hashes' constants: the finalizer of [MurmurHash3](https://github.com/aappleby/smhasher) by Austin
+  Appleby (public domain) over three primes of [xxHash](https://github.com/Cyan4973/xxHash) by Yann Collet (BSD-2-Clause).
+  No file of theirs is taken. The rest of that file, and `color.rs`, is written here from the general maths.
 - [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
