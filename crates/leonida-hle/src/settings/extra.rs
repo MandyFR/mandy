@@ -127,7 +127,14 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LEONIDA_HAPTICS_GAIN_DB"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_MFG_UNLOCKER") },
+    Start {
+        key: "mfg_unlocker",
+        store: Store::Menu,
+        // "auto" (kept nowhere, as every default): one found in leonida's folders is used on an RTX 20/30, whose
+        // player could not keep it out by an "off" that was the default and never written (`apps/leonida` `fgtools`).
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LEONIDA_MFG_UNLOCKER"),
+    },
     Start {
         key: "fg_backend",
         store: Store::Menu,
@@ -759,6 +766,26 @@ mod tests {
         for mode in ["windowed", "WINDOWED", " windowed ", "window"] {
             assert!(!leonida_gpu::starts_borderless(mode), "{mode:?}");
         }
+    }
+
+    /// Off for the MFG Unlocker is written, as one found in leonida's folders may be used where nothing is said; and
+    /// the default takes the line out again.
+    #[test]
+    fn the_mfg_unlockers_off_is_kept() {
+        let i = start("mfg_unlocker").expect("mfg_unlocker");
+        let dir = std::env::temp_dir().join(format!("leonida-extra-unlocker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = scratch_state(&dir);
+        let kept = |s: &State| (menu::value(s, "mfg_unlocker"), STARTS[i].values[current(s, i)].1);
+        let mut seen = vec![kept(&s)];
+        for to in ["menu.choice.off", "menu.choice.on", "menu.choice.auto"] {
+            let at = STARTS[i].values.iter().position(|v| v.1 == to).expect(to);
+            set(&mut s, i, at);
+            seen.push(kept(&s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let (auto, value) = ((None, "menu.choice.auto"), |v: &str| Some(v.to_owned()));
+        assert_eq!(seen, [auto.clone(), (value("0"), "menu.choice.off"), (value("1"), "menu.choice.on"), auto]);
     }
 
     #[test]
