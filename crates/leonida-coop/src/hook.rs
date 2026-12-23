@@ -35130,13 +35130,20 @@ fn apply_remote_ped_stance(base: u64, rvas: &RvaTable, ped: u64, stance: u8, imm
 
 /// Reads whether a ped is currently ragdolling via `get_ped_ragdoll_state`.
 fn read_ped_ragdoll_active(base: u64, rvas: &RvaTable, ped: u64) -> bool {
-    if ped <= 0x10000 || rvas.fn_get_ped_ragdoll_state == 0 {
+    if ped <= 0x10000 {
         return false;
     }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return false;
     };
     if ent_id == 0 {
+        return false;
+    }
+    // Leonida: by the title's own test (`leonida_fall.rs`).
+    if falls_are_shown() && body_tumbles(base, rvas, ent_id) {
+        return true;
+    }
+    if rvas.fn_get_ped_ragdoll_state == 0 {
         return false;
     }
     let get_rs: extern "system" fn(u32) -> u64 =
@@ -39293,6 +39300,22 @@ fn drive_coop_peer_ped_locomotion(
     let sprinting = blend_tier == 4;
     let mode = classify_coop_ped_locomotion_hysteresis(desired_blend, horiz_dist, dz_abs, was_moving);
     let now_inst = Instant::now();
+
+    // Leonida: who falls is not put down again and again (`leonida_fall.rs`).
+    if !crouched
+        && (ext_action_flags & (crate::coop::EXT_ACT_CLIMB | crate::coop::EXT_ACT_SWIM)) == 0
+        && (action_flags & crate::coop::ACT_RAGDOLL) == 0
+        && falls_with_its_player(
+            base,
+            rvas,
+            (peer_id, ped_ptr),
+            &Falling { is: cur_pos, goes: live_vel, to: target_pos, vel },
+            target_heading,
+            fall_clock_ms(),
+        )
+    {
+        return false;
+    }
 
     // Mode 2: Severe desync (> 12.0 m or > 2.5 m vertical): clean native warp + portal refresh + reset loco cache!
     if mode == 2 {
@@ -46699,7 +46722,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let d2 = (cur_p_pos[0] - peer.interp_pos[0]).powi(2)
                     + (cur_p_pos[1] - peer.interp_pos[1]).powi(2)
                     + (cur_p_pos[2] - peer.interp_pos[2]).powi(2);
-                if d2 > 6.25 {
+                // Leonida: brought there by its speed, and put there only from afar.
+                let pushed = falls_are_shown();
+                if pushed && let Some(speed) = tumbles_at(cur_p_pos, peer.interp_pos, peer.ragdoll_vel, tick) {
+                    set_entity_velocity_native(base, rvas, p_ptr, speed);
+                }
+                if d2 > if pushed { TOO_FAR_M * TOO_FAR_M } else { 6.25 } {
                     let _ = move_coop_entity_smooth_3d(
                         base,
                         rvas,
@@ -57487,6 +57515,7 @@ include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
+include!("../leonida_fall.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");

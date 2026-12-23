@@ -206,6 +206,14 @@ further than 0.26 s in a vehicle and 0.12 s on foot: with a friend that far away
 drawn late by the rest. A player whose packets stop slows down and stands. A game that stands still (a loading, the map, a
 hitch) says so for its player, who then stands at the others' and stays in the session however long it takes.
 
+**Who falls is seen falling** (`leonida_fall.rs`). A player goes down faster than 2.5 m/s and this PC has no ground under
+them: their character lets go of its walk and gets their speed at every update, with what it takes to come up to them, and
+falls by the game's own fall. It is given no place, unless something holds it up for a fifth of a second. Of falls of 3, 10
+and 40 m, on the engine's own code and a game of the tests: it was moved by hand up to 154 times and as much as 1.4 m off
+its player's height; now once at most, and half a metre. Who is knocked down is known by the state of their body, and their
+character, once it tumbles too, is pushed towards them ten times a second when it is more than 35 cm away; it is put where
+they are from 6 m on. Nothing more is sent for any of it. `LEONIDA_ONLINE_FALLS=0` turns it off.
+
 What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
 the key, and not once the title has its player in the seat: the others see the way to the door as it is walked.

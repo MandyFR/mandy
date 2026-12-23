@@ -7,7 +7,7 @@ use leonida_invite::Secret;
 use leonida_mp::{BagKind, Offer, OfferKind, PED_APPEARANCE_FLAG_STRIPPED, Reply, ThingKind};
 
 use crate::player::{
-    CAR, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
+    CAR, FALLS_HIGH, HEIGHTS_STEP, HELICOPTER, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
     RADIUS_WITH_HELICOPTER,
 };
 use crate::sim_host::{DRIVES, Guest, HOST_CAR, HOSTS_DOOR, Plays, RACE_LENGTH, SILENCE, SimHost, clothes};
@@ -73,6 +73,13 @@ const CASES: &[Case] = &[
         seconds: 19,
         players: 1,
         check: heights,
+    },
+    Case {
+        title: "chute",
+        scenario: Scenario::Falls,
+        seconds: 26,
+        players: 1,
+        check: falls,
     },
     Case {
         title: "course",
@@ -280,6 +287,7 @@ fn common(guests: &[Guest], case: &Case) -> Result<(), String> {
     // Only the round of heights goes up at once, and runs on for the second it is not heard.
     let step = match case.scenario {
         Scenario::Heights => HEIGHTS_STEP + 2.0,
+        Scenario::Falls => FALLS_HIGH + 2.0,
         // (From beside the host into their car.)
         Scenario::Borrow | Scenario::Doors => 15.0,
         _ => 2.0,
@@ -501,6 +509,24 @@ fn heights(_: &[Player], guests: &[Guest]) -> Result<(), String> {
     ensure(
         (0.9..=1.3).contains(&g.longest_wait),
         &format!("silence de {:.1} s", g.longest_wait),
+    )?;
+    ensure(g.said_bye, "départ non annoncé")
+}
+
+fn falls(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(
+        (g.high - FALLS_HIGH).abs() < 0.1,
+        &format!("monté à {:.1} m", g.high),
+    )?;
+    // Of 10 m the last 0.9 s are at 5 m/s and more, of 40 m the last 2.3 s.
+    ensure(
+        (75..=115).contains(&g.falling),
+        &format!("{} états en chute", g.falling),
+    )?;
+    ensure(
+        (75..=100).contains(&g.tumbling) && (35..=55).contains(&g.climbing),
+        &format!("{} états à terre, {} en escalade", g.tumbling, g.climbing),
     )?;
     ensure(g.said_bye, "départ non annoncé")
 }
