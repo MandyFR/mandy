@@ -10,6 +10,12 @@
 
 use std::sync::OnceLock;
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device,
+    ID3D12Device6,
+};
+use windows::core::Interface;
+
 /// Intel's PCI vendor id.
 pub(crate) const INTEL: u32 = 0x8086;
 
@@ -68,6 +74,54 @@ pub(crate) fn on_windows() -> Option<Card> {
     }
     let host = crate::host::host_if_initialized()?;
     *CARD.get_or_init(|| of_ids(host.adapter_vendor_id()?, host.device_id()?).filter(|_| !crate::host::on_wine()))
+}
+
+/// The host's device was made on the card of these ids: said where it is an Intel one on Windows, and the runtime's
+/// background work is switched off where [`background_off`] says so.
+pub(crate) fn device_made(device: &ID3D12Device, vendor: u32, id: u32) {
+    let card = of_ids(vendor, id).filter(|_| !crate::host::on_wine());
+    if let Some(card) = card {
+        let line = line(card);
+        tracing::info!("{line}");
+        leonida_core::runinfo::set("arc", line);
+    }
+    if background_off(std::env::var("LEONIDA_D3D12_BACKGROUND").ok().as_deref(), card) {
+        match set_background_off(device) {
+            Ok(()) => tracing::info!("D3D12: the runtime's background shader work is off (LEONIDA_D3D12_BACKGROUND=1: on)"),
+            Err(e) => tracing::warn!(error = %e, "D3D12: the runtime keeps its background shader work (LEONIDA_D3D12_BACKGROUND)"),
+        }
+    }
+}
+
+/// `LEONIDA_D3D12_BACKGROUND` (`asked`: `1` on, `0` off), else off on an Intel card on Windows (`card`): the runtime has
+/// the driver compile shaders again for minutes after their pipelines were made, on threads of its own. On an A750
+/// Intel's compiler grew the process by gigabytes a minute there and ended with an internal error, which removes the
+/// device.
+fn background_off(asked: Option<&str>, card: Option<Card>) -> bool {
+    !leonida_shader::emit::amd::switch_word(asked).unwrap_or(card.is_none())
+}
+
+fn set_background_off(device: &ID3D12Device) -> windows::core::Result<()> {
+    let device: ID3D12Device6 = device.cast()?;
+    // SAFETY: a live device; no event and no answer asked for.
+    unsafe {
+        device.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            None,
+            None,
+        )
+    }
+}
+
+/// The card's line in the log.
+fn line(card: Card) -> String {
+    let what = match card.generation {
+        Some(Xe::One) => "of the A series or its processors' graphics",
+        Some(Xe::Two) => "of the B series or its processors' graphics",
+        None => "of a generation this version does not know",
+    };
+    format!("Intel card: {what}, device {:#06x}", card.device)
 }
 
 /// A switch of one of these defaults: what the variable `name` says (`0` or `off`, `1` or `on`), else what `default` says
@@ -132,6 +186,22 @@ mod tests {
             assert!(Card::of(id).careful() && Card::of(id).second(), "{id:#06x}");
         }
         assert!(Card::of(0xB080).careful() && !Card::of(0xB080).second(), "a card not known here");
+    }
+
+    #[test]
+    fn the_background_work_is_off_on_an_intel_card_alone() {
+        for id in [0x56A1, 0xE20B, 0x7D55, 0xB080] {
+            assert!(background_off(None, of_ids(INTEL, id)), "{id:#06x}");
+            assert!(!background_off(Some("1"), of_ids(INTEL, id)), "{id:#06x}");
+        }
+        assert!(!background_off(None, None), "an NVIDIA or AMD card, or Wine");
+        assert!(background_off(Some("0"), None));
+    }
+
+    #[test]
+    fn the_line_names_the_card() {
+        assert_eq!(line(Card::of(0xE20B)), "Intel card: of the B series or its processors' graphics, device 0xe20b");
+        assert_eq!(line(Card::of(0xB080)), "Intel card: of a generation this version does not know, device 0xb080");
     }
 
     #[test]
