@@ -5,7 +5,9 @@
 //! the cache's pipelines folder notes the list, and later starts go on as before (the play scripts' precompile makes only
 //! what is missing). One the player closed or that was cut short (a crash, the PC off) is taken up again at the next
 //! start, whatever the number of times. One that failed twice for the same list with an error (a driver that cannot
-//! make the pipelines) is not tried a third time: the game starts, and says so.
+//! make the pipelines) is not tried a third time: the game starts, and says so. A drive without the room is no such
+//! failure (`crate::room`): the making stops, the player is told how much is missing, in the step's lines and on the game's
+//! screen ([`tell_the_game`]), and the first start with the room goes on.
 //!
 //! RTX 4070, empty cache (2026-12-09): about 33 min, then 23.6 frames a second against 12.8 and no pipeline made in
 //! the game.
@@ -23,9 +25,11 @@
 
 use std::path::{Path, PathBuf};
 
+use leonida_gpu::disk::Unprepared;
 use leonida_hle::modules::d3d12x::shader_replace;
 
 use crate::out::say;
+use crate::room::{self, NoRoom};
 
 /// The shipped list's file name.
 const LIST: &str = "pipeline-recipes.bin";
@@ -310,15 +314,22 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
             // (The check's time is taken before it: the launcher reads it as the time checked.)
             let checked = began.elapsed().as_millis();
             steps.present(&pipelines);
+            note_unprepared(&pipelines, None);
             say!("{NOTHING_DUE} ({} ms)", checked);
             return;
         }
         (Due::GaveUp, _) => {
-            say!("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing).");
+            note_unprepared(&pipelines, Some(&Unprepared::GaveUp));
+            say!("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing). To try again: update the graphics driver, or clear the shader cache in the launcher.");
             return;
         }
+        _ => {}
+    }
+    note_unprepared(&pipelines, None);
+    match (due, met) {
         (Due::Done, Some(n)) => say!("{MET_DUE}: {n}"),
         (Due::Make, _) if made_for_another_build(&text, &list_hash) => say!("{MADE_AGAIN}"),
+        (Due::Done, None) | (Due::GaveUp, _) => {}
         (Due::Make, _) => say!("First start with this pipeline list: every pipeline is made now, before the game (about 30 min on an RTX 4070). It is done once."),
     }
     let folder = game.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -335,7 +346,12 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     }
     let made = steps.make(from);
     let whole = made.is_ok() && !crate::warm::was_interrupted();
-    note_end(&path, &id, made);
+    let no_room = made.as_ref().err().and_then(|e| room::of(e, &pipelines));
+    let had_room = no_room.is_none();
+    match no_room {
+        Some(no_room) if !crate::warm::was_interrupted() => end_without_room(&pipelines, no_room),
+        _ => note_end(&path, &id, made),
+    }
     if whole {
         steps.after(&pipelines);
     }
@@ -343,7 +359,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // learned list as they are now (the recipes put into the book included): a pipeline met in play it could not make
     // makes no later start due until the game meets another ([`met_due`]). One that failed before its plan (review B
     // F4) went over nothing: what the game met stays due.
-    if !crate::warm::was_interrupted() && crate::warm::was_planned() {
+    if had_room && !crate::warm::was_interrupted() && crate::warm::was_planned() {
         let (book, learned) = met_sizes(&pipelines);
         note(&path, &format!("seen {id} {book} {learned}"));
     }
@@ -478,6 +494,58 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
     }
 }
 
+/// The precompile ended for want of room on the drive: said, and not a failure of it, so nothing is noted that counts
+/// ([`due`]). What was made is marked made (`warm::run`), and the next start with the room goes on from there.
+fn end_without_room(pipelines: &Path, no_room: NoRoom) {
+    say!(
+        "The pipeline list's precompile failed ({no_room}): what is made is kept. Free {} GB on drive {}, then start the game again: it goes on from there.",
+        no_room.gigabytes(),
+        no_room.drive
+    );
+    note_unprepared(pipelines, Some(&no_room.into()));
+}
+
+impl From<NoRoom> for Unprepared {
+    fn from(no_room: NoRoom) -> Unprepared {
+        Unprepared::NoRoom { gigabytes: no_room.gigabytes(), drive: no_room.drive }
+    }
+}
+
+/// In the pipelines folder, why the list is not made, for the game's own process ([`tell_the_game`]): `gave up`, or
+/// `no room <gigabytes> <drive>`. Not there when it is made, or being made.
+const UNPREPARED: &str = "not-prepared.txt";
+
+fn note_unprepared(pipelines: &Path, why: Option<&Unprepared>) {
+    let file = pipelines.join(UNPREPARED);
+    let _ = match why {
+        Some(Unprepared::GaveUp) => std::fs::write(file, "gave up\n"),
+        Some(Unprepared::NoRoom { drive, gigabytes }) => std::fs::write(file, format!("no room {gigabytes} {drive}\n")),
+        None => std::fs::remove_file(file),
+    };
+}
+
+fn unprepared_noted(pipelines: &Path) -> Option<Unprepared> {
+    let text = std::fs::read_to_string(pipelines.join(UNPREPARED)).ok()?;
+    let line = text.trim();
+    if line == "gave up" {
+        return Some(Unprepared::GaveUp);
+    }
+    let (gigabytes, drive) = line.strip_prefix("no room ")?.split_once(' ')?;
+    Some(Unprepared::NoRoom { drive: drive.to_owned(), gigabytes: gigabytes.to_owned() })
+}
+
+/// In the game's process, before the title: what the step noted is said on the screen, in the world, and in the log
+/// (`leonida_gpu::disk`).
+fn tell_the_game(game: &Path) {
+    if !game.is_file() {
+        return;
+    }
+    if let Some(why) = pipelines_of(game).and_then(|pipelines| unprepared_noted(&pipelines)) {
+        tracing::warn!(?why, "the shaders were not made before the game: it makes them while playing, and stutters");
+        leonida_gpu::disk::unprepared(why);
+    }
+}
+
 /// Leonida (this base): [`due`] for the list's precompile for this translation, driver and blob naming (`id`: the
 /// list's hash, the book's fingerprint, the naming's hash and the replacement shaders' digest): done only while what
 /// was made is kept (`kept`, looked at only then: this device's blobs on disk, or none to keep). With the blobs folder
@@ -582,6 +650,7 @@ pub(crate) fn run(game: &Path) -> anyhow::Result<()> {
 /// loads would otherwise take addresses the title's image wants).
 pub(crate) fn before_title(game: &Path, tried: bool) {
     before_title_with(game, tried, shipped);
+    tell_the_game(game);
 }
 
 /// [`before_title`] with the shipped list found by `list`.
@@ -1315,6 +1384,19 @@ mod tests {
         assert_eq!(said, "started L-B1-N1;failed L-B1-N1;started L-B1-N1;started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0");
     }
 
+    /// A drive without the room is no failure of the PC's: two of them gave the list up for good, room made or not.
+    /// The game is told how much is missing, and the first start with it goes on.
+    #[test]
+    fn a_full_disk_gives_nothing_up_and_the_list_is_made_once_there_is_room() {
+        let root = sides_root("room");
+        let said = side(&root, "room", "starts", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (starts, note) = said.split_once('#').unwrap();
+        assert_eq!(starts, "made Q:3.0,made here,made here,made -");
+        let begun = "started L-B1-N1;".repeat(4);
+        assert_eq!(note, format!("{begun}done L-B1-N1;seen L-B1-N1 0 0"));
+    }
+
     /// Leonida (this base, review B F2): the shipped list is looked for beside the exe first (a package's `bin`),
     /// then two folders up, then in the source tree the build was made from.
     #[test]
@@ -1789,6 +1871,53 @@ mod tests {
             let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
             let note = note.replace(&list_id(&list).unwrap(), "L").lines().collect::<Vec<_>>().join(";");
             println!("{what} {note}");
+            return;
+        }
+        if mode == "room" {
+            // `ensure` at four starts: the drive full in the middle three times (more than a failure may come), then
+            // with the room. After each, whether the list was begun, what the game
+            // is told, and the note.
+            struct Drive(u8, bool);
+            impl Steps for Drive {
+                fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
+                    Ok("B1".to_owned())
+                }
+                fn naming(&mut self) -> String {
+                    "N1".to_owned()
+                }
+                fn blobs_folder(&mut self) -> bool {
+                    true
+                }
+                fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
+                    true
+                }
+                fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+                    self.1 = true;
+                    crate::warm::note_interrupted(false);
+                    crate::warm::note_planned(true);
+                    match self.0 {
+                        1 => Err(NoRoom { drive: "Q:".to_owned(), missing: 3 << 30 }.into()),
+                        2 | 3 => Err(std::io::Error::from_raw_os_error(112).into()),
+                        _ => Ok(()),
+                    }
+                }
+            }
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let path = note_path(&game).unwrap();
+            let mut said = Vec::new();
+            for start in 1..5 {
+                let mut drive = Drive(start, false);
+                ensure_with(&game, &list, &mut drive);
+                let told = match unprepared_noted(path.parent().unwrap()) {
+                    Some(Unprepared::NoRoom { drive, gigabytes }) if drive == "Q:" => format!("{drive}{gigabytes}"),
+                    Some(Unprepared::NoRoom { .. }) => "here".to_owned(),
+                    Some(Unprepared::GaveUp) => "gave up".to_owned(),
+                    None => "-".to_owned(),
+                };
+                said.push(format!("{}{told}", if drive.1 { "made " } else { "" }));
+            }
+            let note = std::fs::read_to_string(&path).unwrap().replace(&list_id(&list).unwrap(), "L");
+            println!("{what} {}#{}", said.join(","), note.lines().collect::<Vec<_>>().join(";"));
             return;
         }
         if mode == "seeding" {

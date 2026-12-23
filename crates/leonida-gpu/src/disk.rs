@@ -39,6 +39,37 @@ pub fn is_full(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
 }
 
+/// What the caches leave of a drive: Windows and the game's saves need some too.
+const FLOOR: u64 = 256 << 20;
+
+/// The bytes free on the drive of `dir`, which need not exist yet; `None` where it does not say.
+pub fn free(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let there = dir.ancestors().find(|at| at.is_dir())?;
+    let wide: Vec<u16> = there.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, none) = (0, std::ptr::null_mut());
+    // SAFETY: a path with its end, and a valid output.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, none, none)
+    };
+    (ok != 0).then_some(free)
+}
+
+/// Whether the drive of `dir` has so little left that the caches write no more there.
+pub fn gone(dir: &Path) -> bool {
+    under_floor(free(dir))
+}
+
+fn under_floor(free: Option<u64>) -> bool {
+    // (A drive that does not say is not taken for a full one.)
+    free.is_some_and(|free| free < FLOOR)
+}
+
+/// The error of a full disk, where the drive of `dir` is [`gone`].
+pub(crate) fn room(dir: &Path) -> io::Result<()> {
+    if gone(dir) { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+}
+
 /// The drive of `path` (`C:`); the path itself where it names none (a network folder).
 pub fn drive_of(path: &Path) -> String {
     match path.components().next() {
@@ -86,16 +117,43 @@ pub fn refused() -> Option<Refused> {
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// What the player is told on the screen, where the disk was full.
-fn lines(refused: Refused) -> Option<Vec<String>> {
-    refused.full.then(|| ["notice.disk.full", "notice.disk.free_some"].map(|key| format(key, &[&refused.drive])).to_vec())
+/// Why the shaders were not made before the game, for its process to tell the player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unprepared {
+    /// Its drive lacks that many gigabytes.
+    NoRoom { drive: String, gigabytes: String },
+    /// Two tries failed.
+    GaveUp,
+}
+
+static UNPREPARED: Mutex<Option<Unprepared>> = Mutex::new(None);
+
+/// The game runs without its shaders made, because of `why`.
+pub fn unprepared(why: Unprepared) {
+    *UNPREPARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+}
+
+/// What the player is told on the screen: of the shaders not made before the game, else of a disk that is full.
+fn lines(unprepared: Option<Unprepared>, refused: Option<Refused>) -> Option<Vec<String>> {
+    let (what, to_do, args) = match (unprepared, refused) {
+        (Some(Unprepared::NoRoom { drive, gigabytes }), _) => {
+            ("notice.disk.lacks", "notice.disk.free_some", [drive, gigabytes])
+        }
+        (_, Some(Refused { full: true, drive, .. })) => {
+            ("notice.disk.full", "notice.disk.free_some", [drive, String::new()])
+        }
+        (Some(Unprepared::GaveUp), _) => ("notice.prepare.gave_up", "notice.prepare.try_again", Default::default()),
+        _ => return None,
+    };
+    Some([what, to_do].map(|key| format(key, &[&args[0], &args[1]])).to_vec())
 }
 
 /// Once a second, by the notices' turn (`crate::fg_notice::second`), `taken` when another has the place: said once a
 /// run, in the world. Whether it is on the screen.
 pub(crate) fn second(taken: bool) -> bool {
     static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
-    rt_notice::turn(&WATCH, refused().and_then(lines), taken, |lines| lines)
+    let unprepared = UNPREPARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    rt_notice::turn(&WATCH, lines(unprepared, refused()), taken, |lines| lines)
 }
 
 #[cfg(test)]
@@ -112,19 +170,30 @@ mod tests {
         let at = |name: &str| std::path::PathBuf::from(name);
         assert!(note(&of, &at(r"C:\cache\aa\1"), &denied), "said");
         assert!(!note(&of, &at(r"C:\cache\aa\2"), &denied), "once");
-        assert_eq!(of.lock().unwrap().clone().and_then(lines), None, "nothing on the screen for it");
+        assert_eq!(lines(None, of.lock().unwrap().clone()), None, "nothing on the screen for it");
         assert!(note(&of, &at(r"\\?\D:\cache\aa\3"), &full), "said again: it can be mended");
         assert!(!note(&of, &at(r"C:\cache\aa\4"), &full));
         let refused = of.lock().unwrap().clone().unwrap();
         assert_eq!((refused.files, refused.full, refused.drive.as_str()), (4, true, "D:"));
-        let said = lines(refused).unwrap();
+        let said = lines(None, Some(refused.clone())).unwrap();
         assert!(said.len() == 2 && said.iter().all(|line| line.contains("D:")), "{said:?}");
+        // The preparation says how much, and goes first; one given up has the disk's word before it.
+        let lacks = Unprepared::NoRoom { drive: "E:".into(), gigabytes: "4.2".into() };
+        let known = lines(Some(lacks), Some(refused.clone())).unwrap();
+        assert!(known[0].contains("E:") && known[0].contains("4.2") && known[1].contains("E:"), "{known:?}");
+        assert_eq!(lines(Some(Unprepared::GaveUp), Some(refused)), Some(said));
+        let gave_up = lines(Some(Unprepared::GaveUp), None).unwrap();
+        assert!(gave_up.len() == 2 && gave_up.iter().all(|line| !line.contains('{') && !line.starts_with("notice.")), "{gave_up:?}");
         assert_eq!(drive_of(Path::new("cache/aa")), "cache/aa");
+        // The last of a drive is left to the saves; one that does not say has room, as the test's own.
+        assert!(under_floor(Some(FLOOR - 1)) && !under_floor(Some(FLOOR)) && !under_floor(None));
+        assert!(free(&std::env::temp_dir().join("not there")).is_some_and(|free| free > 0));
     }
 
     #[test]
     fn every_line_is_there_in_every_language_and_fits() {
-        rt_notice::tests::fit(&["notice.disk.full", "notice.disk.free_some"]);
+        let disk = ["notice.disk.full", "notice.disk.lacks", "notice.disk.free_some"];
+        rt_notice::tests::fit(&[&disk[..], &["notice.prepare.gave_up", "notice.prepare.try_again"]].concat());
     }
 
     /// The fault of a full disk during the preparation: the translation was made, could not be written, and was an

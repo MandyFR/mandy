@@ -608,9 +608,8 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     tmp.push(format!(".tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let bytes = file_bytes(blob);
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
+    let written = crate::disk::room(dir)
+        .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
         .and_then(|()| std::fs::write(&tmp, &bytes))
         .and_then(|()| place(&tmp, &path, replace, std::thread::sleep));
     STATS.write.add(began.elapsed());

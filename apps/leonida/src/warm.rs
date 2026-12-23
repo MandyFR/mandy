@@ -573,6 +573,7 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    let no_room = AtomicBool::new(false);
     if !suspect.is_empty() {
         say!(
             "{} pipelines in warm-bad.txt ended a process of an earlier precompile once: made again, out for good only if one ends a process again",
@@ -606,6 +607,10 @@ pub fn run(
             for _ in 0..jobs.min(chunks.len()) {
                 s.spawn(|| {
                     'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if no_room.load(Ordering::Relaxed) || leonida_gpu::disk::gone(&dir) {
+                            no_room.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         let stop = drive(
                             chunk,
                             start_retry_on(),
@@ -662,7 +667,7 @@ pub fn run(
             say!("the precompile was interrupted: no other round, what is left is for the next precompile");
             break;
         }
-        if round == rounds {
+        if round == rounds || no_room.load(Ordering::Relaxed) {
             break;
         }
         let before = todo.len();
@@ -718,6 +723,10 @@ pub fn run(
     // (`LEONIDA_PIPELINE_LEARN=0`) its keys still count as known: their lines stay, as nothing here makes them.
     let learned_out = if known::learn_on() { Vec::new() } else { known::learned_keys(&dir) };
     let struck = settle_strikes(&bad_file, bad_fp, &keys, &learned_out, &answered, &struck, &made_now);
+    // What was made is noted: the next precompile goes on from there.
+    if no_room.into_inner() {
+        return Err(crate::room::stopped(&dir, unmade as u64 * crate::room::PIPELINE).into());
+    }
     // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
     if interrupted.into_inner() {
         note_interrupted(true);
@@ -1174,7 +1183,7 @@ fn store_ended(
             );
         }
         None => say!(
-            "the pipeline blobs were not all kept ({why}: not a failure of the store): the next precompile keeps them"
+            "the pipeline blobs were not all kept ({why}, which is no failure of theirs): the next precompile keeps them"
         ),
     }
     false
@@ -1209,8 +1218,8 @@ pub(crate) fn no_blobs_to_keep(dir: &Path, fingerprint: &str) -> bool {
 /// Leonida (this base): [`failed_line`] for a store that ended with `why`; an interrupted one is told to the first
 /// start ([`note_interrupted`]), which then notes neither done nor failed.
 fn after_store(fingerprint: &str, why: &str) -> Option<String> {
-    // A store that did not start is no failure of the store, nor an interrupt.
-    if why.starts_with(NOT_STARTED) {
+    // A store that did not start, or whose disk was full, is no failure of the store, nor an interrupt.
+    if why.starts_with(NOT_STARTED) || why == DISK_FULL {
         return None;
     }
     let line = failed_line(fingerprint, why);

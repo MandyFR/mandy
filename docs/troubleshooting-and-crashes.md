@@ -77,7 +77,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** close other programs, or set the page file as in section C (**System managed size**, or at least 2× your physical RAM). Task Manager → **Performance** → **Memory** → **Committed** shows what is in use and the limit.
 - **Switch:** `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`); `0` turns the warning off.
 
-### G. Sound that crackles only in the game
+### G. On-screen warning: "The shaders could not be prepared" or "Drive ... is full"
+- **What it means:** the shaders the game needs are made before it starts, about 5 GB on the drive of the shader cache. That drive has not the room, so nothing was made, or not all: the game makes what it lacks while you play, and stutters at every start.
+- **Fix:** free the gigabytes the box names on that drive and restart the game: the shaders are then made before it, from where they were left. In the launcher the shader cache can also be put on another drive.
+- **With "after two tries":** the graphics driver could not make them. They are tried again after a driver update, or once the shader cache is cleared in the launcher.
+
+### H. Sound that crackles only in the game
 Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
 of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
 playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start what kind of device Windows gave

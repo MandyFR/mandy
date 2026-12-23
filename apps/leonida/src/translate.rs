@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use leonida_shader::emit::host::{self, Host};
@@ -366,10 +366,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     // On this base: the cache's translations beside the game's pipelines folder, and the replacement
     // shaders opened before the device the first translation makes (`d3d12x::precompile`): the
     // translations' key follows both, as in the game.
-    leonida_hle::modules::d3d12x::use_shader_cache(
-        cfg.cache_subdir("shaders")?,
-        crate::run::pipelines_folder()?,
-    );
+    let kept_in = cfg.cache_subdir("shaders")?;
+    leonida_hle::modules::d3d12x::use_shader_cache(kept_in.clone(), crate::run::pipelines_folder()?);
     shader_replace::open().map_err(anyhow::Error::msg)?;
     let paths = crate::default_paths(paths)?;
     let threads =
@@ -379,6 +377,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     let mut unread = None;
+    let no_room = AtomicBool::new(false);
     // The files first, with their sizes: the launcher's bar (`MANDY_LAUNCHER=1`) fills by the kilobytes of them
     // gone through, the shaders' count being known only once all are read. Each file's share moves with its
     // shaders, so one large archive fills the bar as it goes.
@@ -400,6 +399,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     };
     for (path, file_kb) in &files {
+        if no_room.load(Ordering::Relaxed) {
+            break;
+        }
         let before_kb = gone_kb.load(Ordering::Relaxed);
         {
             let data = match std::fs::read(path) {
@@ -421,6 +423,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     s.spawn(|| {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let k = jobs_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if no_room.load(Ordering::Relaxed) || k % 64 == 0 && leonida_gpu::disk::gone(&kept_in) {
+                                no_room.store(true, Ordering::Relaxed);
+                                break;
+                            }
                             tell(before_kb + file_kb * k / jobs.len());
                             let Some(bytes) = job.bytes() else { continue };
                             let hash = blake3::hash(&bytes);
@@ -462,6 +468,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         } else {
             say!("  {n:>5}  {why}  (e.g. {hash})");
         }
+    }
+    if no_room.into_inner() {
+        let left = crate::room::SHADERS.saturating_sub(done as u64);
+        return Err(crate::room::stopped(&kept_in, left * crate::room::SHADER).into());
     }
     all_kept(done, untranslated, unread, leonida_gpu::disk::refused())
 }
