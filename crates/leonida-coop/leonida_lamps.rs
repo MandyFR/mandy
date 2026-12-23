@@ -55,6 +55,9 @@ fn say_own_looks(base: u64, rvas: &RvaTable, tick: u64, drives: Option<u64>, cho
     });
     let away = if chosen == said || is_bare_hands(base, rvas, chosen) { 0 } else { chosen };
     crate::coop::leonida_say_looks(away, lamps.unwrap_or(0));
+    if drives.is_none() {
+        crate::coop::leonida_say_foot(0);
+    }
 }
 
 /// The lamps told to a copy: whose, which vehicle, and what.

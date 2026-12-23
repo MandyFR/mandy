@@ -32957,6 +32957,7 @@ fn read_local_veh_controls_and_flags(base: u64, rvas: &RvaTable, veh: u64) -> (f
     // Wave 10 (`#1277` §2 / `#1279`): Encode reverse throttle separately from brake via `VEH_FLAG_REVERSE_GEAR`
     // so reversing remote cars NEVER slam `brake = 1.0` against backward velocity!
     let (packed_tb, flags) = crate::coop::pack_veh_throttle_brake(throttle, brake, raw_flags);
+    crate::coop::leonida_say_foot(foot_under_the_brake(throttle, packed_tb, flags)); // Leonida: that has room for one.
     (steer, packed_tb, flags)
 }
 
@@ -33028,7 +33029,7 @@ fn apply_remote_veh_controls_and_flags(
     }
 
     // Leonida: the wheel, the pedals and the handbrake, as their player has them (`leonida_controls.rs`).
-    let said = Controls::said(steer_rad, throttle_brake, veh_flags, veh_settled);
+    let said = Controls::said(steer_rad, throttle_brake, veh_flags, veh_settled).with_foot(crate::coop::leonida_foot_of(peer_id), veh_flags);
     note_revs_at_rest(base, rvas, veh, &said, veh_speed_mps, true, veh_settled);
     work_the_controls(base, rvas, veh, &said);
 

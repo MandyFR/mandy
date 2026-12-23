@@ -290,7 +290,8 @@ up - is found in their game alone and told to the others, whose games show it an
 
 The wheel, the pedals and the handbrake of that vehicle are written at each update as their player has them
 (`crates/leonida-coop/leonida_controls.rs`). They were *added* to what there was: a light foot was full throttle soon after,
-and stayed so once they had let go.
+and stayed so once they had let go. Brake and throttle together, the wheels turning on the spot, are both seen: the state
+packet has room for one of the two, and the throttle goes with the indicators (`crates/leonida-mp/src/looks.rs`).
 
 **A car that slides** - a half turn on the handbrake - asks for more than the rest, for it turns by 200 degrees a second and
 goes another way than its nose does:
