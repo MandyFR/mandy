@@ -8,12 +8,11 @@
 //! pipeline is touched, and nothing of ours enters the pipeline cache.
 //!
 //! With `LEONIDA_RR_HIT_DISTANCE` ([`super::hit`]) a second variant of the same shader is made
-//! ([`variant`]) and used for the frames that have a snapshot of the reflections' hit distance: it
-//! writes a fourth output, `DLSSD.SpecularHitDistance`, in metres (a 3x3 filter over the snapshot
-//! that stops at another depth or another normal; the sky and lost rays are the far distance). The
-//! pass above is the same text and the same objects whether that is on or not.
+//! ([`variant`]) and used for the frames that have a copy of how far the reflections' rays went: it
+//! writes a fourth output, `DLSSD.SpecularHitDistance`, in metres. The pass above is the same text
+//! and the same objects whether that is on or not.
 //!
-//! Adapted from a GPL-3.0 port (see docs/credits.md).
+//! Adapted from GPL-3.0 ports (see docs/credits.md).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,7 +21,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
-use super::{hit, water};
+use super::pool::Slot;
+use super::{hit, motion, water};
 
 /// A side of the square of pixels a thread group decodes.
 pub(super) const GROUP: u32 = 8;
@@ -120,138 +120,74 @@ void decode_guides(uint3 id : SV_DispatchThreadID)
 }
 "#;
 
-/// Root constants of the variant: the pass's, then the flags and the depth's planes.
-const HIT_CONSTANTS: usize = 20;
-/// Views in a heap of the variant: five inputs, then four outputs.
-const HIT_VIEWS: u32 = 9;
-/// Constant flags of the variant: the depth's planes are known (the filter stops at depth edges);
-/// the depth is inverted (1 near).
-const FLAG_PLANES: u32 = 1;
-const FLAG_INVERTED: u32 = 2;
+/// Views in a heap of the variant: four inputs, then four outputs.
+const HIT_VIEWS: u32 = 8;
 
 /// What the variant changes in [`SOURCE`], each once: the text before, and after.
-const VARIANT: [(&str, &str); 6] = [
+const VARIANT: [(&str, &str); 4] = [
     (
-        "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))",
-        "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))",
-    ),
-    ("    uint2 unused;\n", "    uint2 hit_size;    // the active region of the hit distance snapshot\n"),
-    (
-        "    float4 back;       // camera back in the world (it looks down -back)\n};",
-        concat!(
-            "    float4 back;       // camera back in the world (it looks down -back)\n",
-            "    uint flags;        // bit 0: the depth's planes are known, bit 1: the depth is inverted\n",
-            "    float near_plane;\n",
-            "    float far_plane;   // 0: none (infinite)\n",
-            "    uint padding;\n};"
-        ),
+        "DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))",
+        "DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=4))",
     ),
     (
         "RWTexture2D<float4> o_specular : register(u2);\n",
         concat!(
             "RWTexture2D<float4> o_specular : register(u2);\n",
-            "// The reflections' hit distance: the snapshot of its active region (signed metres in red),\n",
-            "// the scene's depth, and the distance for NGX.\n",
-            "Texture2D<float4> g_hit : register(t3);\n",
-            "Texture2D<float4> g_depth : register(t4);\n",
+            "// The copy of the distances of the scene's rays, and the distance for NGX.\n",
+            "Texture2D<float4> g_rays : register(t3);\n",
             "RWTexture2D<float> o_hit : register(u3);\n"
         ),
     ),
     (
         "        o_specular[id.xy] = float4(0.0, 0.0, 0.0, 1.0);\n        return;\n",
-        "        o_specular[id.xy] = float4(0.0, 0.0, 0.0, 1.0);\n        o_hit[id.xy] = max_hit();\n        return;\n",
+        "        o_specular[id.xy] = float4(0.0, 0.0, 0.0, 1.0);\n        o_hit[id.xy] = FAR;\n        return;\n",
     ),
     (
         "    o_specular[id.xy] = float4(saturate(environment_brdf(f0, roughness, n_dot_v)), 1.0);\n}",
-        "    o_specular[id.xy] = float4(saturate(environment_brdf(f0, roughness, n_dot_v)), 1.0);\n    o_hit[id.xy] = hit_distance(id.xy, normal, roughness);\n}",
+        concat!(
+            "    o_specular[id.xy] = float4(saturate(environment_brdf(f0, roughness, n_dot_v)), 1.0);\n",
+            "    // (The title sends no ray for a rough surface: what its texture holds there is another's.)\n",
+            "    float went = 0.0;\n",
+            "    if (roughness < 0.85)\n",
+            "        went = ray_distance(g_rays, id.xy, false);\n",
+            "    o_hit[id.xy] = went;\n}"
+        ),
     ),
 ];
 
-/// Where the filter goes in the variant: in front of the entry point.
+/// Where the function below goes in the variant: in front of the entry point.
 const ENTRY: &str = "[RootSignature(ROOT)]\n";
 
-/// The hit distance's filter, set in front of the entry point of the variant.
-const HIT_HLSL: &str = r#"// Linear depth of a depth value, to tell one surface from another (not exact: only compared).
-float linear_depth(float d)
-{
-    float rz = (flags & 2u) != 0u ? d : 1.0 - d;
-    if (!(rz > 1e-6) || !isfinite(rz))
-        return 0.0;
-    return far_plane > 0.0 ? near_plane * far_plane / (near_plane + rz * (far_plane - near_plane)) : near_plane / rz;
-}
+/// How far the ray of a pixel went, by a copy of the title's distances ([`hit`]): for the variant,
+/// and for the water's overlay ([`water::source`]).
+pub(super) const DISTANCE_HLSL: &str = r#"// What is given for a ray that found nothing (the title has 10000 for it): the largest half.
+static const float FAR = 65504.0;
 
-// What is given for a ray that went nowhere (the title stores 10000 for it) and for the sky.
-float max_hit()
+// How far the ray of pixel `id` went, by the copy `rays`, which covers the picture at a size of its
+// own: the pixel's texel, else the nearest of the eight around it that has a ray. 0: none.
+// Below zero the water's rays found nothing; of the scene's the sign says nothing.
+float ray_distance(Texture2D<float4> rays, uint2 id, bool below_zero_is_far)
 {
-    return far_plane > 1.0 ? min(far_plane, 1000.0) : 1000.0;
-}
-
-// The distance for NGX at `id` of a surface with `normal` and `roughness`: the snapshot's texels
-// around its pixel (3x3, the centre weighted 4, the sides 2, the corners 1), a neighbour left out
-// where its depth is another surface's (over 4% of the centre's, and at least 8 cm), where it
-// holds no surface, or where its normal is over 25 degrees off. A rough surface has none (0).
-// A ray that went nowhere is not averaged in: the centre's makes the far distance, and so do
-// the neighbours' kept where no ray found anything.
-float hit_distance(uint2 id, float3 normal, float roughness)
-{
-    float far_hit = max_hit();
-    if (!(roughness < 0.85))
+    static const int2 NEAREST[9] = {
+        int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+        int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+    };
+    uint2 extent;
+    rays.GetDimensions(extent.x, extent.y);
+    if (any(extent == 0u))
         return 0.0;
-    int2 hit_max = int2(hit_size) - 1;
-    int2 full_max = int2(size) - 1;
-    int2 hc = clamp(int2(floor((float2(id) + 0.5) / float2(size) * float2(hit_size))), int2(0, 0), hit_max);
-    bool with_planes = (flags & 1u) != 0u;
-    float zc = with_planes ? linear_depth(g_depth[id].x) : 0.0;
-    float eps = zc > 0.0 ? max(zc * 0.04, 0.08) : 1e9;
-    float sum = 0.0;
-    float weights = 0.0;
-    bool centre_lost = false;
-    uint lost = 0u;
-    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    int2 at = int2(id * extent / size);
+    [loop] for (int i = 0; i < 9; ++i)
     {
-        [unroll] for (int dx = -1; dx <= 1; ++dx)
-        {
-            int2 q = hc + int2(dx, dy);
-            if (any(q < int2(0, 0)) || any(q > hit_max))
-                continue;
-            float raw = g_hit.Load(int3(q, 0)).x;
-            float d = abs(raw);
-            if (!isfinite(raw) || d <= 0.001)
-                continue;
-            if (dx != 0 || dy != 0)
-            {
-                int2 dq = clamp(int2(((2u * uint2(q) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
-                if (zc > 0.0)
-                {
-                    float zq = linear_depth(g_depth.Load(int3(dq, 0)).x);
-                    if (zq <= 0.0 || abs(zq - zc) > eps)
-                        continue;
-                }
-                float4 aq = g_albedo.Load(int3(dq, 0));
-                float4 nq = g_normal.Load(int3(dq, 0));
-                float4 sq = g_specular.Load(int3(dq, 0));
-                if (!any(aq.rgb) && !any(nq) && !any(sq.rgb))
-                    continue;
-                if (dot(normal, unpack_normal(nq.gba)) < 0.90)
-                    continue;
-            }
-            if (d >= 9999.0)
-            {
-                if (dx == 0 && dy == 0)
-                    centre_lost = true;
-                lost += 1u;
-                continue;
-            }
-            float w = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
-            sum += w * clamp(d, 0.05, far_hit);
-            weights += w;
-        }
+        // (A load outside the copy gives 0.)
+        float d = rays.Load(int3(at + NEAREST[i], 0)).x;
+        if (!isfinite(d) || d == 0.0)
+            continue;
+        if (below_zero_is_far && d < 0.0)
+            return FAR;
+        return abs(d) >= 9999.0 ? FAR : abs(d);
     }
-    if (centre_lost)
-        return far_hit;
-    if (weights > 0.0)
-        return clamp(sum / weights, 0.05, far_hit);
-    return lost > 0u ? far_hit : 0.0;
+    return 0.0;
 }
 
 "#;
@@ -269,27 +205,7 @@ fn variant(source: &str) -> Result<String, &'static str> {
     if text.matches(ENTRY).count() != 1 {
         return Err(ENTRY);
     }
-    Ok(text.replacen(ENTRY, &format!("{HIT_HLSL}{ENTRY}"), 1))
-}
-
-/// The root constants of the variant: the pass's ([`constants`]) with the snapshot's active size
-/// where the pass has two unused words, then the flags and the depth's planes.
-fn hit_constants(
-    size: [u32; 2],
-    camera: &[[[f32; 4]; 4]; 2],
-    active: [u32; 2],
-    planes: Option<[f32; 2]>,
-    inverted: bool,
-) -> [u32; HIT_CONSTANTS] {
-    let base = constants(size, camera);
-    let mut words = [0; HIT_CONSTANTS];
-    words[..CONSTANTS].copy_from_slice(&base);
-    words[2..4].copy_from_slice(&active);
-    words[CONSTANTS] = if planes.is_some() { FLAG_PLANES } else { 0 } | if inverted { FLAG_INVERTED } else { 0 };
-    let [near, far] = planes.unwrap_or([0.0, 0.0]);
-    words[CONSTANTS + 1] = near.to_bits();
-    words[CONSTANTS + 2] = far.to_bits();
-    words
+    Ok(text.replacen(ENTRY, &format!("{DISTANCE_HLSL}{ENTRY}"), 1))
 }
 
 pub(super) struct Pass {
@@ -323,6 +239,9 @@ fn pass() -> Option<&'static Pass> {
                 }
                 if water::switch_on() {
                     water::make();
+                }
+                if motion::switch_on() {
+                    motion::make();
                 }
             })
             .is_err()
@@ -394,24 +313,24 @@ fn make_variant() -> Option<Pass> {
     let source = match variant(SOURCE) {
         Ok(source) => source,
         Err(change) => {
-            tracing::warn!(change, "DLSS Ray Reconstruction: the hit distance filter does not fit the guide decode shader");
+            tracing::warn!(change, "DLSS Ray Reconstruction: the rays' distances do not fit the guide decode shader");
             return None;
         }
     };
     let code = match crate::host::compile(&source, s!("decode_guides"), s!("cs_5_1")) {
         Ok(code) => code,
         Err(e) => {
-            tracing::warn!(error = %e, "DLSS Ray Reconstruction: the hit distance filter did not compile");
+            tracing::warn!(error = %e, "DLSS Ray Reconstruction: the pass for the rays' distances did not compile");
             return None;
         }
     };
     match build(&host.device, &code) {
         Ok(pass) => {
-            tracing::info!("DLSS Ray Reconstruction: the hit distance filter pass is made");
+            tracing::info!("DLSS Ray Reconstruction: the pass for the rays' distances is made");
             Some(pass)
         }
         Err(e) => {
-            tracing::warn!(error = %e, "DLSS Ray Reconstruction: the hit distance filter pass was not made");
+            tracing::warn!(error = %e, "DLSS Ray Reconstruction: the pass for the rays' distances was not made");
             None
         }
     }
@@ -497,11 +416,17 @@ pub(super) fn constants(size: [u32; 2], [to_view, to_clip]: &[[[f32; 4]; 4]; 2])
     words
 }
 
-/// What a decode gives an evaluation: the guides, shared by the frames of one size, and the hit
-/// distance where this frame's has one ([`super::hit`]).
+/// What a decode gives an evaluation: the guides, shared by the frames of one size, and what this
+/// frame has besides.
 pub(crate) struct Decoded {
     outputs: Arc<Outputs>,
-    pub(crate) hit: Option<hit::Used>,
+    /// How far the reflections' rays went, for NGX, by the copies `given` ([`hit`]).
+    pub(crate) hit: Option<Arc<hit::Target>>,
+    pub(crate) given: hit::Given,
+    /// The frame's water, where its overlay wrote it over the guides.
+    pub(super) water: Option<Arc<Slot<water::Kept>>>,
+    /// The motion vectors of what the reflections show, for NGX ([`super::motion`]).
+    pub(crate) motion: Option<Arc<hit::Target>>,
 }
 
 impl Decoded {
@@ -598,27 +523,27 @@ pub(super) fn uav(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// caller restores the title's. The outputs are in [`READ`] and held by
 /// `list`.
 ///
-/// With `hit` (this frame's snapshot of the reflections' hit distance and the depth, which
-/// [`hit::for_dispatch`] gives only with the switch on) the pass is the variant that also writes
-/// the hit distance, if it is made and has a texture; else, with the reason said, the pass
-/// that always was.
+/// With `given` (copies of how far the reflections' rays went, which [`hit::for_upscale`] gives only
+/// with the switch on) the pass is the variant that also writes that distance, if it is made and
+/// has a texture; else, with the reason said, the pass that always was.
 pub(crate) fn record(
     list: &crate::host::HostList,
     inputs: [&ID3D12Resource; 3],
     albedo_srgb: bool,
     size: [u32; 2],
     camera: &[[[f32; 4]; 4]; 2],
-    hit: Option<hit::Given<'_>>,
+    given: hit::Given,
 ) -> Result<Decoded, &'static str> {
     let pass = pass().ok_or("the guide decode pass is not made yet")?;
+    crate::cardzones::own(list, "layer: Ray Reconstruction's guides");
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let outputs = outputs_for(device, size)?;
-    if let Some(given) = hit {
-        match variant_pass().ok_or("the hit distance filter pass is not made").and_then(|variant| {
+    if given.any() {
+        match variant_pass().ok_or("the pass for them is not made").and_then(|variant| {
             record_hit(list, variant, inputs, albedo_srgb, size, camera, &outputs, &given)
         }) {
-            Ok(used) => return Ok(Decoded { outputs, hit: Some(used) }),
+            Ok(distance) => return Ok(Decoded { outputs, hit: Some(distance), given, water: None, motion: None }),
             // Nothing was recorded: the pass as it was, with no distance for NGX.
             Err(why) => hit::lacks(why),
         }
@@ -653,7 +578,7 @@ pub(crate) fn record(
     }
     list.keep(&heap);
     list.hold(Box::new(outputs.clone()));
-    Ok(Decoded { outputs, hit: None })
+    Ok(Decoded { outputs, hit: None, given: hit::Given::default(), water: None, motion: None })
 }
 
 /// [`record`] with the variant that writes the hit distance too. An error comes before anything
@@ -667,19 +592,20 @@ fn record_hit(
     size: [u32; 2],
     camera: &[[[f32; 4]; 4]; 2],
     outputs: &Arc<Outputs>,
-    given: &hit::Given<'_>,
-) -> Result<hit::Used, &'static str> {
+    given: &hit::Given,
+) -> Result<Arc<hit::Target>, &'static str> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let distance = hit::output(device, size)?;
     let heap = take_heap(device, &HIT_HEAPS, &HIT_NEXT_HEAP, HIT_VIEWS)?;
-    let words = hit_constants(size, camera, given.active, given.planes, given.inverted);
+    let words = constants(size, camera);
     let outs = [&outputs.albedo, &outputs.normal_roughness, &outputs.specular, &distance.texture];
     let l = &list.list;
-    // SAFETY: an open list; views of live textures (the snapshot and the distance are held by the
+    let rays = given.scene().map(|copied| (&copied.of, copied.kind.format));
+    // SAFETY: an open list; views of live textures (the copy and the distance are held by the
     // list below) in a heap no frame in flight reads (taken in turn); the outputs go from READ to
-    // unordered access and back around the dispatch; the snapshot rests in a state a compute
-    // shader reads.
+    // unordered access and back around the dispatch; the copy rests in a state a compute shader
+    // reads.
     unsafe {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let cpu = heap.GetCPUDescriptorHandleForHeapStart();
@@ -688,18 +614,19 @@ fn record_hit(
             let desc = srv(view_format(input.GetDesc().Format, i == 0 && albedo_srgb));
             device.CreateShaderResourceView(Some(*input), Some(&desc), at(i));
         }
-        device.CreateShaderResourceView(Some(&given.snapshot.texture), Some(&srv(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(3));
-        device.CreateShaderResourceView(Some(given.depth), Some(&srv(given.depth_format)), at(4));
+        // (No copy: a null view, of no size.)
+        let format = rays.map_or(DXGI_FORMAT_R16G16B16A16_FLOAT, |r| r.1);
+        device.CreateShaderResourceView(rays.map(|r| r.0), Some(&srv(format)), at(3));
         for (i, out) in outs.iter().enumerate() {
             let format = if i == 3 { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
-            device.CreateUnorderedAccessView(Some(*out), None::<&ID3D12Resource>, Some(&uav(format)), at(5 + i));
+            device.CreateUnorderedAccessView(Some(*out), None::<&ID3D12Resource>, Some(&uav(format)), at(4 + i));
         }
         let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, READ, unordered)));
         l.SetDescriptorHeaps(&[Some(heap.clone())]);
         l.SetComputeRootSignature(&variant.root);
         l.SetPipelineState(&variant.pso);
-        l.SetComputeRoot32BitConstants(0, HIT_CONSTANTS as u32, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, unordered, READ)));
@@ -707,8 +634,8 @@ fn record_hit(
     list.keep(&heap);
     list.hold(Box::new(outputs.clone()));
     list.hold(Box::new(distance.clone()));
-    list.hold(Box::new(given.snapshot.clone()));
-    Ok(hit::Used::of(distance, given))
+    list.hold(Box::new(given.clone()));
+    Ok(distance)
 }
 
 #[cfg(test)]
@@ -762,11 +689,9 @@ mod tests {
         assert_eq!(view_format(DXGI_FORMAT_R8G8B8A8_UNORM, false), DXGI_FORMAT_R8G8B8A8_UNORM);
     }
 
-    use windows::core::Interface;
-
     #[test]
     fn the_pass_that_always_was_has_nothing_of_the_hit_distance() {
-        for word in ["hit", "o_hit", "g_depth", "near_plane", "num32BitConstants=20"] {
+        for word in ["hit", "g_rays", "ray_distance", "FAR"] {
             assert!(!SOURCE.contains(word), "{word}");
         }
         assert!(SOURCE.contains("num32BitConstants=16"));
@@ -779,7 +704,8 @@ mod tests {
         for (before, _) in VARIANT {
             assert_eq!(SOURCE.matches(before).count(), 1, "{before}");
         }
-        assert!(text.contains("o_hit[id.xy] = hit_distance("));
+        assert!(text.contains("went = ray_distance(g_rays, id.xy, false);"));
+        assert_eq!(text.matches("o_hit[id.xy] = ").count(), 2, "the sky's, and a surface's");
         if let Err(e) = crate::host::compile(&text, s!("decode_guides"), s!("cs_5_1")) {
             panic!("{e}");
         }
@@ -789,586 +715,123 @@ mod tests {
         assert!(variant(&format!("{SOURCE}{SOURCE}")).is_err());
     }
 
-    /// The members of the constant buffer of `text`, as `(name, first word)` by HLSL's packing (a member
-    /// does not straddle a four-word row).
-    fn cbuffer_words(text: &str) -> Vec<(String, usize)> {
-        let body = text.split("cbuffer Frame").nth(1).unwrap().split("};").next().unwrap();
-        let mut at = 0usize;
-        let mut out = Vec::new();
-        for line in body.lines().map(str::trim).filter(|l| l.contains(';')) {
-            let mut parts = line.split(';').next().unwrap().split_whitespace();
-            let (Some(kind), Some(name)) = (parts.next(), parts.next()) else { continue };
-            let words = match kind {
-                "uint2" | "float2" => 2,
-                "uint" | "float" => 1,
-                "float4" | "uint4" => 4,
-                other => panic!("{other}"),
-            };
-            if at % 4 + words > 4 {
-                at = at.next_multiple_of(4);
-            }
-            out.push((name.to_owned(), at));
-            at += words;
-        }
-        out
+    use super::super::software::{Gpu, pack_normal, to_half, warp};
+
+    const RGBA8: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const RGBA16F: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const LOST: f32 = 65504.0;
+
+    /// The pass compiled of `text`, whose entry point is `entry`.
+    fn pass_of(gpu: &Gpu, text: &str, entry: windows::core::PCSTR) -> Pass {
+        let code = crate::host::compile(text, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
+        build(&gpu.device, &code).unwrap()
     }
 
-    #[test]
-    fn the_variants_constants_are_in_the_order_of_its_constant_buffer() {
-        let text = variant(SOURCE).unwrap();
-        let members = cbuffer_words(&text);
-        let at = |name: &str| members.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name}")).1;
-        assert_eq!(
-            members.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-            ["size", "hit_size", "right_sx", "up_sy", "back", "flags", "near_plane", "far_plane", "padding"]
-        );
-        assert_eq!([at("size"), at("hit_size"), at("right_sx"), at("up_sy"), at("back")], [0, 2, 4, 8, 12]);
-        assert_eq!([at("flags"), at("near_plane"), at("far_plane"), at("padding")], [16, 17, 18, 19]);
-        // The pass's own buffer is the same up to what the variant adds (`unused` is `hit_size`).
-        let own = cbuffer_words(SOURCE);
-        assert_eq!(own.iter().map(|(_, w)| *w).collect::<Vec<_>>(), [0, 2, 4, 8, 12]);
-        assert_eq!(HIT_CONSTANTS, at("padding") + 1);
-
-        let to_view = [[0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [12.0, 34.0, 56.0, 1.0]];
-        let mut to_clip = [[0.0; 4]; 4];
-        to_clip[0][0] = 1.25;
-        to_clip[1][1] = 2.5;
-        let w = hit_constants([1920, 1080], &[to_view, to_clip], [960, 540], Some([0.1, 1000.0]), true);
-        assert_eq!(w[at("size")..][..2], [1920, 1080]);
-        assert_eq!(w[at("hit_size")..][..2], [960, 540]);
-        assert_eq!(w[at("right_sx") + 3], 1.25f32.to_bits());
-        assert_eq!(w[at("up_sy") + 3], 2.5f32.to_bits());
-        assert_eq!(w[at("flags")], FLAG_PLANES | FLAG_INVERTED);
-        assert_eq!((f32::from_bits(w[at("near_plane")]), f32::from_bits(w[at("far_plane")])), (0.1, 1000.0));
-        // The pass's words are the same where the variant keeps them.
-        let base = constants([1920, 1080], &[to_view, to_clip]);
-        assert_eq!(w[4..CONSTANTS], base[4..]);
-        // No planes: no flag; an infinite far plane is 0.
-        let w = hit_constants([8, 8], &[to_view, to_clip], [4, 4], None, false);
-        assert_eq!((w[at("flags")], w[at("near_plane")], w[at("far_plane")]), (0, 0, 0));
-        let w = hit_constants([8, 8], &[to_view, to_clip], [4, 4], hit::planes([0.1, f32::INFINITY]), false);
-        assert_eq!((w[at("flags")], f32::from_bits(w[at("far_plane")])), (FLAG_PLANES, 0.0));
+    /// A camera at the origin that looks down the world's -z.
+    fn camera() -> [[[f32; 4]; 4]; 2] {
+        let mut to_view = [[0.0f32; 4]; 4];
+        (0..3).for_each(|i| to_view[i][i] = 1.0);
+        let mut to_clip = [[0.0f32; 4]; 4];
+        (to_clip[0][0], to_clip[1][1]) = (1.0, 1.0);
+        [to_view, to_clip]
     }
 
-    /// The filter's math in Rust, as the shader's (`HIT_HLSL`). Keep the two alike.
-    mod model {
-        pub(super) struct Scene {
-            pub(super) size: [u32; 2],
-            pub(super) hit_size: [u32; 2],
-            /// Per pixel, as the targets hold them: albedo, normals with smoothness, specular (RGBA8).
-            pub(super) albedo: Vec<[u8; 4]>,
-            pub(super) normals: Vec<[u8; 4]>,
-            pub(super) specular: Vec<[u8; 4]>,
-            pub(super) hit: Vec<f32>,
-            pub(super) depth: Vec<f32>,
-            pub(super) planes: Option<[f32; 2]>,
-            pub(super) inverted: bool,
-        }
-
-        pub(super) fn unpack_normal(gba: [u8; 3]) -> [f32; 3] {
-            let b = gba.map(u32::from);
-            let e = [(b[0] | ((b[1] & 0xF) << 8)) as f32, ((b[1] >> 4) | (b[2] << 4)) as f32].map(|v| v / 4095.0 * 2.0 - 1.0);
-            let mut n = [e[0], e[1], 1.0 - e[0].abs() - e[1].abs()];
-            let t = (-n[2]).clamp(0.0, 1.0);
-            n[0] += if n[0] >= 0.0 { -t } else { t };
-            n[1] += if n[1] >= 0.0 { -t } else { t };
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            n.map(|v| v / len)
-        }
-
-        /// The green, blue and alpha bytes of an octahedral normal, 12 bits a side.
-        pub(super) fn pack_normal(n: [f32; 3]) -> [u8; 3] {
-            let l1 = n[0].abs() + n[1].abs() + n[2].abs();
-            let mut e = [n[0] / l1, n[1] / l1];
-            if n[2] < 0.0 {
-                let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
-                e = [(1.0 - e[1].abs()) * sign(e[0]), (1.0 - e[0].abs()) * sign(e[1])];
-            }
-            let q = e.map(|v| (((v * 0.5 + 0.5) * 4095.0).round() as u32).min(4095));
-            [(q[0] & 0xFF) as u8, (((q[0] >> 8) & 0xF) | ((q[1] & 0xF) << 4)) as u8, (q[1] >> 4) as u8]
-        }
-
-        fn linear_depth(s: &Scene, d: f32) -> f32 {
-            let Some([near, far]) = s.planes else { return 0.0 };
-            let rz = if s.inverted { d } else { 1.0 - d };
-            if rz.is_nan() || rz <= 1e-6 || !rz.is_finite() {
-                return 0.0;
-            }
-            if far > 0.0 { near * far / (near + rz * (far - near)) } else { near / rz }
-        }
-
-        fn max_hit(s: &Scene) -> f32 {
-            match s.planes {
-                Some([_, far]) if far > 1.0 => far.min(1000.0),
-                _ => 1000.0,
-            }
-        }
-
-        fn at(s: &Scene, x: u32, y: u32) -> usize {
-            (y * s.size[0] + x) as usize
-        }
-
-        fn has_surface(s: &Scene, i: usize) -> bool {
-            s.albedo[i][..3] != [0; 3] || s.normals[i] != [0; 4] || s.specular[i][..3] != [0; 3]
-        }
-
-        /// The hit distance at pixel (x, y), as the shader writes it with the guides: the sky is the
-        /// far distance.
-        pub(super) fn hit_distance(s: &Scene, x: u32, y: u32) -> f32 {
-            let i = at(s, x, y);
-            if !has_surface(s, i) {
-                return max_hit(s);
-            }
-            let n = s.normals[i];
-            let normal = unpack_normal([n[1], n[2], n[3]]);
-            let roughness = 1.0 - f32::from(n[0]) / 255.0;
-            let far_hit = max_hit(s);
-            if roughness.is_nan() || roughness >= 0.85 {
-                return 0.0;
-            }
-            let hs = s.hit_size.map(|v| v as i32);
-            let hc = [
-                ((((x as f32 + 0.5) / s.size[0] as f32) * s.hit_size[0] as f32).floor() as i32).clamp(0, hs[0] - 1),
-                ((((y as f32 + 0.5) / s.size[1] as f32) * s.hit_size[1] as f32).floor() as i32).clamp(0, hs[1] - 1),
-            ];
-            let zc = if s.planes.is_some() { linear_depth(s, s.depth[i]) } else { 0.0 };
-            let eps = if zc > 0.0 { (zc * 0.04).max(0.08) } else { 1e9 };
-            let (mut sum, mut weights, mut centre_lost, mut lost) = (0.0f32, 0.0f32, false, 0u32);
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let q = [hc[0] + dx, hc[1] + dy];
-                    if q[0] < 0 || q[1] < 0 || q[0] >= hs[0] || q[1] >= hs[1] {
-                        continue;
-                    }
-                    let raw = s.hit[(q[1] * hs[0] + q[0]) as usize];
-                    let d = raw.abs();
-                    if !raw.is_finite() || d <= 0.001 {
-                        continue;
-                    }
-                    if dx != 0 || dy != 0 {
-                        let dq = [0, 1].map(|a| {
-                            let (full, half) = (u64::from(s.size[a]), u64::from(s.hit_size[a]));
-                            (((2 * q[a] as u64 + 1) * full - 1) / (2 * half)).min(full - 1) as u32
-                        });
-                        let j = at(s, dq[0], dq[1]);
-                        if zc > 0.0 {
-                            let zq = linear_depth(s, s.depth[j]);
-                            if zq <= 0.0 || (zq - zc).abs() > eps {
-                                continue;
-                            }
-                        }
-                        if !has_surface(s, j) {
-                            continue;
-                        }
-                        let nq = s.normals[j];
-                        let m = unpack_normal([nq[1], nq[2], nq[3]]);
-                        if normal[0] * m[0] + normal[1] * m[1] + normal[2] * m[2] < 0.90 {
-                            continue;
-                        }
-                    }
-                    if d >= 9999.0 {
-                        if dx == 0 && dy == 0 {
-                            centre_lost = true;
-                        }
-                        lost += 1;
-                        continue;
-                    }
-                    let w = if dx == 0 && dy == 0 { 4.0 } else if dx == 0 || dy == 0 { 2.0 } else { 1.0 };
-                    sum += w * d.clamp(0.05, far_hit);
-                    weights += w;
-                }
-            }
-            if centre_lost {
-                far_hit
-            } else if weights > 0.0 {
-                (sum / weights).clamp(0.05, far_hit)
-            } else if lost > 0 {
-                far_hit
-            } else {
-                0.0
-            }
-        }
+    /// A copy of the rays' distances of `size` in red, in the title's format.
+    fn rays(gpu: &mut Gpu, size: [u32; 2], went: impl Fn(u32, u32) -> f32) -> ID3D12Resource {
+        let texels = (0..size[0] * size[1]).flat_map(|i| {
+            let bits = to_half(went(i % size[0], i / size[0]));
+            [bits as u8, (bits >> 8) as u8, 0, 0, 0, 0, 0, 0]
+        });
+        gpu.input(size, RGBA16F, 8, &texels.collect::<Vec<u8>>())
     }
 
-    use model::Scene;
+    const N: u32 = 16;
 
-    /// A 16x16 scene with an 8x8 snapshot: a surface on the left, a tilted one on the right (another
-    /// normal), a surface of the left's normal at another depth (right, lower), a rough band, and the sky.
-    fn scene(planes: Option<[f32; 2]>, inverted: bool) -> Scene {
-        let (w, h) = (16usize, 16usize);
-        let mut s = Scene {
-            size: [16, 16],
-            hit_size: [8, 8],
-            albedo: vec![[0; 4]; w * h],
-            normals: vec![[0; 4]; w * h],
-            specular: vec![[0; 4]; w * h],
-            hit: vec![0.0; 64],
-            depth: vec![0.0; w * h],
-            planes,
-            inverted,
-        };
-        let up = model::pack_normal([0.0, 0.0, 1.0]);
-        let tilted = model::pack_normal([0.6, 0.0, 0.8]);
-        // Near is 0.5 either way; far is 0.05 reciprocal-wise (as 0.95 not inverted).
-        let (near, far) = (0.5, if inverted { 0.05 } else { 0.95 });
-        for y in 0..12 {
-            for x in 0..w {
-                let (normal, depth) = match (x < 8, y < 6) {
-                    (true, _) => (up, near),
-                    (false, true) => (tilted, near),
-                    (false, false) => (up, far),
-                };
-                let i = y * w + x;
-                s.albedo[i] = [128, 128, 128, 255];
-                s.normals[i] = [230, normal[0], normal[1], normal[2]];
-                s.specular[i] = [100, 100, 100, 255];
-                s.depth[i] = depth;
-            }
-        }
-        // A rough band (smoothness 0.1); the rest is the sky (nothing drawn).
-        for y in 12..14 {
-            for x in 0..w {
-                let i = y * w + x;
-                s.albedo[i] = [128, 128, 128, 255];
-                s.normals[i] = [26, up[0], up[1], up[2]];
-                s.specular[i] = [100, 100, 100, 255];
-                s.depth[i] = near;
-            }
-        }
-        // Distances exact in half precision: a ramp, a signed one, rays lost, a zero and a NaN.
-        for y in 0..8 {
-            for x in 0..8 {
-                s.hit[y * 8 + x] = 4.0 + x as f32 * 0.25 + y as f32 * 0.5;
-            }
-        }
-        s.hit[8 + 1] = -6.0;
-        s.hit[2 * 8 + 2] = 10000.0;
-        s.hit[5] = 0.0;
-        s.hit[2 * 8 + 6] = f32::NAN;
-        s.hit[3 * 8 + 5] = 10000.0;
-        for (x, y) in [(0, 4), (1, 4), (0, 5), (1, 5)] {
-            s.hit[y * 8 + x] = 10000.0;
-        }
-        s
-    }
-
-    #[test]
-    fn the_models_normals_round_trip_and_its_scene_has_the_cases_in_it() {
-        for n in [[0.0f32, 0.0, 1.0], [0.6, 0.0, 0.8], [-0.3, 0.5, -0.8124], [1.0, 0.0, 0.0]] {
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            let n = n.map(|v: f32| v / len);
-            let back = model::unpack_normal(model::pack_normal(n));
-            let dot: f32 = (0..3).map(|i| n[i] * back[i]).sum();
-            assert!(dot > 0.9999, "{n:?} {back:?}");
-        }
-        let s = scene(Some([0.1, 1000.0]), false);
-        let at = |x: u32, y: u32| model::hit_distance(&s, x, y);
-        assert_eq!(at(3, 15), 1000.0, "the sky is the far distance");
-        assert_eq!(at(3, 12), 0.0, "a rough surface has none");
-        assert_eq!(at(4, 4), 1000.0, "the centre texel (2, 2) is lost");
-        // Pixel (8, 2) is on the tilted surface, over texel (4, 1): the texels beside it on the other
-        // surface (3, y) are left out by their normal, the zero (5, 0) by its value; the others
-        // count, the centre 4, the sides 2, the corners 1.
-        let want = (4.0 * 5.5 + 2.0 * 5.0 + 2.0 * 6.0 + 2.0 * 5.75 + 6.25) / 11.0;
-        assert!((at(8, 2) - want).abs() < 1e-3, "{} {want}", at(8, 2));
-        // The corner of texels that were lost: nothing found, the far distance.
-        assert_eq!(at(0, 11), 1000.0);
-        // Another depth with the same normal is left out only with the planes that tell it.
-        let without = scene(None, false);
-        assert_ne!(model::hit_distance(&s, 9, 6), model::hit_distance(&without, 9, 6));
-    }
-
-    fn half(bits: u16) -> f32 {
-        let (sign, exp, frac) = (f32::from(bits >> 15) * -2.0 + 1.0, i32::from((bits >> 10) & 0x1F), f32::from(bits & 0x3FF));
-        match exp {
-            0 => sign * frac * 2f32.powi(-24),
-            31 if frac == 0.0 => sign * f32::INFINITY,
-            31 => f32::NAN,
-            _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
-        }
-    }
-
-    /// `v` as half precision bits, for the values that are exact there.
-    fn to_half(v: f32) -> u16 {
-        if v.is_nan() {
-            return 0x7E00;
-        }
-        if v == 0.0 {
-            return 0;
-        }
-        let sign: u16 = if v < 0.0 { 0x8000 } else { 0 };
-        let m = v.abs();
-        let exp = m.log2().floor() as i32;
-        assert!((-14..=15).contains(&exp), "{v}");
-        let bits = sign | (((exp + 15) as u16) << 10) | (((m / 2f32.powi(exp) - 1.0) * 1024.0).round() as u16);
-        assert_eq!(half(bits), v, "{v} is not exact in half precision");
-        bits
-    }
-
-    /// The software adapter, with a list of ours to record into.
-    struct Gpu {
-        device: ID3D12Device,
-        queue: ID3D12CommandQueue,
-        list: ID3D12GraphicsCommandList,
-        /// Kept alive with the list that records into it, and the upload buffers until the run.
-        _allocator: ID3D12CommandAllocator,
-        keep: Vec<ID3D12Resource>,
-    }
-
-    fn warp() -> Option<Gpu> {
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4};
-        // SAFETY: plain creation calls on the software adapter, where there is one.
-        unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).ok()?;
-            let adapter = factory.EnumWarpAdapter::<IDXGIAdapter>().ok()?;
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
-            let device = device?;
-            let queue = device
-                .CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                .ok()?;
-            let allocator = device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-            let list = device
-                .CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None::<&ID3D12PipelineState>)
-                .ok()?;
-            Some(Gpu { device, queue, list, _allocator: allocator, keep: Vec::new() })
-        }
-    }
-
-    impl Gpu {
-        fn buffer(&mut self, bytes: u64, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                ..Default::default()
-            };
-            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: a plain creation into our own out value.
-            unsafe { self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
-            made.unwrap()
-        }
-
-        fn texture(&mut self, size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: u64::from(size[0]),
-                Height: size[1],
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Flags: flags,
-                ..Default::default()
-            };
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: a plain creation into our own out value.
-            unsafe { self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
-            made.unwrap()
-        }
-
-        /// A texture of `format` holding `bytes` (`bpp` a pixel), readable by a compute shader.
-        fn input(&mut self, size: [u32; 2], format: DXGI_FORMAT, bpp: usize, bytes: &[u8]) -> ID3D12Resource {
-            assert_eq!(bytes.len(), size[0] as usize * size[1] as usize * bpp);
-            let texture = self.texture(size, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-            let pitch = (size[0] as usize * bpp).next_multiple_of(256);
-            let upload = self.buffer((pitch * size[1] as usize) as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            // SAFETY: the buffer is mapped for its own length, written inside it, unmapped; the
-            // copy is of resources of ours that live through the run.
-            unsafe {
-                let mut at = std::ptr::null_mut();
-                upload.Map(0, None, Some(&mut at)).unwrap();
-                for (y, row) in bytes.chunks(size[0] as usize * bpp).enumerate() {
-                    std::ptr::copy_nonoverlapping(row.as_ptr(), at.cast::<u8>().add(y * pitch), row.len());
-                }
-                upload.Unmap(0, None);
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&upload),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: format,
-                                Width: size[0],
-                                Height: size[1],
-                                Depth: 1,
-                                RowPitch: pitch as u32,
-                            },
-                        },
-                    },
-                };
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                self.list.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, READ)]);
-            }
-            self.keep.push(upload);
-            texture
-        }
-
-        /// Closes the list, runs it and waits for it.
-        fn run(&mut self) {
-            // SAFETY: the list is closed, run and waited for on a fence and an event of ours.
-            unsafe {
-                self.list.Close().unwrap();
-                let fence = self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap();
-                let lists = [Some(self.list.cast::<ID3D12CommandList>().unwrap())];
-                self.queue.ExecuteCommandLists(&lists);
-                self.queue.Signal(&fence, 1).unwrap();
-                let event = windows::Win32::System::Threading::CreateEventW(None, false, false, windows::core::PCWSTR::null()).unwrap();
-                fence.SetEventOnCompletion(1, event).unwrap();
-                windows::Win32::System::Threading::WaitForSingleObject(event, 60_000);
-                let _ = windows::Win32::Foundation::CloseHandle(event);
-                assert_eq!(fence.GetCompletedValue(), 1, "the work did not finish");
-            }
-        }
-    }
-
-    /// Runs the variant on the software adapter over `scene`: the hit distance it writes per pixel,
-    /// and the albedo guide's red (the guides are still written). `None` without the adapter.
-    fn run_variant(scene: &Scene) -> Option<(Vec<f32>, Vec<f32>)> {
+    /// Runs the variant on the software adapter over a scene of 16 by 16: smooth surfaces, a rough
+    /// row (12) and the sky below it. By pixel, the albedo's red and the distance given. `None`
+    /// without the adapter; `copied`: the size of the copy of the rays, and what it holds.
+    fn run_variant(copied: Option<([u32; 2], &dyn Fn(u32, u32) -> f32)>) -> Option<Vec<[f32; 2]>> {
+        let size = [N, N];
         let mut gpu = warp()?;
-        let text = variant(SOURCE).unwrap();
-        let code = crate::host::compile(&text, s!("decode_guides"), s!("cs_5_1")).unwrap();
-        let pass = build(&gpu.device, &code).unwrap();
-        let [w, h] = scene.size;
-        let bytes = |v: &[[u8; 4]]| v.iter().flatten().copied().collect::<Vec<u8>>();
-        let albedo = gpu.input(scene.size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &bytes(&scene.albedo));
-        let normals = gpu.input(scene.size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &bytes(&scene.normals));
-        let specular = gpu.input(scene.size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &bytes(&scene.specular));
-        let hit_bytes: Vec<u8> = scene
-            .hit
-            .iter()
-            .flat_map(|&v| {
-                let bits = to_half(v);
-                [bits as u8, (bits >> 8) as u8, 0, 0, 0, 0, 0, 0]
-            })
-            .collect();
-        let hit = gpu.input(scene.hit_size, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &hit_bytes);
-        let depth_bytes: Vec<u8> = scene.depth.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let depth = gpu.input(scene.size, DXGI_FORMAT_R32_FLOAT, 4, &depth_bytes);
-        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let mut outs: Vec<ID3D12Resource> =
-            (0..3).map(|_| gpu.texture(scene.size, DXGI_FORMAT_R16G16B16A16_FLOAT, flags, unordered)).collect();
-        outs.push(gpu.texture(scene.size, DXGI_FORMAT_R16_FLOAT, flags, unordered));
-        let camera = {
-            let mut to_view = [[0.0f32; 4]; 4];
-            let mut to_clip = [[0.0f32; 4]; 4];
-            for i in 0..3 {
-                to_view[i][i] = 1.0;
-            }
-            to_clip[0][0] = 1.0;
-            to_clip[1][1] = 1.0;
-            [to_view, to_clip]
+        let pass = pass_of(&gpu, &variant(SOURCE).unwrap(), s!("decode_guides"));
+        let [x, y, z] = pack_normal([0.0, 0.0, 1.0]);
+        let mut target = |drawn: [u8; 4], rough: [u8; 4]| {
+            let texels = (0..N * N).flat_map(|i| match i / N {
+                0..12 => drawn,
+                12 => rough,
+                _ => [0; 4],
+            });
+            gpu.input(size, RGBA8, 4, &texels.collect::<Vec<u8>>())
         };
-        let words = hit_constants(scene.size, &camera, scene.hit_size, scene.planes, scene.inverted);
-        // SAFETY: an open list of ours; views of our live textures in a heap of ours; buffers that
-        // live through the run.
-        unsafe {
-            let heap = gpu
-                .device
-                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: HIT_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .unwrap();
-            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
-            let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
-            let formats = [
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                DXGI_FORMAT_R32_FLOAT,
-            ];
-            for (i, texture) in [&albedo, &normals, &specular, &hit, &depth].into_iter().enumerate() {
-                gpu.device.CreateShaderResourceView(texture, Some(&srv(formats[i])), at(i));
-            }
-            for (i, out) in outs.iter().enumerate() {
-                let format = if i == 3 { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
-                gpu.device.CreateUnorderedAccessView(out, None::<&ID3D12Resource>, Some(&uav(format)), at(5 + i));
-            }
-            let l = gpu.list.clone();
-            l.SetDescriptorHeaps(&[Some(heap.clone())]);
-            l.SetComputeRootSignature(&pass.root);
-            l.SetPipelineState(&pass.pso);
-            l.SetComputeRoot32BitConstants(0, HIT_CONSTANTS as u32, words.as_ptr().cast(), 0);
-            l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
-            l.Dispatch(w.div_ceil(GROUP), h.div_ceil(GROUP), 1);
-            // The outputs into buffers, rows of 256 bytes at least.
-            let mut readbacks = Vec::new();
-            for (i, out) in outs.iter().enumerate() {
-                let (bpp, format) = if i == 3 { (2, DXGI_FORMAT_R16_FLOAT) } else { (8, DXGI_FORMAT_R16G16B16A16_FLOAT) };
-                let pitch = (w as usize * bpp).next_multiple_of(256);
-                let readback = gpu.buffer((pitch * h as usize) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-                l.ResourceBarrier(&[crate::host::transition(out, unordered, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&readback),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w, Height: h, Depth: 1, RowPitch: pitch as u32 },
-                        },
-                    },
-                };
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(out),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                readbacks.push((readback, pitch, bpp));
-            }
-            gpu.run();
-            let read = |(buffer, pitch, bpp): &(ID3D12Resource, usize, usize)| -> Vec<f32> {
-                let mut at = std::ptr::null_mut();
-                buffer.Map(0, None, Some(&mut at)).unwrap();
-                let mut out = Vec::new();
-                for y in 0..h as usize {
-                    for x in 0..w as usize {
-                        let p = at.cast::<u8>().add(y * pitch + x * bpp);
-                        out.push(half(u16::from(*p) | (u16::from(*p.add(1)) << 8)));
-                    }
-                }
-                buffer.Unmap(0, None);
-                out
-            };
-            Some((read(&readbacks[3]), read(&readbacks[0])))
+        let albedo = target([128, 128, 128, 255], [128, 128, 128, 255]);
+        let normals = target([230, x, y, z], [26, x, y, z]);
+        let specular = target([100, 100, 100, 255], [100, 100, 100, 255]);
+        let rays = copied.map(|(size, went)| rays(&mut gpu, size, went));
+        let inputs = [(Some(&albedo), RGBA8), (Some(&normals), RGBA8), (Some(&specular), RGBA8), (rays.as_ref(), RGBA16F)];
+        let words = constants(size, &camera());
+        let outputs = [RGBA16F, RGBA16F, RGBA16F, DXGI_FORMAT_R16_FLOAT];
+        let written = gpu.dispatch(&pass, &words, size, &inputs, &outputs);
+        Some(written[0].iter().zip(&written[3]).map(|(a, d)| [a[0], d[0]]).collect())
+    }
+
+    #[test]
+    fn on_the_software_adapter_each_pixel_has_its_own_ray_s_distance_or_the_nearest_one_s() {
+        let half = |x: u32, y: u32| match (x, y) {
+            // The filter's sign says nothing, a lost ray has 10000, of either sign.
+            (0, _) => -(2.0 + y as f32),
+            (1, 0) => 10000.0,
+            (1, 1) => -10000.0,
+            // No ray here: the one to the left counts first, then the right, above, below.
+            (3, 3) => 0.0,
+            (5, 2) => f32::NAN,
+            (2..=4, 3) | (3, 2 | 4) => (x * 10 + y) as f32,
+            _ => 5.0,
+        };
+        let Some(got) = run_variant(Some(([8, 8], &half))) else {
+            eprintln!("no WARP adapter: not tested");
+            return;
+        };
+        let at = |x: u32, y: u32| got[(y * N + x) as usize][1];
+        for y in 0..12 {
+            assert_eq!(at(0, y), 2.0 + (y / 2) as f32, "row {y}: the distance, not its sign");
+            assert_eq!(at(1, y), at(0, y), "a texel of the copy is 2 x 2 pixels");
         }
+        assert_eq!((at(2, 0), at(2, 2)), (LOST, LOST), "found nothing");
+        assert_eq!(at(6, 6), 23.0, "the nearest one that has a ray: to the left");
+        assert_eq!(at(11, 5), 5.0, "a value that is none counts as no ray");
+        for x in 0..N {
+            assert_eq!(at(x, 12), 0.0, "the title sends no ray for a rough surface");
+            assert_eq!(at(x, 15), LOST, "the sky");
+        }
+        // The guides are still written: a drawn pixel's albedo as it was, the sky's neutral.
+        assert!((got[0][0] - 128.0 / 255.0).abs() < 2e-3, "{}", got[0][0]);
+        assert_eq!(got[(15 * N) as usize][0], 0.5);
+        // A copy of the screen's own size: a texel a pixel. None: no distance.
+        let got = run_variant(Some(([N, N], &|x, y| (1 + x + y) as f32))).unwrap();
+        assert!((0..N * 12).all(|i| got[i as usize][1] == (1 + i % N + i / N) as f32));
+        let got = run_variant(None).unwrap();
+        assert!((0..N * 12).all(|i| got[i as usize][1] == 0.0));
+        // Nor where no ray was sent for anything near.
+        let got = run_variant(Some(([8, 8], &|_, _| 0.0))).unwrap();
+        assert!((0..N * 12).all(|i| got[i as usize][1] == 0.0));
     }
 
     /// The overlay over a scene of 16 by 16 on the software adapter: the water's depth copied from
     /// the first plane of a depth texture with stencil, as the title's is, and the guides read
-    /// back (the albedo's red, the normal's z and roughness, the specular's red). `None` without
-    /// the adapter.
-    fn run_water(near: impl Fn(u32, u32) -> (u8, f32, f32)) -> Option<Vec<[f32; 4]>> {
-        const N: u32 = 16;
+    /// back (the albedo's red, the normal's z and roughness, the specular's red, the distance), all
+    /// 0.25 before it. `None` without the adapter.
+    fn run_water(near: impl Fn(u32, u32) -> (u8, f32, f32), went: Option<&dyn Fn(u32, u32) -> f32>) -> Option<Vec<[f32; 5]>> {
         let size = [N, N];
         let mut gpu = warp()?;
-        let code = crate::host::compile(&water::source().unwrap(), s!("water_guides"), s!("cs_5_1")).unwrap();
-        let pass = build(&gpu.device, &code).unwrap();
+        let pass = pass_of(&gpu, &water::source().unwrap(), s!("water_guides"));
         let cells: Vec<(u8, f32, f32)> = (0..N * N).map(|i| near(i % N, i / N)).collect();
         // The normal along z in 12 and 12 bits (0x800 twice), then six bits of roughness.
         let surface: Vec<u8> = cells.iter().flat_map(|c| [0x00, 0x08, 0x80, c.0]).collect();
         let floats = |pick: fn(&(u8, f32, f32)) -> f32| cells.iter().flat_map(|c| pick(c).to_le_bytes()).collect::<Vec<u8>>();
-        let surface = gpu.input(size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &surface);
+        let surface = gpu.input(size, RGBA8, 4, &surface);
         let water_depth = gpu.input(size, DXGI_FORMAT_R32_FLOAT, 4, &floats(|c| c.1));
         let scene_depth = gpu.input(size, DXGI_FORMAT_R32_FLOAT, 4, &floats(|c| c.2));
+        let rays = went.map(|went| rays(&mut gpu, [N / 2, N / 2], went));
         // There and back through a depth texture with stencil: the copy the keeping makes.
         let stencil = gpu.texture(
             size,
@@ -1377,107 +840,28 @@ mod tests {
             D3D12_RESOURCE_STATE_COPY_DEST,
         );
         let kept = gpu.texture(size, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let outs: Vec<ID3D12Resource> = (0..3)
-            .map(|_| gpu.texture(size, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, unordered))
-            .collect();
-        let mut to_view = [[0.0f32; 4]; 4];
-        (0..3).for_each(|i| to_view[i][i] = 1.0);
-        let mut to_clip = [[0.0f32; 4]; 4];
-        (to_clip[0][0], to_clip[1][1]) = (1.0, 1.0);
-        let words = constants(size, &[to_view, to_clip]);
-        // SAFETY: an open list of ours; views of our live textures in a heap of ours; buffers that
-        // live through the run and are read within their own length.
+        // SAFETY: an open list of ours; live textures of ours of one size.
         unsafe {
-            let heap = gpu
-                .device
-                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: water::VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .unwrap();
-            let l = gpu.list.clone();
+            let l = &gpu.list;
             let moved = |t: &ID3D12Resource, from, to| l.ResourceBarrier(&[crate::host::transition(t, from, to)]);
             moved(&water_depth, READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
             l.CopyTextureRegion(&water::whole(&stencil), 0, 0, 0, &water::whole(&water_depth), None);
             moved(&stencil, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
             l.CopyTextureRegion(&water::whole(&kept), 0, 0, 0, &water::whole(&stencil), None);
             moved(&kept, D3D12_RESOURCE_STATE_COPY_DEST, READ);
-            water::write_views(
-                &gpu.device,
-                &heap,
-                [(&surface, DXGI_FORMAT_R8G8B8A8_UNORM), (&kept, DXGI_FORMAT_R32_FLOAT), (&scene_depth, DXGI_FORMAT_R32_FLOAT)],
-                [Some(&outs[0]), Some(&outs[1]), Some(&outs[2]), None],
-            );
-            l.SetDescriptorHeaps(&[Some(heap.clone())]);
-            l.SetComputeRootSignature(&pass.root);
-            // What the decode wrote before: 0.25 everywhere.
-            let clear = gpu
-                .device
-                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 3,
-                    ..Default::default()
-                })
-                .unwrap();
-            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-            for (i, out) in outs.iter().enumerate() {
-                let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: clear.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
-                let gpu_at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + ((3 + i) * step) as u64 };
-                gpu.device.CreateUnorderedAccessView(out, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16G16B16A16_FLOAT)), cpu);
-                l.ClearUnorderedAccessViewFloat(gpu_at, cpu, out, &[0.25; 4], &[]);
-            }
-            let global = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-            l.ResourceBarrier(&[global]);
-            l.SetPipelineState(&pass.pso);
-            l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, words.as_ptr().cast(), 0);
-            l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
-            l.Dispatch(N.div_ceil(GROUP), N.div_ceil(GROUP), 1);
-            let pitch = (N as usize * 8).next_multiple_of(256);
-            let mut readbacks = Vec::new();
-            for out in &outs {
-                let readback = gpu.buffer((pitch * N as usize) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-                moved(out, unordered, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&readback),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                Width: N,
-                                Height: N,
-                                Depth: 1,
-                                RowPitch: pitch as u32,
-                            },
-                        },
-                    },
-                };
-                l.CopyTextureRegion(&dst, 0, 0, 0, &water::whole(out), None);
-                readbacks.push(readback);
-            }
-            gpu.run();
-            let read = |k: usize, channel: usize| -> Vec<f32> {
-                let mut at = std::ptr::null_mut();
-                readbacks[k].Map(0, None, Some(&mut at)).unwrap();
-                let texel = |i: usize| at.cast::<u8>().add(i / N as usize * pitch + i % N as usize * 8 + channel * 2);
-                let out = (0..(N * N) as usize).map(|i| half(u16::from_le_bytes([*texel(i), *texel(i).add(1)]))).collect();
-                readbacks[k].Unmap(0, None);
-                out
-            };
-            let (albedo, z, roughness, specular) = (read(0, 0), read(1, 2), read(1, 3), read(2, 0));
-            Some((0..albedo.len()).map(|i| [albedo[i], z[i], roughness[i], specular[i]]).collect())
         }
+        let float = DXGI_FORMAT_R32_FLOAT;
+        let inputs = [(Some(&surface), RGBA8), (Some(&kept), float), (Some(&scene_depth), float), (rays.as_ref(), RGBA16F)];
+        let words = constants(size, &camera());
+        let outputs = [RGBA16F, RGBA16F, RGBA16F, DXGI_FORMAT_R16_FLOAT];
+        let w = gpu.dispatch(&pass, &words, size, &inputs, &outputs);
+        Some((0..w[0].len()).map(|i| [w[0][i][0], w[1][i][2], w[1][i][3], w[2][i][0], w[3][i][0]]).collect())
     }
 
-    #[test]
-    fn on_the_software_adapter_water_is_written_where_it_stands_in_front() {
-        // By rows: water in front of the ground, at the very depth the scene holds, behind it, with
-        // no roughness (nothing drawn there), at no depth, and in front of the sky.
-        let near = |_: u32, y: u32| match y {
+    /// By rows: water in front of the ground, at the very depth the scene holds, behind it, with no
+    /// roughness (nothing drawn there), at no depth, and in front of the sky.
+    fn waters(_: u32, y: u32) -> (u8, f32, f32) {
+        match y {
             0..3 => (0x15, 0.5, 0.25),
             3..6 => (0x15, 0.5, 0.5),
             6..9 => (0x15, 0.25, 0.5),
@@ -1485,49 +869,51 @@ mod tests {
             11..13 => (0x15, 0.0, 0.0),
             // (The two bits over the roughness are something else's.)
             _ => (0xD5, 0.125, 0.0),
-        };
-        let Some(guides) = run_water(near) else {
+        }
+    }
+
+    #[test]
+    fn on_the_software_adapter_water_is_written_where_it_stands_in_front() {
+        let Some(guides) = run_water(waters, None) else {
             eprintln!("no WARP adapter: not tested");
             return;
         };
-        for (i, [albedo, z, roughness, specular]) in guides.into_iter().enumerate() {
+        for (i, [albedo, z, roughness, specular, went]) in guides.into_iter().enumerate() {
             let y = i / 16;
             if matches!(y, 0..6 | 13..) {
                 assert_eq!(albedo, 0.0, "row {y}: no colour of its own");
                 assert!((z - 1.0).abs() < 2e-3, "row {y}: the water's normal, {z}");
                 assert!((roughness - 21.0 / 63.0).abs() < 2e-3, "row {y}: {roughness}");
                 assert!(specular > 0.01 && specular < 0.2, "row {y}: {specular}");
+                assert_eq!(went, 0.0, "row {y}: the ground's distance is not the water's");
             } else {
-                assert_eq!([albedo, z, roughness, specular], [0.25; 4], "row {y}: as the decode left it");
+                assert_eq!([albedo, z, roughness, specular, went], [0.25; 5], "row {y}: as the decode left it");
             }
         }
     }
 
     #[test]
-    fn on_the_software_adapter_the_variants_hit_distance_is_the_models() {
-        for (planes, inverted) in [(Some([0.1, 1000.0]), false), (Some([0.1, 1000.0]), true), (Some([0.1, 0.0]), false), (None, false)] {
-            let s = scene(planes, inverted);
-            let Some((got, albedo)) = run_variant(&s) else {
-                eprintln!("no WARP adapter: not tested");
-                return;
+    fn on_the_software_adapter_water_has_the_distance_of_its_own_rays() {
+        // By columns of the copy: a distance, below zero for a ray that found nothing, none sent.
+        let went = |x: u32, _: u32| match x {
+            0..2 => 12.0,
+            2..4 => -1.0,
+            _ => 0.0,
+        };
+        let Some(guides) = run_water(waters, Some(&went)) else {
+            eprintln!("no WARP adapter: not tested");
+            return;
+        };
+        for (i, guide) in guides.into_iter().enumerate() {
+            let (x, y) = (i % 16, i / 16);
+            let want = match (y, x) {
+                (6..13, _) => 0.25,
+                (_, 0..4) => 12.0,
+                // (The first column with no ray has the nearest one's: beside it, below zero.)
+                (_, 4..10) => LOST,
+                _ => 0.0,
             };
-            let mut with_distance = 0;
-            for y in 0..16 {
-                for x in 0..16 {
-                    let want = model::hit_distance(&s, x, y);
-                    let have = got[(y * 16 + x) as usize];
-                    // Half precision on the way out, and the compiler's own rounding.
-                    assert!(
-                        (have - want).abs() <= want.abs() * 2e-3 + 2e-3,
-                        "({x}, {y}) planes {planes:?} inverted {inverted}: gpu {have}, model {want}"
-                    );
-                    with_distance += usize::from(have != 0.0);
-                }
-            }
-            assert!(with_distance > 150, "most pixels have a distance ({with_distance})");
-            // The guides are still written: a drawn pixel's albedo as it was, the sky's neutral.
-            assert!((albedo[0] - 128.0 / 255.0).abs() < 2e-3, "{}", albedo[0]);
-            assert_eq!(albedo[15 * 16 + 3], 0.5);
+            assert_eq!(guide[4], want, "({x}, {y})");
         }
     }
 }

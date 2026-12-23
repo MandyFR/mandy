@@ -4263,33 +4263,24 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// With `LEONIDA_RR_HIT_DISTANCE` (`crate::rr::hit::armed`), the title's reflection resolve is
-    /// bound for a dispatch: the hit distance texture it reads is copied for DLSS Ray
-    /// Reconstruction, ahead of the dispatch on `list`. A program that is not that one costs the
-    /// comparison of its stages' fingerprints; where the views cannot be told, what was
-    /// copied for the frame is dropped.
+    /// With `LEONIDA_RR_HIT_DISTANCE` (`crate::rr::hit::armed`), a program that gathers the title's
+    /// reflections is bound for a dispatch: how far their rays went is copied from the texture it
+    /// reads for DLSS Ray Reconstruction, ahead of the dispatch on `list`. A program that is none
+    /// of these costs the comparison of its stages' fingerprints.
     fn observe_rr_hit(&self, list: &HostList, p: &HostPipeline) {
-        if !p.stages.iter().any(|s| s.shader.hash == crate::rr::hit::RESOLVE) {
-            return;
-        }
-        let frame = crate::rr::hit::current_frame();
-        match self.rr_hit_views() {
-            Some((source, size)) => crate::rr::hit::snapshot(list, source, size, frame),
-            None => crate::rr::hit::invalidate(frame),
-        }
-    }
-
-    /// The resolve's hit distance view (the title's texture) and the size its constant buffer
-    /// gives for the region of it that is active, from the compute roots as bound. Only views
-    /// whose records lie in a bound heap are read; a view of memory the title placed is not
-    /// followed.
-    fn rr_hit_views(&self) -> Option<(usize, Option<[f32; 2]>)> {
-        let View::Shader(source, _) = self.rr_view(crate::rr::hit::VIEW)? else { return None };
-        let size = match self.rr_view(crate::rr::hit::REFL_CBV) {
-            Some(View::Constant(address, bytes)) => crate::rr::hit::read_cbv_size(address, bytes),
+        let Some(source) = p.stages.iter().find_map(|s| crate::rr::hit::Source::of(&s.shader.hash)) else { return };
+        // (Memory the title placed is followed where a texture the host writes lies there.)
+        let texture = self.rr_view(crate::rr::hit::VIEW).and_then(|view| {
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Shader(resource, _) => Some(resource),
+                _ => None,
+            }
+        });
+        let constants = match self.rr_view(crate::rr::hit::CONSTANTS) {
+            Some(View::Constant(address, bytes)) => Some((address, bytes)),
             _ => None,
         };
-        Some((source, size))
+        crate::rr::hit::keep(list, source, texture, constants);
     }
 
     /// With `LEONIDA_RR_WATER` (`crate::rr::water::armed`), the title's ray pass for water is bound

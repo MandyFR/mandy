@@ -422,6 +422,7 @@ pub fn resetting() {
         asked = was;
     }
     tell_mip_bias(asked);
+    crate::rr::rebuilt();
     let was = TAKEN.swap(asked, Relaxed);
     if upscaler_of(asked) != DLSS {
         // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
@@ -1344,6 +1345,10 @@ struct Feature {
     /// Ray reconstruction's camera, read by NGX at the evaluation: kept
     /// here so the pointers passed stay valid.
     camera: Mutex<[[[f32; 4]; 4]; 2]>,
+    /// The title's camera at the last dispatch it was evaluated for, and
+    /// that dispatch: what the motion of the reflections goes on from
+    /// ([`crate::rr::motion`]).
+    seen: Mutex<Option<(u64, crate::dlssfg::View)>>,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1949,6 +1954,7 @@ fn make_feature(
         output,
         auto_exposure,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+        seen: Mutex::new(None),
     })
 }
 
@@ -2036,6 +2042,12 @@ const REACTIVE_AT: usize = 0xD8;
 const REACTIVE_STATE_AT: usize = REACTIVE_AT + std::mem::offset_of!(crate::ffx::Resource, state);
 const _: () = assert!(REACTIVE_STATE_AT == 0x100);
 
+/// The same of its transparency mask, the resource behind it: what is seen
+/// through glass and water.
+const GLASS_AT: usize = REACTIVE_AT + size_of::<crate::ffx::Resource>();
+const GLASS_STATE_AT: usize = GLASS_AT + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(GLASS_AT == 0x108);
+
 /// The legacy state DLSS reads the reactive mask in.
 const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 
@@ -2074,7 +2086,7 @@ fn texture_state(state: u32) -> Option<u32> {
     (reads || alone).then(|| crate::ffx::legacy_state(state))
 }
 
-/// What a dispatch does with the title's reactive mask.
+/// What a dispatch does with a mask of the title's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaskPlan {
     /// Nothing given: the switch is off, the title names none, it has no
@@ -2097,7 +2109,7 @@ fn mask_plan(on: bool, named: bool, has_host: bool, alias: bool, state: u32) -> 
     if alias || before & NON_PIXEL_SHADER_RESOURCE != 0 { MaskPlan::AsIs } else { MaskPlan::Moved(before) }
 }
 
-/// The reactive mask held readable for DLSS: dropped, it goes back to the
+/// A mask held readable for DLSS or a pass of ours: dropped, it goes back to the
 /// state the title stated it in (also on an early return).
 struct MaskHeld<'a> {
     list: &'a crate::host::HostList,
@@ -2111,24 +2123,25 @@ impl Drop for MaskHeld<'_> {
     }
 }
 
-/// The reactive mask's host copy for DLSS, by [`mask_plan`], and what puts
-/// it back where it was moved for it. Warned once where the title states it
-/// in a state no texture is in.
-fn reactive_input<'a>(
+/// The host copy of a mask of the title's, by [`mask_plan`], and what puts
+/// it back where it was moved for it; nothing unless `wanted`. Warned once
+/// where the title states one in a state no texture is in.
+fn mask_input<'a>(
     list: &'a crate::host::HostList,
+    wanted: bool,
     resource: This,
     state: u32,
-) -> (Option<*mut c_void>, Option<MaskHeld<'a>>) {
-    let named = !resource.is_null();
+) -> (Option<&'a ID3D12Resource>, Option<MaskHeld<'a>>) {
+    let named = wanted && !resource.is_null();
     let has_host = named && crate::resource::host_side(resource).is_some();
     let alias = has_host && crate::resource::alias_of(resource).is_some();
-    let plan = mask_plan(reactive_wanted(), named, has_host, alias, state);
+    let plan = mask_plan(wanted, named, has_host, alias, state);
     if has_host && texture_state(state).is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
                 state = format_args!("{state:#x}"),
-                "DLSS: the title's reactive mask is stated in a state no texture is in; not given (said once)"
+                "DLSS: a mask of the title's is stated in a state no texture is in; not given (said once)"
             );
         }
     }
@@ -2140,7 +2153,7 @@ fn reactive_input<'a>(
             Some(MaskHeld { list, resource, before })
         }
     };
-    match input(list, resource) {
+    match input_resource(list, resource) {
         Some(mask) => (Some(mask), held),
         // (`held`, dropped here, puts it back.)
         None => (None, None),
@@ -2194,6 +2207,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // The title's reactive mask (what its history should not be kept for:
     // transparencies, particles, smoke) and the state it says it is in.
     let (reactive, reactive_state) = (resource(REACTIVE_AT), read::<u32>(desc, REACTIVE_STATE_AT));
+    let glass = resource(GLASS_AT);
     // The title's jitter, motion vector scale and frame time, as the upscaler
     // and the frame generation behind it are given them: a value that is not
     // finite (or a zero scale, a negative time) would poison the history.
@@ -2258,6 +2272,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    let upscale_no = crate::rr::begin_upscale();
+    if reset {
+        crate::rr::hit::cut(upscale_no);
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -2285,8 +2303,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         // Readable until both evaluations (ray reconstruction's and its
         // Super Resolution fallback) are recorded.
-        let (mask, mask_held) =
-            if reactive_wanted() { reactive_input(list, reactive, reactive_state) } else { (None, None) };
+        let (reactive_mask, mask_held) = mask_input(list, reactive_wanted(), reactive, reactive_state);
+        let mask = reactive_mask.map(ID3D12Resource::as_raw);
         if mask.is_some() {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -2343,14 +2361,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr_inputs = if crate::rr::wanted() {
             let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
             let fov: f32 = read(desc, 0x1A4);
-            let found = crate::rr::inputs(render, planes, fov, ctx.flags & FFX_DEPTH_INVERTED != 0).and_then(|(guides, camera)| {
+            let inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+            let found = crate::rr::inputs(render, planes, fov, inverted, upscale_no).and_then(|(guides, camera)| {
                 let readable = guides.made_readable(list)?;
-                let targets = guides.targets.map(|t| input_resource(list, t));
+                let targets: [_; 3] = std::array::from_fn(|slot| guides.texture(list, slot));
                 // SAFETY: live host textures.
-                let sizes = targets.map(|t| t.map(|t| unsafe { t.GetDesc() }).map(|d| [d.Width, u64::from(d.Height)]));
+                let size = |t: &ID3D12Resource| unsafe { t.GetDesc() };
+                let sizes = targets.each_ref().map(|t| t.as_ref().map(size).map(|d| [d.Width, u64::from(d.Height)]));
                 match targets {
                     [Some(a), Some(n), Some(s)] if crate::rr::gbuffer::guides_cover(sizes, render) => {
-                        Ok(([a, n, s], guides.albedo_srgb, camera, readable))
+                        Ok(([a, n, s], guides.albedo_srgb, camera, camera.matrices(), readable))
                     }
                     _ => Err("a guide is missing or smaller than the scene"),
                 }
@@ -2424,26 +2444,48 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature
         });
         // The guides decoded for the frame, where the feature is there.
-        let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, camera, [there, back]))| {
-            // The reflections' hit distance of this frame, with `LEONIDA_RR_HIT_DISTANCE` and where
-            // the title's reflection resolve left one (`crate::rr::hit`): a frame without goes
-            // on without, as ray reconstruction does.
+        let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, view, camera, [there, back]))| {
             // SAFETY: the host texture of the title's depth, alive while the title's resource is,
             // through this call.
             let depth_view = unsafe { ID3D12Resource::from_raw_borrowed(&depth) };
-            let hit = crate::rr::hit::for_dispatch(
-                depth_view,
-                render,
-                [read(desc, 0x19C), read(desc, 0x1A0)],
-                ctx.flags & FFX_DEPTH_INVERTED != 0,
-            );
+            // How far the reflections' rays went, with `LEONIDA_RR_HIT_DISTANCE` and where the title
+            // left it (`crate::rr::hit`): a frame without goes on without.
+            let given = crate::rr::hit::for_upscale(upscale_no, render);
             crate::barriers::record_textures(&list.list, &there);
-            let decoded = crate::rr::record(list, targets, albedo_srgb, render, &camera, hit);
+            let decoded = crate::rr::record(list, targets.each_ref(), albedo_srgb, render, &camera, given);
             crate::barriers::record_textures(&list.list, &back);
             match decoded {
-                Ok(outputs) => {
+                Ok(mut outputs) => {
+                    let inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
                     // With `LEONIDA_RR_WATER`, the water of this frame over what the G-buffer has.
-                    crate::rr::water::overlay(list, &outputs, depth_view, ctx.flags & FFX_DEPTH_INVERTED != 0, &camera);
+                    crate::rr::water::overlay(list, &mut outputs, depth_view, inverted, &camera, upscale_no);
+                    // With `LEONIDA_RR_SPECULAR_MOTION`, the motion of what the reflections show.
+                    if crate::rr::motion::armed() {
+                        // (The two masks may be one texture, which is readable then.)
+                        let glass_state = read::<u32>(desc, GLASS_STATE_AT);
+                        let (glass, glass_held) = match reactive_mask.filter(|_| glass == reactive) {
+                            Some(mask) => (Some(mask), None),
+                            None => mask_input(list, true, glass, glass_state),
+                        };
+                        let goes_on = !feature.history.needs_reset(dispatch, reset, now_ms());
+                        let before = feature.seen.lock().unwrap_or_else(|e| e.into_inner()).replace((dispatch, view));
+                        // SAFETY: the host texture of the title's motion vectors, alive as the depth is.
+                        let vectors = unsafe { ID3D12Resource::from_raw_borrowed(&vectors) };
+                        if let (Some(depth), Some(vectors)) = (depth_view, vectors) {
+                            let inputs = crate::rr::motion::Inputs {
+                                depth,
+                                vectors,
+                                glass,
+                                to_pixels: scale,
+                                as_known: inverted && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0,
+                                camera: &view,
+                                before: before.filter(|(at, _)| goes_on && at.wrapping_add(1) == dispatch).map(|b| b.1),
+                            };
+                            crate::rr::motion::record(list, &mut outputs, &inputs);
+                        }
+                        // Read: back in the title's state.
+                        drop(glass_held);
+                    }
                     Some((feature, outputs, camera))
                 }
                 Err(why) => {
@@ -2514,7 +2556,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     // earlier evaluation set.
                     map.set_resource(
                         c"DLSSD.SpecularHitDistance",
-                        outputs.hit.as_ref().map_or(std::ptr::null_mut(), crate::rr::hit::Used::as_raw),
+                        outputs.hit.as_ref().map_or(std::ptr::null_mut(), |target| target.texture.as_raw()),
+                    );
+                }
+                if crate::rr::motion::armed() {
+                    // (As above.)
+                    map.set_resource(
+                        c"GBuffer.SpecularMvec",
+                        outputs.motion.as_ref().map_or(std::ptr::null_mut(), |target| target.texture.as_raw()),
                     );
                 }
             }
@@ -2556,7 +2605,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(RrPicture { dispatch, present: crate::queue::presented(), output: out as usize });
                 crate::rr::evaluated();
-                crate::rr::hit::evaluated(decoded.hit.as_ref());
+                crate::rr::hit::evaluated(&decoded.given);
+                crate::rr::check::evaluated(upscale_no, decoded);
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();

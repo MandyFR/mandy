@@ -792,6 +792,10 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The entries that let go of a ray reconstruction guide still to be read
+    /// (`crate::rr::gbuffer::let_go_too_soon`): the guide's slot, the title's
+    /// resource, its place in `copies` and the host layout it is in.
+    let_go: Vec<(usize, usize, usize, u32)>,
     /// The level of `LEONIDA_DEEP_BARRIERS`, 0 off.
     deep: u8,
     /// Texture entries whose texture has no host texture (the host refused
@@ -1027,13 +1031,20 @@ impl Read {
         let [before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         // A ray reconstruction guide target let go before the guides are read
         // (`crate::rr::gbuffer::keeps_guide_layout`): left where a shader reads it.
+        // Where its memory is another texture's from there, it is copied ahead
+        // of the call ([`title_groups`]).
+        let mut let_go = None;
         if r.layout[1] == LAYOUT_UNDEFINED
             && r.layout[0] != LAYOUT_UNDEFINED
             && let Some(slot) = crate::rr::gbuffer::guide_slot(r.resource)
-            && crate::rr::gbuffer::keeps_guide_layout(r.layout, r.flags, copy.pooled(), crate::resource::alias_of(resource).is_some())
         {
-            after = let_go_readable(before.0);
-            crate::rr::gbuffer::guide_layout_kept(slot);
+            use crate::rr::gbuffer;
+            if gbuffer::keeps_guide_layout(r.layout, r.flags, copy.pooled(), crate::resource::alias_of(resource).is_some()) {
+                after = let_go_readable(before.0);
+                gbuffer::guide_layout_kept(slot);
+            } else if gbuffer::let_go_too_soon() {
+                let_go = Some(slot);
+            }
         }
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
@@ -1042,6 +1053,9 @@ impl Read {
                 self.copies.len() - 1
             }
         };
+        if let Some(slot) = let_go {
+            self.let_go.push((slot, r.resource, at, before.0));
+        }
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
@@ -1666,6 +1680,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        for (slot, resource, at, layout) in read.let_go.drain(..) {
+            crate::rr::gbuffer::copy_let_go(list, slot, resource, &read.copies[at], layout);
+        }
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }

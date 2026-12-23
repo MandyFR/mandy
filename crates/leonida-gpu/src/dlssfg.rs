@@ -1625,12 +1625,10 @@ fn mul(a: &M4, b: &M4) -> M4 {
 }
 
 /// The title's camera for a dispatch of `planes`, `fov` (radians) and depth
-/// direction, as DLSS Ray Reconstruction takes it (`crate::rr`): world to
-/// view and view to clip, row vectors; `None` without a matching record.
-pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+/// direction (`crate::rr`); `None` without a matching record.
+pub(crate) fn title_view(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<View> {
     let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
-    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
-    Some([single(&view.from_world), single(&view.to_clip)])
+    View::of_dispatch(&camera, planes, fov, depth_inverted)
 }
 
 fn single(m: &M4) -> [[f32; 4]; 4] {
@@ -1655,6 +1653,12 @@ pub(crate) struct View {
 }
 
 impl View {
+    /// As DLSS Ray Reconstruction takes it: world to view and view to clip,
+    /// row vectors.
+    pub(crate) fn matrices(&self) -> [[[f32; 4]; 4]; 2] {
+        [single(&self.from_world), single(&self.to_clip)]
+    }
+
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
@@ -1664,7 +1668,7 @@ impl View {
 
     /// [`View::of`], from what it reads of the dispatch: its two planes, its
     /// field of view in radians and whether its depth is inverted.
-    fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
+    pub(crate) fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
