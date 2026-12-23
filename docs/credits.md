@@ -229,12 +229,16 @@ What Mandy takes from each project, file by file. The short list is in the READM
   the lighting phase recorded in two to four pieces and phase 11 in two (`LEONIDA_PHASE_SPLIT`,
   `LEONIDA_PHASE_SPLIT_11`, off by default, `apps/leonida/src/subrender/split.rs`), taken nearly as written there: the
   cuts, the pieces as phases of the title's list, the jumped-to stubs and their rollback, the byte checks, the pieces in
-  flight, what a later piece is given at its start, the wait at mark 46, the cleared render-target flag and most of the
-  tests. The idea and the cuts come from `cuddlyblanket/larp-frontier` and `cuddlyblanket/larp-more-better`. Written
-  here: the last piece held until the first is past `title+0x15b5a86` and, ahead of the batch renderer, until both are
-  done; the frames with the nested scene kept whole; phase 11's first piece ended by the phase's last step; the barrier
-  at each seam; the shared tables' names made up for (`block_bound`); the names the pieces lack (`split/names.rs`); the
-  model of what the pieces share in every order.
+  flight, the thread's words a later piece is given, the wait at mark 46, the cleared render-target flag and the tests of
+  these. The idea and the cuts come from `cuddlyblanket/larp-frontier` and `cuddlyblanket/larp-more-better`, and so does
+  the first of four pieces started first (its `LIGHTING_4WAY_A1_FIRST`, v0.7.x). That a later piece must not be the first
+  to bind the block its reflections are lit from is VODKA's v0.9.1 (`reflection_lighting_in_order`), and that the last one
+  must not run ahead of the first, whose sun shadows were empty then, both ports': here one rule for every block
+  (`names::block_turn`). Written here: the phase in steps and the waits by step (`split/steps.rs`); every name, constant
+  and state a piece reads given from the piece that bound it, compared after each frame (`split/names.rs`), in place of
+  the title's functions called again; the pieces' weight in the order of starts; phase 11's first piece ended by the
+  phase's last step; the barrier at each seam; the shared tables' names made up for (`block_bound`); the models of what
+  the pieces share.
   Its `ad61e45` (v0.7.0, GPL-3.0-or-later) is the source of the guard around the AMD driver's shader compiler
   (`crates/leonida-gpu/src/pipeline/compiler_guard.rs` and `.c`, `LEONIDA_COMPILER_GUARD`), which VODKA credits to
   iceboerg00's `larp-amd` (`fdfe2bd`, GPL-3.0) through VGLALALA's `vodka-rdna` (`bbd26617`): the creation alone under
@@ -570,7 +574,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[recompdev/tequila](https://github.com/recompdev/tequila)** (GPL-3.0-or-later), by recompdev: its `5f62b8b` (v0.5.2) is the source of DirectStorage's copies waiting for the drive given back where memory runs out, and of the work buffers asked for once more after that (`release_queued` in `crates/leonida-hle/src/modules/dstorage/store.rs`, `take_or_release` in `scratch.rs`), with the case of its tests. Its count of the first stage's output in the staging was here already.
 - **[recompdev/tequila](https://github.com/recompdev/tequila)** (GPL-3.0-or-later), by recompdev: its `4c2fc50` and `702ab48` (v0.5.2) are the source of the read backs that write the texels copied and no others, at the title's corner and with the source level's own size (`PlacedFootprint::read_back` in `crates/leonida-gpu/src/resource.rs`, `read_back` in `list.rs`), with the cases of its tests. Written here: a host buffer of the copied texels alone, one a slice where only part of each is copied, so that what lands them (`host.rs`) is unchanged.
 - **[recompdev/tequila](https://github.com/recompdev/tequila)** (GPL-3.0-or-later), by recompdev: its `e62f0c2` (v0.5.2, card memory the account missed) is why ours was gone through for the same: the pictures without the interface that Streamline's and XeSS's frame generation keep are now counted (`crates/leonida-gpu/src/slfg.rs`, `xefg.rs`). Its panel's texts have no use here.
-- **[recompdev/tequila](https://github.com/recompdev/tequila)** (GPL-3.0-or-later), by recompdev: its `b46acf2` (v0.5.2) is the source of the mirrors' constants bound in the last piece of a split lighting phase only once the first is past what they are made from (`mirrors_here` in `apps/leonida/src/subrender/split.rs`, `LEONIDA_PHASE_SPLIT=3` or `4`). Its shared copy of the weights has no use here, where each piece works them out, and its phase 11 split was off here already.
+- **[recompdev/tequila](https://github.com/recompdev/tequila)** (GPL-3.0-or-later), by recompdev: its `b46acf2` (v0.5.2) showed that the mirrors' constants of a later piece of the lighting phase must be those of the earlier one, taken once it is past them. Every name is now given that way (`apps/leonida/src/subrender/split/names.rs`), and nothing of its code is left here.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: its `1b022a5` (v0.9.0; its #3920, by Cheetostain) is the source of the host's zero added to the row the generated quad mask stage reads its mask at, on NVIDIA (`quad_mask_dword` in `crates/leonida-shader/src/emit/mod.rs`), with the test's container. Its other half (derivatives kept lane-dependent) is not taken: our passes leave them out already.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: its `02b49c4` (v0.9.0; its #4684, by fromthemoonx) is the source of the specular colour's decode in the material masks, `x^2 * (2 - x^2)` (`shaders/replace/f0c91b4d2578f5bf.compute.hlsl`), and of its test. Ray reconstruction's guides had it here already.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: its `968eb93` (v0.5.0; its #142, by nuntax) is the source of the raw loads that keep their start in the translator, where only their unused last components go (`narrow_raw_loads` in `crates/leonida-shader/src/emit/bitcode/reuse.rs`), which it did for white cutscenes on RTX 50 cards. A precaution here: no program met had such a load.

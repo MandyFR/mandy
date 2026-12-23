@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+
 use super::*;
 
 #[test]
@@ -42,20 +44,40 @@ fn a_group_with_one_wrong_site_replaces_nothing() {
 }
 
 #[test]
-fn the_calls_replaced_name_the_functions_the_hooks_call() {
-    let named = |s: CallSitePatch| s.target;
-    for site in [SITE_LIGHT_3F, SITE_LIGHT_47, SITE_LIGHT_49, SITE_LIGHT_4E, SITE_P11_58, SITE_P11_6D] {
-        assert_eq!(named(site), 0x36_9A50, "{}", site.name);
+fn the_steps_of_a_phase_are_in_its_order_and_the_cuts_among_them() {
+    for phase in [0, 1] {
+        let places = steps::places(phase);
+        assert!(places.windows(2).all(|two| two[0].rva + 5 <= two[1].rva), "in the phase's order");
+        assert!(places.len() < steps::STEPS && stub(phase, places.len() as u8) < STUBS);
     }
-    assert_eq!(named(SITE_LIGHT_VP), 0x500_3EE0);
-    assert_eq!(named(SITE_LIGHT_5120), 0x50C_CB70);
-    assert_eq!(named(SITE_LIGHT_5A86), 0x200_CB00);
-    assert_eq!(named(SITE_LIGHT_49B), 0x329_8510);
-    assert_eq!(named(SITE_LIGHT_63B4), 0x52D_22E0);
-    assert_eq!(named(SITE_LIGHT_6C53), 0x512_97D0);
-    // A piece is entered at or ahead of the site that ends the one before it.
-    assert!(SITE_LIGHT_5120.rva == LIGHT_A2 && P11_B < SITE_P11_6D.rva);
-    assert!(LIGHT_B < SITE_LIGHT_49.rva && LIGHT_C < SITE_LIGHT_63B4.rva);
+    let at = |phase: u8, step: u8| steps::places(phase)[usize::from(step) - 1];
+    for (phase, step, site, begins) in [
+        (0, steps::CUT_A2, SITE_LIGHT_5120, LIGHT_A2),
+        (0, steps::CUT_B, SITE_LIGHT_49, LIGHT_B),
+        (0, steps::CUT_C, SITE_LIGHT_63B4, LIGHT_C),
+        (1, steps::CUT_P11, SITE_P11_6D, P11_B),
+    ] {
+        assert_eq!((at(phase, step).rva, at(phase, step).target), (site.rva, site.target), "{}", site.name);
+        // A piece is entered at or ahead of the place that ends the one before it, behind that one's last.
+        assert!(begins <= site.rva && begins > at(phase, step - 1).rva, "{}", site.name);
+    }
+    for (phase, site) in [(0, SITE_LIGHT_3F), (1, SITE_P11_58)] {
+        assert_eq!((at(phase, 1).rva, at(phase, 1).target), (site.rva, site.target));
+    }
+    // The mirrors' pass of the third piece lies in the step the end of the phase waits for.
+    let inside = steps::places(0).iter().filter(|place| place.rva < SITE_LIGHT_49B.rva).count() as u8;
+    assert_eq!((at(0, inside).rva, at(0, inside + 1).rva), (0x15B_61ED, 0x15B_62DC));
+    // Every step is in one piece, whatever the pieces.
+    for (phase, pieces) in [(0, 1), (0, 2), (0, 3), (0, 4), (1, 1), (1, 2)] {
+        let (bounds, n) = steps::bounds(phase, pieces);
+        assert_eq!(n, usize::from(pieces));
+        assert_eq!((bounds[0], bounds[n]), (0, steps::steps_of(phase)));
+        assert!(bounds[..=n].is_sorted());
+        for &cut in &bounds[1..n] {
+            assert_ne!(steps::cut_of(phase, cut), 0);
+        }
+    }
+    assert_eq!([1, steps::CUT_A2, steps::CUT_B, 63].map(|step| steps::stretch_of(0, step)), [0, 1, 2, 3]);
 }
 
 #[test]
@@ -139,20 +161,45 @@ fn every_place_is_the_builds() {
         assert!(leonida_core::title_code::in_file(&file, rva, expected.length()).is_some_and(|found| expected.is(found)), "{name} at title+{rva:#x}");
         looked += 1;
     };
-    for check in [&CALLED_CHECKS[..], &FREE_PHASE_CHECKS, &LIGHT_2WAY_TARGET_CHECKS, &LIGHT_3WAY_TARGET_CHECKS, &LIGHT_4WAY_TARGET_CHECKS, &P11_TARGET_CHECKS]
-        .concat()
-    {
+    for check in [&CALLED_CHECKS[..], &FREE_PHASE_CHECKS, &LIGHT_TARGET_CHECKS, &P11_TARGET_CHECKS].concat() {
         is(check.name, check.rva, check.expected);
     }
-    for site in [
-        SITE_LIGHT_VP, SITE_LIGHT_3F, SITE_LIGHT_5120, SITE_LIGHT_47, SITE_LIGHT_5A86, SITE_LIGHT_49, SITE_LIGHT_49B, SITE_LIGHT_63B4,
-        SITE_LIGHT_4E, SITE_LIGHT_6C53, SITE_P11_58, SITE_P11_6D,
-    ] {
+    for (site, _) in [hooks(0), hooks(1)].concat() {
         is(site.name, site.rva, Code::of(&site.expected()));
     }
     is(LIGHT_49_TARGET_CHECK.name, LIGHT_49_TARGET_CHECK.rva, LIGHT_49_TARGET_CHECK.prefix);
     is("its load", LIGHT_49_TARGET_CHECK.rva + LIGHT_49_TARGET_CHECK.prefix.length(), Code::of(&TLS_RCX_LOAD));
-    assert_eq!(looked, 50);
+    assert_eq!(looked, 25 + 2 + 13 + 9 + (63 + 2) + 30 + 2);
+}
+
+/// The word the nested scene of the first piece clears, `0x9dd8f64`, is never
+/// anything but 0: no frame need stay whole for it. With the player's own copy.
+#[test]
+fn the_word_the_nested_scene_clears_is_always_0() {
+    const WORD: usize = 0x9DD_8F64;
+    let Some(file) = leonida_core::title_code::player_copy() else { return };
+    // Behind what the file has of its data: 0 when the title starts.
+    assert!(leonida_core::title_code::in_file(&file, WORD, 1).is_none());
+    // Every four bytes of the code that lead there (behind the displacement there may be a byte of a value).
+    const FROM: usize = 0x1000;
+    let text = leonida_core::title_code::in_file(&file, FROM, 0x5F3_E000).expect("the title's code");
+    let at: Vec<usize> = (0..text.len() - 4)
+        .filter(|&i| {
+            let far = i32::from_le_bytes([text[i], text[i + 1], text[i + 2], text[i + 3]]);
+            let to = (FROM + i + 4).wrapping_add_signed(far as isize);
+            to == WORD || to + 1 == WORD
+        })
+        .map(|i| FROM + i)
+        .collect();
+    // Three comparisons with 0, in the functions that choose the shadows' names; the two that write it.
+    let names = [0x20_6A62, 0x41_CF4E, 0x41_D1DE, 0x13C_022C, 0x577_9DE8];
+    // One that writes the byte behind it, and two in the middle of instructions that have no address.
+    let not = [0x3A_9000, 0x337_2AA2, 0x557_8A42];
+    assert_eq!(at.iter().filter(|at| !not.contains(at)).copied().collect::<Vec<_>>(), names, "who names it: {at:x?}");
+    // `xor ecx, ecx` with what follows up to `mov [word], cl`; and `mov byte [word], 0`.
+    for (rva, code) in [(0x13C_0211, Code::new(31, 0x8286_e997_8a72_578e)), (0x577_9DE6, Code::new(7, 0x8375_fb53_5675_017b))] {
+        assert!(leonida_core::title_code::in_file(&file, rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
+    }
 }
 
 // The title's list.
@@ -160,15 +207,12 @@ fn every_place_is_the_builds() {
 #[test]
 fn split_set_reuse_is_skipped_while_any_part_is_in_flight() {
     let in_flight = AtomicU32::new(0);
-    assert!(claim_split_set(&in_flight, LIGHT_PART_A | LIGHT_PART_B | LIGHT_PART_C));
-    assert!(!claim_split_set(&in_flight, LIGHT_PART_A | LIGHT_PART_B));
-    release_split_part(&in_flight, LIGHT_PART_A);
-    release_split_part(&in_flight, LIGHT_PART_A);
-    release_split_part(&in_flight, LIGHT_PART_B);
-    assert!(!claim_split_set(&in_flight, LIGHT_PART_A | LIGHT_PART_B), "Part C still running");
-    assert_eq!(in_flight.load(Ordering::Relaxed), LIGHT_PART_C);
-    release_split_part(&in_flight, LIGHT_PART_C);
-    assert!(claim_split_set(&in_flight, LIGHT_PART_A | LIGHT_PART_B));
+    assert!(claim_split_set(&in_flight, 0b111));
+    assert!(!claim_split_set(&in_flight, 0b11));
+    in_flight.fetch_and(!0b11, SeqCst);
+    assert!(!claim_split_set(&in_flight, 0b11), "the last still runs");
+    in_flight.fetch_and(!0b100, SeqCst);
+    assert!(claim_split_set(&in_flight, 0b11));
 }
 
 /// A fake `run_phases` list: the 128-entry ring at `+0x50`, its indices
@@ -239,133 +283,121 @@ fn fake_others(base: usize, n: usize) -> Vec<Box<RagePhase>> {
     (0..n).map(|i| fake_phase(0, base + 0x100 * i, 12 + i as u32 % 100)).collect()
 }
 
-/// No piece in flight, whatever a test before left, until this is dropped.
+/// Nothing of a frame before, whatever a test before left, until this is dropped.
 fn nothing_in_flight() -> std::sync::MutexGuard<'static, ()> {
     let one = one_at_a_time();
-    for word in [&LIGHT_IN_FLIGHT, &P11_IN_FLIGHT, &LIGHT_BEGUN, &P11_BEGUN] {
-        word.store(0, Ordering::Release);
+    for split in &SPLITS {
+        split.in_flight.store(0, SeqCst);
+        split.placed.store(0, SeqCst);
+        split.takes.iter().for_each(|us| us.store(0, SeqCst));
     }
-    LIGHT_SRC_PHASE.store(0, Ordering::Release);
-    P11_SRC_PHASE.store(0, Ordering::Release);
-    LIGHT_SYNC.reset(Turns::ALL);
-    P11_SYNC.reset(Turns::ALL);
-    as_role(0, 0);
-    TLS_P11_ROLE.set(0);
+    no_pieces_for_a_test();
+    steps::forget();
     TLS_REPLAYED.set(0);
-    TLS_BLOCKED_US.set(0);
     one
 }
 
-/// This thread is `role` of `tier` pieces of the frame under way.
-fn as_role(role: u8, tier: u8) {
-    TLS_LIGHT_ROLE.set(role);
-    TLS_LIGHT_TIER.set(tier);
-    TLS_EPOCH.set(LIGHT_SYNC.epoch.load(Ordering::Acquire));
+/// This thread records piece `piece` of `pieces` of `phase`, in a frame of its own.
+fn as_piece(phase: u8, piece: u8, pieces: u8) -> Here {
+    if pieces >= 2 {
+        names::PHASES[usize::from(phase)].frame_started(phase, pieces);
+        steps::frame_started(phase);
+    }
+    let here = Here::of(phase, piece, pieces);
+    steps::begin(here);
+    here
 }
 
 const IMAGE: usize = 0x10_0000_0000;
 
-#[test]
-fn lighting_split_tracks_exact_source_instance_and_waits_for_drain() {
-    let _one = nothing_in_flight();
-    let others = fake_others(IMAGE, 3);
-    let first = fake_phase(0, IMAGE + LIGHT_FN, 1);
-    let dup = fake_phase(0, IMAGE + LIGHT_FN, 1);
-    let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
-
-    let list = FakeList::new(&ring);
-    assert!(inject_lighting_split(list.addr(), IMAGE, 2));
-    assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
-    assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
-    assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_A | LIGHT_PART_B);
-
-    // The duplicate instance is not Part A: it runs unsplit.
-    let kind = classify_exec_phase(at(&dup), LIGHT_FN);
-    assert_eq!(kind, ExecKind { light: 4, p11: 0 });
-    assert_eq!(split_part_bits(kind), (0, 0));
-    // The injected instance is Part A exactly once.
-    let kind = classify_exec_phase(at(&first), LIGHT_FN);
-    assert_eq!(kind.light, 1);
-    assert_eq!(split_part_bits(kind), (LIGHT_PART_A, 0));
-    assert_eq!(classify_exec_phase(at(&first), LIGHT_FN).light, 4);
-    assert_eq!(classify_exec_phase(PART_B_PHASE.addr(), 0).light, 2);
-
-    // Part A finished, Part B still in flight: the next frame stays unsplit
-    // and its ring is left alone.
-    release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_A);
-    let next = FakeList::new(&ring);
-    assert!(!inject_lighting_split(next.addr(), IMAGE, 2));
-    assert_eq!(next.ring(), ring);
-    assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), 0);
-
-    // Drained: the next frame splits again.
-    release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_B);
-    assert!(inject_lighting_split(next.addr(), IMAGE, 2));
-    assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
-    assert!(take_split_source(&LIGHT_SRC_PHASE, at(&first)));
+/// The steps of `phase` that are done.
+fn done(phase: u8) -> u64 {
+    (0..steps::steps_of(phase)).filter(|&step| steps::done(phase, 1 << step)).fold(0, |bits, step| bits | 1 << step)
 }
 
 #[test]
-fn p11_split_tracks_exact_source_instance_and_waits_for_drain() {
+fn a_split_takes_the_exact_record_and_waits_until_the_frame_before_is_done() {
     let _one = nothing_in_flight();
-    let others = fake_others(IMAGE, 3);
-    let first = fake_phase(0, IMAGE + P11_FN, 0x0B);
-    let dup = fake_phase(0, IMAGE + P11_FN, 0x0B);
-    let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
+    for (phase, pieces, id) in [(0usize, 2u8, 1), (0, 4, 1), (1, 2, 0x0B)] {
+        let split = &SPLITS[phase];
+        split.placed.store(pieces, SeqCst);
+        let others = fake_others(IMAGE, 3);
+        let first = fake_phase(0, IMAGE + split.function, id);
+        let dup = fake_phase(0, IMAGE + split.function, id);
+        let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
+        let list = FakeList::new(&ring);
+        assert_eq!(inject(phase, list.addr(), IMAGE, pieces), Ok(()));
+        let made: Vec<usize> = (1..usize::from(pieces)).map(|piece| split.records[piece].addr()).collect();
+        assert_eq!(list.ring(), [&ring[..2], &made, &ring[2..]].concat());
+        assert_eq!(split.source.load(SeqCst), at(&first));
+        assert_eq!(split.in_flight.load(SeqCst), (1 << pieces) - 1);
 
-    let list = FakeList::new(&ring);
-    assert!(inject_p11_split(list.addr(), IMAGE));
-    assert_eq!(list.ring(), [ring[0], ring[1], P11_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
-    assert_eq!(P11_SRC_PHASE.load(Ordering::Acquire), at(&first));
-    assert_eq!(P11_IN_FLIGHT.load(Ordering::Acquire), P11_PART_A | P11_PART_B);
+        // The second record of the same function is nobody's piece: the title's alone.
+        assert!(begin(at(&dup), split.function, 0, 0).is_none());
+        assert!(begin(at(&others[0]), 0x100, 0, 0).is_none(), "another phase");
+        // The one put in pieces is the first, exactly once.
+        let part = begin(at(&first), split.function, 0, 0).unwrap();
+        assert_eq!((usize::from(part.here.phase), part.here.piece, part.here.pieces), (phase, 0, pieces));
+        drop(part);
+        assert!(begin(at(&first), split.function, 0, 0).is_none());
 
-    assert_eq!(classify_exec_phase(at(&dup), P11_FN).p11, 3);
-    assert_eq!(classify_exec_phase(at(&first), P11_FN).p11, 1);
-    assert_eq!(classify_exec_phase(at(&first), P11_FN).p11, 3);
-    assert_eq!(classify_exec_phase(P11_B_PHASE.addr(), 0).p11, 2);
-
-    // P11 Part B still in flight: no reuse of `P11_B_PHASE` this frame.
-    release_split_part(&P11_IN_FLIGHT, P11_PART_A);
-    let next = FakeList::new(&ring);
-    assert!(!inject_p11_split(next.addr(), IMAGE));
-    assert_eq!(next.ring(), ring);
-
-    release_split_part(&P11_IN_FLIGHT, P11_PART_B);
-    assert!(inject_p11_split(next.addr(), IMAGE));
-    assert!(take_split_source(&P11_SRC_PHASE, at(&first)));
+        // A later piece is still in flight: the next frame stays whole and its list is left alone.
+        let next = FakeList::new(&ring);
+        assert_eq!(inject(phase, next.addr(), IMAGE, pieces), Err(Whole::Running));
+        assert_eq!(next.ring(), ring);
+        for (piece, &record) in (1..).zip(&made) {
+            let part = begin(record, 0, 0, 0).unwrap();
+            assert_eq!(part.here.piece, piece);
+        }
+        // Done: the next frame splits again.
+        assert_eq!(split.in_flight.load(SeqCst), 0);
+        assert_eq!(inject(phase, next.addr(), IMAGE, pieces), Ok(()));
+        split.in_flight.store(0, SeqCst);
+        // A frame that is whole: the phase is looked at, a second one beside it is not.
+        split.pieces.store(0, SeqCst);
+        split.source.store(0, SeqCst);
+        let whole = begin(at(&first), split.function, 0, 0).unwrap();
+        assert!(whole.here.whole && begin(at(&dup), split.function, 0, 0).is_none());
+        drop(whole);
+        assert!(begin(at(&dup), split.function, 0, 0).is_some());
+        split.placed.store(0, SeqCst);
+        assert!(begin(at(&first), split.function, 0, 0).is_none(), "not asked for");
+    }
 }
 
 #[test]
-fn p11s_second_piece_waits_for_what_the_phase_waits_for() {
+fn phase_11s_second_piece_waits_for_what_the_phase_waits_for() {
     let _one = nothing_in_flight();
+    SPLITS[1].placed.store(2, SeqCst);
     let sem = AtomicI32::new(0);
     let p11 = fake_phase(sem.as_ptr() as usize, IMAGE + P11_FN, 0x0B);
     let others = fake_others(IMAGE, 4);
     let mut ring: Vec<usize> = others.iter().map(|p| at(p)).collect();
     ring.insert(1, at(&p11));
-    let there = || P11_SYNC.flags.load(Ordering::Acquire) & Turns::PASSED != 0;
-    for (count, ready) in [(0, false), (1, false), (-1, true)] {
-        sem.store(count, Ordering::Release);
-        P11_IN_FLIGHT.store(0, Ordering::Release);
-        assert!(inject_p11_split(FakeList::new(&ring).addr(), IMAGE));
-        assert_eq!(there(), ready, "{count}");
-    }
+    assert_eq!(inject(1, FakeList::new(&ring).addr(), IMAGE, 2), Ok(()));
+    let second = SPLITS[1].records[1].addr();
+    let first = at(&p11);
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| {
+            let part = begin(second, 0, 0, 0).unwrap();
+            assert_eq!(part.blocked_us(), 0, "it waited before its time counts");
+            steps::waited_us()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!waits.is_finished());
+        // The thread that has the first piece is past the semaphore, and past the prologue.
+        let first = begin(first, P11_FN, 0, 0);
+        assert!(first.is_some() && !steps::at(1, 1));
+        assert!(waits.join().unwrap() > 10_000);
+    });
 }
 
-/// The passes of the phase that the piece at `phase` records.
-fn passes(phase: usize, light: usize, tier: u8) -> Vec<String> {
-    let of = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect();
-    if phase == light {
-        of(if tier == 4 { &["A1"] } else { &["A1", "A2"] })
-    } else if phase == PART_A2_PHASE.addr() {
-        of(&["A2"])
-    } else if phase == PART_B_PHASE.addr() {
-        of(if tier == 2 { &["B", "C"] } else { &["B"] })
-    } else if phase == PART_C_PHASE.addr() {
-        of(&["C"])
-    } else {
-        vec![format!("{phase:#x}")]
-    }
+/// The steps of lighting that the piece at `record` has.
+fn passes(record: usize, light: usize, pieces: u8) -> Vec<String> {
+    let piece = if record == light { Some(0) } else { SPLITS[0].piece_of(record) };
+    let Some(piece) = piece else { return vec![format!("{record:#x}")] };
+    let (bounds, _) = steps::bounds(0, pieces);
+    (bounds[usize::from(piece)]..bounds[usize::from(piece) + 1]).map(|step| format!("step {step}")).collect()
 }
 
 #[test]
@@ -373,7 +405,7 @@ fn the_passes_are_submitted_in_the_whole_phases_order_wherever_the_ring_wraps() 
     let _one = nothing_in_flight();
     let light = fake_phase(0, IMAGE + LIGHT_FN, 1);
     let others = fake_others(IMAGE, 60);
-    for tier in 2..=4u8 {
+    for pieces in 2..=4u8 {
         for read in [0, 60, 100, 125, 126, 127] {
             for place in [0, 1, 30, 59, 60] {
                 let mut ring: Vec<usize> = others.iter().map(|p| at(p)).collect();
@@ -382,21 +414,25 @@ fn the_passes_are_submitted_in_the_whole_phases_order_wherever_the_ring_wraps() 
                 ring.push(0);
                 let whole: Vec<String> = ring
                     .iter()
-                    .flat_map(|&p| if p == at(&light) { ["A1", "A2", "B", "C"].map(String::from).to_vec() } else { vec![format!("{p:#x}")] })
+                    .flat_map(|&p| if p == at(&light) { (0..64).map(|step| format!("step {step}")).collect() } else { vec![format!("{p:#x}")] })
                     .collect();
                 let list = FakeList::from(&ring, read);
-                LIGHT_IN_FLIGHT.store(0, Ordering::Release);
-                assert!(inject_lighting_split(list.addr(), IMAGE, tier));
+                SPLITS[0].in_flight.store(0, SeqCst);
+                assert_eq!(inject(0, list.addr(), IMAGE, pieces), Ok(()));
                 // The render thread makes the tasks, waits for them and submits them in this order.
-                let submitted: Vec<String> = list.ring().into_iter().flat_map(|p| passes(p, at(&light), tier)).collect();
-                assert_eq!(submitted, whole, "{tier} pieces, read {read}, at {place}");
+                let submitted: Vec<String> = list.ring().into_iter().flat_map(|p| passes(p, at(&light), pieces)).collect();
+                assert_eq!(submitted, whole, "{pieces} pieces, read {read}, at {place}");
             }
         }
         // Each piece is the same phase on the same object, and waits for nothing the title knows.
-        // SAFETY: no thread records in a test.
-        let piece = unsafe { &*PART_B_PHASE.0.get() };
-        assert_eq!((piece.dep_sem, piece.this_ptr, piece.arg_u32, piece.phase_id), (0, 0x7700, 3, 1));
+        for piece in 1..usize::from(pieces) {
+            // SAFETY: no thread records in a test.
+            let record = unsafe { &*SPLITS[0].records[piece].0.get() };
+            assert_eq!((record.dep_sem, record.this_ptr, record.arg_u32, record.phase_id), (0, 0x7700, 3, 1));
+            assert_eq!(record.fn_ptr, entry(0, piece));
+        }
     }
+    SPLITS[0].in_flight.store(0, SeqCst);
 }
 
 #[test]
@@ -412,9 +448,9 @@ fn a_list_that_is_not_as_expected_is_left_alone() {
     };
     let stays = |list: FakeList, why: &str| {
         let before = list.ring();
-        assert!(!inject_lighting_split(list.addr(), IMAGE, 3), "{why}");
+        assert_eq!(inject(0, list.addr(), IMAGE, 3), Err(Whole::List), "{why}");
         assert_eq!(list.ring(), before, "{why}");
-        assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), 0, "{why}");
+        assert_eq!((SPLITS[0].in_flight.load(SeqCst), SPLITS[0].pieces.load(SeqCst)), (0, 0), "{why}");
     };
     stays(with(Some(&waiting), 8), "lighting that waits for something");
     stays(with(None, 8), "no lighting");
@@ -428,188 +464,147 @@ fn a_list_that_is_not_as_expected_is_left_alone() {
     stays(none, "no flags");
     let other = with(Some(&light), 8);
     other.set_u32(0x450, 77);
-    assert!(!inject_lighting_split(other.addr(), IMAGE, 3), "places that do not add up");
-    assert!(!inject_lighting_split(0, IMAGE, 3));
+    assert_eq!(inject(0, other.addr(), IMAGE, 3), Err(Whole::List), "places that do not add up");
+    assert_eq!(inject(0, 0, IMAGE, 3), Err(Whole::List));
     // And as it is expected:
-    assert!(inject_lighting_split(with(Some(&light), 8).addr(), IMAGE, 3));
+    assert_eq!(inject(0, with(Some(&light), 8).addr(), IMAGE, 3), Ok(()));
+    SPLITS[0].in_flight.store(0, SeqCst);
 }
 
 #[test]
-fn the_nested_scene_is_seen_in_the_record_the_title_looks_at() {
-    // The title's two records and their index, with the image around them left out.
-    const FROM: usize = 0x84D_0000;
-    let mut data = vec![0u64; 0x6_0000 / 8];
-    let at = data.as_mut_ptr() as usize;
-    let base = at.wrapping_sub(FROM);
-    let set = |index: i32, record: usize, byte: u8| {
-        // SAFETY: inside `data`.
-        unsafe {
-            ((at + 0x852_7A90 - FROM) as *mut i32).write(index);
-            ((at + 0x84D_C9C0 + 0x61B0 + record * 0x3360 - FROM) as *mut u8).write(byte);
-        }
-    };
-    // SAFETY: as above.
-    let nested = || unsafe { nested_scene(base) };
-    assert!(!nested());
-    // The other record than the index names, and its lowest bit.
-    set(0, 1, 1);
-    assert!(nested());
-    set(1, 1, 1);
-    assert!(!nested());
-    set(0, 1, 0xFE);
-    assert!(!nested());
-    set(1, 0, 3);
-    assert!(nested());
-    // An index that is none of the two: as if it had it.
-    set(7, 0, 0);
-    assert!(nested());
-}
-
-#[test]
-fn a_piece_is_behind_until_the_ones_it_waits_for_have_begun() {
+fn a_piece_weighs_what_is_left_of_its_phase_and_stays_behind_what_it_waits_for() {
     let _one = nothing_in_flight();
-    let of = |entry: extern "system" fn(usize, u32) -> u64| entry as *const () as usize;
-    let begun = |parts: u32| LIGHT_BEGUN.store(parts, Ordering::Release);
-    for tier in 2..=4 {
-        LIGHT_TIER.store(tier, Ordering::Relaxed);
-        for later in [of(lighting_part_b_entry), of(lighting_part_c_entry)] {
-            begun(0);
-            assert!(behind(later));
-            begun(LIGHT_PART_A);
-            assert_eq!(behind(later), tier == 4, "of four they wait for A2");
-            begun(LIGHT_PART_A | LIGHT_PART_A2);
-            assert!(!behind(later));
-        }
-    }
-    begun(0);
-    assert!(behind(of(lighting_part_a2_entry)));
-    begun(LIGHT_PART_A);
-    assert!(!behind(of(lighting_part_a2_entry)));
-    assert!(behind(of(p11_part_b_entry)));
-    P11_BEGUN.store(P11_PART_A, Ordering::Release);
-    assert!(!behind(of(p11_part_b_entry)));
-    assert!(!behind(0x1234), "another phase");
+    let split = &SPLITS[0];
+    let [second, third] = pieces_for_a_test(0x7000, [4_000, 5_000, 6_000], false);
+    let of = |record, function| rank(record, function).map(|r| (r.us, r.first, r.behind));
+    steps::frame_started(0);
+    let early = names::PHASES[0].early_for_a_test();
+    early.iter().for_each(|steps| steps.store(0, SeqCst));
+    assert_eq!(of(0x7000, 0x1234), Some((15_000, true, false)));
+    assert_eq!((of(0x8000, second), of(0x8000, third)), (Some((11_000, false, true)), Some((6_000, false, true))));
+    assert_eq!(of(0x8000, 0x1234), None, "another phase");
+    // Each needs all before it begun, and what it needed in its first moments done.
+    split.begun.store(0b001, SeqCst);
+    assert_eq!((of(0x8000, second), of(0x8000, third)), (Some((11_000, false, false)), Some((6_000, false, true))));
+    split.begun.store(0b011, SeqCst);
+    assert_eq!(of(0x8000, third), Some((6_000, false, false)));
+    early[2].store(1 << 20, SeqCst);
+    assert_eq!(of(0x8000, third), Some((6_000, false, true)));
+    steps::say_done(0, 1 << 20);
+    assert_eq!(of(0x8000, third), Some((6_000, false, false)));
+    early[2].store(0, SeqCst);
+    // Not measured yet: a guess each.
+    split.takes.iter().for_each(|us| us.store(0, SeqCst));
+    assert_eq!(of(0x7000, 0).unwrap().0, 3 * PIECE_GUESS_US);
+    no_pieces_for_a_test();
+    assert_eq!(of(0x7000, second), None, "a frame that is whole");
 }
 
 // The waits.
 
-thread_local! {
-    /// What A had said when this thread bound the mirrors' constants.
-    static MIRRORS_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// In place of the title's functions, which a test has not.
-pub(super) fn mirrors_here() {
-    MIRRORS_AT.set(LIGHT_SYNC.flags.load(Ordering::Acquire));
-}
-
 #[test]
-fn part_c_begins_when_a_is_past_what_they_share_and_not_at_mark_47() {
+fn a_piece_waits_for_steps_ahead_of_it_and_the_wait_is_no_work_of_its_own() {
     let _one = nothing_in_flight();
-    for tier in [3, 4] {
-        LIGHT_SYNC.reset(0);
-        LIGHT_SYNC.signal(Turns::PASSED_46);
-        std::thread::scope(|s| {
-            let c = s.spawn(|| {
-                as_role(3, tier);
-                assert_eq!(on_light_at_63b4(), 0);
-                let there = Turns::PASSED_46 | Turns::PASSED;
-                assert_eq!(MIRRORS_AT.get() & there, there, "the mirrors' constants are A's when they are bound");
-                TLS_BLOCKED_US.get()
-            });
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            assert!(!c.is_finished(), "past mark 46 alone is too early");
-            LIGHT_SYNC.passed();
-            if tier == 4 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                assert!(!c.is_finished(), "A1 has the render targets' lock");
-                LIGHT_SYNC.signal(Turns::A1_DONE);
-            }
-            assert!(c.join().unwrap() > 10_000, "the wait is counted as none of the piece's work");
+    let first = as_piece(0, 0, 4);
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| {
+            let here = Here::of(0, 3, 4);
+            steps::begin(here);
+            assert!(!steps::wait(&here, 0));
+            assert!(steps::wait(&here, 0b11));
+            // Its own steps are not waited for.
+            names::needs(&here, steps::between(here.from, here.to));
+            assert!(steps::worked_us() < 20_000);
+            steps::waited_us()
         });
-        // Not waited for once it stands.
-        as_role(3, tier);
-        assert_eq!(on_light_at_63b4(), 0);
-    }
-    as_role(0, 0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!steps::at(0, 1));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!waits.is_finished(), "one of the two steps is not enough");
+        assert!(!steps::at(0, 2));
+        assert!(waits.join().unwrap() > 20_000);
+    });
+    assert_eq!(done(0), 0b11);
+    // A place come by again, or one of the other phase's, is none.
+    assert!(!steps::at(0, 1) && !steps::at(1, 5));
+    assert_eq!((done(0), steps::here().unwrap().step), (0b11, 2));
+    steps::left(&first);
+    assert_eq!(done(0), steps::before(steps::CUT_A2));
+    steps::forget();
 }
 
 #[test]
 fn a_waiter_of_an_older_frame_goes() {
     let _one = nothing_in_flight();
-    LIGHT_SYNC.reset(0);
-    let epoch = LIGHT_SYNC.epoch.load(Ordering::Acquire);
+    steps::frame_started(0);
     std::thread::scope(|s| {
-        let waits = s.spawn(|| LIGHT_SYNC.wait(epoch, Turns::A_DONE));
+        let waits = s.spawn(|| {
+            let here = Here::of(0, 1, 2);
+            steps::begin(here);
+            steps::wait(&here, 1)
+        });
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!waits.is_finished());
-        LIGHT_SYNC.reset(0);
-        waits.join().unwrap();
+        steps::frame_started(0);
+        assert!(waits.join().unwrap());
     });
 }
 
 #[test]
 fn each_piece_ends_at_its_cut_and_says_so() {
     let _one = nothing_in_flight();
-    let base = BASE.swap(0x7000_0000, Ordering::AcqRel);
+    let base = BASE.swap(0x7000_0000, SeqCst);
     let epilog = 0x7000_0000 + LIGHT_EPILOG;
-    let a_done = Turns::PASSED_46 | Turns::PASSED | Turns::A_DONE;
-    // (role, pieces) -> where it goes at 5120, 49 and 63B4, and what was said.
-    for (role, tier, ends, said) in [
-        (0, 0, [0, 0, 0], 0),
-        (1, 2, [0, epilog, 0], a_done),
-        (1, 3, [0, epilog, 0], a_done),
-        // Of four, A1 ends at the first cut and says nothing: A2 does.
-        (1, 4, [epilog, 0, 0], 0),
-        (4, 4, [0, epilog, 0], a_done),
-        (2, 2, [0, 0, 0], 0),
-        (2, 3, [0, 0, epilog], Turns::B_DONE),
-        (2, 4, [0, 0, epilog], Turns::B_DONE),
+    // (piece, pieces) -> where it goes at 5120, 49 and 63B4.
+    for (piece, pieces, ends) in [
+        (0, 1, [0, 0, 0]),
+        (0, 2, [0, epilog, 0]),
+        (1, 2, [0, 0, 0]),
+        (0, 3, [0, epilog, 0]),
+        (1, 3, [0, 0, epilog]),
+        (2, 3, [0, 0, 0]),
+        (0, 4, [epilog, 0, 0]),
+        (1, 4, [0, epilog, 0]),
+        (2, 4, [0, 0, epilog]),
+        (3, 4, [0, 0, 0]),
     ] {
-        LIGHT_SYNC.reset(0);
-        as_role(role, tier);
-        assert_eq!([on_light_at_5120(), on_light_at_49(), on_light_at_63b4()], ends, "role {role} of {tier}");
-        assert_eq!(LIGHT_SYNC.flags.load(Ordering::Acquire), said, "role {role} of {tier}");
+        let here = as_piece(0, piece, pieces);
+        assert_eq!([on_light_at_5120(), on_light_at_49(), on_light_at_63b4()], ends, "piece {piece} of {pieces}");
+        if ends != [0; 3] {
+            assert_eq!(done(0), steps::between(here.from, here.to), "piece {piece} of {pieces}");
+            assert!(steps::here().is_none(), "the title's epilogue is no piece's");
+        }
+        steps::forget();
     }
-    TLS_P11_ROLE.set(2);
+    as_piece(1, 1, 2);
     assert_eq!(on_p11_at_6d(), 0, "phase 11's second piece goes on");
-    BASE.store(base, Ordering::Release);
-    TLS_P11_ROLE.set(0);
-    as_role(0, 0);
+    steps::forget();
+    BASE.store(base, SeqCst);
 }
 
 #[test]
 fn a_piece_that_ends_by_any_path_lets_the_others_go() {
     let _one = nothing_in_flight();
-    SPLIT_INSTALLED.store(true, Ordering::Release);
+    SPLITS[0].placed.store(3, SeqCst);
     let light = fake_phase(0, IMAGE + LIGHT_FN, 1);
     let others = fake_others(IMAGE, 4);
     let ring: Vec<usize> = others.iter().map(|p| at(p)).chain([at(&light)]).collect();
-    assert!(inject_lighting_split(FakeList::new(&ring).addr(), IMAGE, 3));
+    assert_eq!(inject(0, FakeList::new(&ring).addr(), IMAGE, 3), Ok(()));
     let first = at(&light);
     let unwound = std::panic::catch_unwind(|| {
-        let part = begin(first, LIGHT_FN);
-        assert!(part.is_some() && TLS_LIGHT_ROLE.get() == 1);
+        let part = begin(first, LIGHT_FN, 0, 0);
+        assert!(part.is_some() && steps::here().is_some());
         panic!("a piece that unwinds ahead of its cut");
     });
-    assert!(unwound.is_err());
-    assert_eq!(TLS_LIGHT_ROLE.get(), 0);
-    assert_ne!(LIGHT_SYNC.flags.load(Ordering::Acquire) & Turns::A_DONE, 0, "who waits for it goes on");
-    assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_B | LIGHT_PART_C);
-    drop(begin(PART_B_PHASE.addr(), 0));
-    drop(begin(PART_C_PHASE.addr(), 0));
-    assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), 0);
-    // The first of four says it has left, and not that A is done.
-    LIGHT_SYNC.reset(0);
-    LIGHT_TIER.store(4, Ordering::Relaxed);
-    LIGHT_SRC_PHASE.store(first, Ordering::Release);
-    drop(begin(first, LIGHT_FN));
-    assert_eq!(LIGHT_SYNC.flags.load(Ordering::Acquire), Turns::A1_DONE);
-    // Another phase is none of it, and a second lighting is whole.
-    assert!(begin(at(&others[0]), 0x100).is_none());
-    assert!(begin(first, LIGHT_FN).is_some_and(|p| p.kind.light == 4));
-    SPLIT_INSTALLED.store(false, Ordering::Release);
-    assert!(begin(first, LIGHT_FN).is_none());
+    assert!(unwound.is_err() && steps::here().is_none());
+    assert_eq!(done(0), steps::before(steps::CUT_B), "who waits for it goes on");
+    assert_eq!(SPLITS[0].in_flight.load(SeqCst), 0b110);
+    drop(begin(SPLITS[0].records[1].addr(), 0, 0, 0));
+    drop(begin(SPLITS[0].records[2].addr(), 0, 0, 0));
+    assert_eq!(SPLITS[0].in_flight.load(SeqCst), 0);
+    // Its names went with it: the phase is looked at again.
+    names::PHASES[0].frame_ended(0, 3, "lighting");
+    assert!(matches!(names::PHASES[0].stays_whole(0, [2, 3]), Some(names::Whole::Again)));
 }
 
 // What the pieces share, in every order their steps can come in.
@@ -619,75 +614,47 @@ fn a_piece_that_ends_by_any_path_lets_the_others_go() {
 enum Step {
     Read(usize),
     Write(usize),
-    Signal(u32),
-    Wait(u32),
+    Done(u64),
+    Wait(u64),
 }
 
 /// What the lighting phase does to the words its pieces share, by where in the
 /// phase: the writes and reads found in the code its passes call. 0: the slots
 /// `0x8769d2c`, `0x8769dc4`; 1: `0x8d422a0`, `0x8d422b0`; 2: the batch
-/// renderer's, which the mirrors' pass uses too; 3: the lock on the render
-/// targets.
-const SHARED: [(usize, Step); 10] = [
-    (0x15B_511B, Step::Write(3)),
+/// renderer's, which the mirrors' pass uses too.
+const SHARED: [(usize, Step); 7] = [
     (0x15B_57E3, Step::Write(0)),
     (0x15B_57F2, Step::Read(1)),
-    (0x15B_5A10, Step::Read(1)),
     (0x15B_621B, Step::Write(2)),
-    (0x15B_63B5, Step::Read(3)),
     (0x15B_64FF, Step::Read(0)),
     (0x15B_64FF, Step::Write(1)),
     (0x15B_6C63, Step::Read(2)),
     (0x15B_6C75, Step::Write(2)),
 ];
 
-type Steps = Vec<(usize, Step)>;
-
-/// What the hooks add for `role` of `tier` pieces (the functions above;
-/// `each_piece_ends_at_its_cut_and_says_so` holds those at a cut to it).
-fn hooks(role: u8, tier: u8) -> Steps {
-    let mut out = Vec::new();
-    if role == 1 && tier == 4 {
-        out.push((LIGHT_EPILOG, Step::Signal(Turns::A1_DONE)));
-    }
-    if role == 4 || role == 1 && tier != 4 {
-        out.push((SITE_LIGHT_47.rva, Step::Signal(Turns::PASSED_46)));
-        if tier >= 3 {
-            out.push((SITE_LIGHT_5A86.rva, Step::Signal(Turns::PASSED_46 | Turns::PASSED)));
-        }
-        out.push((SITE_LIGHT_49.rva, Step::Signal(Turns::PASSED_46 | Turns::PASSED | Turns::A_DONE)));
-    }
-    if role == 2 {
-        out.push((SITE_LIGHT_49B.rva, Step::Wait(Turns::PASSED_46)));
-        out.push(match tier {
-            2 => (SITE_LIGHT_4E.rva, Step::Wait(Turns::A_DONE)),
-            _ => (SITE_LIGHT_63B4.rva, Step::Signal(Turns::B_DONE)),
-        });
-    }
-    if role == 3 {
-        out.push((SITE_LIGHT_63B4.rva, Step::Wait(Turns::PASSED | if tier == 4 { Turns::A1_DONE } else { 0 })));
-        out.push((SITE_LIGHT_6C53.rva, Step::Wait(Turns::A_DONE | Turns::B_DONE)));
-    }
-    out
-}
-
-/// The pieces of `tier`: the role, and the stretch of the phase it records.
-fn stretches(tier: u8) -> &'static [(u8, usize, usize)] {
-    match tier {
-        2 => &[(1, 0, LIGHT_B), (2, LIGHT_B, LIGHT_EPILOG)],
-        3 => &[(1, 0, LIGHT_B), (2, LIGHT_B, LIGHT_C), (3, LIGHT_C, LIGHT_EPILOG)],
-        _ => &[(1, 0, LIGHT_A2), (4, LIGHT_A2, LIGHT_B), (2, LIGHT_B, LIGHT_C), (3, LIGHT_C, LIGHT_EPILOG)],
-    }
-}
-
-/// The steps of each piece of `tier`, in the phase's order.
-fn program(tier: u8, hooks: impl Fn(u8, u8) -> Steps) -> Vec<Vec<Step>> {
-    let steps = |&(role, from, to): &(u8, usize, usize)| {
-        let mut steps: Steps = SHARED.into_iter().filter(|s| (from..to).contains(&s.0)).chain(hooks(role, tier)).collect();
-        steps.sort_by_key(|s| s.0);
-        steps.into_iter().map(|s| s.1).collect()
-    };
-    stretches(tier).iter().map(steps).collect()
+/// The steps of each of `pieces`, in the phase's order, with the waits `needs`.
+fn program(pieces: u8, needs: &[(u8, u64)]) -> Vec<Vec<Step>> {
+    let (bounds, n) = steps::bounds(0, pieces);
+    let rva = |step: u8| if step == 0 { 0 } else { steps::places(0)[usize::from(step) - 1].rva };
+    let waited: u64 = needs.iter().fold(0, |all, need| all | need.1);
+    (0..n)
+        .map(|piece| {
+            let (from, to) = (bounds[piece], bounds[piece + 1]);
+            let mut out = Vec::new();
+            for step in from..to {
+                if step > from {
+                    out.push(Step::Done(1 << (step - 1)));
+                }
+                out.extend(needs.iter().filter(|need| need.0 == step).map(|need| need.1 & steps::before(from)).filter(|&w| w != 0).map(Step::Wait));
+                let next = if step == 63 { usize::MAX } else { rva(step + 1) };
+                out.extend(SHARED.iter().filter(|s| (rva(step)..next).contains(&s.0)).map(|s| s.1));
+            }
+            out.push(Step::Done(1 << (to - 1)));
+            // (A step nobody waits for tells no orders apart.)
+            out.retain(|step| !matches!(step, Step::Done(bit) if bit & waited == 0));
+            out
+        })
+        .collect()
 }
 
 /// Runs the pieces in every order their steps can come in. `Ok` if each read
@@ -695,7 +662,7 @@ fn program(tier: u8, hooks: impl Fn(u8, u8) -> Steps) -> Vec<Vec<Step>> {
 /// not, or if no piece can go on.
 fn every_order(pieces: &[Vec<Step>]) -> Result<usize, String> {
     // The write each step makes or finds in the whole phase: the pieces one after the other.
-    let (mut last, mut made) = ([0u32; 4], 0);
+    let (mut last, mut made) = ([0u32; 3], 0);
     let mut whole: Vec<Vec<u32>> = Vec::new();
     for steps in pieces {
         let mut of = Vec::new();
@@ -713,29 +680,29 @@ fn every_order(pieces: &[Vec<Step>]) -> Result<usize, String> {
         whole.push(of);
     }
     let mut seen = std::collections::HashSet::new();
-    let mut left = vec![(vec![0usize; pieces.len()], [0u32; 4], 0u32)];
+    let mut left = vec![(vec![0usize; pieces.len()], [0u32; 3], 0u64)];
     while let Some(state) = left.pop() {
         if !seen.insert(state.clone()) {
             continue;
         }
-        let (at, words, flags) = state;
+        let (at, words, done) = state;
         let mut went = false;
         for (p, steps) in pieces.iter().enumerate() {
             let Some(&step) = steps.get(at[p]) else { continue };
-            let (mut words, mut flags) = (words, flags);
+            let (mut words, mut done) = (words, done);
             let write = whole[p][at[p]];
             match step {
                 Step::Read(word) if words[word] != write => {
                     return Err(format!("piece {p} finds word {word} as write {} left it, not {write}", words[word]));
                 }
-                Step::Wait(f) if flags & f != f => continue,
+                Step::Wait(steps) if done & steps != steps => continue,
                 Step::Write(word) => words[word] = write,
-                Step::Signal(f) => flags |= f,
+                Step::Done(steps) => done |= steps,
                 _ => {}
             }
             let mut at = at.clone();
             at[p] += 1;
-            left.push((at, words, flags));
+            left.push((at, words, done));
             went = true;
         }
         if !went && at.iter().zip(pieces).any(|(&a, steps)| a < steps.len()) {
@@ -747,56 +714,27 @@ fn every_order(pieces: &[Vec<Step>]) -> Result<usize, String> {
 
 #[test]
 fn in_every_order_the_pieces_read_what_the_whole_phase_reads() {
-    for tier in 2..=4 {
-        let orders = every_order(&program(tier, hooks)).unwrap_or_else(|e| panic!("{tier} pieces: {e}"));
-        assert!(orders > 10, "{tier} pieces: {orders} states");
+    for pieces in 2..=4 {
+        let orders = every_order(&program(pieces, &steps::NEEDS)).unwrap_or_else(|e| panic!("{pieces} pieces: {e}"));
+        assert!(orders > 10, "{pieces} pieces: {orders} states");
     }
 }
 
 #[test]
-fn without_a_wait_or_a_signal_some_order_goes_wrong() {
-    // Part C begins at mark 47 of A, as it would by what C itself reads.
-    let early = |role: u8, tier: u8| {
-        let mut steps = hooks(role, tier);
-        for (_, step) in &mut steps {
-            if let Step::Wait(flags) = step
-                && *flags & Turns::PASSED != 0
-            {
-                *flags = *flags & !Turns::PASSED | Turns::PASSED_46;
-            }
-        }
-        steps
-    };
-    for tier in [3, 4] {
-        assert!(every_order(&program(tier, early)).unwrap_err().contains("word 1"), "{tier} pieces");
-    }
-    // One of them left out. The wait at 49B is for what is bound by name,
-    // which is not in this model (of two pieces it is for the lock on the
-    // render targets too); the signals ahead of the cut say early what the one
-    // at the cut says again.
-    let spare = |tier: u8, site: usize| {
-        site == SITE_LIGHT_47.rva || site == SITE_LIGHT_5A86.rva || site == SITE_LIGHT_49B.rva && tier != 2
-    };
-    let mut needed = 0;
-    for tier in 2..=4u8 {
-        for &(role, _, _) in stretches(tier) {
-            for (n, (site, step)) in hooks(role, tier).into_iter().enumerate() {
-                let without = |r: u8, t: u8| {
-                    let mut steps = hooks(r, t);
-                    if r == role {
-                        steps.remove(n);
-                    }
-                    steps
-                };
-                let ran = every_order(&program(tier, without));
-                assert_eq!(ran.is_ok(), spare(tier, site), "{step:?} of role {role} of {tier} at {site:#x}: {ran:?}");
-                needed += usize::from(ran.is_err());
-            }
+fn without_one_of_the_waits_some_order_goes_wrong() {
+    for pieces in 2..=4 {
+        for left_out in 0..steps::NEEDS.len() {
+            let mut needs = steps::NEEDS.to_vec();
+            needs.remove(left_out);
+            let ran = every_order(&program(pieces, &needs));
+            // (In two pieces the mirrors and the phase's end are in one.)
+            assert_eq!(ran.is_ok(), pieces == 2 && left_out == 1, "{pieces} pieces without {left_out}: {ran:?}");
         }
     }
-    // Two: A's end, B's two waits. Three: A's end, B's end, C's two waits.
-    // Four: A1's end too.
-    assert_eq!(needed, 3 + 4 + 5);
+    // One step short: the last read of what C writes is in the last step waited for.
+    let mut needs = steps::NEEDS.to_vec();
+    needs[0].1 &= !(1 << (63 - needs[0].1.leading_zeros()));
+    assert!(every_order(&program(4, &needs)).unwrap_err().contains("word 1"));
 }
 
 // What a later piece is given.
@@ -839,117 +777,47 @@ fn clear_p11_rt_active_flag_clears_only_active_state() {
 }
 
 #[test]
-fn one_missing_barrier_is_visible_even_when_the_average_rounds_to_zero() {
+fn the_line_in_the_log_says_how_many_frames_were_split_and_why_not() {
     let _one = nothing_in_flight();
-    ENDS[1].store(900, Ordering::Relaxed);
-    NO_LIST.store(1, Ordering::Relaxed);
-    let line = report_line();
-    assert!(
-        line.contains("0.00 pieces begun without their barrier"),
-        "{line}"
-    );
-    assert!(
-        line.contains("missing barriers: total=1 (lighting: no_context=0 list_failures=1;"),
-        "{line}"
-    );
-    let next = report_line();
-    assert!(next.contains("missing barriers: total=0 ("), "{next}");
-}
-
-#[test]
-fn a_missing_context_counts_as_a_missing_barrier() {
-    let _one = nothing_in_flight();
-    ENDS[1].store(1, Ordering::Relaxed);
-    as_role(4, 4);
-    // SAFETY: with no context and an early cut, no title address is used.
-    unsafe { bind_common(0, 0, true) };
-    as_role(0, 0);
-    let line = report_line();
-    assert!(
-        line.contains("1.00 pieces begun without their barrier"),
-        "{line}"
-    );
-    assert!(
-        line.contains("missing barriers: total=1 (lighting: no_context=1 list_failures=0;"),
-        "{line}"
-    );
-}
-
-#[test]
-fn phase_11_missing_barriers_are_counted_without_lighting_frames() {
-    let _one = nothing_in_flight();
-    SPLIT_11.store(3, Ordering::Relaxed);
-    TLS_P11_ROLE.set(2);
-    note_missing_barrier(&NO_CONTEXT, &P11_NO_CONTEXT);
-    note_missing_barrier(&NO_LIST, &P11_NO_LIST);
-    note_missing_barrier(&NO_LIST, &P11_NO_LIST);
-    TLS_P11_ROLE.set(0);
-    let line = report_line();
-    assert!(
-        line.contains("1.00 pieces begun without their barrier"),
-        "{line}"
-    );
-    assert!(
-        line.contains("missing barriers: total=3 (lighting: no_context=0 list_failures=0;"),
-        "{line}"
-    );
-    assert!(
-        line.contains("phase 11: no_context=1 list_failures=2)"),
-        "{line}"
-    );
-    let next = report_line();
-    assert!(next.contains("missing barriers: total=0 ("), "{next}");
-}
-
-#[test]
-fn missing_barrier_rate_counts_both_split_phases() {
-    let _one = nothing_in_flight();
-    ENDS[1].store(2, Ordering::Relaxed);
-    SPLIT_11.store(3, Ordering::Relaxed);
-    NO_LIST.store(1, Ordering::Relaxed);
-    P11_NO_CONTEXT.store(1, Ordering::Relaxed);
-    REPLAYED.store(5, Ordering::Relaxed);
-    let line = report_line();
-    assert!(
-        line.contains("per split phase 1.00 shared tables"),
-        "{line}"
-    );
-    assert!(
-        line.contains("0.40 pieces begun without their barrier"),
-        "{line}"
-    );
-    assert!(line.contains("missing barriers: total=2 ("), "{line}");
-}
-
-#[test]
-fn the_mirrors_constants_lie_as_the_title_lays_them() {
-    let flags = mirror_flags(0x1234_5678);
-    assert_eq!((flags.0, size_of_val(&flags), align_of_val(&flags)), ([0x1234_5678, 0, 0, 0], 16, 16));
-    let mut taus = [2.0f32, 4.0].into_iter();
-    let blend = mirror_blend([1.0, 2.0, 3.0, 4.0, 5.0], 1.0, || taus.next().unwrap(), f32::exp);
-    assert_eq!((size_of_val(&blend), align_of_val(&blend)), (48, 16));
-    assert_eq!(blend.0, [1.0, 2.0, 3.0, 4.0, 5.0, 0.0, 0.0, 0.0, (-0.5f32).exp(), (-0.5f32).exp(), 0.0, 0.0]);
-}
-
-#[test]
-fn a_changed_draw_state_is_seen_by_its_field() {
-    let mut gctx = vec![0u8; 0x1_2400];
-    let mut tls = vec![0u8; 0x12C0];
-    let of = |gctx: &mut Vec<u8>, tls: &mut Vec<u8>| {
-        // SAFETY: the test's own memory, past every field.
-        unsafe { state_of(gctx.as_mut_ptr() as usize, tls.as_mut_ptr() as usize) }
-    };
-    let start = of(&mut gctx, &mut tls);
-    for (i, (at, size)) in STATE.into_iter().enumerate() {
-        // Its last byte is in it, the one behind is not.
-        gctx[at + size - 1] = 1;
-        assert_eq!(differ(start, of(&mut gctx, &mut tls)), 1 << i, "+{at:#x}");
-        gctx[at + size - 1] = 0;
+    let split = &SPLITS[0];
+    split.placed.store(4, SeqCst);
+    report_line(0, split);
+    // Two frames in pieces, one whole.
+    let frames: [(bool, &[(u64, u64)]); 3] = [
+        (true, &[(4_000, 12_000), (4_500, 10_500), (5_000, 15_000), (9_000, 17_000)]),
+        (true, &[(6_000, 20_000)]),
+        (false, &[(5_000, 37_000)]),
+    ];
+    for (split_frame, spans) in frames {
+        split.counts.frame_started();
+        for &(from, to) in spans {
+            split.counts.recorded(from, to, to - from);
+        }
+        split.counts.frame_ended(split_frame);
     }
-    gctx[0x1_237A] = 1;
-    assert_eq!(differ(start, of(&mut gctx, &mut tls)), 0);
-    tls[VIEWPORT_AT] = 1;
-    assert_eq!(differ(start, of(&mut gctx, &mut tls)), 1 << STATE.len());
+    // A frame without the phase counts for nothing.
+    split.counts.frame_started();
+    split.counts.frame_ended(false);
+    split.counts.whole[Whole::Learning as usize].store(1, SeqCst);
+    for (at, us) in split.counts.piece[3].iter().zip([18_000, 16_000, 1_000]) {
+        at.store(us, SeqCst);
+    }
+    split.counts.no_barrier[1].store(1, SeqCst);
+    let line = report_line(0, split);
+    for says in [
+        "lighting in 4 pieces in 2 frames, 5.00 to 18.50 ms, 23.00 ms of work",
+        "9.0+8.0 (0.5)",
+        "whole in 1 frames (1 looked at first), 5.00 to 37.00 ms, 32.00 ms of work",
+        "1 pieces without their barrier (no context 0, no list 1)",
+        "wrong: 0 names",
+    ] {
+        assert!(line.contains(says), "{says:?} in {line}");
+    }
+    assert!(report_line(0, split).contains("in 0 frames"), "each line is about its own time");
+    split.placed.store(0, SeqCst);
+    for (i, (why, _)) in WHOLES.iter().enumerate() {
+        assert_eq!(*why as usize, i);
+    }
 }
 
 #[test]
@@ -968,20 +836,21 @@ fn only_an_earlier_piece_of_the_same_phase_lost_its_turn_at_a_block() {
 #[test]
 fn a_block_first_bound_by_a_later_piece_is_made_up_for_once() {
     let _one = nothing_in_flight();
-    // Block 5: first bound by B, then by A, which has lost its turn.
-    as_role(2, 2);
-    let base = BASE.swap(1, Ordering::AcqRel);
+    // Block 5: first bound by the third piece, then by the first, which has lost its turn.
+    as_piece(0, 2, 4);
     assert_eq!(block_bound(0, 5, false, || 7), 7);
-    BASE.store(base, Ordering::Release);
-    assert_eq!(BLOCK_BY[5].load(Ordering::Relaxed), 0x13);
+    assert_eq!(BLOCK_BY[5].load(SeqCst), 0x13);
     assert!(!lost_block(5), "its own");
-    as_role(1, 2);
-    assert!(lost_block(5) && !lost_block(6) && !lost_block(BLOCKS));
+    as_piece(0, 0, 4);
+    assert!(watches_blocks() && lost_block(5) && !lost_block(6) && !lost_block(BLOCKS));
     TLS_REPLAYED.set(1 << 5);
     assert!(!lost_block(5), "once for a piece");
-    BLOCK_BY[5].store(0, Ordering::Relaxed);
     TLS_REPLAYED.set(0);
-    as_role(0, 0);
+    as_piece(0, 0, 1);
+    assert!(!lost_block(5), "a whole phase has its turn");
+    BLOCK_BY[5].store(0, SeqCst);
+    steps::forget();
+    assert!(!watches_blocks());
 }
 
 // The stubs. A title function whose call was replaced by a `jmp` to the stub
@@ -1087,29 +956,35 @@ fn each_piece_writes_its_own_viewport_and_the_whole_phase_the_titles() {
     let mut kept = 0;
     // SAFETY: the stub called as at its site, the viewport kept at the same
     // place of the stack; a whole viewport to copy.
-    let mut site = |role| unsafe {
-        as_role(role, 4);
+    let mut site = |piece: Option<u8>| unsafe {
+        if let Some(piece) = piece {
+            as_piece(0, piece, 4);
+        }
         let set = leonida_test_site_vp(original, &raw mut kept);
-        as_role(0, 0);
+        steps::forget();
         (set, kept)
     };
-    assert_eq!(site(0), (original, original));
-    let copies: Vec<usize> = (1..=4)
-        .map(|role| {
-            let (set, kept) = site(role);
+    assert_eq!(site(None), (original, original));
+    let copies: Vec<usize> = (0..4)
+        .map(|piece| {
+            let (set, kept) = site(Some(piece));
             assert_eq!(set, kept);
             // SAFETY: the piece's own copy, this test's alone meanwhile.
             let copy = unsafe { std::slice::from_raw_parts_mut(set as *mut u8, VIEWPORT_SIZE) };
             assert_eq!(copy, titles);
-            copy.fill(role);
+            copy.fill(piece);
             set
         })
         .collect();
-    for (role, &copy) in (1u8..).zip(&copies) {
+    for (piece, &copy) in (0u8..).zip(&copies) {
         // SAFETY: as above.
-        assert!(unsafe { std::slice::from_raw_parts(copy as *const u8, VIEWPORT_SIZE) }.iter().all(|&b| b == role));
+        assert!(unsafe { std::slice::from_raw_parts(copy as *const u8, VIEWPORT_SIZE) }.iter().all(|&b| b == piece));
     }
     assert_eq!(titles, [0xAB; VIEWPORT_SIZE]);
+    as_piece(0, 0, 1);
+    // SAFETY: as above.
+    assert_eq!(unsafe { leonida_test_site_vp(original, &raw mut kept) }, original, "the whole phase has the title's");
+    steps::forget();
 }
 
 #[test]
@@ -1123,7 +998,7 @@ fn the_scene_colours_use_is_stated_for_a_live_texture_alone() {
     let texture = std::cell::UnsafeCell::new([0u16; 12]);
     let at = texture.get() as usize;
     // SAFETY: the test's own memory, as long as what is read there.
-    let mut says = |texture: usize, id: u16| unsafe {
+    let says = |texture: usize, id: u16| unsafe {
         let view = [0usize, texture, 0x0605_0403_0201_FFFF];
         ((at + 0x12) as *mut u16).write(id);
         (gctx as *mut [usize; 4]).write([0; 4]);
@@ -1170,12 +1045,55 @@ fn a_piece_that_ends_goes_to_the_epilogue_with_the_stack_of_the_site() {
     let _one = nothing_in_flight();
     // The epilogue where the stub looks for it.
     let base = BASE.swap((leonida_test_epilog_49 as *const () as usize).wrapping_sub(LIGHT_EPILOG), Ordering::AcqRel);
-    LIGHT_SYNC.reset(0);
-    as_role(1, 2);
-    // SAFETY: the stub jumps to the test's epilogue, as the role says.
+    as_piece(0, 0, 2);
+    // SAFETY: the stub jumps to the test's epilogue, as the piece says.
     let left = unsafe { leonida_test_site_49(1, 2) };
     BASE.store(base, Ordering::Release);
-    as_role(0, 0);
     assert_eq!(left, 0x49);
-    assert_ne!(LIGHT_SYNC.flags.load(Ordering::Acquire) & Turns::A_DONE, 0);
+    assert_eq!(done(0), steps::before(steps::CUT_B));
+}
+
+#[test]
+fn a_step_is_said_with_the_calls_arguments_kept_and_its_function_called() {
+    type Called = extern "system" fn(u64, f32, u64, f64, u64) -> u64;
+    extern "system" fn target(a: u64, b: f32, c: u64, d: f64, e: u64) -> u64 {
+        a ^ (u64::from(b.to_bits()) << 8) ^ c.rotate_left(3) ^ d.to_bits().rotate_left(5) ^ e.rotate_left(7)
+    }
+    let _one = nothing_in_flight();
+    // SAFETY: the stub of that number, called as the title calls `target`.
+    let stub_of = |number: usize| unsafe { std::mem::transmute::<usize, Called>(leonida_step_stubs as *const () as usize + number * 16) };
+    let before = STEP_TARGETS.each_ref().map(|at| at.load(SeqCst));
+    let e = u64::MAX / 3;
+    for (phase, step) in [(0, 1), (0, 2), (0, 13), (1, 2), (1, 14)] {
+        let number = stub(phase, step);
+        STEP_TARGETS[number].store(target as *const () as usize, SeqCst);
+        let f = stub_of(number);
+        let here = as_piece(phase, 0, 2);
+        assert_eq!(f(0x1234_5678_9ABC_DEF0, 1.5, 77, -2.25, e), target(0x1234_5678_9ABC_DEF0, 1.5, 77, -2.25, e));
+        assert_eq!((done(phase), steps::here().unwrap().step), (steps::before(step), step));
+        steps::left(&here);
+        steps::forget();
+        // Who records nothing that is looked at goes through.
+        assert_eq!(f(1, 2.0, 3, 4.0, 5), target(1, 2.0, 3, 4.0, 5));
+    }
+    // The mirrors' pass: the third piece waits for the second there.
+    STEP_TARGETS[STUB_MIRRORS].store(target as *const () as usize, SeqCst);
+    let f = stub_of(STUB_MIRRORS);
+    names::PHASES[0].frame_started(0, 4);
+    steps::frame_started(0);
+    std::thread::scope(|s| {
+        let waits = s.spawn(move || {
+            steps::begin(Here::of(0, 2, 4));
+            let result = f(9, 8.0, 7, 6.0, 5);
+            steps::forget();
+            result
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!waits.is_finished());
+        steps::say_done(0, steps::MIRRORS_NEED);
+        assert_eq!(waits.join().unwrap(), target(9, 8.0, 7, 6.0, 5));
+    });
+    for (at, before) in STEP_TARGETS.iter().zip(before) {
+        at.store(before, SeqCst);
+    }
 }
