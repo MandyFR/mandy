@@ -1030,6 +1030,9 @@ fn look_after() {
 }
 
 #[cfg(test)]
+mod series;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

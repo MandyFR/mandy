@@ -147,6 +147,12 @@ pub(crate) fn idle<T>(
     Ok(done)
 }
 
+/// `f` with the graphics queue, for a test's own work behind what the layer sent.
+#[cfg(test)]
+pub(crate) fn test_graphics<R>(f: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> R) -> R {
+    super::host().expect("a D3D12 device").with_queue(crate::queues::GRAPHICS, f)
+}
+
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 
