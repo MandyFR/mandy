@@ -24,7 +24,9 @@
 //! the shader is the one without the filters (`LEONIDA_GRADE` undefined,
 //! the source unchanged). Any filter on draws the first plane through the
 //! shader's variant with them, a pixel shader over the picture once per
-//! present.
+//! present. That shader is made on a thread of its own, when the settings menu
+//! opens or at the start with a filter on (`crate::planes::make_ready`): until
+//! it is there the picture is shown without them, and no present waits.
 //!
 //! # The working colour
 //!
