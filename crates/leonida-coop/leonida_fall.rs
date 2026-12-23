@@ -338,6 +338,11 @@ const TUMBLES: u32 = 6;
 
 /// Whether a character's body is left to gravity and blows. The mark that was asked for before is of another part.
 fn body_tumbles(base: u64, rvas: &RvaTable, number: u32) -> bool {
+    body_state(base, rvas, number) == Some(TUMBLES)
+}
+
+/// The state of a character's body, if it can be read.
+fn body_state(base: u64, rvas: &RvaTable, number: u32) -> Option<u32> {
     type PartOf = extern "system" fn(u32) -> u64;
     let find = || {
         let at = (base + Some(rvas.leonida_rva(BODY_PART_START.name)).filter(|rva| *rva != 0)?) as usize;
@@ -352,8 +357,8 @@ fn body_tumbles(base: u64, rvas: &RvaTable, number: u32) -> bool {
     };
     #[cfg(test)]
     let part_of = find();
-    let Some(part) = part_of.map(|f| f(number)).filter(|part| *part > 0x10000) else { return false };
-    trainer::safe_read::<u32>((part + BODY_STATE) as usize).is_some_and(|state| state & 0xF == TUMBLES)
+    let part = part_of.map(|f| f(number)).filter(|part| *part > 0x10000)?;
+    trainer::safe_read::<u32>((part + BODY_STATE) as usize).map(|state| state & 0xF)
 }
 
 /// The speed that brings a tumbling character to its player, who tumbles at `vel`; none while it is near enough.
