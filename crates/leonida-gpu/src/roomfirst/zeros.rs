@@ -88,6 +88,8 @@ pub(super) fn give(heaps: &[ID3D12Heap], how: ZeroPool) -> Result<f64, String> {
         list.Close().map_err(fail)?;
         let lists = [Some(list.cast::<ID3D12CommandList>().map_err(fail)?)];
         crate::host::sendprep::on_graphics(host, |queue| {
+            // (pagein: not gated: the list names buffers of the layer's own alone, no texture still paged in; this
+            // thread waits for it, and would for those.)
             queue.ExecuteCommandLists(&lists);
             queue.Signal(&fence, 1)
         })
