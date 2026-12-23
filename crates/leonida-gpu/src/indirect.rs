@@ -70,7 +70,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 4;
+static const uint SPLIT = 6;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -460,14 +460,17 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them. Four parts hold the final gather at every
+/// and the bytes between them. Six parts hold the final gather at every
 /// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
-/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
-/// hold runs its first 65,535 groups alone (the clamp), so the tiles after
-/// them keep what they showed before. The margin is thin: 3840x2160 is the
-/// most the layer renders at, and its 240x136 tiles (rows rounded up) are
-/// 261,120 groups, 1,020 under the 262,140 the parts hold.
-pub(crate) const SPLIT: u32 = 4;
+/// 2960x1664, 259,200 at 3840x2160 and 345,600 at 5120x2160, and a record
+/// over what the parts hold runs its first 65,535 groups alone (the clamp),
+/// so the tiles after them keep what they showed before. (Six, for the wide
+/// render: from another port, docs/credits.md.)
+pub(crate) const SPLIT: u32 = 6;
+/// The parts executed in a picture of at most 3840x2160: its 240x136 tiles
+/// (rows rounded up) are 261,120 groups, 1,020 under the 262,140 these hold.
+/// The two others would run empty ([`parts_in`]).
+const PARTS_IN_4K: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -500,8 +503,8 @@ const CHECK: u32 = 8;
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
 /// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
-/// says it can pass them.
+/// most 3840x2160, 240 x 136 tiles of 16 pixels, and 5120x2160, 320 x 135
+/// of them), or that nothing read says it can pass them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
     /// The CPU writes the count and caps it: the batch cull's blocks
@@ -511,7 +514,8 @@ pub(crate) enum Bound {
     /// own (the classified gathers, at most 9,180 at 2160p; the
     /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
     Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    /// The writer adds once per 16x16 tile of the screen (at most 32,640 at
+    /// 3840x2160, 43,520 at 5120x2160).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -538,21 +542,29 @@ enum Groups {
 
 impl Groups {
     /// The parts of [`PART`] groups such a record can fill in a picture of
-    /// `width` x `height`, at most [`SPLIT`]; [`SPLIT`] where the size is not
-    /// known.
+    /// `width` x `height`, at most [`SPLIT`]; as many as such a picture has
+    /// ([`parts_in`]) by content, or where the size is not known.
     fn parts(self, [width, height]: [u32; 2]) -> u32 {
         if width == 0 || height == 0 {
-            return SPLIT;
+            return parts_in([width, height]);
         }
         let tiles = |side: u32| u128::from(width.div_ceil(side)) * u128::from(height.div_ceil(side));
         let most = match self {
             Groups::Tile8 => tiles(8),
             Groups::Quarters => tiles(16) * 4,
             Groups::Gather => tiles(16) * 8,
-            Groups::Content => return SPLIT,
+            Groups::Content => return parts_in([width, height]),
         };
         most.div_ceil(u128::from(PART)).clamp(1, u128::from(SPLIT)) as u32
     }
+}
+
+/// The parts a record is executed in where nothing smaller is known of it,
+/// in a picture of `width` x `height` (0: not known): [`SPLIT`] where the
+/// picture has more tiles than 3840x2160, else [`PARTS_IN_4K`].
+fn parts_in([width, height]: [u32; 2]) -> u32 {
+    let tiles = u128::from(width.div_ceil(16)) * u128::from(height.div_ceil(16));
+    if tiles * 8 > u128::from(PARTS_IN_4K * PART) { SPLIT } else { PARTS_IN_4K }
 }
 
 /// The largest picture the title told its upscaler it renders or asks for,
@@ -569,7 +581,7 @@ pub(crate) fn renders(sizes: [[u32; 2]; 2]) {
 }
 
 /// The parts an indirect dispatch of program `hash`, one of [`OVER`], runs in:
-/// [`SPLIT`]; with `LEONIDA_SMART_SPLIT` the parts the largest picture the
+/// [`parts_in`]; with `LEONIDA_SMART_SPLIT` the parts the largest picture the
 /// title may render can fill, 1 for a record executed as the title made it,
 /// with no clamp ahead of it and no wait for one. The largest picture is, along
 /// each axis, the larger of the swap chain's ([`crate::host::output_size`]) and
@@ -577,11 +589,12 @@ pub(crate) fn renders(sizes: [[u32; 2]; 2]) {
 /// another port (docs/credits.md), which takes the swap chain's.
 pub(crate) fn parts_of(hash: &str) -> u32 {
     let groups = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Groups::Content, |i| OVER[i].1);
-    if !crate::perf_flags::smart_split() {
-        return SPLIT;
-    }
     let rendered = RENDERED.each_ref().map(|side| side.load(std::sync::atomic::Ordering::Relaxed));
-    groups.parts(largest(crate::host::output_size(), rendered))
+    let picture = largest(crate::host::output_size(), rendered);
+    if !crate::perf_flags::smart_split() {
+        return parts_in(picture);
+    }
+    groups.parts(picture)
 }
 
 /// The larger side along each axis of the swap chain's picture (`w << 32 | h`)
@@ -613,7 +626,7 @@ const OVER: &[(&str, Groups)] = &[
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{Groups, OVER, SPLIT, bounded, largest};
+    use super::{Groups, OVER, SPLIT, bounded, largest, parts_in};
 
     #[test]
     fn a_picture_s_size_bounds_the_parts() {
@@ -629,14 +642,19 @@ mod parts_tests {
             ([3840, 2160], [2, 2, 4]),
             ([3840, 2176], [2, 2, 4]),
             ([5120, 1440], [2, 2, 4]),
-            ([u32::MAX, u32::MAX], [4, 4, 4]),
+            ([5120, 2160], [3, 3, 6]),
+            ([5120, 2176], [3, 3, 6]),
+            ([u32::MAX, u32::MAX], [6, 6, 6]),
             // Not known: as many as ever.
             ([0, 1080], [4, 4, 4]),
             ([0, 0], [4, 4, 4]),
         ] {
             assert_eq!([Tile8, Quarters, Gather].map(|g| g.parts(size)), parts, "{size:?}");
-            assert_eq!(Content.parts(size), SPLIT);
+            assert_eq!(Content.parts(size), parts_in(size));
         }
+        // A picture of 4K and below is executed in as many parts as ever; a wider one in all there is room for.
+        assert_eq!([[0, 0], [1920, 1080], [3840, 2176], [5120, 1440]].map(parts_in), [4; 4]);
+        assert_eq!([[3840, 2400], [5120, 2160], [u32::MAX, u32::MAX]].map(parts_in), [SPLIT; 3]);
         // The last group of a part, and the first of the next.
         assert_eq!([65_535, 65_536].map(|n| Tile8.parts([8 * n, 8])), [1, 2]);
         assert_eq!([16_383, 16_384].map(|n| Quarters.parts([16 * n, 16])), [1, 2]);
@@ -1071,13 +1089,13 @@ mod clamp_shader_tests {
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
-        // 2b. One group more than the parts hold (262,141): the clamp.
+        // 2b. One group more than the parts hold (393,211): the clamp.
         let (over_src, over_src_p) = make_shared(256);
         let (over_dst, over_dst_p) = make_shared(256);
         let (over_budget, over_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *over_src_p.add(0) = 262_141;
+            *over_src_p.add(0) = 393_211;
             *over_src_p.add(1) = 1;
             *over_src_p.add(2) = 1;
         }
@@ -1221,18 +1239,19 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 3 x 65535 + 62595 = 259200, four parts).
+            // Verify Case 2 (compute split: 3 x 65535 + 62595 = 259200, four parts and two empty).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(6), *split_dst_p.add(7), *split_dst_p.add(8)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(9), *split_dst_p.add(10), *split_dst_p.add(11)), (62_595, 1, 1));
+            assert_eq!((*split_dst_p.add(12), *split_dst_p.add(15)), (0, 0));
             assert_eq!(*split_budget_p.add(0), 259_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
             // Verify Case 2b (over the parts: the first 65,535 groups alone, the others empty, counted as changed).
             assert_eq!((*over_dst_p.add(0), *over_dst_p.add(1), *over_dst_p.add(2)), (65_535, 1, 1));
-            for part in 1..4 {
+            for part in 1..SPLIT as usize {
                 assert_eq!(*over_dst_p.add(part * 3), 0, "part {part} of a clamped record is empty");
             }
             assert_eq!(*over_budget_p.add(0), 65_535 * 64);
