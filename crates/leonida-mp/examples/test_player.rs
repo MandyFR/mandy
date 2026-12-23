@@ -13,6 +13,8 @@
 //! does, which a host of today turns away. The invitation is not in what it prints.
 //! Only 127.0.0.1 and private IPv4 addresses are accepted. Its texts are French, like its options.
 
+#[path = "test_player/brawl.rs"]
+mod brawl;
 #[path = "test_player/burning.rs"]
 mod burning;
 #[path = "test_player/doors.rs"]
@@ -96,6 +98,9 @@ Faux joueur de test pour le multijoueur.
                       hélicoptère
     --garees N        N voitures garées de plus en cercles, de 45 m à 90 m, rouges, vertes et bleues
                       (0 ; 150 au plus) ; la première, à 45 m à l'est, est sur le toit 10 s sur 20
+    --bagarre         avec --passants : le premier passant tombe à 5 s de chaque demi-minute et se relève à
+                      8 s, le deuxième meurt à 15 s ; les coups de l'invité et ce qu'il fait aux passants
+                      sont dits
     --feu             de 10 s à 20 s de chaque demi-minute, deux passants et une des voitures garées brûlent
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
@@ -123,6 +128,10 @@ Faux joueur de test pour le multijoueur.
                                  les 10 s : arrêtée puis en marche, à 30 puis 80 km/h, vers 20 m puis 150 m de
                                  l'hôte (80 s en tout, recommencé). Chaque choc est dit, avec sa distance. Pour la
                                  mesure du choc : LEONIDA_ONLINE_SHOCKS=1 chez l'hôte
+                      frappe     va contre le passant le plus proche de l'hôte et le frappe toutes les 3 s, 15 de vie
+                                 à chaque fois ; un coup sur trois le met au sol. Il refait le dernier coup de
+                                 l'hôte : frappez une fois devant lui, ou --coup 0xCLE. Il dit aussi quels
+                                 passants l'hôte annonce au sol, relevés ou morts
                       helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
                                  260 m, revient et se pose (60 s au moins pour tout voir)
                       course     marche, puis fait la course que l'hôte lance (F1 > En ligne >
@@ -192,6 +201,8 @@ pub enum Scenario {
     Skid,
     /// Runs into the cars of the host's streets.
     Ram,
+    /// Hits the nearest of the host's passers-by.
+    Brawl,
     Fly,
     Race,
     Heights,
@@ -233,6 +244,7 @@ impl Scenario {
             "usure" => Self::Wear,
             "glisse" => Self::Skid,
             "belier" => Self::Ram,
+            "frappe" => Self::Brawl,
             "helico" => Self::Fly,
             "course" => Self::Race,
             "hauteur" => Self::Heights,
@@ -273,6 +285,8 @@ pub struct Config {
     pub scenario: Scenario,
     /// The model of the object of [`Scenario::Things`].
     pub object: Option<u64>,
+    /// The move of [`Scenario::Brawl`], by the title's key; without one, the last the host made.
+    pub blow: Option<u32>,
     pub outfit: Outfit,
     /// Those of the host's vehicle, for [`Scenario::Ride`], and how long a ride is.
     pub places: u8,
@@ -319,6 +333,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut players = 1;
     let mut scenario = Scenario::Walk;
     let mut object = None;
+    let (mut blow, mut brawls) = (None, false);
     let mut outfit = Outfit::Own;
     let mut places = PLACES;
     let mut ride = None;
@@ -372,6 +387,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                     .ok_or("--players : un nombre de 1 à 7")?;
             }
             "--objet" => object = Some(model(&arg, &value()?)?),
+            "--coup" => {
+                let key = model(&arg, &value()?)?;
+                blow = Some(u32::try_from(key).map_err(|_| "--coup : une clé de 32 bits".to_owned())?);
+            }
+            "--bagarre" => brawls = true,
             "--passants" => people = Some(model(&arg, &value()?)?),
             "--avion" => aircraft = model(&arg, &value()?)?,
             "--garees" => parked = value()?.parse().map_err(|_| "--garees : un nombre".to_owned())?,
@@ -403,7 +423,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     }
     if let Some(secret) = hosts {
         let parked = parked.min(150);
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns }));
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls }));
     }
     let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {
@@ -414,6 +434,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         players,
         scenario,
         object,
+        blow,
         outfit,
         places,
         ride,

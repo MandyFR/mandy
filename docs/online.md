@@ -274,6 +274,14 @@ was knocked over at the guest's alone is put as the host's is after half a secon
 as drive within 150 m in a busy street; fewer when the guest's game labours or has little room for people. They are not the
 host's very people, but some of those around, and not the same for every car (`leonida_drivers.rs`).
 
+**Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
+the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
+them. Whose body goes loose at the host's goes loose at the guests' in the same instant, lies where the true one does and
+gets up with it; who dies there dies here. Whom a guest knocks down, by hand or with a car, goes down at the host's, and
+the street there runs from that guest's character and not from the host's; what a blow took from somebody counts once, as
+the one who struck says (`crates/leonida-coop/leonida_blows.rs`, `crates/leonida-mp/src/blows.rs`). Two of the very same
+move without a pause between them are seen as one.
+
 **Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
 as the host's are sent, and never further than the host told of all there is, and the title is told that nothing parks there, as its missions tell it; both are undone
 when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the

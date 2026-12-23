@@ -20,6 +20,7 @@ use crate::spoken::Spoken;
 use crate::throws::Throws;
 use crate::visit::{Borrowed, TURN, Visit};
 use crate::wears::Wears;
+use crate::brawl::Brawl;
 use crate::ram::Ram;
 use crate::skid::{Skid, Slid};
 use crate::{Config, Scenario};
@@ -292,6 +293,7 @@ pub struct Player {
     car: u64,
     skid: Skid,
     ram: Ram,
+    brawl: Brawl,
     slid: Option<Slid>,
     /// When the engine's life was said last.
     lives_said: Option<f32>,
@@ -372,6 +374,7 @@ impl Player {
             car: CAR,
             skid: Skid::default(),
             ram: Ram::default(),
+            brawl: Brawl::new(config.blow),
             slid: None,
             lives_said: None,
             sent: 0,
@@ -583,6 +586,10 @@ impl Player {
             MycpPacket::Doors(p) if self.scenario == Scenario::Doors && self.host_id == Some(p.peer_id) => {
                 self.news.extend(self.doors.heard(&p, now));
             }
+            MycpPacket::Blows(p) if self.host_id == Some(p.peer_id) => {
+                self.brawl.heard(&p);
+                self.news.extend(self.brawl.take_news());
+            }
             MycpPacket::Burns(p) if self.host_id == Some(p.peer_id) => self.throws.heard(&p, &mut self.news),
             // Only the host starts and stops a race.
             MycpPacket::PartySync(p) if self.host_id == Some(p.peer_id) => {
@@ -610,7 +617,7 @@ impl Player {
             }
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
-            Scenario::Skid | Scenario::Ram | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
+            Scenario::Skid | Scenario::Ram | Scenario::Brawl | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
             Scenario::Drive | Scenario::Wear | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
@@ -671,6 +678,7 @@ impl Player {
             _ => (RADIUS_ON_FOOT, 0.0),
         };
         let mut doing = doing;
+        let mut fights = false;
         if self.scenario == Scenario::Race
             && let Some(at) = self.race.step(self.pos, host_pos[2], now)
         {
@@ -691,6 +699,17 @@ impl Player {
             self.placed = Some(vec3_add(is.pos, [0.0, 0.0, CAR_ORIGIN_DROP]));
             self.slid = Some(is);
             self.news.extend(self.skid.take_news());
+        } else if self.scenario == Scenario::Brawl {
+            let is = self.brawl.step(&self.streets.seen, host_pos, t, self.id);
+            self.placed = is.at;
+            if is.at.is_some() {
+                self.heading = is.looks;
+            } else {
+                self.step(host_pos, doing, dt);
+            }
+            fights = is.fights;
+            is.packets.iter().for_each(|packet| self.send(packet));
+            self.news.extend(self.brawl.take_news());
         } else if self.scenario == Scenario::Ram {
             // (Beside the host until the cars around are known.)
             let begun = doing == Doing::Drive;
@@ -726,6 +745,9 @@ impl Player {
         }
         let mut state = self.state(doing, host_model, t, dt, now);
         self.pos = Some(state.pos);
+        if fights {
+            state.action_flags |= ACT_MELEE;
+        }
         if self.wears.as_the_host() {
             // Of the same person: a piece made for the other's body is not in the game for this one.
             (state.ped_model, state.protag_slot) = (host_model, host_slot);

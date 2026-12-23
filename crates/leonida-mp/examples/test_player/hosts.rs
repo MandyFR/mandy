@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime};
 
 use leonida_invite::{Door, News, Secret, Way};
+use leonida_mp::blows::BlowsPacket;
 use leonida_mp::burns::{BurnsMsg, BurnsPacket};
 use leonida_mp::*;
 
@@ -47,6 +48,8 @@ pub struct Hosting {
     pub parked: u32,
     /// Some of them, and a car, burn now and then.
     pub burns: bool,
+    /// Whether some of the passers-by fall and die (`brawl.rs`).
+    pub brawls: bool,
 }
 
 /// What the host does at a moment of its round.
@@ -284,6 +287,9 @@ impl Me {
     }
 }
 
+/// The number of the first of the passers-by.
+const PASSERS_BY: u32 = 300;
+
 /// Of the streets, by their numbers there, what burns `t` seconds after the start: two of the people and a car that stands.
 fn burning(t: f32) -> &'static [u32] {
     if (10.0..20.0).contains(&(t % 30.0)) { &[200, 300, 301] } else { &[] }
@@ -322,7 +328,7 @@ fn around(middle: [f32; 3], t: f32, people: Option<u64>) -> Vec<WorldSyncEntity>
         let (pos, heading_deg) = on_circle(middle, 20.0, 1.3 * t + i as f32 * 20.0 * TAU / 6.0);
         let vel = ahead(heading_deg, 1.3);
         all.push(WorldSyncEntity {
-            net_id: 300 + i,
+            net_id: PASSERS_BY + i,
             model_hash,
             pos,
             heading_deg,
@@ -339,6 +345,8 @@ struct Host {
     guests: Vec<Guest>,
     born: Instant,
     spoken: Spoken,
+    /// The number of the last blow of a guest's: each is said three times over.
+    blow_seq: Option<u16>,
 }
 
 impl Host {
@@ -475,12 +483,26 @@ impl Host {
                             target_peer_id: HOST_ID,
                             ..
                         } => g.hits += 1,
+                        CoopEventKind::WorldNpcDamage { net_ent_id, damage, lethal, .. } => {
+                            say(&format!("l'invité {} prend {damage:.0} de vie au passant {net_ent_id:#x}, mortel : {lethal}", i + 1));
+                        }
                         _ => {}
                     }
                 }
                 if to_all {
                     self.pass_on(e.peer_id, bytes, now);
                 }
+            }
+            MycpPacket::Blows(b) => {
+                for one in b.blows.iter().filter(|one| self.blow_seq != Some(one.seq)) {
+                    say(&format!("coup {:#x} de {:?} contre {:?}", one.blow, one.who, one.whom));
+                }
+                self.blow_seq = b.blows.last().map(|one| one.seq).or(self.blow_seq);
+                for one in &b.downs {
+                    say(&format!("l'invité a mis le passant {:#x} au sol, à {:.0} m/s", one.net_id, vec3_len(one.vel)));
+                }
+                let others = BlowsPacket { downs: Vec::new(), ..b };
+                self.pass_on(others.peer_id, &others.encode(), now);
             }
             MycpPacket::StateBag(b) => self.pass_on(b.peer_id, bytes, now),
             MycpPacket::Chat(c) if to_all => self.pass_on(c.sender_peer_id, bytes, now),
@@ -512,6 +534,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         guests: Vec::new(),
         born,
         spoken: Spoken::default(),
+        blow_seq: None,
     };
     println!(
         "Partie ouverte sur ce PC. Dans le jeu : online join:{}",
@@ -522,6 +545,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
     let (mut seq, mut sent, mut doing_was) = (0u16, 0u32, Doing::Stands);
     let mut me: Option<(Me, Instant)> = None;
     let (mut shot, mut met, mut burned) = (0u32, false, 0);
+    let mut fallen = (0u32, false, false);
     while born.elapsed() < Duration::from_secs(with.seconds) {
         std::thread::sleep(Duration::from_millis(1));
         let now = Instant::now();
@@ -586,6 +610,26 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         }
         let mut around = around(who.middle, t, with.people);
         around.extend(crate::streets::from_afar(who.middle, t, with.aircraft, with.parked));
+        if with.brawls && with.people.is_some() {
+            // (Who lies there stays where they fell.)
+            let fell = [(t / 30.0).floor() * 30.0 + 5.0, 15.0];
+            for which in 0..2u32 {
+                let (loose, dead) = crate::brawl::how_they_are(which, t);
+                let there = self::around(who.middle, fell[which as usize], with.people);
+                let is = there.into_iter().find(|e| e.net_id == PASSERS_BY + which).filter(|_| loose || dead);
+                if let (Some(is), Some(one)) = (is, around.iter_mut().find(|e| e.net_id == PASSERS_BY + which)) {
+                    *one = WorldSyncEntity { vel: [0.0; 3], ..is };
+                }
+            }
+            let downs = crate::brawl::downs(PASSERS_BY, t);
+            if !downs.is_empty() && seq.is_multiple_of((with.frames / 10).max(1) as u16) {
+                for d in downs.iter().filter(|d| (d.net_id, d.loose, d.dead) != fallen) {
+                    println!("[{t:5.1} s] le passant {:#x} : au sol {}, mort {}", d.net_id, d.loose, d.dead);
+                }
+                fallen = downs.last().map_or(fallen, |d| (d.net_id, d.loose, d.dead));
+                host.pass_on(HOST_ID, &BlowsPacket { peer_id: HOST_ID, blows: Vec::new(), downs }.encode(), now);
+            }
+        }
         let burn = if with.burns { burning(t) } else { &[] };
         around.iter_mut().filter(|e| e.is_veh && burn.contains(&e.net_id)).for_each(|e| e.flags |= WORLD_ENT_FLAG_VEH_ON_FIRE);
         if with.burns && seq.is_multiple_of((with.frames / 2).max(1) as u16) {
@@ -767,6 +811,7 @@ mod tests {
             aircraft: 7,
             parked: 0,
             burns: true,
+            brawls: true,
         };
         let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
