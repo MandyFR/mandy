@@ -1594,6 +1594,10 @@ pub(super) mod tests {
             let grain = s.opts.iter().position(|o| o.def.key == "color_grain").expect("the grain");
             menu::change(&mut s, grain, Some(3));
             shot(&s, "look-custom");
+            super::super::looks::take(&mut s, 5);
+            look::act_on(&mut s, menu::CONFIRM);
+            shot(&s, "look-list-own");
+            look::act_on(&mut s, menu::BACK);
             look::select(&mut s, 0, row(Item::Compare));
             shot(&s, "compare");
             look::select(&mut s, 0, row(Item::LookReset));

@@ -1056,9 +1056,9 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             }
         }
         Item::Look => {
-            let now = super::looks::now(s);
-            say(now.and_then(super::looks::about).unwrap_or_default(), Tone::Info);
-            if now != Some(0) {
+            let now = super::looks::place(s);
+            say(super::looks::about(now).unwrap_or_default().to_owned(), Tone::Info);
+            if now != 0 {
                 say(interface_filtered().to_owned(), Tone::Info);
             }
         }
