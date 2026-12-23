@@ -2192,9 +2192,10 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
-/// as when the title advances: the watchdog ends the title after 30 seconds
-/// without a change), and ends the wait episodes ([`end_episode`]).
+/// waits for one, while the card's driver holds a call of ours
+/// ([`crate::stall::feed`]), or all the time ([`feeds_always`]) (its heartbeat
+/// changes, as when the title advances: the watchdog ends the title after 30
+/// seconds without a change), and ends the wait episodes ([`end_episode`]).
 ///
 /// While the queue is not empty, and not only while a title thread waits
 /// in here: at its start the title maps its memory pool for some hundred
@@ -2211,19 +2212,20 @@ fn feeder() {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
+                // (Asked at every look: it counts the time without a frame.)
+                let held = crate::stall::feed::wanted();
                 // (Not for the in-play backlog alone, [`BACKLOG`].)
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed).saturating_sub(BACKLOG.load(Ordering::Relaxed)) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || feeds_always())
-                {
+                let making = WAITING.load(Ordering::Relaxed).saturating_sub(BACKLOG.load(Ordering::Relaxed)) != 0
+                    || IN_WAIT.load(Ordering::Relaxed) != 0
+                    || feeds_always();
+                if at != 0 && (making || held) {
                     // SAFETY: the heartbeat of this build of the title
                     // (`leonida_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    if making && !fed {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
