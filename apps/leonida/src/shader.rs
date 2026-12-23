@@ -234,3 +234,54 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leonida_shader::emit::{self, postfx::Strips};
+
+    /// How many of the game's own programs the `depth_of_field` and `heat_haze` options change, and that each
+    /// still translates, to something else: `LEONIDA_GAME_DIR`'s `shaders.rpf`, read where it is.
+    /// `cargo test -p leonida -- --ignored --nocapture the_screen_effects`.
+    #[test]
+    #[ignore = "reads the player's own copy of the game (LEONIDA_GAME_DIR)"]
+    fn the_screen_effects_are_a_few_programs_of_the_game() {
+        let Some(dir) = std::env::var_os("LEONIDA_GAME_DIR") else {
+            println!("SKIP: LEONIDA_GAME_DIR is not set");
+            return;
+        };
+        let data = std::fs::read(PathBuf::from(dir).join("shaders.rpf")).expect("shaders.rpf");
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut seen = std::collections::HashSet::new();
+        for (what, asked) in [
+            ("depth of field", Strips { dof: true, ..Strips::default() }),
+            ("heat haze", Strips { heat_haze: true, ..Strips::default() }),
+        ] {
+            seen.clear();
+            let mut found = 0;
+            for source in sources(&data) {
+                let Some(bytes) = source.bytes() else { continue };
+                if !emit::postfx::strips_for(&bytes, asked).any() || !seen.insert(blake3::hash(&bytes)) {
+                    continue;
+                }
+                let kept = emit::translate(&bytes).expect("translates");
+                emit::postfx::leave_out(asked);
+                let left_out = emit::translate(&bytes);
+                emit::postfx::leave_out(Strips::default());
+                found += 1;
+                let hash = &blake3::hash(&bytes).to_hex()[..16];
+                // One that has a hand-written program in its place runs as its translation then.
+                let replaced = std::fs::read_dir(&folder)
+                    .expect("shaders/replace")
+                    .flatten()
+                    .any(|file| file.file_name().to_string_lossy().starts_with(hash));
+                println!("  {what} #{hash} {}{}", source.label(), if replaced { " (replaced)" } else { "" });
+                assert!(left_out.expect("translates without it").dxil != kept.dxil);
+                let left = leonida_gpu::shader_replace::left_to_translation_named(hash, asked);
+                assert_eq!(left, replaced, "{hash}: `shader_replace`'s two programs");
+            }
+            println!("{what}: {found} programs");
+            assert!((1..100).contains(&found), "{what}: {found}");
+        }
+    }
+}

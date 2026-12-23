@@ -34,7 +34,10 @@ mod awake;
 pub mod mouse;
 mod drop_pause;
 #[cfg(any(windows, test))]
-mod endpoint;
+mod edge;
+#[cfg(any(windows, test))]
+pub(crate) mod endpoint;
+mod engine_haptics;
 mod feedback;
 mod grace;
 mod haptics;
@@ -48,12 +51,29 @@ mod ps5_trigger;
 pub(crate) mod remap;
 mod script;
 mod seat;
+mod speaker;
 /// `LEONIDA_INPUT_RECORD` / `LEONIDA_INPUT_REPLAY`: the pads taped and played back.
 mod tape;
 mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+
+/// Whether headphones are in the jack of the DualSense whose USB sound output
+/// is that of the device `container`. Its first report comes a little after the
+/// pad, so while one is listed and has not said, this waits for it, at most
+/// `most`: not for a thread that must not.
+#[cfg(windows)]
+pub(crate) fn headphones_within(container: endpoint::Container, most: Duration) -> Option<bool> {
+    let began = Instant::now();
+    loop {
+        let said = speaker::usb_headphones(container);
+        if said.is_some() || !playstation::connected_now() || began.elapsed() >= most {
+            return said;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -104,8 +124,9 @@ pub fn xinput_pad_present() -> bool {
 pub fn install_dualsense_triggers(hash: &str) {
     #[cfg(windows)]
     {
-        playstation::install_hook(hash.to_ascii_lowercase().starts_with(crate::vehicle::BUILD_1_0_2_1));
-        haptics::install();
+        let exact = hash.to_ascii_lowercase().starts_with(crate::vehicle::BUILD_1_0_2_1);
+        playstation::install_hook(exact);
+        haptics::install(exact);
         install_console_ctrl_handler();
     }
 }
@@ -140,11 +161,6 @@ pub fn dualsense_haptics_live() -> bool {
     {
         false
     }
-}
-
-/// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
-pub fn set_dualsense_haptics_gain_db(db: f32) {
-    haptics::set_gain_db(db);
 }
 
 /// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
@@ -598,7 +614,7 @@ pub(crate) fn keyboard_in_use() -> bool {
 
 /// Whether the PlayStation pad is not the one in use: the keyboard and mouse,
 /// or another pad that is still connected, was used last. It then gives
-/// nothing back (no vibration or trigger resistance) until it is
+/// nothing back (no haptics, trigger resistance or speaker) until it is
 /// pressed or moved again.
 #[cfg(not(test))]
 pub(crate) fn playstation_aside() -> bool {
@@ -635,7 +651,7 @@ fn the_playstation_pad_steps_aside_for_the_keyboard_and_another_pad_in_use() {
 /// Whether an Xbox or other pad, still connected, is the pad used last, also
 /// while the keyboard and mouse are used after it. A PlayStation pad that is
 /// connected too then has none of the PS5's ways with the title's rumble
-/// (`ps5_rumble`): the other pad gets the title's own.
+/// (`ps5_rumble`, `engine_haptics`): the other pad gets the title's own.
 pub(crate) fn other_pad_in_use() -> bool {
     other_pad_in_use_of(LastInput::from_code(LAST_PAD.load(Ordering::Relaxed)), HOST_OTHER_PAD.load(Ordering::Relaxed))
 }
@@ -895,15 +911,47 @@ fn only_a_ramped_gas_shares_its_pressure_with_the_pad() {
     assert_eq!((made(true).left_trigger, made(true).right_trigger), (0.2, 0.9));
 }
 
-/// The performance panel's key, F3 (`leonida_gpu::overlay::perf`): each
-/// press shows the next size or hides the panel.
-/// The title is not given the key.
+/// The performance panel's key, F3 or the player's (`leonida_gpu::overlay::perf`):
+/// each press shows the next size or hides the panel.
+/// The title is not given the key; the menu is, while a key is chosen there.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F3: u8 = 0x72;
+    let panel = mouse::panel_key();
     // (The panel also reads the key itself now and then, for when the title does not poll.)
-    leonida_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F3));
-    keys.retain(|k| k.virtual_key != F3);
+    leonida_gpu::overlay::perf::key(panel != 0 && keys.iter().any(|k| k.virtual_key == panel));
+    if panel != 0 && !mouse::capturing_rebind() {
+        keys.retain(|k| k.virtual_key != panel);
+    }
     keys
+}
+
+/// The performance alerts' key (`leonida_gpu::overlay::advisor::hotkey`):
+/// a press puts the alert shown away for the rest of the session, or with
+/// `perf_alerts = always` hides and shows the line. The title keeps the key
+/// when the press did nothing (the option off, or no alert shown), and F1's
+/// menu hears it first.
+pub(crate) const ALERT_KEY: u8 = 0x7A;
+
+fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == ALERT_KEY);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        TAKEN.store(leonida_gpu::overlay::advisor::hotkey(), Ordering::Relaxed);
+    }
+    if held && TAKEN.load(Ordering::Relaxed) {
+        keys.retain(|k| k.virtual_key != ALERT_KEY);
+    }
+    keys
+}
+
+#[test]
+fn the_alert_key_is_the_one_the_alerts_name_and_the_titles_with_nothing_shown() {
+    let name = leonida_menu::input::function_name(ALERT_KEY);
+    assert_eq!(name.as_deref(), Some(leonida_gpu::overlay::advisor::DISMISS_KEY));
+    let key = |virtual_key| KeyState { scan_code: 0, code_point: 0, virtual_key, dead_key: false };
+    let kept = alert_key(vec![key(ALERT_KEY), key(b'W')]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [ALERT_KEY, b'W']);
+    assert_eq!(alert_key(Vec::new()).len(), 0);
 }
 
 /// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
@@ -960,12 +1008,11 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F1, the arrows, Enter, Escape,
+    // Virtual keys: the arrows, Enter, Escape,
     // Tab, Page Up, Page Down, Q and E (the menu's tabs), Space and F
     // (back to the default: the row, the tab), and C held (the picture
     // without its style).
-    const KEYS: [(u8, u32); 15] = [
-        (0x70, menu::TOGGLE),
+    const KEYS: [(u8, u32); 14] = [
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -997,6 +1044,11 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // (F1, unless the player chose another.)
+    let toggle = mouse::menu_key();
+    if keys.iter().any(|k| k.virtual_key == toggle) {
+        held |= menu::TOGGLE;
+    }
     // (F7, unless the player chose another; 0 for none is no key held.)
     let first_person = mouse::first_person_key();
     if keys.iter().any(|k| k.virtual_key == first_person) {
@@ -1640,6 +1692,8 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay owns input.
         let blocked = menu_input(&for_menu, &keys);
+        // The alerts' key, once the menu had them all (a key being chosen there is its own).
+        let keys = if blocked { keys } else { alert_key(keys) };
         // The buttons the player gave another press, last: the menus read them as they are.
         let wanted = remap::wanted(crate::vehicle::pad_set);
         lock(&self.remaps).apply(&wanted, &mut pads, !blocked, crate::settings::is_open(), crate::vehicle::player_plays);

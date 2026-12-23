@@ -111,8 +111,20 @@ pub enum Target {
     NeuralStyle,
     /// Passes of its network a frame, 1 to 3 (`leonida_gpu::dlssnr::ask_level`).
     NeuralLevel,
+    /// The size its network works at, a part of each side of the output's
+    /// (`leonida_gpu::dlssnr::ask_scale`).
+    NeuralScale,
+    /// Its local contrast's strength, 0 to 1; below 0: that of light and
+    /// colour.
+    NeuralLocalTone,
+    /// Whether it tells people and what stands in front apart by itself: 0
+    /// off, 1 on.
+    NeuralAutoMask,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
+    /// The most Frame Warp turns a frame, in degrees
+    /// (`leonida_gpu::framewarp::ask_reach`).
+    FrameWarpReach,
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
     /// (`leonida_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
@@ -140,6 +152,11 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// HDR10 output (`leonida_gpu::hdr::ask_hdr`): 0 off, 1 on.
+    Hdr,
+    /// How bright the interface and the menus are on an HDR10 output, in nits
+    /// (`leonida_gpu::hdr::ask_paper_white`).
+    HdrPaperWhite,
     /// How wide the first-person view sees (`apps/leonida` `first_person_fov.rs`): degrees across a
     /// 16:9 picture; at default the title's own.
     FirstPersonFov,
@@ -150,6 +167,24 @@ pub enum Target {
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
     /// 1 left out. Applied once, before the title runs.
     NoLetterbox,
+    /// The ray-traced reflections on the full grid at every quality level, as the title's Ultra has them
+    /// (`apps/leonida` `gi_levels.rs`): 0 the level's own, 1 the full grid. Applied once, before the title runs.
+    FullReflections,
+    /// The title's depth of field (`leonida_shader::emit::postfx`): 0 left out, 1 kept. Applied once, before
+    /// the first translation.
+    DepthOfField,
+    /// Its shimmer of the air in the heat, likewise.
+    HeatHaze,
+    /// How many people the streets have, a factor on the title's own number (`leonida_hle::population`).
+    CrowdDensity,
+    /// How many cars, driving and parked, likewise.
+    TrafficDensity,
+    /// When a performance problem, or what holds the frame rate, is said on the picture
+    /// (`leonida_gpu::overlay::advisor`): 0 never, 1 a problem that lasts, 2 at all times.
+    PerfAlerts,
+    /// The title's limit on how fine a texture is loaded while the player drives fast (`apps/leonida`
+    /// `stream_speed.rs`): 0 kept, 1 let go while the card has room, 2 let go. Applied once, before the title runs.
+    SharpAtSpeed,
     /// The title's bias for its upscaler, which makes its textures as fine as the picture calls for
     /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Read with the title's first sampler.
     TextureSharpness,
@@ -184,7 +219,11 @@ impl Target {
             Target::NeuralStrength(_) => Some("0.5"),
             Target::NeuralStyle => Some("the DLL's own"),
             Target::NeuralLevel => Some("x1"),
+            Target::NeuralScale => Some("100%"),
+            Target::NeuralLocalTone => Some("auto"),
+            Target::NeuralAutoMask => Some("off"),
             Target::FrameWarp => Some("off"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
@@ -209,11 +248,16 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv | Target::PicturePreset => Some("off"),
+            Target::NvapiCvv | Target::PicturePreset | Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::NoLetterbox => Some("off"),
+            Target::FullReflections => Some("off"),
+            Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
             Target::Trainer => Some("off"),
@@ -234,7 +278,11 @@ impl Target {
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
             | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -245,10 +293,19 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::PicturePreset
+            | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::FullReflections
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::PerfAlerts
+            | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -393,7 +450,38 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+macro_rules! numbers {
+    ($($number:literal),+ $(,)?) => {
+        &[$(c(stringify!($number), $number as f64)),+]
+    };
+}
+
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// How many people or cars the streets have, of the title's own number.
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+/// The nits the title's HDR highlights are offered at.
+const HDR_PEAKS: &[Choice] = numbers![
+    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
+    2500, 3000, 4000,
+];
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = numbers![
+    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
+/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
+const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
 const TEXTURE_SHARPNESS: &[Choice] = &[c("off", 0.0), c("soft", 1.0), c("full", 2.0)];
 /// The colour filters' contrast.
 const COLOR_SCALE: &[Choice] = &[
@@ -543,6 +631,9 @@ pub const LOOKS: &[Look] = &[
 
 /// The strengths neural rendering is offered at.
 const NEURAL_STRENGTH: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
+/// [`NEURAL_STRENGTH`], and following another one.
+const NEURAL_STRENGTH_OR_AUTO: &[Choice] =
+    &[c("auto", -1.0), c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -688,8 +779,7 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -880,9 +970,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_skin",
         page: Page::Picture,
         label: "Neural rendering: skin",
-        about: "How strongly neural rendering changes skin.",
+        about: "How strongly neural rendering changes skin; auto as strongly as surfaces.",
         target: Target::NeuralStrength(Neural::Skin),
-        choices: NEURAL_STRENGTH,
+        choices: NEURAL_STRENGTH_OR_AUTO,
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_SKIN"),
     },
@@ -905,6 +995,113 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("x1", 1.0), c("x2", 2.0), c("x3", 3.0)],
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_LEVEL"),
+    },
+    Setting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp: reach",
+        about: "The most Frame Warp turns a frame, in degrees (less in third person, at the wheel and at low frame rates). Above 1.9 the edges of the screen look more stretched.",
+        target: Target::FrameWarpReach,
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
+        when: When::Now,
+        env: Some("LEONIDA_FRAME_WARP_MAX_DEG"),
+    },
+    Setting {
+        key: "neural_scale",
+        page: Page::Picture,
+        label: "Neural rendering: resolution",
+        about: "Size of the picture neural rendering works on, each side as a part of the output's. Smaller costs less frame rate and card memory, for less fine detail in what it changes; the picture keeps its own.",
+        target: Target::NeuralScale,
+        choices: &[c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_SCALE"),
+    },
+    Setting {
+        key: "neural_local_tone",
+        page: Page::Picture,
+        label: "Neural rendering: local contrast",
+        about: "How strongly neural rendering changes the contrast from place to place; auto as strongly as light and colour.",
+        target: Target::NeuralLocalTone,
+        choices: NEURAL_STRENGTH_OR_AUTO,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_LOCAL_TONE"),
+    },
+    Setting {
+        key: "neural_auto_mask",
+        page: Page::Picture,
+        label: "Neural rendering: automatic mask",
+        about: "Lets neural rendering tell people and what stands in front apart from the rest by itself.",
+        target: Target::NeuralAutoMask,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_AUTO_MASK"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR",
+        about: "HDR10 output. HDR has to be on for the display in Windows; without it the picture stays SDR.",
+        target: Target::Hdr,
+        choices: SWITCH,
+        when: When::Start("the title asks for HDR once, at the start"),
+        env: Some("LEONIDA_HDR"),
+    },
+    // The title's HDR fields, in its graphics part beside gamma: the
+    // hdrPeakBrightness, hdrBlackLevels and hdrIntensity of its
+    // settings.xml. Written into a live block they change nothing; the
+    // title takes them at its settings manager's apply. Their effect was
+    // measured elsewhere on HDR10 captures (scRGB in nits) of one scene,
+    // switching a few seconds apart, as below (docs/credits.md).
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR: picture brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The title's default is 50.",
+        // graphics.hdrIntensity: the median went to about 9, 55 and 91
+        // nits at 0, 50 and 100; the brightest pixel stayed under the
+        // peak brightness (about 1020 nits at 100 with a 1000 peak).
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR: peak brightness",
+        about: "Brightest highlights in HDR, in nits: the display's peak brightness. The title's default is 1000.",
+        // graphics.hdrPeakBrightness (the title's default,
+        // hdrPeakBrightnessGameDefaultNits, is 1000): the brightest pixel
+        // went to about 450, 1050 and 1950 nits at 400, 1000 and 2000,
+        // the 99th percentile to 240, 370 and 480, while the median
+        // stayed near 50.
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR: black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The title's default is 50.",
+        // graphics.hdrBlackLevels: the darkest pixel went to about 0.21,
+        // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
+        // 0.59, 0.75 and 1.37; the brighter pixels stayed.
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR: interface brightness",
+        about: "Brightness of the interface, the title's menus and the layer's own in HDR, in nits. The default is 150.",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("LEONIDA_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "hud_placement",
@@ -1145,6 +1342,77 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_LETTERBOX"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Reflections in full detail",
+        about: "Ray-traced reflections on water, glass, wet ground and paint are traced on the full grid at every quality level of the global illumination, as the game does at Ultra alone. Costs frames a second. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::FullReflections,
+        choices: SWITCH,
+        when: When::Start("the game's table of quality levels is changed once, before it runs"),
+        env: Some("LEONIDA_FULL_REFLECTIONS"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        // `leonida-shader` `emit/postfx.rs`, as the next one.
+        about: "The game blurs what is out of focus, when you aim and in cutscenes. Off: everything stays in focus. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "The air that shimmers in the heat, far away and above hot ground. Off: it stays still, the sky and the haze of the distance as they are. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_HEAT_HAZE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "People in the streets",
+        about: "How many passers-by the game puts in its streets, of its own number (0% to 150%), at once. Fewer spares the processor and the draws of a dense place. In an online session the host's setting is everybody's. Game build 1.0.2.1 only.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Cars in the streets",
+        about: "How many cars the game has driving and parked, of its own number (0% to 150%), at once. Fewer spares the processor and the draws of a dense place. In an online session the host's setting is everybody's. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "perf_alerts",
+        page: Page::Picture,
+        label: "Performance alerts",
+        about: "Auto: a word on the screen when a problem you can do something about lasts (the card's memory full, the memory it shares with the PC nearly gone, many shaders being prepared). Always: also what holds the frame rate, at all times. F11 puts it away. Off by default. At once.",
+        target: Target::PerfAlerts,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
+        when: When::Now,
+        env: Some("LEONIDA_PERF_ALERTS"),
+    },
+    Setting {
+        key: "sharp_at_speed",
+        page: Page::Picture,
+        label: "Sharp textures at high speed",
+        about: "While you drive fast the game loads its textures coarser than it wants them. Auto: that is let go while the card's memory and the reads have room. Always: at all times. Off, the default: the game's own. Takes memory of the card: offered on a card of more than 8 GB alone, and left aside on another. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::SharpAtSpeed,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_SHARP_AT_SPEED"),
     },
     Setting {
         key: "texture_sharpness",
@@ -1643,5 +1911,69 @@ mod look_tests {
         for (i, look) in LOOKS.iter().enumerate() {
             assert!(LOOKS[..i].iter().all(|other| other.key != look.key), "{} twice", look.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod neural_tests {
+    use super::*;
+
+    #[test]
+    fn frame_warp_s_reach_is_live_and_1_9_degrees_where_nothing_is_said() {
+        let reach = SETTINGS.iter().find(|s| s.key == "frame_warp_reach").unwrap();
+        assert_eq!((reach.page, reach.when), (Page::Picture, When::Now));
+        assert_eq!(reach.target.layer_default(), Some("1.9"));
+        assert_eq!(reach.env, Some("LEONIDA_FRAME_WARP_MAX_DEG"));
+        assert!(!reach.target.in_block() && !reach.at_launch());
+        let values: Vec<f64> = reach.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [1.0, 1.5, 1.9, 2.5, 3.0, 4.0]);
+        assert!(reach.choices.iter().all(|c| c.text.parse::<f64>() == Ok(c.value)));
+    }
+
+    /// What a player who touches nothing has is what there was before these three rows: the network at the output's
+    /// size, the local contrast with light and colour, no mask.
+    #[test]
+    fn neural_rendering_controls_are_live_and_default_to_what_there_was() {
+        for (key, default) in [("neural_scale", "100%"), ("neural_local_tone", "auto"), ("neural_auto_mask", "off"), ("neural_skin", "0.5")] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
+            assert_eq!(def.target.layer_default(), Some(default), "{key}");
+            assert!(def.choices.iter().any(|c| c.text == default), "{key}");
+            assert!(!def.target.in_block() && !def.at_launch(), "{key}");
+            assert!(def.env.is_some_and(|e| e.starts_with("LEONIDA_DLSS_NR_")), "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_picture_settings_are_live_and_in_order() {
+        for (key, offset, first, last) in [
+            ("hdr_brightness", Some(0x474), 0.0, 100.0),
+            ("hdr_peak_brightness", Some(0x484), 400.0, 4000.0),
+            ("hdr_black_level", Some(0x488), 0.0, 100.0),
+            ("hdr_paper_white", None, 80.0, 500.0),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
+            match offset {
+                Some(at) => assert_eq!(def.target, field(at, Kind::U32), "{key}"),
+                None => {
+                    assert_eq!(def.target, Target::HdrPaperWhite);
+                    assert!(!def.target.in_block());
+                    assert_eq!(def.env, Some("LEONIDA_HDR_PAPER_WHITE"));
+                }
+            }
+            assert_eq!(def.choices.first().map(|c| c.value), Some(first), "{key}");
+            assert_eq!(def.choices.last().map(|c| c.value), Some(last), "{key}");
+            assert!(def.choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+        }
+        let hdr = SETTINGS.iter().position(|s| s.key == "hdr").unwrap();
+        assert_eq!(SETTINGS[hdr].target.layer_default(), Some("off"));
+        assert_eq!(Target::HdrPaperWhite.layer_default(), Some("150"));
+        assert!(SETTINGS[hdr + 1..hdr + 5].iter().all(|s| s.key.starts_with("hdr_")));
     }
 }

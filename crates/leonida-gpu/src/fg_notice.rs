@@ -131,15 +131,26 @@ fn on_screen() -> bool {
     WATCH.lock().unwrap_or_else(|e| e.into_inner()).shown.is_some()
 }
 
-/// Once a second, from the frame meter. Nothing while the low-commit warning,
-/// the full disk's or the ray tracing notice, whose turn it is first, is on the
-/// screen: the overlay has one place.
+/// Once a second, from the frame meter: the notices in their turn, then the
+/// performance alerts (`crate::overlay::advisor`), where none of them is on the
+/// screen nor was at the last second (its box going away is not to take theirs).
 pub(crate) fn second() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BEFORE: AtomicBool = AtomicBool::new(false);
+    let now = notices() || on_screen();
+    let before = BEFORE.swap(now, Ordering::Relaxed);
+    crate::overlay::advisor::second(now || before);
+}
+
+/// The notices' second. Nothing of this one while the low-commit warning,
+/// the full disk's or the ray tracing notice, whose turn it is first, is on the
+/// screen: the overlay has one place. Whether one of those is.
+fn notices() -> bool {
     let mut busy = crate::low_commit::on_screen();
     busy |= crate::disk::second(busy || on_screen());
     busy |= crate::rt_notice::second(busy || on_screen());
     if !wanted() {
-        return;
+        return busy;
     }
     let why = if busy { None } else { crate::dlssfg::why_nothing() };
     let change = {
@@ -147,7 +158,7 @@ pub(crate) fn second() {
         if busy {
             // Its box replaced ours.
             watch.shown = None;
-            return;
+            return busy;
         }
         watch.second(why)
     };
@@ -155,10 +166,14 @@ pub(crate) fn second() {
         None => {}
         Some(Change::Show(w)) => {
             tracing::info!(why = ?w, "frame generation: the player is told on the screen: {} (LEONIDA_FG_NOTICE=0: never)", w.lines()[0]);
-            crate::low_commit::show(crate::low_commit::boxed(&w.lines().map(leonida_menu::i18n::tr)));
+            // (They name F1: the player's key for the settings menu, where it is another.)
+            let menu = crate::overlay::advisor::menu_key_name();
+            let lines = w.lines().map(|line| leonida_menu::i18n::tr(line).replace("F1", &menu));
+            crate::low_commit::show(crate::low_commit::boxed(&lines.each_ref().map(String::as_str)));
         }
         Some(Change::Hide) => crate::low_commit::show(Vec::new()),
     }
+    busy
 }
 
 #[cfg(test)]

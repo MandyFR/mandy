@@ -388,6 +388,26 @@ mod leonida_parachute_tests {
         assert_eq!(hangs_on(BASE, &t.table, ped), None);
     }
 
+    /// What is being made or taken away has no body to move, whether it is the character or what it hangs on.
+    #[test]
+    fn who_is_being_taken_away_is_not_moved() {
+        let mut t = title();
+        t.has_parachutes();
+        let ped = t.make(Kind::Ped, [10.0, 0.0, 100.0]);
+        let canopy = t.make(Kind::Object, [10.0, 0.5, 106.0]);
+        fake_title::hang(ped, canopy);
+        for (torn, air) in [(ped, AIR_FREE), (canopy, AIR_OPEN)] {
+            fake_title::set_air(ped, air);
+            let body = (torn + t.table.entity_ph_inst) as usize;
+            let was = trainer::safe_read::<u64>(body).unwrap();
+            for (at, moved) in [(was, 1), (0x7FFF_0000_0000, 0), (was, 1)] {
+                assert!(trainer::safe_write::<u64>(body, at));
+                moves_to(BASE, &t.table, ped, [10.0, 0.0, 100.0], [12.0, 0.0, 97.0]);
+                assert_eq!(t.did().iter().filter(|d| matches!(d, Did::Moved(..))).count(), moved);
+            }
+        }
+    }
+
     /// The engine's own code for a friend's character: from an aeroplane to the ground.
     #[test]
     fn a_friend_jumps_opens_cuts_and_lands() {

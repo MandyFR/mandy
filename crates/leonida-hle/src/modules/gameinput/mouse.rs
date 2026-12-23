@@ -447,15 +447,38 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         aliases: &[],
         default_text: "F4",
     },
+    ControlMeta {
+        key: "menu_key",
+        aliases: &[],
+        default_text: "F1",
+    },
+    ControlMeta {
+        key: "panel_key",
+        aliases: &[],
+        default_text: "F3",
+    },
 ];
 
-/// The function keys that can be changed, for a mod may have the same one: what switches the first-person view, and
-/// what opens the trainer menu. One of F2 to F12 that nothing else here uses ([`refused`]), or none. They are of no
-/// layout: a change of one leaves the layout what it is, and a layout chosen leaves them.
-const FUNCTION_KEYS: [(&str, u8); 2] = [("first_person_key", 0x76), ("trainer_key", 0x73)];
+/// The function keys that can be changed, for a mod may have the same one: what switches the first-person view, what
+/// opens the trainer menu, what opens the settings menu and what shows the frame-rate counter. One of F1 to F12 that
+/// nothing else here uses ([`refused`]), or none, but for the settings menu, which always has one
+/// ([`always_has_a_key`]). They are of no layout: a change of one leaves the layout what it is, and a layout chosen
+/// leaves them.
+const FUNCTION_KEYS: [(&str, u8); 4] =
+    [("first_person_key", 0x76), ("trainer_key", 0x73), ("menu_key", 0x70), ("panel_key", 0x72)];
+/// Their places in it.
+const EYES: usize = 0;
+const TRAINER: usize = 1;
+const SETTINGS: usize = 2;
+const PANEL: usize = 3;
 
 /// Those of the player now, 0 for none.
-static FUNCTION_VKS: [AtomicU8; 2] = [AtomicU8::new(FUNCTION_KEYS[0].1), AtomicU8::new(FUNCTION_KEYS[1].1)];
+static FUNCTION_VKS: [AtomicU8; 4] = [
+    AtomicU8::new(FUNCTION_KEYS[EYES].1),
+    AtomicU8::new(FUNCTION_KEYS[TRAINER].1),
+    AtomicU8::new(FUNCTION_KEYS[SETTINGS].1),
+    AtomicU8::new(FUNCTION_KEYS[PANEL].1),
+];
 
 fn function_place(control: &str) -> Option<usize> {
     FUNCTION_KEYS.iter().position(|(key, _)| *key == control)
@@ -466,12 +489,31 @@ pub(crate) fn is_function_key(control: &str) -> bool {
     function_place(control).is_some()
 }
 
-/// The key that switches the first-person view; 0 for none.
-pub(crate) fn first_person_key() -> u8 {
+/// Whether the control can never be left without a key: the settings menu, where the keys are chosen.
+pub(crate) fn always_has_a_key(control: &str) -> bool {
+    control == FUNCTION_KEYS[SETTINGS].0
+}
+
+fn function_vk(place: usize) -> u8 {
     if !STORE_INIT.load(Ordering::Acquire) {
         let _ = store();
     }
-    FUNCTION_VKS[0].load(Ordering::Relaxed)
+    FUNCTION_VKS[place].load(Ordering::Relaxed)
+}
+
+/// The key that switches the first-person view; 0 for none.
+pub(crate) fn first_person_key() -> u8 {
+    function_vk(EYES)
+}
+
+/// The key that opens and closes the settings menu; there always is one.
+pub(crate) fn menu_key() -> u8 {
+    function_vk(SETTINGS)
+}
+
+/// The key that shows the frame-rate counter; 0 for none.
+pub(crate) fn panel_key() -> u8 {
+    function_vk(PANEL)
 }
 
 /// [`refused`] of the key a control has by itself: another one was given it.
@@ -479,9 +521,9 @@ pub(crate) fn refused_default(control: &str) -> Option<&'static str> {
     refused(control, FUNCTION_KEYS[function_place(control)?].1)
 }
 
-/// Whether `vk` can be one of [`FUNCTION_KEYS`]: F2 to F12, but the panel's F3.
+/// Whether `vk` can be one of [`FUNCTION_KEYS`]: F1 to F12.
 fn of_function_keys(vk: u8) -> bool {
-    matches!(vk, 0x71 | 0x73..=0x7B)
+    matches!(vk, 0x70..=0x7B)
 }
 
 /// What the file's text for one of [`FUNCTION_KEYS`] gives it, 0 for none; nothing for a key it cannot be.
@@ -492,28 +534,39 @@ fn function_key(text: &str) -> Option<u8> {
     }
 }
 
-/// [`FUNCTION_KEYS`] by the file's lines, their own without one. On the same key, the one that is there by itself
-/// gives way, else the first.
-fn function_keys(entries: &HashMap<String, String>) -> [u8; 2] {
+/// [`FUNCTION_KEYS`] by the file's lines, their own without one.
+///
+/// The settings menu has its key first, always one, and nothing takes it: a menu that cannot be opened could not be
+/// used to mend it. Then the counter. Another that names a key of these two keeps its own, or has none where that one
+/// is gone too. Of the other two on the same key, the one that is there by itself gives way, else the first.
+fn function_keys(entries: &HashMap<String, String>) -> [u8; 4] {
     let named = FUNCTION_KEYS.map(|(key, _)| entries.get(key).and_then(|text| function_key(text)));
-    let mut vks = [0, 1].map(|i| named[i].unwrap_or(FUNCTION_KEYS[i].1));
-    if vks[0] == vks[1] {
-        vks[usize::from(named[1].is_none())] = 0;
+    // The key a place has beside those `taken`, and whether the file named it.
+    let beside = |place: usize, taken: &[u8]| {
+        let free = |vk: &u8| *vk == 0 || !taken.contains(vk);
+        let asked = named[place].filter(free);
+        (asked.or(Some(FUNCTION_KEYS[place].1).filter(free)).unwrap_or(0), asked.is_some())
+    };
+    let menu = named[SETTINGS].filter(|&vk| vk != 0).unwrap_or(FUNCTION_KEYS[SETTINGS].1);
+    let panel = beside(PANEL, &[menu]).0;
+    let [(mut view, _), (mut trainer, asked)] = [EYES, TRAINER].map(|place| beside(place, &[menu, panel]));
+    if view == trainer {
+        if asked { view = 0 } else { trainer = 0 }
     }
-    vks
+    [view, trainer, menu, panel]
 }
 
 /// Why the control cannot have the key `vk` (a text of the catalogs); nothing where it can.
 pub(crate) fn refused(control: &str, vk: u8) -> Option<&'static str> {
     function_place(control)?;
-    if !(0x70..=0x7B).contains(&vk) || vk == 0x70 {
+    if !of_function_keys(vk) {
         return Some("look.key.function_only");
     }
-    // F3 the panel; F5 on foot, F6 the mouse, F8 the vehicle's camera (`handle_window_message`).
+    // F5 on foot, F6 the mouse, F8 the vehicle's camera (`handle_window_message`).
     let ours = match vk {
         0x74 | 0x75 => mnk_enabled(),
         0x77 => crate::vehicle::auto_center_hook_active(),
-        vk => !of_function_keys(vk),
+        _ => false,
     };
     let others = CONTROLS.iter().filter(|m| m.key != control).filter_map(|m| binding_text(m.key));
     let taken = ours || others.into_iter().any(|text| text.split(',').any(|name| parse_vk(name.trim()) == Some(vk)));
@@ -1275,7 +1328,11 @@ fn sync_atomics(s: &LiveStore) {
     for (to, vk) in FUNCTION_VKS.iter().zip(functions) {
         to.store(vk, Ordering::Relaxed);
     }
-    leonida_menu::input::set_toggle_key(functions[1]);
+    leonida_menu::input::set_toggle_key(functions[TRAINER]);
+    leonida_gpu::overlay::perf::set_key(functions[PANEL]);
+    leonida_gpu::overlay::advisor::set_menu_key(functions[SETTINGS]);
+    // (The alerts' own key, where the player gave it to one of these.)
+    leonida_gpu::overlay::advisor::set_dismiss_overridden(functions.contains(&super::ALERT_KEY));
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
 }
@@ -1561,8 +1618,14 @@ fn follow_file(s: &mut LiveStore, text: String) {
     (s.raw_text, s.entries, s.disk) = (raw, entries, Some(text));
 }
 
+pub(crate) fn capturing_rebind() -> bool {
+    REBIND_CAPTURING.load(Ordering::Relaxed)
+}
+
 pub(crate) fn set_capturing_rebind(capturing: bool) {
     REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
+    // (The counter's key, which its present reads too, is a key like another then.)
+    leonida_gpu::overlay::perf::choosing(capturing);
     REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
 }
 
@@ -1727,6 +1790,9 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
+    if always_has_a_key(control_key) {
+        return Err(leonida_core::i18n::text("look.key.never_none").to_owned());
+    }
     let meta = CONTROLS
         .iter()
         .find(|m| m.key == control_key)
@@ -3470,13 +3536,13 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F1 (the settings menu's key) releases mouse capture cleanly (and re-captures
+            // The settings menu's key (F1, or the player's) releases mouse capture cleanly (and re-captures
             // on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x70 /* VK_F1 */ {
-                // (A held F1 repeats: only its press counts.)
+            if wparam == usize::from(menu_key()) {
+                // (Held, it repeats: only its press counts.)
                 if !is_repeat && owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F1_PENDING, Ordering::Relaxed);
@@ -4881,10 +4947,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_two_function_keys_are_the_players_and_of_no_layout() {
-        let of = |lines: &str| function_keys(&parse_ini_text(lines));
+        let of = |lines: &str| {
+            let [view, trainer, ..] = function_keys(&parse_ini_text(lines));
+            [view, trainer]
+        };
         assert_eq!(of(""), [0x76, 0x73], "F7 and F4");
         assert_eq!(of("first_person_key = F9\ntrainer_key = none"), [0x78, 0]);
-        // F1 and F3 are taken for good, and a letter is the title's: its own key instead.
+        // F1 and F3 are the settings menu's and the counter's, and a letter is the title's: its own key instead.
         assert_eq!(of("first_person_key = F1\ntrainer_key = F3"), [0x76, 0x73]);
         assert_eq!(of("first_person_key = K\ntrainer_key = F2, F5"), [0x76, 0x73]);
         // On one key: the one that names it has it.
@@ -4901,6 +4970,49 @@ pub(crate) mod tests {
         assert_eq!(infer_profile(&entries), Profile::Modern);
     }
 
+    /// The settings menu and the counter: F1 and F3 without a line, the player's with one, and whatever the file says
+    /// there is a key that opens the menu, which nothing else has.
+    #[test]
+    fn the_settings_menu_always_has_a_key_and_nothing_takes_it() {
+        let of = |lines: &str| function_keys(&parse_ini_text(lines));
+        assert_eq!(of(""), [0x76, 0x73, 0x70, 0x72], "F7, F4, F1 and F3");
+        assert_eq!(of("menu_key = F10\npanel_key = F9"), [0x76, 0x73, 0x79, 0x78]);
+        // The keys they left are free for the others.
+        assert_eq!(of("menu_key = F10\npanel_key = F9\nfirst_person_key = F1\ntrainer_key = F3"), [0x70, 0x72, 0x79, 0x78]);
+        assert_eq!(of("menu_key = F3\npanel_key = F1"), [0x76, 0x73, 0x72, 0x70], "one for the other");
+        // None, a key it cannot be, nothing readable: F1.
+        for text in ["none", "unbound", "", "K", "F13", "F2, F3", "Mouse4", "?"] {
+            assert_eq!(of(&format!("menu_key = {text}"))[SETTINGS], 0x70, "{text:?}");
+        }
+        assert_eq!(of("panel_key = none"), [0x76, 0x73, 0x70, 0], "the counter may have none");
+        // Named on the menu's: the others give way, each to its own key, or to none where that is the one.
+        assert_eq!(of("menu_key = F9\npanel_key = F9\ntrainer_key = F9\nfirst_person_key = F9"), [0x76, 0x73, 0x78, 0x72]);
+        assert_eq!(of("menu_key = F4"), [0x76, 0, 0x73, 0x72]);
+        assert_eq!(of("menu_key = F3"), [0x76, 0x73, 0x72, 0]);
+        assert_eq!(of("panel_key = F7"), [0, 0x73, 0x70, 0x76]);
+        // Every mix of a few keys and lines: one key opens the menu, and it does that alone.
+        let texts = ["", "none", "F1", "F3", "F4", "F7", "F9"];
+        for i in 0..texts.len().pow(4) {
+            let text = |n: u32| texts[i / texts.len().pow(n) % texts.len()];
+            let mut lines = String::new();
+            for (n, (key, _)) in FUNCTION_KEYS.iter().enumerate() {
+                if !text(n as u32).is_empty() {
+                    lines.push_str(&format!("{key} = {}\n", text(n as u32)));
+                }
+            }
+            let vks = of(&lines);
+            assert!(of_function_keys(vks[SETTINGS]), "{lines}");
+            for (n, vk) in vks.iter().enumerate().filter(|(_, vk)| **vk != 0) {
+                assert_eq!(vks.iter().position(|other| other == vk), Some(n), "{lines}: {vks:x?}");
+            }
+        }
+        // Delete leaves it with none everywhere but there.
+        assert!(always_has_a_key("menu_key") && !always_has_a_key("panel_key") && !always_has_a_key("sprint"));
+        assert!(clear_control("menu_key").is_err());
+        // The keys that are held are the ones of before the option.
+        assert_eq!([first_person_key(), menu_key(), panel_key()], [0x76, 0x70, 0x72]);
+    }
+
     #[test]
     fn a_function_key_that_does_something_else_is_refused() {
         let taken = Some("look.key.taken");
@@ -4908,11 +5020,16 @@ pub(crate) mod tests {
         assert_eq!(refused("trainer_key", 0x76), taken, "F7, the first-person view");
         assert_eq!(refused("first_person_key", 0x73), taken, "F4, the trainer");
         assert_eq!(refused("trainer_key", 0x73), None, "its own");
+        assert_eq!(refused("trainer_key", 0x70), taken, "F1, the settings menu");
+        assert_eq!(refused("menu_key", 0x72), taken, "F3, the counter");
+        assert_eq!([refused("menu_key", 0x70), refused("panel_key", 0x72)], [None; 2], "their own");
+        assert_eq!([refused("menu_key", 0x79), refused("panel_key", 0x78)], [None; 2], "F10 and F9");
         for vk in [0x71, 0x78, 0x79, 0x7A, 0x7B] {
             assert_eq!(refused("trainer_key", vk), None, "{vk:#x}");
         }
-        for vk in [0x70, b'K', 0x05, 0x7C] {
+        for vk in [b'K', 0x05, 0x7C, 0x6F] {
             assert_eq!(refused("trainer_key", vk), Some("look.key.function_only"), "{vk:#x}");
+            assert_eq!(refused("menu_key", vk), Some("look.key.function_only"), "{vk:#x}");
         }
         assert_eq!(refused("sprint", b'K'), None, "the title's controls take any key");
     }

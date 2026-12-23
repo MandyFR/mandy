@@ -56,7 +56,7 @@ const COLOUR: &[(&str, &str)] = &[
     ("6", "look.lightbar.purple"),
     ("7", "look.lightbar.white"),
 ];
-/// The button a swipe holds: none, then the pad's in `gameinput::touchpad`'s order.
+/// The button a swipe holds, or a back button of a DualSense Edge presses: none, then the pad's in `gameinput::touchpad`'s order.
 const HELD: &[(&str, &str)] = &[
     ("0", "look.pad.none"),
     ("1", "look.pad.cross"),
@@ -688,21 +688,32 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LEONIDA_DS_HAPTICS"),
     },
     Start {
-        key: "haptics_gain",
+        key: "ds_haptics_boost",
         store: Store::Menu,
         values: &[
-            ("8", "+8 dB"),
-            ("0", "0 dB"),
-            ("4", "+4 dB"),
-            ("6", "+6 dB"),
-            ("10", "+10 dB"),
-            ("12", "+12 dB"),
-            ("14", "+14 dB"),
+            ("1", "menu.choice.off"),
+            ("3.25", "look.intensity.weak"),
+            ("5.5", "look.intensity.medium"),
+            ("7.75", "look.intensity.strong"),
+            ("10", "look.intensity.max"),
         ],
-        first: Some("LEONIDA_HAPTICS_GAIN_DB"),
+        first: None,
     },
-    Start { key: "ds_speaker", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_DS_SPEAKER") },
-    Start { key: "ds_police_radio", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_DS_POLICE_RADIO") },
+    Start {
+        key: "ds_speaker",
+        store: Store::Menu,
+        values: &[("1", "look.speaker.pad"), ("2", "look.speaker.both"), ("0", "menu.choice.off")],
+        first: None,
+    },
+    Start { key: "ds_phone", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "ds_police_radio", store: Store::Menu, values: ON_OFF, first: None },
+    Start {
+        key: "ds_speaker_volume",
+        store: Store::Menu,
+        values: &[("100", "100 %"), ("64", "20 %"), ("73", "40 %"), ("82", "60 %"), ("91", "80 %")],
+        first: None,
+    },
+    Start { key: "ds_mute_button", store: Store::Menu, values: OFF_ON, first: None },
     Start {
         key: "mfg_unlocker",
         store: Store::Menu,
@@ -832,6 +843,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "pad_fly_right", store: Store::Menu, values: PRESSES[13], first: None },
     Start { key: "pad_fly_options", store: Store::Menu, values: PRESSES[14], first: None },
     Start { key: "pad_fly_touchpad", store: Store::Menu, values: PRESSES[15], first: None },
+    Start { key: "ds_edge_left_paddle", store: Store::Menu, values: HELD, first: None },
+    Start { key: "ds_edge_right_paddle", store: Store::Menu, values: HELD, first: None },
+    Start { key: "ds_edge_left_fn", store: Store::Menu, values: HELD, first: None },
+    Start { key: "ds_edge_right_fn", store: Store::Menu, values: HELD, first: None },
 ];
 
 /// The name of the pad's button a row gives another press; none for the other rows.
@@ -907,8 +922,18 @@ pub(super) fn pad_option(key: &str) -> Option<ControllerOption> {
         "pad_fly_right" => RemapFlyRight,
         "pad_fly_options" => RemapFlyOptions,
         "pad_fly_touchpad" => RemapFlyTouchpad,
+        "ds_edge_left_paddle" => LeftPaddle,
+        "ds_edge_right_paddle" => RightPaddle,
+        "ds_edge_left_fn" => LeftFn,
+        "ds_edge_right_fn" => RightFn,
         "ds_connection" => Connection,
         "ds_vibration" => VibrationStrength,
+        "ds_haptics_boost" => HapticsBoost,
+        "ds_speaker" => Speaker,
+        "ds_phone" => PhoneSpeaker,
+        "ds_police_radio" => CopScanner,
+        "ds_speaker_volume" => SpeakerVolume,
+        "ds_mute_button" => MuteButton,
         "ds_trigger_aim" => AimTrigger,
         "ds_trigger_shoot" => ShootTrigger,
         "ds_trigger_brake" => BrakeTrigger,
@@ -1143,13 +1168,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
         );
-        return;
-    }
-    if o.key == "haptics_gain" {
-        if let Ok(db) = value.parse::<f32>() {
-            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
-        }
-        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
@@ -1466,7 +1484,7 @@ mod tests {
         assert_eq!(text("card_budget", "8192"), "8192 MB");
         assert_eq!(text("display_mode", "Windowed"), name("look.display.windowed"));
         assert_eq!(text("fg_backend", "ngx"), name("look.fg_backend.leonida"));
-        assert_eq!(text("haptics_gain", "9"), "9");
+        assert_eq!(text("ds_lightbar", "#112233"), "#112233");
         assert_eq!(text("advisor", "1"), name("menu.choice.off"));
         assert_eq!(text("advisor", "0"), name("menu.choice.on"));
     }

@@ -125,6 +125,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette", "*look_reset"]),
+            ("look.section.hdr", &["hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white"]),
         ],
     ),
     (
@@ -133,17 +134,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
             (
                 "look.section.detail",
-                &["texture_detail", "texture_sharpness", "anisotropic_16", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
+                &["texture_detail", "texture_sharpness", "sharp_at_speed", "anisotropic_16", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
             ),
             (
                 "look.section.light",
                 &[
                     "directional_shadow_quality", "local_shadow_quality", "lighting_quality", "global_illumination_quality",
-                    "reflection_quality",
+                    "reflection_quality", "full_reflections",
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
-            ("look.section.effects", &["motion_blur", "no_vignette", "no_letterbox"]),
+            ("look.section.effects", &["motion_blur", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"]),
+            ("look.section.streets", &["crowd_density", "traffic_density"]),
         ],
     ),
     (
@@ -151,7 +153,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["+display_mode", "resolution", "+stretch", "+skip_intro"]),
             ("look.section.sound", &["+steadier_sound"]),
-            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "trainer"]),
+            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
             ("look.section.settings", &["*export", "*import", "*restart"]),
         ],
     ),
@@ -167,7 +169,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &[
                     "+ds_connection", "+ds_triggers", "+ds_trigger_strength",
                     "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake", "+ds_trigger_gas",
-                    "+ds_stiffness", "+ds_vibration", "+ds_haptics", "+haptics_gain", "+ds_speaker", "+ds_police_radio",
+                    "+ds_stiffness", "+ds_vibration", "+ds_haptics", "+ds_haptics_boost", "+ds_speaker", "+ds_phone",
+                    "+ds_police_radio", "+ds_speaker_volume", "+ds_mute_button",
                     "+ds_lightbar", "+ds_light_jason",
                     "+ds_light_lucia", "+ds_stars",
                 ],
@@ -241,7 +244,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+pad_fly_left", "+pad_fly_right", "+pad_fly_options", "+pad_fly_touchpad",
                 ],
             ),
-            ("look.section.function_keys", &["=first_person_key", "=trainer_key"]),
+            (
+                "look.section.pad_edge",
+                &["+ds_edge_left_paddle", "+ds_edge_right_paddle", "+ds_edge_left_fn", "+ds_edge_right_fn"],
+            ),
+            ("look.section.function_keys", &["=menu_key", "=panel_key", "=first_person_key", "=trainer_key"]),
             ("online.tab", &["=online_chat", "=online_accept"]),
         ],
     ),
@@ -252,7 +259,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
             (
                 "look.section.generation",
-                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "sync_interval"],
+                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "frame_warp_reach", "sync_interval"],
             ),
             (
                 "look.section.engine",
@@ -262,7 +269,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.neural",
                 &[
                     "neural_rendering", "neural_level", "neural_style", "neural_intensity", "neural_tone",
-                    "neural_structure", "neural_skin",
+                    "neural_structure", "neural_skin", "neural_local_tone", "neural_auto_mask", "neural_scale",
                 ],
             ),
             ("look.section.wide", &["hud_placement", "hud_scale"]),
@@ -281,10 +288,14 @@ const UNTESTED: [&str; 4] =
     ["look.section.untested_other", "look.section.untested_shadows", "look.section.untested_textures", "look.section.untested_water"];
 
 /// Whether the title does not look at option `o` as the others stand, so that it has no row: the screen refreshes a frame
-/// lasts count only while the frame-rate cap is 0, which the menu itself does not offer.
+/// lasts count only while the frame-rate cap is 0, which the menu itself does not offer. Nor has the one that is not for
+/// this PC's card: finer textures at speed, on one of 8 GB or less.
 fn without_row(s: &State, o: usize) -> bool {
-    s.opts[o].def.key == "sync_interval"
-        && opt_of(s, "frame_rate").and_then(value_of) != Some(0.0)
+    match s.opts[o].def.key {
+        "sync_interval" => opt_of(s, "frame_rate").and_then(value_of) != Some(0.0),
+        "sharp_at_speed" => !super::large_card(),
+        _ => false,
+    }
 }
 
 fn untested_tab(key: &str) -> usize {
@@ -913,7 +924,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 pub(super) fn start_is_live(key: &str) -> bool {
     matches!(
         key,
-        "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "sensitivity" | "invert_y" | "wheel_invert"
+        "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "sensitivity" | "invert_y" | "wheel_invert"
             | "gas_rise_ms"
     )
         || super::extra::pad_option(key).is_some()
@@ -991,6 +1002,7 @@ fn about(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.about.keyboard_driving",
         Item::Layout => "look.layout.about",
         Item::KeyReset => "look.key_reset.about",
+        Item::Bind(c) if mouse::always_has_a_key(mouse::CONTROLS[c].key) => "look.key.menu_key_about",
         Item::Bind(c) if mouse::is_function_key(mouse::CONTROLS[c].key) => "look.key.function_about",
         Item::Bind(_) => "look.key.about",
     };
@@ -1107,6 +1119,7 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             if says_how_it_runs(opt.def.target) {
                 say(super::ours_status(opt.def.target), Tone::Info);
             }
+            say(super::hdr_note(opt.def.key), Tone::Info);
             if opt.def.page == Page::Untested {
                 say(t("menu.page_about.untested").to_owned(), Tone::Info);
             }
@@ -1179,6 +1192,7 @@ fn says_how_it_runs(target: Target) -> bool {
             | Target::NeuralLevel
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Hdr
     )
 }
 
@@ -1341,7 +1355,9 @@ mod tests {
         "color_grain", "color_vignette", "color_neutral_greys", "*look", "*compare", "*look_reset",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+gas_rise_ms", "+controls",
-        "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout", "+ds_speaker", "+ds_police_radio",
+        "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+ds_haptics_boost", "*layout", "+ds_speaker", "+ds_phone", "+ds_police_radio",
+        "+ds_speaker_volume", "+ds_mute_button", "+ds_edge_left_paddle", "+ds_edge_right_paddle", "+ds_edge_left_fn",
+        "+ds_edge_right_fn",
         "+ds_connection", "+ds_vibration", "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake",
         "+ds_trigger_gas", "+ds_stiffness", "+ds_light_jason", "+ds_light_lucia", "+ds_stars",
         "+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert", "+ds_swipe_up", "+ds_swipe_down",
@@ -1352,7 +1368,10 @@ mod tests {
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
-        "motion_blur_scale", "hud_placement", "hud_scale", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
+        "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
+        "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
+        "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
+        "full_reflections",
     ];
 
     /// The key a row had in the layout's notation.
@@ -1394,6 +1413,9 @@ mod tests {
             tabs.iter().flat_map(rows).filter(|i| !matches!(i, Item::Online(_))).map(|i| notation(&s, i)).collect();
         now.push("picture_preset".to_owned());
         assert!(!now.iter().any(|k| k == "sync_interval"), "it does nothing under a frame-rate cap");
+        // (By the card of the PC the tests run on.)
+        assert_eq!(now.iter().any(|k| k == "sharp_at_speed"), super::super::large_card());
+        now.retain(|k| k != "sharp_at_speed");
         let untested = s.opts.iter().filter(|o| o.def.page == Page::Untested).map(|o| o.def.key.to_owned());
         let buttons = super::super::extra::STARTS.iter().filter(|s| s.key.starts_with("pad_")).map(|s| format!("+{}", s.key));
         let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key)).chain(buttons);

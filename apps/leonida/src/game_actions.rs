@@ -2561,6 +2561,7 @@ extern "win64" fn frame_hook() {
     unsafe { (game.cheats_update)() };
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     leonida_loader::last_steps::update(frame);
+    leonida_hle::online::each_update();
     if BROKEN.load(Ordering::Relaxed) || !work_waits(frame) {
         return;
     }

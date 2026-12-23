@@ -12,7 +12,7 @@
 //! | Free RAM or commit | What goes |
 //! | --- | --- |
 //! | under 2 GiB | the driver's shader cache leaves the working set (`crate::drivercache`: clean pages of files, read again from the standby list or the disk), at most once a minute; no heap is made ahead of need; the streamed pool's budget does not grow (`crate::pager`) |
-//! | still, [`HEAD_START`] s later | freed pages of the title's write-combined heap (`crate::wcdemand`), mip read buffers and decoded storage requests nobody took for seconds, the empty read-back and shared heaps of 128 MiB (`crate::heaps`) |
+//! | still, [`HEAD_START`] s later | freed pages of the title's write-combined heap (`crate::wcdemand`), the streaming allocator's kept for its next hand-outs (`crate::pager`), mip read buffers and decoded storage requests nobody took for seconds, the empty read-back and shared heaps of 128 MiB (`crate::heaps`) |
 //! | under 1 GiB | the empty upload heap too |
 //!
 //! It ends only with 3 GiB free again, of both. Commit counts as RAM does, but
@@ -71,6 +71,11 @@ fn memory() -> Option<Memory> {
     })
 }
 
+/// The PC's physical memory, in bytes (none: not known).
+pub(crate) fn installed() -> Option<u64> {
+    memory().map(|m| m.total).filter(|&total| total != 0)
+}
+
 /// Windows' commit still free, in bytes: with none left, allocations fail.
 pub(crate) fn commit_free() -> Option<u64> {
     memory().map(|m| m.commit_free)
@@ -97,9 +102,11 @@ pub(crate) enum Source {
     ReadBuffers = 1,
     /// Empty heaps (`crate::heaps`).
     Heaps = 2,
+    /// Streamed memory's pages kept for the next hand-outs (`crate::pager`).
+    KeptPages = 3,
 }
 
-static GIVEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static GIVEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts `bytes` that went only because the PC is short of memory.
 pub(crate) fn gave(source: Source, bytes: u64) {
@@ -184,6 +191,15 @@ static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The PC is short of memory, by the last look (never without the thread).
 static SHORT: AtomicBool = AtomicBool::new(false);
 
+/// The layer gives back its own reserves, by the last look.
+static GIVING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the layer gives back its own reserves now, so refills none of them
+/// (false without the thread).
+pub(crate) fn giving() -> bool {
+    GIVING.load(Relaxed)
+}
+
 /// `LEONIDA_RAM_RELIEF`, read once.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -261,6 +277,10 @@ fn look(relief: &mut Relief, said: &mut Said) {
     for report in reports {
         report(give);
     }
+    GIVING.store(give, Relaxed);
+    if give {
+        crate::pager::reclaim_kept();
+    }
     crate::wcdemand::relieve(give);
     crate::mips::trim_read_pool(give);
     crate::heaps::look(short, crate::heaps::Relief::of(give, relief.level == Level::Critical));
@@ -280,7 +300,7 @@ fn line(when: &str) {
     let m = memory().unwrap_or_default();
     let (working_set, commit) = process();
     let account = crate::hostmem::now();
-    let [pages, reads, heaps] = GIVEN.each_ref().map(|n| mb(n.swap(0, Relaxed)));
+    let [pages, reads, heaps, kept] = GIVEN.each_ref().map(|n| mb(n.swap(0, Relaxed)));
     tracing::info!(
         level = when,
         ram_mb = mb(m.total),
@@ -292,10 +312,12 @@ fn line(when: &str) {
         buffers_mb = mb(account.total(Place::Pc)),
         of_them_free_mb = mb(account.free[Place::Pc as usize]),
         read_buffers_kept_mb = mb(crate::mips::read_pool_bytes()),
+        streamed_pages_kept_mb = ?crate::pager::kept_bytes().map(mb),
         driver_cache_mapped_mb = ?crate::drivercache::mapped_mb(),
         let_go_pages_mb = pages,
         let_go_reads_mb = reads,
         let_go_heaps_mb = heaps,
+        let_go_streamed_pages_mb = kept,
         "PC memory (LEONIDA_RAM_RELIEF)"
     );
 }

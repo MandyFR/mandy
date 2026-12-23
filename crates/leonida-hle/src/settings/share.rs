@@ -382,13 +382,14 @@ impl Outcome {
 /// Whether a start option's change waits for the next start: not the display
 /// mode (set at once, as Alt+Enter does), not the panels' (read at their next
 /// painting), and not live DualSense controls (`ds_trigger_strength`,
-/// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
+/// `ds_lightbar`, the pad's options, or `ds_haptics` while the mixer hook is active).
 fn start_needs_restart(key: &str) -> bool {
     start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
 }
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar")
+        && extra::pad_option(key).is_none()
         && !(key == "ds_haptics" && haptics_live)
 }
 
@@ -977,7 +978,7 @@ mod tests {
         assert!(!start_needs_restart("display_mode"));
         assert!(!start_needs_restart("ds_trigger_strength"));
         assert!(!start_needs_restart("ds_lightbar"));
-        assert!(!start_needs_restart("haptics_gain"));
+        assert!(!start_needs_restart("ds_haptics_boost") && !start_needs_restart("ds_speaker"));
         assert!(!start_needs_restart_with_haptics("ds_haptics", true));
         assert!(start_needs_restart_with_haptics("ds_haptics", false));
         assert!(start_needs_restart("advisor"));

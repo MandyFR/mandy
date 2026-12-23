@@ -53,8 +53,8 @@
 //! - ray tracing's chunks ([`Tiles`] of its pool) and its buffers of
 //!   prebuilt structures, 4 MiB each, take heaps of [`FIXED_HEAP`]
 //!   ([`Kind::CardFixed`]), which go back as soon as their chunks do;
-//! - streamed geometry's chunks take heaps of four of them on a small card,
-//!   eight on others ([`Kind::CardGeometry`]);
+//! - streamed geometry's chunks take heaps of four of them on a card with a
+//!   tight budget, eight on others ([`Kind::CardGeometry`], [`geometry_tight`]);
 //! - everything else keeps [`Kind::Card`], in heaps of [`SMALL_HEAP`] on a
 //!   small card (the least that still holds [`MOST`]).
 //!
@@ -87,22 +87,39 @@ use crate::cardmem::SpareTrim;
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 
-/// With `LEONIDA_CARD_HEAP_KINDS`: a heap of [`Kind::CardFixed`], a chunk of
-/// streamed geometry (`crate::pieces`) and a heap of [`Kind::Card`] on a
-/// small card (`crate::cardmem::small_host_card`).
+/// With `LEONIDA_CARD_HEAP_KINDS`: a heap of [`Kind::CardFixed`] and a heap
+/// of [`Kind::Card`] on a small card (`crate::cardmem::small_host_card`).
 pub(crate) const FIXED_HEAP: u64 = 4 << 20;
-const GEOMETRY_CHUNK: u64 = crate::pieces::CHUNK;
 const SMALL_HEAP: u64 = 32 << 20;
 
-/// The bytes of a heap of `kind`, by the switch and whether the card is
-/// small.
-fn heap_size_for(kind: Kind, by_use: bool, small: impl FnOnce() -> bool) -> u64 {
+/// Whether streamed geometry's memory comes in small chunks and heaps: a
+/// budget under 10 GB, or a small card where the system reports no figures.
+/// Asked once (`crate::pieces::geometry_sizing`).
+pub(crate) fn geometry_tight() -> bool {
+    if crate::cardmem::figures().is_some() {
+        crate::cardmem::tight_budget()
+    } else {
+        crate::cardmem::small_host_card()
+    }
+}
+
+/// The bytes of a heap of `kind`, by the switch, whether the card is small,
+/// and streamed geometry's chunk with whether its heaps hold four or eight.
+fn heap_size_for(
+    kind: Kind,
+    by_use: bool,
+    small: impl FnOnce() -> bool,
+    geometry: impl FnOnce() -> (u64, bool),
+) -> u64 {
     if !by_use {
         return HEAP;
     }
     match kind {
         Kind::CardFixed => FIXED_HEAP,
-        Kind::CardGeometry => GEOMETRY_CHUNK * if small() { 4 } else { 8 },
+        Kind::CardGeometry => {
+            let (chunk, tight) = geometry();
+            chunk * if tight { 4 } else { 8 }
+        }
         Kind::Card if small() => SMALL_HEAP,
         Kind::Card | Kind::Upload | Kind::ReadBack | Kind::Shared => HEAP,
     }
@@ -110,16 +127,28 @@ fn heap_size_for(kind: Kind, by_use: bool, small: impl FnOnce() -> bool) -> u64 
 
 /// [`heap_size_for`] on this run and card.
 fn heap_size(kind: Kind) -> u64 {
-    heap_size_for(kind, crate::perf_flags::card_heap_kinds(), crate::cardmem::small_host_card)
+    heap_size_for(
+        kind,
+        crate::perf_flags::card_heap_kinds(),
+        crate::cardmem::small_host_card,
+        crate::pieces::geometry_sizing,
+    )
 }
 
 /// The kind a piece of `len` bytes asked of `kind` for `pool` with no buffer
-/// in it comes from (`by_use`: `LEONIDA_CARD_HEAP_KINDS`).
-fn route(kind: Kind, pool: crate::hostmem::Pool, len: u64, by_use: bool) -> Kind {
+/// in it comes from (`by_use`: `LEONIDA_CARD_HEAP_KINDS`; `chunk`: streamed
+/// geometry's, `crate::pieces::chunk_size`).
+fn route(
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    by_use: bool,
+    chunk: impl FnOnce() -> u64,
+) -> Kind {
     use crate::hostmem::Pool;
     match (kind, pool) {
         (Kind::Card, Pool::RayTracing) if by_use && len <= FIXED_HEAP => Kind::CardFixed,
-        (Kind::Card, Pool::Geometry) if by_use && len == GEOMETRY_CHUNK => Kind::CardGeometry,
+        (Kind::Card, Pool::Geometry) if by_use && len == chunk() => Kind::CardGeometry,
         (kind, _) => kind,
     }
 }
@@ -844,7 +873,7 @@ fn spare_goes(growth: Growth, empty_since: Option<u64>, now: u64, idle_ms: u64) 
 }
 
 /// Bytes left to commit and physically free, from Windows.
-fn ram_left() -> Option<(u64, u64)> {
+pub(crate) fn ram_left() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -1148,7 +1177,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let kind = route(kind, pool, len, crate::perf_flags::card_heap_kinds());
+    let kind = route(kind, pool, len, crate::perf_flags::card_heap_kinds(), crate::pieces::chunk_size);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
@@ -1239,45 +1268,56 @@ mod tests {
 
     #[test]
     fn the_cards_heaps_are_sized_by_their_use_only_with_the_switch() {
+        use crate::pieces::{CHUNK, CHUNK_TIGHT};
+        let no_geometry = || -> (u64, bool) { panic!("the geometry's chunk was asked of") };
         for kind in ALL {
-            assert_eq!(heap_size_for(kind, false, || panic!("the card was asked of")), HEAP, "{kind:?}");
+            assert_eq!(heap_size_for(kind, false, || panic!("the card was asked of"), no_geometry), HEAP, "{kind:?}");
             for small in [false, true] {
-                let size = heap_size_for(kind, true, || small);
-                assert_eq!(size % STEP, 0);
-                let largest = match kind {
-                    Kind::CardFixed => FIXED_HEAP,
-                    Kind::CardGeometry => GEOMETRY_CHUNK,
-                    _ => MOST,
-                };
-                assert!(size >= largest, "{kind:?} holds the largest piece asked of it");
+                for chunk in [1 << 20, CHUNK_TIGHT, CHUNK] {
+                    let size = heap_size_for(kind, true, || small, || (chunk, small));
+                    assert_eq!(size % STEP, 0);
+                    let largest = match kind {
+                        Kind::CardFixed => FIXED_HEAP,
+                        Kind::CardGeometry => chunk,
+                        _ => MOST,
+                    };
+                    assert!(size >= largest, "{kind:?} holds the largest piece asked of it");
+                }
             }
         }
-        assert_eq!(heap_size_for(Kind::Card, true, || true), 32 << 20);
-        assert_eq!(heap_size_for(Kind::Card, true, || false), HEAP);
-        assert_eq!(heap_size_for(Kind::CardGeometry, true, || true), 16 << 20);
-        assert_eq!(heap_size_for(Kind::CardGeometry, true, || false), 32 << 20);
+        assert_eq!(heap_size_for(Kind::Card, true, || true, no_geometry), 32 << 20);
+        assert_eq!(heap_size_for(Kind::Card, true, || false, no_geometry), HEAP);
+        // The geometry's goes by its own answer alone, not by the card's size.
+        for (chunk, tight, mib) in
+            [(CHUNK_TIGHT, true, 8), (CHUNK_TIGHT, false, 16), (CHUNK, true, 16), (CHUNK, false, 32)]
+        {
+            let size = heap_size_for(Kind::CardGeometry, true, || panic!("the card was asked of"), || (chunk, tight));
+            assert_eq!(size, mib << 20);
+        }
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-            assert_eq!(heap_size_for(kind, true, || true), HEAP);
+            assert_eq!(heap_size_for(kind, true, || true, no_geometry), HEAP);
         }
     }
 
     #[test]
     fn chunks_go_to_the_heaps_of_their_use_and_other_pieces_stay() {
         use crate::hostmem::Pool;
-        for (kind, pool, len) in [
-            (Kind::Card, Pool::RayTracing, STEP),
-            (Kind::Card, Pool::Geometry, GEOMETRY_CHUNK),
-            (Kind::Upload, Pool::Geometry, GEOMETRY_CHUNK),
-        ] {
-            assert_eq!(route(kind, pool, len, false), kind);
+        let not_asked = || -> u64 { panic!("the geometry's chunk was asked of") };
+        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, false, not_asked), Kind::Card);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, true, not_asked), Kind::CardFixed);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP, true, not_asked), Kind::CardFixed);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP + STEP, true, not_asked), Kind::Card);
+        for chunk in [1 << 20, crate::pieces::CHUNK_TIGHT, crate::pieces::CHUNK] {
+            for kind in [Kind::Card, Kind::Upload] {
+                assert_eq!(route(kind, Pool::Geometry, chunk, false, not_asked), kind);
+            }
+            assert_eq!(route(Kind::Card, Pool::Geometry, chunk, true, || chunk), Kind::CardGeometry);
+            for len in [chunk - STEP, chunk + STEP] {
+                assert_eq!(route(Kind::Card, Pool::Geometry, len, true, || chunk), Kind::Card);
+            }
+            assert_eq!(route(Kind::Card, Pool::Copies, chunk, true, not_asked), Kind::Card);
+            assert_eq!(route(Kind::Upload, Pool::Geometry, chunk, true, not_asked), Kind::Upload);
         }
-        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, true), Kind::CardFixed);
-        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP, true), Kind::CardFixed);
-        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP + STEP, true), Kind::Card);
-        assert_eq!(route(Kind::Card, Pool::Geometry, GEOMETRY_CHUNK, true), Kind::CardGeometry);
-        assert_eq!(route(Kind::Card, Pool::Geometry, GEOMETRY_CHUNK - STEP, true), Kind::Card);
-        assert_eq!(route(Kind::Card, Pool::Copies, GEOMETRY_CHUNK, true), Kind::Card);
-        assert_eq!(route(Kind::Upload, Pool::Geometry, GEOMETRY_CHUNK, true), Kind::Upload);
         for shared in [false, true] {
             assert_eq!(structures_kind_for(FIXED_HEAP, shared, true), Some(Kind::CardFixed));
             assert_eq!(structures_kind_for(3 << 20, shared, false), Some(Kind::Card));

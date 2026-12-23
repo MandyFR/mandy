@@ -18,6 +18,22 @@ pub enum ControllerOption {
     /// and Bluetooth, as a part of a PS5's at its default: the default 10 is
     /// 1, 1 to 9 a tenth each, 0 off.
     VibrationStrength,
+    /// Times how much [`Self::VibrationStrength`] goes: 1, as on a PS5, up to 10,
+    /// about an Xbox controller's.
+    HapticsBoost,
+    /// The sounds a PS5 plays on the controller's speaker: 0 off, 1 there, 2
+    /// there and on the main output.
+    Speaker,
+    /// The police radio among them.
+    CopScanner,
+    /// The phone's sounds, calls and the GPS among them.
+    PhoneSpeaker,
+    /// The volume of the controller's speaker, as its report carries it: the
+    /// PS5's own, the loudest there is, unless chosen.
+    SpeakerVolume,
+    /// What a press of the mute button mutes: 0 nothing, 1 the controller's
+    /// speaker. Nothing unless chosen.
+    MuteButton,
     /// What fingers on the touchpad do: 0 nothing, 1 the map, 2 the map and
     /// D-pad swipes (the default), 3 the swipes alone.
     Touchpad,
@@ -128,11 +144,17 @@ pub enum ControllerOption {
     RemapFlyRight,
     RemapFlyOptions,
     RemapFlyTouchpad,
+    /// The pad button each back button of a DualSense Edge presses beside its
+    /// own (`super::edge`): 1 to 16 in the menu's order, nothing unless chosen.
+    LeftPaddle,
+    RightPaddle,
+    LeftFn,
+    RightFn,
 }
 
 impl ControllerOption {
     /// How many there are: each has its number, from 0.
-    pub const COUNT: usize = ControllerOption::RemapFlyTouchpad as usize + 1;
+    pub const COUNT: usize = ControllerOption::RightFn as usize + 1;
 }
 
 /// No choice made: the default.
@@ -154,6 +176,9 @@ pub(super) fn on(option: ControllerOption) -> bool {
 
 /// Sets `option`, at once.
 pub fn set(option: ControllerOption, value: Option<f32>) {
+    if option == ControllerOption::MuteButton && value != Some(1.0) {
+        super::speaker::unmute();
+    }
     CHOSEN[option as usize].store(value.filter(|v| v.is_finite()).map_or(NONE, f32::to_bits), Ordering::Relaxed);
 }
 
