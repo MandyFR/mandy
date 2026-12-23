@@ -429,7 +429,89 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         aliases: &["onlineaccept"],
         default_text: ACCEPT_KEY,
     },
+    // Keys of this program's own ([`FUNCTION_KEYS`]), no control of the title's.
+    ControlMeta {
+        key: "first_person_key",
+        aliases: &[],
+        default_text: "F7",
+    },
+    ControlMeta {
+        key: "trainer_key",
+        aliases: &[],
+        default_text: "F4",
+    },
 ];
+
+/// The function keys that can be changed, for a mod may have the same one: what switches the first-person view, and
+/// what opens the trainer menu. One of F2 to F12 that nothing else here uses ([`refused`]), or none. They are of no
+/// layout: a change of one leaves the layout what it is, and a layout chosen leaves them.
+const FUNCTION_KEYS: [(&str, u8); 2] = [("first_person_key", 0x76), ("trainer_key", 0x73)];
+
+/// Those of the player now, 0 for none.
+static FUNCTION_VKS: [AtomicU8; 2] = [AtomicU8::new(FUNCTION_KEYS[0].1), AtomicU8::new(FUNCTION_KEYS[1].1)];
+
+fn function_place(control: &str) -> Option<usize> {
+    FUNCTION_KEYS.iter().position(|(key, _)| *key == control)
+}
+
+/// Whether the control is one of this program's own keys ([`FUNCTION_KEYS`]).
+pub(crate) fn is_function_key(control: &str) -> bool {
+    function_place(control).is_some()
+}
+
+/// The key that switches the first-person view; 0 for none.
+pub(crate) fn first_person_key() -> u8 {
+    if !STORE_INIT.load(Ordering::Acquire) {
+        let _ = store();
+    }
+    FUNCTION_VKS[0].load(Ordering::Relaxed)
+}
+
+/// [`refused`] of the key a control has by itself: another one was given it.
+pub(crate) fn refused_default(control: &str) -> Option<&'static str> {
+    refused(control, FUNCTION_KEYS[function_place(control)?].1)
+}
+
+/// Whether `vk` can be one of [`FUNCTION_KEYS`]: F2 to F12, but the panel's F3.
+fn of_function_keys(vk: u8) -> bool {
+    matches!(vk, 0x71 | 0x73..=0x7B)
+}
+
+/// What the file's text for one of [`FUNCTION_KEYS`] gives it, 0 for none; nothing for a key it cannot be.
+fn function_key(text: &str) -> Option<u8> {
+    match clean_binding(text)?.as_str() {
+        "none" => Some(0),
+        name => parse_vk(name).filter(|&vk| of_function_keys(vk)),
+    }
+}
+
+/// [`FUNCTION_KEYS`] by the file's lines, their own without one. On the same key, the one that is there by itself
+/// gives way, else the first.
+fn function_keys(entries: &HashMap<String, String>) -> [u8; 2] {
+    let named = FUNCTION_KEYS.map(|(key, _)| entries.get(key).and_then(|text| function_key(text)));
+    let mut vks = [0, 1].map(|i| named[i].unwrap_or(FUNCTION_KEYS[i].1));
+    if vks[0] == vks[1] {
+        vks[usize::from(named[1].is_none())] = 0;
+    }
+    vks
+}
+
+/// Why the control cannot have the key `vk` (a text of the catalogs); nothing where it can.
+pub(crate) fn refused(control: &str, vk: u8) -> Option<&'static str> {
+    function_place(control)?;
+    if !(0x70..=0x7B).contains(&vk) || vk == 0x70 {
+        return Some("look.key.function_only");
+    }
+    // F3 the panel; F5 on foot, F6 the mouse, F8 the vehicle's camera (`handle_window_message`).
+    let ours = match vk {
+        0x74 | 0x75 => mnk_enabled(),
+        0x77 => crate::vehicle::auto_center_hook_active(),
+        vk => !of_function_keys(vk),
+    };
+    let others = CONTROLS.iter().filter(|m| m.key != control).filter_map(|m| binding_text(m.key));
+    let taken = ours || others.into_iter().any(|text| text.split(',').any(|name| parse_vk(name.trim()) == Some(vk)));
+    taken.then_some("look.key.taken")
+}
 
 /// The key that writes to an online session's players: Y has no use in either
 /// ready-made layout (T is the phone in Classic PC).
@@ -768,6 +850,11 @@ fn as_printed(text: &str, to_char: impl Fn(u8) -> u32) -> String {
         })
         .collect();
     keys.join(apart)
+}
+
+/// The name of the key `vk`, as shown.
+pub(crate) fn key_name(vk: u8) -> String {
+    as_printed(&vk_name(vk), layout_char)
 }
 
 fn normalize_rebind_vk(vk: u8) -> u8 {
@@ -1166,6 +1253,11 @@ fn sync_atomics(s: &LiveStore) {
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
+    let functions = function_keys(&s.entries);
+    for (to, vk) in FUNCTION_VKS.iter().zip(functions) {
+        to.store(vk, Ordering::Relaxed);
+    }
+    leonida_menu::input::set_toggle_key(functions[1]);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
 }
@@ -1544,6 +1636,10 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
+    if let Some(i) = function_place(control_key) {
+        let vk = function_keys(&guard.entries)[i];
+        return if vk == 0 { "(unbound)".to_owned() } else { vk_name(vk) };
+    }
     let lookup = std::iter::once(meta.key)
         .chain(meta.aliases.iter().copied())
         .find_map(|k| guard.entries.get(k));
@@ -1581,6 +1677,9 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     let vk = normalize_rebind_vk(raw_vk);
+    if let Some(why) = refused(control_key, vk) {
+        return Err(leonida_core::i18n::format(why, &[&vk_name(vk)]));
+    }
     let name = vk_name(vk);
     let path = mutate_and_save(|s| {
         for &alias in meta.aliases {
@@ -1588,7 +1687,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         }
         s.entries.insert(meta.key.to_owned(), name.clone());
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
-        mark_custom(s);
+        changed_layout(s, meta.key);
     })?;
     Ok((name, path))
 }
@@ -1604,7 +1703,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         }
         s.entries.insert(meta.key.to_owned(), "none".to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
-        mark_custom(s);
+        changed_layout(s, meta.key);
     })
 }
 
@@ -1618,6 +1717,9 @@ pub(crate) fn default_control(control_key: &str) -> Result<PathBuf, String> {
         .iter()
         .find(|(k, _)| *k == meta.key)
         .map_or(meta.default_text, |&(_, v)| v);
+    if let Some(why) = refused_default(control_key) {
+        return Err(leonida_core::i18n::format(why, &[&text]));
+    }
     let was = binding_text(meta.key);
     mutate_and_save(|s| {
         for &alias in meta.aliases {
@@ -1627,7 +1729,7 @@ pub(crate) fn default_control(control_key: &str) -> Result<PathBuf, String> {
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, text);
         // (Already its key: the layout stays what it is.)
         if was != clean_binding(text) {
-            mark_custom(s);
+            changed_layout(s, meta.key);
         }
     })
 }
@@ -1744,13 +1846,16 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
         }
         for (key, value) in &c.binds {
             let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
+            if is_function_key(key) && function_key(value).is_none() {
+                continue;
+            }
             for &alias in meta.aliases {
                 s.entries.remove(alias);
             }
             s.entries.insert(meta.key.to_owned(), value.clone());
             s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
         }
-        if !c.binds.is_empty() {
+        if c.binds.iter().any(|(key, _)| !is_function_key(key)) {
             mark_custom(s);
         }
     })
@@ -1895,10 +2000,10 @@ fn with_preset_additions(entries: &HashMap<String, String>, p: Profile) -> HashM
     filled
 }
 
-/// Every `controls.ini` key (and alias) that binds a key or mouse button.
+/// Every `controls.ini` key (and alias) that binds a key or mouse button in a layout.
 fn binding_key_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = Vec::new();
-    for m in CONTROLS {
+    for m in CONTROLS.iter().filter(|m| !is_function_key(m.key)) {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
@@ -2052,6 +2157,13 @@ fn set_profile_entry(s: &mut LiveStore, p: Profile) {
 /// Any edit of a single binding makes the profile Custom.
 fn mark_custom(s: &mut LiveStore) {
     set_profile_entry(s, Profile::Custom);
+}
+
+/// [`mark_custom`] after a change of the control `key`, but for a key that is of no layout ([`FUNCTION_KEYS`]).
+fn changed_layout(s: &mut LiveStore, key: &str) {
+    if !is_function_key(key) {
+        mark_custom(s);
+    }
 }
 
 /// Makes `p` the active profile in the file's text and entries: a preset
@@ -4624,6 +4736,44 @@ pub(crate) mod tests {
         (0xDF, '!' as u32),
         (0xE2, '<' as u32),
     ];
+
+    #[test]
+    fn the_two_function_keys_are_the_players_and_of_no_layout() {
+        let of = |lines: &str| function_keys(&parse_ini_text(lines));
+        assert_eq!(of(""), [0x76, 0x73], "F7 and F4");
+        assert_eq!(of("first_person_key = F9\ntrainer_key = none"), [0x78, 0]);
+        // F1 and F3 are taken for good, and a letter is the title's: its own key instead.
+        assert_eq!(of("first_person_key = F1\ntrainer_key = F3"), [0x76, 0x73]);
+        assert_eq!(of("first_person_key = K\ntrainer_key = F2, F5"), [0x76, 0x73]);
+        // On one key: the one that names it has it.
+        assert_eq!(of("trainer_key = F7"), [0, 0x76]);
+        assert_eq!(of("first_person_key = F4"), [0x73, 0]);
+        assert_eq!(of("first_person_key = F9\ntrainer_key = F9"), [0, 0x78]);
+        assert_eq!(of("first_person_key = none\ntrainer_key = none"), [0, 0]);
+        // Classic PC stays Classic PC with them, and keeps them when a layout is chosen.
+        let mut text = "trainer_key = F9\nsprint = K\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, Profile::Modern);
+        assert!(text.contains("trainer_key = F9") && !text.contains("sprint"), "{text}");
+        assert_eq!(infer_profile(&parse_ini_text("trainer_key = F9")), Profile::Classic);
+        assert_eq!(infer_profile(&entries), Profile::Modern);
+    }
+
+    #[test]
+    fn a_function_key_that_does_something_else_is_refused() {
+        let taken = Some("look.key.taken");
+        assert_eq!(refused("trainer_key", 0x72), taken, "F3, the panel");
+        assert_eq!(refused("trainer_key", 0x76), taken, "F7, the first-person view");
+        assert_eq!(refused("first_person_key", 0x73), taken, "F4, the trainer");
+        assert_eq!(refused("trainer_key", 0x73), None, "its own");
+        for vk in [0x71, 0x78, 0x79, 0x7A, 0x7B] {
+            assert_eq!(refused("trainer_key", vk), None, "{vk:#x}");
+        }
+        for vk in [0x70, b'K', 0x05, 0x7C] {
+            assert_eq!(refused("trainer_key", vk), Some("look.key.function_only"), "{vk:#x}");
+        }
+        assert_eq!(refused("sprint", b'K'), None, "the title's controls take any key");
+    }
 
     #[test]
     fn a_sign_is_shown_as_the_players_keyboard_has_it() {

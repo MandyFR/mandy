@@ -37,8 +37,16 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 | **Pause** | `Esc` or `P` | Menu |
 | **Leonida Settings Menu** | **`F1`** | View + Menu, or `LB` + `RB` + View (PlayStation: Create + Options, or `L1` + `R1` + Create; Create is Share on a DualShock 4). View first, then Menu (or `LB` + `RB`) within 0.1 s: F1 alone, no map behind it. View alone reaches the game 0.1 s late and stays down as long as it is held; a short press is handed back for about 0.15 s. Same for Create and the touchpad click on a PlayStation pad. Menu first, then View: the game gets Menu at once and may open its pause menu behind F1 |
 | **Leonida Trainer Menu** (when turned on) | **`F4`** | Hold `LB` + `RB`, then hold Menu for about 0.4 s (PlayStation: `L1` + `R1`, then hold Options); a short press of Menu still pauses the game |
+| **First-person view** (on and off) | **`F7`** | — |
 | **Leonida Performance Overlay** | **`F3`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
+
+### Function keys a mod uses too
+`F4` (the trainer menu) and `F7` (the first-person view) can be another key from `F2` to `F12`, or none: `F1` → Keys →
+Function keys, at once, or `trainer_key` and `first_person_key` in `controls.ini` (`F9`, `none`). A key that already does
+something here is refused: `F1`, `F3`, `F5` and `F6` with mouse and keyboard, `F8` where it changes the vehicle camera,
+the other of the two, and one bound to a control. A layout chosen in F1 leaves them as they are, and the texts that name
+them name the key that is set. With no key the trainer menu still opens with the pad's buttons.
 
 ### Controls profiles
 `F1` → Keys lists every key: choose one, press Enter, then the key to use; it works at once. Its first row is the **Layout**. **Classic PC** is the default above and uses the game's **Default** controller scheme. **Modern PC** is the previous built-in layout. Choosing a layout replaces every key and keeps the mouse options; changing one key makes it **Custom**.

@@ -559,12 +559,11 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F1, F7, the arrows, Enter, Escape,
+    // Virtual keys: F1, the arrows, Enter, Escape,
     // Tab, Page Up, Page Down, Q and E (the menu's tabs), Space and F
     // (back to the default: the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    const KEYS: [(u8, u32); 14] = [
         (0x70, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -595,6 +594,11 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // (F7, unless the player chose another; 0 for none is no key held.)
+    let first_person = mouse::first_person_key();
+    if keys.iter().any(|k| k.virtual_key == first_person) {
+        held |= menu::FIRST_PERSON;
+    }
     for pad in pads.iter().flatten() {
         // Controller toggle for the settings menu (Issue #32): View + Menu
         // (Back+Start / Create+Options) or LB + RB + View. Not RB with the

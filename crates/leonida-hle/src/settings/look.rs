@@ -179,6 +179,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             ("look.section.dpad", &["=menu", "=view", "=dpad_up", "=dpad_down", "=dpad_left", "=dpad_right"]),
             ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag"]),
+            ("look.section.function_keys", &["=first_person_key", "=trainer_key"]),
             ("online.tab", &["=online_chat", "=online_accept"]),
         ],
     ),
@@ -762,8 +763,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 if act & CONFIRM != 0 {
                     menu::start_rebind(s, c);
                 } else if act & RESET != 0 {
-                    let done = mouse::default_control(mouse::CONTROLS[c].key).map(|_| ());
-                    s.menu.note = Some(menu::bound_note(c, done));
+                    let control = mouse::CONTROLS[c];
+                    s.menu.note = Some(match mouse::refused_default(control.key) {
+                        Some(why) => leonida_core::i18n::format(why, &[&control.default_text]),
+                        None => menu::bound_note(c, mouse::default_control(control.key).map(|_| ())),
+                    });
                 }
             }
             Some(item) if fixed(s, item) => say_fixed(s, item),
@@ -790,7 +794,7 @@ pub(super) fn start_is_live(key: &str) -> bool {
 /// A row's name.
 pub(super) fn label(s: &State, item: Item) -> String {
     let key = match item {
-        Item::Opt(o) => return menu::setting_label(s.opts[o].def).to_owned(),
+        Item::Opt(o) => return menu::setting_label(s.opts[o].def),
         Item::Start(i) => return t(&format!("look.start.{}.label", super::extra::STARTS[i].key)).to_owned(),
         Item::Bind(c) => return key_label(c),
         Item::Online(row) => return super::online::label(s, row),
@@ -828,13 +832,13 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
 /// What a row does, in a plain sentence or two.
 fn about(s: &State, item: Item) -> String {
     let key = match item {
-        Item::Opt(o) => return menu::setting_about(s.opts[o].def).to_owned(),
+        Item::Opt(o) => return menu::setting_about(s.opts[o].def),
         Item::Start(i) => return t(&format!("look.start.{}.about", super::extra::STARTS[i].key)).to_owned(),
         Item::Export => return leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
         Item::Online(row) => return super::online::about(s, row),
         Item::Console => ["look.console.about_s", "look.console.about_x", "look.console.about_pro"][console_now(s)],
         Item::See => "look.see.about",
-        Item::MenuSize => "look.menu_size.about",
+        Item::MenuSize => return menu::naming_trainer(t("look.menu_size.about")),
         Item::MenuOpacity => "look.menu_opacity.about",
         Item::Heap => "look.heap.about",
         Item::Import => "look.share.import.about",
@@ -843,6 +847,7 @@ fn about(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.about.keyboard_driving",
         Item::Layout => "look.layout.about",
         Item::KeyReset => "look.key_reset.about",
+        Item::Bind(c) if mouse::is_function_key(mouse::CONTROLS[c].key) => "look.key.function_about",
         Item::Bind(_) => "look.key.about",
     };
     t(key).to_owned()

@@ -191,6 +191,8 @@ Five pages, in the order of the top bar:
   the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)). A short press of Menu stays the
   game's pause. It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher
   (*Game & Paths*).
+- A mod that uses F4, or F7 (the first-person view), can have it: F1 → *Keys* → *Function keys* gives ours another key
+  from F2 to F12, or none.
 - **Alt+Enter**: borderless window on or off.
 
 None of these pad combinations uses RB with the d-pad: players reported that the game switches the character with it.

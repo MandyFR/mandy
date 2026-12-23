@@ -115,10 +115,16 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
-        for m in mouse::CONTROLS {
+        for m in mouse::CONTROLS.iter().filter(|m| !mouse::is_function_key(m.key)) {
             if let Some(text) = mouse::binding_text(m.key) {
                 out.push(entry(CONTROLS_SECTION, m.key, text));
             }
+        }
+    }
+    // Of no layout: listed whatever it is.
+    for m in mouse::CONTROLS.iter().filter(|m| mouse::is_function_key(m.key)) {
+        if let Some(text) = mouse::binding_text(m.key) {
+            out.push(entry(CONTROLS_SECTION, m.key, text));
         }
     }
     out.retain(|e| !excluded(&e.key));
