@@ -85,8 +85,10 @@ fn turn_of(is: [[f32; 3]; 3], to: [[f32; 3]; 3], speed: [f32; 3], goes_deg_s: f3
 }
 
 /// How often what the title says of a vehicle's turning was what its headings say: it is believed from
-/// [`TURNING_PROVEN`] on. (In radians, the other way round, or not of this vehicle, it never gets there.)
+/// [`TURNING_PROVEN`] on. (In radians, the other way round, or not of this vehicle, it never gets there.) And of which
+/// vehicle, by its number: what a car has proven says nothing of a boat.
 static TURNING_AGREES: AtomicU32 = AtomicU32::new(0);
+static TURNING_OF: AtomicU32 = AtomicU32::new(0);
 const TURNING_PROVEN: u32 = 20;
 const TURNING_SURE: u32 = 200;
 /// A turn slower than this, in degrees a second, proves nothing.
@@ -94,8 +96,13 @@ const TURN_TELLS_DEG_S: f32 = 15.0;
 
 /// How fast this PC's own vehicle turns, in degrees a second: `measured` from its headings at two updates and the time
 /// between those, which is not the time the title moved it on by: a fifth wrong, now more, now less. `title`: as the
-/// title's own physics has it, if that can be read.
-fn own_turning(title: Option<f32>, measured: f32) -> f32 {
+/// title's own physics has it, if that can be read. `vehicle`: its number, and whether it is an aircraft, whose heading
+/// turns by more than its turning around the vertical, as it banks and climbs: that one is measured.
+fn own_turning((number, flies): (u32, bool), title: Option<f32>, measured: f32) -> f32 {
+    if TURNING_OF.swap(number, Ordering::Relaxed) != number {
+        TURNING_AGREES.store(0, Ordering::Relaxed);
+    }
+    let title = title.filter(|_| !flies);
     let Some(title) = title.filter(|t| t.is_finite() && turns_with_theirs()) else { return measured };
     let was = TURNING_AGREES.load(Ordering::Relaxed);
     let mut agrees = was;
@@ -113,7 +120,7 @@ fn own_turning(title: Option<f32>, measured: f32) -> f32 {
 
 #[cfg(test)]
 pub(crate) fn leonida_own_turning(title: Option<f32>, measured: f32) -> f32 {
-    own_turning(title, measured)
+    own_turning((1, false), title, measured)
 }
 
 /// The same of a heading alone, in degrees: for the bench of two engines.
@@ -217,16 +224,21 @@ mod leonida_turns_tests {
     #[test]
     fn the_titles_own_turning_is_believed_once_it_has_proven_right() {
         let _alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let own = |title, measured| own_turning((7, false), title, measured);
         let drives = |of: fn(f32) -> f32| {
             TURNING_AGREES.store(0, Ordering::Relaxed);
             // (A half turn, measured a fifth wrong, now more, now less.)
-            (0..60).map(|i| if i % 2 == 0 { 160.0 } else { 220.0 }).map(|m| own_turning(Some(of(190.0)), m)).last()
+            (0..60).map(|i| if i % 2 == 0 { 160.0 } else { 220.0 }).map(|m| own(Some(of(190.0)), m)).last()
         };
         assert_eq!(drives(|r| r), Some(190.0));
-        assert_eq!(own_turning(Some(3.0), 9.0), 3.0, "a slow turn proves nothing, and it is believed still");
-        assert_eq!(own_turning(None, 12.0), 12.0);
+        assert_eq!(own(Some(3.0), 9.0), 3.0, "a slow turn proves nothing, and it is believed still");
+        assert_eq!(own(None, 12.0), 12.0);
+        // Not in another vehicle, until that one has proven it too; nor ever in an aircraft.
+        assert_eq!(own_turning((8, false), Some(3.0), 9.0), 9.0, "a boat got into after the car");
+        assert_eq!(drives(|r| r), Some(190.0));
+        assert_eq!(own_turning((7, true), Some(100.0), 60.0), 60.0, "an aircraft that banks");
         assert_eq!(drives(f32::to_radians), Some(220.0), "in radians");
-        assert_eq!(own_turning(Some(-5.0), 9.0), 9.0);
+        assert_eq!(own(Some(-5.0), 9.0), 9.0);
         assert_eq!(drives(|r| -r), Some(220.0), "the other way round");
         TURNING_AGREES.store(0, Ordering::Relaxed);
     }
