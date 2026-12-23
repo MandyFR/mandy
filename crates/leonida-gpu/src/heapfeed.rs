@@ -2705,12 +2705,39 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     cards_own_into(&FEED, &IN_FLIGHT, || UNLOCKED.get().is_some(), joined);
 }
 
+/// `LEONIDA_FED_SAME_CARDS`, asked by [`cards_own_into`] at each flip.
+fn same_cards_pass() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SAME_CARDS_PASS.get() {
+        return on;
+    }
+    crate::perf_flags::fed_same_cards()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has [`same_cards_pass`] say on its thread.
+    static SAME_CARDS_PASS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`cards_own`] of `lock`'s feed, the ranges `joined` (sorted and
 /// apart). `unlocked`, asked under the lock: whether announcements write
 /// with no lock of the feed's ([`Mode::unlocked`]).
+///
+/// The flip tells them at every frame, and they are the same from one to the
+/// next: the title places the buffers of its heaps once. Nothing is published
+/// then and nobody waited for: what the wait below keeps apart is a write
+/// planned with ranges that are not the card's any more, and there is none.
+/// (What was published last is what the feed holds: [`fill`] publishes it
+/// before the first writer without the lock, each change here after.) It
+/// waited for every write of the heap in flight, whose ever, with the title's
+/// render thread idle until the flip was over.
 fn cards_own_into(lock: &'static Mutex<Feed>, flight: &'static WritesInFlight, unlocked: impl FnOnce() -> bool, joined: Vec<(usize, usize)>) {
     let unlocked = {
         let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        if feed.cards_own == joined && same_cards_pass() {
+            return;
+        }
         // Asked under the lock, where the first fill decides it: a change
         // that waited for that fill's lock sees what it decided.
         let unlocked = unlocked();
@@ -5779,6 +5806,52 @@ mod tests {
         cards_own_into(&LOCK, &FLIGHT, || false, Vec::new());
         drop(held);
         cards_published(&[]);
+    }
+
+    /// The ranges told again as they are: the flip goes on with a write in
+    /// flight, publishes nothing, and writers go on by the same ranges. Other
+    /// ranges still wait for it, and so do the same ones as it was before.
+    #[test]
+    fn the_same_ranges_told_again_wait_for_nobody() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static DONE: AtomicUsize = AtomicUsize::new(0);
+        let _counted = counted();
+        SAME_CARDS_PASS.set(Some(true));
+        let own = vec![(64, 128), (256, 512)];
+        cards_own_into(&LOCK, &FLIGHT, || true, own.clone());
+        let (generation, epoch) = (CARDS_GEN.load(Ordering::SeqCst), FLIGHT.epoch.load(Ordering::SeqCst));
+        let writing = FLIGHT.enter();
+        for _ in 0..3 {
+            cards_own_into(&LOCK, &FLIGHT, || true, own.clone());
+        }
+        assert_eq!(CARDS_GEN.load(Ordering::SeqCst), generation, "nothing published");
+        assert_eq!(FLIGHT.epoch.load(Ordering::SeqCst), epoch, "nothing waited for");
+        assert_eq!(with_cards_own_here(|own| own.to_vec()), own);
+        // Another range, then the same one as before the switch: each on a
+        // thread of its own, which the write in flight holds.
+        let changed = own.clone();
+        let waits = |same: bool, ranges: Vec<(usize, usize)>| {
+            std::thread::spawn(move || {
+                SAME_CARDS_PASS.set(Some(same));
+                cards_own_into(&LOCK, &FLIGHT, || true, ranges);
+                DONE.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let first = waits(true, vec![(64, 128)]);
+        assert!(until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1), "a change waits");
+        assert_eq!((DONE.load(Ordering::SeqCst), LOCK.lock().unwrap().cards_own.clone()), (0, vec![(64, 128)]));
+        drop(writing);
+        first.join().unwrap();
+        let writing = FLIGHT.enter();
+        let again = waits(false, vec![(64, 128)]);
+        assert!(until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1), "off: the same ranges wait too");
+        assert_eq!(DONE.load(Ordering::SeqCst), 1);
+        drop(writing);
+        again.join().unwrap();
+        assert_ne!(with_cards_own_here(|own| own.to_vec()), changed);
+        cards_published(&[]);
+        SAME_CARDS_PASS.set(None);
     }
 
     /// Writes leave the lock only where the heap is written in place, it

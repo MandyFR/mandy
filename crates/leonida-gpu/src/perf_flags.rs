@@ -125,6 +125,15 @@ pub(crate) fn slot_bits() -> bool {
     env_default_on(&ON, "LEONIDA_SLOT_BITS", "a view heap's buffer slots, and those written, a bit each with no lock")
 }
 
+/// Whether a frame heaps' flip that tells the card's own ranges as they were
+/// goes on at once (`LEONIDA_FED_SAME_CARDS`, `crate::heapfeed`; on by default,
+/// `0` has it wait for every write of the heap in flight at every frame, as
+/// before, for measuring).
+pub(crate) fn fed_same_cards() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_FED_SAME_CARDS", "a flip of the frame heaps with the card's ranges as they were waits for no write")
+}
+
 /// Whether a slot the pass over the heap's buffer views makes is not named
 /// for the next pass by that making (`LEONIDA_VIEW_PASS_ONCE`,
 /// `crate::descriptor::host::By::Pass`; on by default, `0` has every slot
@@ -1591,7 +1600,8 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 62] = [
+        let flags: [(&str, fn() -> bool); 63] = [
+            ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
