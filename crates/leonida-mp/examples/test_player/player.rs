@@ -128,12 +128,20 @@ fn heights(t: f32) -> Moment {
     }
 }
 
-/// How long the round of falls is, and from how high the second one is.
-pub const FALLS_SECONDS: f32 = 25.0;
+/// How long the round of falls is, and from how high the last one is.
+pub const FALLS_SECONDS: f32 = 29.0;
 pub const FALLS_HIGH: f32 = 40.0;
+/// So far ahead of the host, where they look as each round begins.
+pub const FALLS_AHEAD: f32 = 8.0;
 
-/// What the player does `t` seconds into the scenario `chute`: stands on nothing 10 m up and falls, the same from
-/// [`FALLS_HIGH`], is thrown into the air by a car and gets up, climbs a wall and comes down.
+/// [`FALLS_AHEAD`] before somebody at `pos` who looks along `heading`.
+fn before(pos: [f32; 3], heading: f32) -> [f32; 3] {
+    let (sin, cos) = heading.to_radians().sin_cos();
+    vec3_add(pos, [-sin * FALLS_AHEAD, cos * FALLS_AHEAD, 0.0])
+}
+
+/// What the player does `t` seconds into the scenario `chute`: stands on nothing 6 m up and falls, the same from 15 m and
+/// from [`FALLS_HIGH`], is thrown into the air by a car and gets up, climbs a wall and comes down.
 fn falls(t: f32) -> Moment {
     let t = t % FALLS_SECONDS;
     let at = |height, rising, doing| Moment {
@@ -142,21 +150,23 @@ fn falls(t: f32) -> Moment {
         doing,
         silent: false,
     };
-    let flat = at(0.0, 0.0, Doing::Walk);
+    let flat = at(0.0, 0.0, Doing::Stand);
     let thrown = |from: f32, up: f32, since: f32, doing| {
         let height = from + up * since - GRAVITY / 2.0 * since * since;
         (height > 0.0).then(|| at(height, up - GRAVITY * since, doing))
     };
     match t {
-        1.0..3.0 => at(10.0, 0.0, Doing::Stand),
-        3.0..6.0 => thrown(10.0, 0.0, t - 3.0, Doing::Walk).unwrap_or(flat),
-        7.0..9.0 => at(FALLS_HIGH, 0.0, Doing::Stand),
-        9.0..13.0 => thrown(FALLS_HIGH, 0.0, t - 9.0, Doing::Walk).unwrap_or(flat),
-        16.0..19.0 => {
-            thrown(0.0, 4.0, t - 16.0, Doing::Tumble).unwrap_or(at(0.0, 0.0, Doing::Tumble))
+        1.0..3.0 => at(6.0, 0.0, Doing::Stand),
+        3.0..6.0 => thrown(6.0, 0.0, t - 3.0, Doing::Stand).unwrap_or(flat),
+        6.0..8.0 => at(15.0, 0.0, Doing::Stand),
+        8.0..12.0 => thrown(15.0, 0.0, t - 8.0, Doing::Stand).unwrap_or(flat),
+        12.0..14.0 => at(FALLS_HIGH, 0.0, Doing::Stand),
+        14.0..18.0 => thrown(FALLS_HIGH, 0.0, t - 14.0, Doing::Stand).unwrap_or(flat),
+        20.0..23.0 => {
+            thrown(0.0, 4.0, t - 20.0, Doing::Tumble).unwrap_or(at(0.0, 0.0, Doing::Tumble))
         }
-        21.0..22.5 => at((t - 21.0) * 2.5 / 1.5, 2.5 / 1.5, Doing::Climb),
-        22.5..24.0 => thrown(2.5, 0.0, t - 22.5, Doing::Walk).unwrap_or(flat),
+        25.0..26.5 => at((t - 25.0) * 2.5 / 1.5, 2.5 / 1.5, Doing::Climb),
+        26.5..28.0 => thrown(2.5, 0.0, t - 26.5, Doing::Stand).unwrap_or(flat),
         _ => flat,
     }
 }
@@ -214,6 +224,8 @@ pub struct Player {
     pub borrowed: Borrowed,
     pub ride: Ride,
     pub doors: Doors,
+    /// Where they fall, in which round.
+    falls_at: Option<(u32, [f32; 3])>,
     riding: Option<Riding>,
     /// Where the player is instead of on the circle.
     placed: Option<[f32; 3]>,
@@ -288,6 +300,7 @@ impl Player {
             borrowed: Borrowed::default(),
             ride: Ride::new(index, config.places, config.ride),
             doors: Doors::default(),
+            falls_at: None,
             riding: None,
             placed: None,
             wears: Wears::new(config.outfit),
@@ -606,6 +619,14 @@ impl Player {
             self.placed = Some(vec3_add(is.pos, [0.0, 0.0, CAR_ORIGIN_DROP]));
             self.slid = Some(is);
             self.news.extend(self.skid.take_news());
+        } else if self.scenario == Scenario::Falls {
+            // Before the host's eyes, and there for the whole round wherever they turn.
+            let round = (t / FALLS_SECONDS) as u32;
+            let (_, at) = *self.falls_at.get_or_insert_with(|| (round, before(host_pos, host_looks)));
+            if self.falls_at.is_some_and(|f| f.0 != round) {
+                self.falls_at = Some((round, before(host_pos, host_looks)));
+            }
+            self.placed = Some([at[0], at[1], at[2] + self.height]);
         } else if self.scenario == Scenario::Ride {
             self.step(host_pos, doing, dt);
             let (at, riding) = self.ride.step(self.on_the_circle(), now, dt);
