@@ -1495,6 +1495,7 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
         const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let _one = crate::cardwrite::tests::one_device_test();
         let size = [pixels.len() as u32, 1];
         let pitch = (size[0] * 16).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
         // SAFETY: plain D3D12 calls on objects of this function, which waits for the device before it reads or leaves.

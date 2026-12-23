@@ -3435,6 +3435,7 @@ mod device_copy_source_tests {
                 Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] },
             ),
         ];
+        let _one = crate::cardwrite::tests::one_device_test();
         let of = PAIRS * LISTS;
         for (name, nvidia, device, root) in devices() {
             let writers = [
@@ -3472,6 +3473,7 @@ mod device_copy_source_tests {
     #[test]
     #[ignore = "requires D3D12 (device test)"]
     fn a_read_behind_the_wait_after_a_copy_finds_the_copied_bytes() {
+        let _one = crate::cardwrite::tests::one_device_test();
         let of = READ_PAIRS * READ_LISTS;
         for (name, nvidia, device, root) in devices() {
             let readers = [
