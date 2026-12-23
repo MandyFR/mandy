@@ -11,9 +11,10 @@
 //! such a texture that neither has reached ([`used`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -23,6 +24,116 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// `LEONIDA_ALIAS_DIRECT` (on by default): [`alias`] copies between two textures
+/// of one format family directly, not through a buffer. Taken over (whose it is:
+/// `docs/credits.md`, GPL-3.0-or-later).
+fn alias_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_ALIAS_DIRECT"))
+}
+
+/// Returns a typeless format-family tag for DXGI formats that D3D12 allows
+/// direct `CopyResource` between (same family => bit-compatible direct copy).
+fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
+    match f {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => Some(1),
+        DXGI_FORMAT_R32G32B32_TYPELESS
+        | DXGI_FORMAT_R32G32B32_FLOAT
+        | DXGI_FORMAT_R32G32B32_UINT
+        | DXGI_FORMAT_R32G32B32_SINT => Some(2),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT => Some(3),
+        DXGI_FORMAT_R32G32_TYPELESS
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32G32_SINT => Some(4),
+        DXGI_FORMAT_R10G10B10A2_TYPELESS
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UINT => Some(5),
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R8G8B8A8_SINT => Some(6),
+        DXGI_FORMAT_R16G16_TYPELESS
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R16G16_SINT => Some(7),
+        DXGI_FORMAT_R32_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R32_SINT => Some(8),
+        DXGI_FORMAT_R8G8_TYPELESS
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R8G8_SINT => Some(9),
+        DXGI_FORMAT_R16_TYPELESS
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_D16_UNORM
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R16_SINT => Some(10),
+        DXGI_FORMAT_R8_TYPELESS
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8_UINT
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_R8_SINT => Some(11),
+        DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(12),
+        DXGI_FORMAT_BC1_TYPELESS | DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB => Some(13),
+        DXGI_FORMAT_BC2_TYPELESS | DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB => Some(14),
+        DXGI_FORMAT_BC3_TYPELESS | DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB => Some(15),
+        DXGI_FORMAT_BC4_TYPELESS | DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_SNORM => Some(16),
+        DXGI_FORMAT_BC5_TYPELESS | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_SNORM => Some(17),
+        DXGI_FORMAT_BC6H_TYPELESS | DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_SF16 => Some(18),
+        DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB => Some(19),
+        _ => None,
+    }
+}
+
+/// Whether `from` and `to` can be copied directly via `CopyResource` in D3D12.
+fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.SampleDesc.Count == b.SampleDesc.Count
+        && a.SampleDesc.Quality == b.SampleDesc.Quality
+        && (a.Format == b.Format
+            || dxgi_typeless_family(a.Format)
+                .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa)))
+}
+
+/// Records `write`, which copies into `to`, the texture of a view in the common
+/// layout. The view may have been read by a list ahead of this one, and is read
+/// behind the copy: with [`alias_direct`] the copy waits for the one and is
+/// waited for by the other.
+fn alias_writes(list: &HostList, to: &ID3D12Resource, write: impl FnOnce()) {
+    let around = alias_direct().then(|| crate::barriers::alias_written(to));
+    if let Some([before, _]) = around {
+        list.list.textures(&[before]);
+    }
+    write();
+    if let Some([_, after]) = around {
+        list.list.textures(&[after]);
+    }
 }
 
 /// The buffer a texture the host writes is copied through into the texture
@@ -52,7 +163,8 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
+/// layer are copied as they are, directly between two formats of one family
+/// ([`direct_copy_compatible`]), else through a buffer (the host copies between
 /// two formats of one texel width in no other way). Recorded the first time
 /// the list reads the view
 /// and again whenever the list used `source` in another way since (wrote
@@ -69,7 +181,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    // Asked each time: another texture of the same shape and another format may be
+    // the one written at that memory by now.
+    // SAFETY: live textures.
+    let direct = alias_direct() && direct_copy_compatible(&unsafe { from.GetDesc() }, &unsafe { to.GetDesc() });
+    let through = if direct { None } else { Some({
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
@@ -154,7 +270,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 through
             }
         }
-    };
+    }) };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
@@ -167,6 +283,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    let Some(through) = through else {
+        crate::formatviews::add(crate::formatviews::N::Copies, 1);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+        // SAFETY: an open list and two live textures of one shape and format family, the
+        // source where shaders read it, the view's in the common layout.
+        alias_writes(list, to, || unsafe { list.list.CopyResource(to, from) });
+        return true;
+    };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -235,10 +360,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
+        alias_writes(list, to, || {
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
+        });
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
@@ -545,4 +672,140 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    fn of(format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 2,
+            MipLevels: 3,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_one_shape_and_family_is_copied_directly() {
+        let written = of(DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(direct_copy_compatible(&written, &of(DXGI_FORMAT_R8G8B8A8_UINT)));
+        assert!(direct_copy_compatible(&written, &written));
+        // As wide a texel, of another family; one of no family.
+        for other in [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R10G10B10A2_UINT, DXGI_FORMAT_R11G11B10_FLOAT] {
+            assert!(!direct_copy_compatible(&written, &of(other)), "{other:?}");
+        }
+        let like = of(DXGI_FORMAT_R8G8B8A8_UINT);
+        for other in [
+            D3D12_RESOURCE_DESC { Width: 32, ..like },
+            D3D12_RESOURCE_DESC { Height: 32, ..like },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 1, ..like },
+            D3D12_RESOURCE_DESC { MipLevels: 1, ..like },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..like },
+        ] {
+            assert!(!direct_copy_compatible(&written, &other));
+        }
+    }
+
+    /// On the card: what is copied so between two formats of each family is taken by the list and the
+    /// device, and the texels come over.
+    #[test]
+    #[ignore = "requires a D3D12 device and its own process"]
+    fn a_direct_copy_brings_the_texels_of_each_family_over() {
+        use windows::core::Interface;
+        let host = host().expect("a D3D12 device");
+        let device = &host.device;
+        let pairs = [
+            (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UINT),
+            (DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_UINT),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UINT),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UINT),
+            (DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UINT),
+            (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT),
+            (DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT),
+            (DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UINT),
+            (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT),
+            (DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB),
+        ];
+        let committed = |kind, desc: &D3D12_RESOURCE_DESC, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: valid descriptions and out pointer.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }.expect("a resource");
+            made.expect("a resource")
+        };
+        let buffer = |kind, state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1 << 20,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            committed(kind, &desc, state)
+        };
+        for (written_as, read_as) in pairs {
+            assert!(direct_copy_compatible(&of(written_as), &of(read_as)));
+            let [from, to] = [written_as, read_as].map(|f| committed(D3D12_HEAP_TYPE_DEFAULT, &of(f), D3D12_RESOURCE_STATE_COMMON));
+            let (up, down) = (
+                buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ),
+                buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST),
+            );
+            let mut rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 6];
+            let list = host.new_list().expect("a list");
+            // SAFETY: descriptions, buffers and textures of this function, which outlive the list's run.
+            unsafe {
+                device.GetCopyableFootprints(&of(written_as), 0, 6, 0, Some(rows.as_mut_ptr()), None, None, None);
+                let mut bytes = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut bytes)).expect("mapped");
+                for (i, row) in rows.iter().enumerate() {
+                    bytes.cast::<u8>().add(row.Offset as usize).write(i as u8 + 1);
+                }
+                let place = |b: &ID3D12Resource, row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(b),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *row },
+                };
+                let part = |t: &ID3D12Resource, i: usize| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(t),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                };
+                let all = |t: &ID3D12Resource, before, after| list.list.ResourceBarrier(&[crate::host::transition(t, before, after)]);
+                all(&from, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                for (i, row) in rows.iter().enumerate() {
+                    list.list.CopyTextureRegion(&part(&from, i), 0, 0, 0, &place(&up, row), None);
+                }
+                all(&from, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                alias_writes(&list, &to, || list.list.CopyResource(&to, &from));
+                all(&to, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                for (i, row) in rows.iter().enumerate() {
+                    let mut row = *row;
+                    row.Footprint.Format = read_as;
+                    list.list.CopyTextureRegion(&place(&down, &row), 0, 0, 0, &part(&to, i), None);
+                }
+                list.close();
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                queue.ExecuteCommandLists(&[Some(list.list.to_send().expect("a list to send"))]);
+                queue.Signal(&fence, 1).expect("a signal");
+                fence.SetEventOnCompletion(1, Default::default()).expect("the list to run");
+                device.GetDeviceRemovedReason().expect("the device to stand");
+                let mut bytes = std::ptr::null_mut();
+                down.Map(0, None, Some(&mut bytes)).expect("mapped");
+                let came: Vec<u8> = rows.iter().map(|row| bytes.cast::<u8>().add(row.Offset as usize).read()).collect();
+                assert_eq!(came, [1, 2, 3, 4, 5, 6], "{written_as:?} to {read_as:?}");
+            }
+            let _ = to.as_raw();
+        }
+    }
 }

@@ -520,6 +520,22 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
+/// Around a copy into `texture`, the texture of a view that stays in the common
+/// layout (`crate::texture::alias`): the shaders' reads ahead of it, and those
+/// behind it.
+pub(crate) fn alias_written(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let (read, copy) = ((SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE), (SYNC_COPY, ACCESS_COPY_DEST));
+    [(read, copy), (copy, read)].map(|(before, after)| Texture {
+        sync: [before.0, after.0],
+        access: [before.1, after.1],
+        layout: [LAYOUT_COMMON; 2],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    })
+}
+
 /// A global barrier: sync before and after, access before and after
 /// (`D3D12_GLOBAL_BARRIER`'s layout).
 #[repr(C)]
