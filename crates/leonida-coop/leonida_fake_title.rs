@@ -445,6 +445,11 @@ pub(crate) mod fake_title {
             }
         }
 
+        /// How many seats a vehicle has: as many as somebody sits in, if nothing is said.
+        pub(crate) fn seats(&self, vehicle: u64, count: i8) {
+            put(beside(vehicle), 0x42, count - 1);
+        }
+
         /// What the title says of the vehicle the player is in.
         pub(crate) fn player_drives(&self) -> Option<u64> {
             Some(at::<u64>(BASE + self.table.current_vehicle, 0)).filter(|v| *v != 0)

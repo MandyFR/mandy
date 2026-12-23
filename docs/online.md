@@ -186,8 +186,8 @@ off). No name shows over the pause menu or the map.
   character or vehicle that blinks or goes, `LEONIDA_LOG=info,leonida_coop::proxy=debug` in the same build says each
   time one is made, taken away, put back in place or shown again, and why, with no name and no address. It also says
   when a character stays more than 1.5 m over or under where its player is for half a second, and why as far as known.
-  The default log counts the rounds fired, this player's and the others', once a minute, and says how the players got into
-  each vehicle: by the door, or put in the seat.
+  The default log counts the rounds fired, this player's and the others', once a minute, with the times the trigger was
+  pulled and no gun was in the hand, and says how the players got into each vehicle: by the door, or put in the seat.
 - **What a session comes to.** Every 10 s of a session with somebody in it the log has one line, « online, the last 10 s »:
   how long a word takes there and back, the places lost, and for each other player (a number, no name) how many places a
   second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
