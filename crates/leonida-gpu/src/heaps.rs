@@ -873,7 +873,7 @@ fn spare_goes(growth: Growth, empty_since: Option<u64>, now: u64, idle_ms: u64) 
 }
 
 /// Bytes left to commit and physically free, from Windows.
-fn ram_left() -> Option<(u64, u64)> {
+pub(crate) fn ram_left() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
