@@ -347,9 +347,16 @@ pub(crate) fn title_said_to(text: &str, keep: fn(&str)) {
     tracing::info!(target: "title", "{}", text.trim_end());
 }
 
+/// Keeps how the title ended the run, and where from: the log that says so goes with the next start.
+fn ends(how: std::fmt::Arguments) {
+    leonida_loader::last_steps::said(format_args!("the end: {how}"));
+    leonida_loader::last_steps::said(format_args!("from {}", host::callers()));
+}
+
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
+    ends(format_args!("the title exits, code {code}"));
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
     super::xgamesave::settle();
@@ -358,6 +365,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
+    ends(format_args!("the title aborts"));
     tracing::error!(from = %host::callers(), "title: aborts");
     super::gameinput::shutdown();
     super::xgamesave::settle();
@@ -367,6 +375,7 @@ pub extern "C" fn abort() -> ! {
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
+    ends(format_args!("the title calls terminate"));
     tracing::error!(from = %host::callers(), "title: calls terminate");
     super::gameinput::shutdown();
     super::xgamesave::settle();
@@ -375,6 +384,7 @@ pub extern "C" fn terminate() -> ! {
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    ends(format_args!("the title passed an invalid parameter"));
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
     host::abort()
 }
@@ -446,6 +456,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
+        ends(format_args!("the title terminates the process, code {code:#x}"));
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
         super::xgamesave::settle();

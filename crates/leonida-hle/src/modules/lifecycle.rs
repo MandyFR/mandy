@@ -309,6 +309,13 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// Whether the window is closed by its keys: F4 alone is the trainer menu's, and Alt is a key of the game's.
+fn alt_f4_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F4, VK_MENU};
+    // SAFETY: reads the state of two keys.
+    [VK_MENU, VK_F4].into_iter().all(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -318,7 +325,7 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+        end_title(if alt_f4_held() { "window closed, Alt and F4 held" } else { "window closed" }, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -380,6 +387,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    leonida_loader::last_steps::said(format_args!("the end: {why}"));
     tracing::info!("title: constraining then suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.

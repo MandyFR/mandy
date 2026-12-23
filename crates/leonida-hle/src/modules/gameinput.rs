@@ -171,6 +171,9 @@ fn install_console_ctrl_handler() {
         ) -> i32;
     }
     unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        leonida_loader::last_steps::said(format_args!(
+            "the end: the console window says stop ({ctrl_type}: 0 Ctrl+C, 1 Ctrl+Break, 2 closed, 5 log-off, 6 shutdown)"
+        ));
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
         if ctrl_type <= 2 {
             shutdown();

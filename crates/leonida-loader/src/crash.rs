@@ -80,6 +80,7 @@ pub fn log_note(line: &str) {
 
 fn append_to_log(text: &str) {
     let Some(file) = LOG.get() else { return };
+    crate::last_steps::said(format_args!("a report goes to the crash log"));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -127,8 +128,110 @@ fn title_output() -> String {
     said.iter().map(|l| format!("  title said: {l}\n")).collect()
 }
 
+/// The report of a thread that ran out of stack, made by another one.
+///
+/// The thread itself has a page or two left: the walk of its frames and the text of a report do not fit, the process was
+/// ended in the middle of it, and the crash log had nothing. (Windows' own journal has it as an access violation.)
+mod no_stack {
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+
+    use super::*;
+
+    /// The exception, then the bounds of the stack that is used up.
+    static INFO: AtomicPtr<EXCEPTION_POINTERS> = AtomicPtr::new(null_mut());
+    static LOW: AtomicUsize = AtomicUsize::new(0);
+    static HIGH: AtomicUsize = AtomicUsize::new(0);
+    /// Events: a report is asked for, and it is done.
+    static ASKED: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+    static DONE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+    /// How long the thread waits for it: the lock its report needs may be one it holds.
+    const PATIENCE_MS: u32 = 5_000;
+
+    pub(super) fn start() {
+        // SAFETY: unnamed events of ours, never closed.
+        let [asked, done] = [(); 2].map(|()| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        if asked.is_null() || done.is_null() {
+            return;
+        }
+        let ours = asked as usize;
+        let waits = std::thread::Builder::new().name("leonida: out of stack".into()).spawn(move || {
+            loop {
+                // SAFETY: the events above; the exception stands until DONE is set.
+                unsafe {
+                    WaitForSingleObject(ours as HANDLE, INFINITE);
+                    if let Some(info) = INFO.load(Ordering::Acquire).as_ref() {
+                        report(info, LOW.load(Ordering::Acquire), HIGH.load(Ordering::Acquire));
+                    }
+                    SetEvent(DONE.load(Ordering::Acquire));
+                }
+            }
+        });
+        if waits.is_ok() {
+            DONE.store(done, Ordering::Release);
+            ASKED.store(asked, Ordering::Release);
+        }
+    }
+
+    /// # Safety
+    /// `info` comes from the system, or is null.
+    pub(super) unsafe fn is_it(info: *const EXCEPTION_POINTERS) -> bool {
+        // SAFETY: the system's own pointers, looked at when they are there.
+        unsafe {
+            info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()).is_some_and(|r| r.ExceptionCode == EXCEPTION_STACK_OVERFLOW)
+        }
+    }
+
+    /// Has the other thread report `info`, and waits for it.
+    ///
+    /// # Safety
+    /// `info` comes from the system, for an exception being dispatched on this thread.
+    pub(super) unsafe fn hand_over(info: *mut EXCEPTION_POINTERS) {
+        let asked = ASKED.load(Ordering::Acquire);
+        if asked.is_null() || INFO.compare_exchange(null_mut(), info, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        let (mut low, mut high) = (0, 0);
+        // SAFETY: writes the current thread's stack bounds; the events of `start`.
+        unsafe {
+            GetCurrentThreadStackLimits(&mut low, &mut high);
+            LOW.store(low, Ordering::Release);
+            HIGH.store(high, Ordering::Release);
+            SetEvent(asked);
+            WaitForSingleObject(DONE.load(Ordering::Acquire), PATIENCE_MS);
+        }
+        INFO.store(null_mut(), Ordering::Release);
+    }
+
+    fn report(info: &EXCEPTION_POINTERS, low: usize, high: usize) {
+        // SAFETY: the record and the context of an exception being dispatched; its thread waits.
+        let (Some(record), Some(context)) = (unsafe { info.ExceptionRecord.as_ref() }, unsafe { info.ContextRecord.as_ref() })
+        else {
+            return;
+        };
+        let mut text = format!(
+            "leonida: exception {:#010x} at {}: a thread ran out of stack ({} KB, rsp {:#x})\n",
+            record.ExceptionCode as u32,
+            locate(record.ExceptionAddress as usize),
+            (high - low) / 1024,
+            context.Rsp
+        );
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(*context, low, high, &mut frames);
+        for (i, pc) in frames.into_iter().enumerate() {
+            text.push_str(&format!("  #{i:<2} {}\n", locate(pc as usize)));
+        }
+        text.push_str(&title_output());
+        eprint!("{text}");
+        append_to_log(&text);
+    }
+}
+
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    no_stack::start();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -579,6 +682,20 @@ unsafe fn step_over_frame_stall(info: *mut EXCEPTION_POINTERS) -> bool {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // First, and with next to nothing on the stack: there is none left.
+    // SAFETY: the system passes the exception being dispatched.
+    if unsafe { no_stack::is_it(info) } {
+        // SAFETY: as above.
+        unsafe { no_stack::hand_over(info) };
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: as above.
+    unsafe { handle(info) }
+}
+
+/// [`handler`], for a thread that has a stack to do it on.
+#[inline(never)]
+unsafe fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     // A fault inside the heap-corruption report (its unwind reading a
     // damaged frame) must not enter emulation or another report.
     if info.is_null() || heap_report::reporting_on_this_thread() {
@@ -727,6 +844,11 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // Reported when it was raised ([`no_stack`]).
+    // SAFETY: forwarded from the caller.
+    if unsafe { no_stack::is_it(info) } {
+        return;
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }
@@ -2165,6 +2287,52 @@ mod heap_tests {
         let core = file.find("\n  stack rsp+0xe0:").expect("the last stack line");
         let frame = file.find("\n  #0 ").expect("the first frame");
         assert!(core < frame, "{file}");
+    }
+
+    /// Uses up the stack of the thread it runs on.
+    #[inline(never)]
+    fn deeper(n: u64) -> u64 {
+        let here = std::hint::black_box([n; 64]);
+        if n == 0 { here[1] } else { deeper(std::hint::black_box(n + 1)) + here[(n % 64) as usize] }
+    }
+
+    /// The child: a thread made as the title makes its own runs out of stack.
+    fn run_out_of_stack(log: std::path::PathBuf) -> ! {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, WaitForSingleObject};
+
+        unsafe extern "system" fn start(_: *mut core::ffi::c_void) -> u32 {
+            deeper(1) as u32
+        }
+
+        // SAFETY: no Windows dialog for a fault in this process.
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+        log_crashes_to(log);
+        report_crashes();
+        // SAFETY: a thread of ours, waited for until the process ends with it.
+        unsafe {
+            let thread = CreateThread(std::ptr::null(), 0x4_0000, Some(start), std::ptr::null(), 0, std::ptr::null_mut());
+            WaitForSingleObject(thread, INFINITE);
+        }
+        end_process(97);
+    }
+
+    #[test]
+    fn a_thread_of_the_titles_that_runs_out_of_stack_is_reported() {
+        const CHILD: &str = "LEONIDA_TEST_STACK_OVERFLOW_LOG";
+        if let Some(log) = std::env::var_os(CHILD) {
+            run_out_of_stack(log.into());
+        }
+        let (ended, code, stderr, file) = run_child(CHILD);
+        assert!(ended, "{stderr}");
+        assert_eq!(code, Some(EXCEPTION_STACK_OVERFLOW), "{stderr}");
+        let lower = file.to_ascii_lowercase();
+        assert!(lower.contains("0xc00000fd") && lower.contains("ran out of stack"), "{file:?}\n{stderr}");
+        let exe = std::env::current_exe().unwrap();
+        let ours = format!(" {}+0x", exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        assert!(lower.lines().filter(|l| l.trim_start().starts_with('#') && l.contains(&ours)).count() > 8, "{file}");
     }
 
     #[test]

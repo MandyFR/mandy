@@ -4555,6 +4555,7 @@ fn patch_tail_jump_callsite(
         return None;
     }
     redirect_callsite(callsite, expected_target, wrapper_addr)
+        .inspect(|_| leonida_loader::last_steps::said(format_args!("online: the hook {name} is in")))
         .inspect_err(|why| refuse_hook(callsite, name, why))
         .ok()
 }
@@ -6360,24 +6361,22 @@ pub(crate) fn is_coop_pvp_proxy_ped_in_slice(ped: u64, proxies: &[u64]) -> bool 
     ped > 0x10000 && proxies.contains(&ped)
 }
 
-/// Pure `v4.2.6` (`GH #101`) Co-Op PvP bypass gate for `can_attacker_damage_victim`:
-/// allows damage strictly between `local_ped` and active non-passive Co-Op proxy peds when
-/// `Friendly Fire` is enabled (never self-damage, never ambient NPCs!).
+/// Whether `attacker` may hurt `victim`, where a player and another's character are concerned (`GH #101`): `None` for
+/// everybody else, whom the title answers for.
+/// Leonida: this player may hurt the others' characters, which is how their hits are found and sent
+/// (`send_damage_hit`). A character of theirs does this player no harm: its rounds and blasts are those already seen on
+/// the shooter's PC, whose word takes the life. Both were counted, and each round took twice what it should.
 #[inline]
-pub(crate) fn should_bypass_can_attacker_damage_victim_coop_pvp(
-    coop_pvp_on: bool,
-    attacker: u64,
-    victim: u64,
-    local_ped: u64,
-    proxies: &[u64],
-) -> bool {
-    coop_pvp_on
-        && attacker > 0x10000
-        && victim > 0x10000
-        && local_ped > 0x10000
-        && attacker != victim
-        && ((attacker == local_ped && is_coop_pvp_proxy_ped_in_slice(victim, proxies))
-            || (is_coop_pvp_proxy_ped_in_slice(attacker, proxies) && victim == local_ped))
+pub(crate) fn may_hurt_between_players(attacker: u64, victim: u64, local_ped: u64, proxies: &[u64]) -> Option<bool> {
+    if local_ped <= 0x10000 || attacker == victim {
+        None
+    } else if attacker == local_ped && is_coop_pvp_proxy_ped_in_slice(victim, proxies) {
+        Some(true)
+    } else if victim == local_ped && is_coop_pvp_proxy_ped_in_slice(attacker, proxies) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn clear_coop_pvp_ped_table() {
@@ -6642,14 +6641,8 @@ extern "system" fn can_attacker_damage_victim_detour(
             for (dst, src) in proxies.iter_mut().zip(COOP_PVP_PROXY_PEDS.iter()) {
                 *dst = src.load(Ordering::Relaxed);
             }
-            if should_bypass_can_attacker_damage_victim_coop_pvp(
-                true,
-                attacker,
-                victim,
-                coop_local,
-                &proxies,
-            ) {
-                return 1;
+            if let Some(may) = may_hurt_between_players(attacker, victim, coop_local, &proxies) {
+                return u8::from(may);
             }
         }
     }
@@ -31600,6 +31593,9 @@ fn despawn_any_entities(
     local_veh: u64,
     active_peer_peds: &[u64],
 ) {
+    if !ptrs.is_empty() {
+        now_in("online: characters and vehicles taken away");
+    }
     purge_coop_entity_pointer_caches(ptrs);
     crate::share::taken_away(ptrs);
     if ptrs.is_empty()
@@ -42723,7 +42719,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
+    now_in("online: the packets"); // Leonida: so below, before each part.
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
+    now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
     take_shared(std::mem::take(&mut actions.shared));
     forget_what_another_has(
@@ -43667,6 +43665,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
 
     // Apply received discrete `PKT_EVENT` actions (explosions, remote gunshots, PvP DamageHit, SummonAll!).
+    now_in("online: hits, shots and explosions");
     for evt in actions.events {
         COOP_DIAG_EVENTS_RX.fetch_add(1, Ordering::Relaxed);
         match evt.kind {
@@ -43767,6 +43766,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         .iter()
                         .find(|p| p.peer_id == evt.peer_id)
                         .map(|p| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos });
+                    say_a_hit(base, rvas, ped, damage, lethal); // Leonida.
                     let applied = apply_network_damage_to_ped(base, rvas, ped, damage, lethal);
                     let killed_now = applied
                         && (lethal
@@ -44369,6 +44369,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         last_local_veh_opt.map_or(0, |(p, _)| if theirs(p) { 0 } else { p })
     };
     let decks = decks_of_this_step(base, rvas, own_boat, &actions.peers);
+    now_in("online: the other players' characters");
     for mut peer in actions.peers {
         // Never spawn/move proxy entities at `[0,0,0]` before the peer's first real `StateV4` pose!
         if !peer.has_valid_pose {
@@ -47069,6 +47070,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     crate::coop::update_peer_live_world_positions(&live_anchors);
 
+    now_in("online: the other players' rounds");
     // `v4.2.8` (`P1-3`): Dispatch `actions.incoming_gunshots` AFTER the peer weapon-equip pass,
     // deferring up to 4 ticks while a peer's freshly-granted weapon completes `PENDING_NPC_EQUIPS`
     // so weapon audio banks are loaded before `fire_coop_remote_bullet_ex` fires!
@@ -47321,6 +47323,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     let ws_protected_pts: Vec<[f32; 3]> = ws_protected_zones.iter().map(|&(p, _)| p).collect();
 
+    now_in("online: the world around, told and heard");
     // Host-Authoritative Proximity NPC & Traffic Sync (user-configurable `0..=64` vehs + `0..=64` NPCs!):
     // Enumerates Story partner/deuteragonist + named Story companions (`PedSkinGroup::StoryMission`) +
     // active `CScriptEntityExtension` mission actors/vehicles FIRST with Priority 0 (`WORLD_ENT_FLAG_MISSION`).
@@ -49709,6 +49712,7 @@ fn refuse_hook(target: usize, name: &'static str, why: &dyn std::fmt::Display) {
     }
     refused.push((target, name));
     drop(refused);
+    leonida_loader::last_steps::said(format_args!("online: the hook {name} is left out"));
     tracing::warn!("online: the hook {name} is left out: {why}");
 }
 
@@ -49725,9 +49729,9 @@ fn install_inline_hook_n<const N: usize>(
     if is_refused(target) {
         return Err("refused before");
     }
-    place_inline_hook_n(target, expected_prologue, detour, slot, trampoline_out).inspect_err(
-        |why| refuse_hook(target, expected_prologue.name, why),
-    )
+    place_inline_hook_n(target, expected_prologue, detour, slot, trampoline_out)
+        .inspect(|()| leonida_loader::last_steps::said(format_args!("online: the hook {} is in", expected_prologue.name)))
+        .inspect_err(|why| refuse_hook(target, expected_prologue.name, why))
 }
 
 fn place_inline_hook_n<const N: usize>(
@@ -57571,5 +57575,6 @@ include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
+include!("../leonida_steps.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
