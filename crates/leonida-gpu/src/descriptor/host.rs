@@ -1422,17 +1422,18 @@ impl HostHeap {
     }
 
     /// Makes null the title slots still made from a view of `keys` that has
-    /// expired, the heap's first descriptor being at `start`: how many. A slot
-    /// held by the registry of textures, or whose view still stands, goes to
-    /// `retry`. The caller has settled the host queues.
+    /// expired, the heap's first descriptor being at `start`: how many, and how
+    /// many not yet: a slot held by the registry of textures, or whose view
+    /// still stands, whose view goes to `retry`. The caller has settled the host
+    /// queues.
     pub(super) fn unmake_reset_views(
         &self,
         start: u64,
         step: u64,
         keys: &std::collections::HashSet<u64>,
         retry: &mut std::collections::HashSet<u64>,
-    ) -> u32 {
-        let mut cleared = 0;
+    ) -> (u32, u32) {
+        let (mut cleared, mut left) = (0, 0);
         for (i, made) in self.made.iter().enumerate().take(self.count as usize) {
             let key = made.load(std::sync::atomic::Ordering::Acquire);
             if key == 0 || !keys.contains(&key) {
@@ -1450,6 +1451,7 @@ impl HostHeap {
                 ResetSlot::Skip => {}
                 ResetSlot::Retry => {
                     retry.insert(key);
+                    left += 1;
                 }
                 ResetSlot::Clear => {
                     self.unmake(index);
@@ -1459,7 +1461,27 @@ impl HostHeap {
                 }
             }
         }
-        cleared
+        (cleared, left)
+    }
+
+    /// Notes in `out` the slots that hold a resource lying in the heap at address
+    /// `heap` ([`super::holders`]).
+    pub(super) fn holders(&self, heap: usize, out: &mut super::Holders) {
+        for (i, kept) in self.kept.iter().enumerate() {
+            let resource = match kept.try_lock() {
+                Ok(kept) => kept.clone(),
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().clone(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    out.busy += 1;
+                    continue;
+                }
+            };
+            // (Asked of the host with the slot's lock let go.)
+            if resource.is_some_and(|r| crate::poolheap::held_heap(&r) == Some(heap)) {
+                let key = self.made.get(i).map_or(0, |made| made.load(std::sync::atomic::Ordering::Acquire));
+                out.note(key, |i, generation| view_at(i, generation).is_none());
+            }
+        }
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.

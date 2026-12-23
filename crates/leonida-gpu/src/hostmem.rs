@@ -225,7 +225,8 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    let object_at = object.as_raw() as usize;
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, object: object_at }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -251,6 +252,9 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// The object's address, never read through: for the alias pool's heaps
+    /// (`crate::poolheap::heap_destroyed`).
+    object: usize,
 }
 
 #[repr(C)]
@@ -294,6 +298,9 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.pool == Pool::AliasPool {
+                crate::poolheap::heap_destroyed(tag.object);
+            }
         }
         left
     }

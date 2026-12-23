@@ -185,8 +185,9 @@
 //!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
-//! lock of `crate::shadow`'s held. Under it only the reservations' lock
-//! (`crate::regions`) is taken, and `leonida_hle`'s table of pages is
+//! lock of `crate::shadow`'s held. Under it only the reservations'
+//! (`crate::regions`) and the list of past heaps' ([`PAST`]) are taken, and
+//! `leonida_hle`'s table of pages is
 //! asked without waiting for it. A place is fixed per member and nothing
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
@@ -208,6 +209,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2,
     D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
+use windows::core::Interface;
 
 mod apart;
 
@@ -311,6 +313,19 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 // the host queues are settled under the submission lock before any slot is
 // written. A slot another holds (`crate::texevents::linger_over`) is tried
 // again later. Source: `docs/credits.md`.
+//
+// **Targets with memory of their own** (`LEONIDA_RESET_TARGET_VIEWS`, on).
+// The slots the title writes no more after a reset also show its old targets
+// that lie in no layout, and kept each on the card for good. Their views wait
+// apart until the targets together hold [`LOOSE_LEAST`], as making slots null
+// settles the queues, or go with a past placement's.
+//
+// **How often.** Each try settles both queues and walks every slot. The next
+// one waits twice as long as the last did, from 3 frames up to [`MOST_WAIT`],
+// whatever brought the views; and after [`TRIES`] tries that made no slot null
+// the views are kept with no try due, until views that are new come. (A slot
+// held for good asked for a settle every 120 frames, for ever; objects that end
+// one after another could ask for one every 3.)
 
 impl State {
     fn add_member(&mut self, address: usize, member: Member, track: bool) {
@@ -374,65 +389,242 @@ impl State {
     }
 }
 
-/// Keys from retired layouts only. As in slotfree, allow three submit
+/// The bytes of released targets outside every layout that are worth a try of
+/// their own (it settles the queues): a small target that ends in play is not,
+/// a frame reset lets go of far more.
+const LOOSE_LEAST: u64 = 128 << 20;
+/// The longest wait between two tries, in frames.
+const MOST_WAIT: u64 = 96;
+/// The tries in a row that made no slot null before the views only wait.
+const TRIES: u8 = 8;
+
+/// The views of retired layouts, and of targets outside a layout once they are
+/// worth it. As in slotfree, allow three submit
 /// frames for lists recorded before a reset to reach the queues. The host
 /// must still drain those queues before changing any shader-visible slot.
 #[derive(Default)]
 struct ResetViews {
+    /// The frame from which a try is due; 0: none is.
     after: u64,
     keys: HashSet<u64>,
+    /// The last try's frame, and the wait after it: a try is a settle of the
+    /// queues, whatever asked for it and whatever came of it.
+    last: Option<u64>,
+    interval: u64,
+    /// Tries since a slot was last made null or a new view came.
+    fruitless: u8,
+    /// Of targets outside a layout, not yet [`LOOSE_LEAST`] together; their bytes.
+    loose: HashSet<u64>,
+    loose_bytes: u64,
 }
 
 impl ResetViews {
     fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
         let mut keys = keys.into_iter();
         if let Some(first) = keys.next() {
+            let before = self.keys.len();
             self.keys.insert(first);
             self.keys.extend(keys);
-            // Even a duplicate arrival needs its full recording grace period.
-            self.after = self.after.max(frame.saturating_add(3));
+            self.keys.extend(self.loose.drain());
+            self.loose_bytes = 0;
+            if self.keys.len() > before {
+                self.fruitless = 0;
+            }
+            self.schedule(frame);
         }
     }
 
+    /// The views `keys` of a target of `bytes` outside every layout, which the
+    /// title released. They wait until [`LOOSE_LEAST`] is reached, or go with a
+    /// try asked for in this frame; one asked for before is not put off.
+    fn enqueue_loose(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64) {
+        self.loose.extend(keys);
+        self.loose_bytes = self.loose_bytes.saturating_add(bytes);
+        let joins = self.after == frame.saturating_add(3);
+        if joins || (self.loose_bytes >= LOOSE_LEAST && self.after == 0) {
+            let keys = std::mem::take(&mut self.loose);
+            self.enqueue(keys, frame);
+        }
+    }
+
+    fn schedule(&mut self, frame: u64) {
+        if self.fruitless >= TRIES {
+            self.after = 0;
+            return;
+        }
+        let earliest = self.last.map_or(0, |last| last.saturating_add(self.interval));
+        // Even a duplicate arrival needs its full recording grace period.
+        self.after = self.after.max(frame.saturating_add(3)).max(earliest);
+    }
+
+    /// After a try that made `cleared` slots null, `keys` are for another.
+    fn retry(&mut self, keys: HashSet<u64>, frame: u64, cleared: u32) {
+        if cleared != 0 {
+            self.fruitless = 0;
+        }
+        let again = !keys.is_empty();
+        self.keys.extend(keys);
+        if again || (self.after == 0 && !self.keys.is_empty()) {
+            self.schedule(frame);
+        }
+    }
+
+    /// The queues were settled for a try: the views to look for, if the
+    /// submissions started have all finished. Counted either way.
+    fn drained(&mut self, frame: u64, submissions: (u64, u64)) -> Option<HashSet<u64>> {
+        self.interval = match self.last {
+            Some(last) if frame.saturating_sub(last) <= 2 * MOST_WAIT => (self.interval * 2).min(MOST_WAIT),
+            _ => 3,
+        };
+        self.last = Some(frame);
+        self.fruitless = self.fruitless.saturating_add(1);
+        let keys = self.take(frame, submissions);
+        if !self.keys.is_empty() {
+            self.schedule(frame);
+        }
+        keys
+    }
+
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after || started != finished {
+        if self.after == 0 || self.keys.is_empty() || frame < self.after || started != finished {
             return None;
         }
-        Some(std::mem::take(self).keys)
+        self.after = 0;
+        let keys = std::mem::take(&mut self.keys);
+        if self.loose_bytes >= LOOSE_LEAST {
+            let loose = std::mem::take(&mut self.loose);
+            self.enqueue(loose, frame);
+        }
+        Some(keys)
     }
 }
 
 /// Fast negative check at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
 
+// The submitting thread asks [`reset_due`], settles the queues, and comes back
+// to [`reset_views`]: when it began, then how long the settle took.
+thread_local! {
+    static SETTLE_BEGAN: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static SETTLE_TOOK: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn reset_due() -> bool {
     let after = RESET_AFTER.load(Acquire);
-    after != 0 && crate::frame::current() >= after
+    if after == 0 || crate::frame::current() < after {
+        return false;
+    }
+    SETTLE_BEGAN.set(Some(std::time::Instant::now()));
+    true
 }
 
 /// Under the submission lock after settling. Another reset may have
 /// extended the wait since reset_due, so recheck while taking the keys.
 pub(crate) fn reset_views() -> Option<HashSet<u64>> {
+    SETTLE_TOOK.set(SETTLE_BEGAN.take().map(|began| began.elapsed()));
     let mut g = state();
-    let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
-    RESET_AFTER.store(0, Release);
-    Some(keys)
+    let reset = &mut g.as_mut()?.reset;
+    let keys = reset.drained(crate::frame::current(), crate::host::submissions());
+    RESET_AFTER.store(reset.after, Release);
+    drop(g);
+    if keys.is_none() {
+        tried(0, 0, std::time::Duration::ZERO);
+    }
+    keys
 }
 
-/// Frames before slots that could not be let go are tried again.
-const RETRY_FRAMES: u64 = 120;
+/// What a try cost, said once for each: the queues' settle and the `walk` over
+/// the slots, with the slots left for another try.
+pub(crate) fn tried(cleared: u32, left: u32, walk: std::time::Duration) {
+    if let Some(settle) = SETTLE_TOOK.take() {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        tracing::info!(cleared, left, settle_ms = ms(settle), walk_ms = ms(walk), "view slots: looked at for what the title let go");
+    }
+}
 
+/// The views waiting to be looked for, taken with no wait.
+#[cfg(test)]
+pub(crate) fn waiting_views() -> HashSet<u64> {
+    state().as_mut().map(|s| std::mem::take(&mut s.reset.keys)).unwrap_or_default()
+}
+
+/// The slots made from `keys` could not be made null yet, `cleared` others were.
 /// Called only after releasing every heap's slot locks.
-pub(crate) fn retry_views(keys: HashSet<u64>) {
-    if keys.is_empty() {
+pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
+    if keys.is_empty() && cleared == 0 {
         return;
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    // Later than a first try: each try settles the host queues, and a slot
-    // held for long would ask for one every few frames.
-    s.reset.enqueue(keys, crate::frame::current().saturating_add(RETRY_FRAMES));
+    s.reset.retry(keys, crate::frame::current(), cleared);
     RESET_AFTER.store(s.reset.after, Release);
+}
+
+/// A heap of a past layout that is still alive: no reference of ours, its
+/// address leaves [`PAST`] as the host destroys it ([`heap_destroyed`]).
+struct Past {
+    heap: usize,
+    bytes: u64,
+    since: std::time::Instant,
+    /// What holds it was looked for.
+    looked: bool,
+}
+
+/// The heaps [`over`] saw off and the host has not destroyed. Taken last, with
+/// no other lock asked under it.
+static PAST: Mutex<Vec<Past>> = Mutex::new(Vec::new());
+/// A past heap goes within a few frames; one alive this long is held.
+const HELD_LONG: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn past() -> std::sync::MutexGuard<'static, Vec<Past>> {
+    PAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The host destroyed the pool's heap that was at `heap` (`crate::hostmem`).
+pub(crate) fn heap_destroyed(heap: usize) {
+    past().retain(|p| p.heap != heap);
+}
+
+/// Of `past`, those held for [`HELD_LONG`] at `now`, each given once: address
+/// and bytes.
+fn held_long(past: &mut [Past], now: std::time::Instant) -> Vec<(usize, u64)> {
+    let long = past.iter_mut().filter(|p| !p.looked && now.saturating_duration_since(p.since) >= HELD_LONG);
+    long.map(|p| {
+        p.looked = true;
+        (p.heap, p.bytes)
+    })
+    .collect()
+}
+
+/// Says once what holds each past heap that did not go (hundreds of MB of an 8
+/// GB card), and has the slots among it that show released objects made null as
+/// any other. On a thread of its own: it asks every slot.
+fn look_for_holders() {
+    let held = held_long(&mut past(), std::time::Instant::now());
+    if held.is_empty() {
+        return;
+    }
+    let look = move || {
+        for (heap, bytes) in held {
+            let holders = crate::descriptor::holders(heap);
+            if !past().iter().any(|p| p.heap == heap) {
+                continue;
+            }
+            tracing::info!(
+                mb = bytes >> 20,
+                slots_of_released_objects = holders.expired.len(),
+                slots_of_live_objects = holders.live,
+                slots_by_address = holders.placed,
+                other_slots = holders.other,
+                not_asked = holders.busy,
+                "alias pool: a past placement's heap is still held after ten seconds (LEONIDA_ALIAS_LET_GO)"
+            );
+            retry_views(holders.expired, 0);
+        }
+    };
+    if let Err(error) = std::thread::Builder::new().name("leonida-past-heaps".into()).spawn(look) {
+        tracing::debug!(%error, "alias pool: no thread to look for what holds a past heap");
+    }
 }
 
 /// Once a second: a placement can be over with no copy asked of the next.
@@ -440,6 +632,7 @@ pub(crate) fn trim_layouts() {
     if !crate::perf_flags::alias_let_go() {
         return;
     }
+    look_for_holders();
     let mut retired = Vec::new();
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
@@ -459,6 +652,12 @@ fn over(retired: &[Layout]) {
     if retired.is_empty() {
         return;
     }
+    let since = std::time::Instant::now();
+    past().extend(retired.iter().flat_map(|l| &l.heaps).map(|heap| {
+        // SAFETY: a plain query of a live heap.
+        let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
+        Past { heap: heap.as_raw() as usize, bytes, since, looked: false }
+    }));
     let ranked_last = match crate::host::host_if_initialized() {
         Some(host) if crate::perf_flags::resize_let_go() => rank_last(&host.device, retired),
         _ => 0,
@@ -530,11 +729,35 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     state().get_or_insert_with(State::default).add_member(address, member, crate::perf_flags::alias_let_go());
 }
 
-/// `object` at `address` ended.
-pub(crate) fn gone(object: usize, address: usize) {
+/// `object` ended, before its views expire. `address`: of one at an address of
+/// title memory. `target`: the bytes of its host copy, for a texture draws or
+/// shaders write with memory of its own.
+pub(crate) fn gone(object: usize, address: Option<usize>, target: Option<u64>) {
+    let placed_in = address.and_then(|address| end_member(object, address));
+    let target = target.filter(|_| placed_in.is_none() && crate::perf_flags::reset_target_views());
+    if (placed_in.is_none() && target.is_none()) || !crate::perf_flags::alias_let_go() {
+        return;
+    }
+    // The table of views is never asked under this module's lock.
+    let keys = crate::descriptor::pool_view_keys(object);
+    if keys.is_empty() {
+        return;
+    }
     let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    let placed_in = if s.members.get(&address).is_some_and(|m| m.object == object) {
+    let s = g.get_or_insert_with(State::default);
+    let frame = crate::frame::current();
+    match placed_in {
+        Some(id) => s.release_views(id, keys, frame),
+        None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame),
+    }
+    RESET_AFTER.store(s.reset.after, Release);
+}
+
+/// `object` at `address` is no member any more: the layout it had its place in.
+fn end_member(object: usize, address: usize) -> Option<u64> {
+    let mut g = state();
+    let s = g.as_mut()?;
+    if s.members.get(&address).is_some_and(|m| m.object == object) {
         let id = s.remove_member(object, address);
         // Its copy's tiles no longer count as in use (the copy itself goes
         // when the host lets it go).
@@ -549,16 +772,6 @@ pub(crate) fn gone(object: usize, address: usize) {
         id
     } else {
         s.remove_member(object, address)
-    };
-    let Some(id) = placed_in.filter(|_| crate::perf_flags::alias_let_go()) else { return };
-    // The table of views is never asked under this lock.
-    drop(g);
-    let keys = crate::descriptor::pool_view_keys(object);
-    if !keys.is_empty()
-        && let Some(s) = state().as_mut()
-    {
-        s.release_views(id, keys, crate::frame::current());
-        RESET_AFTER.store(s.reset.after, Release);
     }
 }
 
@@ -599,6 +812,16 @@ pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
     // SAFETY: a plain query; only the size is asked for.
     let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
     asked.is_ok() && size != 0
+}
+
+/// The address of the heap `resource` lies in and holds ([`hold`]).
+pub(crate) fn held_heap(resource: &ID3D12Resource) -> Option<usize> {
+    let mut heap: Option<windows::core::IUnknown> = None;
+    let mut size = size_of_val(&heap) as u32;
+    // SAFETY: under this key only [`hold`]'s interfaces are kept; the query adds
+    // a reference to the one it gives, which `heap` lets go.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut heap).cast())) }.ok()?;
+    heap.map(|h| h.as_raw() as usize)
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.
@@ -1934,7 +2157,6 @@ fn priority_applied(asked: u64, set: u64) -> &'static str {
 fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-    use windows::core::Interface;
     if casts.is_empty() {
         return None;
     }
@@ -2355,6 +2577,118 @@ mod let_go_tests {
         reset.enqueue([11], u64::MAX - 1);
         assert!(reset.take(u64::MAX - 1, (61, 61)).is_none());
         assert_eq!(reset.take(u64::MAX, (61, 61)), Some(HashSet::from([11])));
+    }
+
+    #[test]
+    fn releases_one_after_another_cannot_put_off_a_layouts_try_nor_shorten_its_wait() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 10);
+        for frame in 11..=13 {
+            reset.enqueue_loose([frame], LOOSE_LEAST, frame);
+        }
+        assert_eq!(reset.take(13, (4, 4)), Some(HashSet::from([1])));
+        reset.retry(HashSet::from([1]), 13, 0);
+        assert!(reset.take(15, (4, 4)).is_none());
+        assert!(reset.take(16, (5, 4)).is_none());
+        assert_eq!(reset.take(16, (5, 5)), Some(HashSet::from([1, 11, 12, 13])));
+    }
+
+    #[test]
+    fn slots_left_for_another_try_wait_twice_as_long_each_time() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 0);
+        let mut frame = 3;
+        for wait in [3, 6, 12, 24, 48, 96, 96, 96] {
+            let keys = reset.drained(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame, 0);
+            reset.enqueue([2], frame);
+            assert!(reset.take(frame + wait - 1, (5, 5)).is_none());
+            frame += wait;
+        }
+        assert_eq!(reset.drained(frame, (5, 5)), Some(HashSet::from([1, 2])));
+        reset.enqueue([3], frame + 200);
+        assert_eq!(reset.drained(frame + 203, (6, 6)), Some(HashSet::from([3])));
+        assert_eq!(reset.interval, 3, "long after the last one, a try is a first one");
+    }
+
+    #[test]
+    fn after_eight_tries_for_nothing_only_new_views_ask_for_another() {
+        for loose in [false, true] {
+            let mut reset = ResetViews::default();
+            reset.enqueue([1], 0);
+            for attempt in 1..=TRIES {
+                let frame = reset.after;
+                let keys = reset.drained(frame, (5, 5)).unwrap();
+                reset.retry(keys, frame, 0);
+                assert_eq!(reset.after == 0, attempt == TRIES);
+            }
+            let later = reset.last.unwrap() + 200;
+            reset.retry(HashSet::from([1]), later, 0);
+            reset.enqueue([1], later);
+            assert_eq!(reset.after, 0, "the same view again is no news");
+            assert_eq!(reset.keys, HashSet::from([1]), "and is not forgotten");
+            if loose {
+                reset.enqueue_loose([2], LOOSE_LEAST, later);
+            } else {
+                reset.enqueue([2], later);
+            }
+            assert_eq!(reset.after, later + 3);
+            assert_eq!(reset.drained(later + 3, (6, 6)), Some(HashSet::from([1, 2])));
+        }
+    }
+
+    #[test]
+    fn a_slot_made_null_starts_the_count_again_and_leaves_the_wait() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1, 2], 0);
+        for _ in 0..7 {
+            let frame = reset.after;
+            let keys = reset.drained(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame, 0);
+        }
+        let late = reset.after + 1;
+        assert_eq!(reset.drained(late, (5, 5)), Some(HashSet::from([1, 2])));
+        reset.retry(HashSet::from([2]), late, 1);
+        assert_eq!((reset.after, reset.fruitless), (late + MOST_WAIT, 0));
+        // The queues were not empty when they were asked: a try all the same.
+        assert!(reset.drained(late + MOST_WAIT, (6, 5)).is_none());
+        assert_eq!((reset.after, reset.fruitless), (late + 2 * MOST_WAIT, 1));
+    }
+
+    #[test]
+    fn a_past_heap_is_looked_into_once_and_only_when_it_stays() {
+        let since = std::time::Instant::now();
+        let heap = |heap, since| Past { heap, bytes: 8, since, looked: false };
+        let mut past = vec![heap(1, since), heap(2, since + HELD_LONG / 2)];
+        assert!(held_long(&mut past, since + HELD_LONG - std::time::Duration::from_millis(1)).is_empty());
+        assert_eq!(held_long(&mut past, since + HELD_LONG), [(1, 8)]);
+        assert_eq!(held_long(&mut past, since + 2 * HELD_LONG), [(2, 8)]);
+        assert!(held_long(&mut past, since + 3 * HELD_LONG).is_empty());
+    }
+
+    #[test]
+    fn targets_outside_a_layout_wait_until_they_are_worth_a_try() {
+        let mut reset = ResetViews::default();
+        reset.enqueue_loose([1, 2], LOOSE_LEAST - 1, 10);
+        assert_eq!(reset.after, 0);
+        assert!(reset.take(20, (50, 50)).is_none());
+        reset.enqueue_loose([3], 1, 30);
+        // The rest of the same reset goes along.
+        reset.enqueue_loose([4], 1, 30);
+        assert!(reset.take(32, (70, 70)).is_none());
+        assert_eq!(reset.take(33, (70, 70)), Some(HashSet::from([1, 2, 3, 4])));
+        assert_eq!((reset.after, reset.loose_bytes), (0, 0));
+        // A layout's try takes them too.
+        reset.enqueue_loose([5], 1, 40);
+        reset.enqueue([7], 41);
+        let keys = reset.take(44, (80, 80)).unwrap();
+        assert_eq!(keys, HashSet::from([5, 7]));
+        assert_eq!(reset.loose_bytes, 0);
+        // One let go while slots wait for another try does not hurry it.
+        reset.retry(keys, 44, 0);
+        reset.enqueue_loose([6], 1, 45);
+        assert_eq!(reset.take(47, (90, 90)), Some(HashSet::from([5, 7])));
+        assert_eq!(reset.loose, HashSet::from([6]));
     }
 
     #[test]
