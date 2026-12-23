@@ -98,6 +98,7 @@ pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
+mod counts;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]

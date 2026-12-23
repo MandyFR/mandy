@@ -1371,6 +1371,41 @@ pub(crate) fn stand_prefetch() -> bool {
     env_default_on(&ON, "LEONIDA_STAND_PREFETCH", "the staged views of a table's next entries are fetched ahead")
 }
 
+/// Whether the log's counts of what every recording thread does at each draw
+/// are added to the totals 256 at a time (`crate::counts`; on by default, `0`
+/// turns it off).
+#[inline]
+pub(crate) fn counts_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_COUNTS_TOGETHER", "the recording threads' counts go to the totals 256 at a time")
+}
+
+/// Whether a root slot keeps the last list of each table layout bound there,
+/// for the next table of that layout to be built from (`crate::draw`
+/// `SlotTable::turn_to`; on by default, `0` turns it off).
+#[inline]
+pub(crate) fn tables_by_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TABLES_BY_LAYOUT", "a table's list is built from the last one of its layout at the root slot")
+}
+
+/// Whether the tables of a layout none of which was found again lately are
+/// built without a look (`crate::draw::transient` `worth`; on by default, `0`
+/// turns it off).
+#[inline]
+pub(crate) fn transient_learn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TRANSIENT_LEARN", "transient tables of layouts never found again are built without a look")
+}
+
+/// Whether a staged view's last use is written once in four frames, not in
+/// each (`crate::descriptor::stage` `touch`; on by default, `0` turns it off).
+#[inline]
+pub(crate) fn stage_touch_seldom() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STAGE_TOUCH_SELDOM", "a staged view's last use is written once in four frames")
+}
+
 /// Whether eight view slots in a row share a sequence counter
 /// (`crate::descriptor` `COARSE_SHIFT`; with `LEONIDA_DESCRIPTOR_READ_PARK`; on
 /// by default, `0` turns it off).
@@ -1685,6 +1720,10 @@ mod tests {
             ("LEONIDA_STAGED_MEMO", super::staged_memo),
             ("LEONIDA_TABLES_KEPT_STREAMING", super::tables_kept_streaming),
             ("LEONIDA_STAND_PREFETCH", super::stand_prefetch),
+            ("LEONIDA_STAGE_TOUCH_SELDOM", super::stage_touch_seldom),
+            ("LEONIDA_TRANSIENT_LEARN", super::transient_learn),
+            ("LEONIDA_TABLES_BY_LAYOUT", super::tables_by_layout),
+            ("LEONIDA_COUNTS_TOGETHER", super::counts_together),
             ("LEONIDA_DESCRIPTOR_COARSE_STRIPES", super::coarse_stripes),
             ("LEONIDA_PIECES_READ_IN_PLACE", super::pieces_read_in_place),
             ("LEONIDA_TABLE_RAW_CACHE", super::table_raw_cache),

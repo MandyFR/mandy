@@ -42,8 +42,16 @@ pub enum Kind {
     /// Direct3D's own calls that draw, dispatch or execute indirectly.
     CardDraw,
     Barriers,
-    /// Views the title creates or copies.
+    /// Views of its objects the title creates.
     Views,
+    /// Constant buffer views the title creates.
+    ViewsConstant,
+    /// Views of buffers it placed itself.
+    ViewsPlaced,
+    /// Views of textures it placed itself, and of mip handles.
+    ViewsTexture,
+    /// Views it copies.
+    ViewsCopied,
     /// A list's reset and its close.
     ListEnds,
     /// Copies, clears, queries, values written.
@@ -60,7 +68,7 @@ pub enum Kind {
     Wait,
 }
 
-pub(crate) const KINDS: usize = 20;
+pub(crate) const KINDS: usize = 24;
 const NAMES: [&str; KINDS] = [
     "title",
     "state",
@@ -74,7 +82,11 @@ const NAMES: [&str; KINDS] = [
     "d3d pipeline",
     "d3d draw",
     "barriers",
-    "views",
+    "views of objects",
+    "views of constants",
+    "views of placed buffers",
+    "views of placed textures",
+    "views copied",
     "list ends",
     "copies",
     "structures",
@@ -107,9 +119,12 @@ pub(crate) enum Count {
     ConstantViews,
     /// The title bound the table it had bound there before.
     SameTable,
+    /// Tables of another layout than the one before, whose layout's last list
+    /// was kept (`crate::draw`, `SlotTable::turn_to`).
+    LayoutKept,
 }
 
-pub(crate) const COUNTS: usize = 11;
+pub(crate) const COUNTS: usize = 12;
 const COUNT_NAMES: [&str; COUNTS] = [
     "entries",
     "entries carried",
@@ -122,6 +137,7 @@ const COUNT_NAMES: [&str; COUNTS] = [
     "other names",
     "constant views",
     "same table bound again",
+    "of a layout whose last list was kept",
 ];
 
 /// Adds `n` to `what` of the job this thread is in.
@@ -578,6 +594,6 @@ mod tests {
     fn every_kind_has_a_name() {
         assert_eq!(Kind::Wait as usize + 1, KINDS);
         assert!(NAMES.iter().all(|n| !n.is_empty()));
-        assert_eq!(Count::SameTable as usize + 1, COUNTS);
+        assert_eq!(Count::LayoutKept as usize + 1, COUNTS);
     }
 }
