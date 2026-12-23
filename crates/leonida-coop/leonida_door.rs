@@ -623,7 +623,7 @@ fn door_step(
                 // The way there works, both ways: no need of the relay for them.
                 if let Some(p) = rt.peers.iter_mut().find(|p| p.peer_id == id) {
                     p.addr = at;
-                    p.last_direct_rx = Some(Instant::now());
+                    p.last_direct_rx = Some(crate::clock::now());
                     p.direct_rx_streak = p.direct_rx_streak.max(2);
                     p.direct_verified = true;
                 }

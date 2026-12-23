@@ -2520,7 +2520,7 @@ static COOP_CAM_CACHE: Mutex<CachedCamera> = Mutex::new(CachedCamera {
 #[inline]
 fn coop_now_ms() -> u64 {
     // Non-zero base offset (`60_000 ms`) guarantees monotonic timestamps never collide with `0` sentinels.
-    (COOP_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(60_000)
+    (crate::clock::now().saturating_duration_since(*COOP_EPOCH.get_or_init(crate::clock::now)).as_millis() as u64).saturating_add(60_000)
 }
 
 /// Applies all persisted Co-Op v4 settings from `MenyooConfig` at startup or reload.
@@ -7204,6 +7204,10 @@ fn send_udp_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
 }
 
 fn udp_out_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
+    #[cfg(test)]
+    if crate::clock::by_hand::keeps(dst, bytes) {
+        return true;
+    }
     match dst {
         SocketAddr::V4(v4) => {
             if let Some(ref s4) = rt.ipv4_socket {
@@ -12596,7 +12600,7 @@ fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.world_sync_active = false;
     COOP_WORLD_SYNC_ACTIVE.store(false, Ordering::Release);
     rt.world_sync_had_entities = false;
-    rt.last_step = Some(Instant::now());
+    rt.last_step = Some(crate::clock::now());
     rt.last_world_sync_hour_min = (255, 255);
     rt.last_world_sync_weather = -999;
     rt.chat_messages.clear();
@@ -14555,7 +14559,7 @@ fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), 
         rt.remote_display.clear();
         reset_runtime_session_fields(&mut rt);
         set_door(&mut rt, door);
-        rt.last_beacon_tx = Some(Instant::now());
+        rt.last_beacon_tx = Some(crate::clock::now());
         clear_session_room_meta();
         set_host_default_lobby_name(&rt.player_name);
         publish_hud_snapshot_locked(&mut rt, coop_now_ms());
@@ -14651,9 +14655,9 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         // Leave `last_tx = None` so the very first tick immediately transmits a live `PKT_STATE`
         // carrying real non-zero world coordinates + ped/vehicle model hashes (never delayed after HELLO!).
         rt.last_tx = None;
-        rt.last_active_tx_at = Some(Instant::now());
-        rt.last_hole_punch_tx = Some(Instant::now());
-        rt.last_tx_probe = Some(Instant::now());
+        rt.last_active_tx_at = Some(crate::clock::now());
+        rt.last_hole_punch_tx = Some(crate::clock::now());
+        rt.last_tx_probe = Some(crate::clock::now());
         clear_session_room_meta();
         publish_hud_snapshot_locked(&mut rt, coop_now_ms());
         refresh_status_cache_from_rt(&rt);
@@ -17162,7 +17166,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     if !is_active() {
         return actions;
     }
-    let now = Instant::now();
+    let now = crate::clock::now();
     let now_ms = coop_now_ms();
     let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
         return actions;
@@ -22542,6 +22546,10 @@ include!("../leonida_session.rs");
 include!("../leonida_share_net.rs");
 #[cfg(test)]
 include!("../leonida_reach_tests.rs");
+#[cfg(test)]
+mod leonida_duo_tests {
+    include!("../leonida_duo_tests.rs");
+}
 
 #[cfg(test)]
 mod tests {

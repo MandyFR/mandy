@@ -75,6 +75,18 @@ impl Receiver {
         Ok(Self { shared, worker: Some(worker) })
     }
 
+    /// One that reads no socket: [`Self::give`] brings the packets.
+    #[cfg(test)]
+    pub(crate) fn by_hand() -> Self {
+        Self { shared: Arc::default(), worker: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn give(&self, from: SocketAddr, at: u64, data: &[u8]) {
+        let packet = Packet { from, at, data: data.into() };
+        keep(&mut self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()), packet, KEPT);
+    }
+
     /// The next packet, as `UdpSocket::recv_from` gives it, with the time it came.
     pub(crate) fn recv(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr, u64)> {
         let next = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
