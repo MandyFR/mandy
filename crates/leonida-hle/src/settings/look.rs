@@ -167,7 +167,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &[
                     "+ds_connection", "+ds_triggers", "+ds_trigger_strength",
                     "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake", "+ds_trigger_gas",
-                    "+ds_stiffness", "+ds_vibration", "+ds_haptics", "+haptics_gain", "+ds_speaker", "+ds_police_radio",
+                    "+ds_stiffness", "+ds_vibration", "+ds_haptics", "+ds_haptics_boost", "+ds_speaker", "+ds_phone",
+                    "+ds_police_radio", "+ds_speaker_volume", "+ds_mute_button",
                     "+ds_lightbar", "+ds_light_jason",
                     "+ds_light_lucia", "+ds_stars",
                 ],
@@ -913,7 +914,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 pub(super) fn start_is_live(key: &str) -> bool {
     matches!(
         key,
-        "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "sensitivity" | "invert_y" | "wheel_invert"
+        "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "sensitivity" | "invert_y" | "wheel_invert"
             | "gas_rise_ms"
     )
         || super::extra::pad_option(key).is_some()
@@ -1341,7 +1342,8 @@ mod tests {
         "color_grain", "color_vignette", "color_neutral_greys", "*look", "*compare", "*look_reset",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+gas_rise_ms", "+controls",
-        "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout", "+ds_speaker", "+ds_police_radio",
+        "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+ds_haptics_boost", "*layout", "+ds_speaker", "+ds_phone", "+ds_police_radio",
+        "+ds_speaker_volume", "+ds_mute_button",
         "+ds_connection", "+ds_vibration", "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake",
         "+ds_trigger_gas", "+ds_stiffness", "+ds_light_jason", "+ds_light_lucia", "+ds_stars",
         "+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert", "+ds_swipe_up", "+ds_swipe_down",

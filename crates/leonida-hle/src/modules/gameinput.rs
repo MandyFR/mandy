@@ -34,7 +34,8 @@ mod awake;
 pub mod mouse;
 mod drop_pause;
 #[cfg(any(windows, test))]
-mod endpoint;
+pub(crate) mod endpoint;
+mod engine_haptics;
 mod feedback;
 mod grace;
 mod haptics;
@@ -48,12 +49,29 @@ mod ps5_trigger;
 pub(crate) mod remap;
 mod script;
 mod seat;
+mod speaker;
 /// `LEONIDA_INPUT_RECORD` / `LEONIDA_INPUT_REPLAY`: the pads taped and played back.
 mod tape;
 mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+
+/// Whether headphones are in the jack of the DualSense whose USB sound output
+/// is that of the device `container`. Its first report comes a little after the
+/// pad, so while one is listed and has not said, this waits for it, at most
+/// `most`: not for a thread that must not.
+#[cfg(windows)]
+pub(crate) fn headphones_within(container: endpoint::Container, most: Duration) -> Option<bool> {
+    let began = Instant::now();
+    loop {
+        let said = speaker::usb_headphones(container);
+        if said.is_some() || !playstation::connected_now() || began.elapsed() >= most {
+            return said;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -104,8 +122,9 @@ pub fn xinput_pad_present() -> bool {
 pub fn install_dualsense_triggers(hash: &str) {
     #[cfg(windows)]
     {
-        playstation::install_hook(hash.to_ascii_lowercase().starts_with(crate::vehicle::BUILD_1_0_2_1));
-        haptics::install();
+        let exact = hash.to_ascii_lowercase().starts_with(crate::vehicle::BUILD_1_0_2_1);
+        playstation::install_hook(exact);
+        haptics::install(exact);
         install_console_ctrl_handler();
     }
 }
@@ -140,11 +159,6 @@ pub fn dualsense_haptics_live() -> bool {
     {
         false
     }
-}
-
-/// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
-pub fn set_dualsense_haptics_gain_db(db: f32) {
-    haptics::set_gain_db(db);
 }
 
 /// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
@@ -598,7 +612,7 @@ pub(crate) fn keyboard_in_use() -> bool {
 
 /// Whether the PlayStation pad is not the one in use: the keyboard and mouse,
 /// or another pad that is still connected, was used last. It then gives
-/// nothing back (no vibration or trigger resistance) until it is
+/// nothing back (no haptics, trigger resistance or speaker) until it is
 /// pressed or moved again.
 #[cfg(not(test))]
 pub(crate) fn playstation_aside() -> bool {
@@ -635,7 +649,7 @@ fn the_playstation_pad_steps_aside_for_the_keyboard_and_another_pad_in_use() {
 /// Whether an Xbox or other pad, still connected, is the pad used last, also
 /// while the keyboard and mouse are used after it. A PlayStation pad that is
 /// connected too then has none of the PS5's ways with the title's rumble
-/// (`ps5_rumble`): the other pad gets the title's own.
+/// (`ps5_rumble`, `engine_haptics`): the other pad gets the title's own.
 pub(crate) fn other_pad_in_use() -> bool {
     other_pad_in_use_of(LastInput::from_code(LAST_PAD.load(Ordering::Relaxed)), HOST_OTHER_PAD.load(Ordering::Relaxed))
 }
