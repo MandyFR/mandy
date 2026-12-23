@@ -44,6 +44,8 @@ const MADE_TRIES: u8 = 3;
 const BURST_M: f32 = 4.0;
 /// Marks the numbers these are asked of the title under, beside those of the things the players share.
 const THROWN_UID: u32 = 1 << 31;
+/// Put back where it is to be once it is this far off.
+const BACK_FROM_M: f32 = 0.02;
 
 /// One of this player's.
 #[derive(Clone, Copy, Debug)]
@@ -121,7 +123,8 @@ enum Picture {
     Wanted,
     /// Asked for, at this update.
     Asked(u64),
-    There { object: u64, number: u32 },
+    /// `held`: it lies there, and nothing moves it.
+    There { object: u64, number: u32, held: bool },
     /// The title would not have it, or it has burst: nothing more is asked for it.
     Over,
 }
@@ -140,10 +143,14 @@ struct TheirThrown {
 
 /// What the title is asked for these, so that the tests can stand in for it.
 trait Sky {
-    /// An object of the model of `t` at `at`, asked for as `uid`.
+    /// An object of the model of `t` to be at `at`, asked for as `uid`.
     fn make(&mut self, uid: u32, t: &SaidThrown, at: [f32; 3]) -> Make;
     fn is_there(&self, object: u64, number: u32) -> bool;
     fn number(&self, object: u64) -> u32;
+    /// Where it truly is.
+    fn at(&self, object: u64) -> Option<[f32; 3]>;
+    /// Nothing moves it any more, its own weight neither; or it may be moved again.
+    fn hold(&mut self, object: u64, on: bool);
     fn place(&mut self, object: u64, at: [f32; 3], turn: [f32; 3], vel: [f32; 3]);
     fn take_away(&mut self, object: u64);
 }
@@ -215,7 +222,7 @@ impl ThrownThings {
         let near = |at: [f32; 3]| length(minus(at, me)) <= SHOWN_WITHIN_M;
         self.theirs.retain(|t| {
             let wanted = said.iter().filter(flies).any(|(peer, _, s)| (*peer, s.id) == (t.peer, t.id) && near(s.pos));
-            if let (Picture::There { object, number }, false) = (t.picture, wanted)
+            if let (Picture::There { object, number, .. }, false) = (t.picture, wanted)
                 && sky.is_there(object, number)
             {
                 sky.take_away(object);
@@ -245,18 +252,27 @@ impl ThrownThings {
                             t.tries += 1;
                             Picture::Asked(tick)
                         }
-                        Make::Made(object) => Picture::There { object, number: sky.number(object) },
+                        Make::Made(object) => Picture::There { object, number: sky.number(object), held: false },
                     };
                 }
-                Picture::There { object, number } if sky.is_there(object, number) => {
+                Picture::There { object, number, held } if sky.is_there(object, number) => {
                     let off = minus(along(t.at, vel, dt_s), at);
                     let left = if length(off) < JUMPS_M { (-dt_s / FADES_S).exp() } else { 0.0 };
-                    let now = along(at, off, left);
-                    // (What lies there is not put there again and again.)
-                    if s.flags & THROWN_RESTS == 0 || length(minus(now, t.at)) > 0.001 {
-                        sky.place(object, now, s.turn, vel);
+                    t.at = along(at, off, left);
+                    let lies = s.flags & THROWN_RESTS != 0;
+                    if held && !lies {
+                        sky.hold(object, false);
                     }
-                    t.at = now;
+                    // It runs into nothing, the ground neither, and has its weight: where it truly is counts.
+                    let truly_off = sky.at(object).is_none_or(|is| length(minus(is, t.at)) > BACK_FROM_M);
+                    if !lies || truly_off {
+                        sky.place(object, t.at, s.turn, vel);
+                    }
+                    let settled = lies && length(minus(t.at, at)) < 0.001;
+                    if settled && !held {
+                        sky.hold(object, true);
+                    }
+                    t.picture = Picture::There { object, number, held: settled || held && lies };
                 }
                 // The title took it away.
                 Picture::There { .. } => t.picture = Picture::Over,
@@ -267,7 +283,7 @@ impl ThrownThings {
     /// The title made the object asked for as `uid`. False when nobody wants it any more.
     fn made(&mut self, uid: u32, object: u64, number: u32) -> bool {
         let asked = |t: &&mut TheirThrown| t.uid == uid && matches!(t.picture, Picture::Asked(_));
-        self.theirs.iter_mut().find(asked).map(|t| t.picture = Picture::There { object, number }).is_some()
+        self.theirs.iter_mut().find(asked).map(|t| t.picture = Picture::There { object, number, held: false }).is_some()
     }
 
     /// Player `peer` told of an explosion at `at`: the thing of theirs that burst there is over. The object that stood for
@@ -277,14 +293,14 @@ impl ThrownThings {
         let its = self.theirs.iter_mut().filter(|t| t.peer == peer && t.picture != Picture::Over && off(t) <= BURST_M);
         let one = its.min_by(|a, b| off(a).total_cmp(&off(b)))?;
         match std::mem::replace(&mut one.picture, Picture::Over) {
-            Picture::There { object, number } => Some((object, number)),
+            Picture::There { object, number, .. } => Some((object, number)),
             _ => None,
         }
     }
 
     fn pictures(&self) -> impl Iterator<Item = (u32, u64, u32)> {
         self.theirs.iter().filter_map(|t| match t.picture {
-            Picture::There { object, number } => Some((t.peer, object, number)),
+            Picture::There { object, number, .. } => Some((t.peer, object, number)),
             _ => None,
         })
     }
@@ -306,6 +322,19 @@ impl Sky for TheTitle<'_, '_> {
             is_a_picture_only(base, rvas, object);
         }
         made
+    }
+
+    fn at(&self, object: u64) -> Option<[f32; 3]> {
+        trainer::read_entity_basis_and_pos(object, self.0.rvas).map(|(_, _, _, p)| p)
+    }
+
+    fn hold(&mut self, object: u64, on: bool) {
+        let call = if on { self.0.rvas.fn_phys_freeze } else { self.0.rvas.fn_phys_unfreeze };
+        if call != 0 {
+            // SAFETY: the title's own call, on an object of its that is there.
+            let call: extern "system" fn(u64) = unsafe { std::mem::transmute((self.0.base + call) as usize) };
+            call(object);
+        }
     }
 
     fn is_there(&self, object: u64, number: u32) -> bool {
@@ -418,23 +447,32 @@ mod leonida_thrown_tests {
         there: Vec<(u64, u32, [f32; 3])>,
         asked: Vec<u32>,
         gone: Vec<u64>,
-        /// What it answers: made at once, later, or not yet.
-        later: bool,
-        refuses: bool,
+        held: Vec<u64>,
+        placed: usize,
+        /// What it answers instead of making it at once.
+        answers: Option<Make>,
     }
 
     impl Sky for Fake {
         fn make(&mut self, uid: u32, _: &SaidThrown, at: [f32; 3]) -> Make {
             self.asked.push(uid);
-            if self.refuses {
-                return Make::NotYet;
-            }
-            if self.later {
-                return Make::Asked;
+            if let Some(answer) = self.answers {
+                return answer;
             }
             let object = 0x10_0000 + 0x1000 * self.asked.len() as u64;
             self.there.push((object, self.asked.len() as u32, at));
             Make::Made(object)
+        }
+
+        fn at(&self, object: u64) -> Option<[f32; 3]> {
+            self.there.iter().find(|t| t.0 == object).map(|t| t.2)
+        }
+
+        fn hold(&mut self, object: u64, on: bool) {
+            self.held.retain(|h| *h != object);
+            if on {
+                self.held.push(object);
+            }
         }
 
         fn is_there(&self, object: u64, number: u32) -> bool {
@@ -446,6 +484,8 @@ mod leonida_thrown_tests {
         }
 
         fn place(&mut self, object: u64, at: [f32; 3], _: [f32; 3], _: [f32; 3]) {
+            assert!(!self.held.contains(&object), "it is let go before it is moved, or was not to be moved");
+            self.placed += 1;
             self.there.iter_mut().find(|t| t.0 == object).unwrap().2 = at;
         }
 
@@ -596,6 +636,38 @@ mod leonida_thrown_tests {
         assert_eq!(sky.gone.len(), 2);
     }
 
+    /// The object runs into nothing, the ground neither, and has its weight.
+    #[test]
+    fn a_charge_does_not_sink_into_the_ground() {
+        let (mut things, mut sky) = (ThrownThings::default(), Fake::default());
+        let mut one = lies(1, 8.0);
+        let mut worst = 0.0f32;
+        let mut fall = 0.0;
+        for tick in 0..300u64 {
+            things.show(&mut sky, &[(FRIEND, 0, one)], ME, tick, 0.036);
+            worst = worst.max(length(minus(sky.there[0].2, one.pos)));
+            let object = sky.there[0].0;
+            fall = if sky.held.contains(&object) { 0.0 } else { fall + 0.036 * FALL_M_S2 };
+            sky.there[0].2[2] -= fall * 0.036;
+        }
+        assert!(worst < 0.03 && !sky.held.is_empty() && sky.placed < 5, "{worst} m off, put back {} times", sky.placed);
+        // Something of this game moves it all the same.
+        sky.held.clear();
+        sky.there[0].2[2] -= 1.0;
+        if let Picture::There { held, .. } = &mut things.theirs[0].picture {
+            *held = false;
+        }
+        things.show(&mut sky, &[(FRIEND, 0, one)], ME, 300, 0.036);
+        assert!(length(minus(sky.there[0].2, one.pos)) < 0.01);
+        // The wall it holds on to is a car that drives off.
+        (one.flags, one.vel) = (0, [10.0, 0.0, 0.0]);
+        for tick in 301..331 {
+            one.pos[0] += 0.36;
+            things.show(&mut sky, &[(FRIEND, 0, one)], ME, tick, 0.036);
+        }
+        assert!(sky.held.is_empty() && length(minus(sky.there[0].2, one.pos)) < 0.05);
+    }
+
     #[test]
     fn what_flies_and_is_not_heard_of_any_more_is_gone() {
         let (mut things, mut sky) = (ThrownThings::default(), Fake::default());
@@ -612,7 +684,8 @@ mod leonida_thrown_tests {
     /// The title may make the object later, or not at all, or take it away.
     #[test]
     fn the_title_is_not_asked_for_ever() {
-        let (mut things, mut sky) = (ThrownThings::default(), Fake { later: true, ..Fake::default() });
+        let (mut things, mut sky) =
+            (ThrownThings::default(), Fake { answers: Some(Make::Asked), ..Fake::default() });
         let one = [(FRIEND, 0, lies(1, 8.0))];
         things.show(&mut sky, &one, ME, 1, 0.036);
         let uid = sky.asked[0];
@@ -629,9 +702,9 @@ mod leonida_thrown_tests {
         (400..2_000).for_each(|tick| things.show(&mut sky, &[(FRIEND, 0, lies(2, 9.0))], ME, tick, 0.036));
         assert_eq!(sky.asked.len(), 1 + usize::from(MADE_TRIES));
         // While its model is on the way it is asked for again at each update; nothing is there meanwhile.
-        (sky.refuses, sky.later) = (true, false);
+        sky.answers = Some(Make::NotYet);
         (2_000..2_010).for_each(|tick| things.show(&mut sky, &[(FRIEND, 0, lies(3, 9.0))], ME, tick, 0.036));
-        sky.refuses = false;
+        sky.answers = None;
         things.show(&mut sky, &[(FRIEND, 0, lies(3, 9.0))], ME, 2_010, 0.036);
         assert_eq!(sky.there.len(), 1);
     }
