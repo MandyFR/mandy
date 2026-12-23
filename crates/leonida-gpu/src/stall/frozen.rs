@@ -1,9 +1,10 @@
 //! Says on the screen that the card has stopped answering, while the picture is frozen.
 //!
 //! A card that stands at a wait nobody ends is not reset by Windows: the last picture stays, the sound goes on, and the
-//! title ends itself half a minute later (`+0x23cf683` in 1.0.2.1), which reads as a crash. Nothing of ours ends the
-//! run: a wait may end after all, and no time says for sure that it will not. The player is told what happens, from ten
-//! seconds on, and it goes with the first new frame.
+//! title ends itself half a minute later (`+0x23cf683` in 1.0.2.1; up to two minutes and a half where its watchdog is
+//! fed, [`super::feed`]), which reads as a crash. Nothing of ours ends the run: a wait may end after all, and no time
+//! says for sure that it will not. The player is told what happens, from ten seconds on, and it goes with the first new
+//! frame. So with a call of ours that stands in the card's driver.
 //!
 //! The layer's overlay is drawn by the card that stands, so this is a small window of Windows' own, on a thread of its
 //! own: over the game only while the game is in front, never active, and clicks go through it. `LEONIDA_CARD_NOTICE=0`:
@@ -28,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-/// Looks in a row, ten a second, at a card waited for since five seconds ([`super::card_wait`]). Counted, not timed: a
+/// Looks in a row, ten a second, at a card that has held a thread for five seconds ([`super::card_holds`]). Counted, not timed: a
 /// PC that slept comes back to a wait of hours.
 const LOOKS: u32 = 50;
 
