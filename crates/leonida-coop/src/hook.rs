@@ -43218,7 +43218,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     ensure_warped_vehicle_ready(base, rvas, veh_ptr);
                     ensure_coop_vehicle_visible_and_lod0_ex(base, rvas, veh_ptr, false, true);
-                    crate::meter::made(true, slot.net_id);
+                    host_thing_made(true, slot.net_id);
                     slot.ent_ptr = veh_ptr;
                     slot.spawned_at_tick = tick;
                     slot.applied_dmg = crate::coop::VehDamageSnapshot::default();
@@ -48343,6 +48343,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             })
             .unwrap_or_default();
         if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
+            let comes_and_goes = come_and_go();
             let mut unspawned_order: Vec<(usize, u8, f32)> = ws
                 .iter()
                 .enumerate()
@@ -48351,6 +48352,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         && s.model_hash != 0
                         // Leonida: not one the host has stopped naming: it would go again before it is well there.
                         && now_ws.saturating_duration_since(s.last_rx_instant) <= WORD_IS_FRESH
+                        // Leonida: nor one that went at once the last time (`leonida_again.rs`).
+                        && !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms())
                         && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
                         && (s.is_veh || !s.pending_dead || s.is_mission)
                         && (s.last_spawn_try_tick == 0
@@ -48362,6 +48365,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     (i, prio, d)
                 })
                 .collect();
+            drop(comes_and_goes);
             unspawned_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
             let mut ped_spawns = 0usize;
             let mut veh_reqs = 0usize;
@@ -48391,7 +48395,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         match for_the_hosts_car(base, rvas, its, (pos, last_veh), &others) {
                             ForIt::This(veh) => {
                                 becomes_traffic(base, rvas, slot, veh, tick);
-                                crate::meter::made(true, slot.net_id);
+                                host_thing_made(true, slot.net_id);
                                 continue;
                             }
                             ForIt::NotYet => continue,
@@ -48435,7 +48439,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         slot.outfit_hash,
                     );
                     if ent_ptr > 0x10000 {
-                        crate::meter::made(false, slot.net_id);
+                        host_thing_made(false, slot.net_id);
                         slot.ent_ptr = ent_ptr;
                         slot.spawned_at_tick = tick;
                         slot.last_hp = read_ped_health(base, rvas, ent_ptr)
@@ -48666,7 +48670,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         }
                     }
                     let old_ptr = slot.ent_ptr;
-                    crate::meter::went(true, slot.net_id, crate::meter::Why::Taken);
+                    host_thing_went(true, slot.net_id, crate::meter::Why::Player);
                     if old_ptr == last_local_ptr && local_veh == 0 {
                         note_left(rvas, old_ptr, slot.net_id);
                     } else if old_ptr != local_veh {
@@ -48699,7 +48703,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if !slot.is_veh
                     && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, slot.ent_ptr)
                 {
-                    crate::meter::went(false, slot.net_id, crate::meter::Why::Taken);
+                    host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
                     slot.ent_ptr = 0;
                     continue;
                 }
@@ -48799,7 +48803,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             &peer_exclusions,
                         );
                         purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
-                        crate::meter::went(true, slot.net_id, crate::meter::Why::Taken);
+                        host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
                         slot.ent_ptr = 0;
                         continue;
                     }
@@ -57611,6 +57615,7 @@ include!("../leonida_shots.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
 include!("../leonida_walk.rs");
+include!("../leonida_again.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
 #[cfg(test)]

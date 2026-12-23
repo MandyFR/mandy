@@ -26,10 +26,12 @@ pub enum Why {
     NoRoom,
     /// All of them at once: the host is out of reach, has nobody around, or shares no more.
     All,
-    /// The title took it, or it is another player's now.
+    /// The title took it.
     Taken,
+    /// It is this player's now, or another's.
+    Player,
 }
-const WHYS: usize = 4;
+const WHYS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Kind {
@@ -196,14 +198,14 @@ impl Meter {
         }
         let kinds = [("cars", self.cars, self.alive[0]), ("people", self.people, self.alive[1])];
         for (name, k, alive) in kinds {
-            let [no_word, no_room, all, taken] = k.gone;
+            let [no_word, no_room, all, taken, player] = k.gone;
             let _ = write!(
                 out,
                 "; the host's {name}: {alive} here, {} made, {} of them within 5 s of going, {} gone (no word {no_word}, \
-                 no room {no_room}, all at once {all}, the title's or a player's {taken})",
+                 no room {no_room}, all at once {all}, the title's {taken}, a player's {player})",
                 k.made,
                 k.again,
-                no_word + no_room + all + taken,
+                no_word + no_room + all + taken + player,
             );
         }
         let _ = write!(
