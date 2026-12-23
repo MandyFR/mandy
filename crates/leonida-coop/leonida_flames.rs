@@ -379,7 +379,7 @@ impl Flames {
             let number = entity_number(rvas, entity);
             if (kept.0, kept.1) != (entity, number) || !burns {
                 let was = std::mem::take(kept);
-                if was.2 != 0 && entity_number(rvas, was.0) == was.1 {
+                if was.2 != 0 && still_stands(base, rvas, was.0, was.1) {
                     set_spared(base, rvas, was.0, was.2, false);
                 }
             }
@@ -451,7 +451,7 @@ fn forget_flames(base: u64, rvas: &RvaTable) {
     let Some(flames) = FLAMES.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     flames.theirs.iter().filter_map(|t| t.number).for_each(|n| put_out(base, rvas, n));
     for (entity, number, added) in flames.spared {
-        if added != 0 && entity_number(rvas, entity) == number {
+        if added != 0 && still_stands(base, rvas, entity, number) {
             set_spared(base, rvas, entity, added, false);
         }
     }

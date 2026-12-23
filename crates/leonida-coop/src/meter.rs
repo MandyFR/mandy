@@ -78,6 +78,15 @@ pub struct Now {
     pub waits: (u32, u32),
 }
 
+/// What a host tells the guests of its streets, lately.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    took_us: f32,
+    bytes: f32,
+    load: f32,
+    things: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Meter {
     since: Option<Instant>,
@@ -89,6 +98,8 @@ pub struct Meter {
     waits: (u32, u32),
     asked_away: u32,
     hidden: usize,
+    sent: Option<Sent>,
+    brought: Option<(f32, f32)>,
     gone: VecDeque<(bool, u32, Instant)>,
     /// In the order they came: a player keeps their number for the whole session.
     players: Vec<Player>,
@@ -107,6 +118,8 @@ impl Meter {
             waits: (0, 0),
             asked_away: 0,
             hidden: 0,
+            sent: None,
+            brought: None,
             gone: VecDeque::new(),
             players: Vec::new(),
         }
@@ -218,6 +231,24 @@ impl Meter {
              {} times, {} in vain",
             self.left_over, self.asked_away, self.hidden, self.waits.0, self.waits.1,
         );
+        if let Some(s) = self.sent.take() {
+            let _ = write!(
+                out,
+                "; told to the guests: {} things, {:.1} kB a second, {:.2} ms each time, {:.0}% of the most",
+                s.things,
+                s.bytes / 1_000.0,
+                s.took_us / 1_000.0,
+                s.load * 100.0,
+            );
+        }
+        if let Some((took_us, part)) = self.brought.take() {
+            let _ = write!(
+                out,
+                "; the host's things take {:.2} ms an update here, {:.0}% of the room is said",
+                took_us / 1_000.0,
+                part * 100.0,
+            );
+        }
         self.waits = (0, 0);
         (self.cars, self.people) = (Kind::default(), Kind::default());
         (self.left_over, self.asked_away) = (0, 0);
@@ -256,6 +287,17 @@ pub fn own_streets(asked: usize, hidden: usize) {
     let mut m = meter();
     m.asked_away += asked as u32;
     m.hidden = hidden;
+}
+
+/// What a host tells the guests of its streets: how long it takes, how much it is a second, which part of the most is
+/// sent, and how many things.
+pub fn sent(took_us: f32, bytes: f32, load: f32, things: usize) {
+    meter().sent = Some(Sent { took_us, bytes, load, things });
+}
+
+/// What a guest's game takes to bring the host's things along, an update, and which part of its room it says.
+pub fn brought(took_us: f32, part: f32) {
+    meter().brought = Some((took_us, part));
 }
 
 /// A place of player `id` came.

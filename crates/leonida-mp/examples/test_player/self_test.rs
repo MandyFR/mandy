@@ -85,7 +85,7 @@ const CASES: &[Case] = &[
     Case {
         title: "chute",
         scenario: Scenario::Falls,
-        seconds: 26,
+        seconds: 30,
         players: 1,
         check: falls,
     },
@@ -534,9 +534,9 @@ fn falls(_: &[Player], guests: &[Guest]) -> Result<(), String> {
         (g.high - FALLS_HIGH).abs() < 0.1,
         &format!("monté à {:.1} m", g.high),
     )?;
-    // Of 10 m the last 0.9 s are at 5 m/s and more, of 40 m the last 2.3 s.
+    // At 5 m/s and more: of 6 m the last 0.6 s, of 15 m the last 1.2, of 40 m the last 2.3.
     ensure(
-        (75..=115).contains(&g.falling),
+        (110..=150).contains(&g.falling),
         &format!("{} états en chute", g.falling),
     )?;
     ensure(

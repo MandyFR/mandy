@@ -1655,3 +1655,67 @@ fn direct_only_players_of_the_session_are_in_a_race() {
     assert!(all.len() == 1 && all[0].finished && all[0].name == "Pal");
     assert_eq!(std::mem::take(&mut rt.race_first_finish_ms), 11);
 }
+
+/// Two friends, one with a game that knows nothing of lists of their own: they get the host's streets as they always did,
+/// and nothing of what the other is told.
+#[test]
+fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own() {
+    use menyoo_mp_proto::named::PKT_NAMED;
+    let (_shut, host, secret) = Shut::direct();
+    let mut older = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut newer = Pal::comes(OTHER, host, Some(secret));
+    let mut all = [&mut older, &mut newer];
+    assert!(until(&mut all, |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    newer.send(Way::Straight(host), &RoomPacket { peer_id: OTHER, things: 120 }.encode());
+    let mut all = [&mut older, &mut newer];
+    assert!(until(&mut all, |_| leonida_far_guests().is_some_and(|g| !g.is_empty())));
+    let guests = leonida_far_guests().unwrap();
+    assert_eq!((guests.len(), guests[0].id, guests[0].room), (1, OTHER, 120));
+    let one = |net_id: u32, is_veh: bool, away: f32| WorldSyncEntity {
+        net_id,
+        is_veh,
+        model_hash: 7,
+        pos: [SPOT[0] + away, SPOT[1], SPOT[2]],
+        ..WorldSyncEntity::default()
+    };
+    let (cars, people) = ([one(1, true, 30.0), one(2, true, 60.0)], [one(3, false, 20.0)]);
+    let news = StreetNews {
+        cars: vec![one(9, true, 1_500.0)],
+        harm: vec![(9, VehDamageSnapshot { doors_broken_mask: 1, ..VehDamageSnapshot::default() })],
+        named: Some((vec![9], vec![], true)),
+        ..StreetNews::default()
+    };
+    // (The engine says none of it twice within a tenth of a second.)
+    assert!(until(&mut [&mut older, &mut newer], |_| proximity_world_sync_midpoint(SPOT).is_some()));
+    older.heard.clear();
+    newer.heard.clear();
+    assert!(submit_host_world_sync(SPOT, &cars, &people));
+    assert!(leonida_tell_streets(OTHER, &news).is_some_and(|bytes| bytes > 60));
+    go(&mut [&mut older, &mut newer], 400);
+    let streets = |pal: &Pal| -> Vec<u32> {
+        let mut ids: Vec<u32> = pal.heard.iter().filter_map(|(_, p)| decode_world_sync_packet(p)).flat_map(|(_, all)| all).map(|e| e.net_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let of_kind = |pal: &Pal, kind: u8| pal.heard.iter().filter(|(_, p)| p.get(5) == Some(&kind)).count();
+    assert_eq!((streets(&older), of_kind(&older, PKT_NAMED)), (vec![1, 2, 3], 0));
+    assert_eq!((streets(&newer), of_kind(&newer, PKT_NAMED)), (vec![9], 1));
+    // Their places have the time they are of, not that of the sending.
+    newer.heard.clear();
+    let of = {
+        let mut rt = COOP_RUNTIME.lock().unwrap();
+        let now = coop_now_ms() as u32;
+        (rt.moments.last, rt.moments.said) = (Some((now, 0, SPOT, [0.0; 3])), Some(now - 60));
+        now - 60
+    };
+    assert!(leonida_tell_streets(OTHER, &news).is_some());
+    let heard = until(&mut [&mut older, &mut newer], |p| p[1].heard.iter().any(|(_, b)| decode_world_sync_packet(b).is_some()));
+    let times: Vec<u32> = newer.heard.iter().filter_map(|(_, b)| menyoo_mp_proto::streets::at_ms(b)).collect();
+    assert!(heard && times == [of], "{times:?}, not {of}");
+    // With the newer one alone the engine's own list is not made at all.
+    let _ = older;
+    assert!(until(&mut [&mut newer], |_| there() == [OTHER]));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(proximity_world_sync_midpoint(SPOT).is_none());
+}

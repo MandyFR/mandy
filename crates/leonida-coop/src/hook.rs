@@ -36653,7 +36653,8 @@ fn take_own_streets_away(
     hide_own_trains(base, rvas, local_pos, local_veh);
     keep_parked_cars_out(base, rvas, local_pos);
     let mut to_cull: Vec<u64> = Vec::with_capacity(8);
-    let (radius, cars_at_once, people_at_once) = own_streets_cleared();
+    let ([radius, people_radius], cars_at_once, people_at_once) = own_streets_cleared();
+    let spared = spared_view(base, rvas);
     // Leonida: the engine never took away a car of the guest's own within 26 m of them, and the host's stood beside it
     // for as long: see `own_car_goes`.
     let _ = live_ws_veh_count;
@@ -36666,7 +36667,7 @@ fn take_own_streets_away(
         local_pos,
         radius,
         &keep_ptrs,
-        128,
+        400,
     );
     note_seen(rvas, nearby_vehs.iter().map(|v| v.1), tick); // Leonida.
     for (dist, vp) in nearby_vehs {
@@ -36674,6 +36675,10 @@ fn take_own_streets_away(
             break;
         }
         let at = trainer::read_entity_basis_and_pos(vp, rvas).map_or(local_pos, |(_, _, _, p)| p);
+        // Leonida: as far as the host's of its sort are sent.
+        if !parked_cars_stay() && (on_the_map(at, local_pos) > own_goes_from(base, rvas, vp) || is_in_front(spared, at)) {
+            continue;
+        }
         if !own_car_goes(dist, at, &wanted) || is_mission_entity(base, rvas, vp) || stays_with_the_guest(base, rvas, vp) {
             continue;
         }
@@ -36696,7 +36701,7 @@ fn take_own_streets_away(
         rvas,
         rvas.ped_pool,
         local_pos,
-        radius,
+        people_radius,
         &keep_ptrs,
         192,
     );
@@ -37120,7 +37125,7 @@ fn move_coop_vehicle_with_correction(
                         if let Some(e) = v.iter_mut().find(|(p, _)| *p == veh_ptr) {
                             e.1 = now_tick;
                         } else {
-                            if v.len() >= 64 {
+                            if v.len() >= 256 {
                                 v.remove(0);
                             }
                             v.push((veh_ptr, now_tick));
@@ -37214,7 +37219,7 @@ fn move_coop_vehicle_with_correction(
                     if let Some(e) = v.iter_mut().find(|(p, _)| *p == veh_ptr) {
                         e.1 = now_tick;
                     } else {
-                        if v.len() >= 64 {
+                        if v.len() >= 256 {
                             v.remove(0);
                         }
                         v.push((veh_ptr, now_tick));
@@ -37781,7 +37786,8 @@ fn request_coop_peer_vehicle_spawn(
         return false;
     }
     let is_world_sync = coop_is_world_sync_spawn_key(peer_id);
-    let min_headroom = if is_world_sync { 5 } else { 2 };
+    // (Leonida: 30 and not 5: those asked for already are not counted, and the title has its own to make.)
+    let min_headroom = if is_world_sync { 30 } else { 2 };
     if !trainer::vehicle_pool_has_headroom(base, rvas, min_headroom) {
         return false;
     }
@@ -37873,7 +37879,11 @@ fn request_coop_peer_vehicle_spawn(
         return false;
     }
 
-    empty_the_place(base, rvas, pos, heading_deg); // Leonida.
+    // Leonida: not for a copy: it is made while the shares are held, and what is around is asked of them too: the game
+    // stood still for ever. A copy passes through what is in its place until that has gone (`leonida_through.rs`).
+    if !is_copy_key(peer_id) {
+        empty_the_place(base, rvas, pos, heading_deg);
+    }
     let mut params = VehCreationParams::default();
     let ctor: extern "system" fn(*mut u8) -> *mut u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
@@ -47290,6 +47300,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         };
         eff.min(crate::coop::WORLD_SYNC_MAX_PEDS)
     };
+    // Leonida: a guest whose host sends them a list of their own keeps all of it (`leonida_far.rs`).
+    let (max_ws_vehs, max_ws_peds) = kept_of_the_hosts(max_ws_vehs, max_ws_peds);
     let ws_ped_exclusions =
         collect_world_sync_ped_exclusions(base, rvas, ped, &peer_exclusions, &active_peer_models);
     let local_ped_model_hash = read_entity_model_hash64(ped);
@@ -47304,6 +47316,24 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         step_host_door_sync(base, rvas, &all_anchors, connected_peer_count, tick);
         step_host_mission_objects_sync(base, rvas, &all_anchors, tick);
+    }
+    // Leonida: what each guest sees of here from where they stand (`leonida_far.rs`); what follows is for older games, and
+    // for a mission of the host's.
+    say_room_for_streets(base, rvas, tick);
+    if crate::coop::is_world_sync_authority() && !cutscene_paused {
+        let driven: Vec<u32> = COOP_HOST_CLAIMED_WS_VEHS
+            .try_lock()
+            .map(|hc| hc.iter().filter(|e| e.2 <= 0).map(|e| e.1).collect())
+            .unwrap_or_default();
+        let not = NotTold {
+            vehicles: &peer_exclusions,
+            people: &ws_ped_exclusions,
+            places: &ws_protected_zones,
+            models: &active_peer_models,
+            own_model: local_ped_model_hash,
+            driven: &driven,
+        };
+        step_far_streets(base, rvas, pos, &not);
     }
     if crate::coop::is_world_sync_authority()
         && let Some(midpoint) = crate::coop::proximity_world_sync_midpoint(pos)
@@ -47831,6 +47861,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let now_ws_ms32 = hook_monotonic_ms() as u32;
     let streets_age_ms = crate::coop::streets_age_ms(); // Leonida.
     let max_ws_slots = (max_ws_vehs + max_ws_peds).max(16);
+    // Leonida: what is on the host's last list stays, and what is not goes.
+    if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
+        keep_what_is_named(&mut ws, now_ws);
+        if tick % 10 == 0 {
+            paint_the_hosts_cars(rvas, &ws, pos);
+        }
+    }
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
         let mut expired_ws_pins: Vec<(bool, u64)> = Vec::new();
@@ -48540,6 +48577,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if slot.ent_ptr <= 0x10000 {
                     continue;
                 }
+                // Leonida: those far away are brought to their place less often.
+                if slot.ent_ptr != local_veh && slot.ent_ptr != last_local_ptr && rests_now(slot, pos, tick) {
+                    continue;
+                }
                 // `v4.3.0` (`#1783` §3c + `#1792`): ONLY detach & claim `COOP_GUEST_CLAIMED_WS_VEHS`
                 // when Guest is the DRIVER (`seat_idx <= 0`)! When Guest is a PASSENGER (`seat_idx > 0`)
                 // inside an AI/Host WorldSync vehicle, keep `slot.ent_ptr` synced so the car NEVER freezes!
@@ -48682,6 +48723,21 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         slot.last_vel,
                     )
                 };
+                // Leonida: one that blew up here and not at the host's is made again (`leonida_deeds.rs`).
+                if slot.is_veh
+                    && tick % 6 == 0
+                    && slot.ent_ptr != local_veh
+                    && slot.ent_ptr != last_local_ptr
+                    && !peer_exclusions.contains(&slot.ent_ptr)
+                    && street_car_is_lost(base, rvas, slot, pos, now_mono_ms)
+                {
+                    despawn_ws_driver_for_vehicle(base, rvas, slot.ent_ptr, ped, local_veh, &peer_exclusions);
+                    purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
+                    expired_ws_ptrs.push(slot.ent_ptr);
+                    host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
+                    slot.ent_ptr = 0;
+                    continue;
+                }
                 // `#1127`: Skip snaps onto protected player/exited cars or within 2.5 m of another car!
                 if slot.is_veh {
                     if should_skip_world_sync_veh_spawn(pred_pos, &ws_protected_zones) {
@@ -48930,6 +48986,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             }
                         }
                     }
+                    if put_aircraft(base, rvas, slot.ent_ptr, pos, (pred_pos, pred_hdg, pred_vel))
+                        || stands_up_again(base, rvas, slot, (pred_pos, pred_hdg, pred_vel), now_mono_ms)
+                    {
+                        continue; // Leonida.
+                    }
                     // Preserve real suspension pitch & roll on slopes/ramps instead of flattening to `0.0, 0.0`!
                     let (cur_pos_opt, keep_pitch, keep_roll, yaw_err_deg) =
                         if let Some((cr, cf, cu, cp)) =
@@ -49024,7 +49085,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         if let Some(e) = v.iter_mut().find(|(p, _)| *p == slot.ent_ptr) {
                             e.1 = tick;
                         } else {
-                            if v.len() >= 64 {
+                            if v.len() >= 256 {
                                 v.remove(0);
                             }
                             v.push((slot.ent_ptr, tick));
@@ -49098,6 +49159,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             );
         }
     }
+    streets_took(now_ws); // Leonida.
     // Leonida: a car of the host's own that their traffic never named (`leonida_streets.rs`), and what is there now.
     let too_long = left_too_long(base, rvas, local_veh);
     if !too_long.is_empty() {
@@ -57526,6 +57588,7 @@ include!("../leonida_rails.rs");
 include!("../leonida_deeds.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
+include!("../leonida_far.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

@@ -736,7 +736,7 @@ fn shield(base: u64, rvas: &RvaTable, which: usize, entity: u64, bits: u32) {
     let number = entity_number(rvas, entity);
     if (s.entity, s.number) != (entity, number) {
         let before = std::mem::replace(s, Shield { entity, number, added: 0 });
-        if before.added != 0 && entity_number(rvas, before.entity) == before.number {
+        if before.added != 0 && still_stands(base, rvas, before.entity, before.number) {
             set_proofs_of(base, rvas, before.entity, before.added, false);
         }
     }
@@ -809,7 +809,7 @@ fn forget_harm(base: u64, rvas: &RvaTable) {
     theirs().clear();
     tell_the_gates();
     let shields = std::mem::take(&mut *SHIELDS.lock().unwrap_or_else(|e| e.into_inner()));
-    for s in shields.into_iter().filter(|s| s.added != 0 && entity_number(rvas, s.entity) == s.number) {
+    for s in shields.into_iter().filter(|s| s.added != 0 && still_stands(base, rvas, s.entity, s.number)) {
         set_proofs_of(base, rvas, s.entity, s.added, false);
     }
 }

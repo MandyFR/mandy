@@ -108,6 +108,7 @@ fn falls_with_its_player(
     let at = all.iter().position(|x| (x.peer_id, x.ped) == (peer_id, ped));
     let was = at.is_some_and(|i| all[i].down_ms.is_none());
     let falling = is_falling(was, f.vel[2], || has_floor(base, rvas, ped, f.to));
+    watch_a_fall(base, rvas, (peer_id, ped), f, falling, now_ms);
     let i = match at {
         Some(i) => i,
         None if !falling => return false,
@@ -130,6 +131,9 @@ fn falls_with_its_player(
             let _ = teleport_entity_native(base, rvas, ped, f.to, Some((right, forward)), false);
             set_entity_velocity_native(base, rvas, ped, speed);
             all[i].since_ms = now_ms;
+            if let Some(fell) = fallen().iter_mut().find(|fell| fell.peer_id == peer_id) {
+                fell.put += 1;
+            }
         }
         Falls::Over => {
             all.swap_remove(i);
@@ -137,6 +141,161 @@ fn falls_with_its_player(
         }
     }
     true
+}
+
+// The log of falls: one line for each, with what the title itself had the character do.
+
+const TASKS_OF: PrologueKey<34> = PrologueKey::new("ped_tasks_of", 0x118c_535d_efcd_e978);
+const FIND_TASK: PrologueKey<34> = PrologueKey::new("find_task", 0x96e9_5025_58b1_d9a4);
+/// In the part of a character with its tasks, those among which a fall is; the number of that task; and its state, in seven
+/// bits from the nineteenth on.
+const TASKS_ANSWERED: u64 = 0x668;
+const FALL_TASK: u32 = 0x1B6;
+const TASK_STATE: u64 = 0xD0;
+/// The title's own mark of a character that falls, among those of a jump (`read_ped_slot25_words`), and of a great fall.
+const MARK_FALLS: u64 = 1 << 3;
+const MARK_FALLS_FAR: u64 = 1 << 30;
+
+/// The state of the title's fall of a character: 0 begins, 1 falls, 2 falls far with a loose body, 3 lands, 4 under a
+/// parachute. `None`: it does not fall, or cannot be asked.
+fn fall_state(base: u64, rvas: &RvaTable, ped: u64) -> Option<u8> {
+    type TasksOf = extern "system" fn(u32) -> u64;
+    type FindTask = extern "system" fn(u64, u32) -> u64;
+    let find = || {
+        let at = |key: &PrologueKey<34>| {
+            let at = (base + Some(rvas.leonida_rva(key.name)).filter(|rva| *rva != 0)?) as usize;
+            let known = cfg!(test) || trainer::safe_read::<[u8; 34]>(at).is_some_and(|code| key.matches(&code));
+            known.then_some(at)
+        };
+        // SAFETY: the title's own look-ups, their first bytes just compared; or functions of the tests.
+        let calls = (at(&TASKS_OF)?, at(&FIND_TASK)?);
+        Some(unsafe { (std::mem::transmute::<usize, TasksOf>(calls.0), std::mem::transmute::<usize, FindTask>(calls.1)) })
+    };
+    #[cfg(not(test))]
+    let calls = {
+        static FOUND: std::sync::OnceLock<Option<(TasksOf, FindTask)>> = std::sync::OnceLock::new();
+        *FOUND.get_or_init(find)
+    };
+    #[cfg(test)]
+    let calls = find();
+    let (tasks_of, find_task) = calls?;
+    let number = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).filter(|n| *n != 0)?;
+    // (The title looks at neither of the two before it goes on.)
+    let part = Some(tasks_of(number)).filter(|part| *part > 0x10000)?;
+    let tasks = trainer::safe_read::<u64>((part + TASKS_ANSWERED) as usize).filter(|tasks| *tasks > 0x10000)?;
+    let task = Some(find_task(tasks, FALL_TASK)).filter(|task| *task > 0x10000)?;
+    trainer::safe_read::<u32>((task + TASK_STATE) as usize).map(|word| (word >> 18 & 0x7F) as u8)
+}
+
+/// A fall, as it is said in the log once it is over.
+#[derive(Clone, Debug)]
+struct Fell {
+    peer_id: u32,
+    ped: u64,
+    began_ms: u64,
+    from_z: f32,
+    /// How often the character was put where its player was, and how far off their height it was at most.
+    put: u32,
+    off_m: f32,
+    /// The states of the title's own fall, one after the other, and whether it marked one, and a great one.
+    states: Vec<Option<u8>>,
+    marks: u64,
+    /// When its player was down, and when the character last went down.
+    down_ms: Option<u64>,
+    went_ms: u64,
+}
+
+static FELL: Mutex<Vec<Fell>> = Mutex::new(Vec::new());
+/// What the title does as a character lands is looked at for so long.
+const LOOKS_ON_MS: u64 = 1_500;
+const FALLS_SAID: u32 = 60;
+
+fn fallen() -> std::sync::MutexGuard<'static, Vec<Fell>> {
+    FELL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn watch_a_fall(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), f: &Falling, falling: bool, now_ms: u64) {
+    let mut all = fallen();
+    all.retain(|x| x.peer_id != peer_id || x.ped == ped);
+    let i = match all.iter().position(|x| x.peer_id == peer_id) {
+        Some(i) => i,
+        None if !falling => return,
+        None => {
+            let (states, down_ms, went_ms) = (vec![None], None, now_ms);
+            all.push(Fell { peer_id, ped, began_ms: now_ms, from_z: f.is[2], put: 0, off_m: 0.0, states, marks: 0, down_ms, went_ms });
+            all.len() - 1
+        }
+    };
+    let fell = &mut all[i];
+    let state = fall_state(base, rvas, ped);
+    if fell.states.last() != Some(&state) && fell.states.len() < 12 {
+        fell.states.push(state);
+    }
+    if let Some((marks, far)) = read_ped_slot25_words(base, rvas, ped) {
+        fell.marks |= marks & MARK_FALLS | far & MARK_FALLS_FAR;
+    }
+    if f.goes[2] < -1.0 {
+        fell.went_ms = now_ms;
+    }
+    if falling {
+        fell.down_ms = None;
+        fell.off_m = fell.off_m.max((f.to[2] - f.is[2]).abs());
+        return;
+    }
+    let down = *fell.down_ms.get_or_insert(now_ms);
+    if now_ms.saturating_sub(down) < LOOKS_ON_MS {
+        return;
+    }
+    let line = fall_line(fell, f.is[2], f.to[2]);
+    all.swap_remove(i);
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < FALLS_SAID {
+        tracing::info!("{line}");
+    }
+    #[cfg(test)]
+    SAID_LAST.lock().unwrap().push(line);
+}
+
+#[cfg(test)]
+static SAID_LAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The character is at the height `is_z` by now, and its player at `to_z`.
+fn fall_line(fell: &Fell, is_z: f32, to_z: f32) -> String {
+    let down = fell.down_ms.unwrap_or(fell.began_ms);
+    let states: Vec<_> = fell
+        .states
+        .iter()
+        .skip(1)
+        .map(|state| match state {
+            None => "over".to_owned(),
+            Some(0) => "begins".to_owned(),
+            Some(1) => "falls".to_owned(),
+            Some(2) => "falls far".to_owned(),
+            Some(3) => "lands".to_owned(),
+            Some(n) => n.to_string(),
+        })
+        .collect();
+    let states = if states.is_empty() { "none".to_owned() } else { states.join(", ") };
+    let marks = match (fell.marks & MARK_FALLS != 0, fell.marks & MARK_FALLS_FAR != 0) {
+        (false, false) => "no mark",
+        (true, false) => "marked as falling",
+        (_, true) => "marked as falling far",
+    };
+    let late = if (is_z - to_z).abs() < 0.7 {
+        let when = if fell.went_ms < down { "before" } else { "after" };
+        format!("down {} ms {when} them", fell.went_ms.abs_diff(down))
+    } else {
+        format!("still {:.1} m from their height", is_z - to_z)
+    };
+    format!(
+        "online: player {:08x} fell {:.1} m in {} ms: their character {late}, {:.1} m off their height at most, put by hand {} \
+         times; the title's own fall: {states} ({marks})",
+        fell.peer_id,
+        fell.from_z - to_z,
+        down - fell.began_ms,
+        fell.off_m,
+        fell.put,
+    )
 }
 
 /// The time of an update of the game; in the tests the one they say.
@@ -248,6 +407,8 @@ mod leonida_fall_tests {
     fn seen_from_below(high: f32, mended: bool, stops: bool) -> Seen {
         let mut t = title();
         t.can_walk();
+        t.has_falls();
+        fallen().clear();
         FALLS.lock().unwrap().clear();
         t.player([80.0, 100.0, 21.0]);
         let ped = t.make(Kind::Ped, off_a_roof(high, 0.0).0);
@@ -289,6 +450,7 @@ mod leonida_fall_tests {
                 fake_title::set_speed_of(ped, speed);
             }
             fake_title::falls_for(ped, dt, floor);
+            fake_title::set_fall(ped, fake_title::place(ped)[2] > floor(fake_title::place(ped)) + 0.01);
             let (is, theirs) = (fake_title::place(ped), off_a_roof(high, s));
             let step = (is[2] - last[2]).abs() - fake_title::speed(ped)[2].abs().max(speed[2].abs()) * dt;
             seen.leap_m = seen.leap_m.max(step);
@@ -302,6 +464,18 @@ mod leonida_fall_tests {
             }
         }
         HERE_IS_MS.store(0, Ordering::SeqCst);
+        // What the log says of it (the tests' title has it fall while it is off its floor).
+        let line = SAID_LAST.lock().unwrap().pop();
+        if mended {
+            let line = line.expect("one line");
+            let number = |after: &str| -> f32 { line.split(after).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+            // (Over the ledge by itself it had begun before it was looked at.)
+            assert!((number("fell ") - high).abs() < if stops { 0.2 } else { 1.0 }, "{line}");
+            assert!(number("character down ").abs() < 120.0, "{line}");
+            assert!(line.contains("put by hand 0 times") && line.contains("falls, lands, over (marked as falling)"), "{line}");
+            println!("{line}");
+        }
+        assert!(SAID_LAST.lock().unwrap().is_empty() && fallen().is_empty());
         seen.mean_m /= n.max(1) as f32;
         seen.late_s = down.expect("it comes down");
         NOT_MENDED.store(false, Ordering::SeqCst);
@@ -320,6 +494,33 @@ mod leonida_fall_tests {
             assert!(now.most_m < 0.8 && now.mean_m < 0.35 && now.leap_m < 0.1, "{what}: {now:?}");
             assert!(now.late_s.abs() < 0.12, "{what}: {now:?}");
         }
+    }
+
+    /// One that something holds up here, and that the title has not fall at all: the log says both.
+    #[test]
+    fn the_log_says_what_did_not_go_as_it_should() {
+        let mut t = title();
+        t.can_walk();
+        t.player([0.0; 3]);
+        t.ground(Some(0.0));
+        FALLS.lock().unwrap().clear();
+        fallen().clear();
+        SAID_LAST.lock().unwrap().clear();
+        let ped = t.make(Kind::Ped, [50.0, 0.0, 21.0]);
+        for tick in 0..240u64 {
+            let s = tick as f32 / 60.0;
+            let z = (21.0 - 4.905 * s * s).max(1.0);
+            let vel = [0.0, 0.0, if z > 1.0 { -9.81 * s } else { 0.0 }];
+            // (It hangs where it is, whatever speed it is given.)
+            fake_title::set_speed_of(ped, [0.0; 3]);
+            let f = Falling { is: fake_title::place(ped), goes: [0.0; 3], to: [50.0, 0.0, z], vel };
+            falls_with_its_player(BASE, &t.table, (9, ped), &f, 0.0, 1_000 + tick * 1_000 / 60);
+        }
+        let said = std::mem::take(&mut *SAID_LAST.lock().unwrap());
+        assert!(said.len() == 1 && said[0].contains("the title's own fall: none (no mark)"), "{said:?}");
+        let times: u32 = said[0].split("put by hand ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!((3..=12).contains(&times), "{said:?}");
+        FALLS.lock().unwrap().clear();
     }
 
     #[test]
@@ -372,8 +573,10 @@ mod leonida_fall_tests {
             return;
         };
         let file = std::fs::read(path).expect("the title's executable");
-        let rva = RvaTable::leonida_embedded().leonida_rva(BODY_PART_START.name);
-        assert!(place_hook_tests::bytes_in_file::<34>(&file, rva).is_some_and(|code| BODY_PART_START.matches(&code)));
+        for key in [BODY_PART_START, TASKS_OF, FIND_TASK] {
+            let rva = RvaTable::leonida_embedded().leonida_rva(key.name);
+            assert!(place_hook_tests::bytes_in_file::<34>(&file, rva).is_some_and(|code| key.matches(&code)), "{}", key.name);
+        }
     }
 
     #[test]

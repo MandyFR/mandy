@@ -161,7 +161,7 @@ them do more to your game, each within its limits (`crates/leonida-coop/src/guar
 | Shared stars, if the host turns them on | 5 at most; your own come back at the end; those you lost are not given back at once |
 | The radio of the car you ride in | your own station comes back at the end |
 | A clock that stands still, snow | given back at the end |
-| The host's passers-by and traffic, in place of yours within 140 m of the host (150 m once they are there) | each player's own come back with it off, further away, and at the end; `LEONIDA_ONLINE_TRAFFIC=0` leaves them out alone |
+| The host's passers-by and traffic, in place of yours within 200 m of the host (235 m once they are there), and what flies near the host from further away | each player's own come back with it off, further away, and at the end; `LEONIDA_ONLINE_TRAFFIC=0` leaves them out alone |
 | Your shots on the host's passers-by and cars, and theirs on yours | only while the host shares its traffic; the kills count for the host's statistics |
 | Objects a host of the original engine places | 80, as one of ours' |
 | In a story: the host's cutscenes and camera, being put at the partner's place | 300 m around the host; let go 8 s after its last word, or after 15 minutes |
@@ -212,7 +212,9 @@ falls by the game's own fall. It is given no place, unless something holds it up
 and 40 m, on the engine's own code and a game of the tests: it was moved by hand up to 154 times and as much as 1.4 m off
 its player's height; now once at most, and half a metre. Who is knocked down is known by the state of their body, and their
 character, once it tumbles too, is pushed towards them ten times a second when it is more than 35 cm away; it is put where
-they are from 6 m on. Nothing more is sent for any of it. `LEONIDA_ONLINE_FALLS=0` turns it off.
+they are from 6 m on. Nothing more is sent for any of it. The log has a line for each fall: how high and how long, how far off
+the character was, how often it was put by hand, and what the game's own fall did with it (`begins, falls, lands, over`; `none`
+if the game did not have it fall). `LEONIDA_ONLINE_FALLS=0` turns it off.
 
 What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own
 and again until they say it came (`crates/leonida-mp/src/sure.rs`). Getting in and out of a vehicle is told at the press of
@@ -233,8 +235,18 @@ meanwhile, except the one the guest is in or stands on (`crates/leonida-coop/leo
 to take any vehicle away, it is looked at whether it is all there and not on its way out already
 (`crates/leonida-coop/leonida_removal.rs`).
 
+**Each guest sees the host's world from where they stand**: what flies or sails from two kilometres on (a parked aircraft
+from 700 m, a boat at rest from 120 m), cars that are driven from 300 m, parked ones from 170 m, people from 150 m, by the map, however high the one
+is over the other. The nearest first: 120 cars, 60 people and 24 aircraft and boats at the most, aircraft before boats, fewer where the guest's
+game has less room or either game labours at it (1.5 ms an update), or the host's line does (60 kB a second for all
+guests together). What is near is said ten times a second, what is far three times, and a parked car no more than now and
+then; once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
+host the streets are the guest's own again, and only what flies or sails is the host's. For an older game everything goes
+as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
+`crates/leonida-mp/src/named.rs`). The host's line of the log says what is told to the guests and what it costs.
+
 **Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
-as the host's are sent (120 m), and the title is told that nothing parks there, as its missions tell it; both are undone
+as the host's are sent, and never further than the host told of all there is, and the title is told that nothing parks there, as its missions tell it; both are undone
 when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the
 way first (`crates/leonida-coop/leonida_parked.rs`).
 

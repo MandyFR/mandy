@@ -35,6 +35,8 @@ mod sim_host;
 mod skid;
 #[path = "test_player/spoken.rs"]
 mod spoken;
+#[path = "test_player/streets.rs"]
+mod streets;
 #[path = "test_player/throws.rs"]
 mod throws;
 #[path = "test_player/visit.rs"]
@@ -85,6 +87,10 @@ Faux joueur de test pour le multijoueur.
     --port N          port de cette partie (7790)
     --images N        images par seconde du faux hôte : autant de positions envoyées (28)
     --passants 0xCLE  six passants de ce modèle, par sa clé de 64 bits
+    --avion 0xCLE     à 800 m à l'est, un appareil décolle vers le nord toutes les 90 s (roule 18 s, puis
+                      monte) : ce modèle, sinon un hélicoptère
+    --garees N        N voitures garées de plus en cercles, de 45 m à 90 m, rouges, vertes et bleues
+                      (0 ; 150 au plus)
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)
@@ -111,9 +117,10 @@ Faux joueur de test pour le multijoueur.
                       hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
                                  3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
                                  un tour de 19 s, recommencé
-                      chute      à 12 m de l'hôte, debout en l'air à 10 m puis à 40 m, comme sur un
-                                 toit, et tombe à 3 s et à 9 s ; renversé à 16 s, se relève à 19 s ;
-                                 grimpe de 2,5 m à 21 s et redescend ; un tour de 25 s, recommencé
+                      chute      à 8 m droit devant l'hôte, debout en l'air à 6 m, puis 15 m, puis
+                                 40 m, comme sur un toit, et tombe à 3 s, 8 s et 14 s ; renversé à
+                                 20 s, se relève à 23 s ; grimpe de 2,5 m à 25 s et redescend ; un
+                                 tour de 29 s, recommencé
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate
@@ -279,6 +286,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut ride = None;
     let mut line = Quality::default();
     let (mut hosts, mut port, mut frames, mut people) = (None, HOSTING_PORT, 28, None);
+    let (mut aircraft, mut parked) = (player::HELICOPTER, 0u32);
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -327,6 +335,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
             "--objet" => object = Some(model(&arg, &value()?)?),
             "--passants" => people = Some(model(&arg, &value()?)?),
+            "--avion" => aircraft = model(&arg, &value()?)?,
+            "--garees" => parked = value()?.parse().map_err(|_| "--garees : un nombre".to_owned())?,
             "--tenue" => {
                 outfit = match value()?.as_str() {
                     "hote" | "hôte" => Outfit::Host,
@@ -353,7 +363,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         }
     }
     if let Some(secret) = hosts {
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people }));
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked: parked.min(150) }));
     }
     let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {

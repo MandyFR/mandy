@@ -388,9 +388,24 @@ pub(crate) mod fake_title {
 
     extern "system" fn move_other(entity: u64, to: *const trainer::Mat34V, _: u8, _: u8, _: u8) {
         // SAFETY: as above.
-        let to = trainer::unpack_sector_pos(unsafe { (*to).pos_packed });
+        let to = unsafe { &*to };
+        for (i, axis) in [to.right, to.forward, to.up].iter().enumerate() {
+            put(entity, RIGHT + 0x10 * i, [axis[0], axis[1], axis[2]]);
+        }
+        let to = trainer::unpack_sector_pos(to.pos_packed);
         did(Did::Moved(entity, to));
         set_place(entity, to);
+    }
+
+    /// Turns one where it is, in degrees.
+    pub(crate) fn turn_to(entity: u64, heading: f32, pitch: f32, roll: f32) {
+        let (right, ahead, up) = super::build_basis_from_yaw_pitch_roll(heading, pitch, roll);
+        [right, ahead, up].into_iter().enumerate().for_each(|(i, axis)| put(entity, RIGHT + 0x10 * i, axis));
+    }
+
+    /// Whether a vehicle blew up.
+    pub(crate) fn set_wreck(vehicle: u64, is: bool) {
+        put(vehicle, HEALTH + 0x10, if is { 4u8 } else { 0 });
     }
 
     extern "system" fn set_position(entity: u64, to: *const trainer::Vec4A, _: u8, _: u8, _: u8) {
@@ -566,6 +581,51 @@ pub(crate) mod fake_title {
         }
         set_place(entity, is);
         set_speed_of(entity, goes);
+    }
+
+    // ---- The title's own fall ----
+
+    /// Whether a character falls, and the updates since it began or came down; its fall's state, seven bits from the
+    /// nineteenth on; the marks of a fall are where those of a jump are.
+    const FALL: usize = 0x740;
+    const FALL_SINCE: usize = 0x744;
+
+    pub(crate) fn set_fall(ped: u64, falls: bool) {
+        let was = at::<u32>(beside(ped), FALL) != 0;
+        let since = if was == falls { at::<u32>(beside(ped), FALL_SINCE) + 1 } else { 0 };
+        put(beside(ped), FALL, u32::from(falls));
+        put(beside(ped), FALL_SINCE, since);
+    }
+
+    extern "system" fn tasks_of(number: u32) -> u64 {
+        let Some(ped) = by_number(number).filter(|e| slot(*e).0 == Kind::Ped) else { return 0 };
+        put(beside(ped) + 0x200, 0x668, beside(ped));
+        beside(ped) + 0x200
+    }
+
+    /// It begins for two updates, falls, and lands for twenty.
+    extern "system" fn find_task(tasks: u64, which: u32) -> u64 {
+        let (falls, since) = (at::<u32>(tasks, FALL) != 0, at::<u32>(tasks, FALL_SINCE));
+        let state = match (falls, since) {
+            (true, 0..=1) => 0u32,
+            (true, _) => 1,
+            (false, ..=20) => 3,
+            _ => return 0,
+        };
+        assert_eq!(which, 0x1B6);
+        put(tasks + 0x750, 0xD0, state << 18);
+        tasks + 0x750
+    }
+
+    /// The part with those marks, 0xE40 and 0xE58 in it as [`super`] reads them.
+    extern "system" fn marks_of(number: u32) -> u64 {
+        let ped = by_number(number).unwrap_or(0);
+        if ped == 0 {
+            return 0;
+        }
+        put(beside(ped) + 0x828, 0, u64::from(at::<u32>(beside(ped), FALL)) << 3);
+        put(beside(ped) + 0x828, 0x18, 0u64);
+        beside(ped) + 0x828 - 0xE40
     }
 
     // ---- What the tests do ----
@@ -782,6 +842,13 @@ pub(crate) mod fake_title {
         }
     }
 
+    /// What the title says an entity is, where the engine reads it.
+    pub(crate) fn set_model(entity: u64, model: u64) {
+        let kind: &'static mut [u64; 64] = Box::leak(Box::new([0; 64]));
+        kind[0x60 / 8] = model;
+        put(entity, 0x20, kind.as_ptr() as u64);
+    }
+
     /// Whether other things run into it, and whether it is seen.
     pub(crate) fn is_there_for_all(entity: u64) -> [bool; 2] {
         [HOLLOW, UNSEEN].map(|mark| at::<u32>(entity, mark) == 0)
@@ -867,6 +934,14 @@ pub(crate) mod fake_title {
                 put(beside(*wagon), TRAIN_PART + 0x28, if i == 0 { 0 } else { all[i - 1] });
             }
             all
+        }
+
+        /// The characters fall by the title's own fall ([`set_fall`]).
+        pub(crate) fn has_falls(&mut self) {
+            let of = |f: *const ()| f as u64 - BASE;
+            self.table.leonida_set_rva("ped_tasks_of", of(tasks_of as *const ()));
+            self.table.leonida_set_rva("find_task", of(find_task as *const ()));
+            self.table.fn_get_ped_slot25_comp = of(marks_of as *const ());
         }
 
         /// The characters have bodies whose state can be read ([`set_body`]).

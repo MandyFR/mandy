@@ -224,6 +224,14 @@ fn check_mycp(p: &MycpPacket) {
                 }
             }
         },
+        MycpPacket::Colours(c) => {
+            assert!(c.host_peer_id != 0 && c.cars.len() <= leonida_mp::named::COLOURS_MOST);
+        }
+        MycpPacket::Room(r) => assert!(r.peer_id != 0),
+        MycpPacket::Named(n) => {
+            assert!(n.host_peer_id != 0);
+            assert!(n.vehicles.len() + n.people.len() <= leonida_mp::named::NAMED_MOST);
+        }
         MycpPacket::Chat(c) => {
             assert_line("name", &c.name, MAX_CHAT_NAME_BYTES);
             assert_line("text", &c.text, MAX_CHAT_TEXT_BYTES);

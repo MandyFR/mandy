@@ -121,6 +121,8 @@ fn out_of_sight(base: u64, rvas: &RvaTable, local_veh: u64) -> Vec<u64> {
 
 /// The streets are the guest's own again, or the session is over: what was out of sight is as it was.
 fn show_own_streets(base: u64, rvas: &RvaTable) {
+    SHARED_SINCE_MS.store(0, Ordering::Relaxed);
+    *OWN_REACH.lock().unwrap_or_else(|e| e.into_inner()) = None;
     show_own_trains(base, rvas);
     cars_park_again(base, rvas);
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -313,9 +315,7 @@ mod leonida_streets_tests {
 
     /// What the title says a car is, where the engine reads it.
     fn set_model(car: u64, model: u64) {
-        let kind: &'static mut [u64; 16] = Box::leak(Box::new([0; 16]));
-        kind[0x60 / 8] = model;
-        assert!(trainer::safe_write::<u64>((car + 0x20) as usize, kind.as_ptr() as u64));
+        fake_title::set_model(car, model);
     }
 
     /// A guest's world, whose streets have just become the host's.
