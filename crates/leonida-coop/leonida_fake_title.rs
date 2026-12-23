@@ -71,6 +71,9 @@ pub(crate) mod fake_title {
         Stars(i32),
         Radio(u32),
         Door(u64, f32),
+        /// A character was told to be loose, for so long; and stood up at once.
+        Loose(i32, i32),
+        StoodUp,
     }
 
     pub(crate) struct Title {
@@ -561,6 +564,20 @@ pub(crate) mod fake_title {
         by_number(number).filter(|e| slot(*e).0 == Kind::Ped).map_or(0, |e| beside(e) + 0x200)
     }
 
+    /// The message that has a character loose for so long: here it is, until the test says otherwise.
+    extern "system" fn be_loose(ped: u64, how: *const u8) -> u8 {
+        // SAFETY: what the engine gives the title: a word, and the two times.
+        let [_, least, most] = unsafe { std::ptr::read_unaligned(how as *const [i32; 3]) };
+        did(Did::Loose(least, most));
+        set_body(ped, 6);
+        1
+    }
+
+    extern "system" fn stands_at_once(ped: u64, _: u8, _: u8) {
+        did(Did::StoodUp);
+        set_body(ped, 2);
+    }
+
     pub(crate) fn set_body(ped: u64, state: u32) {
         put(beside(ped) + 0x200, 0x4AC, state);
     }
@@ -974,6 +991,9 @@ pub(crate) mod fake_title {
         /// The characters have bodies whose state can be read ([`set_body`]).
         pub(crate) fn has_bodies(&mut self) {
             self.table.leonida_set_rva("body_component_of", body_of as *const () as u64 - BASE);
+            self.table.fn_give_ped_nm_message = be_loose as *const () as u64 - BASE;
+            self.table.nm_relax_task_hash = 1;
+            self.table.fn_clear_ped_tasks_both = stands_at_once as *const () as u64 - BASE;
         }
 
         /// A character walks where it is sent ([`walks_at`]).

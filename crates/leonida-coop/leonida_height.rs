@@ -313,6 +313,7 @@ fn clear_height_state() {
     clear_deck_state();
     FALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     fallen().clear();
+    getting_up().clear();
 }
 
 #[cfg(test)]

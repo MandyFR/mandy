@@ -39222,6 +39222,10 @@ fn drive_coop_peer_ped_locomotion(
     if read_ped_vehicle_ptr(base, rvas, ped_ptr).is_some() {
         return false;
     }
+    // Leonida: on its way up from the ground it is left to the title (`leonida_fall.rs`).
+    if is_getting_up(base, rvas, (peer_id, ped_ptr), fall_clock_ms()) {
+        return false;
+    }
     let horiz_speed = vel[0].hypot(vel[1]);
     let cur_pos = trainer::read_entity_basis_and_pos(ped_ptr, rvas)
         .map(|(_, _, _, p)| p)
@@ -46652,7 +46656,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     (false, false, false)
                 };
             if rag_changed {
-                apply_remote_ped_ragdoll(base, rvas, p_ptr, remote_rag);
+                tumbles_or_gets_up(base, rvas, (peer.peer_id, p_ptr), remote_rag, fall_clock_ms()); // Leonida.
                 if remote_rag {
                     let rspd = (peer.ragdoll_vel[0] * peer.ragdoll_vel[0]
                         + peer.ragdoll_vel[1] * peer.ragdoll_vel[1]

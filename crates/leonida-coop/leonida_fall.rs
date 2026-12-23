@@ -331,6 +331,55 @@ fn stops_walking(base: u64, rvas: &RvaTable, peer_id: u32, ped: u64) {
 const TUMBLES_APART_M: f32 = 0.35;
 const TUMBLE_EVERY: u64 = 6;
 
+// Getting up. All a character did was taken from it, and it stood at once. The title gets a loose body up by itself when
+// what keeps it loose is over: so it is told once more to be loose, for no time at all, and then left to it.
+
+/// Loose for so long at the least and at the most, in milliseconds: over at once.
+const LOOSE_NO_MORE_MS: (i32, i32) = (0, 60);
+/// One that is still loose by then is stood up as before.
+const GETS_UP_MS: u64 = 2_000;
+
+/// The characters whose players got up: whose, the character, and since when.
+static GETTING_UP: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+
+fn getting_up() -> std::sync::MutexGuard<'static, Vec<(u32, u64, u64)>> {
+    GETTING_UP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The player of this character tumbles, or gets up again.
+fn tumbles_or_gets_up(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), tumbles: bool, now_ms: u64) {
+    getting_up().retain(|g| g.0 != peer_id);
+    let by_itself = falls_are_shown() && rvas.fn_give_ped_nm_message != 0 && rvas.nm_relax_task_hash != 0;
+    if tumbles || !by_itself || !read_ped_ragdoll_active(base, rvas, ped) {
+        apply_remote_ped_ragdoll(base, rvas, ped, tumbles);
+        return;
+    }
+    trigger_ped_nm_ragdoll(base, rvas, ped, LOOSE_NO_MORE_MS.0, LOOSE_NO_MORE_MS.1);
+    getting_up().push((peer_id, ped, now_ms));
+}
+
+/// Whether a character is on its way up from the ground: nothing else is asked of it until then.
+fn is_getting_up(base: u64, rvas: &RvaTable, (peer_id, ped): (u32, u64), now_ms: u64) -> bool {
+    let mut all = getting_up();
+    let Some(i) = all.iter().position(|g| (g.0, g.1) == (peer_id, ped)) else { return false };
+    let took = now_ms.saturating_sub(all[i].2);
+    let loose = read_ped_ragdoll_active(base, rvas, ped);
+    if loose && took < GETS_UP_MS {
+        return true;
+    }
+    all.swap_remove(i);
+    drop(all);
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < FALLS_SAID {
+        let how = if loose { "is stood up: it was still loose" } else { "gets up by the title's own way" };
+        tracing::info!("online: player {peer_id:08x}'s character {how} after {took} ms");
+    }
+    if loose {
+        apply_remote_ped_ragdoll(base, rvas, ped, false);
+    }
+    false
+}
+
 /// The part of a character with its body, and in it the state of that body, as the title itself asks whether it tumbles.
 const BODY_PART_START: PrologueKey<34> = PrologueKey::new("body_component_of", 0xe579_28a8_584f_5b9c);
 const BODY_STATE: u64 = 0x4AC;
@@ -577,6 +626,33 @@ mod leonida_fall_tests {
             let rva = RvaTable::leonida_embedded().leonida_rva(key.name);
             assert!(place_hook_tests::bytes_in_file::<34>(&file, rva).is_some_and(|code| key.matches(&code)), "{}", key.name);
         }
+    }
+
+    #[test]
+    fn who_was_knocked_down_gets_up_by_the_titles_own_way() {
+        let mut t = title();
+        t.has_bodies();
+        getting_up().clear();
+        let ped = t.make(Kind::Ped, [0.0; 3]);
+        let who = (7, ped);
+        tumbles_or_gets_up(BASE, &t.table, who, true, 1_000);
+        assert!(read_ped_ragdoll_active(BASE, &t.table, ped) && !is_getting_up(BASE, &t.table, who, 1_100));
+        t.did();
+        // Its player gets up: it is loose for a moment more, and nothing takes what it does from it.
+        tumbles_or_gets_up(BASE, &t.table, who, false, 3_000);
+        assert!(is_getting_up(BASE, &t.table, who, 3_050));
+        fake_title::set_body(ped, 2);
+        assert!(!is_getting_up(BASE, &t.table, who, 3_100) && getting_up().is_empty());
+        assert_eq!(t.did(), [Did::Loose(0, 60)]);
+        // One the title keeps loose is stood up in the end.
+        tumbles_or_gets_up(BASE, &t.table, who, true, 5_000);
+        tumbles_or_gets_up(BASE, &t.table, who, false, 6_000);
+        assert!(is_getting_up(BASE, &t.table, who, 7_999) && !is_getting_up(BASE, &t.table, who, 8_000));
+        assert_eq!(t.did().last(), Some(&Did::StoodUp));
+        // And one that is not loose at all, at once.
+        fake_title::set_body(ped, 2);
+        tumbles_or_gets_up(BASE, &t.table, who, false, 9_000);
+        assert_eq!(t.did(), [Did::StoodUp]);
     }
 
     #[test]
