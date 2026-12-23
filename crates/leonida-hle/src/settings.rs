@@ -1961,7 +1961,7 @@ mod tests {
                 let key = format!("menu.choice.{}", c.text.replace(' ', "_"));
                 if let Some(word) = leonida_core::i18n::lookup(&key) {
                     seen += 1;
-                    assert_eq!(display_choice(s.target, c.text), word, "{} = {}", s.key, c.text);
+                    assert_eq!(super::display_choice(s.target, c.text), word, "{} = {}", s.key, c.text);
                 }
             }
         }
