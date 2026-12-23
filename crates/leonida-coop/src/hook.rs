@@ -41781,6 +41781,7 @@ fn step_after_session(base: u64, rvas: &RvaTable) {
     }
     clear_all_coop_runtime_caches(base, rvas, local_ped);
     forget_flames(base, rvas); // Leonida.
+    forget_thrown(base, rvas);
     if !pending.is_empty() {
         let local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
         let local_veh = leave_what_goes(base, rvas, &mut pending, local_ped, local_veh);
@@ -44884,7 +44885,6 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 hp_map.push((peer.peer_id, p_ptr, cur_hp));
             }
         }
-        spare_from_blasts(base, rvas, p_ptr, !peer_pvp_blocked); // Leonida.
         // Bounded 0..=180 ms melee-impact fallback window (`GH #101` `v4.2.6`): if local player swings
         // melee facing a live proxy ped within `<= 2.8 m` (`max(body_dot, cam_dot) > 0.30`) with
         // `friendly_fire = true` and engine HP didn't drop, deliver strictly 1 hit per swing!
@@ -47043,7 +47043,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         .iter()
         .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
         .collect();
-    note_who_stands_for_the_others(others.iter().map(|o| o.character));
+    note_who_stands_for_the_others(others.iter().map(|o| (o.peer, o.character)));
     step_the_air(base, rvas, pos, now_mono_ms);
     let drives = if seat_idx <= 0 { local_veh } else { 0 };
     let now = FlamesNow { me: [ped, drives], at: pos, others: &others, may_burn_me: !blocked(false), now_ms: now_mono_ms };
@@ -57530,6 +57530,7 @@ include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");
 include!("../leonida_air.rs");
+include!("../leonida_thrown.rs");
 include!("../leonida_flames.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");

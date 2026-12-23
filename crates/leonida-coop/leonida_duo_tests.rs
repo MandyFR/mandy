@@ -243,6 +243,8 @@ fn duo_engine() {
         }
         let fire = |m: &mut Hear| Fire { id: m.n() as u16, pos: m.v(), size: 10 };
         leonida_say_fires((0..m.n()).map(|_| fire(&mut m)).collect());
+        let thrown = |m: &mut Hear| Thrown { id: 1, flags: m.n() as u8, model: 0xB0, pos: m.v(), vel: m.v(), ..Thrown::default() };
+        leonida_say_thrown((0..m.n()).map(|_| thrown(&mut m)).collect());
         let began = std::time::Instant::now();
         let did = tick_network_and_peers(&me);
         let took = began.elapsed().as_nanos() as u64;
@@ -340,6 +342,11 @@ fn duo_engine() {
         for (peer, f) in fires.iter().flat_map(|(peer, all)| all.iter().map(move |f| (*peer, *f))) {
             say.n(u64::from(peer)).n(u64::from(f.id)).f(&f.pos);
         }
+        let thrown = leonida_thrown_of_the_others();
+        say.n(thrown.len() as u64);
+        for (peer, age, t) in &thrown {
+            say.n(u64::from(*peer)).f(&crate::hook::thrown_carried_on(t, *age).0);
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -367,6 +374,8 @@ struct Me {
     blasts: Vec<([f32; 3], i32)>,
     /// The fires of this player's that burn in this game: number and place.
     fires: Vec<(u16, [f32; 3])>,
+    /// What this player has in the air: the packet's marks, where and how fast.
+    thrown: Vec<(u8, [f32; 3], [f32; 3])>,
     /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
     cars: Vec<Car>,
 }
@@ -404,6 +413,8 @@ struct Seen {
     blasts: Vec<(u32, [f32; 3], i32)>,
     /// Their fires: whose, number and place.
     fires: Vec<(u32, u16, [f32; 3])>,
+    /// What they have in the air: whose, and where it is by now.
+    thrown: Vec<(u32, [f32; 3])>,
 }
 
 struct Engine {
@@ -514,6 +525,10 @@ impl Engine {
         for (id, at) in &me.fires {
             say.n(u64::from(*id)).f(at);
         }
+        say.n(me.thrown.len() as u64);
+        for (flags, at, vel) in &me.thrown {
+            say.n(u64::from(*flags)).f(at).f(vel);
+        }
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -548,6 +563,7 @@ impl Engine {
         seen.rtt_ms = Some(m.n()).filter(|ms| *ms != u64::MAX);
         seen.blasts = (0..m.n()).map(|_| (m.n() as u32, m.v(), m.n() as i32)).collect();
         seen.fires = (0..m.n()).map(|_| (m.n() as u32, m.n() as u16, m.v())).collect();
+        seen.thrown = (0..m.n()).map(|_| (m.n() as u32, m.v())).collect();
         (seen, sent)
     }
 }
@@ -1373,6 +1389,63 @@ fn the_fires_of_a_player_are_known_to_the_others_until_they_go_out() {
         }
     }
     assert!(steps > 0 && bytes / 13 < 30_000, "{} bytes a second", bytes / 13);
+}
+
+/// A rocket at 50 m/s and a charge that is laid, on a line that loses one packet of twenty: where each is at that moment by
+/// the friend's PC, and gone there soon after it is gone at its player's.
+#[test]
+fn what_a_player_has_in_the_air_is_where_it_is_at_theirs() {
+    let mut s = Session::new(1, 17);
+    (s.net, s.dice) = (
+        Net {
+            loss_pct: 5,
+            ..FRIENDS
+        },
+        Dice(17),
+    );
+    s.frames(&[28.0, 28.0]);
+    s.run(3_000, |i, _| Some(standing(i)), |_, _, _| {});
+    let (from, id) = (s.t, s.engines[1].id);
+    let start = [lane(1)[0], lane(1)[1] + 2.0, 19.0];
+    let truth = |ms: u64| match ms {
+        500..2_000 => Some((0, [start[0], start[1] + 0.05 * (ms - 500) as f32, 19.0], [0.0, 50.0, 0.0])),
+        3_000..9_000 => Some((menyoo_mp_proto::burns::THROWN_RESTS, start, [0.0; 3])),
+        _ => None,
+    };
+    let (mut worst, mut waits, mut lingers, mut bytes) = (0.0f32, Vec::new(), Vec::new(), 0);
+    s.run(
+        11_000,
+        |i, t| {
+            let mut me = standing(i);
+            if i == 1 {
+                me.thrown = truth(t - from).into_iter().collect();
+            }
+            Some(me)
+        },
+        |i, t, seen| {
+            if i == 1 {
+                bytes += seen.sent_bytes;
+                return;
+            }
+            let (ms, there) = (t - from, seen.thrown.first().copied());
+            assert!(seen.thrown.len() < 2);
+            match (truth(ms), there) {
+                (Some((_, at, _)), Some((peer, shown))) => {
+                    assert_eq!(peer, id);
+                    worst = worst.max(dist3(at, shown));
+                }
+                (Some(_), None) => waits.push(ms),
+                (None, Some(_)) => lingers.push(ms),
+                (None, None) => {}
+            }
+        },
+    );
+    // (Half a metre is a hundredth of a second of its way.)
+    assert!(worst < 1.0, "{worst} m off");
+    let late = |all: &[u64], since: [u64; 2]| all.iter().map(|ms| ms - since.iter().rev().find(|s| ms >= s).unwrap()).max();
+    assert!(late(&waits, [500, 3_000]).unwrap_or(0) < 250, "seen late: {waits:?}");
+    assert!(late(&lingers, [2_000, 9_000]).unwrap_or(0) < 250, "still there: {lingers:?}");
+    assert!(bytes / 11 < 40_000, "{} bytes a second", bytes / 11);
 }
 
 /// A loading, the map, another window in front: the game of one of them stands still, and their line does not.
