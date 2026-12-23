@@ -145,6 +145,19 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("own", "look.fg_backend.leonida"), ("streamline", "Streamline")],
         first: Some("LEONIDA_FG_BACKEND"),
     },
+    Start {
+        key: "dlss_preset",
+        store: Store::Menu,
+        // What Super Resolution is made with; Ray Reconstruction has models of its own (`rr_preset`).
+        values: &[("K", "K"), ("J", "J"), ("L", "L"), ("M", "M"), ("auto", "menu.choice.auto")],
+        first: Some("LEONIDA_DLSS_PRESET"),
+    },
+    Start {
+        key: "rr_preset",
+        store: Store::Menu,
+        values: &[("E", "E"), ("D", "D"), ("F", "F")],
+        first: Some("LEONIDA_DLSS_RR_PRESET"),
+    },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LEONIDA_NO_ADVISOR") },
     Start {
         key: "display_mode",
