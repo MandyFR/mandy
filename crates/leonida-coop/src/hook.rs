@@ -34934,7 +34934,8 @@ fn enqueue_remote_ped_appearance_bag(
         arm_coop_ped_appearance_retry(peer_id, proxy_ped);
         return;
     };
-    if !changed {
+    // Leonida: or left as the title makes them (`leonida_outfit.rs`).
+    if !changed || !others_are_dressed() {
         clear_coop_ped_appearance_retry(peer_id);
         return;
     }
@@ -35158,6 +35159,7 @@ fn enqueue_remote_ped_appearance_bag(
         items.len(),
         leftover_items.len(),
     ));
+    say_outfit(items.len(), validated_incoming, composed_applied); // Leonida.
     // Commit ONLY after donor finished streaming and all items were composed or enqueued cleanly!
     commit_applied();
 }
@@ -57576,5 +57578,6 @@ include!("../leonida_shots.rs");
 include!("../leonida_at_rest.rs");
 include!("../leonida_boarding.rs");
 include!("../leonida_steps.rs");
+include!("../leonida_outfit.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
