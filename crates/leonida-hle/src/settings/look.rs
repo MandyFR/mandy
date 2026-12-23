@@ -242,7 +242,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+pad_fly_left", "+pad_fly_right", "+pad_fly_options", "+pad_fly_touchpad",
                 ],
             ),
-            ("look.section.function_keys", &["=first_person_key", "=trainer_key"]),
+            ("look.section.function_keys", &["=menu_key", "=panel_key", "=first_person_key", "=trainer_key"]),
             ("online.tab", &["=online_chat", "=online_accept"]),
         ],
     ),
@@ -992,6 +992,7 @@ fn about(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.about.keyboard_driving",
         Item::Layout => "look.layout.about",
         Item::KeyReset => "look.key_reset.about",
+        Item::Bind(c) if mouse::always_has_a_key(mouse::CONTROLS[c].key) => "look.key.menu_key_about",
         Item::Bind(c) if mouse::is_function_key(mouse::CONTROLS[c].key) => "look.key.function_about",
         Item::Bind(_) => "look.key.about",
     };

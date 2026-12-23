@@ -11,7 +11,7 @@
 //! a second for a thread of its own that paints them.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// The size: off, small or medium.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,20 +65,40 @@ pub fn size() -> Size {
     Size::of(TOGGLES.load(Ordering::Acquire))
 }
 
-/// Whether F3 is held, as last seen.
-static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The key: F3, or the player's (`panel_key` in controls.ini); 0 for none.
+static KEY: AtomicU8 = AtomicU8::new(0x72);
+/// Whether it is held, as last seen.
+static HELD: AtomicBool = AtomicBool::new(false);
+/// A key is being chosen in the settings menu: a press is that, whatever key it is ([`choosing`]).
+static CHOOSING: AtomicBool = AtomicBool::new(false);
 
-/// F3 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
+/// The player's key (a function key, 0 for none). The one just chosen is still held: it counts from its next press.
+pub fn set_key(vk: u8) {
+    if KEY.swap(vk, Ordering::AcqRel) != vk {
+        HELD.store(true, Ordering::Release);
+    }
+}
+
+/// Whether the settings menu waits for a key to be chosen.
+pub fn choosing(on: bool) {
+    CHOOSING.store(on, Ordering::Release);
+}
+
+/// The key seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
 pub fn key(held: bool) {
-    if HELD.swap(held, Ordering::AcqRel) != held && held {
+    if HELD.swap(held, Ordering::AcqRel) != held && held && !CHOOSING.load(Ordering::Acquire) {
         toggle();
     }
 }
 
-/// F3 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
+/// The key (F3) read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
 /// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
 /// press is held for longer than that, and the queries are system calls: not made at each present.)
 fn poll_key() {
+    let vk = KEY.load(Ordering::Acquire);
+    if vk == 0 {
+        return;
+    }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = START
@@ -103,7 +123,7 @@ fn poll_key() {
     };
     if ours {
         // SAFETY: as above.
-        key(unsafe { GetAsyncKeyState(0x72) } as u16 & 0x8000 != 0);
+        key(unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000 != 0);
     }
 }
 
@@ -181,6 +201,27 @@ mod tests {
         assert_eq!(Size::of(Size::Small as u32 + 1), Size::Medium);
         assert_eq!(Size::of(Size::Small as u32 + 2), Size::Off);
         assert_eq!(Size::of(Size::Small as u32 + 3), Size::Small);
+    }
+
+    /// A key chosen in the menu does not show the counter by that very press, nor does the one of before it.
+    #[test]
+    fn the_key_just_chosen_waits_for_its_next_press() {
+        let now = || super::TOGGLES.load(std::sync::atomic::Ordering::Acquire);
+        let at = now();
+        super::choosing(true);
+        super::key(true);
+        super::set_key(0x78);
+        super::choosing(false);
+        super::key(true);
+        assert_eq!(now(), at, "still held");
+        super::key(false);
+        super::key(true);
+        assert_eq!(now(), at + 1);
+        super::key(true);
+        super::key(false);
+        super::set_key(0x72);
+        super::key(false);
+        assert_eq!(now(), at + 1, "a change alone shows nothing");
     }
 
     #[test]

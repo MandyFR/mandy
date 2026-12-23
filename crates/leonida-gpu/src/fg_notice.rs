@@ -166,7 +166,10 @@ fn notices() -> bool {
         None => {}
         Some(Change::Show(w)) => {
             tracing::info!(why = ?w, "frame generation: the player is told on the screen: {} (LEONIDA_FG_NOTICE=0: never)", w.lines()[0]);
-            crate::low_commit::show(crate::low_commit::boxed(&w.lines().map(leonida_menu::i18n::tr)));
+            // (They name F1: the player's key for the settings menu, where it is another.)
+            let menu = crate::overlay::advisor::menu_key_name();
+            let lines = w.lines().map(|line| leonida_menu::i18n::tr(line).replace("F1", &menu));
+            crate::low_commit::show(crate::low_commit::boxed(&lines.each_ref().map(String::as_str)));
         }
         Some(Change::Hide) => crate::low_commit::show(Vec::new()),
     }

@@ -895,14 +895,16 @@ fn only_a_ramped_gas_shares_its_pressure_with_the_pad() {
     assert_eq!((made(true).left_trigger, made(true).right_trigger), (0.2, 0.9));
 }
 
-/// The performance panel's key, F3 (`leonida_gpu::overlay::perf`): each
-/// press shows the next size or hides the panel.
-/// The title is not given the key.
+/// The performance panel's key, F3 or the player's (`leonida_gpu::overlay::perf`):
+/// each press shows the next size or hides the panel.
+/// The title is not given the key; the menu is, while a key is chosen there.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F3: u8 = 0x72;
+    let panel = mouse::panel_key();
     // (The panel also reads the key itself now and then, for when the title does not poll.)
-    leonida_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F3));
-    keys.retain(|k| k.virtual_key != F3);
+    leonida_gpu::overlay::perf::key(panel != 0 && keys.iter().any(|k| k.virtual_key == panel));
+    if panel != 0 && !mouse::capturing_rebind() {
+        keys.retain(|k| k.virtual_key != panel);
+    }
     keys
 }
 
@@ -911,7 +913,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// `perf_alerts = always` hides and shows the line. The title keeps the key
 /// when the press did nothing (the option off, or no alert shown), and F1's
 /// menu hears it first.
-const ALERT_KEY: u8 = 0x7A;
+pub(crate) const ALERT_KEY: u8 = 0x7A;
 
 fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -990,12 +992,11 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F1, the arrows, Enter, Escape,
+    // Virtual keys: the arrows, Enter, Escape,
     // Tab, Page Up, Page Down, Q and E (the menu's tabs), Space and F
     // (back to the default: the row, the tab), and C held (the picture
     // without its style).
-    const KEYS: [(u8, u32); 15] = [
-        (0x70, menu::TOGGLE),
+    const KEYS: [(u8, u32); 14] = [
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -1027,6 +1028,11 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // (F1, unless the player chose another.)
+    let toggle = mouse::menu_key();
+    if keys.iter().any(|k| k.virtual_key == toggle) {
+        held |= menu::TOGGLE;
+    }
     // (F7, unless the player chose another; 0 for none is no key held.)
     let first_person = mouse::first_person_key();
     if keys.iter().any(|k| k.virtual_key == first_person) {

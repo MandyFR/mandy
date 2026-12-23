@@ -33,8 +33,18 @@ use leonida_core::i18n;
 
 /// The key that puts an alert away, as its text says.
 pub const DISMISS_KEY: &str = "F11";
-/// The one that opens the settings.
-const MENU_KEY: &str = "F1";
+/// The one that opens the settings: F1, or the player's (`menu_key` in controls.ini).
+static MENU_KEY: AtomicU8 = AtomicU8::new(0x70);
+
+pub fn set_menu_key(vk: u8) {
+    MENU_KEY.store(vk, Ordering::Relaxed);
+}
+
+/// Its name, for the texts that say it.
+pub fn menu_key_name() -> String {
+    leonida_menu::input::function_name(MENU_KEY.load(Ordering::Relaxed))
+        .unwrap_or_else(|| "F1".to_owned())
+}
 
 /// True while one of the player's own keys is [`DISMISS_KEY`].
 static DISMISS_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
@@ -630,9 +640,9 @@ impl Cause {
             }
         };
         let keys = if dismiss_overridden {
-            i18n::format("alert.keys_settings", &[&MENU_KEY])
+            i18n::format("alert.keys_settings", &[&menu_key_name()])
         } else {
-            i18n::format("alert.keys", &[&MENU_KEY, &DISMISS_KEY])
+            i18n::format("alert.keys", &[&menu_key_name(), &DISMISS_KEY])
         };
         Notice::Warning([headline, i18n::text(advice).to_owned(), keys])
     }
@@ -1675,10 +1685,7 @@ mod tests {
             "{headline}"
         );
         assert_eq!(detail, i18n::text("alert.vram.textures"));
-        assert!(
-            keys.contains(MENU_KEY) && keys.contains(DISMISS_KEY),
-            "{keys}"
-        );
+        assert!(keys.contains("F1:") && keys.contains(DISMISS_KEY), "{keys}");
         // When another shortcut has the key, it is not named.
         let cause = alerts.tracks[AlertKind::Vram as usize]
             .cause
@@ -1687,7 +1694,7 @@ mod tests {
             panic!("expected a warning")
         };
         assert!(
-            keys.contains(MENU_KEY) && !keys.contains(DISMISS_KEY),
+            keys.contains("F1:") && !keys.contains(DISMISS_KEY),
             "{keys}"
         );
     }

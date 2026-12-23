@@ -304,9 +304,6 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     }
 }
 
-/// The key that opens and closes the menu: F1. Not taken for a binding.
-const MENU_KEYS: [u8; 1] = [0x70];
-
 /// The most clicks and wheel turns kept between two polls.
 const MOUSE_QUEUED_MAX: usize = 8;
 
@@ -566,7 +563,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk) && !is_windows(vk))
+                    .find(|&vk| vk != mouse::menu_key() && !is_modifier(vk) && !is_windows(vk))
             })
             .or_else(|| rb.modifier.filter(|_| !raw_vks.iter().copied().any(is_modifier)));
         let alt = raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5));
@@ -650,7 +647,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             let keys: Vec<u8> = raw_vks
                 .iter()
                 .copied()
-                .filter(|vk| MENU_KEYS.contains(vk))
+                .filter(|&vk| vk == mouse::menu_key())
                 .collect();
             let chord = crate::modules::gameinput::opening_chord(pad_buttons);
             s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, now));
@@ -756,6 +753,10 @@ fn bind(s: &mut State, control: usize, vk: u8) {
         && let Some(why) = mouse::refused(key, vk)
     {
         s.menu.note = Some(leonida_core::i18n::format(why, &[&mouse::key_name(vk)]));
+        return;
+    }
+    if vk == 0x2E && mouse::always_has_a_key(key) {
+        s.menu.note = Some(leonida_core::i18n::text("look.key.never_none").to_owned());
         return;
     }
     let done = match vk {
@@ -884,9 +885,9 @@ pub(crate) fn trainer_key_text() -> String {
     leonida_menu::input::toggle_name().unwrap_or_else(|| "LB + RB + Menu".to_owned())
 }
 
-/// `text` with [`trainer_key_text`] where it names it (`{0}`).
+/// `text` with [`trainer_key_text`] where it names it (`{0}`), and this menu's own key (`{1}`).
 pub(super) fn naming_trainer(text: &str) -> String {
-    text.replace("{0}", &trainer_key_text())
+    text.replace("{0}", &trainer_key_text()).replace("{1}", &mouse::key_name(mouse::menu_key()))
 }
 
 pub(super) fn setting_label(def: &leonida_game::settings::Setting) -> String {
@@ -915,7 +916,7 @@ fn show(s: &State) {
 
 #[cfg(test)]
 mod function_key_tests {
-    /// F4 and F7 can be other keys: no text names one of them, those that did have the place of the key.
+    /// F1, F3, F4 and F7 can be other keys: no text names one of them, those that did have the place of the key.
     #[test]
     fn no_text_names_a_function_key_that_can_be_changed() {
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
@@ -925,6 +926,12 @@ mod function_key_tests {
             languages += 1;
             for line in text.lines().filter(|line| line.contains("F4") || line.contains("F7")) {
                 panic!("{file:?}: {line}");
+            }
+            // (Those of the keys' own rows say which there are, F1 to F12.)
+            let which = ["look.key.function_about", "look.key.function_only", "look.key.menu_key_about"];
+            for line in text.lines().filter(|line| !which.iter().any(|key| line.contains(&format!("\"{key}\"")))) {
+                let names = |key: &str| line.split(key).skip(1).any(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+                assert!(!names("F1") && !names("F3"), "{file:?}: {line}");
             }
             let named = [
                 "setting.trainer.label", "setting.trainer.about", "look.menu_size.about", "online.share.about",
@@ -946,7 +953,7 @@ mod function_key_tests {
         assert!(label.contains("F4") && about.contains("F4"), "{label}: {about}");
         let view = leonida_game::settings::SETTINGS.iter().find(|s| s.key == "first_person").unwrap();
         assert!(super::setting_about(view).contains("F7"));
-        assert_eq!(super::naming_trainer("{0}, F1"), "F4, F1");
+        assert_eq!(super::naming_trainer("{0}, {1}"), "F4, F1");
     }
 }
 
