@@ -799,6 +799,9 @@ pub(crate) struct Read {
     let_go: Vec<(usize, usize, usize, u32)>,
     /// The level of `LEONIDA_DEEP_BARRIERS`, 0 off.
     deep: u8,
+    /// With `crate::poolheap::watch`: the title addresses of the buffers the call
+    /// names, with the accesses before and after.
+    buffers: Vec<(usize, [u32; 2])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -827,6 +830,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.zeroed.clear();
     read.twins.clear();
+    read.buffers.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -869,6 +873,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                         {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
+                        }
+                        if crate::poolheap::watch::on() {
+                            let at = crate::resource::address_of(r.resource as crate::object::This);
+                            read.buffers.extend(at.map(|at| (at, r.access)));
                         }
                         read.take(g);
                     }
@@ -1685,10 +1693,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::rr::gbuffer::copy_let_go(list, slot, resource, &read.copies[at], layout);
         }
         if crate::poolheap::watch::on() {
-            // What the call is done with and what it takes anew, ahead of the rest.
-            for (texture, &(at, _)) in read.textures.iter().zip(&read.says).filter(|(t, _)| t.layout.contains(&LAYOUT_UNDEFINED)) {
-                list.stated(&read.copies[at], texture.sub, LAYOUT_UNDEFINED, false);
-            }
+            watched(list.id(), read);
         }
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
@@ -1727,6 +1732,23 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// Tells `crate::poolheap::watch` what a call recorded in list `list` says of the
+/// alias pool's members: ahead of the rest, what it is done with and what it takes
+/// anew.
+fn watched(list: u64, read: &Read) {
+    use crate::poolheap::watch;
+    let textures = || read.textures.iter().zip(&read.says).map(|(t, &(at, _))| (t, &read.copies[at])).filter(|(_, copy)| copy.pooled());
+    for (_, copy) in textures().filter(|(t, _)| t.layout.contains(&LAYOUT_UNDEFINED)) {
+        watch::texture(list, &copy.texture, LAYOUT_UNDEFINED);
+    }
+    for &(at, access) in &read.buffers {
+        watch::buffer(list, at, access);
+    }
+    for (t, copy) in textures() {
+        watch::texture(list, &copy.texture, t.layout[1]);
+    }
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture

@@ -107,13 +107,12 @@ pub(super) fn pairs(members: &[Formed], shares: &[Vec<bool>]) -> Vec<(usize, usi
     all
 }
 
-/// For `super::watch`: every pair of textures of `members` that shares a page and
-/// has bytes in common, and whether it overlaps in part.
+/// For `super::watch`: every pair of `members` that shares a page and has bytes in
+/// common, and whether it overlaps in part.
 pub(super) fn over_each_other(members: &[Formed], shares: &[Vec<bool>]) -> Vec<(usize, usize, bool)> {
-    let texture = |k: usize| members[k].desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
     let mut all = Vec::new();
-    for i in (0..members.len()).filter(|&i| texture(i)) {
-        for j in (i + 1..members.len()).filter(|&j| texture(j) && shares[i][j]) {
+    for i in 0..members.len() {
+        for j in (i + 1..members.len()).filter(|&j| shares[i][j]) {
             let (a, b) = (members[i].spans, members[j].spans);
             if common_bytes(a, b) != 0 {
                 all.push((i, j, in_part(a, b)));

@@ -1600,6 +1600,12 @@ pub(crate) fn evented(this: This) -> bool {
     !this.is_null() && resource(this).host.evented.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The title address `this` was made at; none for an object of other memory.
+pub(crate) fn address_of(this: This) -> Option<usize> {
+    let at = |r: &Resource| if let Backing::Address(at) = r.backing { Some(at as usize) } else { None };
+    (!this.is_null()).then(|| resource(this)).and_then(at)
+}
+
 /// Whether `this` is one of the title's own texture objects at an address
 /// ([`ADDRESSED`]): the textures [`textures_at`] its memory gives are those
 /// its events reach.
@@ -2347,9 +2353,6 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
-        if self.pooled && crate::poolheap::watch::on() {
-            crate::poolheap::watch::stated(&self.texture, layout);
-        }
     }
 
     /// The layout of subresource `index` once the barriers `then` (their range, the layout each
