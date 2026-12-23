@@ -134,6 +134,14 @@ pub(crate) fn fed_same_cards() -> bool {
     env_default_on(&ON, "LEONIDA_FED_SAME_CARDS", "a flip of the frame heaps with the card's ranges as they were waits for no write")
 }
 
+/// Whether what the frame heaps' flip finds still to go up is written by a
+/// thread of the layer's (`LEONIDA_FED_FLIP_BESIDE`, `crate::heapfeed`; off
+/// unless asked for).
+pub(crate) fn fed_flip_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_FLIP_BESIDE", "the frame heaps' last bytes written by a thread beside the title's flip")
+}
+
 /// Whether a slot the pass over the heap's buffer views makes is not named
 /// for the next pass by that making (`LEONIDA_VIEW_PASS_ONCE`,
 /// `crate::descriptor::host::By::Pass`; on by default, `0` has every slot
