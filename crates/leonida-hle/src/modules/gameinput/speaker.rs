@@ -154,14 +154,17 @@ fn enabled() -> bool {
     })
 }
 
+/// [`ControllerOption::Speaker`]'s value for the pad alone.
+const ALONE: f32 = 3.0;
+
 /// The sounds on the main output as well, unless the pad alone is the menu's
 /// choice, or `LEONIDA_DS_SPEAKER=pad` where it has none.
 fn both() -> bool {
-    static ALONE: OnceLock<bool> = OnceLock::new();
+    static BY_VARIABLE: OnceLock<bool> = OnceLock::new();
     match options::chosen(ControllerOption::Speaker) {
-        Some(choice) => choice != 1.0,
+        Some(choice) => choice != ALONE,
         None => {
-            !*ALONE.get_or_init(|| std::env::var("LEONIDA_DS_SPEAKER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pad")))
+            !*BY_VARIABLE.get_or_init(|| std::env::var("LEONIDA_DS_SPEAKER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pad")))
         }
     }
 }
@@ -1032,7 +1035,7 @@ pub(super) static ROUTING: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(super) fn test(on: bool) {
     TESTED.store(on, Ordering::Release);
-    options::set(ControllerOption::Speaker, on.then_some(1.0));
+    options::set(ControllerOption::Speaker, on.then_some(ALONE));
 }
 
 /// How many frames to take when both streams come from the same mixer
@@ -1985,7 +1988,7 @@ mod tests {
     #[test]
     fn the_main_output_is_kept_unless_the_pad_alone_is_chosen() {
         let _pad = Pad::new(Some(false), true);
-        for (choice, main_too) in [(Some(1.0), 0), (Some(2.0), 1), (Some(1.0), 0), (None, 1)] {
+        for (choice, main_too) in [(Some(ALONE), 0), (Some(2.0), 1), (Some(ALONE), 0), (Some(1.0), 1), (None, 1)] {
             options::set(ControllerOption::Speaker, choice);
             route(None);
             assert_eq!(MAIN_TOO.load(Ordering::Relaxed), main_too);

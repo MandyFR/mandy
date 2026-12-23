@@ -1433,6 +1433,9 @@ pub struct SpatialAudioInit {
     pub manager_in_engine: usize,
     /// Where in the engine the note is, a `u8`.
     pub changed_note: usize,
+    /// Offset in the image of the title's pointer to the engine: null before
+    /// it is made and once it is freed, as the title closes.
+    pub engine: usize,
 }
 
 /// The title's fence wait and its default comparison helper.
@@ -2793,6 +2796,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         manager_in_engine: 0x3_CED0,
         changed_note: 0x3_CEBA,
+        engine: 0xA92_4088,
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.

@@ -702,7 +702,8 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "ds_speaker",
         store: Store::Menu,
-        values: &[("2", "look.speaker.both"), ("1", "look.speaker.pad"), ("0", "menu.choice.off")],
+        // Not 1: an earlier version kept it for "on", which is the first of these now.
+        values: &[("2", "look.speaker.both"), ("3", "look.speaker.pad"), ("0", "menu.choice.off")],
         first: None,
     },
     Start { key: "ds_phone", store: Store::Menu, values: ON_OFF, first: None },
@@ -1482,6 +1483,24 @@ mod tests {
             assert_eq!(shown(&s).0, auto, "{no}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Who had switched the speaker on in an earlier version has the calls on
+    /// the usual output as well, and not on the pad alone.
+    #[test]
+    fn a_speaker_switched_on_in_an_earlier_version_keeps_the_usual_output() {
+        let dir = std::env::temp_dir().join(format!("leonida-extra-speaker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = scratch_state(&dir);
+        let i = start("ds_speaker").expect("the option");
+        let shown = [None, Some("1"), Some("2"), Some("3"), Some("0")].map(|kept| {
+            menu::set_value(&mut s, "ds_speaker", kept);
+            STARTS[i].values[current(&s, i)].1
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let both = "look.speaker.both";
+        assert_eq!(shown, [both, both, both, "look.speaker.pad", "menu.choice.off"]);
+        assert!(STARTS[i].values.iter().all(|(value, _)| *value != "1"), "written by an earlier version for on");
     }
 
     #[test]
