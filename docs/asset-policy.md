@@ -11,7 +11,8 @@ In any form (files, string literals, fixtures, snapshots, docs, issues, pull req
 * assets: models, textures, shaders, audio, video, text, archives;
 * the executable or any part of it: data sections, strings, tables, resources, code beyond the signatures below;
 * anything derived from those: converted assets, what a decompiler or a disassembler prints, shader dumps (DXBC, DXIL,
-  GFX10 code, translations), compiled pipelines, extracted tables, saves, screenshots, and logs that quote any of them.
+  GFX10 code, translations but for the second exception below), compiled pipelines, extracted tables, saves,
+  screenshots, and logs that quote any of them.
 
 ## Allowed
 
@@ -29,12 +30,19 @@ In any form (files, string literals, fixtures, snapshots, docs, issues, pull req
   containers they name, never a shader or a compiled pipeline. The exporter refuses a record that holds anything else
   and a file that holds the start of a shader container anywhere ([pipeline-recipes.md](pipeline-recipes.md)).
 
-## The one exception
+## The two exceptions
 
 `crates/leonida-formats/src/bcpack-tables.bin` (about 78 KB): the constant tables of the BCPack format (entropy
 models, index rank tables, control codes, per-format dictionaries). A BCPack stream cannot be decoded without exactly
 these tables and they cannot be derived, so they ship by the project owner's decision (2026-11-23). They are part of
-the format, not our work, and the repository's licence does not cover them. Nothing else of this kind is accepted.
+the format, not our work, and the repository's licence does not cover them.
+
+`shaders/replace/`: the replacement shaders. Some of them began as the layer's translation of one of the title's
+programs, turned into HLSL, and some have little changed but their bindings; their headers and
+[the folder's README](../shaders/replace/README.md) ("From a translation") say so. They stay by the project owner's
+decision (2026-12-23). What the disassembler prints stays out of them too, comments included.
+
+Nothing else of this kind is accepted.
 
 ## Where data lives
 
