@@ -140,8 +140,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 // amd-only: begin
 pub use amd::{
-    host_amd, host_rdna2, host_rx_9000, rdna2_device, rx_9000_device, set_host_amd, set_host_rdna2, set_host_rx_9000,
+    host_amd, host_rdna2, host_rdna3, host_rx_9000, rdna2_device, rdna3_device, rx_9000_device, set_host_amd,
+    set_host_rdna2, set_host_rdna3, set_host_rx_9000,
 };
+pub use bitcode::opt::shared_values::{Placement, reported as placements_reported};
 pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
 pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
@@ -555,7 +557,15 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     // past the kills ([`amd::KILLS_GO_ON`]), else they leave at them.
     if amd::NO_LIVE_QUADS.on() {
         if amd::KILLS_GO_ON.on() && !structure::live_quad_sources(p).is_empty() {
-            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            let at_entry = amd::HELPER_AT_ENTRY.on() && amd::HELPER_AT_ENTRY_PROGRAMS.contains(&by_hash::hash(c));
+            let run = || {
+                if at_entry {
+                    lower::with_helper_at_entry(|| translate_structured(c, native, p))
+                } else {
+                    translate_structured(c, native, p)
+                }
+            };
+            return match lower::with_kills_going_on(run) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))

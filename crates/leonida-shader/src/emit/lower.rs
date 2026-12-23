@@ -884,6 +884,10 @@ struct Lower<'a> {
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
+    // amd-only: begin
+    /// Whether this lane is a helper, asked once at the entry ([`with_helper_at_entry`]).
+    helper_at_entry: Option<V>,
+    // amd-only: end
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
@@ -1951,6 +1955,16 @@ thread_local! {
 thread_local! {
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a pixel program whose lanes all go on past its kills ([`with_kills_going_on`])
+/// asking whether a lane is a helper once, at its entry, instead of at each first-lane read
+/// ([`Lower::helper_reads_own`]; [`super::amd::HELPER_AT_ENTRY`]): after the entry's own kill
+/// where it has one, and every later one is at the export, so the answer stands.
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    crate::ir::scoped(&HELPER_AT_ENTRY, true, f)
 }
 
 /// Runs `f` with every lane of a pixel program going on past its kills
@@ -4988,6 +5002,9 @@ impl<'a> Lower<'a> {
             // amd-only: end
             quad_whole: None,
             quad_pos: None,
+            // amd-only: begin
+            helper_at_entry: None,
+            // amd-only: end
             quad_every: None,
             left: &fixed.left,
             inner: vec![None; p.blocks.len()],
@@ -9091,6 +9108,19 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
+        // amd-only: begin
+        if KILLS_GO_ON.get() && HELPER_AT_ENTRY.get() {
+            let helper = match self.helper_at_entry {
+                Some(asked) => asked,
+                None => {
+                    let entry = self.s.entry;
+                    let asked = self.s.op(entry, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                    *self.helper_at_entry.insert(asked)
+                }
+            };
+            return self.s.m.select(c, helper, own, first);
+        }
+        // amd-only: end
         let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
         self.s.m.select(c, helper, own, first)
     }
@@ -23301,6 +23331,9 @@ mod settings_tests {
         panics(|| with_quad_mask(|| panic!("a translation panics")));
         panics(|| with_lane_pairs(|| panic!("a translation panics")));
         panics(|| with_kills_going_on(|| panic!("a translation panics")));
+        // amd-only: begin
+        panics(|| with_helper_at_entry(|| panic!("a translation panics")));
+        // amd-only: end
         panics(|| with_forced_wave32(|| panic!("a translation panics")));
         let now = [
             ("made", MADE.get()),
@@ -23312,6 +23345,9 @@ mod settings_tests {
             ("quad mask", QUAD_MASK.get()),
             ("lane pairs", LANE_PAIRS.get()),
             ("kills going on", KILLS_GO_ON.get()),
+            // amd-only: begin
+            ("helper at entry", HELPER_AT_ENTRY.get()),
+            // amd-only: end
             ("forced wave32", FORCED_WAVE32.get()),
         ];
         let left: Vec<&str> = now.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect();

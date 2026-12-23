@@ -100,6 +100,10 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
         include_str!("emit/bitcode/opt/pressure.rs"),
+        // amd-only: begin
+        include_str!("emit/bitcode/opt/shared_values.rs"),
+        include_str!("emit/bitcode/opt/shared_values/check.rs"),
+        // amd-only: end
         include_str!("emit/bitcode/opt/trial.rs"),
         include_str!("emit/bitcode/pass.rs"),
         include_str!("emit/bitcode/reuse.rs"),
@@ -165,6 +169,9 @@ pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/line.rs"),
         include_str!("emit/bitcode/opt/own_tests.rs"),
+        // amd-only: begin
+        include_str!("emit/bitcode/opt/shared_values/tests.rs"),
+        // amd-only: end
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
