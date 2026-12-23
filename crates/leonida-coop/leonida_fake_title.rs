@@ -73,6 +73,8 @@ pub(crate) mod fake_title {
     static KEEPS: AtomicBool = AtomicBool::new(false);
     /// It takes its time: what it was asked for is marked and stays in its tables.
     static LATER: AtomicBool = AtomicBool::new(false);
+    /// Somebody the next vehicle takes along when it is taken away.
+    static ALONG: AtomicU64 = AtomicU64::new(0);
     /// Beside a vehicle: the part each has, with the title's mark that it goes; the part a wagon has, with the wagon after
     /// it and the one before; and whether each of the two is there.
     const VEHICLE_PART: usize = 0x200;
@@ -81,6 +83,8 @@ pub(crate) mod fake_title {
     const PARTS_GONE: usize = 0x1F0;
     const HAS_TRAIN_PART: usize = 0x1F4;
     const RAILS: usize = 0xFA;
+    /// Beside a character: the part whose two lowest bits at 0x14 say that they are going.
+    const PED_PART: usize = 0x300;
     static NEXT_NUMBER: AtomicU32 = AtomicU32::new(1);
 
     fn memory() -> *mut Memory {
@@ -169,6 +173,20 @@ pub(crate) mod fake_title {
         }
     }
 
+    /// A character, as the title does it: by a part it does not look for.
+    extern "system" fn delete_ped(ped: u64) {
+        assert!(ped_part_of(number(ped)) != 0, "the title marks a part of a character that is not there");
+        if !KEEPS.load(Ordering::SeqCst) {
+            put(beside(ped), PED_PART + 0x14, 1u32);
+        }
+        delete(ped);
+    }
+
+    extern "system" fn ped_part_of(number: u32) -> u64 {
+        let there = |p: &u64| slot(*p).0 == Kind::Ped && at::<u32>(beside(*p), PARTS_GONE) == 0;
+        by_number(number).filter(there).map_or(0, |p| beside(p) + PED_PART as u64)
+    }
+
     fn delete_marked(vehicle: u64) {
         let marks = at::<u32>(beside(vehicle), GOING);
         if marks & 1 != 0 {
@@ -176,6 +194,10 @@ pub(crate) mod fake_title {
         }
         if !KEEPS.load(Ordering::SeqCst) {
             put(beside(vehicle), GOING, marks | 1);
+        }
+        let along = ALONG.swap(0, Ordering::SeqCst);
+        if along != 0 {
+            put(beside(along), PARTS_GONE, 1u32);
         }
         if LATER.load(Ordering::SeqCst) { did(Did::Deleted(vehicle)) } else { delete(vehicle) }
     }
@@ -315,9 +337,10 @@ pub(crate) mod fake_title {
 
     // ---- What the tests do ----
 
-    /// The title is taking this vehicle away already.
-    pub(crate) fn mark_going(vehicle: u64) {
-        put(beside(vehicle), GOING, 1u32);
+    /// The title is taking this vehicle or character away already.
+    pub(crate) fn mark_going(entity: u64) {
+        let mark = if slot(entity).0 == Kind::Ped { PED_PART + 0x14 } else { GOING };
+        put(beside(entity), mark, 1u32);
     }
 
     /// Nothing is left of it but its place in the tables; or of a wagon but what every vehicle has.
@@ -374,7 +397,8 @@ pub(crate) mod fake_title {
             entity_type: 0x30,
             veh_class_byte: RAILS as u64,
             fn_delete_vehicle_helper: of(delete_vehicle as *const ()),
-            fn_destroy_ped_deferred: of(delete as *const ()),
+            fn_destroy_ped_deferred: of(delete_ped as *const ()),
+            fn_get_ped_player_comp: of(ped_part_of as *const ()),
             fn_destroy_entity: of(delete_with as *const ()),
             fn_get_ped_seat_warp_comp: of(seat_of as *const ()),
             fn_ped_detach_from_vehicle: of(get_out as *const ()),
@@ -421,6 +445,7 @@ pub(crate) mod fake_title {
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);
+        ALONG.store(0, Ordering::SeqCst);
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -500,10 +525,8 @@ pub(crate) mod fake_title {
         /// The title makes one: in the first free place, with a number of its own.
         pub(crate) fn make(&self, kind: Kind, to: [f32; 3]) -> u64 {
             let entity = (0..SLOTS).map(|i| entity_at(kind, i)).find(|e| at::<u32>(flag(*e), 0) == 0).expect("room");
-            if kind == Kind::Vehicle {
-                for word in [PARTS_GONE, HAS_TRAIN_PART, GOING] {
-                    put(beside(entity), word, 0u32);
-                }
+            for word in [PARTS_GONE, HAS_TRAIN_PART, GOING, PED_PART + 0x14] {
+                put(beside(entity), word, 0u32);
             }
             // SAFETY: a slot of the block, which nothing else uses.
             unsafe { std::ptr::write_bytes(entity as *mut u8, 0, EACH) };
@@ -529,6 +552,11 @@ pub(crate) mod fake_title {
                 put(beside(*wagon), TRAIN_PART + 0x28, if i == 0 { 0 } else { all[i - 1] });
             }
             all
+        }
+
+        /// The next vehicle that is taken away takes this character along.
+        pub(crate) fn takes_along(&self, ped: u64) {
+            ALONG.store(ped, Ordering::SeqCst);
         }
 
         /// What it is asked for goes later: until then it is in the title's tables, marked.
