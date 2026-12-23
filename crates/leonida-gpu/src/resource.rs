@@ -2699,19 +2699,15 @@ fn host_texture(
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
         if let Some(place) = &in_pool {
-            let (pool_heap, offset) = match place {
-                crate::poolheap::Where::Placed(heap, offset) => (heap, *offset),
-                crate::poolheap::Where::Tiled(heap, _) => (heap, 0),
-            };
             let made = match place {
-                crate::poolheap::Where::Placed(..) => {
+                crate::poolheap::Where::Placed(pool_heap, offset) => {
                     let _zone = leonida_tracy::zone!("host texture: CreatePlacedResource2");
                     // SAFETY: as the committed creation below, in a live heap at
                     // an offset of its layout's.
                     unsafe {
                         device.CreatePlacedResource2(
                             pool_heap,
-                            offset,
+                            *offset,
                             &desc1,
                             D3D12_BARRIER_LAYOUT(state as i32),
                             clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2743,7 +2739,7 @@ fn host_texture(
             };
             let held = |t: &ID3D12Resource| match place {
                 crate::poolheap::Where::Placed(heap, _) => crate::poolheap::hold(t, heap),
-                crate::poolheap::Where::Tiled(heap, tiles) => crate::poolheap::map(at, t, heap, tiles),
+                crate::poolheap::Where::Tiled(pieces, tiles) => crate::poolheap::map(at, t, pieces, tiles),
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if held(&t) => {
@@ -2757,7 +2753,6 @@ fn host_texture(
                         tracing::warn!(
                             error = ?made.err(),
                             desc = ?d,
-                            offset,
                             tiled = matches!(place, crate::poolheap::Where::Tiled(..)),
                             "a texture of the alias pool could not be placed in the pool's heap: committed instead (said \
                              once; counted)"

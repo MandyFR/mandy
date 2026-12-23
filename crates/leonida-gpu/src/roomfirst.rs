@@ -205,6 +205,8 @@ struct Reset {
     sent_first: u64,
     /// The host copies made when it began.
     copies: u64,
+    /// Memory of the targets' and the pool's priority in the PC's memory then.
+    out_before: u64,
     /// When the first new surface was asked for.
     first_new: Option<Duration>,
     /// When the first and the last texture noted were released, before (less
@@ -230,6 +232,10 @@ impl Reset {
             sent,
             sent_first: sent,
             copies: crate::resource::COPIES_MADE.load(Relaxed),
+            out_before: crate::host::host_if_initialized()
+                // SAFETY: a plain query of the live device.
+                .and_then(|h| crate::demoted::now(unsafe { h.device.GetAdapterLuid() }))
+                .map_or(0, |g| g.demoted[3] + g.demoted[4]),
             first_new: None,
             released: None,
             steps: Vec::new(),
@@ -265,7 +271,7 @@ pub(crate) fn reset_begins() {
         return;
     }
     let r = Reset::new();
-    let was = std::mem::replace(&mut *past(), Past { pool: Gone::new(), kept: 0, sent: r.sent, steps: Vec::new(), reused: 0, again: 0 });
+    let was = std::mem::replace(&mut *past(), Past::new(r.sent, r.out_before >= PART));
     *reset() = Some(r);
     OPEN.store(true, Release);
     drop(was);
@@ -321,6 +327,8 @@ pub(crate) fn frame_begins() {
 /// The longest wait for the card to be idle, and for the memory to be free.
 const IDLE: Duration = Duration::from_millis(300);
 const FREED: Duration = Duration::from_millis(120);
+/// Memory beside the card that a heap of the pool may be part of.
+const PART: u64 = 32 << 20;
 /// An eviction worth waiting for the memory to be free.
 const WORTH: u64 = 64 << 20;
 
@@ -445,7 +453,7 @@ fn evict(g: Gone, sent: &mut u64) -> Result<Option<Taken>, (Gone, String)> {
 
 /// The past pool's heaps while the reset runs, until the next layout is made.
 /// Its lock is taken last: the alias pool's own is held when the next layout
-/// asks ([`past_heap`], [`on_card`]).
+/// asks ([`past_heap`], [`past_too_small`]).
 struct Past {
     pool: Gone,
     /// Its objects the title had not released when last asked.
@@ -454,12 +462,27 @@ struct Past {
     sent: u64,
     /// What was done, for the reset's line.
     steps: Vec<String>,
-    /// Kept for the next layout, and heaps made again to be on the card.
-    reused: u64,
-    again: u32,
+    /// Taken by the next layout: heaps, bytes.
+    reused: [u64; 2],
+    /// The card was found idle at `sent` submissions.
+    idle: bool,
+    /// Targets or the pool were in the PC's memory as the reset began: a heap
+    /// taken over would stay there.
+    out: bool,
 }
 
-static PAST: Mutex<Past> = Mutex::new(Past { pool: Gone::new(), kept: 0, sent: 0, steps: Vec::new(), reused: 0, again: 0 });
+impl Past {
+    const fn new(sent: u64, out: bool) -> Self {
+        Past { pool: Gone::new(), kept: 0, sent, steps: Vec::new(), reused: [0; 2], idle: false, out }
+    }
+
+    /// Whether the next layout may take one of its heaps.
+    fn takes(&self) -> bool {
+        self.kept == 0 && !self.out && crate::perf_flags::resize_keep_pool()
+    }
+}
+
+static PAST: Mutex<Past> = Mutex::new(Past::new(0, false));
 
 fn past() -> std::sync::MutexGuard<'static, Past> {
     PAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -472,11 +495,10 @@ fn serves(has: u64, needs: u64) -> bool {
     has >= needs && has - needs <= needs / 4
 }
 
-/// A past heap of the pool for the layout being made at a frame reset, whose
-/// heap is to be as `desc` says: its memory is on the card and stays there,
-/// where a new heap may be put in the PC's memory by Windows while the past one
-/// is on its way out. `None`: none serves, and those there are have left the
-/// card.
+/// A past heap of the pool for one of the layout being made in a frame reset,
+/// which is to be as `desc` says: its memory is on the card and stays there,
+/// where what is made anew has to find room among what is on its way out.
+/// `None`: none serves, and those there are have left the card.
 ///
 /// Its bytes are what the past layout left. The pool's members share memory
 /// within a frame as it is: each finds another's bytes in its own at its first
@@ -486,89 +508,50 @@ pub(crate) fn past_heap(desc: &D3D12_HEAP_DESC) -> Option<ID3D12Heap> {
     if !OPEN.load(Acquire) {
         return None;
     }
-    let mut past = past();
+    let mut guard = past();
+    let past = &mut *guard;
     if past.pool.heaps.is_empty() || (past.kept > 0 && !pool_whatever()) {
         return None;
     }
-    let mut sent = past.sent;
-    let began = Instant::now();
-    let found = if past.kept == 0 && crate::perf_flags::resize_keep_pool() {
-        past.pool.heaps.iter().position(|heap| {
-            // SAFETY: a plain query of a live heap.
-            let has = unsafe { heap.GetDesc() };
-            serves(has.SizeInBytes, desc.SizeInBytes)
-                && has.Flags == desc.Flags
-                && has.Alignment % desc.Alignment.max(1) == 0
-                && has.Properties.Type == desc.Properties.Type
-        })
-    } else {
-        None
-    };
-    // (With the card idle, as for an eviction: nothing sent before reads it.)
-    let idle_now = found.is_some() && idle(&mut sent, |_| ()).is_some();
-    let heap = found.filter(|_| idle_now).map(|at| past.pool.heaps.swap_remove(at));
-    if let Some(heap) = &heap {
-        let has = crate::poolheap::heap_size(heap);
-        past.reused += has;
-        past.pool.heap_bytes = past.pool.heap_bytes.saturating_sub(has);
-        past.steps.push(format!("the past pool's heap of {} MB taken for the next's {} MB", has >> 20, desc.SizeInBytes >> 20));
-    }
-    if !past.pool.heaps.is_empty() {
-        let rest = std::mem::take(&mut past.pool);
-        match evict(rest, &mut sent) {
-            Ok(Some(taken)) => past.steps.push(taken.step(began, "before the next pool's heap")),
-            Ok(None) => {}
-            Err((_, why)) => past.steps.push(format!("the past pool NOT evicted: {why}")),
-        }
-    }
-    past.sent = sent;
-    heap
-}
-
-/// `make`'s heap of `bytes`, made again while Windows puts it in the PC's
-/// memory, at a frame reset only: what is evicted leaves the card's memory only
-/// as others ask for it, and a heap that asks for much of it at once may be put
-/// beside the card instead, for its life.
-pub(crate) fn on_card<T>(bytes: u64, mut make: impl FnMut() -> Option<T>) -> Option<T> {
-    /// A part of it beside the card that is worth another try.
-    const PART: u64 = 32 << 20;
-    const TRIES: u32 = 8;
-    const PAUSE: Duration = Duration::from_millis(40);
-    if !OPEN.load(Acquire) {
-        return make();
-    }
-    let host = crate::host::host_if_initialized();
-    // SAFETY: a plain query of the live device.
-    let adapter = host.map(|h| unsafe { h.device.GetAdapterLuid() });
-    let out = || adapter.and_then(crate::demoted::now).map(|g| (g.all(), g.budget.saturating_sub(g.asked)));
-    let mut tries = 0u32;
-    let made = until(TRIES, PAUSE, || {
-        let before = out();
-        let made = make()?;
-        tries += 1;
-        // Only where it is worth it: with no room for it, another would be too.
-        let beside = match (before, out()) {
-            (Some((before, room)), Some((after, _))) => room >= bytes && after >= before + PART,
-            _ => false,
-        };
-        Some((made, beside))
+    let found = past.pool.heaps.iter().position(|heap| {
+        // SAFETY: a plain query of a live heap.
+        let has = unsafe { heap.GetDesc() };
+        serves(has.SizeInBytes, desc.SizeInBytes)
+            && has.Flags == desc.Flags
+            && has.Alignment % desc.Alignment.max(1) == 0
+            && has.Properties.Type == desc.Properties.Type
     });
-    past().again += u32::saturating_sub(tries, 1);
-    made
-}
-
-/// What `make` made, made again up to `tries` times in all while it says that it
-/// lies beside the card; each let go of before the next.
-fn until<T>(tries: u32, pause: Duration, mut make: impl FnMut() -> Option<(T, bool)>) -> Option<T> {
-    for left in (0..tries).rev() {
-        let (made, beside) = make()?;
-        if !beside || left == 0 {
-            return Some(made);
+    if let Some(at) = found.filter(|_| past.takes()) {
+        // (With the card idle, as for an eviction: nothing sent before reads it.)
+        if !past.idle || crate::host::submissions().0 != past.sent {
+            past.idle = idle(&mut past.sent, |_| ()).is_some();
         }
-        drop(made);
-        std::thread::sleep(pause);
+        if past.idle {
+            let heap = past.pool.heaps.remove(at);
+            let has = crate::poolheap::heap_size(&heap);
+            past.reused = [past.reused[0] + 1, past.reused[1] + has];
+            past.pool.heap_bytes = past.pool.heap_bytes.saturating_sub(has);
+            return Some(heap);
+        }
+    }
+    let rest = std::mem::take(&mut past.pool);
+    let began = Instant::now();
+    match evict(rest, &mut past.sent) {
+        Ok(Some(taken)) => past.steps.push(taken.step(began, "after that, before a new heap of the pool")),
+        Ok(None) => {}
+        Err((_, why)) => past.steps.push(format!("the past pool NOT evicted: {why}")),
     }
     None
+}
+
+/// Whether a layout of `bytes` is being made in a frame reset and no past heap
+/// serves it whole: it is cut into pieces then (`crate::poolheap`, "The heap in
+/// pieces"), and takes those of the past one one by one ([`past_heap`]).
+pub(crate) fn past_too_small(bytes: u64) -> bool {
+    OPEN.load(Acquire) && {
+        let past = past();
+        !(past.takes() && past.pool.heaps.iter().any(|h| serves(crate::poolheap::heap_size(h), bytes)))
+    }
 }
 
 /// `LEONIDA_RESIZE_ROOM_FIRST=all`: the past pool leaves the card although the
@@ -617,9 +600,9 @@ fn say(r: &Reset) {
         );
         return;
     }
-    let (steps, reused, made_again) = {
+    let (steps, reused) = {
         let mut past = past();
-        (std::mem::take(&mut past.steps), std::mem::take(&mut past.reused), std::mem::take(&mut past.again))
+        (std::mem::take(&mut past.steps), std::mem::take(&mut past.reused))
     };
     let steps: Vec<&str> = r.steps.iter().chain(&steps).map(String::as_str).collect();
     let [out_mb, on_card_mb, asked_mb] = crate::host::host_if_initialized()
@@ -630,12 +613,13 @@ fn say(r: &Reset) {
     let made = crate::resource::COPIES_MADE.load(Relaxed).saturating_sub(r.copies);
     let sent = crate::host::submissions().0.saturating_sub(r.sent_first);
     tracing::info!(
+        out_before_mb = mb(r.out_before),
         out_mb,
         on_card_mb,
         asked_mb,
         budget_mb,
-        pool_kept_mb = mb(reused),
-        pool_made_again = made_again,
+        pool_kept_heaps = reused[0],
+        pool_kept_mb = mb(reused[1]),
         reset_ms = r.began.elapsed().as_millis() as u64,
         ?released_ms,
         ?first_new_ms,
@@ -850,22 +834,6 @@ mod tests {
     }
 
     #[test]
-    fn what_lies_beside_the_card_is_made_again_a_few_times_each_let_go_of_first() {
-        let alive = std::rc::Rc::new(());
-        let mut n = 0;
-        let made = until(8, Duration::ZERO, || {
-            assert_eq!(std::rc::Rc::strong_count(&alive), 1, "the one before is gone");
-            n += 1;
-            Some(((n, alive.clone()), n < 3))
-        });
-        assert_eq!(made.map(|m| m.0), Some(3));
-        let mut n = 0;
-        assert_eq!(until(4, Duration::ZERO, || { n += 1; Some((n, true)) }), Some(4), "the last is kept all the same");
-        assert_eq!(until(4, Duration::ZERO, || None::<(u32, bool)>), None, "refused by the host");
-        assert_eq!(on_card(MB, || Some(7)), Some(7), "outside a reset: made once");
-    }
-
-    #[test]
     fn room_is_made_on_a_small_card_and_where_both_sizes_do_not_fit() {
         assert!(short(true, 6400 * MB, 100 * MB, 7100 * MB));
         assert!(!short(false, 9000 * MB, 1900 * MB, 15000 * MB));
@@ -1018,9 +986,14 @@ mod tests {
             unsafe { host.device.CreateHeap(&desc(mb), &mut heap) }.unwrap();
             heap.unwrap()
         };
+        assert!(!past().out, "nothing of this test's is beside the card");
         let past_one = heap(128);
         pool_over(9, &[past_one.clone()], 128 * MB);
         before_new();
+        assert!(!past_too_small(110 * MB) && past_too_small(64 * MB) && past_too_small(192 * MB));
+        past().out = true;
+        assert!(past_too_small(110 * MB), "beside the card it would stay there");
+        past().out = false;
         assert_eq!(past_heap(&desc(110)).map(|h| h.as_raw()), Some(past_one.as_raw()), "its memory stays");
         assert!(past_heap(&desc(110)).is_none(), "once");
         let full = figures();
@@ -1029,10 +1002,11 @@ mod tests {
         assert!(past_heap(&desc(192)).is_none(), "too small for it");
         let after = figures();
         assert!(after.asked + 120 * MB <= full.asked, "{full:?} {after:?}");
-        assert!(on_card(192 * MB, || Some(heap(192))).is_some());
+        assert_eq!(past().reused, [1, 128 * MB]);
         let steps = past().steps.join("; ");
-        assert!(steps.contains("128 MB taken for the next's 110 MB") && steps.contains("the past pool's 128 MB evicted"), "{steps}");
+        assert!(steps.contains("the past pool's 128 MB evicted"), "{steps}");
         frame_begins();
+        assert!(!past_too_small(64 * MB), "no frame reset any more");
         assert!(!OPEN.load(Relaxed) && WATCHED.load(Relaxed), "said, and looked at for a while after");
         // The queues are given work and come to its end as before.
         let started = crate::host::submissions().0;
