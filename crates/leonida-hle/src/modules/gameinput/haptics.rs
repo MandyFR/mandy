@@ -15,8 +15,8 @@
 //! on the title's mixer thread once per frame for each live group) copies
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
-//! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent unless
+//! endpoint, told by the USB device it is a part of (`endpoint`) and never by
+//! its name alone, through WASAPI in shared mode. Channels 1 and 2 (the pad's speaker) stay silent unless
 //! `LEONIDA_DS_SPEAKER=1` (see below). When the group has nothing to play the
 //! title skips it, and the endpoint plays silence.
 //!
@@ -1167,6 +1167,8 @@ mod player {
         BACKLOG, GAIN, LIMITER, LOG, Limiter, RATE, ROUTED, SPEAKER, SPEAKER_GAIN, STOPPING,
         clear_rings, clipped, interleave, lock, lock_speaker, set_playing,
     };
+    use super::super::endpoint::{Container, container, dualsense};
+    use super::super::playstation;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -1213,10 +1215,10 @@ mod player {
             let before_probe = super::wake_seq();
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
-                Ok(Some((device, form_factor))) => {
+                Ok(Some(((device, container, by_usb), form_factor))) => {
                     announced = false;
                     // SAFETY: as above.
-                    let played = unsafe { play(&device, form_factor) };
+                    let played = unsafe { play(&device, form_factor, || playstation::plays_on(container, by_usb)) };
                     set_playing(false);
                     if let Err(e) = played
                         && !STOPPING.load(Ordering::Acquire)
@@ -1241,26 +1243,15 @@ mod player {
         }
     }
 
-    /// Whether an endpoint name is the controller's.
-    pub(super) fn is_dualsense(name: &str) -> bool {
-        name.contains("DualSense") || name.contains("Wireless Controller")
-    }
-
-    /// Picks the first matching DualSense candidate whose probed channel count
-    /// is 4, skipping non-DualSense endpoints and any candidate whose probe
-    /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
-    /// The name goes no further than here, the log least of all: players hand
-    /// it over, and a name in Windows can be a person's.
+    /// Picks the first candidate whose probed channel count is 4, skipping any
+    /// whose probe fails (e.g. a stale or asleep endpoint).
     pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<D>
     where
-        I: IntoIterator<Item = (D, String)>,
+        I: IntoIterator<Item = D>,
         F: FnMut(&D) -> Result<u16, E>,
         E: std::fmt::Display,
     {
-        for (device, name) in candidates {
-            if !is_dualsense(&name) {
-                continue;
-            }
+        for device in candidates {
             match probe_channels(&device) {
                 Ok(4) => return Some(device),
                 Ok(channels) => {
@@ -1274,10 +1265,16 @@ mod player {
         None
     }
 
-    /// The controller's endpoint: a render endpoint by its name, with 4 channels;
-    /// and its `EndpointFormFactor` (1 speakers, 3 headphones, 5 a headset), for
-    /// the log.
-    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, Option<u32>)>> {
+    /// A DualSense's endpoint: the device it is a part of, and whether its USB
+    /// device tells that it is one (`endpoint::dualsense`).
+    type Output = (IMMDevice, Option<Container>, bool);
+
+    /// The endpoint, with 4 channels, of a DualSense that is open on a cable now
+    /// (`playstation::plays_on`), and its `EndpointFormFactor` (1 speakers, 3
+    /// headphones, 5 a headset), for the log. The name goes no further than
+    /// here, the log least of all: players hand it over, and a name in Windows
+    /// can be a person's.
+    unsafe fn find() -> windows::core::Result<Option<(Output, Option<u32>)>> {
         // SAFETY: COM calls with parameters built here; the properties and the
         // mix format are read, then freed.
         unsafe {
@@ -1309,9 +1306,17 @@ mod player {
                     let _ = PropVariantClear(&mut value);
                     form_factor
                 });
-                candidates.push(((device, form_factor), name));
+                let Some(by_usb) = dualsense(&device, &name) else {
+                    continue;
+                };
+                let container = container(&device);
+                if playstation::plays_on(container, by_usb) {
+                    candidates.push(((device, container, by_usb), form_factor));
+                } else {
+                    tracing::debug!(?container, by_usb, "haptics: skipping an output that is not known to be that of a controller open on a cable");
+                }
             }
-            Ok(select_endpoint(candidates, |(device, _)| {
+            Ok(select_endpoint(candidates, |((device, ..), _)| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
                 if format.is_null() {
@@ -1324,7 +1329,12 @@ mod player {
         }
     }
 
-    unsafe fn play(device: &IMMDevice, form_factor: Option<u32>) -> windows::core::Result<()> {
+    /// Plays until the pad `still` there goes.
+    unsafe fn play(
+        device: &IMMDevice,
+        form_factor: Option<u32>,
+        still: impl Fn() -> bool,
+    ) -> windows::core::Result<()> {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
@@ -1390,7 +1400,8 @@ mod player {
             let mut limiter = Limiter::new(rate);
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
-                if STOPPING.load(Ordering::Acquire) {
+                // The pad can go before its output does, whoever else is there.
+                if STOPPING.load(Ordering::Acquire) || !still() {
                     break;
                 }
                 let now = super::super::Feedback::current();
@@ -1576,39 +1587,16 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn endpoint_names() {
-        assert!(player::is_dualsense(
-            "Speakers (DualSense Wireless Controller)"
-        ));
-        assert!(player::is_dualsense("Speakers (Wireless Controller)"));
-        assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
-    }
-
-    #[cfg(windows)]
-    #[test]
     fn endpoint_selection_skips_failing_and_stereo_endpoints_to_reach_usb_4ch() {
-        let candidates = vec![
-            (0u32, "Speakers (Realtek(R) Audio)".to_owned()),
-            (1u32, "Speakers (Wireless Controller)".to_owned()),
-            (2u32, "Headset (Wireless Controller)".to_owned()),
-            (3u32, "Speakers (DualSense Wireless Controller)".to_owned()),
-        ];
-        let picked = player::select_endpoint(candidates, |&id| match id {
+        let picked = player::select_endpoint([1u32, 2, 3], |&id| match id {
             1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
             2 => Ok(2),
-            3 => Ok(4),
-            other => panic!("non-DualSense endpoint {other} should not be probed"),
+            _ => Ok(4),
         });
         assert_eq!(picked, Some(3u32));
 
         // When every matching candidate fails or is non-4-channel, returns None cleanly.
-        let none = player::select_endpoint(
-            vec![
-                (10u32, "Speakers (Wireless Controller)".to_owned()),
-                (11u32, "Headset (DualSense Wireless Controller)".to_owned()),
-            ],
-            |&id| if id == 10 { Err("unavailable") } else { Ok(2) },
-        );
+        let none = player::select_endpoint([10u32, 11], |&id| if id == 10 { Err("unavailable") } else { Ok(2) });
         assert_eq!(none, None);
     }
 

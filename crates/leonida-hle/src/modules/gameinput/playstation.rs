@@ -615,11 +615,26 @@ pub(super) fn trigger_effect_block(triggers: Triggers) -> Option<[u8; 32]> {
 #[cfg(windows)]
 pub(super) fn sdl_connected(any: bool) {
     use std::sync::atomic::Ordering;
+    SDL_PAD.store(any, Ordering::Release);
     CONNECTED_NOW.store(any, Ordering::Release);
     sync_active_hooks();
     if !enabled() {
         clear_effects();
     }
+}
+
+/// Whether a PlayStation pad is connected that SDL reads: which of Windows'
+/// devices it is, no reader of ours knows then.
+#[cfg(windows)]
+static SDL_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a DualSense's sound output may be played on now: only that of a pad
+/// open on its cable, told by the device both are. One that Windows names no
+/// device for may be left by a pad that is gone, or be no pad's. With the pads
+/// read by SDL, the USB device behind the output says it (`by_usb`).
+#[cfg(windows)]
+pub(super) fn plays_on(container: Option<super::endpoint::Container>, by_usb: bool) -> bool {
+    container.is_some_and(host::on_cable) || by_usb && SDL_PAD.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The title's trigger levels from `SetRumble` (`params[2]`, `params[3]`).
@@ -1655,9 +1670,11 @@ mod host {
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
-        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        SetupDiGetDevicePropertyW, SetupDiOpenDeviceInterfaceW,
     };
+    use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID};
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
         HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
         HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
@@ -1676,6 +1693,7 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
+    use super::super::endpoint::Container;
     use super::{
         AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, Sony, Triggers,
         apply_split_click, audio_path, clear_effects, headphones_in, with_audio_path, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
@@ -1706,6 +1724,9 @@ mod host {
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
         bluetooth: bool,
+        /// The device a DualSense on a cable is, as Windows says: its sound
+        /// output is of the same one.
+        container: Option<Container>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
         /// The buttons a touchpad swipe presses or holds (`touchpad::press`), merged
@@ -1723,6 +1744,12 @@ mod host {
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
     /// Notified whenever a pad reader finishes releasing and leaves [`PADS`].
     static RELEASED: Condvar = Condvar::new();
+
+    /// Whether the sound output of the device `output` is that of a DualSense
+    /// open on a cable now.
+    pub(in super::super) fn on_cable(output: Container) -> bool {
+        lock().iter().any(|pad| pad.container == Some(output))
+    }
 
     fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1843,7 +1870,14 @@ mod host {
 
     #[cfg(test)]
     pub(super) fn insert_test_pad(id: u64, releasing: bool) {
+        insert_test_pad_at(id, releasing, None);
+    }
+
+    /// One that is the device `container`.
+    #[cfg(test)]
+    pub(super) fn insert_test_pad_at(id: u64, releasing: bool, container: Option<Container>) {
         lock().push(Pad {
+            container,
             id,
             handle: 0,
             path: Vec::new(),
@@ -1869,6 +1903,7 @@ mod host {
             id,
             handle: 0,
             path: Vec::new(),
+            container: None,
             mac: None,
             bluetooth: false,
             state,
@@ -2060,6 +2095,7 @@ mod host {
             id: 0,
             handle: 0,
             path: Vec::new(),
+            container: None,
             mac,
             bluetooth,
             state: None,
@@ -2155,6 +2191,7 @@ mod host {
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let raw = handle as usize;
             // The cable replaced a connection that was playing over Bluetooth.
+            let container = if pad == Sony::DualSense && !bluetooth { container_of(&path) } else { None };
             let id = {
                 let mut pads = lock();
                 if RELEASING.load(Ordering::Acquire) {
@@ -2181,6 +2218,7 @@ mod host {
                             path: path.clone(),
                             mac,
                             bluetooth,
+                            container,
                             state: before.as_ref().and_then(|pad| pad.state),
                             touch_pulse: None,
                             rumble: (0, 0),
@@ -2205,6 +2243,9 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+            if pad == Sony::DualSense && !bluetooth && container.is_none() {
+                tracing::warn!("PlayStation pad: Windows does not say which sound output is this controller's; it gets plain rumble instead of haptics");
+            }
             let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
             sync_active_hooks();
             super::super::haptics::on_playstation_connected();
@@ -2622,6 +2663,41 @@ mod host {
             guid
         };
         device_paths(guid)
+    }
+
+    /// The physical device that the one at the interface `path` is a part of,
+    /// where Windows says.
+    fn container_of(path: &[u16]) -> Option<Container> {
+        let path: Vec<u16> = path.iter().copied().chain([0]).collect();
+        let mut id = windows::core::GUID::zeroed();
+        let mut kind = 0;
+        // SAFETY: a terminated path, and queries into structures of ours of the
+        // sizes given; the list is destroyed before returning.
+        let told = unsafe {
+            let set = SetupDiCreateDeviceInfoList(std::ptr::null(), std::ptr::null_mut());
+            if set == INVALID_HANDLE_VALUE as isize {
+                return None;
+            }
+            let mut interface =
+                SP_DEVICE_INTERFACE_DATA { cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..std::mem::zeroed() };
+            let mut device = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..std::mem::zeroed() };
+            // The list is empty until the interface's device is put in it.
+            let told = SetupDiOpenDeviceInterfaceW(set, path.as_ptr(), 0, &mut interface) != 0
+                && SetupDiEnumDeviceInfo(set, 0, &mut device) != 0
+                && SetupDiGetDevicePropertyW(
+                    set,
+                    &device,
+                    &DEVPKEY_Device_ContainerId,
+                    &mut kind,
+                    (&raw mut id).cast(),
+                    size_of_val(&id) as u32,
+                    std::ptr::null_mut(),
+                    0,
+                ) != 0;
+            SetupDiDestroyDeviceInfoList(set);
+            told
+        };
+        if told && kind == DEVPROP_TYPE_GUID { Container::new(id.to_u128()) } else { None }
     }
 
     /// The device paths of the devices present with the interface `guid`.
@@ -3554,6 +3630,31 @@ mod tests {
             host::on_pad_disconnected(9102);
             assert_eq!(lightbar(), green);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn haptics_play_only_on_the_output_of_a_pad_open_on_its_cable() {
+        use super::super::endpoint::Container;
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let [first, second] = [1, 2].map(Container::new);
+        host::insert_test_pad_at(9301, true, first);
+        // Outputs left by others, one of them without a device: none is played on.
+        assert!(plays_on(first, true) && plays_on(first, false));
+        assert!(!plays_on(second, true) && !plays_on(None, true) && !plays_on(None, false));
+        // One Windows says nothing of: no output is known as its.
+        host::insert_test_pad_at(9302, true, None);
+        assert!(!plays_on(None, true));
+        host::on_pad_disconnected(9301);
+        assert!(!plays_on(first, true), "at once");
+        host::on_pad_disconnected(9302);
+        // Read by SDL: by the USB device behind the output, never by a name.
+        sdl_connected(true);
+        assert!(plays_on(second, true) && plays_on(None, true) && !plays_on(second, false));
+        sdl_connected(false);
+        assert!(!plays_on(second, true));
     }
 
     #[test]

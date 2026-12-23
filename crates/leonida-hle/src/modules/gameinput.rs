@@ -33,6 +33,8 @@ use feedback::Feedback;
 mod awake;
 pub mod mouse;
 mod drop_pause;
+#[cfg(any(windows, test))]
+mod endpoint;
 mod feedback;
 mod grace;
 mod haptics;
