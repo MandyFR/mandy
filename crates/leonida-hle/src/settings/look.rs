@@ -138,6 +138,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["+display_mode", "resolution", "+stretch"]),
+            ("look.section.sound", &["+steadier_sound"]),
             ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "trainer"]),
             ("look.section.settings", &["*export", "*import", "*restart"]),
         ],
@@ -1146,7 +1147,7 @@ mod tests {
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
-        "motion_blur_scale", "hud_placement", "hud_scale",
+        "motion_blur_scale", "hud_placement", "hud_scale", "+steadier_sound",
     ];
 
     /// The key a row had in the layout's notation.

@@ -77,6 +77,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** close other programs, or set the page file as in section C (**System managed size**, or at least 2× your physical RAM). Task Manager → **Performance** → **Memory** → **Committed** shows what is in use and the limit.
 - **Switch:** `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`); `0` turns the warning off.
 
+### G. Sound that crackles only in the game
+Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
+of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
+playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start which device Windows gave the
+game and in what format (`audio: the playback device's own format`).
+
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset

@@ -424,6 +424,33 @@ impl SpatialStep {
     }
 }
 
+/// The name Windows shows for the playback device `device`, and what kind it says it is.
+///
+/// # Safety
+/// `device` is live.
+#[cfg(windows)]
+pub(crate) unsafe fn name_and_kind(device: &windows::Win32::Media::Audio::IMMDevice) -> (Option<String>, &'static str) {
+    // SAFETY: the caller's.
+    let (name, form_factor) = unsafe { win_probe::name_and_form(device) };
+    (name, kind_name(form_factor))
+}
+
+/// A device's kind (`EndpointFormFactor`) in a word.
+#[cfg(windows)]
+fn kind_name(form_factor: Option<u32>) -> &'static str {
+    match form_factor {
+        Some(0) => "over the network",
+        Some(1) => "speakers",
+        Some(2) => "line out",
+        Some(3) => "headphones",
+        Some(5) => "headset",
+        Some(6) => "handset",
+        Some(7 | 8) => "digital",
+        Some(9) => "display",
+        _ => "not said",
+    }
+}
+
 #[cfg(windows)]
 mod win_probe {
     use std::ffi::c_void;
@@ -473,20 +500,11 @@ mod win_probe {
         spatial: SpatialStep,
     }
 
-    /// Probes an `IMMDevice` for diagnostics and spatial capability.
+    /// The name and the `EndpointFormFactor` a device's properties give.
     ///
     /// # Safety
     /// `device` must be a valid COM `IMMDevice` interface pointer.
-    unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
-        // SAFETY: valid COM interface; `GetId` allocates with CoTaskMemAlloc.
-        let id = unsafe {
-            device.GetId().ok().map(|pwstr| {
-                let s = pwstr.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(pwstr.0 as *const c_void));
-                s
-            })
-        };
-
+    pub(super) unsafe fn name_and_form(device: &IMMDevice) -> (Option<String>, Option<u32>) {
         let mut friendly_name = None;
         let mut form_factor = None;
         // SAFETY: read-only property store; PROPVARIANTs cleared after reading.
@@ -512,6 +530,25 @@ mod win_probe {
                 }
             }
         }
+        (friendly_name, form_factor)
+    }
+
+    /// Probes an `IMMDevice` for diagnostics and spatial capability.
+    ///
+    /// # Safety
+    /// `device` must be a valid COM `IMMDevice` interface pointer.
+    unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
+        // SAFETY: valid COM interface; `GetId` allocates with CoTaskMemAlloc.
+        let id = unsafe {
+            device.GetId().ok().map(|pwstr| {
+                let s = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                s
+            })
+        };
+
+        // SAFETY: the caller's.
+        let (friendly_name, form_factor) = unsafe { name_and_form(device) };
 
         // SAFETY: `GetMixFormat` allocates with CoTaskMemAlloc; freed immediately.
         let mix_format = unsafe {

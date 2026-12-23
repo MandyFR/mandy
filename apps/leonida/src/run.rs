@@ -1134,7 +1134,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| leonida_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 12] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 13] = [
         ("controls", "LEONIDA_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1191,6 +1191,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("fg_backend", "LEONIDA_FG_BACKEND", fg_backend_var),
         ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
+        ("steadier_sound", "LEONIDA_STEADIER_SOUND", |v| (v == "1").then_some("1")),
         ("display_mode", "LEONIDA_DISPLAY_MODE", display_mode_var),
     ];
     for (key, var, to) in vars {

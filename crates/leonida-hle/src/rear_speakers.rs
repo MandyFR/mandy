@@ -174,8 +174,8 @@ pub(crate) unsafe fn watch(device: *mut c_void) {
     }
 }
 
-/// Whether the device's own format is 5.1 with rear speakers. With `said`, the format is said, with how often the
-/// device asks for a buffer.
+/// Whether the device's own format is 5.1 with rear speakers. With `said`, the device and its format are said, with how
+/// often it asks for a buffer.
 ///
 /// # Safety
 /// `device` is live.
@@ -199,7 +199,10 @@ unsafe fn has_rear_speakers(device: &IMMDevice, said: bool) -> bool {
             let (mut period, mut least) = (0, 0);
             let _ = client.GetDevicePeriod(Some(&mut period), Some(&mut least));
             let (rate, bits) = ((*format).nSamplesPerSec, (*format).wBitsPerSample);
+            let (name, kind) = crate::spatial_fallback::name_and_kind(device);
             tracing::info!(
+                device = name.as_deref().unwrap_or("not said"),
+                kind,
                 rate,
                 channels,
                 bits,
