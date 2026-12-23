@@ -1,0 +1,224 @@
+// The moment a place of this PC's player belongs to: included into `coop.rs` so it can read its session. Written for Leonida.
+//
+// A place was said with the time of the update that said it. But the title moves everybody on by the length of a picture it
+// has measured before, and what an update reads may be what the picture before made: the place was up to a picture older
+// than said, now more, now less, as no two pictures take the same time. The others carry the player on from that place and
+// that time, and at 100 km/h three milliseconds are eight centimetres, to and fro at every packet: a car that shivers, the
+// more so the faster it goes, on the best of lines.
+//
+// Which of the title's moments a place belongs to is not taken for granted: the player's own way says it. What they went
+// between two updates, by their speed, is a time, and that of the clocks that shows the same time is the one.
+
+/// `LEONIDA_ONLINE_MOMENT=0`: the time of the update, as before.
+fn says_its_moment() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::hook::leonida_stays_on(&ON, "LEONIDA_ONLINE_MOMENT")
+}
+
+/// The title's own clock at this update, in ms (0: not known).
+static TITLE_CLOCK_MS: AtomicU32 = AtomicU32::new(0);
+
+/// `hook.rs`, before each update of the session.
+pub(crate) fn leonida_title_clock_is(ms: u32) {
+    TITLE_CLOCK_MS.store(ms, Ordering::Relaxed);
+}
+
+/// What a place's time may be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Moment {
+    /// That of the update.
+    Update,
+    /// The title's clock, now and at the update before.
+    Title,
+    TitleBefore,
+    /// That of the update before.
+    UpdateBefore,
+}
+
+const MOMENTS: [Moment; 4] = [Moment::Update, Moment::Title, Moment::TitleBefore, Moment::UpdateBefore];
+/// The title's clock is never believed to be farther than this from this PC's, in ms.
+const TITLE_STRAYS_MS: f32 = 25.0;
+/// An update that took longer was a halt: nothing is learnt from it.
+const NO_HALT_MS: u32 = 90;
+/// Slower than this, in m/s, a way says nothing of a time.
+const TELLS_MPS: f32 = 4.0;
+
+/// How this PC's places get their time.
+#[derive(Clone, Copy, Debug)]
+struct OwnMoments {
+    /// The update before: its time, the title's clock, and where the player was, how fast.
+    last: Option<(u32, u32, [f32; 3], [f32; 3])>,
+    /// The four times of the update before, in [`MOMENTS`]'s order.
+    were: [u32; 4],
+    /// This PC's clock less the title's, brought there little by little.
+    ahead_ms: Option<f32>,
+    /// How far each is from what the player's way says, in ms, in the mean; and how often that was looked at.
+    off_ms: [f32; 4],
+    looked: u32,
+    is: usize,
+    said: Option<u32>,
+}
+
+impl OwnMoments {
+    const fn new() -> Self {
+        Self { last: None, were: [0; 4], ahead_ms: None, off_ms: [0.0; 4], looked: 0, is: 0, said: None }
+    }
+
+    /// The time of what is read at the update of `now`, with the title's clock at `title` (0: not known), of a player at
+    /// `pos` who goes at `vel`.
+    fn of(&mut self, now: u32, title: u32, pos: [f32; 3], vel: [f32; 3]) -> u32 {
+        let since = |a: u32, b: u32| a.wrapping_sub(b) as i32;
+        let before = self.last.replace((now, title, pos, vel));
+        let known = title != 0 && before.is_some_and(|b| b.1 != 0 && (0..=200).contains(&since(title, b.1)));
+        let is_ahead = since(now, title) as f32;
+        let gap = before.map_or(u32::MAX, |b| now.wrapping_sub(b.0));
+        let ahead = match self.ahead_ms {
+            Some(was) if known && gap < NO_HALT_MS => {
+                (was + (is_ahead - was) * 0.05).clamp(is_ahead - TITLE_STRAYS_MS, is_ahead + TITLE_STRAYS_MS)
+            }
+            _ => is_ahead,
+        };
+        self.ahead_ms = (title != 0).then_some(ahead);
+        let by_title = |ms: u32| if known { ms.wrapping_add_signed(ahead.round() as i32) } else { now };
+        let (was_now, was_title) = before.map_or((now, title), |b| (b.0, b.1));
+        let are = [now, by_title(title), by_title(was_title), was_now];
+        let were = std::mem::replace(&mut self.were, are);
+        if gap >= NO_HALT_MS {
+            return self.say(now);
+        }
+        if let Some((_, _, from, was)) = before
+            && let Some(went_ms) = way_in_ms(from, was, pos, vel)
+        {
+            self.looked = self.looked.saturating_add(1);
+            for i in 0..4 {
+                let off = (since(are[i], were[i]) as f32 - went_ms).abs().min(30.0);
+                self.off_ms[i] += (off - self.off_ms[i]) * if self.looked < 50 { 0.1 } else { 0.02 };
+            }
+            let best = (0..4).min_by(|a, b| self.off_ms[*a].total_cmp(&self.off_ms[*b])).unwrap_or(0);
+            // (Not to and fro between two that are as good.)
+            if self.looked >= 50 && best != self.is && self.off_ms[best] + 0.3 < 0.7 * self.off_ms[self.is] {
+                tracing::info!(
+                    "online: the places of this PC are those of {:?} (off by {:.1} ms; before {:?}, {:.1} ms)",
+                    MOMENTS[best], self.off_ms[best], MOMENTS[self.is], self.off_ms[self.is]
+                );
+                self.is = best;
+            }
+        }
+        self.say(are[self.is])
+    }
+
+    /// Never before what was said already, or the others take it for an old one.
+    fn say(&mut self, at: u32) -> u32 {
+        let at = match self.said {
+            Some(said) if (at.wrapping_sub(said) as i32) <= 0 && (said.wrapping_sub(at)) < 250 => said.wrapping_add(1),
+            _ => at,
+        };
+        self.said = Some(at);
+        at
+    }
+}
+
+/// How long who went from `from` at `was` to `pos` at `vel` took, in ms; `None` if their way does not say it.
+fn way_in_ms(from: [f32; 3], was: [f32; 3], pos: [f32; 3], vel: [f32; 3]) -> Option<f32> {
+    let mean: [f32; 3] = std::array::from_fn(|i| (was[i] + vel[i]) * 0.5);
+    let speed = dist3(mean, [0.0; 3]);
+    if speed < TELLS_MPS || dist3(was, vel) > 0.1 * speed {
+        return None;
+    }
+    let way: f32 = (0..3).map(|i| (pos[i] - from[i]) * mean[i] / speed).sum();
+    let ms = way / speed * 1000.0;
+    (0.5..150.0).contains(&ms).then_some(ms)
+}
+
+/// The time this update's place is said with.
+fn moment_of_own_place(rt: &mut CoopRuntime, now_ms: u64, local: &LocalCoopFrame) -> u32 {
+    let pos = if local.in_vehicle { local.veh_pos } else { local.pos };
+    let title = TITLE_CLOCK_MS.load(Ordering::Relaxed);
+    if !says_its_moment() {
+        return now_ms as u32;
+    }
+    rt.moments.of(now_ms as u32, title, pos, local.vel)
+}
+
+#[cfg(test)]
+mod leonida_moment_tests {
+    use super::*;
+
+    /// A car at 28 m/s; a picture takes 13 to 21 ms, and the update comes up to 3 ms after it began. What each update reads
+    /// is the place of `reads` pictures before. `title`: the clock is known. Gives how far the times said are from those of
+    /// the places, in ms: in the mean, and at most from that; and which it is taken for.
+    fn drive(reads: usize, title: bool, slow: f32) -> (f32, f32, Moment) {
+        let mut own = OwnMoments::new();
+        let (mut now, mut clock, mut dice) = (10_000.0f32, 77_000.0f32, 9u64);
+        let mut part = || (crate::coop::splitmix64_next(&mut dice) >> 40) as f32 / (1u64 << 24) as f32;
+        let (mut pictures, mut off, mut was) = (vec![], vec![], 0u32);
+        for i in 0..900 {
+            let took = 13.0 + 8.0 * part();
+            (now, clock) = (now + took, clock + took * slow);
+            pictures.push((now, clock));
+            let update = (now + 3.0 * part()) as u32;
+            let (at, title_at) = pictures[i - reads.min(i)];
+            let place = [title_at * 0.028, 0.0, 0.0];
+            let said = own.of(update, if title { clock as u32 } else { 0 }, place, [28.0, 0.0, 0.0]);
+            assert!(said > was, "{said} after {was}");
+            was = said;
+            if i > 300 {
+                off.push(said as f32 - at);
+            }
+        }
+        let mean = off.iter().sum::<f32>() / off.len() as f32;
+        let most = off.iter().map(|o| (o - mean).abs()).fold(0.0, f32::max);
+        (mean, most, MOMENTS[own.is])
+    }
+
+    #[test]
+    fn a_place_is_said_with_the_time_it_was_made_for() {
+        // As the title has it: the picture before.
+        let (mean, most, is) = drive(1, true, 1.0);
+        assert_eq!(is, Moment::TitleBefore);
+        assert!(mean.abs() < 3.0 && most < 2.5, "{mean} ms off, and up to {most} to and fro");
+        // Or that of now.
+        let (mean, most, _) = drive(0, true, 1.0);
+        assert!(mean.abs() < 3.0 && most < 3.5, "{mean} ms off, and up to {most} to and fro");
+    }
+
+    #[test]
+    fn without_the_titles_clock_this_pcs_does() {
+        let (mean, most, is) = drive(1, false, 1.0);
+        assert_eq!(is, Moment::UpdateBefore);
+        assert!(mean.abs() < 3.0 && most < 3.5, "{mean} ms off, and up to {most} to and fro");
+        assert_eq!(drive(0, false, 1.0).2, Moment::Update);
+    }
+
+    #[test]
+    fn a_title_in_slow_motion_does_not_take_the_time_with_it() {
+        for reads in [0, 1] {
+            let (mean, most, _) = drive(reads, true, 0.3);
+            assert!(mean.abs() < 60.0 && most < 40.0, "{mean} ms off, and up to {most} to and fro");
+        }
+    }
+
+    #[test]
+    fn a_halt_is_not_said_as_the_time_before_it() {
+        let mut own = OwnMoments::new();
+        let mut t = 5_000;
+        for _ in 0..200 {
+            t += 17;
+            own.of(t, t + 9, [t as f32 * 0.02, 0.0, 0.0], [20.0, 0.0, 0.0]);
+        }
+        // The title makes up for 50 ms of 400.
+        assert_eq!(own.of(t + 400, t + 59, [t as f32 * 0.02, 0.0, 0.0], [20.0, 0.0, 0.0]), t + 400);
+        // Nor before what was said of them meanwhile.
+        own.said = Some(t + 420);
+        assert_eq!(own.of(t + 417, t + 76, [0.0; 3], [20.0, 0.0, 0.0]), t + 421);
+    }
+
+    #[test]
+    fn who_stands_or_turns_says_nothing_of_the_time() {
+        let north = |v: f32| [0.0, v, 0.0];
+        assert!((way_in_ms(north(0.0), north(20.0), north(0.4), north(20.0)).unwrap() - 20.0).abs() < 0.01);
+        assert_eq!(way_in_ms(north(0.0), north(2.0), north(0.04), north(2.0)), None);
+        assert_eq!(way_in_ms(north(0.0), north(20.0), north(0.4), [8.0, 18.0, 0.0]), None);
+        assert_eq!(way_in_ms(north(0.0), north(20.0), north(9.0), north(20.0)), None, "put elsewhere");
+    }
+}

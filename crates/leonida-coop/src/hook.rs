@@ -32957,6 +32957,7 @@ fn read_local_veh_controls_and_flags(base: u64, rvas: &RvaTable, veh: u64) -> (f
     // Wave 10 (`#1277` §2 / `#1279`): Encode reverse throttle separately from brake via `VEH_FLAG_REVERSE_GEAR`
     // so reversing remote cars NEVER slam `brake = 1.0` against backward velocity!
     let (packed_tb, flags) = crate::coop::pack_veh_throttle_brake(throttle, brake, raw_flags);
+    crate::coop::leonida_say_foot(foot_under_the_brake(throttle, packed_tb, flags)); // Leonida: that has room for one.
     (steer, packed_tb, flags)
 }
 
@@ -33028,7 +33029,7 @@ fn apply_remote_veh_controls_and_flags(
     }
 
     // Leonida: the wheel, the pedals and the handbrake, as their player has them (`leonida_controls.rs`).
-    let said = Controls::said(steer_rad, throttle_brake, veh_flags, veh_settled);
+    let said = Controls::said(steer_rad, throttle_brake, veh_flags, veh_settled).with_foot(crate::coop::leonida_foot_of(peer_id), veh_flags);
     note_revs_at_rest(base, rvas, veh, &said, veh_speed_mps, true, veh_settled);
     work_the_controls(base, rvas, veh, &said);
 
@@ -35136,13 +35137,20 @@ fn apply_remote_ped_stance(base: u64, rvas: &RvaTable, ped: u64, stance: u8, imm
 
 /// Reads whether a ped is currently ragdolling via `get_ped_ragdoll_state`.
 fn read_ped_ragdoll_active(base: u64, rvas: &RvaTable, ped: u64) -> bool {
-    if ped <= 0x10000 || rvas.fn_get_ped_ragdoll_state == 0 {
+    if ped <= 0x10000 {
         return false;
     }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return false;
     };
     if ent_id == 0 {
+        return false;
+    }
+    // Leonida: by the title's own test (`leonida_fall.rs`).
+    if falls_are_shown() && body_tumbles(base, rvas, ent_id) {
+        return true;
+    }
+    if rvas.fn_get_ped_ragdoll_state == 0 {
         return false;
     }
     let get_rs: extern "system" fn(u32) -> u64 =
@@ -35190,42 +35198,6 @@ fn safe_set_ped_can_ragdoll_direct(base: u64, rvas: &RvaTable, ped: u64, can_rag
     true
 }
 
-/// Null-safe wrapper for `set_ped_ragdoll_direct`, requiring live ped in `ped_pool`, non-zero
-/// `ent_id`, AND BOTH non-null `fn_get_ped_ragdoll_comp(ent_id) > 0x10000` (guards slot `0x32`)
-/// AND non-null `fn_get_ped_ragdoll_state(ent_id) > 0x10000` (guards slot `0x12` unchecked deref
-/// inside internal ragdoll-clear path, `#1608` #4)!
-fn safe_set_ped_ragdoll_direct(base: u64, rvas: &RvaTable, ped: u64, flag_a: u8, flag_b: u8) -> bool {
-    if base <= 0x10000
-        || ped <= 0x10000
-        || rvas.fn_set_ped_ragdoll_direct == 0
-        || rvas.fn_get_ped_ragdoll_comp == 0
-        || rvas.fn_get_ped_ragdoll_state == 0
-        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
-    {
-        return false;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return false;
-    };
-    if ent_id == 0 {
-        return false;
-    }
-    let get_rc: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_comp) as usize) };
-    if get_rc(ent_id) <= 0x10000 {
-        return false;
-    }
-    let get_rs: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_state) as usize) };
-    if get_rs(ent_id) <= 0x10000 {
-        return false;
-    }
-    let do_rag: extern "C" fn(u64, u8, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_ragdoll_direct) as usize) };
-    do_rag(ped, flag_a, flag_b);
-    true
-}
-
 /// Triggers or cleanly recovers ragdoll on a live remote proxy ped via proven NM Relax / ClearTasks
 /// (never invokes raw internal `ragdoll_ctrl_clear` directly on `CPed*`!).
 fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool) {
@@ -35233,12 +35205,9 @@ fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool)
         return;
     }
     if ragdoll {
-        if rvas.fn_give_ped_nm_message != 0 && rvas.nm_relax_task_hash != 0 {
-            trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
-        } else {
-            let _ = safe_set_ped_can_ragdoll_direct(base, rvas, ped, true);
-            let _ = safe_set_ped_ragdoll_direct(base, rvas, ped, 1, 1);
-        }
+        // Leonida: and nothing without that message. What stood in for it (`set_ped_ragdoll_direct` of the table) is the
+        // title's own way to stop all a character does and stand them up.
+        trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 6000);
     } else if rvas.fn_clear_ped_tasks_both != 0 {
         let clr_both: extern "system" fn(u64, u8, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks_both) as usize) };
@@ -35795,9 +35764,9 @@ fn apply_network_damage_to_ped(
     let set_hp: extern "system" fn(u64, f32, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
     set_hp(hc, next, 0);
+    // Leonida: no call that stands them up as they die (see `apply_remote_ped_ragdoll`).
     if next <= 0.0 {
         let _ = safe_set_ped_can_ragdoll_direct(base, rvas, target_ped, true);
-        let _ = safe_set_ped_ragdoll_direct(base, rvas, target_ped, 1, 1);
     }
     true
 }
@@ -36363,10 +36332,10 @@ fn apply_local_pvp_hit_impact_feedback(
     if !in_vehicle && !no_hit_react {
         let kb = compute_pvp_hit_knockback_vel(victim_pos, victim_fwd, attacker_pos, damage);
         set_entity_velocity_native(base, rvas, ped, kb);
-        // `v4.2.6` (`GH #101`): Non-lethal hits >= 10 HP (including 18 HP punches & light bullets!)
-        // kick visible NM hit reaction/stagger so ground friction never swallows PvP impact!
-        if damage >= 10.0 && safe_set_ped_can_ragdoll_direct(base, rvas, ped, true) {
-            let _ = safe_set_ped_ragdoll_direct(base, rvas, ped, 1, 0);
+        // Leonida: from 10 points on the player was also stood up and stopped in all they did, by a call that was taken
+        // for the one that makes them stagger (see `apply_remote_ped_ragdoll`). The push is left.
+        if damage >= 10.0 {
+            let _ = safe_set_ped_can_ragdoll_direct(base, rvas, ped, true);
         }
     }
     let dmg_i = damage.clamp(1.0, 9999.0).round() as i32;
@@ -37058,13 +37027,10 @@ fn move_coop_vehicle_with_correction(
     };
     let yaw_err_deg = compute_horizontal_yaw_error_deg(cur_fwd, fwd_v);
     let cur_ang_vel = read_entity_ang_vel_native(base, rvas, veh_ptr).unwrap_or([0.0; 3]);
-    let (ang_err_rad, mut pd_ang_vel) = compute_pd_ang_vel_world(
-        cur_right, cur_fwd, cur_up, right, fwd_v, up_v, cur_ang_vel,
-    );
-    if yaw_rate_deg_s.is_finite() && yaw_rate_deg_s.abs() > 0.5 {
-        let ff_z = (yaw_rate_deg_s.to_radians() * 0.35).clamp(-3.5, 3.5);
-        pd_ang_vel[2] = (pd_ang_vel[2] + ff_z).clamp(-6.0, 6.0);
-    }
+    // Leonida: as fast as theirs, and what is missing (`leonida_turns.rs`).
+    let leans = !read_vehicle_type(veh_ptr, rvas).is_some_and(is_vehicle_aircraft_type_byte);
+    let turn = turn_of([cur_right, cur_fwd, cur_up], [right, fwd_v, up_v], cur_ang_vel, yaw_rate_deg_s, dt_s, leans);
+    let (ang_err_rad, pd_ang_vel) = (turn.off_rad, turn.speed);
     let has_native_ang_vel =
         rvas.fn_get_phys_sync_comp != 0 && (rvas.fn_phys_comp_set_vel_and_ang_vel != 0 || rvas.fn_phys_comp_set_ang_vel != 0);
     let cur_vel = read_entity_velocity_direct(base, rvas, veh_ptr).unwrap_or(eval.vel);
@@ -37205,6 +37171,10 @@ fn move_coop_vehicle_with_correction(
                 // Wave 8 (`#1223` companion fix): zero any residual parked coasting speed `> 0.02 m/s`!
                 // Leonida: but not the way down or up of one whose height is its own.
                 let rest = [0.0, 0.0, if own_height { cur_vel[2] } else { 0.0 }];
+                // Leonida: turned the wrong way it stood there like that.
+                if turn.at_a_stand && has_native_ang_vel {
+                    return set_entity_vel_and_ang_vel_native(base, rvas, veh_ptr, rest, turn.speed);
+                }
                 if has_residual_stationary_veh_vel([cur_vel[0], cur_vel[1], cur_vel[2] - rest[2]]) {
                     set_entity_velocity_native(base, rvas, veh_ptr, rest);
                 }
@@ -39299,6 +39269,22 @@ fn drive_coop_peer_ped_locomotion(
     let sprinting = blend_tier == 4;
     let mode = classify_coop_ped_locomotion_hysteresis(desired_blend, horiz_dist, dz_abs, was_moving);
     let now_inst = Instant::now();
+
+    // Leonida: who falls is not put down again and again (`leonida_fall.rs`).
+    if !crouched
+        && (ext_action_flags & (crate::coop::EXT_ACT_CLIMB | crate::coop::EXT_ACT_SWIM)) == 0
+        && (action_flags & crate::coop::ACT_RAGDOLL) == 0
+        && falls_with_its_player(
+            base,
+            rvas,
+            (peer_id, ped_ptr),
+            &Falling { is: cur_pos, goes: live_vel, to: target_pos, vel },
+            target_heading,
+            fall_clock_ms(),
+        )
+    {
+        return false;
+    }
 
     // Mode 2: Severe desync (> 12.0 m or > 2.5 m vertical): clean native warp + portal refresh + reset loco cache!
     if mode == 2 {
@@ -42277,6 +42263,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         } else {
             0.0
         };
+        // Leonida: as the title has it, if it does (`leonida_turns.rs`).
+        let yaw_rate = own_turning(read_entity_ang_vel_native(base, rvas, v).map(|w| w[2].to_degrees()), yaw_rate);
         (st, tb, vf, yaw_rate)
     } else {
         if let Ok(mut py) = COOP_PREV_VEH_YAW.try_lock() {
@@ -42671,6 +42659,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     now_in("online: the doors around"); // Leonida: so below, before each part.
     look_at_doors(base, rvas, local_frame.pos);
     now_in("online: the packets");
+    if rvas.g_game_time_ms != 0 {
+        let ms = trainer::safe_read::<u32>((base + rvas.g_game_time_ms) as usize);
+        crate::coop::leonida_title_clock_is(ms.unwrap_or(0));
+    }
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
@@ -46705,7 +46697,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let d2 = (cur_p_pos[0] - peer.interp_pos[0]).powi(2)
                     + (cur_p_pos[1] - peer.interp_pos[1]).powi(2)
                     + (cur_p_pos[2] - peer.interp_pos[2]).powi(2);
-                if d2 > 6.25 {
+                // Leonida: brought there by its speed, and put there only from afar.
+                let pushed = falls_are_shown();
+                if pushed && let Some(speed) = tumbles_at(cur_p_pos, peer.interp_pos, peer.ragdoll_vel, tick) {
+                    set_entity_velocity_native(base, rvas, p_ptr, speed);
+                }
+                if d2 > if pushed { TOO_FAR_M * TOO_FAR_M } else { 6.25 } {
                     let _ = move_coop_entity_smooth_3d(
                         base,
                         rvas,
@@ -57497,6 +57494,7 @@ include!("../leonida_seats.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
+include!("../leonida_fall.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");
@@ -57512,6 +57510,7 @@ include!("../leonida_alight.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_through.rs");
+include!("../leonida_turns.rs");
 include!("../leonida_boarding.rs");
 include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");

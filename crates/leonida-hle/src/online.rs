@@ -1077,7 +1077,8 @@ pub mod share {
 
     /// For tests, `share` and what follows it: nothing (what is shared, in one line: how many things the others said,
     /// how many of them are here, how many wait to go, how many this player says), `:see:<0 or 1>`, `:all:<0 or 1>`, or in a session
-    /// `:object:<copy, undo or clear>`.
+    /// `:object:<copy, undo or clear>` and `:door` (the free door nearest to the player is pushed; the log says which, and
+    /// whether it moved).
     pub fn asked(what: &str) -> Result<String, String> {
         match what.split(':').collect::<Vec<_>>()[..] {
             ["share"] => {}
@@ -1085,9 +1086,11 @@ pub mod share {
             ["share", "all", n @ ("0" | "1")] => set_everything(n == "1"),
             ["share", "object", "copy"] if on() => copy_object(),
             ["share", "object", n @ ("undo" | "clear")] if on() => take_objects(n == "clear"),
+            ["share", "door"] if on() => hook::leonida_push_a_door(),
             _ => {
                 return Err(format!(
-                    "{what}: not share, share:see:<0 or 1>, share:all:<0 or 1> or, in a session, share:object:<copy, undo or clear>"
+                    "{what}: not share, share:see:<0 or 1>, share:all:<0 or 1> or, in a session, share:object:<copy, undo or \
+                     clear>, share:door"
                 ));
             }
         }
@@ -1198,6 +1201,7 @@ mod tests {
         assert!(!share::on() && share::sees(), "alone nothing is shared");
         assert_eq!(share::asked("share").as_deref(), Ok("others: 0 said, 0 here, 0 to go; own: 0"));
         assert!(share::asked("share:see:2").is_err() && share::asked("share:give").is_err());
+        assert!(share::asked("share:door").is_err(), "there is no session");
         // F1's « Share everything » is the engine's, with the others' things.
         assert!(shares_everything(), "on by itself");
         set_share_everything(false);

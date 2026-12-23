@@ -393,6 +393,13 @@ pub(crate) mod fake_title {
         set_place(entity, to);
     }
 
+    extern "system" fn set_position(entity: u64, to: *const trainer::Vec4A, _: u8, _: u8, _: u8) {
+        // SAFETY: as above.
+        let [x, y, z, _] = unsafe { (*to).0 };
+        did(Did::Moved(entity, [x, y, z]));
+        set_place(entity, [x, y, z]);
+    }
+
     extern "system" fn set_gravity(to: f32) {
         did(Did::Gravity(to));
     }
@@ -496,6 +503,69 @@ pub(crate) mod fake_title {
         put(order(taken as usize), 0x50, far);
         put(orders_word(false), 0, taken + 1);
         taken + 1
+    }
+
+    // ---- What has weight ----
+
+    extern "system" fn set_velocity(_body: u64, number: u32, to: *const trainer::Vec4A, _: u8) {
+        // SAFETY: what the engine gives the title.
+        let [x, y, z, _] = unsafe { (*to).0 };
+        if let Some(entity) = by_number(number) {
+            set_speed_of(entity, [x, y, z]);
+        }
+    }
+
+    /// The part with a character's body, its state at 0x4AC as [`super`] has it.
+    extern "system" fn body_of(number: u32) -> u64 {
+        by_number(number).filter(|e| slot(*e).0 == Kind::Ped).map_or(0, |e| beside(e) + 0x200)
+    }
+
+    pub(crate) fn set_body(ped: u64, state: u32) {
+        put(beside(ped) + 0x200, 0x4AC, state);
+    }
+
+    /// Where a character was last sent on foot, and at which pace.
+    static SENT: Mutex<Option<([f32; 3], f32)>> = Mutex::new(None);
+
+    extern "system" fn walk_to(_: *const trainer::ScriptHandle, how: *const GoStraightRealParams) {
+        // SAFETY: what the engine gives the title.
+        let how = unsafe { &*how };
+        *SENT.lock().unwrap() = Some(([how.pos[0], how.pos[1], how.pos[2]], how.move_blend));
+    }
+
+    extern "system" fn set_pace(_: u64, pace: f32) {
+        if let Some((_, was)) = SENT.lock().unwrap().as_mut() {
+            *was = pace;
+        }
+    }
+
+    extern "system" fn stand_still(_: u64) {
+        *SENT.lock().unwrap() = None;
+    }
+
+    /// `(speed along x)` of the walk it was last sent on: a walk, a run and a sprint as the title's.
+    pub(crate) fn walks_at(entity: u64) -> f32 {
+        let Some((to, pace)) = *SENT.lock().unwrap() else { return 0.0 };
+        let speed = if pace <= 1.0 { 1.5 * pace } else { 1.5 + (pace - 1.0) * 2.4 };
+        ((to[0] - place(entity)[0]) * 4.0).clamp(-speed, speed)
+    }
+
+    pub(crate) fn speed(entity: u64) -> [f32; 3] {
+        at(entity, SPEED)
+    }
+
+    /// `s` seconds of the title for one that moves: it goes at its speed and falls, down to the `floor` where it is, its
+    /// middle a metre over it.
+    pub(crate) fn falls_for(entity: u64, s: f32, floor: impl Fn([f32; 3]) -> f32) {
+        let (mut is, mut goes) = (place(entity), speed(entity));
+        goes[2] -= 9.81 * s;
+        (0..3).for_each(|i| is[i] += goes[i] * s);
+        let least = floor(is);
+        if is[2] <= least {
+            (is[2], goes[2]) = (least, 0.0);
+        }
+        set_place(entity, is);
+        set_speed_of(entity, goes);
     }
 
     // ---- What the tests do ----
@@ -626,6 +696,7 @@ pub(crate) mod fake_title {
             fn_set_player_radio_station_spec: of(set_radio as *const ()),
             fn_get_door_comp: of(door_of as *const ()),
             fn_door_set_open_ratio: of(open_to as *const ()),
+            fn_set_entity_velocity: of(set_velocity as *const ()),
             ..RvaTable::default()
         }
     }
@@ -638,6 +709,7 @@ pub(crate) mod fake_title {
             let m = memory();
             std::ptr::write_bytes(m, 0, 1);
             (*m).calls = [move_other as *const () as u64; 128];
+            (*m).calls[0x178 / 8] = set_position as *const () as u64;
             (*m).world = [12, 0, 0, 10, 0];
             (*m).orders_room = 16;
             (*m).handles_at = handles();
@@ -795,6 +867,21 @@ pub(crate) mod fake_title {
                 put(beside(*wagon), TRAIN_PART + 0x28, if i == 0 { 0 } else { all[i - 1] });
             }
             all
+        }
+
+        /// The characters have bodies whose state can be read ([`set_body`]).
+        pub(crate) fn has_bodies(&mut self) {
+            self.table.leonida_set_rva("body_component_of", body_of as *const () as u64 - BASE);
+        }
+
+        /// A character walks where it is sent ([`walks_at`]).
+        pub(crate) fn can_walk(&mut self) {
+            let of = |f: *const ()| f as u64 - BASE;
+            self.table.fn_get_script_handle_for_entity = of(handle_of as *const ());
+            self.table.fn_task_go_straight_to_coord_real = of(walk_to as *const ());
+            self.table.fn_set_ped_desired_move_blend = of(set_pace as *const ());
+            self.table.fn_clear_ped_tasks = of(stand_still as *const ());
+            stand_still(0);
         }
 
         /// The next vehicle that is taken away takes this character along.

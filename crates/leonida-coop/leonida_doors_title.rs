@@ -76,6 +76,8 @@ struct KnownDoor {
     away_m: f32,
     /// Where the title is bringing it.
     asked: Option<f32>,
+    /// For the log: where it was asked to go last, and since when, until it is known whether it went.
+    waits: Option<(f32, u64)>,
 }
 
 /// What the title has of it now.
@@ -114,7 +116,15 @@ struct DoorWatch {
     not_free: usize,
     moved: u64,
     logged_ms: u64,
+    /// The doors that came to where they were asked to be, and those that did not.
+    came: u32,
+    stayed: u32,
 }
+
+/// Of so many doors the log says how each one went.
+const DOORS_TOLD: u32 = 40;
+/// A door that is not where it was asked to be by then does not go there.
+const DOOR_GOES_MS: u64 = 3_000;
 
 static DOOR_WATCH: Mutex<Option<DoorWatch>> = Mutex::new(None);
 
@@ -156,7 +166,7 @@ impl DoorWatch {
             if key == 0 || self.known.iter().any(|k| k.key == key) {
                 continue;
             }
-            let door = KnownDoor { object, number, key, away_m, asked: None };
+            let door = KnownDoor { object, number, key, away_m, asked: None, waits: None };
             if self.known.len() < DOORS_WATCHED {
                 self.known.push(door);
             } else if let Some(farthest) = self.known.iter_mut().max_by(|a, b| a.away_m.total_cmp(&b.away_m))
@@ -169,8 +179,8 @@ impl DoorWatch {
     }
 
     /// All the doors known, as they are: those that are free go to the session.
-    fn read(&mut self, rvas: &RvaTable, calls: &DoorCalls, at: [f32; 3]) {
-        let Self { known, reader, here, not_free, .. } = self;
+    fn read(&mut self, rvas: &RvaTable, calls: &DoorCalls, at: [f32; 3], now_ms: u64) {
+        let Self { known, reader, here, not_free, came, stayed, .. } = self;
         let reader = reader.get_or_insert_with(trainer::FastSafeReader::new);
         here.clear();
         *not_free = 0;
@@ -184,8 +194,41 @@ impl DoorWatch {
                 Some(open) => here.push(DoorHere { key: door.key, pos: now.pos, open }),
                 None => *not_free += 1,
             }
+            if let Some((to, since)) = door.waits {
+                let (is, took) = (now.open.unwrap_or(f32::NAN), now_ms.saturating_sub(since));
+                let there = (is - to).abs() < 0.05;
+                if there || took >= DOOR_GOES_MS {
+                    door.waits = None;
+                    *(if there { &mut *came } else { &mut *stayed }) += 1;
+                    if *came + *stayed <= DOORS_TOLD {
+                        tracing::info!("online: door {:#x} was to be at {to:.2} and is at {is:.2} after {took} ms", door.key);
+                    }
+                }
+            }
             true
         });
+    }
+
+    /// The free door nearest to the player is opened, or shut when it stands open, as by the title: nobody ordered it, so
+    /// it is this player's and goes to the others.
+    fn push_the_nearest(&mut self, rvas: &RvaTable, calls: &DoorCalls, now_ms: u64) {
+        let reader = self.reader.get_or_insert_with(trainer::FastSafeReader::new);
+        let mut free = |door: &mut KnownDoor| door.read(reader, rvas, calls).and_then(|now| Some((now.data, now.pos, now.open?)));
+        let mut near: Vec<_> = self.known.iter_mut().filter_map(|door| free(door).map(|now| (door, now))).collect();
+        near.sort_by(|a, b| a.0.away_m.total_cmp(&b.0.away_m));
+        let Some((door, (data, pos, open))) = near.into_iter().next() else {
+            tracing::info!("online: no free door to push here: {} around, {} not free", self.known.len(), self.not_free);
+            return;
+        };
+        let to = if open.abs() > 0.05 { 0.0 } else { 0.9 };
+        let [x, y, z] = pos;
+        tracing::info!(
+            "online: door {:#x}, {:.1} m away at ({x:.1}, {y:.1}, {z:.1}), stands at {open:.2} and is pushed to {to:.2}",
+            door.key,
+            door.away_m
+        );
+        door.waits = Some((to, now_ms));
+        (calls.open_to)(data, to, 0, 0);
     }
 
     fn log(&mut self, now_ms: u64, held: Option<u32>) {
@@ -196,7 +239,9 @@ impl DoorWatch {
         let (all, left, moved) = (self.known.len(), self.not_free, self.moved);
         tracing::info!(
             "online: {all} doors around, {left} of them locked or not known to be free; moved for the others {moved} times so \
-             far; {} entities held by scripts",
+             far; {} came to where they were to be, {} did not; {} entities held by scripts",
+            self.came,
+            self.stayed,
             held.map_or("?".to_owned(), |n| n.to_string())
         );
     }
@@ -209,6 +254,13 @@ fn distance_m(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// (What is no number is not near.)
 fn is_within(away_m: f32, most_m: f32) -> bool {
     away_m <= most_m
+}
+
+static PUSH: AtomicBool = AtomicBool::new(false);
+
+/// For a test with no hand on the game: the free door nearest to the player is pushed, and the log says how that went.
+pub fn leonida_push_a_door() {
+    PUSH.store(true, Ordering::Release);
 }
 
 /// The doors around this PC's player, who is `at`: before what is said to the others in an update.
@@ -228,8 +280,11 @@ fn look_at_doors(base: u64, rvas: &RvaTable, at: [f32; 3]) {
     let now_ms = hook_monotonic_ms();
     if now_ms.saturating_sub(watch.read_ms) >= DOORS_READ_EVERY_MS {
         watch.read_ms = now_ms;
-        watch.read(rvas, &calls, at);
+        watch.read(rvas, &calls, at, now_ms);
         crate::coop::leonida_doors_seen(&watch.here, at);
+        if PUSH.swap(false, Ordering::AcqRel) {
+            watch.push_the_nearest(rvas, &calls, now_ms);
+        }
         watch.log(now_ms, held_by_scripts(base, rvas));
     }
 }
@@ -257,6 +312,7 @@ fn move_doors(base: u64, rvas: &RvaTable, at: [f32; 3], drives: bool) {
                 (calls.open_to)(data, m.open, 1, 0);
             } else if door.asked != Some(m.to) {
                 door.asked = Some(m.to);
+                door.waits = Some((m.to, hook_monotonic_ms()));
                 (calls.open_to)(data, m.to, 0, 0);
             }
         }
@@ -278,7 +334,7 @@ mod leonida_doors_title_tests {
     fn looked(watch: &mut DoorWatch, t: &fake_title::Title, from: [f32; 3]) -> Vec<(u64, f32)> {
         let calls = DoorCalls::of(BASE, &t.table).expect("the calls");
         assert!(watch.walk(BASE, &t.table, &calls, from).is_some());
-        watch.read(&t.table, &calls, from);
+        watch.read(&t.table, &calls, from, 0);
         watch.here.iter().map(|h| (h.key, h.open)).collect()
     }
 
@@ -324,6 +380,35 @@ mod leonida_doors_title_tests {
         assert_eq!((fake_title::opening(door), t.did()), (0.75, vec![Did::Door(11, 0.75)]));
         t.lock(door, 1);
         assert!(open().is_none());
+    }
+
+    /// The nearest door that is free, and no locked one before it; and what came of it is known.
+    #[test]
+    fn a_test_pushes_the_nearest_free_door() {
+        let t = title();
+        let (locked, near, far) = (t.door(at(2.0), 41), t.door(at(5.0), 42), t.door(at(9.0), 43));
+        t.lock(locked, 1);
+        let calls = DoorCalls::of(BASE, &t.table).expect("the calls");
+        let mut watch = DoorWatch::default();
+        looked(&mut watch, &t, HERE);
+        watch.push_the_nearest(&t.table, &calls, 1_000);
+        looked(&mut watch, &t, HERE);
+        watch.push_the_nearest(&t.table, &calls, 2_000);
+        assert_eq!(t.did(), [Did::Door(42, 0.9), Did::Door(42, 0.0)], "opened, and shut again");
+        watch.read(&t.table, &calls, HERE, 2_100);
+        assert_eq!((watch.came, watch.stayed), (2, 0));
+        // One that something holds back.
+        watch.push_the_nearest(&t.table, &calls, 3_000);
+        fake_title::set_opening(near, 0.3);
+        watch.read(&t.table, &calls, HERE, 5_900);
+        assert_eq!((watch.came, watch.stayed), (2, 0), "it may still go");
+        watch.read(&t.table, &calls, HERE, 6_000);
+        assert_eq!((watch.came, watch.stayed), (2, 1));
+        // None is left that is free.
+        t.did();
+        let _ = [near, far].map(|door| t.lock(door, 1));
+        watch.push_the_nearest(&t.table, &calls, 7_000);
+        assert_eq!(t.did(), []);
     }
 
     /// A friend opens a door, half at first: the title is asked to bring it there, once for each place they say, and has it
@@ -434,7 +519,7 @@ mod leonida_doors_title_tests {
         let walk = time(6_000, &mut || {
             let _ = watch.walk(BASE, &t.table, &calls, HERE);
         });
-        let read = time(1_500, &mut || watch.read(&t.table, &calls, HERE));
+        let read = time(1_500, &mut || watch.read(&t.table, &calls, HERE, 0));
         assert!(watch.here.len() == 60 && watch.here.iter().all(|h| h.open == 0.25));
         println!("{walk} ns an update for 100 of 6000 objects, {read} ns for 60 doors, every fourth update");
         assert!(walk + read / 4 < 500_000, "{walk} and {read} ns");
