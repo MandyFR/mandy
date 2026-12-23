@@ -29294,6 +29294,7 @@ fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
         || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
         || read_current_vehicle(base, rvas) == Some(veh)
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        || !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) // Leonida: the one gate.
     {
         return false;
     }
@@ -31634,6 +31635,8 @@ fn despawn_any_entities(
     {
         return;
     }
+    // Leonida: a vehicle on its way out already, or that the title could not take, is not touched (`leonida_removal.rs`).
+    let numbered = that_can_go(base, rvas, ptrs);
     let clear_tasks: Option<extern "system" fn(u64)> = (rvas.fn_clear_ped_tasks != 0).then(|| {
         unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) }
     });
@@ -31647,7 +31650,7 @@ fn despawn_any_entities(
     // Pass 1: detach any ped being destroyed AND EVERY occupant across ALL seats (`0..max_seats`)
     // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
     let mut skip_destroy_vehs: Vec<u64> = Vec::new();
-    for &ptr in ptrs {
+    for &(ptr, _) in &numbered {
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31722,7 +31725,7 @@ fn despawn_any_entities(
         (rvas.fn_destroy_ped_deferred != 0).then(|| unsafe {
             std::mem::transmute((base + rvas.fn_destroy_ped_deferred) as usize)
         });
-    for &ptr in ptrs {
+    for &(ptr, number) in &numbered {
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31734,6 +31737,10 @@ fn despawn_any_entities(
             continue;
         }
         if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
+            // Leonida: looked at again, for one before it may have taken its whole train along.
+            if !may_be_taken(base, rvas, ptr, number) {
+                continue;
+            }
             let _ = call_damage_proof(base, rvas, ptr, false);
             if let Some(del_veh) = delete_veh_helper {
                 // Exact engine `DELETE_VEHICLE` helper: sets pop_type=5, clears seated occupants,
@@ -36800,7 +36807,7 @@ fn take_own_streets_away(
     let _ = live_ws_veh_count;
     let mut culled_vehs: Vec<u64> = Vec::with_capacity(6);
     let mut veh_culled = 0usize;
-    for (dist, vp) in trainer::find_nearby_entities_in_pool(
+    let nearby_vehs = trainer::find_nearby_entities_in_pool(
         base,
         rvas,
         rvas.vehicle_pool,
@@ -36808,7 +36815,9 @@ fn take_own_streets_away(
         radius,
         &keep_ptrs,
         32,
-    ) {
+    );
+    note_seen(rvas, nearby_vehs.iter().map(|v| v.1), tick); // Leonida.
+    for (dist, vp) in nearby_vehs {
         if veh_culled >= 6 {
             break;
         }
@@ -36839,6 +36848,7 @@ fn take_own_streets_away(
         &keep_ptrs,
         64,
     );
+    note_seen(rvas, nearby_peds.iter().map(|p| p.1), tick); // Leonida.
     if !culled_vehs.is_empty() {
         for &(_, pp) in &nearby_peds {
             if is_mission_entity(base, rvas, pp) || to_cull.contains(&pp) || stays_with_the_guest(base, rvas, pp) {
@@ -47500,6 +47510,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if ws_vehs.len() >= max_ws_vehs {
                     break;
                 }
+                // Leonida: a guest's game can make no train, only wagons that belong to none, and has its own.
+                if goes_on_rails(rvas, vp) && !is_mission_entity(base, rvas, vp) {
+                    continue;
+                }
                 next_host_net_map.push((net_id, true, vp));
                 if claimed_ws_veh_ids.contains(&net_id) {
                     continue;
@@ -57662,6 +57676,7 @@ include!("../leonida_height.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");
+include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");

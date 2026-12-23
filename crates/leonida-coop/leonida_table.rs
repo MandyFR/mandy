@@ -16,6 +16,12 @@ impl RvaTable {
         self.raw_rvas.get(&fnv1a_64(name)).copied().unwrap_or(0)
     }
 
+    /// The same for a table of the tests' own.
+    #[cfg(test)]
+    pub(crate) fn leonida_set_rva(&mut self, name: &str, rva: u64) {
+        self.raw_rvas.insert(fnv1a_64(name), rva);
+    }
+
     /// Whether the running title has at the table's main-tick call the call the table says: a
     /// table for another build does not. `read` gives five bytes of the image at an offset.
     pub fn leonida_matches(&self, read: impl FnOnce(u64) -> Option<[u8; 5]>) -> bool {
