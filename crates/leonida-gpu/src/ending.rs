@@ -227,6 +227,13 @@ pub(crate) mod tests {
         assert!(ended && late.get().is_some());
     }
 
+    /// [`prepare`] with a report's end after `limit`, for a test in a process of its own.
+    pub(crate) fn prepare_deadline(limit: Duration, note: fn(&str)) {
+        let _ = NOTE.set(note);
+        std::thread::spawn(move || end_after(&BOUND, &BEGUN, limit, || terminate()));
+        assert!(runs_within(&BOUND, START));
+    }
+
     const CHILD: &str = "LEONIDA_TEST_ENDING_CHILD";
 
     /// The test `name` again in a process of its own: how long it took, once it has ended with the device's code and one
