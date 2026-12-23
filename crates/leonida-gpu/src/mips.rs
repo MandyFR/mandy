@@ -493,8 +493,12 @@ impl Memory {
                 None => {
                     READ_POOL_COUNTS[1].fetch_add(1, Relaxed);
                     let layout = ReadPool::layout(block);
+                    // Not zeroed, as a block used again: the bytes no request
+                    // brings are zeroed once all have landed
+                    // ([`zero_unbrought`]). Zeroing them here, a few MB a
+                    // frame, was the title's thread's.
                     // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    let at = unsafe { std::alloc::alloc(layout) };
                     if at.is_null() {
                         std::alloc::handle_alloc_error(layout);
                     }
