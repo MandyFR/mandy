@@ -103,6 +103,17 @@ pub(crate) fn wc_demand_fast() -> bool {
     )
 }
 
+/// Whether a title texture's host copy, once made, is lent without its lock
+/// and without counting its `Arc`s (`LEONIDA_TEX_PUBLISHED`,
+/// `crate::published`; on by default, `0` turns it off: the lock and the
+/// counts of every ask as before, for measuring). Adapted from a GPL-3.0
+/// port (see docs/credits.md).
+#[inline]
+pub(crate) fn tex_published() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TEX_PUBLISHED", "textures' host copies lent without a lock")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

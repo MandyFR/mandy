@@ -1035,7 +1035,7 @@ impl Read {
             after = let_go_readable(before.0);
             crate::rr::gbuffer::guide_layout_kept(slot);
         }
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
             Some(at) => at,
             None => {
                 self.copies.push(copy.clone());
@@ -1052,12 +1052,12 @@ impl Read {
             }
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin.clone(), r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin.clone(), r.sub));
             }
         }
-        let zeros = self.zeroed.entry(self.textures.len(), r.layout, r.flags, &copy);
+        let zeros = self.zeroed.entry(self.textures.len(), r.layout, r.flags, copy);
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],

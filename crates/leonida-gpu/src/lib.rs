@@ -30,6 +30,8 @@ mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;
+#[cfg(test)]
+mod benchtool;
 mod byteviews;
 mod pix;
 mod made;
@@ -149,6 +151,7 @@ pub mod overlay;
 mod output_mode;
 pub mod pipeline;
 mod primitive;
+mod published;
 pub mod query;
 pub mod queue;
 mod queues;
