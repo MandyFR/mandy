@@ -178,7 +178,9 @@ fn install_console_ctrl_handler() {
         if ctrl_type <= 2 {
             shutdown();
         }
-        0 // FALSE: continue to default handler after pads are released.
+        // The process ends when this returns: a save under way is written first (3 s at most, Windows gives 5).
+        crate::modules::xgamesave::settle();
+        0 // FALSE: continue to default handler after pads are released and the save is written.
     }
     INSTALLED.call_once(|| {
         // SAFETY: valid process-lifetime console control handler.
