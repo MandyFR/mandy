@@ -576,7 +576,12 @@ pub fn run(
     // Each is a file of its own (but those with no name, which have no pipeline here): none is begun on a drive that
     // cannot take them all.
     let blob_bytes = crate::room::pipeline_bytes();
-    let files = if names.is_empty() { all.len() } else { all.iter().filter(|&n| names.contains_key(n)).count() };
+    let files = match &names {
+        // Gone over again as asked (`--again`): their files are there.
+        _ if again && leonida_gpu::pipeline::precompile::blobs_kept() == Some(true) => 0,
+        names if names.is_empty() => all.len(),
+        names => all.iter().filter(|&n| names.contains_key(n)).count(),
+    };
     crate::room::check(&[(&dir, files as u64 * blob_bytes)])?;
     let no_room = AtomicBool::new(false);
     if !suspect.is_empty() {
