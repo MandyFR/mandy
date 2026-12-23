@@ -88,9 +88,10 @@ Faux joueur de test pour le multijoueur.
     --images N        images par seconde du faux hôte : autant de positions envoyées (28)
     --passants 0xCLE  six passants de ce modèle, par sa clé de 64 bits
     --avion 0xCLE     à 800 m à l'est, un appareil décolle vers le nord toutes les 90 s (roule 18 s, puis
-                      monte) : ce modèle, sinon un hélicoptère
+                      monte, et penche de 25° d'un côté puis de l'autre en 12 s) : ce modèle, sinon un
+                      hélicoptère
     --garees N        N voitures garées de plus en cercles, de 45 m à 90 m, rouges, vertes et bleues
-                      (0 ; 150 au plus)
+                      (0 ; 150 au plus) ; la première, à 45 m à l'est, est sur le toit 10 s sur 20
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)

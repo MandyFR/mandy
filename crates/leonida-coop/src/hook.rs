@@ -48987,7 +48987,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             }
                         }
                     }
-                    if put_aircraft(base, rvas, slot.ent_ptr, pos, (pred_pos, pred_hdg, pred_vel))
+                    let lean = turned_as_theirs(rvas, slot, now_mono_ms); // Leonida: if the ground does not have it so.
+                    if put_aircraft(base, rvas, slot.ent_ptr, pos, (pred_pos, pred_hdg, pred_vel), lean)
                         || stands_up_again(base, rvas, slot, (pred_pos, pred_hdg, pred_vel), now_mono_ms)
                     {
                         continue; // Leonida.
@@ -49012,6 +49013,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         } else {
                             (None, 0.0, 0.0, 180.0)
                         };
+                    let [keep_pitch, keep_roll] = lean.unwrap_or([keep_pitch, keep_roll]); // Leonida.
                     let speed_sq = pred_vel[0] * pred_vel[0]
                         + pred_vel[1] * pred_vel[1]
                         + pred_vel[2] * pred_vel[2];
@@ -49046,7 +49048,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 let (is, ..) = extract_yaw_pitch_roll_from_basis(r, f, u);
                                 menyoo_mp_proto::shortest_angle_delta_deg(is, pred_hdg)
                             });
-                            let spins = turned
+                            let spins = lean.is_some_and(|lean| {
+                                go_turned(base, rvas, slot.ent_ptr, goes, pred_hdg, lean, tick_dt_s)
+                            }) || turned
                                 .filter(|off| off.abs() > 0.3)
                                 .zip(read_entity_ang_vel_native(base, rvas, slot.ent_ptr))
                                 .is_some_and(|(off, spin)| {
@@ -57590,6 +57594,7 @@ include!("../leonida_deeds.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
+include!("../leonida_leans.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

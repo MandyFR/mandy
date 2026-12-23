@@ -303,15 +303,16 @@ fn makes_room_for_the_hosts(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     those_out_of_sight().contains(&veh)
 }
 
-/// One that is driven faster than this at the host's stands on its wheels there, in metres a second: how it is turned is
-/// not told.
+/// With a host that does not say how they are turned: one that is driven faster than this there stands on its wheels, in
+/// metres a second.
 const ON_ITS_WHEELS_M_S: f32 = 3.0;
-/// The upward part of a car's own up, below which it lies, and for how long it may.
+/// How far a car's own up goes along that of the host's, below which it lies here otherwise than there, and for how long
+/// it may.
 const LIES_BELOW: f32 = 0.45;
 const LIES_FOR_MS: u64 = 500;
 
-/// One of the host's cars that drives there and was knocked over here, now at `at`, is put on its wheels: whether it was.
-/// Its place and its way were followed, and it went on so on its roof.
+/// One of the host's cars that was knocked over here alone, now at `at`, is put as it is there, on its wheels or on its
+/// roof: whether it was. Its place and its way were followed, and it went on so as it had fallen.
 fn stands_up_again(
     base: u64,
     rvas: &RvaTable,
@@ -320,19 +321,22 @@ fn stands_up_again(
     now_ms: u64,
 ) -> bool {
     use crate::coop::{WORLD_ENT_FLAG_HAS_DRIVER, WORLD_ENT_FLAG_VEH_WRECKED};
+    let told = crate::coop::leonida_lean_of(slot.net_id);
     let marks = slot.veh_flags & (WORLD_ENT_FLAG_HAS_DRIVER | WORLD_ENT_FLAG_VEH_WRECKED);
-    if !harm_has_a_doer() || marks != WORLD_ENT_FLAG_HAS_DRIVER || near(goes, [0.0; 3], ON_ITS_WHEELS_M_S) {
+    let drives = marks == WORLD_ENT_FLAG_HAS_DRIVER && !near(goes, [0.0; 3], ON_ITS_WHEELS_M_S);
+    if !harm_has_a_doer() || told.is_none() && !drives {
         return false;
     }
+    let [pitch, roll] = told.unwrap_or_default();
+    let (right, ahead, to) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
     let Some((_, _, up, _)) = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas) else { return false };
     let number = entity_number(rvas, slot.ent_ptr);
-    if otherwise_for(number, Otherwise::Lies, up[2] < LIES_BELOW, now_ms) < LIES_FOR_MS
+    if otherwise_for(number, Otherwise::Lies, dot_of(up, to) < LIES_BELOW, now_ms) < LIES_FOR_MS
         || matches!(read_vehicle_type(slot.ent_ptr, rvas), Some(1 | 5 | 6 | 9..=11))
     {
         return false;
     }
-    let (right, ahead, up) = build_basis_from_yaw_pitch_roll(heading, 0.0, 0.0);
-    if !write_entity_matrix_3d_safe(base, rvas, slot.ent_ptr, right, ahead, up, at) {
+    if !write_entity_matrix_3d_safe(base, rvas, slot.ent_ptr, right, ahead, to, at) {
         return false;
     }
     if !set_entity_vel_and_ang_vel_native(base, rvas, slot.ent_ptr, goes, [0.0; 3]) {
@@ -650,6 +654,29 @@ mod leonida_deeds_tests {
         its.veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
         assert_eq!(looks(&its, 9.0, 17_000, 19_000), None);
         assert!(up() < -0.99);
+    }
+
+    /// The host says how its cars are turned: one lies here as it does there, whether it goes or stands or is a wreck.
+    #[test]
+    fn a_car_lies_as_the_hosts_does_once_that_is_told() {
+        let t = title();
+        OTHERWISE.lock().unwrap().clear();
+        crate::coop::leonida_forget_named_for_tests();
+        let car = t.make(Kind::Vehicle, at(20.0));
+        let its = slot(car, true);
+        let up = || trainer::read_entity_basis_and_pos(car, &t.table).unwrap().2[2];
+        let looks = |from: u64, to: u64| {
+            (from..to).step_by(100).find(|ms| stands_up_again(BASE, &t.table, &its, (at(20.0), 30.0, [0.0; 3]), *ms))
+        };
+        crate::coop::leonida_lean_for_tests(its.net_id, [0.0, 178.0]);
+        assert_eq!(looks(1_000, 4_000), Some(1_500), "the host's is on its roof");
+        assert!(up() < -0.99);
+        assert_eq!(looks(4_000, 7_000), None, "and it stays so");
+        // It is on its wheels again there.
+        crate::coop::leonida_lean_for_tests(its.net_id, [0.0, 0.0]);
+        assert_eq!(looks(7_000, 9_000), Some(7_500));
+        assert!(up() > 0.99);
+        crate::coop::leonida_forget_named_for_tests();
     }
 
     #[test]

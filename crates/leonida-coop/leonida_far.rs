@@ -201,6 +201,7 @@ struct ToldOf {
     state: SeenState,
     state_ms: u64,
     colours_ms: u64,
+    lean: LeanTold,
 }
 
 /// One guest's list.
@@ -366,6 +367,7 @@ impl Views {
                 state: SeenState::default(),
                 state_ms: 0,
                 colours_ms: 0,
+                lean: LeanTold::default(),
             });
         }
     }
@@ -378,7 +380,7 @@ impl Views {
         number: u32,
         told: &ToldOf,
         now_ms: u64,
-    ) -> Option<(crate::coop::WorldSyncEntity, SeenState)> {
+    ) -> Option<(crate::coop::WorldSyncEntity, SeenState, Option<[f32; 2]>)> {
         let is_veh = told.sort != SeenSort::Person;
         let pool = if is_veh { rvas.vehicle_pool } else { rvas.ped_pool };
         let known = self.known.get_mut(&number).filter(|k| k.entity == told.entity)?;
@@ -393,7 +395,7 @@ impl Views {
         if !whole {
             return None;
         }
-        let (_, ahead, _, at) = trainer::read_entity_basis_and_pos(told.entity, rvas)?;
+        let (right, ahead, up, at) = trainer::read_entity_basis_and_pos(told.entity, rvas)?;
         if known.state_ms == 0 || now_ms.saturating_sub(known.state_ms) >= STATE_MS {
             known.state =
                 if is_veh { vehicle_state(base, rvas, told.entity) } else { person_state(base, rvas, told.entity, number) };
@@ -423,7 +425,8 @@ impl Views {
             vel: goes,
             flags: known.state.flags,
         };
-        (known.model != 0).then_some((word, known.state))
+        let lean = leans(told.sort, !near(goes, [0.0; 3], 1.0), told.lean.leant(), [right, ahead, up]);
+        (known.model != 0).then_some((word, known.state, lean))
     }
 
     fn colours_of(&mut self, base: u64, rvas: &RvaTable, number: u32, entity: u64, now_ms: u64) -> [Option<[u8; 3]>; 2] {
@@ -452,7 +455,7 @@ impl Views {
             if one.word.is_some_and(|w| since < said_every_ms(one.sort, on_the_map(w.pos, guest.at))) {
                 return true;
             }
-            let Some((word, state)) = self.word_of(base, rvas, *number, one, now_ms) else { return false };
+            let Some((word, state, lean)) = self.word_of(base, rvas, *number, one, now_ms) else { return false };
             let first = one.word.is_none();
             let again = || match SAID_AGAIN_MS.get(usize::from(one.times)) {
                 Some(after) => now_ms >= one.first_ms + after,
@@ -465,6 +468,9 @@ impl Views {
                 if word.is_veh && self.known.get(number).is_some_and(|k| k.by_its_way) {
                     news.by_their_way.push(*number);
                 }
+            }
+            if let Some(lean) = one.lean.says(lean, now_ms) {
+                news.turned.push((*number, lean));
             }
             if word.is_veh && colours_are_told() && (one.times < 3 || now_ms.saturating_sub(one.colours_ms) >= COLOURS_MS) {
                 one.colours_ms = now_ms;
@@ -820,20 +826,23 @@ fn rests_now(slot: &CoopWorldSyncSlot, player: [f32; 3], tick: u64) -> bool {
 /// Farther than this an aircraft of the host's is put where it is, as its way goes up or down, and not flown there.
 const AIRCRAFT_PUT_M: f32 = 80.0;
 
-/// An aircraft of the host's, now at `at`, that goes `goes`: whether it was put there.
+/// An aircraft of the host's, now at `at`, that goes `goes` and is turned as `lean` has it, or as its way goes with a host
+/// that does not say it: whether it was put there.
 fn put_aircraft(
     base: u64,
     rvas: &RvaTable,
     veh: u64,
     player: [f32; 3],
     (at, heading, goes): ([f32; 3], f32, [f32; 3]),
+    lean: Option<[f32; 2]>,
 ) -> bool {
     let flies = matches!(read_vehicle_type(veh, rvas), Some(1 | 5 | 6)) && goes[0].hypot(goes[1]) > 8.0;
     if !flies || near(at, player, AIRCRAFT_PUT_M) {
         return false;
     }
-    let climbs = goes[2].atan2(goes[0].hypot(goes[1])).to_degrees().clamp(-25.0, 25.0);
-    let (right, ahead, up) = build_basis_from_yaw_pitch_roll(heading, climbs, 0.0);
+    let climbs = || goes[2].atan2(goes[0].hypot(goes[1])).to_degrees().clamp(-25.0, 25.0);
+    let [pitch, roll] = lean.unwrap_or_else(|| [climbs(), 0.0]);
+    let (right, ahead, up) = build_basis_from_yaw_pitch_roll(heading, pitch, roll);
     let _ = write_entity_matrix_3d_safe(base, rvas, veh, right, ahead, up, at);
     commit_entity_phys_sync(base, rvas, veh);
     set_entity_velocity_native(base, rvas, veh, goes);
@@ -1173,6 +1182,7 @@ mod leonida_far_tests {
                 let of = |p: &Vec<u8>| p.len() + 23 + 28;
                 let there = !news.cars.is_empty() || !news.people.is_empty();
                 bytes += if there { packets.iter().map(of).sum::<usize>() } else { 0 };
+                bytes += news.turned.len() * 8 + if news.turned.is_empty() && news.named.is_none() { 0 } else { 18 + 51 };
                 bytes += news.named.map_or(0, |(a, b, _)| 18 + 4 * (a.len() + b.len()) + 51);
                 bytes += news.states.len() * (30 + 51) + news.harm.len() * (40 + 51);
             }
@@ -1190,6 +1200,43 @@ mod leonida_far_tests {
             let (kb, ms, longest) = a_busy_street(guests, MOST);
             println!("{guests} guests: {kb:.1} kB a second, {ms:.2} ms each time, {longest:.2} at most");
         }
+    }
+
+    /// A plane that banks and a car that comes to lie on its roof: how they are turned is told, and that of the parked car
+    /// beside them never.
+    #[test]
+    fn what_is_not_flat_is_told_with_its_lean() {
+        let mut t = title();
+        t.table.model_info_veh_type = 0x100;
+        t.player(HOST);
+        let [plane, car, parked] = [40.0, 20.0, 30.0].map(|x| t.make(Kind::Vehicle, from_host(x, 0.0)));
+        for (one, model) in [(plane, 11), (car, 12), (parked, 13)] {
+            fake_title::set_model(one, model);
+        }
+        let kind = trainer::safe_read::<u64>((plane + 0x20) as usize).unwrap();
+        assert!(trainer::safe_write::<u8>((kind + 0x100) as usize, 1));
+        fake_title::turn_to(plane, 90.0, 4.0, -30.0);
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 600 };
+        let mut views = Views { load: 1.0, ..Views::default() };
+        let mut told: Vec<(u64, u32, [f32; 2])> = Vec::new();
+        for ms in (1_000..9_000).step_by(100) {
+            fake_title::turn_to(car, 0.0, 0.0, if (3_000..6_000).contains(&ms) { 180.0 } else { 0.0 });
+            if ms % 200 == 0 {
+                views.look(BASE, &t.table, HOST, &not);
+                views.choose(&guest, HOST, ms, &not);
+            }
+            told.extend(views.news(BASE, &t.table, &guest, ms).turned.into_iter().map(|(n, lean)| (ms, n, lean)));
+        }
+        let of = |one: u64| told.iter().filter(|t| t.1 == fake_title::number(one)).copied().collect::<Vec<_>>();
+        let (planes, cars) = (of(plane), of(car));
+        assert!((7..=12).contains(&planes.len()), "once a second as long as it is the same: {planes:?}");
+        assert!(planes.iter().all(|t| (t.2[0] - 4.0).abs() < 0.1 && (t.2[1] + 30.0).abs() < 0.1), "{planes:?}");
+        type Told = Vec<(u64, u32, [f32; 2])>;
+        let (over, flat): (Told, Told) = cars.iter().copied().partition(|t| t.2[1].abs() > 179.0);
+        assert!((3_000..3_400).contains(&over[0].0) && (3..=4).contains(&over.len()), "{cars:?}");
+        assert!((6_000..6_400).contains(&flat[0].0) && flat.len() == 3 && flat.iter().all(|t| t.2 == [0.0; 2]), "{cars:?}");
+        assert!(of(parked).is_empty());
     }
 
     /// The colours the host said are put on once, on each car they are of.

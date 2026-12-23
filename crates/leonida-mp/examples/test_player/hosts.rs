@@ -588,6 +588,8 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             for chunk in leonida_mp::streets::encode(HOST_ID, &cars, &people, host.ms(now) as u32) {
                 host.pass_on(HOST_ID, &chunk, now);
             }
+            let turned = crate::streets::turned(HOST_ID, host.ms(now) as u32, t, with.parked);
+            host.pass_on(HOST_ID, &turned.encode(), now);
         }
         if seq.is_multiple_of(with.frames.max(1) as u16) {
             host.pass_on(HOST_ID, &crate::streets::names(HOST_ID, seq, &around).encode(), now);

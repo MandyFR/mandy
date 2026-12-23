@@ -1683,6 +1683,7 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
         cars: vec![one(9, true, 1_500.0)],
         harm: vec![(9, VehDamageSnapshot { doors_broken_mask: 1, ..VehDamageSnapshot::default() })],
         named: Some((vec![9], vec![], true)),
+        turned: vec![(9, [3.0, -40.0])],
         ..StreetNews::default()
     };
     // (The engine says none of it twice within a tenth of a second.)
@@ -1701,6 +1702,9 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     let of_kind = |pal: &Pal, kind: u8| pal.heard.iter().filter(|(_, p)| p.get(5) == Some(&kind)).count();
     assert_eq!((streets(&older), of_kind(&older, PKT_NAMED)), (vec![1, 2, 3], 0));
     assert_eq!((streets(&newer), of_kind(&newer, PKT_NAMED)), (vec![9], 1));
+    use menyoo_mp_proto::turned::{PKT_TURNED, TurnedPacket};
+    let turned: Vec<_> = newer.heard.iter().filter_map(|(_, p)| TurnedPacket::decode(p)).flat_map(|p| p.things).collect();
+    assert!(of_kind(&older, PKT_TURNED) == 0 && turned.len() == 1 && turned[0].lean == [3.0, -40.0], "{turned:?}");
     // Their places have the time they are of, not that of the sending.
     newer.heard.clear();
     let of = {

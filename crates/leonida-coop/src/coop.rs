@@ -20478,6 +20478,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Named(heard) => hear_named(&rt, heard, now_ms),               // Leonida.
             MycpPacket::Colours(heard) => hear_colours(&rt, heard),                   // Leonida.
             MycpPacket::Room(heard) => hear_room(&rt, heard),                         // Leonida.
+            MycpPacket::Turned(heard) => hear_turned(&rt, heard, now_ms),             // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);

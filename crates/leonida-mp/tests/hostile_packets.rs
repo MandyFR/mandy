@@ -228,6 +228,10 @@ fn check_mycp(p: &MycpPacket) {
             assert!(c.host_peer_id != 0 && c.cars.len() <= leonida_mp::named::COLOURS_MOST);
         }
         MycpPacket::Room(r) => assert!(r.peer_id != 0),
+        MycpPacket::Turned(t) => {
+            assert!(t.host_peer_id != 0 && t.things.len() <= leonida_mp::turned::TURNED_MOST);
+            t.things.iter().flat_map(|one| one.lean).for_each(|angle| assert!(angle.abs() <= 180.0));
+        }
         MycpPacket::Named(n) => {
             assert!(n.host_peer_id != 0);
             assert!(n.vehicles.len() + n.people.len() <= leonida_mp::named::NAMED_MOST);

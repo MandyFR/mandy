@@ -6,6 +6,7 @@ use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket, RoomPacket, WHOLE};
+use leonida_mp::turned::{Turned, TurnedPacket};
 use leonida_mp::*;
 
 /// Room for so many things.
@@ -137,6 +138,20 @@ pub fn colours(host: u32, all: &[WorldSyncEntity]) -> ColoursPacket {
     ColoursPacket { host_peer_id: host, cars: cars.collect() }
 }
 
+/// How they are turned, `t` seconds after the start: the aircraft has its nose up as it climbs and rocks from one side to
+/// the other, 25 degrees each way in twelve seconds; and the first of the parked cars lies on its roof half of the time,
+/// for ten seconds.
+pub fn turned(host: u32, at_ms: u32, t: f32, parked: u32) -> TurnedPacket {
+    let ([_, high], [goes, climbs]) = takes_off(t);
+    let up = if high > 0.0 { climbs.atan2(goes).to_degrees() + 4.0 } else { 0.0 };
+    let bank = if high > 5.0 { 25.0 * (t * TAU / 12.0).sin() } else { 0.0 };
+    let mut things = vec![Turned { net_id: AIRCRAFT_ID, lean: [up, bank] }];
+    if parked > 0 {
+        things.push(Turned { net_id: 1_000, lean: [0.0, if t % 20.0 >= 10.0 { 180.0 } else { 0.0 }] });
+    }
+    TurnedPacket { host_peer_id: host, at_ms, things }
+}
+
 /// Everything a guest is to have of `all`, by number.
 pub fn names(host: u32, seq: u16, all: &[WorldSyncEntity]) -> NamedPacket {
     let of = |vehicle: bool| all.iter().filter(|e| e.is_veh == vehicle).map(|e| e.net_id).collect();
@@ -160,5 +175,8 @@ mod tests {
         assert!(takes_off(60.0).0[1] > 300.0);
         let all = from_afar([0.0; 3], 30.0, 7, 40);
         assert_eq!(names(1, 1, &all).vehicles.len(), 41);
+        let leans = |t: f32| turned(1, 5, t, 40).things.iter().map(|one| one.lean).collect::<Vec<_>>();
+        assert_eq!(leans(5.0), [[0.0; 2]; 2]);
+        assert!(leans(33.0)[0][0] > 8.0 && leans(33.0)[0][1] < -20.0 && leans(33.0)[1] == [0.0, 180.0], "{:?}", leans(33.0));
     }
 }

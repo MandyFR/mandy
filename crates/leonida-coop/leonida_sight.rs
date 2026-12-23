@@ -6,6 +6,7 @@
 // each thing as often as it matters to them, and once a second all of it by number (`named.rs`). An older game goes on
 // getting what it got, packet for packet.
 
+use menyoo_mp_proto::turned::{TURNED_MOST, Turned, TurnedPacket};
 use menyoo_mp_proto::named::{COLOURS_MOST, ColoursPacket, NamedPacket, RoomPacket, WHOLE};
 
 pub(crate) use menyoo_mp_proto::named::CarColours;
@@ -127,6 +128,8 @@ pub(crate) struct StreetNews {
     /// Said until it came: how a car was harmed. And once: how somebody is, which is said again anyway.
     pub(crate) harm: Vec<(u32, VehDamageSnapshot)>,
     pub(crate) states: Vec<WorldNpcCombatStateCmd>,
+    /// How some of their vehicles are turned, that are not flat or were not (`leonida_leans.rs`).
+    pub(crate) turned: Vec<(u32, [f32; 2])>,
     /// Those of `cars` whose speed was worked out from their way: they say nothing of the time their places are of.
     pub(crate) by_their_way: Vec<u32>,
     /// The colours of cars they get for the first time, a few times over.
@@ -156,6 +159,12 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let reach = news.reach.map(|m| if m < f32::from(WHOLE) { m as u16 } else { WHOLE });
         packets.push(NamedPacket { host_peer_id: me, seq, shares, reach, vehicles, people }.encode());
+    }
+    // (With each list, be there none: the guest knows by it that this host says how they are turned.)
+    if leans_are_told() && (!news.turned.is_empty() || news.named.is_some()) {
+        let things: Vec<Turned> = news.turned.iter().map(|&(net_id, lean)| Turned { net_id, lean }).collect();
+        let of = |things: &[Turned]| TurnedPacket { host_peer_id: me, at_ms: now_ms, things: things.to_vec() }.encode();
+        if things.is_empty() { packets.push(of(&[])) } else { packets.extend(things.chunks(TURNED_MOST).map(of)) }
     }
     packets.extend(news.colours.chunks(COLOURS_MOST).map(|cars| ColoursPacket { host_peer_id: me, cars: cars.to_vec() }.encode()));
     packets.extend(news.states.iter().map(|s| {
@@ -258,6 +267,47 @@ fn hear_colours(rt: &CoopRuntime, heard: ColoursPacket) {
     }
 }
 
+/// `LEONIDA_ONLINE_LEANS=0`: how the host's vehicles are turned is not told by this host, nor heard by this guest.
+fn leans_are_told() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::hook::leonida_stays_on(&ON, "LEONIDA_ONLINE_LEANS")
+}
+
+/// How the host's vehicles are turned: when the host said anything of it last, and by number its time of it and the two
+/// angles.
+struct Leans {
+    heard_ms: u64,
+    all: std::collections::BTreeMap<u32, (u32, [f32; 2])>,
+}
+
+static LEANS: Mutex<Leans> = Mutex::new(Leans { heard_ms: 0, all: std::collections::BTreeMap::new() });
+
+fn leans() -> std::sync::MutexGuard<'static, Leans> {
+    LEANS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hear_turned(rt: &CoopRuntime, heard: TurnedPacket, now_ms: u64) {
+    if rt.mode != COOP_MODE_CLIENT || !speaks_for_host(rt, heard.host_peer_id) || !leonida_far_is_on() || !leans_are_told() {
+        return;
+    }
+    let mut leans = leans();
+    leans.heard_ms = now_ms.max(1);
+    for one in heard.things {
+        let old = leans.all.get(&one.net_id).is_some_and(|was| (heard.at_ms.wrapping_sub(was.0) as i32) < 0);
+        if !old && (leans.all.len() < 1_000 || leans.all.contains_key(&one.net_id)) {
+            leans.all.insert(one.net_id, (heard.at_ms, one.lean));
+        }
+    }
+}
+
+/// How the host's vehicle `net_id` is turned, its nose up and its roll in degrees: flat, if nothing else was said. `None`:
+/// this host does not say it.
+pub(crate) fn leonida_lean_of(net_id: u32) -> Option<[f32; 2]> {
+    let leans = leans();
+    let said = leans.heard_ms != 0 && coop_now_ms().saturating_sub(leans.heard_ms) < NAMED_FOR_MS;
+    said.then(|| leans.all.get(&net_id).map_or([0.0; 2], |one| one.1))
+}
+
 /// The colours the host's car `net_id` has, if they were said.
 pub(crate) fn leonida_colours_of(net_id: u32) -> Option<[Option<[u8; 3]>; 2]> {
     car_colours().get(&net_id).copied()
@@ -282,11 +332,13 @@ pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
         return None;
     }
     car_colours().retain(|id, _| last.vehicles.contains(id));
+    leans().all.retain(|id, _| last.vehicles.contains(id));
     Some((last.vehicles.clone(), last.people.clone()))
 }
 
 fn forget_named() {
     car_colours().clear();
+    *leans() = Leans { heard_ms: 0, all: std::collections::BTreeMap::new() };
     *last_named() = None;
 }
 
@@ -300,6 +352,13 @@ pub(crate) fn leonida_named_for_tests(vehicles: &[u32], people: &[u32]) {
 #[cfg(test)]
 pub(crate) fn leonida_colours_for_tests(net_id: u32, colours: [Option<[u8; 3]>; 2]) {
     car_colours().insert(net_id, colours);
+}
+
+#[cfg(test)]
+pub(crate) fn leonida_lean_for_tests(net_id: u32, lean: [f32; 2]) {
+    let mut leans = leans();
+    leans.heard_ms = coop_now_ms().max(1);
+    leans.all.insert(net_id, (1, lean));
 }
 
 #[cfg(test)]

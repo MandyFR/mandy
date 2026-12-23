@@ -245,6 +245,11 @@ host the streets are the guest's own again, and only what flies or sails is the 
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
 `crates/leonida-mp/src/named.rs`). The host's line of the log says what is told to the guests and what it costs.
 
+**How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
+with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
+What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
+was knocked over at the guest's alone is put as the host's is after half a second.
+
 **Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
 as the host's are sent, and never further than the host told of all there is, and the title is told that nothing parks there, as its missions tell it; both are undone
 when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the
