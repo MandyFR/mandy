@@ -335,11 +335,10 @@ players who tested it and sent us their reports, and to the projects listed belo
 
 - **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later), by gamingwithhomie and contributors: the base of Mandy's layer, used with its maintainer's written agreement.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the console CPU's instruction decoder and emulation, and its Direct3D 12 work.
-- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the launcher, and many fixes and improvements.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), many fixes and improvements.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)** (CC BY 4.0), by modpapi: names and natives of the F4 menu.
 - [ViceHook](https://github.com/0x000NULL/vicehook) (MIT), by Ethan Aldrich: places, free flight and super jump of the F4 menu.
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
-- Leonida (`ItsNotRexed/Leonida`) by NotRexed and contributors: the original project this repository continues.
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later).
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and AMD's [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT).
