@@ -448,7 +448,7 @@ thread_local! {
 
 /// Runs `f`, in which this thread makes textures but no room for them: making room
 /// waits for all that was submitted, and the thread that submits would wait for
-/// itself.
+/// itself until the wait ends ([`IDLE`]), with no more room made in that reset.
 pub(crate) fn apart<R>(f: impl FnOnce() -> R) -> R {
     let was = APART.replace(true);
     let made = f();

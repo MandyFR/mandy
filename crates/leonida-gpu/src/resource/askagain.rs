@@ -75,7 +75,7 @@ const MOST_MS: u64 = 8_000;
 const MOST_A_TURN: usize = 32;
 /// After this many turns in a row that met a refusal, a depth texture is taken
 /// without its colour twin ([`Late::patient`]): 8 seconds or so.
-const PATIENCE: u32 = 5;
+const PATIENCE: u32 = 4;
 
 /// The textures that wait, oldest first, and when they are asked for.
 #[derive(Default)]
@@ -85,32 +85,40 @@ struct Late {
     at: u64,
     /// Turns in a row that met a refusal.
     streak: u32,
+    /// A turn is being taken: those it asks for are out of `textures`, which
+    /// may be empty then with the shortage not over.
+    turning: bool,
     /// Made and still refused since the last line.
     made: u32,
     since: u64,
 }
 
 impl Late {
-    fn refused(&mut self, texture: usize, now: u64) {
-        if self.textures.is_empty() {
+    /// `texture` waits from `now` on. Whether it is the first of a shortage.
+    fn refused(&mut self, texture: usize, now: u64) -> bool {
+        let first = self.textures.is_empty() && !self.turning;
+        if first {
             (self.at, self.streak, self.made, self.since) = (now + FIRST_MS, 0, 0, now);
         }
         if !self.textures.contains(&texture) {
             self.textures.push(texture);
         }
+        first
     }
 
-    /// Those to ask for at `now`, taken out.
+    /// Those to ask for at `now`, taken out until [`Late::turned`].
     fn turn(&mut self, now: u64) -> Vec<usize> {
         if self.textures.is_empty() || now < self.at {
             return Vec::new();
         }
+        self.turning = true;
         self.textures.drain(..self.textures.len().min(MOST_A_TURN)).collect()
     }
 
     /// A turn made `made` textures; `left`: those it did not come to or that
     /// were refused again (`met`: it met a refusal).
     fn turned(&mut self, made: u32, left: Vec<usize>, met: bool, now: u64) {
+        self.turning = false;
         self.made += made;
         self.textures.splice(0..0, left);
         if met {
@@ -127,7 +135,7 @@ impl Late {
     }
 }
 
-static LATE: Mutex<Late> = Mutex::new(Late { textures: Vec::new(), at: 0, streak: 0, made: 0, since: 0 });
+static LATE: Mutex<Late> = Mutex::new(Late { textures: Vec::new(), at: 0, streak: 0, turning: false, made: 0, since: 0 });
 /// Whether any waits: read at every submission.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -149,8 +157,7 @@ pub(super) fn refused(texture: usize, refusal: &Refusal, why: NotMade) {
     }
     refusal.set(NotMade::ForRoom);
     let mut late = late();
-    let first = late.textures.is_empty();
-    late.refused(texture, crate::host::now_ms());
+    let first = late.refused(texture, crate::host::now_ms());
     ANY.store(true, Relaxed);
     drop(late);
     if first {
@@ -209,6 +216,8 @@ std::thread_local! {
     /// The host refuses every texture asked for on this thread for want of
     /// memory (tests).
     pub(super) static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// It refuses the colour twins of depth textures alone.
+    pub(super) static NO_TWINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -231,44 +240,68 @@ mod tests {
         assert_eq!(NotMade::of(None), NotMade::ForGood);
     }
 
-    /// The textures of a change of quality: asked for a quarter of a second later, all of them once there is room,
-    /// a card that stays full for one a turn, later each time; none is lost or asked for twice.
+    /// The textures of a change of quality, one to more than a turn takes: asked for a quarter of a second later, a card
+    /// that stays full for one a turn, later each time, and said once; all of them once there is room; none is lost or
+    /// asked for twice. (With no more than a turn takes, all are out of the list while they are asked for: one refused
+    /// again is not the first of a new shortage.)
     #[test]
     fn those_refused_are_asked_for_until_there_is_room() {
+        for many in [1, 2, MOST_A_TURN, MOST_A_TURN + 1, 70] {
+            let mut late = Late::default();
+            for texture in 1..=many {
+                assert_eq!(late.refused(texture, 1000), texture == 1, "{many}: said once");
+                assert!(!late.refused(texture, 1001));
+            }
+            assert!(late.turn(1249).is_empty());
+            // Still full: one is asked for.
+            let (mut now, mut waits) = (1250, Vec::new());
+            for turn in 0..8 {
+                let mut asked = late.turn(now);
+                assert_eq!(asked.len(), many.min(MOST_A_TURN));
+                let refused = asked.remove(0);
+                assert!(!late.refused(refused, now), "{many}: said again at turn {turn}");
+                late.turned(0, asked, true, now);
+                assert_eq!(late.textures.len(), many, "none lost");
+                assert_eq!(late.patient(), turn + 1 < PATIENCE, "{many}: turn {turn}");
+                assert!(late.turn(late.at - 1).is_empty());
+                waits.push(late.at - now);
+                now = late.at;
+            }
+            assert_eq!(waits, [500, 1000, 2000, 4000, 8000, 8000, 8000, 8000], "{many}");
+            // Room again: every submission takes some, until none waits.
+            let mut made = Vec::new();
+            while !late.textures.is_empty() {
+                let asked = late.turn(now);
+                made.extend(asked.iter().copied());
+                late.turned(asked.len() as u32, Vec::new(), false, now);
+            }
+            made.sort_unstable();
+            assert_eq!(made, (1..=many).collect::<Vec<_>>());
+            assert_eq!((late.made as usize, late.since), (many, 1000));
+            // The next shortage starts from the first wait.
+            assert!(late.refused(5, 90_000), "{many}: a new one");
+            assert_eq!((late.at, late.streak, late.made), (90_250, 0, 0));
+        }
+    }
+
+    /// A depth texture whose colour twin never finds room is made without it in the end, as before there was a wait:
+    /// alone in the list, 8 seconds after it was refused.
+    #[test]
+    fn a_depth_texture_does_not_wait_for_its_twin_for_ever() {
         let mut late = Late::default();
-        for texture in 1..=70 {
-            late.refused(texture, 1000);
-            late.refused(texture, 1001);
+        late.refused(1, 0);
+        for turn in 1..100 {
+            let now = late.at;
+            assert_eq!(late.turn(now), [1]);
+            if !late.patient() {
+                late.turned(1, Vec::new(), false, now);
+                assert_eq!((turn, now), (PATIENCE + 1, 7750));
+                return;
+            }
+            late.refused(1, now);
+            late.turned(0, Vec::new(), true, now);
         }
-        assert!(late.turn(1249).is_empty());
-        // Still full: one is asked for.
-        let (mut now, mut waits) = (1250, Vec::new());
-        for turn in 0..8 {
-            let mut asked = late.turn(now);
-            assert_eq!(asked.len(), MOST_A_TURN);
-            let refused = asked.remove(0);
-            late.refused(refused, now);
-            late.turned(0, asked, true, now);
-            assert_eq!(late.textures.len(), 70, "none lost");
-            assert_eq!(late.patient(), turn + 1 < PATIENCE);
-            assert!(late.turn(late.at - 1).is_empty());
-            waits.push(late.at - now);
-            now = late.at;
-        }
-        assert_eq!(waits, [500, 1000, 2000, 4000, 8000, 8000, 8000, 8000]);
-        // Room again: every submission takes some, until none waits.
-        let mut made = Vec::new();
-        while !late.textures.is_empty() {
-            let asked = late.turn(now);
-            made.extend(asked.iter().copied());
-            late.turned(asked.len() as u32, Vec::new(), false, now);
-        }
-        made.sort_unstable();
-        assert_eq!(made, (1..=70).collect::<Vec<_>>());
-        assert_eq!(late.made, 70);
-        // The next shortage starts from the first wait.
-        late.refused(5, 90_000);
-        assert_eq!((late.at, late.streak, late.made), (90_250, 0, 0));
+        panic!("it waits still");
     }
 
     #[test]
