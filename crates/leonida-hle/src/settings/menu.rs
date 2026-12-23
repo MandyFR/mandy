@@ -32,6 +32,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+/// Held: the picture without the colours' settings, to compare (LT on a pad, C).
+pub const COMPARE: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the menu shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -458,6 +460,27 @@ fn post_close_step(
     (false, expired_while_held)
 }
 
+/// The picture shown without its colours' settings while that is held: the
+/// key on the picture's tab, or Enter, A or the mouse on the row for it.
+fn compare(s: &mut State, held: u32) {
+    let shown = leonida_gpu::color::before_shown();
+    if !s.menu.open {
+        if shown {
+            leonida_gpu::color::show_before(false);
+        }
+        return;
+    }
+    if s.menu.look.comparing && !crate::mapmouse::primary_button_down() {
+        s.menu.look.comparing = false;
+    }
+    let free = s.menu.rebind.is_none() && s.menu.review.is_none() && s.menu.opened_with.is_none();
+    let on = free && (s.menu.look.comparing || super::look::held_to_compare(s, held));
+    if on != shown {
+        leonida_gpu::color::show_before(on);
+        show(s);
+    }
+}
+
 /// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
 /// (OR of digital button bitmasks across connected pads, excluding analog
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
@@ -471,6 +494,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
+    compare(s, held);
     // The numbers of the card "Right now", fresh about twice a second while the menu shows.
     if s.menu.open && s.menu.live_due.is_none_or(|due| now >= due) {
         s.menu.live_due = Some(now + LIVE_EVERY);
@@ -648,7 +672,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
-    let mut act = pressed;
+    // (Held, not pressed: [`compare`].)
+    let mut act = pressed & !COMPARE;
     // LB and RB pressed in the same poll (LB + RB + View, to close it):
     // no page either way. One after the other, the second turns the first
     // back (the tabs wrap around).
@@ -682,6 +707,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
     s.menu.look.drag = None;
+    s.menu.look.comparing = false;
+    leonida_gpu::color::show_before(false);
     super::set_menu_open(false);
     s.menu.opened_with = None;
     super::online::stop_typing();
@@ -778,60 +805,75 @@ pub(super) fn neural_on(def: &leonida_game::settings::Setting) -> Pick {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    // (An import or a preset may ask for more than holds the option.)
-    let to = opt.within_hold(to, super::Free::now());
-    if opt.wanted == to {
+    change_all(s, &[(o, to)]);
+}
+
+/// [`change`] of several options, the file written once.
+pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
+    // (The option, its new pick, and what it was, for the log.)
+    let mut changed: Vec<(usize, Pick, String)> = Vec::new();
+    for &(o, to) in to {
+        let opt = &mut s.opts[o];
+        // (An import or a preset may ask for more than holds the option.)
+        let to = opt.within_hold(to, super::Free::now());
+        if opt.wanted == to {
+            continue;
+        }
+        // Neural rendering is not turned on where it cannot run: why, instead.
+        if to.is_some()
+            && neural_on(opt.def) == to
+            && let Some(why) = leonida_gpu::dlssnr::missing()
+        {
+            s.menu.note = Some(why.to_owned());
+            continue;
+        }
+        changed.push((o, to, opt.text(opt.wanted)));
+        opt.wanted = to;
+        let text = to.map_or("default", |i| opt.def.choices[i].text);
+        s.file.set(opt.def.key, text, opt.def.page);
+    }
+    if changed.is_empty() {
         return;
     }
-    // Neural rendering is not turned on where it cannot run: why, instead.
-    if to.is_some()
-        && neural_on(opt.def) == to
-        && let Some(why) = leonida_gpu::dlssnr::missing()
-    {
-        s.menu.note = Some(why.to_owned());
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
-                "at once, by the layer"
-            } else {
-                "at the title's frame reset, which the layer asks for"
+    for (o, to, was) in changed {
+        let opt = &mut s.opts[o];
+        let def = opt.def;
+        let when = match opt.when(s.live) {
+            w @ (When::Now | When::Reset) if !def.target.in_block() => {
+                opt.running = to;
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+                if w == When::Now {
+                    "at once, by the layer"
+                } else {
+                    "at the title's frame reset, which the layer asks for"
+                }
+                .to_owned()
             }
-            .to_owned()
-        }
-        w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
-            QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now {
-                "at once"
-            } else {
-                "at once, by the title's frame reset"
+            w @ (When::Now | When::Reset) => {
+                opt.queued = Some(to);
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+                if w == When::Now {
+                    "at once"
+                } else {
+                    "at once, by the title's frame reset"
+                }
+                .to_owned()
             }
-            .to_owned()
+            When::Start(why) => format!("at the next start ({why})"),
+        };
+        println!(
+            "settings       menu: {} {} -> {}, {when}; {saved}",
+            def.key,
+            was,
+            opt.text(to)
+        );
+        if def.target == Target::FrameGenerator {
+            clamp_for_xefg(s);
         }
-        When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
-    if def.target == Target::FrameGenerator {
-        clamp_for_xefg(s);
     }
 }
 

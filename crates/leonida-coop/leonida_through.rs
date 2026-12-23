@@ -16,6 +16,9 @@ const BROUGHT_BACK_MS: u64 = 300;
 const OFF_ITS_PLACE_M: f32 = 2.5;
 /// How often it is looked at whether its place is free.
 const PLACE_LOOKED_AT_MS: u64 = 100;
+/// After this long only vehicles are in its way: the box of a street lamp takes in all that is under its arm, and that one
+/// stands at its player's as well.
+const THINGS_MATTER_MS: u64 = 3_000;
 /// Bodies this much into each other only touch.
 const TOUCHING_M: f32 = 0.08;
 /// An aircraft faster than this, in metres a second, and farther from this player than that runs into nothing, and so does
@@ -37,6 +40,7 @@ struct Stand {
 struct Through {
     veh: u64,
     number: u32,
+    since_ms: u64,
     /// Until when at least, and when its place was looked at last.
     until_ms: u64,
     looked_ms: u64,
@@ -45,6 +49,8 @@ struct Through {
     driven: bool,
     /// Just made: at its very place, however fast it goes.
     made: bool,
+    /// It was seen with all its parts.
+    whole: bool,
 }
 
 static THROUGH: Mutex<Vec<Through>> = Mutex::new(Vec::new());
@@ -69,14 +75,15 @@ fn let_through(base: u64, rvas: &RvaTable, veh: u64, stand: Stand, for_ms: u64, 
     if !lets_through() {
         return;
     }
-    let until_ms = hook_monotonic_ms() + for_ms;
+    let since_ms = hook_monotonic_ms();
+    let until_ms = since_ms + for_ms;
     let mut all = all_through();
     if let Some(t) = all.iter_mut().find(|t| t.veh == veh && t.number == entity_number(rvas, veh)) {
         t.until_ms = t.until_ms.max(until_ms);
         return;
     }
     all.retain(|t| t.veh != veh);
-    all.push(Through { veh, number: entity_number(rvas, veh), until_ms, looked_ms: 0, stand, driven: true, made });
+    all.push(Through { veh, number: entity_number(rvas, veh), since_ms, until_ms, looked_ms: 0, stand, driven: true, made, whole: false });
     drop(all);
     apply_entity_collision_native(base, rvas, veh, false);
 }
@@ -104,7 +111,7 @@ fn stand_of(peer: &crate::coop::RemotePeerRenderState) -> (Stand, [f32; 3]) {
 }
 
 /// A player's vehicle, right before it is driven to where they have it: whether it is put there, and is not to be driven.
-/// `rides`: this player is in it.
+/// `rides`: this player is in it; `aimed_at`: they may shoot at it, and an aircraft is solid from any distance.
 fn has_its_place(
     base: u64,
     rvas: &RvaTable,
@@ -112,6 +119,7 @@ fn has_its_place(
     (stand, goes): (Stand, [f32; 3]),
     player_at: [f32; 3],
     rides: bool,
+    aimed_at: bool,
 ) -> bool {
     if !lets_through() {
         return false;
@@ -122,7 +130,7 @@ fn has_its_place(
     let far = if is { FLIES_NEAR_M } else { FLIES_FAR_M };
     let flies = speed > FLIES_M_S
         && read_vehicle_type(veh, rvas).is_some_and(is_vehicle_aircraft_type_byte)
-        && (rides || !near(stand.at, player_at, far));
+        && (rides || !aimed_at && !near(stand.at, player_at, far));
     if flies || !near(is_at, stand.at, OFF_ITS_PLACE_M) {
         let_through(base, rvas, veh, stand, BROUGHT_BACK_MS, false);
     }
@@ -156,7 +164,10 @@ fn step_through(base: u64, rvas: &RvaTable, mine: u64) {
     let mut held = Vec::new();
     let mut look = Vec::new();
     all_through().retain_mut(|t| {
-        if !still_stands(base, rvas, t.veh, t.number) {
+        let whole = is_all_there(base, rvas, t.veh, t.number);
+        t.whole |= whole;
+        // (One just made may not have them all yet; one that had them and has them no more is on its way out.)
+        if !whole && (t.whole || !stays(base, rvas, t.veh, t.number)) {
             return false;
         }
         if t.veh == mine {
@@ -168,16 +179,16 @@ fn step_through(base: u64, rvas: &RvaTable, mine: u64) {
         }
         if now_ms >= t.until_ms && now_ms.saturating_sub(t.looked_ms) >= PLACE_LOOKED_AT_MS {
             t.looked_ms = now_ms;
-            look.push((t.veh, t.stand));
+            look.push((t.veh, t.stand, now_ms.saturating_sub(t.since_ms) < THINGS_MATTER_MS));
         }
         true
     });
     for (veh, stand) in held {
         put_at(base, rvas, veh, &stand, [0.0; 3]);
     }
-    for (veh, stand) in look {
+    for (veh, stand, things) in look {
         let is_there = trainer::read_entity_basis_and_pos(veh, rvas).is_some_and(|(_, _, _, at)| near(at, stand.at, OFF_ITS_PLACE_M));
-        if is_there && what_is_in_the_way(base, rvas, veh, &stand).is_none() {
+        if is_there && what_is_in_the_way(base, rvas, veh, &stand, things).is_none() {
             all_through().retain(|t| t.veh != veh);
             solid.push(veh);
         }
@@ -190,7 +201,7 @@ fn step_through(base: u64, rvas: &RvaTable, mine: u64) {
 /// The session is over: whatever is left is as solid as any.
 fn nothing_goes_through(base: u64, rvas: &RvaTable) {
     let all = std::mem::take(&mut *all_through());
-    for t in all.into_iter().filter(|t| still_stands(base, rvas, t.veh, t.number)) {
+    for t in all.into_iter().filter(|t| is_all_there(base, rvas, t.veh, t.number)) {
         apply_entity_collision_native(base, rvas, t.veh, true);
     }
 }
@@ -239,8 +250,8 @@ impl Body {
     }
 }
 
-/// A vehicle or a thing that is where `veh` is to stand. (People get out of the way by themselves.)
-fn what_is_in_the_way(base: u64, rvas: &RvaTable, veh: u64, stand: &Stand) -> Option<u64> {
+/// A vehicle, or one of the `things` too, that is where `veh` is to stand. (People get out of the way by themselves.)
+fn what_is_in_the_way(base: u64, rvas: &RvaTable, veh: u64, stand: &Stand, things: bool) -> Option<u64> {
     let size = read_entity_model_bounds(veh);
     let its = Body::of(size, stand);
     let reach = its.half[0].hypot(its.half[1]);
@@ -249,7 +260,8 @@ fn what_is_in_the_way(base: u64, rvas: &RvaTable, veh: u64, stand: &Stand) -> Op
     not.extend(hidden);
     // (Those that run into nothing themselves are in nobody's way.)
     not.extend(all_through().iter().map(|t| t.veh));
-    [rvas.vehicle_pool, rvas.object_pool].into_iter().find_map(|pool| {
+    let pools = if things { vec![rvas.vehicle_pool, rvas.object_pool] } else { vec![rvas.vehicle_pool] };
+    pools.into_iter().find_map(|pool| {
         // (As far as the middle of a lorry beside it may be.)
         let around = trainer::find_nearby_entities_in_pool(base, rvas, pool, stand.at, reach + 9.0, &not, 24);
         around.into_iter().map(|a| a.1).find(|other| {
@@ -268,7 +280,7 @@ fn places_of_the_others(base: u64, rvas: &RvaTable) -> Vec<[f32; 3]> {
     if !lets_through() {
         return Vec::new();
     }
-    let vehicles: Vec<u64> = theirs().iter().filter(|t| still_stands(base, rvas, t.veh, t.number)).map(|t| t.veh).collect();
+    let vehicles: Vec<u64> = theirs().iter().filter(|t| is_all_there(base, rvas, t.veh, t.number)).map(|t| t.veh).collect();
     let mut places = Vec::new();
     for (veh, (_, ahead, _, at)) in vehicles.into_iter().filter_map(|v| Some((v, trainer::read_entity_basis_and_pos(v, rvas)?))) {
         let (low, high) = read_entity_model_bounds(veh);
@@ -333,7 +345,7 @@ mod leonida_through_tests {
     fn for_ms(t: &fake_title::Title, veh: u64, stand: Stand, goes: [f32; 3], ms: u64, mut look: impl FnMut()) {
         let until = hook_monotonic_ms() + ms;
         while hook_monotonic_ms() < until {
-            has_its_place(BASE, &t.table, veh, (stand, goes), FAR, false);
+            has_its_place(BASE, &t.table, veh, (stand, goes), FAR, false, false);
             step_through(BASE, &t.table, 0);
             look();
             std::thread::sleep(Duration::from_millis(8));
@@ -377,6 +389,19 @@ mod leonida_through_tests {
         assert!(solid(theirs) && !goes_through(theirs));
     }
 
+    /// A street lamp's arm hangs over the place, here and at its player's.
+    #[test]
+    fn a_thing_that_was_always_there_does_not_make_a_ghost_of_it() {
+        let t = fresh();
+        let lamp = t.make(Kind::Object, HERE);
+        assert!(trainer::safe_write::<u64>((lamp + 0x20) as usize, model(1, [3.0, 0.5, 5.0], 0)));
+        let theirs = make(&t, HERE, model(0, [1.0, 2.4, 0.7], 0));
+        made_in_its_place(BASE, &t.table, theirs, at(HERE));
+        for_ms(&t, theirs, at(HERE), [0.0; 3], 2_700, || assert!(!solid(theirs)));
+        for_ms(&t, theirs, at(HERE), [0.0; 3], 700, || {});
+        assert!(solid(theirs));
+    }
+
     #[test]
     fn one_brought_back_from_elsewhere_touches_nothing_on_the_way() {
         let t = fresh();
@@ -384,9 +409,9 @@ mod leonida_through_tests {
         for_ms(&t, theirs, at(HERE), [0.0; 3], 60, || assert!(solid(theirs)));
         // A fast one a little late is driven there as ever.
         let ahead = at([HERE[0] + 1.5, HERE[1], HERE[2]]);
-        assert!(!has_its_place(BASE, &t.table, theirs, (ahead, [30.0, 0.0, 0.0]), FAR, false) && solid(theirs));
+        assert!(!has_its_place(BASE, &t.table, theirs, (ahead, [30.0, 0.0, 0.0]), FAR, false, false) && solid(theirs));
         let to = [HERE[0] + 9.0, HERE[1], HERE[2]];
-        assert!(has_its_place(BASE, &t.table, theirs, (at(to), [0.0; 3]), FAR, false));
+        assert!(has_its_place(BASE, &t.table, theirs, (at(to), [0.0; 3]), FAR, false, false));
         assert!(!solid(theirs) && (place(theirs)[0] - to[0]).abs() < 0.02);
         for_ms(&t, theirs, at(to), [0.0; 3], 700, || {});
         assert!(solid(theirs));
@@ -397,7 +422,9 @@ mod leonida_through_tests {
         let t = fresh();
         let plane = make(&t, HERE, model(1, [8.0, 7.0, 2.0], 1));
         let goes = [0.0, 118.0, 0.0];
-        let flies = |player: [f32; 3], rides: bool| has_its_place(BASE, &t.table, plane, (at(HERE), goes), player, rides);
+        let flies = |player: [f32; 3], rides: bool| has_its_place(BASE, &t.table, plane, (at(HERE), goes), player, rides, false);
+        // Where they shoot at each other a rocket has something to hit.
+        assert!(!has_its_place(BASE, &t.table, plane, (at(HERE), goes), FAR, false, true) && solid(plane));
         assert!(!flies([HERE[0] + 30.0, HERE[1], HERE[2]], false) && solid(plane), "beside this player it is there");
         assert!(!flies(FAR, false) && !solid(plane), "driven as ever, through the trees");
         for_ms(&t, plane, at(HERE), goes, 500, || assert!(!solid(plane)));
@@ -407,7 +434,7 @@ mod leonida_through_tests {
         // The one this player rides in, wherever it is.
         assert!(!flies(HERE, true) && !solid(plane));
         let car = make(&t, HERE, model(0, [1.0, 2.4, 0.7], 0));
-        assert!(!has_its_place(BASE, &t.table, car, (at(HERE), goes), FAR, false) && solid(car), "a car is no plane");
+        assert!(!has_its_place(BASE, &t.table, car, (at(HERE), goes), FAR, false, false) && solid(car), "a car is no plane");
     }
 
     #[test]

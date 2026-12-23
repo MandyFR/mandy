@@ -138,29 +138,30 @@ fn train_is_whole(base: u64, rvas: &RvaTable, parts: PartsOf, veh: u64) -> bool 
     end(veh, WAGON_BEFORE).and_then(|first| end(first, NEXT_WAGON)).is_some()
 }
 
-/// The vehicles the title was asked for lately, with their numbers: for a title whose mark cannot be read.
-static ASKED_AWAY: Mutex<Vec<(u64, u32, u64)>> = Mutex::new(Vec::new());
-const ASKED_FOR_MS: u64 = 10_000;
+/// The vehicles the title was asked for, with their numbers, for as long as they stand there: of one whose mark cannot be
+/// read the title queues every request, so a second one is never made.
+static ASKED_AWAY: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
-fn asked_lately(veh: u64, number: u32, now_ms: u64) -> bool {
+fn asked_already(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
     let mut asked = ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner());
-    asked.retain(|a| now_ms.saturating_sub(a.2) < ASKED_FOR_MS);
-    asked.iter().any(|a| (a.0, a.1) == (veh, number))
+    asked.retain(|a| {
+        entity_number(rvas, a.0) == a.1 && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, a.0)
+    });
+    asked.contains(&(veh, number))
 }
 
 /// The one gate before the title is asked to take a vehicle away: whether it may be, right now. True is for one call, made
 /// at once: the vehicle counts as asked for from then on. `number`: the title's number of it when it was seen.
 fn may_be_taken(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
-    let now_ms = hook_monotonic_ms();
     match standing(base, rvas, veh, number) {
         Standing::Gone | Standing::Going => false,
         Standing::Loose => {
             leave_loose_wagon(base, rvas, veh, number);
             false
         }
-        Standing::Whole if asked_lately(veh, number, now_ms) => false,
+        Standing::Whole if asked_already(base, rvas, veh, number) => false,
         Standing::Whole => {
-            ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).push((veh, number, now_ms));
+            ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).push((veh, number));
             true
         }
     }
@@ -185,7 +186,7 @@ fn that_can_go(base: u64, rvas: &RvaTable, ptrs: &[u64]) -> Vec<(u64, u32)> {
             if is == Standing::Loose {
                 leave_loose_wagon(base, rvas, ptr, number);
             }
-            is == Standing::Whole && !asked_lately(ptr, number, hook_monotonic_ms())
+            is == Standing::Whole && !asked_already(base, rvas, ptr, number)
         } else {
             can_go_as(base, rvas, ptr, number)
         };

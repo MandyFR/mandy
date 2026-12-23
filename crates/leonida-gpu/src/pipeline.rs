@@ -778,6 +778,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Whether pipelines wait to be made: those the title created, or those made ahead of it (`make::from_the_book`). What the
+/// opening film hides at a start with new shaders (`leonida_hle::modules::bink`).
+pub fn still_making() -> bool {
+    making() != 0
+}
+
 /// Pipelines the driver really compiled (a making of 20 ms or more) in about
 /// the last two seconds: what the F3 pill shows as compiling. [`making`]
 /// counts the queue, which also holds pipelines that come from the driver's

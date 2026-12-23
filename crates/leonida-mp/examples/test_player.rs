@@ -31,6 +31,8 @@ mod share;
 mod sim_host;
 #[path = "test_player/spoken.rs"]
 mod spoken;
+#[path = "test_player/throws.rs"]
+mod throws;
 #[path = "test_player/visit.rs"]
 mod visit;
 #[path = "test_player/wears.rs"]
@@ -103,6 +105,11 @@ Faux joueur de test pour le multijoueur.
                                  un tour de 19 s, recommencé
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
+                      lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate
+                                 à 5 s, 5 feux puis 6, tous éteints à 20 s), une grenade 12 m devant (à
+                                 22 s, éclate à 25 s), une bombe collante 10 m devant (à 30 s, éclate à
+                                 35 s) ; un tour de 40 s, recommencé. L'objet qui vole a le modèle du
+                                 dernier que l'hôte a lancé : lancez-en un d'abord, ou --objet 0xCLE
                       cadeau     propose une arme à l'hôte jusqu'à sa réponse, puis de l'argent
                       loin       reste à 300 m de l'hôte ; quand il vient (F4 > Ensemble > Aller à),
                                  le touche 10 s plus tard et dit si sa vie a baissé (il faut que les
@@ -139,6 +146,7 @@ pub enum Scenario {
     Heights,
     Things,
     Gift,
+    Throw,
     Far,
     Borrow,
     Ride,
@@ -170,6 +178,7 @@ impl Scenario {
             "hauteur" => Self::Heights,
             "objets" => Self::Things,
             "cadeau" => Self::Gift,
+            "lance" => Self::Throw,
             "loin" => Self::Far,
             "emprunt" => Self::Borrow,
             "passager" => Self::Ride,
@@ -559,6 +568,7 @@ mod tests {
         assert_eq!(Scenario::parse("hauteur"), Some(Scenario::Heights));
         assert_eq!(Scenario::parse("hostile-partage"), Some(Scenario::HostileShare));
         assert_eq!(Scenario::parse("loin"), Some(Scenario::Far));
+        assert_eq!(Scenario::parse("lance"), Some(Scenario::Throw));
         assert_eq!(Scenario::parse("emprunt"), Some(Scenario::Borrow));
         assert_eq!((c.outfit, c.places, c.ride), (Outfit::Own, PLACES, None));
         let Ok(Command::Join(c)) =

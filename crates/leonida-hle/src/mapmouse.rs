@@ -761,6 +761,20 @@ fn physical_button(vk: u16, swapped: bool) -> u16 {
     }
 }
 
+/// Whether the button the window's messages call `vk` is down now.
+fn button_down(vk: u16) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: a plain system query.
+    let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
+    // SAFETY: a plain key state query.
+    unsafe { GetAsyncKeyState(i32::from(physical_button(vk, swapped))) < 0 }
+}
+
+/// Whether the mouse's primary button is down now.
+pub(crate) fn primary_button_down() -> bool {
+    button_down(0x01)
+}
+
 #[derive(Debug)]
 struct Ui {
     /// The map was open at the last look.
@@ -802,17 +816,9 @@ impl Ui {
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
-                // SAFETY: a plain system query.
-                let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
-                // SAFETY: plain key state queries.
-                let down = |vk: u16| unsafe {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(physical_button(
-                        vk, swapped,
-                    ))) < 0
-                };
-                self.swallow_lmb = down(0x01);
-                self.swallow_rmb = down(0x02);
-                self.swallow_mmb = down(0x04);
+                self.swallow_lmb = button_down(0x01);
+                self.swallow_rmb = button_down(0x02);
+                self.swallow_mmb = button_down(0x04);
             }
         }
         on_map

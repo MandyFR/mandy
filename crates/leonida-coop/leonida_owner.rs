@@ -36,19 +36,99 @@ const BLAST_BY: u64 = 0x08;
 const BLAST_OF: u64 = 0x10;
 
 /// The title's ways to be kept from harm, by their bits: flames, crashes and falls, explosions, steam and smoke.
-const FLAMES: u32 = 1 << 1;
+const FIRE: u32 = 1 << 1;
 const CRASHES: u32 = 1 << 2;
 const BLASTS: u32 = 1 << 6;
 const STEAM_AND_SMOKE: u32 = 1 << 8 | 1 << 9;
+const ANYTHING: u32 = 1 << 4;
 /// All of them: rounds, blows and what flies too.
-const PROOFS: u32 = 1 | FLAMES | CRASHES | 1 << 3 | 1 << 4 | BLASTS | STEAM_AND_SMOKE | 1 << 11;
+const PROOFS: u32 = 1 | FIRE | CRASHES | 1 << 3 | ANYTHING | BLASTS | STEAM_AND_SMOKE | 1 << 11;
+/// Those of a vehicle that burns, by its owner's word: the title lights none that flames, or anything, cannot harm.
+const PROOFS_OF_ONE_THAT_BURNS: u32 = PROOFS & !(FIRE | ANYTHING);
+
+/// In an entity: the mark that it burns.
+const ENTITY_BURNS: (u64, u8) = (0xB1, 4);
+
+/// Said with an explosion's kind: it was a vehicle of who tells of it that blew up.
+const OF_A_VEHICLE: i32 = 0x80;
+/// The one here is this near to where theirs blew up.
+const BLOWS_UP_WITH_M: f32 = 4.0;
+
+/// Whether the title has all of `veh` still: one it is taking away keeps its number and its place in the tables for some
+/// updates while its parts go, and is not to be touched meanwhile (`leonida_removal.rs`).
+fn is_all_there(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
+    stays(base, rvas, veh, number) && PartsOf::of(base, rvas).vehicle.is_none_or(|part_of| part_of(number) > 0x10000)
+}
+
+/// The same of one just made, which may not have all its parts yet: nobody has asked it away.
+fn stays(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
+    standing(base, rvas, veh, number) == Standing::Whole && !asked_already(base, rvas, veh, number)
+}
+
+/// Lights an entity's fire, as the title's scripts do.
+fn light_entity(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    let rva = rvas.leonida_rva("light_entity_fire");
+    if entity <= 0x10000 || rva == 0 {
+        return false;
+    }
+    // SAFETY: the title's own function: `(entity, how large, which bone, marks)`, -1 for no bone in particular.
+    let light: extern "system" fn(u64, f32, i32, u32) = unsafe { std::mem::transmute((base + rva) as usize) };
+    light(entity, 1.0, -1, 0);
+    true
+}
+
+/// Puts an entity's fire out, at once.
+fn put_out_entity(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    let rva = rvas.leonida_rva("put_out_entity_fire");
+    let Some(handle) = Some(entity).filter(|e| *e > 0x10000 && rva != 0).and_then(|e| get_entity_script_handle(base, rvas, e)) else {
+        return false;
+    };
+    // SAFETY: the title's own function, below its script command: `(which, at once, ...)`.
+    let put_out: extern "system" fn(*const trainer::ScriptHandle, u32, u32) = unsafe { std::mem::transmute((base + rva) as usize) };
+    put_out(&handle, 1, 0);
+    true
+}
+
+/// These are about to be asked away, or their addresses are another's by now: nothing more is done with them.
+fn forget_vehicles(ptrs: &[u64]) {
+    all_through().retain(|t| !ptrs.contains(&t.veh));
+    let forgotten = {
+        let mut all = theirs();
+        let n = all.len();
+        all.retain(|t| !ptrs.contains(&t.veh));
+        n != all.len()
+    };
+    if forgotten && harm_is_the_owners() {
+        tell_the_gates();
+    }
+}
+
+/// Player `peer` says that a vehicle of theirs blew up at `at`, one they were not in: whether there is one here for it, which
+/// then blows up as well.
+fn blows_up_with(base: u64, rvas: &RvaTable, peer: u32, at: [f32; 3], now_ms: u64) -> bool {
+    let off = |t: &Theirs| {
+        let there = trainer::read_entity_basis_and_pos(t.veh, rvas).map(|(_, _, _, p)| p);
+        there.filter(|p| near(*p, at, BLOWS_UP_WITH_M)).map(|p| (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f32>())
+    };
+    let veh = {
+        let mut all = theirs();
+        let its = all.iter_mut().filter(|t| t.owner == peer && t.blown_up_ms.is_none() && is_all_there(base, rvas, t.veh, t.number));
+        let Some((_, t)) = its.filter_map(|t| Some((off(t)?, t))).min_by(|a, b| a.0.total_cmp(&b.0)) else { return false };
+        t.blown_up_ms = Some(now_ms);
+        t.veh
+    };
+    tell_the_gates();
+    let _ = call_damage_proof(base, rvas, veh, false);
+    blow_up(base, rvas, veh);
+    true
+}
 
 /// The explosion of a vehicle, of which its owner said that it blew up, takes no longer than this.
 const BLOWS_UP_MS: u64 = 6_000;
 /// Said longer ago than this, it blew up before the one here was made: that one is not blown up again.
 const JUST_SAID_MS: u64 = 5_000;
 /// How often what stands for a vehicle is looked at for harm its owner did not speak of.
-const LOOKED_AT_MS: u64 = 250;
+const HARM_LOOKED_AT_MS: u64 = 250;
 /// Not repaired more often than this, and no more times in a row than that.
 const MENDED_MS: u64 = 1_000;
 const MENDED_TIMES: u8 = 3;
@@ -346,7 +426,7 @@ fn step_harm(base: u64, rvas: &RvaTable, now: &HarmNow) {
     let mut released = Vec::new();
     let mut all = theirs();
     all.retain(|t| {
-        if !still_stands(base, rvas, t.veh, t.number) {
+        if !is_all_there(base, rvas, t.veh, t.number) {
             return false;
         }
         // This player has its wheel, or was the last to leave it; or a player who had borrowed one of this world has left
@@ -359,7 +439,7 @@ fn step_harm(base: u64, rvas: &RvaTable, now: &HarmNow) {
         !mine && !given_back
     });
     for &TheirVehicle { peer, veh, net_id, .. } in now.vehicles {
-        if veh <= 0x10000 || now.is_mine(veh) || !still_stands(base, rvas, veh, entity_number(rvas, veh)) {
+        if veh <= 0x10000 || now.is_mine(veh) || !is_all_there(base, rvas, veh, entity_number(rvas, veh)) {
             continue;
         }
         match all.iter_mut().find(|t| t.veh == veh) {
@@ -383,7 +463,7 @@ fn step_harm(base: u64, rvas: &RvaTable, now: &HarmNow) {
         if let Some((v, word)) = has_it.zip(words.iter().find(its)).filter(|(_, w)| w.said_ms != t.of_ms) {
             show_harm(base, rvas, &mut t, word, now, v.spares_me);
         }
-        if kept && now.now_ms.saturating_sub(t.looked_ms) >= LOOKED_AT_MS {
+        if kept && now.now_ms.saturating_sub(t.looked_ms) >= HARM_LOOKED_AT_MS {
             t.looked_ms = now.now_ms;
             undo_harm(base, rvas, &mut t, now.now_ms);
         }
@@ -422,13 +502,13 @@ fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &Harm
         t.blown_up_ms = None;
         // (The engine takes it all off for a fire to be seen.)
         let burns = word.snap.damage_flags & VEH_DMG_FLAG_ON_FIRE != 0;
-        keep_from(base, rvas, t.veh, if burns { PROOFS & !FLAMES } else { PROOFS });
+        keep_from(base, rvas, t.veh, if burns { PROOFS_OF_ONE_THAT_BURNS } else { PROOFS });
     }
 }
 
 /// Has the title blow it up, as it does a vehicle of its own: who sits in it, what it looks like after, and what stands
 /// near are the title's to see to.
-fn blow_up(base: u64, rvas: &RvaTable, veh: u64) {
+pub(crate) fn blow_up(base: u64, rvas: &RvaTable, veh: u64) {
     let at = trainer::read_entity_basis_and_pos(veh, rvas).map(|(_, _, _, p)| p);
     if let Some(at) = at {
         // (The one its owner's PC has told already.)
@@ -451,7 +531,12 @@ fn undo_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, now_ms: u64) {
     }
     let said = t.shown;
     let burns = said.damage_flags & VEH_DMG_FLAG_ON_FIRE != 0;
-    keep_from(base, rvas, t.veh, if burns { PROOFS & !FLAMES } else { PROOFS });
+    let proofs = if burns { PROOFS_OF_ONE_THAT_BURNS } else { PROOFS };
+    keep_from(base, rvas, t.veh, proofs);
+    if burns && !is_entity_on_fire_safe(base, rvas, t.veh) {
+        // (Theirs burns still.)
+        let _ = light_entity(base, rvas, t.veh);
+    }
     let [doors, tires, _, flags] = t.has_more_than(read_veh_damage_snapshot(base, rvas, t.veh, false));
     if flags & VEH_DMG_FLAG_ON_FIRE != 0 {
         let _ = stop_entity_fire_safe(base, rvas, t.veh);
@@ -476,7 +561,7 @@ fn undo_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, now_ms: u64) {
     // What its owner's does have, again.
     (t.shown, t.repaired) = (Default::default(), false);
     apply_remote_veh_damage_snapshot(base, rvas, t.veh, &mut t.shown, &mut t.repaired, said);
-    keep_from(base, rvas, t.veh, if burns { PROOFS & !FLAMES } else { PROOFS });
+    keep_from(base, rvas, t.veh, proofs);
     if let Ok(mut told) = COOP_PEER_VEH_FLAGS.try_lock() {
         // (Its doors and lamps are told again.)
         told.retain(|f| f.1 != t.veh);
@@ -509,14 +594,15 @@ fn keep_from(base: u64, rvas: &RvaTable, entity: u64, bits: u32) {
     }
 }
 
-/// Another player's character here is hurt by this player alone, and only where that is found and sent: never by a fall, a
-/// car, fire; in a vehicle not by an explosion either, which takes the vehicle, at its owner's.
+/// Another player's character here is hurt by this player's rounds and blows alone, and only where that is found and sent:
+/// never by a fall, a car, fire, or an explosion, which each finds at home.
 fn keep_character_from_harm(base: u64, rvas: &RvaTable, ped: u64, hurt_by_me: bool) {
     if !hurt_by_me || !harm_is_the_owners() {
         return;
     }
     let sits = read_ped_vehicle_ptr(base, rvas, ped).is_some();
-    let bits = FLAMES | CRASHES | STEAM_AND_SMOKE | if sits { BLASTS } else { 0 };
+    // (A blast is found by who stands in it: `leonida_blasts.rs`.)
+    let bits = FIRE | CRASHES | STEAM_AND_SMOKE | if sits || blasts_are_found_at_home() { BLASTS } else { 0 };
     keep_from(base, rvas, ped, bits);
 }
 
@@ -536,6 +622,9 @@ enum Blast {
     Theirs,
     /// Of this player's own vehicle: told as what became of it.
     OwnVehicle(u64),
+    /// Of a vehicle of this game that is not told of, as one of the player's own they left for another: told as a
+    /// vehicle's.
+    OfAnother,
     /// Any other: told as it is.
     Here,
 }
@@ -550,8 +639,10 @@ fn whose_blast(base: u64, rvas: &RvaTable, blast: u64, own: u64) -> Blast {
         return Blast::OwnVehicle(of);
     }
     // (The host's traffic, too, is only shown here: a car of it that blows up does so at the host's.)
-    let shown = is_theirs(of) || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, of) && made_here(rvas, of);
-    if shown { Blast::Theirs } else { Blast::Here }
+    if is_theirs(of) || made_here(rvas, of) {
+        return Blast::Theirs;
+    }
+    if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, of) { Blast::OfAnother } else { Blast::Here }
 }
 
 /// An explosion of this player's own vehicle: when it was, where, its kind, and whether the vehicle was seen wrecked since.
@@ -701,7 +792,7 @@ fn forget_harm(base: u64, rvas: &RvaTable) {
 
 #[cfg(test)]
 mod leonida_owner_tests {
-    use super::fake_title::{BASE, Kind, proofs, set_proofs, title};
+    use super::fake_title::{BASE, Kind, place, proofs, set_proofs, title};
     use super::*;
     use crate::coop::{VEH_DMG_FLAG_ON_FIRE, VEH_DMG_FLAG_WRECKED, VehDamageSnapshot};
 
@@ -742,8 +833,8 @@ mod leonida_owner_tests {
         }
         with(veh, |h| h.dents += 1);
         let dents = harm(veh).dents;
-        if dents > 20 && proofs(veh) & FLAMES == 0 {
-            with(veh, |h| h.burns = true);
+        if dents > 20 {
+            set_alight(veh, 1.0, 0, 0);
         }
         if dents > 200 {
             blow_up_detour(veh, 0, 0, &[0; 3]);
@@ -753,7 +844,8 @@ mod leonida_owner_tests {
     extern "system" fn blows_up(veh: u64, _: u32, _: u64, with_what: *const [u64; 3]) {
         // SAFETY: what the engine gives the title.
         assert_eq!(unsafe { *with_what }, [0; 3]);
-        with(veh, |h| (h.blown_up, h.burns) = (h.blown_up + 1, true));
+        with(veh, |h| h.blown_up += 1);
+        mark(veh, true);
         PARTS[fake_title::number(veh) as usize % PARTS.len()][2].store(4, Ordering::SeqCst);
     }
 
@@ -761,21 +853,26 @@ mod leonida_owner_tests {
         &raw const PARTS[number as usize % PARTS.len()] as u64
     }
 
-    extern "system" fn burns(veh: u64) -> u8 {
-        u8::from(harm(veh).burns)
+    /// The mark the title has on one that burns.
+    fn mark(veh: u64, on: bool) {
+        with(veh, |h| h.burns = on);
+        assert!(trainer::safe_write::<u8>((veh + ENTITY_BURNS.0) as usize, if on { ENTITY_BURNS.1 } else { 0 }));
     }
 
-    extern "system" fn set_alight(veh: u64) {
-        with(veh, |h| h.burns = true);
+    /// The title lights one that flames can harm, and no other.
+    extern "system" fn set_alight(veh: u64, _: f32, _: i32, _: u32) {
+        if proofs(veh) & (FIRE | ANYTHING) == 0 {
+            mark(veh, true);
+        }
     }
 
-    extern "system" fn put_out(of: *const Align16U32x4) {
+    extern "system" fn put_out(of: *const trainer::ScriptHandle, _: u32, _: u32) {
         // SAFETY: as above.
-        let of = unsafe { (*of).0 };
-        with(u64::from(of[0]) | u64::from(of[1]) << 32, |h| h.burns = false);
+        mark(unsafe { (*of).0[0] }, false);
     }
 
     extern "system" fn repair(veh: u64) -> u64 {
+        mark(veh, false);
         with(veh, |h| *h = Harm { veh, mended: h.mended + 1, blown_up: h.blown_up, ..Harm::default() });
         PARTS[fake_title::number(veh) as usize % PARTS.len()][2].store(0, Ordering::SeqCst);
         0
@@ -790,9 +887,8 @@ mod leonida_owner_tests {
         let mut t = title();
         let of = |f: *const ()| f as u64 - BASE;
         t.table.fn_get_veh_damage_comp = of(part_of as *const ());
-        t.table.fn_is_entity_on_fire = of(burns as *const ());
-        t.table.fn_start_entity_fire = of(set_alight as *const ());
-        t.table.fn_stop_entity_fire_handle = of(put_out as *const ());
+        t.table.leonida_set_rva("light_entity_fire", of(set_alight as *const ()));
+        t.table.leonida_set_rva("put_out_entity_fire", of(put_out as *const ()));
         t.table.fn_vehicle_repair_silent = of(repair as *const ());
         t.table.fn_get_script_handle_for_entity = of(handle_of as *const ());
         // (The title's function starts with the gate once that is in.)
@@ -871,7 +967,7 @@ mod leonida_owner_tests {
         let mut s = Scene::new();
         s.update(16);
         // It burns, whatever kept it from that; and then a door is off, and it is a wreck: the water does not ask.
-        set_alight(s.car);
+        mark(s.car, true);
         (0..20).for_each(|_| s.update(16));
         assert!(!harm(s.car).burns && harm(s.car).mended == 0);
         PARTS[fake_title::number(s.car) as usize % PARTS.len()][2].store(4, Ordering::SeqCst);
@@ -901,7 +997,7 @@ mod leonida_owner_tests {
         note_made(&s.t.table, traffic);
         let of_the_streets = s.t.make(Kind::Vehicle, HERE);
         assert_eq!([blast(s.car), blast(traffic)], [Blast::Theirs; 2], "neither the friend's nor the host's traffic");
-        assert_eq!([blast(own), blast(of_the_streets), blast(0)], [Blast::OwnVehicle(own), Blast::Here, Blast::Here]);
+        assert_eq!([blast(own), blast(of_the_streets), blast(0)], [Blast::OwnVehicle(own), Blast::OfAnother, Blast::Here]);
     }
 
     #[test]
@@ -911,7 +1007,10 @@ mod leonida_owner_tests {
         s.says(VEH_DMG_FLAG_ON_FIRE);
         (0..60).for_each(|_| s.update(16));
         assert!(harm(s.car).burns && harm(s.car).blown_up == 0, "theirs burns");
-        assert_eq!(proofs(s.car) & PROOFS, PROOFS & !FLAMES, "and nothing else harms it");
+        assert_eq!(proofs(s.car) & PROOFS, PROOFS_OF_ONE_THAT_BURNS, "and nothing else harms it");
+        mark(s.car, false);
+        (0..30).for_each(|_| s.update(16));
+        assert!(harm(s.car).burns, "for as long as theirs does");
         s.says(VEH_DMG_FLAG_ON_FIRE | VEH_DMG_FLAG_WRECKED);
         s.update(16);
         assert_eq!(harm(s.car).blown_up, 1, "at the update that hears of it");
@@ -934,6 +1033,56 @@ mod leonida_owner_tests {
         s.says(crate::coop::VEH_DMG_FLAG_REPAIRED);
         (0..60).for_each(|_| s.update(16));
         assert_eq!(proofs(s.car) & PROOFS, PROOFS);
+    }
+
+    /// The title takes a vehicle away over some updates: its number and its place are there still, and parts of it are not.
+    #[test]
+    fn one_on_its_way_out_is_not_touched() {
+        for how in 0..3 {
+            let mut s = Scene::new();
+            s.update(16);
+            let stand = Stand { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at: HERE };
+            made_in_its_place(BASE, &s.t.table, s.car, stand);
+            step_through(BASE, &s.t.table, 0);
+            match how {
+                0 => fake_title::mark_going(s.car),
+                1 => {
+                    fake_title::mark_going(s.car);
+                    fake_title::take_parts(s.car);
+                }
+                // By the session itself.
+                _ => {
+                    s.t.takes_its_time(true);
+                    despawn_any_entities(BASE, &s.t.table, &[s.car], s.me, 0, &[]);
+                }
+            }
+            s.t.did();
+            set_proofs(s.car, 0);
+            mark(s.car, true);
+            for _ in 0..200 {
+                s.update(16);
+                step_through(BASE, &s.t.table, 0);
+            }
+            let had = harm(s.car);
+            assert_eq!((s.t.did(), proofs(s.car), had.burns, had.mended), (vec![], 0, true, 0), "case {how}");
+            assert!(!is_theirs(s.car) && !goes_through(s.car));
+        }
+    }
+
+    /// A friend leaves their car of the F4 menu, takes another and shoots the first: they tell of the explosion alone.
+    #[test]
+    fn a_car_they_left_blows_up_with_theirs() {
+        let mut s = Scene::new();
+        s.by_them = false;
+        s.update(16);
+        let at = place(s.car);
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, [at[0] + 6.0, at[1], at[2]], s.now_ms), "elsewhere");
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND + 1, at, s.now_ms), "somebody else's");
+        assert!(blows_up_with(BASE, &s.t.table, FRIEND, [at[0] + 0.5, at[1], at[2] + 0.5], s.now_ms));
+        assert_eq!(harm(s.car).blown_up, 1);
+        assert!(!blows_up_with(BASE, &s.t.table, FRIEND, at, s.now_ms), "once");
+        (0..100).for_each(|_| s.update(16));
+        assert_eq!((harm(s.car).blown_up, harm(s.car).mended), (1, 0), "and it stays a wreck");
     }
 
     #[test]
@@ -1012,8 +1161,9 @@ mod leonida_owner_tests {
         let friend = s.t.make(Kind::Ped, HERE);
         keep_character_from_harm(BASE, &s.t.table, friend, true);
         let on_foot = proofs(friend);
-        assert_eq!(on_foot & (FLAMES | CRASHES), FLAMES | CRASHES);
-        assert_eq!(on_foot & (1 | 1 << 3 | BLASTS | 1 << 11), 0, "rounds, blows, a grenade");
+        assert_eq!(on_foot & (FIRE | CRASHES), FIRE | CRASHES);
+        assert_eq!(on_foot & (1 | 1 << 3 | ANYTHING), 0, "rounds and blows");
+        assert_eq!(on_foot & BLASTS, BLASTS, "a grenade is found by who stands beside it");
         s.t.sit(friend, s.car, 0);
         keep_character_from_harm(BASE, &s.t.table, friend, true);
         assert_eq!((proofs(friend) & BLASTS, proofs(friend) & 1), (BLASTS, 0), "a rocket takes the car, at its owner's");

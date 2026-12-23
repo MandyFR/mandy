@@ -6671,6 +6671,10 @@ extern "system" fn can_attacker_damage_victim_detour(
             for (dst, src) in proxies.iter_mut().zip(COOP_PVP_PROXY_PEDS.iter()) {
                 *dst = src.load(Ordering::Relaxed);
             }
+            // Leonida: an explosion or a fire is found by who stands in it (`leonida_blasts.rs`).
+            if let Some(may) = may_blast_between_players(attacker, weapon_info, victim, coop_local, &proxies) {
+                return u8::from(may);
+            }
             if let Some(may) = may_hurt_between_players(attacker, victim, coop_local, &proxies) {
                 return u8::from(may);
             }
@@ -30273,27 +30277,16 @@ fn worldprobe_raycast_ground(
     worldprobe_raycast_with_flags(base, rvas, exclude_ent, origin, dir, max_dist, 0x11)
 }
 
-/// W9C: Starts a live timed world fire (`start_script_fire_timed`, main-thread safe) at `pos`.
+/// Lights a fire on the ground. Leonida: by the title's own call for it (`leonida_flames.rs`); the one the engine had is
+/// another.
 fn start_script_fire_at(
     base: u64,
     rvas: &RvaTable,
     pos: [f32; 3],
-    normal: [f32; 3],
-    duration_sec: f32,
+    _normal: [f32; 3],
+    _duration_sec: f32,
 ) -> bool {
-    if rvas.fn_start_script_fire_timed == 0 {
-        return false;
-    }
-    #[repr(C, align(16))]
-    struct AlignedVec4([f32; 4]);
-    let p = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
-    let n = AlignedVec4([normal[0], normal[1], normal[2], 0.0]);
-    let dur = duration_sec.clamp(1.0, 60.0);
-    // SAFETY: verified 6-arg `start_script_fire_timed` (main-thread safe).
-    let f: extern "system" fn(*const [f32; 4], *const [f32; 4], f32, f32, f32, f32) =
-        unsafe { std::mem::transmute((base + rvas.fn_start_script_fire_timed) as usize) };
-    f(&p.0, &n.0, 1.0, 1.0, 1.0, dur);
-    true
+    light_a_fire(base, rvas, pos).is_some()
 }
 
 fn read_active_weapon_info_ptr(base: u64, rvas: &RvaTable) -> Option<usize> {
@@ -30320,43 +30313,23 @@ fn read_active_weapon_info_ptr(base: u64, rvas: &RvaTable) -> Option<usize> {
     (wep_info > 0x10000).then_some(wep_info as usize)
 }
 
-/// Checks whether an entity currently has an active engine fire (`is_entity_on_fire` `0x0015a440`).
+/// Whether an entity burns. Leonida: by the title's own mark (`leonida_owner.rs`); the functions the engine had for fire are
+/// others.
 #[inline]
-fn is_entity_on_fire_safe(base: u64, rvas: &RvaTable, ent: u64) -> bool {
-    if ent <= 0x10000 || rvas.fn_is_entity_on_fire == 0 {
-        return false;
-    }
-    let is_on_fire: extern "system" fn(u64) -> u8 =
-        unsafe { std::mem::transmute((base + rvas.fn_is_entity_on_fire) as usize) };
-    is_on_fire(ent) != 0
+fn is_entity_on_fire_safe(_base: u64, _rvas: &RvaTable, ent: u64) -> bool {
+    ent > 0x10000 && trainer::safe_read::<u8>((ent + ENTITY_BURNS.0) as usize).is_some_and(|marks| marks & ENTITY_BURNS.1 != 0)
 }
 
-/// Ignites an entity with native entity-attached fire (`start_entity_fire` `0x03c38b20`, main-thread safe).
+/// Lights the fire of an entity.
 #[inline]
 fn start_entity_fire_safe(base: u64, rvas: &RvaTable, ent: u64) -> bool {
-    if ent <= 0x10000 || rvas.fn_start_entity_fire == 0 {
-        return false;
-    }
-    let start_fire: extern "system" fn(u64) =
-        unsafe { std::mem::transmute((base + rvas.fn_start_entity_fire) as usize) };
-    start_fire(ent);
-    true
+    light_entity(base, rvas, ent)
 }
 
-/// Extinguishes fire on an entity via verified `stop_entity_fire_handle` (`0x03c38850`, 16B `ScriptHandle*`).
+/// Puts out the fire of an entity.
 #[inline]
 fn stop_entity_fire_safe(base: u64, rvas: &RvaTable, ent: u64) -> bool {
-    if ent <= 0x10000 || rvas.fn_stop_entity_fire_handle == 0 {
-        return false;
-    }
-    let Some(h) = get_entity_script_handle(base, rvas, ent) else {
-        return false;
-    };
-    let h16 = Align16U32x4(script_handle_to_u32x4(&h));
-    let stop_fire: extern "system" fn(*const Align16U32x4) =
-        unsafe { std::mem::transmute((base + rvas.fn_stop_entity_fire_handle) as usize) };
-    stop_fire(&h16);
-    true
+    put_out_entity(base, rvas, ent)
 }
 
 /// W9F-Plus: Enumerates all live `var_hash` texture/color/material variations for `(mp_type, item_hash)`
@@ -31575,6 +31548,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
 /// `COOP_VEH_LAST_SNAP_TICK`, `COOP_LAST_PORTAL_POS`, and `COOP_ADOPTED_VEHS` so recycled `CVehicle*`
 /// / `CPed*` pool slots NEVER inherit stale init/cooldown state (eliminates ghost/invisible car blinks!).
 fn purge_coop_entity_pointer_caches(ptrs: &[u64]) {
+    forget_vehicles(ptrs); // Leonida.
     if ptrs.is_empty() {
         return;
     }
@@ -31700,6 +31674,7 @@ fn despawn_any_entities(
                 if peer_ped > 0x10000
                     && peer_ped != local_ped
                     && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, peer_ped)
+                    && !is_ped_destroying_or_missing_ecs_comp(base, rvas, peer_ped)
                     && read_ped_vehicle_ptr(base, rvas, peer_ped) == Some(ptr)
                 {
                     detach_ped_from_vehicle(base, rvas, peer_ped);
@@ -39134,19 +39109,21 @@ fn scan_local_active_explosions_for_coop(
             live_ptrs.push(e_ptr);
         }
     }
+    // Leonida: told apart by when they were born as well (`blast_id`).
+    let live: Vec<(u64, u64)> = live_ptrs.iter().map(|&e| (blast_id(&mut reader, e), e)).collect();
     // Silent baseline seed on first scan after Co-Op start so pre-existing slots never trigger phantom audio!
     if !COOP_EXPLOSION_SCAN_SEEDED.swap(true, Ordering::AcqRel) {
         seen.clear();
-        for &e_ptr in &live_ptrs {
-            seen.push((e_ptr, now));
+        for &(id, _) in &live {
+            seen.push((id, now));
         }
         return;
     }
     seen.retain(|&(p, seen_at)| {
-        live_ptrs.contains(&p) || now.saturating_duration_since(seen_at) < Duration::from_secs(8)
+        live.iter().any(|&(id, _)| id == p) || now.saturating_duration_since(seen_at) < Duration::from_secs(8)
     });
-    for e_ptr in live_ptrs {
-        if seen.iter().any(|&(p, _)| p == e_ptr) {
+    for (id, e_ptr) in live {
+        if seen.iter().any(|&(p, _)| p == id) {
             continue;
         }
         let Some(tag) = reader.read::<i32>(e_ptr as usize) else {
@@ -39158,7 +39135,11 @@ fn scan_local_active_explosions_for_coop(
         if !epos4[0].is_finite() || !epos4[1].is_finite() || !epos4[2].is_finite() {
             continue;
         }
-        seen.push((e_ptr, now));
+        seen.push((id, now));
+        // Leonida: one made in a friend's name is theirs to tell.
+        if is_a_friends_blast(base, rvas, &mut reader, e_ptr, [epos4[0], epos4[1], epos4[2]]) {
+            continue;
+        }
         if !is_syncable_coop_explosion_tag(tag) {
             continue;
         }
@@ -39173,6 +39154,9 @@ fn scan_local_active_explosions_for_coop(
         match whose_blast(base, rvas, e_ptr, crate::coop::leonida_tells_harm_of()) {
             Blast::Theirs => {}
             Blast::OwnVehicle(veh) => note_own_blast(veh, at, tag, hook_monotonic_ms()),
+            Blast::OfAnother => {
+                let _ = crate::coop::report_local_explosion(at, tag | OF_A_VEHICLE, 1.0);
+            }
             Blast::Here if d2 <= 160.0 * 160.0 => {
                 let _ = crate::coop::report_local_explosion(at, tag, 1.0);
             }
@@ -41791,6 +41775,7 @@ fn step_after_session(base: u64, rvas: &RvaTable) {
         set_ped_config_flag(base, rvas, local_ped, 9, false);
     }
     clear_all_coop_runtime_caches(base, rvas, local_ped);
+    forget_flames(base, rvas); // Leonida.
     if !pending.is_empty() {
         let local_veh = read_current_vehicle(base, rvas).unwrap_or(0);
         let local_veh = leave_what_goes(base, rvas, &mut pending, local_ped, local_veh);
@@ -43694,6 +43679,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     local_passive,
                     attacker_passive,
                 ) && !local_god
+                    && !is_theirs_to_find(base, rvas, hit_wep) // Leonida: an older version sends those too.
                     && target_peer_id != 0
                     && target_peer_id == my_peer_id
                 {
@@ -43795,12 +43781,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if protect_local {
                     shield_from_blast(base, rvas, ped, local_veh); // Leonida: for as long as it lasts.
                 }
+                // Leonida: a vehicle of theirs that nobody was in: the one here blows up, and nothing beside it.
+                if cmd.explosion_tag & OF_A_VEHICLE != 0 && blows_up_with(base, rvas, cmd.peer_id, cmd.pos, now_mono_ms) {
+                    continue;
+                }
                 let _ = spawn_coop_explosion_ex(
                     base,
                     rvas,
                     owner_ped,
                     cmd.pos,
-                    cmd.explosion_tag,
+                    cmd.explosion_tag & !OF_A_VEHICLE,
                     exp_scale,
                 );
             }
@@ -44808,7 +44798,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             ms_since_atk,
                             local_inflicted,
                             false,
-                        );
+                        ) && !is_theirs_to_find(base, rvas, weapon_hash); // Leonida.
                         if attributed_to_local {
                             hp_dropped_this_tick = true;
                             let lethal = cur_hp <= 1.0;
@@ -44886,6 +44876,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 hp_map.push((peer.peer_id, p_ptr, cur_hp));
             }
         }
+        spare_from_blasts(base, rvas, p_ptr, !peer_pvp_blocked); // Leonida.
         // Bounded 0..=180 ms melee-impact fallback window (`GH #101` `v4.2.6`): if local player swings
         // melee facing a live proxy ped within `<= 2.8 m` (`max(body_dot, cam_dot) > 0.30`) with
         // `friendly_fire = true` and engine HP didn't drop, deliver strictly 1 hit per swing!
@@ -46401,7 +46392,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // keep unfrozen with live velocity so `[vtable+0x480](veh, 1)` (`IsAirborne`) returns true (`GH #138`)!
                 let is_airborne_aircraft = proxy_is_flying(v_ptr, rvas, peer.vel);
                 report_proxy_moves(peer.peer_id, v_ptr, seated, peer_dist, tick);
-                if has_its_place(base, rvas, v_ptr, stand_of(&peer), pos, local_riding_this_peer) {
+                if has_its_place(base, rvas, v_ptr, stand_of(&peer), pos, local_riding_this_peer, !peer_pvp_blocked) {
                     // Leonida: put there, and runs into nothing for now (`leonida_through.rs`).
                 } else if !seated && !is_airborne_aircraft {
                     // Leonida: a boat still goes up and down with the water it is on.
@@ -47037,6 +47028,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         clear_coop_pvp_ped_table();
     }
     crate::coop::update_peer_live_world_positions(&live_anchors);
+
+    // Leonida: the fires on the ground, this player's and the others' (`leonida_flames.rs`).
+    let blocked = |passive| should_coop_pvp_be_blocked(ff_enabled, cutscene_paused, local_passive, passive);
+    let others: Vec<FlamesOf> = peer_live_info
+        .iter()
+        .map(|p| FlamesOf { peer: p.0, character: p.1, may_burn_me: !blocked(p.5) })
+        .collect();
+    note_who_stands_for_the_others(others.iter().map(|o| o.character));
+    let drives = if seat_idx <= 0 { local_veh } else { 0 };
+    let now = FlamesNow { me: [ped, drives], at: pos, others: &others, may_burn_me: !blocked(false), now_ms: now_mono_ms };
+    step_flames(base, rvas, &now);
 
     now_in("online: the other players' rounds");
     // `v4.2.8` (`P1-3`): Dispatch `actions.incoming_gunshots` AFTER the peer weapon-equip pass,
@@ -57517,6 +57519,8 @@ include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
+include!("../leonida_blasts.rs");
+include!("../leonida_flames.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_through.rs");
@@ -57528,5 +57532,7 @@ include!("../leonida_lamps.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
 include!("../leonida_outfit.rs");
+include!("../leonida_census.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
+include!("../leonida_fake_fires.rs");
