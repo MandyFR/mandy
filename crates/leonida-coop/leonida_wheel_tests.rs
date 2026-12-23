@@ -72,6 +72,66 @@ fn of_two_who_sit_down_at_once_one_alone_drives() {
     }
 }
 
+/// A friend drives away in the vehicle, which is taken away here; the title gives its place to another, and this PC's player
+/// gets into that one: nobody is told that theirs is the other's.
+#[test]
+fn a_car_where_a_friends_was_is_not_the_friends() {
+    for away in [0, 1] {
+        let mut s = Session::new(1, 61);
+        s.net = FRIENDS;
+        let from = s.t;
+        let mut told = Vec::new();
+        s.run(
+            8_000,
+            |i, t| {
+                let ms = t - from;
+                let sits = i == away || ms > 2_500;
+                Some(Me {
+                    in_vehicle: sits,
+                    wheel: sits,
+                    seat: if sits { 0 } else { -1 },
+                    two_cars: if ms <= 2_000 { 0 } else { 1 + u8::from(i != away) },
+                    ..standing(i)
+                })
+            },
+            |i, t, seen| told.extend(seen.anothers.map(|_| (i, t - from))),
+        );
+        assert_eq!(told.first(), None, "{} times", told.len());
+    }
+}
+
+/// The same when nobody said that the first one went: the title's own number tells the two apart.
+#[test]
+fn another_vehicle_in_the_same_place_is_told_by_its_number() {
+    let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = leave_lobby();
+    host_lobby_ephemeral("Wheel").expect("a session");
+    leonida_numbers_are_at(0x9C);
+    let mut car = [0u32; 0x100];
+    let veh = &raw mut car as u64;
+    let number = |n: u32| {
+        // SAFETY: a word of the block above.
+        unsafe { std::ptr::write_volatile((veh + 0x9C) as *mut u32, n) };
+    };
+    const THEIRS: u64 = 0x7777_0000_0001;
+    number(0x0006_0011);
+    bind_local_veh_net_id(THEIRS, veh);
+    assert_eq!(claim_local_vehicle_ownership(veh, 1), THEIRS, "the very one: it is taken over");
+    release_local_vehicle_ownership(veh);
+    number(0x0046_0011);
+    let mine = claim_local_vehicle_ownership(veh, 1);
+    assert_ne!(mine, THEIRS);
+    assert_eq!((resolve_veh_ptr_by_net_id(THEIRS), resolve_veh_ptr_by_net_id(mine)), (0, veh));
+    // One that is taken away while the session is held elsewhere is forgotten all the same.
+    {
+        let _held = COOP_RUNTIME.lock().unwrap();
+        leonida_vehicles_are_gone(&[veh]);
+    }
+    bind_local_veh_net_id(THEIRS, 0x5_1000);
+    assert_eq!((resolve_veh_ptr_by_net_id(THEIRS), resolve_veh_ptr_by_net_id(mine)), (0x5_1000, 0));
+    let _ = leave_lobby();
+}
+
 #[test]
 fn an_empty_vehicle_is_anybodys() {
     let (_, told) = at_one_wheel(53, |i, ms| if i == 0 { ms < 2_000 } else { ms > 2_500 });

@@ -683,6 +683,25 @@ mod leonida_boarding_tests {
         COOP_ACTIVE_PEER_PROXIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
+    /// A friend's vehicle goes, and with it whose it was: the title may put any other there.
+    #[test]
+    fn whose_a_vehicle_was_goes_with_it() {
+        let t = title();
+        let _ = crate::coop::leave_lobby();
+        crate::coop::host_lobby_ephemeral("Wheel").expect("a session");
+        let me = t.player([0.0; 3]);
+        let car = t.make(Kind::Vehicle, [30.0, 0.0, 0.0]);
+        note_made(&t.table, car);
+        const THEIRS: u64 = 0x7777_0000_0002;
+        crate::coop::bind_local_veh_net_id(THEIRS, car);
+        assert_eq!(crate::coop::resolve_veh_ptr_by_net_id(THEIRS), car);
+        despawn_coop_entities(fake_title::BASE, &t.table, &[car], me, 0, &[]);
+        assert_eq!(t.deleted(), [car]);
+        assert_eq!(crate::coop::resolve_veh_ptr_by_net_id(THEIRS), 0);
+        assert_ne!(crate::coop::claim_local_vehicle_ownership(car, 1), THEIRS);
+        let _ = crate::coop::leave_lobby();
+    }
+
     #[test]
     fn a_passenger_has_four_seconds_to_the_door_whatever_the_frame_rate() {
         assert!(passenger_still_gets_in(4.0, 0.0, false, 0) && passenger_still_gets_in(4.0, 2.9, false, 3_900));

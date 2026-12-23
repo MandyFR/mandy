@@ -31578,6 +31578,8 @@ fn purge_coop_entity_pointer_caches(ptrs: &[u64]) {
     if ptrs.is_empty() {
         return;
     }
+    // Leonida: whose vehicle it was goes with it (`leonida_wheel.rs`).
+    crate::coop::leonida_vehicles_are_gone(ptrs);
     if let Ok(mut vi) = COOP_VEH_VIS_INIT.try_lock() {
         vi.retain(|p| !ptrs.contains(p));
     }
@@ -42703,6 +42705,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // `tick_network_and_peers` so conflict-free passenger seat resolution, vehicle theft handoffs,
     // and `EVT_VEH_RADIO` broadcasts stay frame-accurate!
     if crate::coop::is_active() {
+        crate::coop::leonida_numbers_are_at(rvas.ped_entity_id);
         if let Some(lv) = cur_veh {
             let (occ_mask, _max_s) = read_veh_occupied_seats_mask(base, rvas, lv, &[]);
             crate::coop::report_local_veh_occupied_seats(seats_of_strangers(base, rvas, lv));

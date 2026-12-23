@@ -1647,6 +1647,8 @@ struct VehOwnershipRecord {
     epoch: u32,
     seat_mask: u16,
     local_veh_ptr: u64,
+    /// Leonida: the title's number of the vehicle there (`leonida_wheel.rs`).
+    local_veh_number: u32,
     released: bool,
     updated_ms: u64,
 }
@@ -3612,6 +3614,8 @@ pub fn claim_local_vehicle_ownership(veh_ptr: u64, seat_mask: u16) -> u64 {
         return cur_net_id;
     }
     // Check if this vehicle pointer already carries a known `veh_net_id` (e.g. stealing another peer's car!).
+    // Leonida: that very vehicle, and not one the title has put where it was.
+    forget_who_was_at(&mut rt, veh_ptr);
     let (veh_net_id, new_epoch) = if let Some(rec) = rt
         .veh_ownership
         .iter_mut()
@@ -3632,6 +3636,7 @@ pub fn claim_local_vehicle_ownership(veh_ptr: u64, seat_mask: u16) -> u64 {
             epoch: 1,
             seat_mask,
             local_veh_ptr: veh_ptr,
+            local_veh_number: number_of_vehicle(veh_ptr),
             released: false,
             updated_ms: now_ms,
         });
@@ -3721,12 +3726,13 @@ pub fn bind_local_veh_net_id(veh_net_id: u64, veh_ptr: u64) {
     }
     if let Ok(mut rt) = COOP_RUNTIME.try_lock() {
         let now_ms = coop_now_ms();
+        forget_who_was_at(&mut rt, 0);
         if let Some(rec) = rt
             .veh_ownership
             .iter_mut()
             .find(|r| r.veh_net_id == veh_net_id)
         {
-            rec.local_veh_ptr = veh_ptr;
+            rec.is_here(veh_ptr);
             rec.updated_ms = now_ms;
         } else {
             rt.veh_ownership.push(VehOwnershipRecord {
@@ -3735,6 +3741,7 @@ pub fn bind_local_veh_net_id(veh_net_id: u64, veh_ptr: u64) {
                 epoch: 0,
                 seat_mask: 0,
                 local_veh_ptr: veh_ptr,
+                local_veh_number: number_of_vehicle(veh_ptr),
                 released: false,
                 updated_ms: now_ms,
             });
@@ -14505,7 +14512,7 @@ pub fn host_lobby(port: u16, player_name: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-fn host_lobby_ephemeral(player_name: &str) -> Result<(String, u16), String> {
+pub(crate) fn host_lobby_ephemeral(player_name: &str) -> Result<(String, u16), String> {
     host_lobby_inner(0, player_name)
 }
 
@@ -17218,6 +17225,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
         return actions;
     };
+    forget_who_was_at(&mut rt, 0);
     if rt.mode == COOP_MODE_OFF {
         return actions;
     }
@@ -18705,7 +18713,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             if (vnid != 0 && rec.veh_net_id == vnid)
                                 || (rec.owner_peer_id == pid && !rec.released && rec.local_veh_ptr == 0)
                             {
-                                rec.local_veh_ptr = vptr;
+                                rec.is_here(vptr);
                             }
                         }
                     }
@@ -19455,7 +19463,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 rec.released = released;
                                 rec.updated_ms = now_ms;
                                 if existing_owner_veh_ptr > 0x10000 && rec.local_veh_ptr == 0 {
-                                    rec.local_veh_ptr = existing_owner_veh_ptr;
+                                    rec.is_here(existing_owner_veh_ptr);
                                 }
                                 true
                             } else {
@@ -19468,6 +19476,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 epoch: *epoch,
                                 seat_mask: if released { 0 } else { *seat_mask },
                                 local_veh_ptr: existing_owner_veh_ptr,
+                                local_veh_number: number_of_vehicle(existing_owner_veh_ptr),
                                 released,
                                 updated_ms: now_ms,
                             });
@@ -19541,7 +19550,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                         .iter_mut()
                                         .find(|r| r.veh_net_id == *veh_net_id)
                                 {
-                                    rec.local_veh_ptr = vptr;
+                                    rec.is_here(vptr);
                                 }
                             } else if released {
                                 for p in &mut rt.peers {

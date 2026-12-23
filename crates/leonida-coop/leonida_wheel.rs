@@ -17,6 +17,61 @@ pub fn leonida_wheels_are_kept() -> bool {
     })
 }
 
+// A vehicle of the session is known here by where the title has it. The title takes a vehicle away and puts another
+// there: whoever got into that one claimed the vehicle of a friend far away, who said it was theirs, and was sent out of
+// their own seat again and again. So the note goes with the vehicle, and has its number, which no other gets.
+
+/// Where the title has an entity's number; 0 until it is told.
+static NUMBER_AT: AtomicU64 = AtomicU64::new(0);
+/// The vehicles taken away while the session was held elsewhere: forgotten at the next look.
+static GONE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub fn leonida_numbers_are_at(offset: u64) {
+    NUMBER_AT.store(offset, Ordering::Relaxed);
+}
+
+/// The number of the vehicle at `veh`; 0 when there is none, or it cannot be read.
+fn number_of_vehicle(veh: u64) -> u32 {
+    let at = NUMBER_AT.load(Ordering::Relaxed);
+    if at == 0 || veh <= 0x10000 {
+        return 0;
+    }
+    crate::trainer::safe_read::<u32>((veh + at) as usize).unwrap_or(0)
+}
+
+impl VehOwnershipRecord {
+    fn is_here(&mut self, veh: u64) {
+        (self.local_veh_ptr, self.local_veh_number) = (veh, number_of_vehicle(veh));
+    }
+
+    /// It is the vehicle at `veh`, and not one that was there before.
+    fn is_at(&self, veh: u64) -> bool {
+        self.local_veh_ptr == veh && self.local_veh_number == number_of_vehicle(veh)
+    }
+}
+
+/// What is noted as at `veh` and is not what is there now, nor at all there any more.
+fn forget_who_was_at(rt: &mut CoopRuntime, veh: u64) {
+    let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+    for r in &mut rt.veh_ownership {
+        if gone.contains(&r.local_veh_ptr) || (r.local_veh_ptr == veh && !r.is_at(veh)) {
+            (r.local_veh_ptr, r.local_veh_number) = (0, 0);
+        }
+    }
+    gone.clear();
+}
+
+/// The title was asked to take these away, or has: whatever is there next is something else.
+pub fn leonida_vehicles_are_gone(all: &[u64]) {
+    if !is_active() {
+        return;
+    }
+    GONE.lock().unwrap_or_else(|e| e.into_inner()).extend(all.iter().filter(|veh| **veh > 0x10000));
+    if let Ok(mut rt) = COOP_RUNTIME.try_lock() {
+        forget_who_was_at(&mut rt, 0);
+    }
+}
+
 /// Whether `p` drives, by their own word, and lives.
 fn is_at_a_wheel(p: &RemotePeer) -> bool {
     p.in_vehicle && p.seat_idx <= 0 && p.ride_host_peer_id == 0 && (p.action_flags & ACT_DEAD) == 0
@@ -39,7 +94,7 @@ pub fn leonida_wheel_is_anothers(veh: u64) -> Option<u32> {
     let me = rt.local_peer_id;
     let claimed = |id: u32| {
         let its = move |r: &&VehOwnershipRecord| {
-            r.local_veh_ptr == veh && r.owner_peer_id == id && !r.released
+            r.owner_peer_id == id && !r.released && r.is_at(veh)
         };
         rt.veh_ownership.iter().filter(its)
     };

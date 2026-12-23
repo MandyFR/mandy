@@ -172,6 +172,7 @@ fn duo_engine() {
     let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot)> = Vec::new();
     let (mut tick, mut last_ms, mut looked_ms) = (0u64, 0u64, 0u64);
     let mut claimed: Option<u64> = None;
+    let mut two_cars = 0u8;
     while let Ok(mut m) = Hear::from(&mut to) {
         let mut say = Say(Vec::new());
         let ms = m.n();
@@ -252,6 +253,11 @@ fn duo_engine() {
             .collect();
         let at_it = m.n();
         let (wheel, insists) = (at_it & 1 != 0, at_it & 2 != 0);
+        let two = (at_it >> 2) as u8;
+        if two == 2 && two_cars != 2 {
+            leonida_vehicles_are_gone(&[ONE_CAR]);
+        }
+        two_cars = two;
         // As the game does with the vehicle its player drives; an earlier version asks nobody first.
         if wheel && (insists || leonida_wheel_is_anothers(ONE_CAR).is_none()) {
             if claimed.is_none_or(|at| tick - at >= 60) {
@@ -272,7 +278,9 @@ fn duo_engine() {
         leonida_doors_moves(me.pos, 2.0, |door| moves.push(door));
         let took = began.elapsed().as_nanos() as u64;
         for claim in &did.incoming_veh_ownership {
-            bind_local_veh_net_id(claim.veh_net_id, ONE_CAR);
+            if two_cars == 0 {
+                bind_local_veh_net_id(claim.veh_net_id, ONE_CAR);
+            }
         }
         if !cars.is_empty() {
             submit_host_world_sync_prioritized(me.pos, &cars, &[]);
@@ -395,6 +403,9 @@ struct Me {
     /// They sit at the wheel of the one vehicle there is; and claim it whoever has it, as an earlier version does.
     wheel: bool,
     insists: bool,
+    /// 1: there are two vehicles by now, and what the others claim is not the one of this game. 2: and the one of before was
+    /// taken away in this game, which has another where it was.
+    two_cars: u8,
 }
 
 /// A packet: when it came, from where.
@@ -543,7 +554,7 @@ impl Engine {
         for door in &me.doors {
             say.n(door.key).f(&door.pos).f(&[door.open]);
         }
-        say.n(u64::from(me.wheel) | u64::from(me.insists) << 1);
+        say.n(u64::from(me.wheel) | u64::from(me.insists) << 1 | u64::from(me.two_cars) << 2);
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
