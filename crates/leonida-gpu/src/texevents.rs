@@ -5673,8 +5673,7 @@ mod slot_filter_tests {
                 entries: Default::default(),
                 rest: SHADER_READ,
                 heap: AtomicU64::new(0),
-                #[cfg(feature = "diagnostics")]
-                present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+                present: std::sync::atomic::AtomicU32::new(filled::NEVER_READ),
             })
         }
         // Slots and memory of no other test's.
