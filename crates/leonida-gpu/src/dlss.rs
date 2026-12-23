@@ -48,6 +48,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -265,65 +266,107 @@ const AMD: u32 = 0x1002;
 
 /// Whether a change of upscaler while the title runs waits for the next
 /// start on this card (`LEONIDA_UPSCALER_RESET_LATER`): `auto` (unset, the
-/// default) on AMD's cards and on 8 GB cards above 1080p ([`overflows`]), `1`
-/// on every card, `0` on none. On AMD a frame reset in play was followed by a
-/// lost device, or kept the old size's memory, in reports of other ports
-/// (docs/credits.md). Known once the host device, the card's first figures and
-/// the swap chain are there; before them, `auto` is no.
+/// default) on AMD's cards, `1` on every card, `0` on none. On AMD a frame reset
+/// in play was followed by a lost device, or kept the old size's memory, in
+/// reports of other ports (docs/credits.md). Known once the host device is there;
+/// before it, `auto` is no. On any card a change the card has no room for waits
+/// ([`no_room`]).
 fn reset_later() -> bool {
     static LATER: OnceLock<bool> = OnceLock::new();
     if let Some(&later) = LATER.get() {
         return later;
     }
+    let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
     // Not `crate::xefg::host_vendor`, which would make the host device here.
     let Some(vendor) = crate::host::host_if_initialized().and_then(|h| h.adapter_vendor_id())
     else {
-        return reset_later_for(
-            std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(),
-            None,
-            false,
-        );
+        return reset_later_for(value.as_deref(), None);
     };
-    let output = crate::host::output_size();
-    if output == 0 || crate::cardmem::figures().is_none() {
-        return reset_later_for(std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(), Some(vendor), false);
-    }
     *LATER.get_or_init(|| {
-        let value = std::env::var_os("LEONIDA_UPSCALER_RESET_LATER");
-        let overflows = overflows(crate::cardmem::tight_budget(), output);
-        let later = reset_later_for(value.as_deref(), Some(vendor), overflows);
+        let later = reset_later_for(value.as_deref(), Some(vendor));
         tracing::info!(
             later,
             vendor = format_args!("{vendor:#06x}"),
-            overflows,
             "upscaler: a change while the title runs waits for the next start (LEONIDA_UPSCALER_RESET_LATER)"
         );
         later
     })
 }
 
-/// Whether a change of the render size while the title runs takes the card far
-/// over its budget: `tight` (an 8 GB card's budget) with an `output` (`w << 32 |
-/// h`) above 1080p. The surfaces of both sizes are then on the card for a
-/// moment, and Windows leaves part of the new ones in the PC's memory for as
-/// long as they live: on an RTX 4070 Laptop 8 GB at 1440p most changes were
-/// followed by a minute or more at 0.2 to 0.8 frames a second, also in 2.1.4.
-/// Not measured at 1080p, whose surfaces are half the size.
-fn overflows(tight: bool, output: u64) -> bool {
-    tight && (output >> 32) * (output & 0xffff_ffff) > 1920 * 1080
+/// `LEONIDA_UPSCALER_RESET_LATER=0`: a change never waits, room or not.
+fn never_later() -> bool {
+    static NEVER: OnceLock<bool> = OnceLock::new();
+    // (On AMD's cards only that value says no.)
+    *NEVER.get_or_init(|| !reset_later_for(std::env::var_os("LEONIDA_UPSCALER_RESET_LATER").as_deref(), Some(AMD)))
+}
+
+/// The choice that is not what the title was answered with, as last looked at,
+/// and since when it stands.
+static LOOKED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+/// That choice, where the card has no room for its surfaces ([`no_room`]);
+/// [`NOT_TAKEN`]: none.
+static NO_ROOM: AtomicU64 = AtomicU64::new(NOT_TAKEN);
+/// A choice is taken once it stands this long: the menu passes through the modes
+/// between two, and a frame reset for each takes about a second.
+const STANDS: Duration = Duration::from_millis(600);
+
+/// Whether the choice `asked` waits for the next start for want of room on the
+/// card: looked at once as it is made ([`due`]), so that it does not come by
+/// surprise minutes later.
+fn no_room(asked: u64) -> bool {
+    NO_ROOM.load(Relaxed) == asked
+}
+
+/// Whether the title's frame reset is to be asked for at `now`, for the choice
+/// `asked` where the title was answered with `taken`: once the choice stands for
+/// [`STANDS`], and never while the card has no room for it (`fits`, asked once).
+fn due(asked: u64, taken: u64, now: Instant, fits: impl FnOnce() -> bool) -> bool {
+    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked == taken {
+        *looked = None;
+        NO_ROOM.store(NOT_TAKEN, Relaxed);
+        return false;
+    }
+    match *looked {
+        Some((of, since)) if of == asked => !no_room(asked) && now.saturating_duration_since(since) >= STANDS,
+        _ => {
+            *looked = Some((asked, now));
+            NO_ROOM.store(if fits() { NOT_TAKEN } else { asked }, Relaxed);
+            false
+        }
+    }
+}
+
+/// The share of the output's sides the title renders at with `choice`; none
+/// where its own upscaler answers, which picks its own.
+fn scale_of(choice: u64) -> Option<f32> {
+    (upscaler_of(choice) != OWN).then(|| f32::from_bits(choice as u32))
 }
 
 /// [`reset_later`] for the value `value` of the variable on a card of
-/// vendor `vendor` where the change `overflows` or not.
-fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>, overflows: bool) -> bool {
+/// vendor `vendor`.
+fn reset_later_for(value: Option<&std::ffi::OsStr>, vendor: Option<u32>) -> bool {
     let said = value
         .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
         .unwrap_or_default();
     match said.as_str() {
         "1" | "on" | "true" | "yes" => true,
         "0" | "off" | "false" | "no" => false,
-        _ => vendor == Some(AMD) || overflows,
+        _ => vendor == Some(AMD),
     }
+}
+
+/// The most a DLSS feature made in this run took of the card, in bytes.
+static FEATURE_COST: AtomicU64 = AtomicU64::new(0);
+
+/// What the upscaler of `to` takes that the one of `from` does not give back: a
+/// feature of another kind, 401 MB at 1440p for DLSS's preset K, in proportion to
+/// the `output` (`w << 32 | h`), or more where one was measured to (`cost`).
+fn feature_needs(from: u64, to: u64, output: u64, cost: u64) -> u64 {
+    if upscaler_of(from) == upscaler_of(to) || upscaler_of(to) == OWN {
+        return 0;
+    }
+    ((output >> 32) * (output & 0xffff_ffff) * 114).max(cost)
 }
 
 /// For the settings menu: how the upscaler stands against what was asked
@@ -344,7 +387,7 @@ pub fn status() -> String {
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
-            let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
+            let key = if live() && !no_room(asked_for()) { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(leonida_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
@@ -385,7 +428,17 @@ pub fn render_frame_begins() {
     }
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request == 0 || taken == NOT_TAKEN {
+        return;
+    }
+    let asked = asked_for();
+    let fits = || {
+        // (The title's own upscaler picks its size: the change that takes most.)
+        let (from, to) = (scale_of(taken).unwrap_or(0.5), scale_of(asked).unwrap_or(1.0));
+        let feature = feature_needs(taken, asked, crate::host::output_size(), FEATURE_COST.load(Relaxed));
+        never_later() || crate::roomfirst::fits(from, to, feature)
+    };
+    if due(asked, taken, Instant::now(), fits) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -405,12 +458,6 @@ pub(crate) fn reset_again() -> bool {
     // SAFETY: as in `render_frame_begins`.
     unsafe { (request as *mut u8).write_volatile(1) };
     true
-}
-
-/// The share of the output's sides the title renders at with `choice`; none
-/// where its own upscaler answers, which picks its own.
-fn scale_of(choice: u64) -> Option<f32> {
-    (upscaler_of(choice) != OWN).then(|| f32::from_bits(choice as u32))
 }
 
 /// The upscaler that answers as the title was last told, or as asked
@@ -435,8 +482,8 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     let mut asked = asked_for();
     // A reset of the title's own while it runs keeps what was taken where a
-    // change waits for the next start ([`reset_later`]).
-    if reset_later()
+    // change waits for the next start ([`reset_later`], [`no_room`]).
+    if (reset_later() || no_room(asked))
         && let was = TAKEN.load(Relaxed)
         && was != NOT_TAKEN
     {
@@ -1938,6 +1985,7 @@ fn make_feature(
     let kind = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
     let result = unsafe { (ngx.create)(list, kind, params, &mut handle) };
     let took = before.zip(own_used()).map(|(b, a)| a as i64 - b as i64);
+    FEATURE_COST.fetch_max(took.unwrap_or(0).max(0) as u64, Relaxed);
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1958,6 +2006,7 @@ fn make_feature(
         preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = rr,
+        others_alive = CREATED.load(Relaxed).saturating_sub(RELEASED.load(Relaxed) + 1),
         "DLSS: feature made"
     );
     tracing::info!(
@@ -3192,32 +3241,58 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod reset_later_tests {
-    use super::{AMD, overflows, reset_later_for};
+    use super::{AMD, DLSS, FSR, OWN, STANDS, due, feature_needs, no_room, reset_later_for, scale_of};
     use std::ffi::OsStr;
 
     const NVIDIA: u32 = 0x10DE;
 
     #[test]
-    fn unset_waits_on_amd_and_where_both_sizes_overflow_the_card() {
-        assert!(reset_later_for(None, Some(AMD), false));
-        assert!(!reset_later_for(None, Some(NVIDIA), false));
-        assert!(!reset_later_for(None, None, false));
-        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD), false));
-        assert!(reset_later_for(None, Some(NVIDIA), true));
-        assert!(!reset_later_for(Some(OsStr::new("0")), Some(NVIDIA), true));
+    fn unset_waits_on_amd_alone() {
+        assert!(reset_later_for(None, Some(AMD)));
+        assert!(!reset_later_for(None, Some(NVIDIA)));
+        assert!(!reset_later_for(None, None));
+        assert!(reset_later_for(Some(OsStr::new(" auto ")), Some(AMD)));
+    }
+
+    #[test]
+    fn a_feature_of_another_kind_is_counted_by_the_output_or_as_measured() {
+        let of = |upscaler: u32| u64::from(upscaler) << super::UPSCALER_SHIFT;
         let size = |w: u64, h: u64| w << 32 | h;
-        assert!(overflows(true, size(2560, 1440)));
-        assert!(!overflows(true, size(1920, 1080)));
-        assert!(!overflows(false, size(3840, 2160)), "a card with room for both");
+        let mb = |to, output, cost| feature_needs(of(OWN), of(to), output, cost) >> 20;
+        assert_eq!([mb(DLSS, size(2560, 1440), 0), mb(FSR, size(3840, 2160), 0)], [400, 901]);
+        assert_eq!(mb(DLSS, size(2560, 1440), 700 << 20), 700);
+        assert_eq!([mb(OWN, size(2560, 1440), 0), feature_needs(of(DLSS), of(DLSS), size(2560, 1440), 1)], [0, 0]);
+    }
+
+    #[test]
+    fn a_choice_is_taken_once_it_stands_and_never_with_no_room() {
+        let of = |scale: f32| u64::from(DLSS) << super::UPSCALER_SHIFT | u64::from(scale.to_bits());
+        let (quality, balanced, performance, native) = (of(0.667), of(0.58), of(0.5), of(1.0));
+        let (looks, began) = (std::cell::Cell::new(0), std::time::Instant::now());
+        let at = |stands: u32, asked, fits| {
+            due(asked, quality, began + STANDS * stands, || {
+                looks.set(looks.get() + 1);
+                fits
+            })
+        };
+        assert!(!at(0, balanced, true), "on the way to another");
+        assert!(!at(1, performance, true), "the time counts from the last choice");
+        assert!(at(2, performance, true) && at(3, performance, false) && looks.get() == 2, "one look at a choice");
+        assert!(!at(3, native, false) && !at(9, native, true) && no_room(native) && !no_room(performance));
+        assert!(!at(9, quality, true) && !no_room(native) && looks.get() == 3, "what was taken needs no look");
+        assert!(!at(10, native, true) && at(11, native, true) && looks.get() == 4, "chosen again, looked at again");
+        assert!(!at(12, quality, false));
+        assert_eq!(scale_of(quality), Some(0.667));
+        assert_eq!(scale_of(u64::from(OWN) << super::UPSCALER_SHIFT | 7), None);
     }
 
     #[test]
     fn set_values_hold_on_every_card() {
         for on in ["1", "on", "TRUE", " yes "] {
-            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA), false), "{on}");
+            assert!(reset_later_for(Some(OsStr::new(on)), Some(NVIDIA)), "{on}");
         }
         for off in ["0", "off", "False", " no "] {
-            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD), true), "{off}");
+            assert!(!reset_later_for(Some(OsStr::new(off)), Some(AMD)), "{off}");
         }
     }
 }
