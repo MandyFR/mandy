@@ -615,6 +615,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "performance" => Some("menu.choice.performance"),
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
+        "soft" => Some("menu.choice.soft"),
         "full" => Some("menu.choice.full"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
@@ -1949,6 +1950,22 @@ mod tests {
             assert!(!display_choice(s.target, default).is_empty());
         }
         assert_eq!(seen, 6);
+    }
+
+    /// A choice that has a word in the menu's languages is shown by it, not by the settings file's own.
+    #[test]
+    fn a_choice_with_a_translation_is_shown_by_it() {
+        let mut seen = 0;
+        for s in SETTINGS.iter().filter(|s| s.target != Target::Language) {
+            for c in s.choices {
+                let key = format!("menu.choice.{}", c.text.replace(' ', "_"));
+                if let Some(word) = leonida_core::i18n::lookup(&key) {
+                    seen += 1;
+                    assert_eq!(display_choice(s.target, c.text), word, "{} = {}", s.key, c.text);
+                }
+            }
+        }
+        assert!(seen > 20, "{seen}");
     }
 
     fn at(opts: &[Opt], key: &str) -> usize {
