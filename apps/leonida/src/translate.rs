@@ -199,6 +199,9 @@ pub fn run(
     let rdna2 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RDNA2").ok().as_deref()) == Some(true);
     leonida_shader::emit::set_host_amd(amd);
     leonida_shader::emit::set_host_rdna2(amd && rdna2);
+    // `LEONIDA_HOST_RDNA3=1`: an RX 7000 card.
+    let rdna3 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RDNA3").ok().as_deref()) == Some(true);
+    leonida_shader::emit::set_host_rdna3(amd && rdna3);
     // `LEONIDA_HOST_RX_9000=1`: an AMD card that takes fast maths (`leonida_shader::emit::fast_math_card`).
     let rx_9000 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RX_9000").ok().as_deref()) == Some(true);
     leonida_shader::emit::set_host_rx_9000(amd && rx_9000);
@@ -255,7 +258,16 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            if !list {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                                continue;
+                            }
+                            let ((), placed) = emit::placements_reported(|| {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            });
+                            t.lines.extend(placed.iter().map(|(hash, what)| {
+                                format!("{hash:016x}  values placed once (LEONIDA_PLACE_VALUES): {what:?}")
+                            }));
                         }
                         lock(&total).merge(t);
                     });

@@ -100,6 +100,9 @@ pub(crate) enum Bin {
 }
 
 /// `atomicrmw` operations.
+// amd-only: begin
+#[derive(Hash)]
+// amd-only: end
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rmw {
     Xchg = 0,
@@ -114,6 +117,9 @@ pub(crate) enum Rmw {
     UMin = 10,
 }
 
+// amd-only: begin
+#[derive(Hash)]
+// amd-only: end
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cast {
     Trunc = 0,
@@ -183,6 +189,9 @@ pub(crate) mod bin_flags {
     pub const OBO_NSW: u8 = 1 << 1;
 }
 
+// amd-only: begin
+#[derive(PartialEq, Eq, Hash)]
+// amd-only: end
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V, u8),
@@ -300,6 +309,13 @@ pub(crate) struct Module {
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: crate::det::HashSet<usize>,
     uniform_solutions: uniform_analysis::UniformityCache,
+    // amd-only: begin
+    /// The values of a compute program are placed once (`opt/shared_values.rs`).
+    pub(crate) place_shared: bool,
+    /// Boolean logic between lane conditions is not shared between blocks
+    /// ([`crate::emit::amd::LOCAL_LANE_MASKS`]).
+    pub(crate) local_masks: bool,
+    // amd-only: end
 }
 
 /// What a float value's instructions prove of it ([`Module::float_sign`]).

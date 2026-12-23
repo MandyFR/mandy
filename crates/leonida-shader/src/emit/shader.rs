@@ -1543,6 +1543,16 @@ impl Shader {
             total_lds_dwords: self.lds_dwords,
         };
         self.m.set_pixel(self.pixel);
+        // amd-only: begin
+        let hash = super::by_hash::current_hash();
+        self.m.local_masks = super::amd::local_lane_masks(hash, super::amd::LOCAL_LANE_MASKS.on());
+        // (a program with choices of its own keeps them as they were measured)
+        self.m.place_shared = ctx.is_compute
+            && !self.m.lane_pairs
+            && !self.m.local_masks
+            && super::tune::current_tune().is_none()
+            && super::amd::PLACE_VALUES.on();
+        // amd-only: end
         let cfg = super::bitcode::pass::PassConfig::resolve(passes);
         self.m.run_passes(&cfg, &ctx);
         self.sync_lds_global();
