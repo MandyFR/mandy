@@ -74,7 +74,8 @@ Faux joueur de test pour le multijoueur.
                                                14 s'arrête, 15 repart, 16 s'arrête, 18 va à SA voiture, 22 y
                                                monte, 24 roule, 37 freine, 41 descend, 44 vise, 46 tire à 3 m
                                                de l'invité, 51 saute, 54 marche. Autour : 4 voitures qui roulent,
-                                               3 garées. Chaque chose est dite avec son heure.
+                                               3 garées. Sa voiture
+                                               s'arrête à 6 m de l'invité. Chaque chose est dite avec son heure.
     --port N          port de cette partie (7790)
     --images N        images par seconde du faux hôte : autant de positions envoyées (28)
     --passants 0xCLE  six passants de ce modèle, par sa clé de 64 bits
