@@ -261,6 +261,9 @@ mod tests {
         assert_eq!(w.seen[1], [1, 1, 0]);
         // 1 taken again finds 0 in use, and so on.
         assert_eq!(w.ones[0].under, Some((1, true)));
+        // What 1 was under before it was taken again is over.
+        assert_eq!(w.says(1, 6), None);
+        assert_eq!((w.seen[1], w.pairs.len()), ([1, 1, 0], 0));
     }
 
     #[test]
