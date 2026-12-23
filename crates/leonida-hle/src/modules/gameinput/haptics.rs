@@ -1121,7 +1121,7 @@ unsafe fn install_parts(base: usize, size: usize) {
     // SAFETY: as this function's contract.
     match unsafe { super::speaker::install(base, size) } {
         Ok(()) => tracing::info!(
-            "controller speaker: ready (phone, calls and police radio play on a DualSense; LEONIDA_DS_SPEAKER=both adds the main output, 0 disables)"
+            "controller speaker: ready (phone, calls and police radio play on a DualSense; and stay on the main output; LEONIDA_DS_SPEAKER=pad: on the pad alone, 0 disables)"
         ),
         Err(why) => tracing::warn!("controller speaker: not installed: {why}"),
     }
