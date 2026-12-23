@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -230,6 +230,39 @@ fn ready() -> Option<&'static Ready> {
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
+}
+
+/// The title has asked for a structure, and one of its structures' builds has gone into a list: for the whole run (the
+/// counts of the reports are taken back to 0).
+static ASKED: AtomicBool = AtomicBool::new(false);
+static BUILT: AtomicBool = AtomicBool::new(false);
+
+/// Sets `flag` once: written the first time alone.
+fn once(flag: &AtomicBool) {
+    if !flag.load(Ordering::Relaxed) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Where the title's ray tracing stands, for the player (`crate::rt_notice`).
+pub(crate) fn stands() -> Stands {
+    Stands {
+        hooked: crate::bvh::hooked(),
+        started: READY.get().map(Option::is_some),
+        asked: ASKED.load(Ordering::Relaxed),
+        built: BUILT.load(Ordering::Relaxed),
+    }
+}
+
+/// [`stands`]' answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stands {
+    /// The title's calls for structures come here.
+    pub(crate) hooked: bool,
+    /// Host ray tracing was made ([`ready`]) or could not be; none before the title's first call.
+    pub(crate) started: Option<bool>,
+    pub(crate) asked: bool,
+    pub(crate) built: bool,
 }
 
 /// Whether host ray tracing runs: the title's structures are made on the
@@ -3012,6 +3045,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let _work = crate::phasework::enter(crate::phasework::Kind::Structures);
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    if count != 0 {
+        once(&ASKED);
+    }
     let count = u64::from(count.min(4096));
     // The call's descriptions, in one read with `LEONIDA_RT_ONE_READ` ([`Records`]).
     let records = Records::read(descs as u64, count);
@@ -3201,6 +3237,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let _work = crate::phasework::enter(crate::phasework::Kind::Structures);
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+    if count != 0 {
+        once(&ASKED);
+    }
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
@@ -4917,6 +4956,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             let _work = crate::phasework::enter(crate::phasework::Kind::CardBuild);
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            once(&BUILT);
         }
         match &batch {
             Some(batch) => l.list.rt_batch_done(&memory, batch.top),

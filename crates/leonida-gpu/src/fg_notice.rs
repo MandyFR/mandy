@@ -126,13 +126,20 @@ fn wanted() -> bool {
     *ON.get_or_init(|| !std::env::var("LEONIDA_FG_NOTICE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
+/// Ours is on the screen.
+fn on_screen() -> bool {
+    WATCH.lock().unwrap_or_else(|e| e.into_inner()).shown.is_some()
+}
+
 /// Once a second, from the frame meter. Nothing while the low-commit warning
-/// is on the screen: the overlay has one place.
+/// or the ray tracing notice, whose turn it is first, is on the screen: the
+/// overlay has one place.
 pub(crate) fn second() {
+    let low = crate::low_commit::on_screen();
+    let busy = crate::rt_notice::second(low || on_screen()) || low;
     if !wanted() {
         return;
     }
-    let busy = crate::low_commit::on_screen();
     let why = if busy { None } else { crate::dlssfg::why_nothing() };
     let change = {
         let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());

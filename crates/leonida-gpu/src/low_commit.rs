@@ -144,6 +144,11 @@ pub(crate) fn on_screen() -> bool {
     WATCH.lock().unwrap_or_else(|e| e.into_inner()).shown
 }
 
+/// How wide `text` is, in letters of the overlay's font: a Chinese character is as wide as two.
+pub(crate) fn columns(text: &str) -> usize {
+    text.chars().map(|c| if c >= '\u{2e80}' { 2 } else { 1 }).sum()
+}
+
 /// [`notice`]'s box with `lines` in it, the first one amber.
 pub(crate) fn boxed(lines: &[&str]) -> Vec<leonida_menu::overlay::Cmd> {
     use leonida_menu::overlay::Cmd;
@@ -153,7 +158,7 @@ pub(crate) fn boxed(lines: &[&str]) -> Vec<leonida_menu::overlay::Cmd> {
     let (x, y) = AT;
     // The overlay's fonts are proportional: these lines took 0.5 of the em a
     // character in game (Segoe UI); a little more keeps them inside.
-    let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+    let longest = lines.iter().map(|l| columns(l)).max().unwrap_or(0) as f32;
     let mut cmds = vec![Cmd::Rect {
         x,
         y,
@@ -347,6 +352,17 @@ mod tests {
             w.look(AGAIN_AFTER + SHOWN_FOR + CHANGE_EVERY, 4 * GIB, FLOOR),
             Some(Change::Cleared)
         );
+    }
+
+    #[test]
+    fn a_chinese_line_has_a_box_as_wide_as_it_is() {
+        use leonida_menu::overlay::Cmd;
+        let wide = |line: &str| match &boxed(&[line])[0] {
+            Cmd::Rect { w, .. } => *w,
+            _ => unreachable!("the box is first"),
+        };
+        assert_eq!(wide("光线追踪"), wide("12345678"));
+        assert_eq!(columns("свет é ş"), 8);
     }
 
     #[test]

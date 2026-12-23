@@ -137,6 +137,7 @@ mod loopreport;
 #[cfg(feature = "diagnostics")]
 mod meshreport;
 pub(crate) mod fg_notice;
+mod rt_notice;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
 mod fgcap;
 /// The waits of the thread that shows leonida's own generated pictures.

@@ -253,10 +253,15 @@ pub fn provide_title_menu(shown: fn() -> bool) {
     let _ = TITLE_MENU.set(shown);
 }
 
-/// Whether the title shows a menu of its own over the world (pause, map, shop, weapon and radio wheel);
-/// false when the runtime cannot tell.
+/// Whether the title shows a menu of its own over the world (pause, map, shop, weapon and radio wheel), a cutscene or a
+/// black screen; none when the runtime cannot tell.
+pub fn title_menu() -> Option<bool> {
+    TITLE_MENU.get().map(|shown| shown())
+}
+
+/// [`title_menu`], false when the runtime cannot tell.
 pub fn title_menu_shown() -> bool {
-    TITLE_MENU.get().is_some_and(|shown| shown())
+    title_menu() == Some(true)
 }
 
 /// Why a script cannot act in the title.
