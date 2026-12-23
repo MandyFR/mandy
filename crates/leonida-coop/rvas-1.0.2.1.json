@@ -1708,6 +1708,8 @@
   "seating_component_of": "0x4e29d40",
   "make_pause_token": "0x22269b0",
   "pause_menu_token_callsite": "0x2356a54",
-  "ui_page_token_callsite": "0x5ea9abb"
+  "ui_page_token_callsite": "0x5ea9abb",
+  "vehicle_component_of": "0x4db6340",
+  "train_component_of": "0x4e2a320"
  }
 }

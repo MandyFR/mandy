@@ -2706,6 +2706,8 @@ struct CoopRemotePlayerNativeBlip {
 
 #[derive(Clone, Debug)]
 struct GuestMissionObjectSlot {
+    /// Leonida: the title's number of `ent_ptr`, set with it ([`Self::takes`]).
+    number: u32,
     net_id: u16,
     model_hash64: u64,
     ent_ptr: u64,
@@ -29294,6 +29296,7 @@ fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
         || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
         || read_current_vehicle(base, rvas) == Some(veh)
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        || !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) // Leonida: the one gate.
     {
         return false;
     }
@@ -31634,6 +31637,8 @@ fn despawn_any_entities(
     {
         return;
     }
+    // Leonida: a vehicle on its way out already, or that the title could not take, is not touched (`leonida_removal.rs`).
+    let numbered = that_can_go(base, rvas, ptrs);
     let clear_tasks: Option<extern "system" fn(u64)> = (rvas.fn_clear_ped_tasks != 0).then(|| {
         unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) }
     });
@@ -31647,7 +31652,7 @@ fn despawn_any_entities(
     // Pass 1: detach any ped being destroyed AND EVERY occupant across ALL seats (`0..max_seats`)
     // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
     let mut skip_destroy_vehs: Vec<u64> = Vec::new();
-    for &ptr in ptrs {
+    for &(ptr, _) in &numbered {
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31677,7 +31682,7 @@ fn despawn_any_entities(
                 };
                 if occ_ped == local_ped {
                     local_in_this_veh = true;
-                } else {
+                } else if !is_ped_destroying_or_missing_ecs_comp(base, rvas, occ_ped) {
                     detach_ped_from_vehicle(base, rvas, occ_ped);
                     if let Some(clr) = clear_tasks {
                         clr(occ_ped);
@@ -31722,7 +31727,7 @@ fn despawn_any_entities(
         (rvas.fn_destroy_ped_deferred != 0).then(|| unsafe {
             std::mem::transmute((base + rvas.fn_destroy_ped_deferred) as usize)
         });
-    for &ptr in ptrs {
+    for &(ptr, number) in &numbered {
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31734,6 +31739,10 @@ fn despawn_any_entities(
             continue;
         }
         if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
+            // Leonida: looked at again, for one before it may have taken its whole train along.
+            if !may_be_taken(base, rvas, ptr, number) {
+                continue;
+            }
             let _ = call_damage_proof(base, rvas, ptr, false);
             if let Some(del_veh) = delete_veh_helper {
                 // Exact engine `DELETE_VEHICLE` helper: sets pop_type=5, clears seated occupants,
@@ -31758,6 +31767,10 @@ fn despawn_any_entities(
                 }
             }
         } else if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr) {
+            // Leonida: looked at again too, for the vehicle they sat in may have taken them along.
+            if !can_go_as(base, rvas, ptr, number) {
+                continue;
+            }
             if let Some(dp) = destroy_ped_def {
                 dp(ptr);
             } else if let Some(d) = destroy_fallback {
@@ -36800,7 +36813,7 @@ fn take_own_streets_away(
     let _ = live_ws_veh_count;
     let mut culled_vehs: Vec<u64> = Vec::with_capacity(6);
     let mut veh_culled = 0usize;
-    for (dist, vp) in trainer::find_nearby_entities_in_pool(
+    let nearby_vehs = trainer::find_nearby_entities_in_pool(
         base,
         rvas,
         rvas.vehicle_pool,
@@ -36808,7 +36821,9 @@ fn take_own_streets_away(
         radius,
         &keep_ptrs,
         32,
-    ) {
+    );
+    note_seen(rvas, nearby_vehs.iter().map(|v| v.1), tick); // Leonida.
+    for (dist, vp) in nearby_vehs {
         if veh_culled >= 6 {
             break;
         }
@@ -36839,6 +36854,7 @@ fn take_own_streets_away(
         &keep_ptrs,
         64,
     );
+    note_seen(rvas, nearby_peds.iter().map(|p| p.1), tick); // Leonida.
     if !culled_vehs.is_empty() {
         for &(_, pp) in &nearby_peds {
             if is_mission_entity(base, rvas, pp) || to_cull.contains(&pp) || stays_with_the_guest(base, rvas, pp) {
@@ -47500,6 +47516,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if ws_vehs.len() >= max_ws_vehs {
                     break;
                 }
+                // Leonida: a guest's game can make no train, only wagons that belong to none, and has its own.
+                if goes_on_rails(rvas, vp) && !is_mission_entity(base, rvas, vp) {
+                    continue;
+                }
                 next_host_net_map.push((net_id, true, vp));
                 if claimed_ws_veh_ids.contains(&net_id) {
                     continue;
@@ -56418,8 +56438,7 @@ fn apply_guest_mission_objects(
                 release_str_request(base, rvas, &mut s.str_tok);
             }
             if s.owned_by_guest
-                && s.ent_ptr > 0x10000
-                && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, s.ent_ptr)
+                && s.has_its_own(base, rvas) // Leonida: and no other at its address.
                 && let Some(del) = destroy_ent
             {
                 del(s.ent_ptr, 0);
@@ -56449,6 +56468,7 @@ fn apply_guest_mission_objects(
             slots.push(GuestMissionObjectSlot {
                 net_id: o.net_id,
                 model_hash64: o.model_hash64,
+                number: 0,
                 ent_ptr: 0,
                 str_tok: 0,
                 last_flags: o.flags,
@@ -56467,11 +56487,8 @@ fn apply_guest_mission_objects(
             .collect();
         let slot = &mut slots[slot_idx];
         slot.last_seen_tick = tick;
-        if slot.ent_ptr > 0x10000
-            && !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, slot.ent_ptr)
-        {
-            slot.ent_ptr = 0;
-            slot.owned_by_guest = false;
+        if slot.ent_ptr > 0x10000 && !slot.has_its_own(base, rvas) {
+            slot.takes(rvas, 0, false);
         }
         if slot.ent_ptr <= 0x10000 {
             // 1. If an async `fn_create_object_direct` is already in flight, poll `object_pool`
@@ -56483,8 +56500,7 @@ fn apply_guest_mission_objects(
                     .iter()
                     .find(|p| !slot.pre_existing.contains(p) && !owned_ptrs.contains(p))
                 {
-                    slot.ent_ptr = new_ent;
-                    slot.owned_by_guest = true;
+                    slot.takes(rvas, new_ent, true);
                     slot.pending_spawn_tick = 0;
                     slot.pre_existing.clear();
                     if slot.str_tok != 0 {
@@ -56503,8 +56519,7 @@ fn apply_guest_mission_objects(
             let existing_near =
                 trainer::collect_objects_in_pool_by_hash(base, rvas, o.pos, 2.5, o.model_hash64);
             if let Some(&adopt_ent) = existing_near.iter().find(|p| !owned_ptrs.contains(p)) {
-                slot.ent_ptr = adopt_ent;
-                slot.owned_by_guest = false;
+                slot.takes(rvas, adopt_ent, false);
                 if slot.str_tok != 0 {
                     release_str_request(base, rvas, &mut slot.str_tok);
                 }
@@ -56565,8 +56580,7 @@ fn apply_guest_mission_objects(
                     .iter()
                     .find(|p| !pre_existing.contains(p) && !owned_ptrs.contains(p))
                 {
-                    slot.ent_ptr = new_ent;
-                    slot.owned_by_guest = true;
+                    slot.takes(rvas, new_ent, true);
                     if slot.str_tok != 0 {
                         release_str_request(base, rvas, &mut slot.str_tok);
                     }
@@ -56627,9 +56641,7 @@ fn clear_guest_mission_objects(base: u64, rvas: &RvaTable) {
                 release_str_request(base, rvas, &mut s.str_tok);
             }
             if s.owned_by_guest
-                && s.ent_ptr > 0x10000
-                && base > 0x10000
-                && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, s.ent_ptr)
+                && s.has_its_own(base, rvas) // Leonida.
                 && let Some(del) = destroy_ent
             {
                 del(s.ent_ptr, 0);
@@ -57662,6 +57674,7 @@ include!("../leonida_height.rs");
 include!("../leonida_deck.rs");
 include!("../leonida_settle.rs");
 include!("../leonida_made.rs");
+include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");

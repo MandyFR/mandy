@@ -52,6 +52,12 @@ fn has_a_body(rvas: &RvaTable, entity: u64) -> bool {
             .is_some_and(|body| body == 0 || leonida_points_somewhere(body))
 }
 
+/// Whether an entity is a wagon the title is done with but for its place in the tables (`leonida_removal.rs`).
+fn is_torn(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity)
+        && standing(base, rvas, entity, entity_number(rvas, entity)) == Standing::Gone
+}
+
 fn set_in_sight(base: u64, rvas: &RvaTable, entity: u64, seen: bool) {
     let hold = if seen { rvas.fn_phys_unfreeze } else { rvas.fn_phys_freeze };
     if !seen {
@@ -81,7 +87,7 @@ fn put_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) {
     for one in all {
         let known = (one, entity_number(rvas, one));
         let mut hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if hidden.contains(&known) || !has_a_body(rvas, one) {
+        if hidden.contains(&known) || !has_a_body(rvas, one) || is_torn(base, rvas, one) {
             continue;
         }
         hidden.push(known);
@@ -106,8 +112,12 @@ fn out_of_sight(base: u64, rvas: &RvaTable, local_veh: u64) -> Vec<u64> {
 /// The streets are the guest's own again, or the session is over: what was out of sight is as it was.
 fn show_own_streets(base: u64, rvas: &RvaTable) {
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
-    for (entity, _) in hidden.into_iter().filter(|h| still_stands(base, rvas, h.0, h.1) && has_a_body(rvas, h.0)) {
+    let there = |h: &(u64, u32)| {
+        still_stands(base, rvas, h.0, h.1) && has_a_body(rvas, h.0) && !is_torn(base, rvas, h.0)
+    };
+    for (entity, _) in hidden.into_iter().filter(there) {
         set_in_sight(base, rvas, entity, true);
     }
 }
