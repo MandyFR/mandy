@@ -143,7 +143,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
-            ("look.section.effects", &["motion_blur", "no_vignette", "no_letterbox"]),
+            ("look.section.effects", &["motion_blur", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"]),
+            ("look.section.streets", &["crowd_density", "traffic_density"]),
         ],
     ),
     (
@@ -151,7 +152,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["+display_mode", "resolution", "+stretch", "+skip_intro"]),
             ("look.section.sound", &["+steadier_sound"]),
-            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "trainer"]),
+            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
             ("look.section.settings", &["*export", "*import", "*restart"]),
         ],
     ),
@@ -241,7 +242,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+pad_fly_left", "+pad_fly_right", "+pad_fly_options", "+pad_fly_touchpad",
                 ],
             ),
-            ("look.section.function_keys", &["=first_person_key", "=trainer_key"]),
+            ("look.section.function_keys", &["=menu_key", "=panel_key", "=first_person_key", "=trainer_key"]),
             ("online.tab", &["=online_chat", "=online_accept"]),
         ],
     ),
@@ -991,6 +992,7 @@ fn about(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.about.keyboard_driving",
         Item::Layout => "look.layout.about",
         Item::KeyReset => "look.key_reset.about",
+        Item::Bind(c) if mouse::always_has_a_key(mouse::CONTROLS[c].key) => "look.key.menu_key_about",
         Item::Bind(c) if mouse::is_function_key(mouse::CONTROLS[c].key) => "look.key.function_about",
         Item::Bind(_) => "look.key.about",
     };
@@ -1352,7 +1354,7 @@ mod tests {
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
-        "motion_blur_scale", "hud_placement", "hud_scale", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
+        "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
     ];
 
     /// The key a row had in the layout's notation.

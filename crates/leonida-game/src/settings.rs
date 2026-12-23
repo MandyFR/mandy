@@ -150,6 +150,18 @@ pub enum Target {
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
     /// 1 left out. Applied once, before the title runs.
     NoLetterbox,
+    /// The title's depth of field (`leonida_shader::emit::postfx`): 0 left out, 1 kept. Applied once, before
+    /// the first translation.
+    DepthOfField,
+    /// Its shimmer of the air in the heat, likewise.
+    HeatHaze,
+    /// How many people the streets have, a factor on the title's own number (`leonida_hle::population`).
+    CrowdDensity,
+    /// How many cars, driving and parked, likewise.
+    TrafficDensity,
+    /// When a performance problem, or what holds the frame rate, is said on the picture
+    /// (`leonida_gpu::overlay::advisor`): 0 never, 1 a problem that lasts, 2 at all times.
+    PerfAlerts,
     /// The title's bias for its upscaler, which makes its textures as fine as the picture calls for
     /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Read with the title's first sampler.
     TextureSharpness,
@@ -214,6 +226,9 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::NoLetterbox => Some("off"),
+            Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::PerfAlerts => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
             Target::Trainer => Some("off"),
@@ -249,6 +264,11 @@ impl Target {
             | Target::FirstPersonFov
             | Target::NoVignette
             | Target::NoLetterbox
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::PerfAlerts
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
@@ -394,6 +414,20 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// How many people or cars the streets have, of the title's own number.
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
 const TEXTURE_SHARPNESS: &[Choice] = &[c("off", 0.0), c("soft", 1.0), c("full", 2.0)];
 /// The colour filters' contrast.
 const COLOR_SCALE: &[Choice] = &[
@@ -1145,6 +1179,57 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_LETTERBOX"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        // `leonida-shader` `emit/postfx.rs`, as the next one.
+        about: "The game blurs what is out of focus, when you aim and in cutscenes. Off: everything stays in focus. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "The air that shimmers in the heat, far away and above hot ground. Off: it stays still, the sky and the haze of the distance as they are. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_HEAT_HAZE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "People in the streets",
+        about: "How many passers-by the game puts in its streets, of its own number (0% to 150%), at once. Fewer spares the processor and the draws of a dense place. In an online session the host's setting is everybody's. Game build 1.0.2.1 only.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Cars in the streets",
+        about: "How many cars the game has driving and parked, of its own number (0% to 150%), at once. Fewer spares the processor and the draws of a dense place. In an online session the host's setting is everybody's. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "perf_alerts",
+        page: Page::Picture,
+        label: "Performance alerts",
+        about: "Auto: a word on the screen when a problem you can do something about lasts (the card's memory full, the memory it shares with the PC nearly gone, many shaders being prepared). Always: also what holds the frame rate, at all times. F11 puts it away. Off by default. At once.",
+        target: Target::PerfAlerts,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
+        when: When::Now,
+        env: Some("LEONIDA_PERF_ALERTS"),
     },
     Setting {
         key: "texture_sharpness",

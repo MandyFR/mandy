@@ -103,6 +103,12 @@ pub fn wants_step() -> bool {
     attached() && if broken { CLEANS.load(Ordering::Acquire) } else { hook::leonida_needs_tick() }
 }
 
+/// At each of the title's updates once it is hooked, in a session or not: whose streets these are, for how many people
+/// and cars this player wants is for their own ([`crate::population`]).
+pub fn each_update() {
+    crate::population::streets_are_anothers(own_streets_away());
+}
+
 /// The engine's work of one update, on the title's own thread at its point of rest.
 pub fn step() {
     static IN_STEP: AtomicBool = AtomicBool::new(false);

@@ -131,6 +131,9 @@ pub(crate) mod tune;
 pub mod validator;
 pub mod reflect;
 pub mod vignette;
+// option-only: begin
+pub mod postfx;
+// option-only: end
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -405,6 +408,10 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let mut native = translated_program(&c)?;
     // (the composite's vignette, when the option leaves it out: [`vignette`])
     vignette::apply(&mut native);
+    // option-only: begin
+    // (depth of field and heat haze, when their options leave them out: [`postfx`])
+    postfx::apply(container, &mut native);
+    // option-only: end
     // (the reflections' upscale, when `LEONIDA_REFLECT_SKIPPED_TEXELS` or
     // `LEONIDA_REFLECT_UPSCALE_DENOM` asks: [`reflect`])
     reflect::apply(&mut native);

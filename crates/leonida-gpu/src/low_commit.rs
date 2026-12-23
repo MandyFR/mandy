@@ -62,6 +62,12 @@ fn floor() -> u64 {
     *FLOOR.get_or_init(|| floor_of(std::env::var("LEONIDA_LOW_COMMIT_MB").ok().as_deref()))
 }
 
+/// Whether commit is watched in this run: what else is said on the screen (`crate::overlay::advisor`) leaves it to
+/// this warning.
+pub(crate) fn watched() -> bool {
+    floor() != 0
+}
+
 /// What a look changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {

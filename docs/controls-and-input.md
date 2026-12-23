@@ -42,11 +42,16 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Function keys a mod uses too
-`F4` (the trainer menu) and `F7` (the first-person view) can be another key from `F2` to `F12`, or none: `F1` → Keys →
-Function keys, at once, or `trainer_key` and `first_person_key` in `controls.ini` (`F9`, `none`). A key that already does
-something here is refused: `F1`, `F3`, `F5` and `F6` with mouse and keyboard, `F8` where it changes the vehicle camera,
-the other of the two, and one bound to a control. A layout chosen in F1 leaves them as they are, and the texts that name
-them name the key that is set. With no key the trainer menu still opens with the pad's buttons.
+`F1` (the settings menu), `F3` (the frame-rate counter), `F4` (the trainer menu) and `F7` (the first-person view) can be
+another key from `F1` to `F12`: `F1` → Keys → Function keys, at once, or `menu_key`, `panel_key`, `trainer_key` and
+`first_person_key` in `controls.ini` (`F9`, `none`). A key that already does something here is refused: `F5` and `F6` with
+mouse and keyboard, `F8` where it changes the vehicle camera, the others of the four, and one bound to a control. A layout
+chosen in F1 leaves them as they are, and the texts that name them name the key that is set. With no key the trainer menu
+still opens with the pad's buttons.
+
+The settings menu always has a key: Delete does not take it away, and in `controls.ini` a `menu_key` that is `none`, no
+function key or not readable is `F1`. Another line on the same key gives way to it. A controller's View + Menu opens it
+whatever the key, and with the game closed, taking the `menu_key` line out of `controls.ini` brings `F1` back.
 
 ### Controls profiles
 `F1` → Keys lists every key: choose one, press Enter, then the key to use; it works at once. Its first row is the **Layout**. **Classic PC** is the default above and uses the game's **Default** controller scheme. **Modern PC** is the previous built-in layout. Choosing a layout replaces every key and keeps the mouse options; changing one key makes it **Custom**.
