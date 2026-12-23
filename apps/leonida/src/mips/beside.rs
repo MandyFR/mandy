@@ -23,6 +23,7 @@
 //! beside the tick on other threads already.
 
 use std::sync::Condvar;
+use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -36,6 +37,8 @@ struct Hand {
     ticks: [Duration; 2],
     waits: [Duration; 2],
     counts: [u32; 2],
+    /// Of a hybrid processor: the ticks begun on one of its slower cores.
+    slower: u32,
 }
 
 static HAND: Mutex<Hand> = Mutex::new(Hand {
@@ -43,6 +46,7 @@ static HAND: Mutex<Hand> = Mutex::new(Hand {
     ticks: [Duration::ZERO; 2],
     waits: [Duration::ZERO; 2],
     counts: [0; 2],
+    slower: 0,
 });
 static ASKED: Condvar = Condvar::new();
 static OVER: Condvar = Condvar::new();
@@ -53,6 +57,14 @@ static OVER: Condvar = Condvar::new();
 static WAITED_FOR: AtomicBool = AtomicBool::new(false);
 /// The thread runs ([`start`]).
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// The thread while it makes a tick (0: it does not), for who asks where it
+/// is (`crate::phasesample`).
+static TICKING: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn ticking() -> Option<u32> {
+    Some(TICKING.load(Ordering::Relaxed)).filter(|&thread| thread != 0)
+}
 
 /// A line every so many ticks.
 const SAY_EVERY: u32 = 1024;
@@ -120,7 +132,15 @@ extern "system" fn served(frame: u32) {
 }
 
 /// The thread's life: a tick each time one is handed over.
+///
+/// (In play, on a Core Ultra 7 155H, a tick took 24 to 27 us a read here and
+/// 12.6 in the title's place, twice as long at any load: hence the ask for the
+/// fast cores, and the line's word on where it ran.)
 fn serve() {
+    use leonida_hle::modules::placement;
+    placement::short_and_waited_for();
+    // SAFETY: a plain query.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let t = at();
     let mut h = hand();
     loop {
@@ -132,9 +152,13 @@ fn serve() {
         let began = Instant::now();
         // (Made at the first tick: the thread starts before the title does.)
         tls_ready(t);
+        let slower = placement::on_a_slower_core() == Some(true);
+        TICKING.store(me, Ordering::Relaxed);
         served(frame);
+        TICKING.store(0, Ordering::Relaxed);
         let took = began.elapsed();
         h = hand();
+        h.slower += u32::from(slower);
         h.frame = None;
         h.ticks = [h.ticks[0] + took, h.ticks[1].max(took)];
         h.counts[0] += 1;
@@ -142,15 +166,16 @@ fn serve() {
         if h.counts[0] == SAY_EVERY {
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             tracing::info!(
-                "mip tick beside the render thread (LEONIDA_MIP_TICK_BESIDE): {SAY_EVERY} ticks of {:.2} ms, the longest {:.2}; the \
-                 render thread waited for {} of them before its phases, {:.3} ms a frame, the longest {:.2}",
+                "mip tick beside the render thread (LEONIDA_MIP_TICK_BESIDE): {SAY_EVERY} ticks of {:.2} ms, the longest {:.2}, {} of \
+                 them on a slower core of the processor's; the render thread waited for {} of them before its phases, {:.3} ms a frame, the longest {:.2}",
                 ms(h.ticks[0]) / f64::from(SAY_EVERY),
                 ms(h.ticks[1]),
+                h.slower,
                 h.counts[1],
                 ms(h.waits[0]) / f64::from(SAY_EVERY),
                 ms(h.waits[1]),
             );
-            (h.ticks, h.waits, h.counts) = Default::default();
+            (h.ticks, h.waits, h.counts, h.slower) = Default::default();
         }
     }
 }

@@ -753,6 +753,7 @@ fn ends_at_flip(placement: Placement, flipped: bool) -> bool {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    crate::betweenruns::flipped();
     let frame = TICK.load(Relaxed);
     if frame == 0 || FLIPPED.swap(frame, Relaxed) == frame {
         return;
@@ -772,6 +773,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own, or none ([`own_frame`]).
 pub fn frame_posted(token: u64) {
+    crate::betweenruns::posted();
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);

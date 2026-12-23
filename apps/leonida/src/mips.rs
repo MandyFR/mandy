@@ -2771,7 +2771,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
 }
 
 mod beside;
-pub(crate) use beside::over as tick_over;
+pub(crate) use beside::{over as tick_over, ticking};
 
 #[cfg(test)]
 mod tick_tests;

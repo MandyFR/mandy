@@ -34,6 +34,7 @@ mod texheap;
 mod barriers;
 #[cfg(test)]
 mod benchtool;
+pub mod betweenruns;
 mod byteviews;
 mod pix;
 mod made;

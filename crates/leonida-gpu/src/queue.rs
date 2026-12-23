@@ -779,6 +779,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         leonida_tracy::title_thread_name("title: submits");
+        let _between = crate::betweenruns::call();
         // This thread hands the title's lists over in this frame: its
         // write-lock closes count as the submitters' (`crate::submitpath`).
         crate::submitpath::title_submits(presented());
@@ -1195,6 +1196,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     leonida_tracy::title_thread_name("title: presents");
+    let _between = crate::betweenruns::call();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::viewahead::kick();
