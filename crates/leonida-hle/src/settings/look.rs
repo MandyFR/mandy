@@ -217,6 +217,13 @@ pub(super) const IN_CONSOLE_ROW: &str = "picture_preset";
 const UNTESTED: [&str; 4] =
     ["look.section.untested_other", "look.section.untested_shadows", "look.section.untested_textures", "look.section.untested_water"];
 
+/// Whether the title does not look at option `o` as the others stand, so that it has no row: the screen refreshes a frame
+/// lasts count only while the frame-rate cap is 0, which the menu itself does not offer.
+fn unused(s: &State, o: usize) -> bool {
+    s.opts[o].def.key == "sync_interval"
+        && opt_of(s, "frame_rate").and_then(value_of) != Some(0.0)
+}
+
 fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
         1
@@ -295,7 +302,7 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k)?;
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            (!unused(s, o)).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
@@ -1137,7 +1144,7 @@ mod tests {
     /// What each tab of the menu held before its pages were put together (its
     /// tested rows; the untested options are read from the table), and the rows made since.
     const BEFORE: &[&str] = &[
-        "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "sync_interval", "gamma", "exposure", "no_vignette", "no_letterbox", "texture_sharpness", "anisotropic_16",
+        "*console", "+display_mode", "resolution", "frame_rate", "frame_pacer", "gamma", "exposure", "no_vignette", "no_letterbox", "texture_sharpness", "anisotropic_16",
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+controls",
@@ -1185,6 +1192,7 @@ mod tests {
         let mut now: Vec<String> =
             tabs.iter().flat_map(rows).filter(|i| !matches!(i, Item::Online(_))).map(|i| notation(&s, i)).collect();
         now.push("picture_preset".to_owned());
+        assert!(!now.iter().any(|k| k == "sync_interval"), "it does nothing under a frame-rate cap");
         let untested = s.opts.iter().filter(|o| o.def.page == Page::Untested).map(|o| o.def.key.to_owned());
         let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key));
         let mut before: Vec<String> = BEFORE.iter().map(|k| (*k).to_owned()).chain(untested).chain(keys).collect();
