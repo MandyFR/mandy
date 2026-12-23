@@ -75,8 +75,10 @@ fn found(phase: u8) -> MutexGuard<'static, Found> {
 /// All are live (or a test's memory as long).
 unsafe fn words(context: usize, thread: usize, elements: &[Element]) -> Vec<u64> {
     let mut out = Vec::with_capacity(BOTH);
+    // (A thread's element of an array of the title's need not begin at a multiple of eight.)
     // SAFETY: by contract.
-    let mut from = |at: usize, n: usize| out.extend((0..n).map(|i| unsafe { ((at + i * 8) as *const u64).read_volatile() }));
+    let half = |at: usize| u64::from(unsafe { (at as *const u32).read_volatile() });
+    let mut from = |at: usize, n: usize| out.extend((0..n).map(|i| half(at + i * 8) | half(at + i * 8 + 4) << 32));
     from(context, CONTEXT);
     if thread != 0 {
         from(thread + THREAD_FROM, THREAD);

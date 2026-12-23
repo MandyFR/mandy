@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCs
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use super::held::{self, Why};
 use super::{CallSitePatch, names, now_us};
 
 /// The most steps a phase has, and the most pieces.
 pub(super) const STEPS: usize = 64;
-pub(super) const PIECES: usize = 4;
+pub(super) const PIECES: usize = 5;
 
 const fn place(rva: usize, target: usize) -> CallSitePatch {
     CallSitePatch { name: "step", rva, target }
@@ -46,12 +47,13 @@ pub(super) const LIGHT: [CallSitePatch; 63] = [
     place(0x15B_4D4A, 0x262_45E0),
     place(0x15B_4D83, 0x57_36A0),
     place(0x15B_4DC1, 0x4FC_6C00),
+    // Cut 1, behind the call.
     place(0x15B_4E70, END_BLOCK),
     place(0x15B_4EC4, BIND_BLOCK),
     place(0x15B_4EFD, MARK),
     place(0x15B_4F0E, 0x50C_DE00),
     place(0x15B_511B, END_BLOCK),
-    // Cut 1.
+    // Cut 2.
     place(0x15B_5120, 0x50C_CB70),
     place(0x15B_54BB, 0xCF_AF50),
     place(0x15B_5546, 0x203_00A0),
@@ -73,7 +75,7 @@ pub(super) const LIGHT: [CallSitePatch; 63] = [
     place(0x15B_5C28, 0x357_C7E0),
     place(0x15B_5C32, 0x357_B990),
     place(0x15B_5C37, 0x358_4530),
-    // Cut 2.
+    // Cut 3.
     place(0x15B_5C66, MARK),
     place(0x15B_5C75, 0x202_F6D0),
     place(0x15B_5DCF, 0x203_02C0),
@@ -88,7 +90,7 @@ pub(super) const LIGHT: [CallSitePatch; 63] = [
     place(0x15B_636C, MARK),
     place(0x15B_637B, 0x359_6520),
     place(0x15B_6385, 0x359_8130),
-    // Cut 3.
+    // Cut 4.
     place(0x15B_63B4, BIND_BLOCK),
     place(0x15B_64C1, 0x35D_AF90),
     place(0x15B_64CB, 0x35D_4260),
@@ -154,11 +156,12 @@ const fn step_at(places: &[CallSitePatch], rva: usize) -> u8 {
 }
 
 /// The cuts of the two phases, by the step behind each.
+pub(super) const CUT_A1: u8 = step_at(&LIGHT, super::SITE_LIGHT_4E70.rva);
 pub(super) const CUT_A2: u8 = step_at(&LIGHT, super::SITE_LIGHT_5120.rva);
 pub(super) const CUT_B: u8 = step_at(&LIGHT, super::SITE_LIGHT_49.rva);
 pub(super) const CUT_C: u8 = step_at(&LIGHT, super::SITE_LIGHT_63B4.rva);
 pub(super) const CUT_P11: u8 = step_at(&P11, super::SITE_P11_6D.rva);
-const CUTS: [&[u8]; 2] = [&[CUT_A2, CUT_B, CUT_C], &[CUT_P11]];
+const CUTS: [&[u8]; 2] = [&[CUT_A1, CUT_A2, CUT_B, CUT_C], &[CUT_P11]];
 
 /// The places and the steps of a phase.
 pub(super) fn places(phase: u8) -> &'static [CallSitePatch] {
@@ -193,7 +196,8 @@ pub(super) fn bounds(phase: u8, pieces: u8) -> ([u8; PIECES + 1], usize) {
         (_, 0 | 1) => &[],
         (0, 2) => &[CUT_B],
         (0, 3) => &[CUT_B, CUT_C],
-        (0, _) => &[CUT_A2, CUT_B, CUT_C],
+        (0, 4) => &[CUT_A2, CUT_B, CUT_C],
+        (0, _) => &[CUT_A1, CUT_A2, CUT_B, CUT_C],
         _ => &[CUT_P11],
     };
     let mut out = [end; PIECES + 1];
@@ -270,6 +274,8 @@ thread_local! {
     /// When this thread's step began, and its piece; and what it has waited in
     /// each.
     static BEGAN: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+    /// When its piece came to a cut and ended there (0: it did not).
+    static ENDED: Cell<u64> = const { Cell::new(0) };
     static WAITED: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
 }
 
@@ -283,6 +289,15 @@ pub(super) fn begin(here: Here) {
     HERE.set(Some(here));
     BEGAN.set([now_us(); 2]);
     WAITED.set([0; 2]);
+    ENDED.set(0);
+}
+
+/// Microseconds since this thread's piece ended at its cut (0: it did not).
+pub(super) fn closing_us() -> u64 {
+    match ENDED.get() {
+        0 => 0,
+        ended => now_us().saturating_sub(ended),
+    }
 }
 
 /// Microseconds this thread's piece has recorded, without its waits; and what it
@@ -366,13 +381,14 @@ pub(super) fn done(phase: u8, steps: u64) -> bool {
 /// All of `steps` are done, whoever records them.
 pub(super) fn say_done(phase: u8, steps: u64) {
     let p = &PROGRESS[usize::from(phase)];
+    held::done(phase, steps);
     p.done.fetch_or(steps, SeqCst);
     p.wake();
 }
 
-/// Waits until `steps`, which lie ahead of what this thread records, are done.
-/// Whether it had to; the time counts as no work of its own.
-pub(super) fn wait(here: &Here, steps: u64) -> bool {
+/// Waits until `steps`, which lie ahead of what this thread records, are done, for
+/// `why`. Whether it had to; the time counts as no work of its own.
+pub(super) fn wait(here: &Here, steps: u64, why: Why) -> bool {
     debug_assert_eq!(steps & !before(here.from), 0, "a piece waits for what is ahead of it");
     let p = &PROGRESS[usize::from(here.phase)];
     if steps == 0 || p.there(here.epoch, steps) {
@@ -385,6 +401,7 @@ pub(super) fn wait(here: &Here, steps: u64) -> bool {
         names::PHASES[usize::from(here.phase)].lost_one();
     }
     let us = now_us().saturating_sub(start);
+    held::waited(here.phase, here.piece, steps, why, us);
     WAITED.set(WAITED.get().map(|w| w + us));
     true
 }
@@ -417,6 +434,7 @@ pub(super) fn at(phase: u8, step: u8) -> bool {
     }
     if !here.whole && step == here.to {
         // Its names are kept before its last step is done ([`end`]).
+        ENDED.set(now_us());
         return true;
     }
     if !here.whole {
@@ -427,7 +445,7 @@ pub(super) fn at(phase: u8, step: u8) -> bool {
     if phase == 0
         && let Some((_, steps)) = NEEDS.iter().find(|need| need.0 == step)
     {
-        names::needs(&here, *steps);
+        names::needs(&here, *steps, Why::Memory);
     }
     false
 }

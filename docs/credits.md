@@ -234,7 +234,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   the first of four pieces started first (its `LIGHTING_4WAY_A1_FIRST`, v0.7.x). That a later piece must not be the first
   to bind the block its reflections are lit from is VODKA's v0.9.1 (`reflection_lighting_in_order`), and that the last one
   must not run ahead of the first, whose sun shadows were empty then, both ports': here one rule for every block
-  (`names::block_turn`). Written here: the phase in steps and the waits by step (`split/steps.rs`); every name, constant
+  (`names::block_turn`). Written here: the cut ahead of the nested
+  scene for a fifth piece; the phase in steps and the waits by step (`split/steps.rs`); every name, constant
   and state a piece reads given from the piece that bound it, compared after each frame (`split/names.rs`), in place of
   the title's functions called again; the pieces' weight in the order of starts; phase 11's first piece ended by the
   phase's last step; the barrier at each seam; the shared tables' names made up for (`block_bound`); the models of what
