@@ -280,10 +280,12 @@ fn run(job: Job, pcm: &mut Vec<f32>) {
         *stream(&shared, id) = None;
         ApuResult { error: E_FAIL, ..empty_result(id) }
     });
-    report(&id, shared.process, &result);
+    // (Nor may what is only said of it: this thread has the commands of other streams to run after.)
+    let said = |say: &dyn Fn()| drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(say)));
+    said(&|| report(&id, shared.process, &result));
     let _ = outcome.result.set(result);
     if let Some(sent) = beside {
-        crate::sound_log::opus_beside(sent);
+        said(&|| crate::sound_log::opus_beside(sent));
     }
     // A result is given out after those before it: one done late is signalled
     // too, for a later one that asked for it.
