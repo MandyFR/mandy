@@ -43,6 +43,14 @@ pub fn settle() -> Vec<Settled> {
     said
 }
 
+/// What the layer holds of the mip handles: records, read buffers, the texture
+/// registry's entries at a handle, and the staged views' at one. None once the
+/// title gave every handle back.
+pub fn held() -> [usize; 4] {
+    let [records, buffers] = crate::mips::held();
+    [records, buffers, crate::texevents::handles_held(), crate::descriptor::stage::handles_named()]
+}
+
 /// Whether there is a device that makes the handles' textures.
 pub fn card() -> bool {
     crate::host::host().is_some()

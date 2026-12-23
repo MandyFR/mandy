@@ -660,6 +660,16 @@ impl Rig {
         }
     }
 
+    /// Every texture dropped to none, in one job.
+    fn ask_none(&self) {
+        let entries: Vec<(usize, u32, u32)> = {
+            let mut held = self.held.borrow_mut();
+            let there = held.iter_mut().enumerate().filter(|(_, (cur, busy))| *cur > 0 && !busy);
+            there.map(|(i, held)| (i, u32::from(std::mem::replace(held, (0, true)).0), 0)).collect()
+        };
+        self.job(&entries);
+    }
+
     fn job(&self, entries: &[(usize, u32, u32)]) {
         // SAFETY: the job, its ring and its entries, just made and ours.
         unsafe {
@@ -903,6 +913,21 @@ fn the_same_jobs_give_the_same_writes_in_the_same_order() {
         r.frame.set(r.frame.get() + 1);
     }
     let trace = r.trace.borrow_mut().take().expect("noted");
+    // Every texture let go: nothing of a handle stays anywhere.
+    assert!(leonida_gpu::tickrig::held()[0] > 100);
+    r.ask_none();
+    for _ in 0..8 {
+        r.tick();
+        wait_landed(r);
+        settle();
+        r.frame.set(r.frame.get() + 1);
+    }
+    // (With the releases made beside, they are a moment later.)
+    let since = Instant::now();
+    while leonida_gpu::tickrig::held() != [0; 4] && since.elapsed().as_secs() < 5 {
+        std::thread::yield_now();
+    }
+    assert_eq!(leonida_gpu::tickrig::held(), [0; 4], "records, buffers, registry entries, staged views' entries");
     println!("{} reads, {} requests, {} words noted", r.reads.get(), r.requests.get(), trace.words);
     assert_eq!(trace.hash.finalize().to_hex()[..32], *BEFORE);
 }

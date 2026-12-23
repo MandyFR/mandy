@@ -894,6 +894,15 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
+/// Mip handles with a record, and read buffers not landed (`crate::tickrig`).
+pub(crate) fn held() -> [usize; 2] {
+    with_mips_read(|m| {
+        m.map_or([0; 2], |m| {
+            [m.slots.iter().filter(|s| s.record.as_ref().is_some_and(|r| r.loaded.is_none())).count(), m.buffers.len()]
+        })
+    })
+}
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))

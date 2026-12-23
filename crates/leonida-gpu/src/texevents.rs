@@ -3245,6 +3245,11 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     true
 }
 
+/// The registry's entries at a mip handle (`crate::tickrig`).
+pub(crate) fn handles_held() -> usize {
+    with_registry(|r| r.entries.handles() + r.by_address.handles())
+}
+
 /// Collects every distinct title slot showing a texture at any of `addresses`,
 /// preserving first-seen order without repeating duplicate addresses or slots.
 fn collect_slots_showing<T>(

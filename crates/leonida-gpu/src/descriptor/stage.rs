@@ -1204,6 +1204,11 @@ pub(crate) fn left(start: u64, end: u64) {
     }
 }
 
+/// The mip handles with entries given out (`crate::tickrig`).
+pub(crate) fn handles_named() -> usize {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_place.handles())
+}
+
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
 /// hash. A record's map is locked while its view is made, so it is made
 /// once.

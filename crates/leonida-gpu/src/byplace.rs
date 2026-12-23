@@ -69,6 +69,11 @@ impl<T> ByPlace<T> {
         Places { one: None, all: self.memory.range(start..end).map(|(place, _)| *place).collect::<Vec<_>>().into_iter() }
     }
 
+    /// How many mip handles something is at.
+    pub(crate) fn handles(&self) -> usize {
+        self.handles.len()
+    }
+
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn len(&self) -> usize {
         self.memory.len() + self.handles.len()
