@@ -2418,7 +2418,7 @@ static COOP_FORCE_WORLD_SYNC_CLEAR: AtomicBool = AtomicBool::new(false);
 static COOP_HAS_ASYNC_TOASTS: AtomicBool = AtomicBool::new(false);
 static COOP_PUBLIC_ROOMS_FETCHING: AtomicBool = AtomicBool::new(false);
 
-static COOP_RUNTIME: Mutex<CoopRuntime> = Mutex::new(CoopRuntime::new());
+static COOP_RUNTIME: crate::lock::Lock<CoopRuntime> = crate::lock::Lock::new(CoopRuntime::new());
 static LAN_DISCOVERY: Mutex<LanDiscoveryState> = Mutex::new(LanDiscoveryState::new());
 static PENDING_DESPAWN_ENTITIES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static PENDING_ASYNC_TOASTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -22233,6 +22233,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             jitter_ms: rt.last_jitter_ms,
             expected: rt.peers.iter().map(|p| p.rx_expected).sum(),
             lost: rt.peers.iter().map(|p| p.rx_lost).sum(),
+            waits: COOP_RUNTIME.take_waits(),
         });
     }
     publish_hud_snapshot_locked(&mut rt, now_ms);

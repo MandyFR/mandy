@@ -69,6 +69,8 @@ pub struct Now {
     /// Places the others sent since they came, and those that never arrived.
     pub expected: u32,
     pub lost: u32,
+    /// How often the session's lock was waited for since the last call, and in vain (`lock.rs`).
+    pub waits: (u32, u32),
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +81,7 @@ pub struct Meter {
     people: Kind,
     alive: [usize; 2],
     left_over: u32,
+    waits: (u32, u32),
     asked_away: u32,
     hidden: usize,
     gone: VecDeque<(bool, u32, Instant)>,
@@ -96,6 +99,7 @@ impl Meter {
             people: KIND,
             alive: [0; 2],
             left_over: 0,
+            waits: (0, 0),
             asked_away: 0,
             hidden: 0,
             gone: VecDeque::new(),
@@ -150,6 +154,7 @@ impl Meter {
 
     /// The line, once ten seconds are over. The first call only starts them.
     fn line(&mut self, says: Now, now: Instant) -> Option<String> {
+        self.waits = (self.waits.0 + says.waits.0, self.waits.1 + says.waits.1);
         let since = *self.since.get_or_insert(now);
         let took = now.saturating_duration_since(since);
         if took < EVERY {
@@ -203,9 +208,11 @@ impl Meter {
         }
         let _ = write!(
             out,
-            "; {} cars without a driver; this game's own streets: {} asked away, {} kept out of sight",
-            self.left_over, self.asked_away, self.hidden,
+            "; {} cars without a driver; this game's own streets: {} asked away, {} kept out of sight; the session waited for \
+             {} times, {} in vain",
+            self.left_over, self.asked_away, self.hidden, self.waits.0, self.waits.1,
         );
+        self.waits = (0, 0);
         (self.cars, self.people) = (Kind::default(), Kind::default());
         (self.left_over, self.asked_away) = (0, 0);
         Some(out)
@@ -295,7 +302,7 @@ mod tests {
             m.look(Look { id: 0xC0FFEE, delay_ms: 120, ahead_ms: 10 * i as u32, off_m: [0.5, 9.0, 1.0, 0.0][i] });
         }
         m.alive = [14, 9];
-        let says = Now { rtt_ms: Some(42), jitter_ms: None, expected: 200, lost: 3 };
+        let says = Now { rtt_ms: Some(42), jitter_ms: None, expected: 200, lost: 3, waits: (2, 1) };
         assert_eq!(m.line(says, at(9_999)), None);
         let line = m.line(says, at(10_000)).expect("the line");
         for part in [
@@ -304,6 +311,7 @@ mod tests {
             "drawn 1.0 m from the last place (9.0 at most), 0 jumps",
             "the host's cars: 14 here, 3 made, 1 of them within 5 s of going, 2 gone (no word 1, no room 1,",
             "the host's people: 9 here, 1 made, 0 of them",
+            "waited for 4 times, 2 in vain",
         ] {
             assert!(line.contains(part), "{part:?} is not in {line:?}");
         }

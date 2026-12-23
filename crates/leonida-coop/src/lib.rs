@@ -11,6 +11,7 @@ pub mod creation;
 pub mod gifts;
 pub mod guard;
 pub mod hook;
+mod lock;
 pub mod meter;
 pub mod names;
 mod receive;
