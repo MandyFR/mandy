@@ -6082,6 +6082,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
+        let equal = list.list.twins_equal();
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -6100,6 +6101,11 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        // A program that stores to no image writes no depth texture's twin
+        // (`crate::barriers::twins`).
+        if equal && p.stages.first().is_some_and(|s| !s.translated().replaced && !s.translated().stores_images) {
+            list.list.twins_kept();
         }
         drop(card);
         #[cfg(feature = "diagnostics")]

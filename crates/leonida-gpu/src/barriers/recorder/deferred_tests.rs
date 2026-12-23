@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT};
 use windows::core::{HRESULT, Interface};
 
 use super::{COPY_NEXT, ComputePass, RT_AFTER, RT_BETWEEN, Recorder, Stamped};
-use crate::barriers::{Global, Texture};
+use crate::barriers::{Global, LAYOUT_UNDEFINED, Texture};
 use crate::deferrec::Broken;
 
 // ---- objects that count their references ----
@@ -610,6 +610,81 @@ fn a_list_gets_the_calls_noted_for_it_as_those_made_directly() {
     a.forget();
     b.forget();
     assert_eq!(objects.held(), 0, "references kept behind the clear");
+}
+
+/// What the list's copies made equal (`super::super::twins`) lasts through state,
+/// markers and barriers and through nothing else: any other call D3D12 is given
+/// ends it, whichever way it was given.
+#[test]
+fn a_call_that_may_write_a_texture_ends_what_twins_hold_alike() {
+    use crate::barriers::twins::{TwinSync, TwinSyncTracker};
+    let pair = TwinSync::for_copy(1, 2, crate::barriers::WHOLE, [1, 1, 1], false).unwrap();
+    let mut equal = TwinSyncTracker::default();
+    equal.record(pair);
+    let objects = Objects::new();
+    let mock = MockList::new();
+    let r = mock.recorder(false);
+    let mut d = Draw(0x51_7cc1_b727_220a_95);
+    let (mut kept, mut ended) = (0, 0);
+    let begin = |r: &Recorder| {
+        r.twins().record(pair);
+        r.twins_are(&equal);
+        assert!(r.twins_equal() && r.twins().covers(pair));
+    };
+    for _ in 0..20_000 {
+        begin(&r);
+        call(&r, &objects, &mut d);
+        let names: Vec<String> = mock
+            .taken()
+            .iter()
+            .map(|c| String::from_utf8_lossy(c.split(|&b| b == 0).next().unwrap_or_default()).into_owned())
+            .collect();
+        let state = |n: &String| {
+            ["Set", "IASet", "RSSet", "OMSet", "BeginEvent", "EndEvent", "Barrier"].iter().any(|s| n.starts_with(s))
+        };
+        // (Queries write no texture; the title's end it all the same, the layer's stamps do not.)
+        let query = |n: &String| n.contains("Query");
+        if names.iter().any(|n| !state(n) && !query(n)) {
+            assert!(!r.twins_equal(), "{names:?}");
+            assert!(!r.twins().covers(pair));
+            ended += 1;
+        } else if names.iter().all(state) {
+            assert!(r.twins_equal(), "{names:?}");
+            kept += 1;
+        }
+    }
+    assert!(kept > 5_000 && ended > 5_000, "{kept} kept, {ended} ended");
+    // The list itself, however it is had.
+    begin(&r);
+    let _: &ID3D12GraphicsCommandList = &r;
+    assert!(!r.twins_equal());
+    // What writes no texture, and the write of one texture.
+    begin(&r);
+    // SAFETY: the mock's.
+    r.keeping(|| unsafe { r.CopyBufferRegion(&objects.get(0), 0, &objects.get(1), 0, 64) });
+    assert!(r.twins_equal());
+    r.texture_written(3);
+    assert!(r.twins_equal());
+    r.texture_written(1);
+    assert!(!r.twins_equal());
+    // Nothing is made equal again by being kept.
+    // SAFETY: the mock's.
+    r.keeping(|| unsafe { r.DrawInstanced(3, 1, 0, 0) });
+    assert!(!r.twins_equal());
+    // A barrier that leaves a texture with nothing known in it, recorded or put off.
+    for (layout, flags) in [([LAYOUT_UNDEFINED, 5], 0), ([5, LAYOUT_UNDEFINED], 0), ([5, 6], 1)] {
+        let gone = Texture { layout, flags, ..texture(&objects, &mut d) };
+        begin(&r);
+        r.barrier(&[], &[gone]);
+        assert!(!r.twins_equal(), "{layout:?} {flags}");
+        begin(&r);
+        r.owe(&[], &[Texture { layout, flags, ..texture(&objects, &mut d) }]);
+        assert!(!r.twins_equal(), "{layout:?} {flags}, put off");
+    }
+    // A new recording knows nothing of the last.
+    begin(&r);
+    r.forget();
+    assert!(!r.twins_equal() && r.twins().is_empty());
 }
 
 /// Until the clear the noted calls hold what they name: the card may run the
