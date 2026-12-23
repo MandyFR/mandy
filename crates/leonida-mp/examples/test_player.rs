@@ -17,6 +17,8 @@
 mod brawl;
 #[path = "test_player/burning.rs"]
 mod burning;
+#[path = "test_player/carry.rs"]
+mod carry;
 #[path = "test_player/doors.rs"]
 mod doors;
 #[path = "test_player/hosts.rs"]
@@ -101,6 +103,8 @@ Faux joueur de test pour le multijoueur.
     --bagarre         avec --passants : le premier passant tombe à 5 s de chaque demi-minute et se relève à
                       8 s, le deuxième meurt à 15 s ; les coups de l'invité et ce qu'il fait aux passants
                       sont dits
+    --porte           avec --passants : l'hôte a le troisième passant dans les bras de 3 s à 12 s de chaque
+                      demi-minute
     --feu             de 10 s à 20 s de chaque demi-minute, deux passants et une des voitures garées brûlent
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
@@ -132,6 +136,8 @@ Faux joueur de test pour le multijoueur.
                                  à chaque fois ; un coup sur trois le met au sol. Il refait le dernier coup de
                                  l'hôte : frappez une fois devant lui, ou --coup 0xCLE. Il dit aussi quels
                                  passants l'hôte annonce au sol, relevés ou morts
+                      porte      va contre le passant le plus proche de l'hôte, le prend à 5 s, marche 15 m avec
+                                 lui, le pose à 17 s ; un tour de 24 s, recommencé. Dit aussi qui l'hôte porte
                       helico     3 s à pied, décolle, tourne à 30 m et 40 m de haut, s'éloigne à
                                  260 m, revient et se pose (60 s au moins pour tout voir)
                       course     marche, puis fait la course que l'hôte lance (F1 > En ligne >
@@ -203,6 +209,8 @@ pub enum Scenario {
     Ram,
     /// Hits the nearest of the host's passers-by.
     Brawl,
+    /// Takes the nearest of them in their arms, and walks off.
+    Carry,
     Fly,
     Race,
     Heights,
@@ -245,6 +253,7 @@ impl Scenario {
             "glisse" => Self::Skid,
             "belier" => Self::Ram,
             "frappe" => Self::Brawl,
+            "porte" => Self::Carry,
             "helico" => Self::Fly,
             "course" => Self::Race,
             "hauteur" => Self::Heights,
@@ -333,7 +342,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut players = 1;
     let mut scenario = Scenario::Walk;
     let mut object = None;
-    let (mut blow, mut brawls) = (None, false);
+    let (mut blow, mut brawls, mut carries) = (None, false, false);
     let mut outfit = Outfit::Own;
     let mut places = PLACES;
     let mut ride = None;
@@ -392,6 +401,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                 blow = Some(u32::try_from(key).map_err(|_| "--coup : une clé de 32 bits".to_owned())?);
             }
             "--bagarre" => brawls = true,
+            "--porte" => carries = true,
             "--passants" => people = Some(model(&arg, &value()?)?),
             "--avion" => aircraft = model(&arg, &value()?)?,
             "--garees" => parked = value()?.parse().map_err(|_| "--garees : un nombre".to_owned())?,
@@ -423,7 +433,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     }
     if let Some(secret) = hosts {
         let parked = parked.min(150);
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls }));
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries }));
     }
     let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {

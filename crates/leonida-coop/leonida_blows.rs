@@ -436,7 +436,9 @@ fn go_down(base: u64, rvas: &RvaTable, slots: &mut [CoopWorldSyncSlot], downs: V
     for (_, down) in downs {
         let Some(slot) = slots.iter_mut().find(|s| !s.is_veh && s.net_id == down.net_id && s.ent_ptr > 0x10000) else { continue };
         let (ped, number) = (slot.ent_ptr, entity_number(rvas, slot.ent_ptr));
-        if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) || read_ped_vehicle_ptr(base, rvas, ped).is_some() {
+        // (Nor whom somebody has in their arms.)
+        let elsewhere = is_held(ped) || read_ped_vehicle_ptr(base, rvas, ped).is_some();
+        if elsewhere || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
             continue;
         }
         let mut all = who_lies();
@@ -478,7 +480,7 @@ fn go_down(base: u64, rvas: &RvaTable, slots: &mut [CoopWorldSyncSlot], downs: V
 fn lie_as_theirs(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], dt_s: f32, now_ms: u64) {
     who_lies().retain_mut(|f| {
         let slot = slots.iter().find(|s| !s.is_veh && s.ent_ptr == f.ped && s.net_id == f.net_id);
-        let Some(slot) = slot.filter(|_| still_stands(base, rvas, f.ped, f.number)) else { return false };
+        let Some(slot) = slot.filter(|_| still_stands(base, rvas, f.ped, f.number) && !is_held(f.ped)) else { return false };
         let since = now_ms.saturating_sub(f.word_ms);
         if let Some(up_ms) = f.up_ms {
             let took = now_ms.saturating_sub(up_ms);
@@ -525,8 +527,9 @@ fn go_down_by_a_guest(base: u64, rvas: &RvaTable, here: &Here, downs: Vec<(u32, 
         }
         known.push((peer, down.net_id, now_ms));
         let lies = body_tumbles(base, rvas, whom.number) || is_ped_dead_safe(base, rvas, whom.ped);
-        let rides = read_ped_vehicle_ptr(base, rvas, whom.ped).is_some();
-        if lies || rides || !down.loose || is_mission_entity(base, rvas, whom.ped) {
+        // (Whom they, or another, have in their arms stays there.)
+        let elsewhere = is_held(whom.ped) || read_ped_vehicle_ptr(base, rvas, whom.ped).is_some();
+        if lies || elsewhere || !down.loose || is_mission_entity(base, rvas, whom.ped) {
             continue;
         }
         // Thrown by a car they go its way first: a loose body takes nothing of a speed it is given.
@@ -541,11 +544,11 @@ fn go_down_by_a_guest(base: u64, rvas: &RvaTable, here: &Here, downs: Vec<(u32, 
 /// Somebody a guest knocked down lies for so long, at the least and at the most.
 const KNOCKED_MS: (i32, i32) = (700, 3_000);
 
-/// Once an update of a session, after the players and the streets. `others`: the players' numbers, their characters, and
-/// whether each says to be in a fight. `drives`: how fast this player's vehicle goes. `slots`: at a guest's, what stands for
-/// the host's streets.
+/// Once an update of a session, after the players and the streets: blows, falls, and who carries whom. `others`: the
+/// players' numbers, their characters, and whether each says to be in a fight. `drives`: how fast this player's vehicle
+/// goes. `slots`: at a guest's, what stands for the host's streets.
 #[allow(clippy::too_many_arguments)]
-fn step_blows(
+fn step_people(
     base: u64,
     rvas: &RvaTable,
     me: u64,
@@ -555,12 +558,20 @@ fn step_blows(
     dt_s: f32,
     now_ms: u64,
 ) {
-    if !crate::coop::leonida_blows_are_shown() || fight_calls(base, rvas).is_none() {
+    let (blows, holds) = (crate::coop::leonida_blows_are_shown(), crate::coop::leonida_carrying_is_shown());
+    if !blows && !holds {
         return;
     }
     let host = crate::coop::is_world_sync_authority();
     let characters: Vec<(u32, u64)> = others.iter().map(|o| (o.0, o.1)).collect();
     let here = who_is_here(base, rvas, me, &characters, slots.as_deref().filter(|_| !host));
+    // (A guest whose list of the streets is in use just now has not put anybody down.)
+    if holds && (host || slots.is_some()) {
+        step_holds(base, rvas, &here, now_ms);
+    }
+    if !blows || fight_calls(base, rvas).is_none() {
+        return;
+    }
     tell_blows(base, rvas, &here, host);
     let (blows, downs) = crate::coop::leonida_take_blows();
     make_blows(base, rvas, &here, blows, host, now_ms);

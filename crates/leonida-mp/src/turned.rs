@@ -108,7 +108,7 @@ mod tests {
     /// the other.
     #[test]
     fn each_packet_of_leonidas_has_a_number_of_its_own() {
-        use crate::{blows, burns, doors, lives, looks, named, share, sure, time};
+        use crate::{blows, burns, doors, holds, lives, looks, named, share, sure, time};
         let all = [
             sure::PKT_SURE,
             time::PKT_TIME,
@@ -122,6 +122,7 @@ mod tests {
             lives::PKT_LIVES,
             PKT_TURNED,
             blows::PKT_BLOWS,
+            holds::PKT_HOLDS,
         ];
         for (i, one) in all.iter().enumerate() {
             assert!(!all[..i].contains(one), "{one:#x} twice");

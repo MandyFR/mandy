@@ -282,6 +282,13 @@ the street there runs from that guest's character and not from the host's; what 
 the one who struck says (`crates/leonida-coop/leonida_blows.rs`, `crates/leonida-mp/src/blows.rs`). Two of the very same
 move without a pause between them are seen as one.
 
+**Who carries whom**: somebody of the streets whom a player has over their shoulder, or drags, is in the arms of the character
+that stands for that player at the others', the true one at the host's, by the title's own order; and by hand where that does
+not take. It is told who is held, twice a second, not that somebody was picked up: whoever comes later sees it, and when a
+player puts them down, leaves, or is not heard for three seconds, they are put down where that player's character stands. One
+who was dead already when a guest came near is not there for them, but is once somebody has them in their arms
+(`crates/leonida-coop/leonida_holds.rs`, `crates/leonida-mp/src/holds.rs`).
+
 **Nothing of a guest's own is left in the host's streets**: their cars and people go as far around them
 as the host's are sent, and never further than the host told of all there is, and the title is told that nothing parks there, as its missions tell it; both are undone
 when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the

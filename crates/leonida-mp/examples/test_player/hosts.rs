@@ -50,6 +50,8 @@ pub struct Hosting {
     pub burns: bool,
     /// Whether some of the passers-by fall and die (`brawl.rs`).
     pub brawls: bool,
+    /// Whether the host has one of them in its arms now and then (`carry.rs`).
+    pub carries: bool,
 }
 
 /// What the host does at a moment of its round.
@@ -347,6 +349,8 @@ struct Host {
     spoken: Spoken,
     /// The number of the last blow of a guest's: each is said three times over.
     blow_seq: Option<u16>,
+    /// Whom a guest has in their arms.
+    held: Option<leonida_mp::holds::Held>,
 }
 
 impl Host {
@@ -493,6 +497,13 @@ impl Host {
                     self.pass_on(e.peer_id, bytes, now);
                 }
             }
+            MycpPacket::Holds(h) => {
+                if self.held != h.held {
+                    self.held = h.held;
+                    say(&format!("l'invité tient {:?}", h.held));
+                }
+                self.pass_on(h.peer_id, bytes, now);
+            }
             MycpPacket::Blows(b) => {
                 for one in b.blows.iter().filter(|one| self.blow_seq != Some(one.seq)) {
                     say(&format!("coup {:#x} de {:?} contre {:?}", one.blow, one.who, one.whom));
@@ -535,6 +546,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         born,
         spoken: Spoken::default(),
         blow_seq: None,
+        held: None,
     };
     println!(
         "Partie ouverte sur ce PC. Dans le jeu : online join:{}",
@@ -546,6 +558,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
     let mut me: Option<(Me, Instant)> = None;
     let (mut shot, mut met, mut burned) = (0u32, false, 0);
     let mut fallen = (0u32, false, false);
+    let mut holds = crate::carry::Says::default();
     while born.elapsed() < Duration::from_secs(with.seconds) {
         std::thread::sleep(Duration::from_millis(1));
         let now = Instant::now();
@@ -610,6 +623,15 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         }
         let mut around = around(who.middle, t, with.people);
         around.extend(crate::streets::from_afar(who.middle, t, with.aircraft, with.parked));
+        if with.carries && with.people.is_some() {
+            let held = crate::carry::host_holds(t).then_some(leonida_mp::holds::Held { net_id: PASSERS_BY + 2, place: 0 });
+            if let Some(one) = around.iter_mut().find(|e| held.is_some_and(|h| h.net_id == e.net_id)) {
+                *one = WorldSyncEntity { pos: state.pos, vel: state.vel, ..*one };
+            }
+            if let Some(packet) = holds.due(HOST_ID, held, host.ms(now) as u32) {
+                host.pass_on(HOST_ID, &packet, now);
+            }
+        }
         if with.brawls && with.people.is_some() {
             // (Who lies there stays where they fell.)
             let fell = [(t / 30.0).floor() * 30.0 + 5.0, 15.0];
@@ -807,11 +829,12 @@ mod tests {
                 jitter_ms: 5,
                 loss_pct: 2,
             },
-            people: None,
+            people: Some(0xAB),
             aircraft: 7,
             parked: 0,
             burns: true,
             brawls: true,
+            carries: true,
         };
         let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
@@ -824,15 +847,22 @@ mod tests {
         sock.set_nonblocking(true).unwrap();
         let mut door = Door::guest(secret, &[], 7, Way::Straight(to), 0).unwrap();
         let (began, mut states, mut cars, mut buf) = (Instant::now(), 0, 0, [0; 2048]);
-        while began.elapsed() < Duration::from_secs(7) && (states < 30 || cars == 0) {
+        // Whom the host has in its arms, where it is, and whether they are there too.
+        let (mut held, mut is, mut there) = (None, [0.0; 3], false);
+        while began.elapsed() < Duration::from_secs(7) && (states < 30 || cars == 0 || !there) {
             let ms = began.elapsed().as_millis() as u64 + 1;
             while let Ok((n, _)) = sock.recv_from(&mut buf) {
                 if leonida_invite::is_ours(&buf[..n]) {
                     door.hear(Way::Straight(to), false, &buf[..n], ms);
                 } else if let Some(p) = door.opens(Way::Straight(to), &buf[..n], ms) {
                     match MycpPacket::decode(&p) {
-                        Some(MycpPacket::State(s)) if s.flags & FLAG_IS_HOST != 0 => states += 1,
-                        Some(MycpPacket::WorldSync(w)) => cars = cars.max(w.entities.len()),
+                        Some(MycpPacket::State(s)) if s.flags & FLAG_IS_HOST != 0 => (states, is) = (states + 1, s.pos),
+                        Some(MycpPacket::Holds(h)) => held = h.held,
+                        Some(MycpPacket::WorldSync(w)) => {
+                            cars = cars.max(w.entities.iter().filter(|e| e.is_veh).count());
+                            let one = w.entities.iter().find(|e| held.is_some_and(|h| h.net_id == e.net_id));
+                            there |= one.is_some_and(|e| vec3_dist(e.pos, is) < 3.0);
+                        }
                         _ => {}
                     }
                 }
@@ -853,6 +883,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
         }
         assert!(states >= 30 && cars == 8, "{states} states, {cars} cars");
+        assert!(there, "whom the host carries is where the host is: {held:?}");
         assert!(host.join().unwrap());
     }
 }

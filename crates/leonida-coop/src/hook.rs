@@ -31481,6 +31481,7 @@ fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     COOP_SHOT_LAST_CLIP_VAL.store(-1, Ordering::Relaxed);
     LAST_ROUND_MS.store(0, Ordering::Relaxed);
     show_own_streets(base, rvas); // Leonida: what was out of sight of this game's own.
+    let_go_of_all(base, rvas); // Leonida: and whom the others' characters held.
     if COOP_AMBIENT_SUPPRESSED.swap(false, Ordering::AcqRel) {
         let user_pd = f32::from_bits(PED_DENSITY_BITS.load(Ordering::Relaxed));
         let user_vd = f32::from_bits(VEH_DENSITY_BITS.load(Ordering::Relaxed));
@@ -48352,6 +48353,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             .unwrap_or_default();
         if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
             let comes_and_goes = come_and_go();
+            let held = crate::coop::leonida_who_holds(); // Leonida.
             let mut unspawned_order: Vec<(usize, u8, f32)> = ws
                 .iter()
                 .enumerate()
@@ -48363,7 +48365,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         // Leonida: nor one that went at once the last time (`leonida_again.rs`).
                         && !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms())
                         && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
-                        && (s.is_veh || !s.pending_dead || s.is_mission)
+                        // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
+                        && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
                         && (s.last_spawn_try_tick == 0
                             || tick.saturating_sub(s.last_spawn_try_tick) >= 6)
                 })
@@ -48698,6 +48701,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 {
                     host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
                     slot.ent_ptr = 0;
+                    continue;
+                }
+                // Leonida: somebody in a player's arms is where that player is (`leonida_holds.rs`).
+                if !slot.is_veh && is_held(slot.ent_ptr) {
                     continue;
                 }
                 // Wave 10 (`#1277` §1): NEVER drag dead NPC corpses upright via `move_coop_entity_smooth_3d`!
@@ -49225,10 +49232,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     if !cutscene_paused {
-        // Leonida: blows, and who goes down by them (`leonida_blows.rs`).
+        // Leonida: blows, who goes down by them, and who carries whom (`leonida_blows.rs`, `leonida_holds.rs`).
         let mut ws = COOP_WORLD_SYNC_ENTS.try_lock().ok();
         let slots = ws.as_mut().map(|ws| ws.as_mut_slice());
-        step_blows(base, rvas, ped, &fighters, my_vehicle.map(|v| v.2), slots, tick_dt_s, now_mono_ms);
+        step_people(base, rvas, ped, &fighters, my_vehicle.map(|v| v.2), slots, tick_dt_s, now_mono_ms);
     }
     streets_took(now_ws); // Leonida.
     if crate::coop::leonida_named_by_the_host() {
@@ -57671,6 +57678,7 @@ include!("../leonida_leans.rs");
 include!("../leonida_drivers.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");
+include!("../leonida_holds.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

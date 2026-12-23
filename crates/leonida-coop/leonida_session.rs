@@ -168,6 +168,7 @@ pub fn leonida_over() {
     crate::meter::forget();
     forget_named();
     forget_blows();
+    forget_holds();
     crate::hook::leonida_forget_shocks();
     crate::hook::leonida_forget_faces();
     crate::hook::leonida_forget_fights();

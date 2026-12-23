@@ -1725,6 +1725,42 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     assert!(proximity_world_sync_midpoint(SPOT).is_none());
 }
 
+/// Whom a guest holds is known to the host and the other guest, and that they hold nobody any more; and of whom nothing is
+/// heard holds nobody.
+#[test]
+fn direct_who_holds_whom_is_known_to_all() {
+    use menyoo_mp_proto::holds::HoldsPacket;
+    let (_shut, host, secret) = Shut::direct();
+    let mut friend = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut other = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut friend, &mut other], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    forget_holds();
+    let held = Held { net_id: 77, place: 3 };
+    let says = |seq, held| HoldsPacket { peer_id: FRIEND, seq, held }.encode();
+    let of = |pal: &Pal, who: u32| -> Vec<Option<Held>> {
+        let all = pal.heard.iter().filter_map(|(_, p)| HoldsPacket::decode(p));
+        all.filter(|p| p.peer_id == who).map(|p| p.held).collect()
+    };
+    friend.send(Way::Straight(host), &says(1, Some(held)));
+    go(&mut [&mut friend, &mut other], 200);
+    assert_eq!((leonida_who_holds(), of(&other, FRIEND)), (vec![(FRIEND, held)], vec![Some(held)]));
+    friend.send(Way::Straight(host), &says(3, None));
+    friend.send(Way::Straight(host), &says(2, Some(held)));
+    go(&mut [&mut friend, &mut other], 200);
+    assert!(leonida_who_holds().is_empty(), "an older word that comes later says nothing");
+    // The host's own: at once, three times, and then twice a second for as long as it lasts.
+    let us = COOP_RUNTIME.lock().unwrap().local_peer_id;
+    assert!(of(&other, us).is_empty(), "nothing as long as nobody was held");
+    leonida_say_holds(Some(held));
+    go(&mut [&mut friend, &mut other], 1_300);
+    let said = of(&other, us);
+    assert!((4..=7).contains(&said.len()) && said.iter().all(|h| *h == Some(held)), "{said:?}");
+    leonida_say_holds(None);
+    go(&mut [&mut friend, &mut other], 1_300);
+    assert_eq!(of(&other, us)[said.len()..], [None; 3]);
+    forget_holds();
+}
+
 /// A blow is said three times over and heard once; the host passes it on, but not what a guest says it did to somebody of
 /// the host's streets; and a guest speaks for nobody but themselves.
 #[test]
