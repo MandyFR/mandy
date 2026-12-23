@@ -1220,8 +1220,8 @@ impl OffscreenCompassProjector {
             f32::INFINITY
         };
         let s = scale_x.min(scale_y);
-        let screen_x = (cx_scr + dir_x * s).clamp(margin, w - margin);
-        let screen_y = (cy_scr + dir_y * s).clamp(margin, h - margin);
+        let screen_x = (cx_scr + dir_x * s).clamp(margin, (w - margin).max(margin));
+        let screen_y = (cy_scr + dir_y * s).clamp(margin, (h - margin).max(margin));
         let arrow_angle_rad = atan2f(dir_y, dir_x);
 
         CompassProjection {
