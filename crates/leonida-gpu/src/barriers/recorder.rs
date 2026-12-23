@@ -628,6 +628,7 @@ unsafe impl Send for Pending {}
 
 impl Recorder {
     pub(crate) fn new(raw: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Recorder {
+        crate::standing::made(&list7);
         Recorder {
             raw,
             list7,
@@ -658,6 +659,7 @@ impl Recorder {
 
     /// The list was opened.
     pub(crate) fn opened(&self) {
+        crate::standing::begins(&self.list7);
         if let Some(stream) = &self.stream {
             stream.begin();
         }
@@ -700,6 +702,7 @@ impl Recorder {
             }
             self.joined(stream.join());
         }
+        crate::standing::ends(&self.list7);
         // SAFETY: our open list, with nothing left to make.
         unsafe { self.raw.Close() }.map(|()| false)
     }
@@ -740,6 +743,11 @@ impl Recorder {
     /// by a report on a lost device.
     pub(crate) fn address(&self) -> usize {
         self.raw.as_raw() as usize
+    }
+
+    /// How the card stood to the list, for a report on a lost device ([`crate::standing`]).
+    pub(crate) fn stood(&self) -> &'static str {
+        crate::standing::said(&self.list7)
     }
 
     /// Commands of the closed list no thread has begun on.
