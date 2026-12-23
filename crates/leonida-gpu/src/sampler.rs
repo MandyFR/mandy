@@ -154,9 +154,19 @@ impl UpscalerBias {
 
     /// Whether the sampler described by `words` gets a bias of the upscaler's.
     fn given_to(self, words: &[u32; 27]) -> bool {
-        let secondary = f32::from_bits(words[12]);
-        self != Self::Off && secondary.is_finite() && secondary < 0.0
+        self != Self::Off && asks_upscaler_bias(words)
     }
+}
+
+/// Whether the title has set a bias for its upscaler in the sampler `words`, whatever becomes of it.
+pub(crate) fn asks_upscaler_bias(words: &[u32; 27]) -> bool {
+    let secondary = f32::from_bits(words[12]);
+    secondary.is_finite() && secondary < 0.0
+}
+
+/// [`console`] with that bias left out, whatever the option says.
+pub(crate) fn console_without_upscaler_bias(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    console_with(words, UpscalerBias::Off)
 }
 
 /// `LEONIDA_SECONDARY_MIP_BIAS`, else the option, read and said once.

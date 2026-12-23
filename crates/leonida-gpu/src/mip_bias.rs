@@ -250,6 +250,36 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust_beside(crate::sampler::console(words), || crate::sampler::has_upscaler_bias(words))
 }
 
+/// `LEONIDA_ROAD_NORMALS` (on): the twins of the title's samplers have no bias of the upscaler's; else they are the
+/// samplers themselves. No shader depends on it.
+fn twins_unbiased() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_ROAD_NORMALS"))
+}
+
+/// The twin of the title's sampler `words`, for the reads that alias with the bias the title sets for its upscaler
+/// (`crate::descriptor::host`, `SAMPLER_TWINS`): as [`adjust_console`], without it. A number in `LEONIDA_MIP_BIAS`
+/// still moves it.
+pub(crate) fn twin(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    let own = adjust_console(words);
+    if !twins_unbiased() || !crate::sampler::asks_upscaler_bias(words) {
+        return own;
+    }
+    let twin = adjust_beside(crate::sampler::console_without_upscaler_bias(words), || true);
+    if twin.MipLODBias != own.MipLODBias {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                elsewhere = own.MipLODBias,
+                there = twin.MipLODBias,
+                "samplers: the grooves of the bridges' concrete are read without the upscaler's level bias, against rings \
+                 under headlights (LEONIDA_ROAD_NORMALS)"
+            );
+        });
+    }
+    twin
+}
+
 /// The sampler the title made, with the anisotropy asked for
 /// (`crate::sampler::filtered`) and the switch's offset on its bias. Both off
 /// (the default): `desc` as it came, at the cost of two `OnceLock` reads.
@@ -388,6 +418,22 @@ mod tests {
         // Point magnification alone, or anisotropic, are biased.
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
+    }
+
+    /// The twin is the sampler the title made, in all but the bias for its upscaler, whatever the option makes of that
+    /// one; and the same as it where there is none.
+    #[test]
+    fn a_twin_has_no_bias_of_the_upscalers() {
+        for (primary, secondary) in [(0.0f32, -1.585f32), (0.25, -2.0), (0.0, -1.0)] {
+            let mut words = [0u32; 27];
+            (words[1], words[2], words[3], words[10], words[13]) = (3, 3, 2, 1000.0f32.to_bits(), 8);
+            (words[11], words[12]) = (primary.to_bits(), secondary.to_bits());
+            let (own, twin) = (adjust_console(&words), twin(&words));
+            assert!(twin.MipLODBias == primary && own.MipLODBias <= twin.MipLODBias, "{own:?} {twin:?}");
+            assert_eq!(format!("{:?}", D3D12_SAMPLER_DESC { MipLODBias: own.MipLODBias, ..twin }), format!("{own:?}"));
+            words[12] = 0.5f32.to_bits();
+            assert_eq!(format!("{:?}", super::twin(&words)), format!("{:?}", adjust_console(&words)));
+        }
     }
 
     /// A plain filter with an unused comparison function (the console's

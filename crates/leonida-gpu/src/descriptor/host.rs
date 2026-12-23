@@ -446,6 +446,18 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Where a sampler heap keeps the twin of each of the title's samplers, this many places on: the same sampler without
+/// the level bias the title sets for its upscaler (`crate::mip_bias::twin`). The title's own heap has 128, so the
+/// places are free. Read by the programs `leonida-shader` `emit/by_hash/code.rs` sends there.
+const SAMPLER_TWINS: u32 = 1024;
+
+/// The place of the twin of sampler `index` in a heap of `count` of the title's: none where that is one of the title's
+/// own, or past the heap.
+fn twin_of(index: u32, count: u32) -> Option<u32> {
+    let twin = index.checked_add(SAMPLER_TWINS)?;
+    (index < SAMPLER_TWINS && twin >= count && twin < SAMPLERS).then_some(twin)
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -752,6 +764,15 @@ impl HostHeap {
 /// GPL-3.0-or-later port (docs/credits.md).
 fn null_slots(sampler: bool, count: u32, size: u32) -> u32 {
     if sampler { count } else { size }
+}
+
+#[cfg(test)]
+#[test]
+fn a_twin_is_in_a_place_of_its_own() {
+    assert_eq!(twin_of(75, 128), Some(1099));
+    assert_eq!((twin_of(1023, 128), twin_of(1024, 1025), twin_of(u32::MAX, 128)), (Some(2047), None, None));
+    // A title heap that reaches so far keeps its own samplers.
+    assert_eq!((twin_of(75, 1099), twin_of(75, 1100)), (Some(1099), None));
 }
 
 #[cfg(test)]
@@ -2383,6 +2404,11 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
+                if self.sampler
+                    && let Some(twin) = twin_of(index, self.count)
+                {
+                    make_twin(&view, self.cpu(twin));
+                }
                 make(&view, self.cpu(index))
             };
             let mut skip_keep_none = false;
@@ -4050,6 +4076,22 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
         tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
     }
     true
+}
+
+/// Makes the twin of the title's sampler `view` at `at` ([`SAMPLER_TWINS`]).
+fn make_twin(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let desc = match view {
+        View::ConsoleSampler(words) => crate::mip_bias::twin(words),
+        // (One of the host's own kind has no bias of the upscaler's.)
+        view => {
+            make(view, at);
+            return;
+        }
+    };
+    if let Some(host) = host() {
+        // SAFETY: a slot of our sampler heap.
+        unsafe { host.device.CreateSampler(&desc, at) };
+    }
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
