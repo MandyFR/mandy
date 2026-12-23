@@ -54,7 +54,7 @@ pub(crate) const GET_LATENCY: u32 = 0x1A58_7F9C;
 /// frame, by the number its markers carried.
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[allow(dead_code, reason = "the driver's layout; only the frame number and the card's times are read")]
+#[allow(dead_code, reason = "the driver's layout; only the frame number, its tick's start and the card's times are read")]
 pub(crate) struct FrameReport {
     frame: u64,
     input_sample: u64,
@@ -320,6 +320,13 @@ fn gpu_busy_among(reports: &[FrameReport], since: u64, presented: u64, issued: u
     fresh((active * 100 / span).min(100), last.frame, presented)
 }
 
+/// How old a frame was when the card was done with it, in us: from the start of its game tick to the end of its work.
+/// `None` without both times, or where they cannot be of one frame.
+fn age_us(report: &FrameReport) -> Option<u64> {
+    let (began, done) = (report.simulation[0], report.gpu_end);
+    (began != 0 && done > began && done - began < 1_000_000).then(|| done - began)
+}
+
 /// The reading while it is not too far behind the frame presented.
 fn fresh(busy: u64, newest: u64, presented: u64) -> Result<(u64, u64), Unread> {
     let behind = presented.wrapping_sub(newest);
@@ -524,6 +531,10 @@ struct Watch {
     busy_sum: u64,
     readings: u64,
     refused: u64,
+    /// The ages ([`age_us`]) of the newest frame at each usable reading: how many, their sum and the longest.
+    aged: u64,
+    age_sum: u64,
+    age_most: u64,
     line_at: Option<Instant>,
 }
 
@@ -544,6 +555,9 @@ impl Watch {
             busy_sum: 0,
             readings: 0,
             refused: 0,
+            aged: 0,
+            age_sum: 0,
+            age_most: 0,
             line_at: None,
         }
     }
@@ -591,6 +605,11 @@ impl Watch {
         self.seen = self.seen.max(newest);
         self.usable += 1;
         self.busy_sum += busy;
+        if let Some(age) = self.results.reports.iter().find(|r| r.frame == newest).and_then(age_us) {
+            self.aged += 1;
+            self.age_sum += age;
+            self.age_most = self.age_most.max(age);
+        }
     }
 
     /// One presented frame: whether a stretch began or ended.
@@ -624,7 +643,7 @@ impl Watch {
         let [held, unread, busy, present, card, cap] = std::mem::take(&mut self.kept);
         let usable = std::mem::take(&mut self.usable);
         tracing::info!(
-            "Reflex CPU-bound since the last line: {} frames judged CPU-bound in {} stretches, {} sleeps skipped (~{:.1} ms saved at the mean sleep of {:.2} ms); card {}% busy by the driver's reports ({} of {} readings usable); frames that kept the sleep: frame generation {}, no reading {}, a busy card {}, a blocked present {}, a wait for the card {}, the frame cap {}; pauses refused {}; next stretch after {} calm frames",
+            "Reflex CPU-bound since the last line: {} frames judged CPU-bound in {} stretches, {} sleeps skipped (~{:.1} ms saved at the mean sleep of {:.2} ms); card {}% busy by the driver's reports ({} of {} readings usable); frames that kept the sleep: frame generation {}, no reading {}, a busy card {}, a blocked present {}, a wait for the card {}, the frame cap {}; pauses refused {}; next stretch after {} calm frames; a frame is {:.1} ms old when the card is done with it, from the start of its tick (the oldest {:.1})",
             std::mem::take(&mut self.bound_frames),
             std::mem::take(&mut self.stretches),
             skipped,
@@ -641,6 +660,8 @@ impl Watch {
             cap,
             std::mem::take(&mut self.refused),
             self.verdict.need,
+            std::mem::take(&mut self.age_sum) as f64 / 1e3 / std::mem::take(&mut self.aged).max(1) as f64,
+            std::mem::take(&mut self.age_most) as f64 / 1e3,
         );
     }
 }
@@ -734,6 +755,19 @@ mod tests {
         assert!(parse_enabled(Some("1")));
         assert!(parse_enabled(Some(" ON ")));
         assert!(parse_enabled(Some("true")));
+    }
+
+    #[test]
+    fn reflex_cpu_bound_a_frame_is_as_old_as_its_tick_when_the_card_ends() {
+        let mut r = report(5, 1, 2);
+        (r.simulation, r.gpu_end) = ([1_000_000, 1_004_000], 1_061_500);
+        assert_eq!(age_us(&r), Some(61_500));
+        r.simulation[0] = 0;
+        assert_eq!(age_us(&r), None, "no marker of its tick");
+        r.simulation[0] = 1_061_500;
+        assert_eq!(age_us(&r), None, "times of two frames");
+        r.simulation[0] = 1;
+        assert_eq!(age_us(&r), None, "a second and more is no frame");
     }
 
     #[test]
