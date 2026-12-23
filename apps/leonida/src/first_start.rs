@@ -1439,6 +1439,20 @@ mod tests {
         assert_eq!(said, "started L-B1-N1;failed L-B1-N1;started L-B1-N1;started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0");
     }
 
+    /// The shipped list on this PC with an empty cache: the count and the bytes a first start asks for are those of the
+    /// list (some 94,000 pipelines, about 4 GB with the translations and the book).
+    #[test]
+    #[ignore = "needs a D3D12 device and 5 GB free: cargo test -p leonida a_first_start_asks_for_the_room_of_the_shipped_list -- --ignored"]
+    fn a_first_start_asks_for_the_room_of_the_shipped_list() {
+        let root = sides_root("needs");
+        let said = side(&root, "needs", "needs", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (listed, bytes) = said.split_once(' ').unwrap();
+        println!("{listed} pipelines, {bytes} bytes");
+        assert!(listed.parse::<usize>().unwrap() > 90_000, "{said}");
+        assert!((3 << 30..5 << 30).contains(&bytes.parse::<u64>().unwrap()), "{said}");
+    }
+
     /// A drive without the room is no failure of the PC's: two of them gave the list up for good, room made or not.
     /// Nothing is begun without the room, the game is told how much is missing, and the first start with it goes on.
     #[test]
@@ -1926,6 +1940,18 @@ mod tests {
             let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
             let note = note.replace(&list_id(&list).unwrap(), "L").lines().collect::<Vec<_>>().join(";");
             println!("{what} {note}");
+            return;
+        }
+        if mode == "needs" {
+            // What a first start asks of the drive on this PC, with the list shipped: the pipelines, and the bytes in all.
+            let (game, list) = (root.join("title").join("title.exe"), shipped().expect("the shipped list"));
+            step_env(&game);
+            let pipelines = pipelines_of(&game).unwrap();
+            let identity = Real::default().identity(&pipelines).unwrap();
+            assert_eq!(Real::default().room(&pipelines, &list, &identity, None), Ok(()), "this PC's drive has it");
+            let listed = crate::warm::to_make(&pipelines, &list, &identity);
+            let bytes = room::compiled_of(listed) * room::pipeline_bytes() + room::SHADERS * room::SHADER + room::BOOK;
+            println!("{what} {listed} {bytes}");
             return;
         }
         if mode == "room" {
