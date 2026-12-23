@@ -16,12 +16,13 @@ in the repository. Version 2 is developed on the `beta` branch; `main` holds the
 
 These are CONTRIBUTING.md's, restated because an agent breaks them most easily:
 
-- **No game data, ever**: no archives, executables, carved files, shaders in any form (DXBC, DXIL, FSSM,
-  disassembly, SPIR-V, compiled pipelines), textures, audio, saves, screenshots, or logs and reports that quote them,
-  in commits, issues, pull requests or test fixtures. A test that needs a shader builds its input by hand; a test
-  that needs the game reads `LEONIDA_GAME_DIR` and skips when it is unset. Before every commit, run
-  `python -I tools/no-game-data/check_no_game_data.py` (or pass the files): it reads the first bytes of each file, so
-  it catches a renamed file the extension check in CI misses. The rules in full: [docs/asset-policy.md](docs/asset-policy.md).
+- **No game data, ever**: no archives, executables, carved files, shaders in any binary form (DXBC, DXIL, FSSM,
+  SPIR-V, compiled pipelines), textures, audio, saves, screenshots, or logs and reports that quote them, in commits,
+  issues, pull requests or test fixtures. The title's disassembled or decompiled code may be quoted. A test that needs
+  a shader builds its input by hand; a test that needs the game reads `LEONIDA_GAME_DIR` and skips when it is unset.
+  Before every commit, run `python -I tools/no-game-data/check_no_game_data.py` (or pass the files): it reads the
+  first bytes of each file, so it catches a renamed file the extension check in CI misses. The rules in full:
+  [docs/asset-policy.md](docs/asset-policy.md).
 - **No keys, decryption or protection workarounds.** If a format turns out to be encrypted, write that down and stop
   there.
 - **Nothing online**: no Xbox Live or Rockstar services or domains.

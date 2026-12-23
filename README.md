@@ -98,7 +98,7 @@ source and let each player supply their own copy.
 
 ### Installing with the Mandy launcher
 
-The [releases page](https://github.com/MandyFR/mandy/releases/latest) offers two ways to the same
+The repository's releases page offers two ways to the same
 install. The release lists the SHA-256 of its files (`SHA256SUMS.txt`): in PowerShell, for example,
 `Get-FileHash .\mandy-win64.zip -Algorithm SHA256`. The launcher is not signed: if Windows SmartScreen stops it,
 choose **More info**, then **Run anyway**.
@@ -134,7 +134,7 @@ On its first start the launcher:
 and then **keeps itself up to date**: at each start it asks the releases page for a newer version and offers it; one
 click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the
 launcher together. Your saves, settings and caches are kept. Releases come from
-[github.com/MandyFR/mandy](https://github.com/MandyFR/mandy) only.
+Mandy's own releases page only.
 
 ### The launcher
 
@@ -224,7 +224,7 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
 #### Already built: the release archive
 
 1. Download **`mandy-win64.zip`** from the
-   [releases page](https://github.com/MandyFR/mandy/releases/latest) and extract it into a folder of its
+   repository's releases page and extract it into a folder of its
    own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list)
    and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
    `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
@@ -256,7 +256,7 @@ fetching. With the toolchain of [`rust-toolchain.toml`](rust-toolchain.toml) (ru
 Visual Studio 2022 Build Tools with *Desktop development with C++*, from the repository root:
 
 ```powershell
-git clone https://github.com/MandyFR/mandy.git
+git clone <address of this repository> mandy
 cd mandy
 cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
@@ -340,11 +340,10 @@ players who tested it and sent us their reports, and to the projects listed belo
 
 - **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later), by gamingwithhomie and contributors: the base of Mandy's layer, used with its maintainer's written agreement.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the console CPU's instruction decoder and emulation, and its Direct3D 12 work.
-- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the launcher, and many fixes and improvements.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), many fixes and improvements.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)** (CC BY 4.0), by modpapi: names and natives of the F4 menu.
 - [ViceHook](https://github.com/0x000NULL/vicehook) (MIT), by Ethan Aldrich: places, free flight and super jump of the F4 menu.
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
-- Leonida (`ItsNotRexed/Leonida`) by NotRexed and contributors: the original project this repository continues.
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later).
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and AMD's [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT).
@@ -358,3 +357,5 @@ endorsed by them.
 ## License
 
 GPL-3.0-or-later, as the source it is based on: see [LICENSE](LICENSE).
+
+<!-- PortWatch verification: portwatch-verify-z0oystngcqao -->
