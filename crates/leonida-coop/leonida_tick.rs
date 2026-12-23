@@ -164,6 +164,11 @@ pub fn leonida_tick() {
     if WAS_ALL.swap(all, Ordering::AcqRel) && !all {
         leonida_give_back(base, &rvas, false);
     }
+    // The host keeps their time and weather to themselves from now on: this player's own are back.
+    let world = crate::coop::effective_sync_world();
+    if WAS_WORLD.swap(world, Ordering::AcqRel) && !world {
+        own_world_again(base, &rvas);
+    }
     // The engine's own step took the session away: nothing of its mode is left either.
     if crate::coop::leonida_just_ended() {
         leonida_give_back(base, &rvas, true);
@@ -178,6 +183,8 @@ pub fn leonida_tick() {
 
 /// Everything was shared at the last step.
 static WAS_ALL: AtomicBool = AtomicBool::new(true);
+/// The host's time and weather were everybody's.
+static WAS_WORLD: AtomicBool = AtomicBool::new(true);
 
 /// The host's story ended and the session goes on: its marks and things go now.
 fn leonida_forget_story(base: u64, rvas: &RvaTable) {

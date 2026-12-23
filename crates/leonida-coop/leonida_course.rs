@@ -367,6 +367,14 @@ fn hear_the_time(rt: &mut CoopRuntime, heard: &TimePacket, came_ms: u64) {
     }
 }
 
+/// Whether who is within fifty metres is told this player's place at every frame, as far as the line goes: with four others
+/// at most. How long a word takes says nothing of how many may be sent, and 60 places a second are 13 kB. It was so below
+/// 25 ms alone, and a line of 24 to 26 ms had 60 a second or 30, from one second to the next. From 120 ms on the engine
+/// sends less by itself.
+fn near_at_every_frame(rtt_ms: u32, others: usize) -> bool {
+    rtt_ms < 120 && others <= 4
+}
+
 /// Whether a packet is due after `every_ms`, `since_ms` after the last one, in a game whose frame took `frame_s`: a frame
 /// before its time rather than one after. A PC with 28 frames a second and a packet every 33 or 40 ms sent one every other
 /// frame, 20 a second.

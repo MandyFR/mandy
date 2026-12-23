@@ -19,6 +19,8 @@ const ORDERS: &str = "MANDY_DUO_ORDERS";
 const CAR: u64 = 0x7237_3068_D9E0_599E;
 const GUN: u32 = 0x6370_1876;
 const FIST: u32 = 0xA271_9263;
+/// The place in memory of the one vehicle the engines claim, the same in each.
+const ONE_CAR: u64 = 0x5_0000;
 
 struct Say(Vec<u8>);
 
@@ -79,6 +81,10 @@ impl Hear {
 
     fn s(&mut self) -> String {
         String::from_utf8(self.b()).unwrap()
+    }
+
+    fn is_over(&self) -> bool {
+        self.1 >= self.0.len()
     }
 }
 
@@ -164,7 +170,9 @@ fn duo_engine() {
     DOORS.store(true, Ordering::Relaxed);
     let mut bodies: Vec<Body> = Vec::new();
     let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot)> = Vec::new();
-    let (mut tick, mut last_ms) = (0u64, 0u64);
+    let (mut tick, mut last_ms, mut looked_ms) = (0u64, 0u64, 0u64);
+    let mut claimed: Option<u64> = None;
+    let mut two_cars = 0u8;
     while let Ok(mut m) = Hear::from(&mut to) {
         let mut say = Say(Vec::new());
         let ms = m.n();
@@ -236,6 +244,29 @@ fn duo_engine() {
                 flags: WORLD_ENT_FLAG_HAS_DRIVER,
             })
             .collect();
+        let doors: Vec<Here> = (0..m.n())
+            .map(|_| Here {
+                key: m.n(),
+                pos: m.v(),
+                open: m.f(),
+            })
+            .collect();
+        let at_it = m.n();
+        let (wheel, insists) = (at_it & 1 != 0, at_it & 2 != 0);
+        let two = (at_it >> 2) as u8;
+        if two == 2 && two_cars != 2 {
+            leonida_vehicles_are_gone(&[ONE_CAR]);
+        }
+        two_cars = two;
+        // As the game does with the vehicle its player drives; an earlier version asks nobody first.
+        if wheel && (insists || leonida_wheel_is_anothers(ONE_CAR).is_none()) {
+            if claimed.is_none_or(|at| tick - at >= 60) {
+                claimed = Some(tick);
+                claim_local_vehicle_ownership(ONE_CAR, 1);
+            }
+        } else if claimed.take().is_some() {
+            release_local_vehicle_ownership(ONE_CAR);
+        }
         for _ in 0..m.n() {
             let (at, tag) = (m.v(), m.n() as i32);
             leonida_blast_is_mine(at);
@@ -246,8 +277,20 @@ fn duo_engine() {
         let thrown = |m: &mut Hear| Thrown { id: 1, flags: m.n() as u8, model: 0xB0, pos: m.v(), vel: m.v(), ..Thrown::default() };
         leonida_say_thrown((0..m.n()).map(|_| thrown(&mut m)).collect());
         let began = std::time::Instant::now();
+        // As often as the title's are read (`leonida_doors_title.rs`).
+        if ms - looked_ms >= 66 {
+            looked_ms = ms;
+            leonida_doors_seen(&doors, me.pos);
+        }
         let did = tick_network_and_peers(&me);
+        let mut moves = Vec::new();
+        leonida_doors_moves(me.pos, 2.0, |door| moves.push(door));
         let took = began.elapsed().as_nanos() as u64;
+        for claim in &did.incoming_veh_ownership {
+            if two_cars == 0 {
+                bind_local_veh_net_id(claim.veh_net_id, ONE_CAR);
+            }
+        }
         if !cars.is_empty() {
             submit_host_world_sync_prioritized(me.pos, &cars, &[]);
         }
@@ -333,6 +376,12 @@ fn duo_engine() {
         }
         let rtt = COOP_RUNTIME.lock().unwrap().last_rtt_ms;
         say.n(rtt.map_or(u64::MAX, u64::from));
+        say.n(moves.len() as u64);
+        for door in &moves {
+            say.n(door.key).f(&[door.open, door.to]).n(u64::from(door.last));
+        }
+        let anothers = leonida_wheel_is_anothers(ONE_CAR).filter(|_| wheel);
+        say.n(u64::from(anothers.unwrap_or(0)));
         say.n(did.incoming_explosions.len() as u64);
         for e in &did.incoming_explosions {
             say.n(u64::from(e.peer_id)).f(&e.pos).n(e.explosion_tag as u64);
@@ -378,6 +427,14 @@ struct Me {
     thrown: Vec<(u8, [f32; 3], [f32; 3])>,
     /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
     cars: Vec<Car>,
+    /// The doors around them that are free.
+    doors: Vec<Here>,
+    /// They sit at the wheel of the one vehicle there is; and claim it whoever has it, as an earlier version does.
+    wheel: bool,
+    insists: bool,
+    /// 1: there are two vehicles by now, and what the others claim is not the one of this game. 2: and the one of before was
+    /// taken away in this game, which has another where it was.
+    two_cars: u8,
 }
 
 /// A packet: when it came, from where.
@@ -409,6 +466,10 @@ struct Seen {
     /// The host's cars: where they are drawn, and where they were drawn before (`WorldSyncJitterSlot`).
     cars: Vec<(u32, [f32; 3], [f32; 3])>,
     rtt_ms: Option<u64>,
+    /// What the title is to do with the doors.
+    doors: Vec<Move>,
+    /// Whose the wheel is at which this player sits, if it is not theirs.
+    anothers: Option<u32>,
     /// The others' explosions: whose, where, their kind.
     blasts: Vec<(u32, [f32; 3], i32)>,
     /// Their fires: whose, number and place.
@@ -429,10 +490,17 @@ struct Engine {
     next: f64,
 }
 
+/// This version of the engine: the program the tests are in.
+fn this_program() -> Command {
+    Command::new(std::env::current_exe().unwrap())
+}
+
 impl Engine {
-    fn start(ahead_ms: u64, skew_ppm: i64) -> Self {
+    /// The engine of number `i` of a session, on a PC whose clock is another than the others'.
+    fn start(i: usize, mut program: Command) -> Self {
+        let (ahead_ms, skew_ppm) = (5_000 + 77_123 * i as u64, [0, 60, -45, 30][i % 4]);
         let orders = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let process = Command::new(std::env::current_exe().unwrap())
+        let process = program
             .args(["duo_engine", "--ignored", "--test-threads=1"])
             .env(ORDERS, orders.local_addr().unwrap().to_string())
             .stdout(Stdio::null())
@@ -517,6 +585,11 @@ impl Engine {
         for (id, pos, vel, yaw) in &me.cars {
             say.n(u64::from(*id)).f(pos).f(vel).f(&[*yaw]);
         }
+        say.n(me.doors.len() as u64);
+        for door in &me.doors {
+            say.n(door.key).f(&door.pos).f(&[door.open]);
+        }
+        say.n(u64::from(me.wheel) | u64::from(me.insists) << 1 | u64::from(me.two_cars) << 2);
         say.n(me.blasts.len() as u64);
         for (at, tag) in &me.blasts {
             say.f(at).n(*tag as u64);
@@ -561,9 +634,23 @@ impl Engine {
             .collect();
         seen.cars = (0..m.n()).map(|_| (m.n() as u32, m.v(), m.v())).collect();
         seen.rtt_ms = Some(m.n()).filter(|ms| *ms != u64::MAX);
-        seen.blasts = (0..m.n()).map(|_| (m.n() as u32, m.v(), m.n() as i32)).collect();
-        seen.fires = (0..m.n()).map(|_| (m.n() as u32, m.n() as u16, m.v())).collect();
-        seen.thrown = (0..m.n()).map(|_| (m.n() as u32, m.v())).collect();
+        // (An engine of an older version says nothing of doors.)
+        let doors = if m.is_over() { 0 } else { m.n() };
+        seen.doors = (0..doors)
+            .map(|_| Move {
+                key: m.n(),
+                open: m.f(),
+                to: m.f(),
+                last: m.n() != 0,
+            })
+            .collect();
+        seen.anothers = (!m.is_over()).then(|| m.n() as u32).filter(|id| *id != 0);
+        let blasts = if m.is_over() { 0 } else { m.n() };
+        seen.blasts = (0..blasts).map(|_| (m.n() as u32, m.v(), m.n() as i32)).collect();
+        let fires = if m.is_over() { 0 } else { m.n() };
+        seen.fires = (0..fires).map(|_| (m.n() as u32, m.n() as u16, m.v())).collect();
+        let thrown = if m.is_over() { 0 } else { m.n() };
+        seen.thrown = (0..thrown).map(|_| (m.n() as u32, m.v())).collect();
         (seen, sent)
     }
 }
@@ -606,6 +693,7 @@ type OnTheWay = (u64, usize, SocketAddr, Vec<u8>);
 /// The host and its guests, and what is on the way between them.
 struct Session {
     engines: Vec<Engine>,
+    invite: String,
     net: Net,
     /// Nothing goes either way between this one and the others.
     cut: Option<usize>,
@@ -616,40 +704,58 @@ struct Session {
 
 impl Session {
     fn new(guests: usize, seed: u64) -> Self {
-        let mut engines: Vec<_> = (0..=guests)
-            .map(|i| Engine::start(5_000 + 77_123 * i as u64, [0, 60, -45, 30][i % 4]))
-            .collect();
-        let whole = engines[0].open(0, None);
-        engines[0].at = whole.split_once('#').unwrap().0.parse().unwrap();
-        for (i, e) in engines.iter_mut().enumerate().skip(1) {
-            e.at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1 + i as u8), 40_000 + i as u16));
-            e.open(0, Some(&whole));
-        }
+        Self::of(guests, seed, |_| this_program())
+    }
+
+    /// The same, `program` being the engine of each.
+    fn of(guests: usize, seed: u64, program: impl Fn(usize) -> Command) -> Self {
+        let mut host = Engine::start(0, program(0));
+        let invite = host.open(0, None);
+        host.at = invite.split_once('#').unwrap().0.parse().unwrap();
         let mut s = Self {
-            engines,
+            engines: vec![host],
+            invite,
             net: PERFECT,
             cut: None,
             dice: Dice(seed),
             t: 0,
             on_the_way: Vec::new(),
         };
+        (1..=guests).for_each(|i| s.joins(program(i)));
+        s.meet(|i, _| Some(standing(i)), |_, _, _| {});
+        s
+    }
+
+    /// Another player opens the host's invitation; [`Self::meet`] waits for them.
+    fn joins(&mut self, program: Command) {
+        let i = self.engines.len();
+        let mut e = Engine::start(i, program);
+        e.at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1 + i as u8), 40_000 + i as u16));
+        e.open(self.t, Some(&self.invite));
+        self.engines.push(e);
+    }
+
+    /// Until each sees all the others: `plays` and `looks` as for [`Self::run`].
+    fn meet(
+        &mut self,
+        mut plays: impl FnMut(usize, u64) -> Option<Me>,
+        mut looks: impl FnMut(usize, u64, &Seen),
+    ) {
         // (The invitation is worked on for a fifth of a second of the PC's own time.)
         let began = std::time::Instant::now();
-        let all = s.engines.len();
+        let all = self.engines.len();
         let mut met = vec![0; all];
         while met.iter().any(|m| m + 1 < all) {
             assert!(
                 began.elapsed() < Duration::from_secs(60),
                 "the engines met: {met:?}"
             );
-            s.run(
-                200,
-                |i, _| Some(standing(i)),
-                |i, _, seen| met[i] = seen.peers.len(),
-            );
+            self.run(200, &mut plays, |i, t, seen| {
+                met[i] = seen.peers.len();
+                looks(i, t, seen);
+            });
             std::thread::sleep(Duration::from_millis(10));
         }
-        s
     }
 
     fn frames(&mut self, fps: &[f64]) {
@@ -1231,6 +1337,113 @@ fn friends_see_each_other_where_they_are_and_nothing_done_is_missed() {
         );
     }
     assert_eq!((sheet.shots.lost, sheet.hits.lost), (0, 0));
+}
+
+/// Two friends who walk side by side at 60 frames a second, near and far apart: how many places a second each gives. By how
+/// far they are, whatever the line: at 26 ms there and back it was half of what it was at 24.
+#[test]
+fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
+    let rate = |ping_ms: u64, away: f32| {
+        let mut s = Session::new(1, 61);
+        s.net = Net {
+            ping_ms,
+            ..PERFECT
+        };
+        s.frames(&[60.0, 60.0]);
+        let (from, sent) = (s.t, std::cell::Cell::new(0));
+        s.run(
+            13_000,
+            |i, t| {
+                let ran = 5.0 * (t - from) as f32 / 1000.0;
+                let [x, y, z] = lane(0);
+                Some(Me {
+                    pos: [x + away * i as f32, y + ran, z],
+                    vel: [0.0, 5.0, 0.0],
+                    ..standing(i)
+                })
+            },
+            |i, t, seen| {
+                if i == 1 && t >= from + 3_000 {
+                    sent.set(sent.get() + seen.sent);
+                }
+            },
+        );
+        sent.get() as f32 / 10.0
+    };
+    // (At 200 m it is 24.0, give or take the one packet that falls on either side of the ten seconds.)
+    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 25.0, 36.0), (200.0, 16.0, 25.0), (400.0, 7.0, 12.0)] {
+        for ping_ms in [10, 24, 28, 80] {
+            let rate = rate(ping_ms, away);
+            println!("{away} m apart, {ping_ms} ms: {rate} packets a second");
+            assert!((least..=most).contains(&rate), "{away} m apart, {ping_ms} ms: {rate} a second");
+        }
+    }
+}
+
+/// A friend comes past at 117 m/s from 700 m away, weaving, on an ordinary line. Past 260 m their place comes eight times a
+/// second; they are made here within 245 m. In their first half second in sight they are where they are, as later on, and
+/// go no step that is not theirs.
+#[test]
+fn a_fast_friend_comes_into_sight_where_they_are() {
+    const FAST: f32 = 117.0;
+    let mut s = Session::new(1, 63);
+    (s.net, s.dice) = (FRIENDS, Dice(63));
+    s.frames(&[60.0, 60.0]);
+    let from = s.t + 1_000;
+    let [x0, y0, z0] = lane(0);
+    // (Two and a half metres to each side, at 10 m/s² across.)
+    let there = |t: u64| {
+        let s = (t as f32 - from as f32) / 1000.0;
+        let (sin, cos) = (2.0 * s).sin_cos();
+        let pos = [x0 + 700.0 - FAST * s, y0 + 6.0 + 2.5 * sin, z0];
+        (pos, [-FAST, 5.0 * cos, 0.0])
+    };
+    let away = |t: u64| dist3(there(t).0, [x0, y0, z0]);
+    let mut seen_at: Vec<(u64, f32, f32, f32)> = Vec::new();
+    let (mut far, mut last) = (0u32, None);
+    s.run(
+        11_000,
+        |i, t| {
+            let (pos, vel) = there(t);
+            Some(if i == 0 {
+                standing(0)
+            } else {
+                Me {
+                    pos,
+                    vel,
+                    yaw: (-vel[0]).atan2(vel[1]).to_degrees(),
+                    in_vehicle: true,
+                    seat: 0,
+                    ..standing(1)
+                }
+            })
+        },
+        |i, t, seen| {
+            if i == 1 {
+                let comes = there(t).0[0] > x0 + 300.0 && away(t) < 600.0;
+                far += seen.sent as u32 * u32::from(comes);
+                return;
+            }
+            let Some(p) = seen.peers.first().filter(|p| p.in_vehicle && t > from) else { return };
+            // How far off along and across the way, and how much more than their speed they went since the last frame.
+            let is = there(t).0;
+            let (along, across) = ((p.shown[0] - is[0]).abs(), (p.shown[1] - is[1]).abs());
+            let step = last.map_or(0.0, |(at, was): (u64, [f32; 3])| {
+                (dist3(p.shown, was) - FAST * (t - at) as f32 / 1000.0).abs()
+            });
+            last = Some((t, p.shown));
+            seen_at.push((t, along, across, step));
+        },
+    );
+    let worst = |near: f32, far: f32| {
+        let mine = seen_at.iter().filter(|s| (near..far).contains(&away(s.0)));
+        mine.fold([0.0f32; 3], |w, s| [w[0].max(s.1), w[1].max(s.2), w[2].max(s.3)])
+    };
+    let (out, first, later) = (worst(300.0, 600.0), worst(186.0, 245.0), worst(20.0, 186.0));
+    println!("{:.1} packets a second past 260 m", far as f32 / (300.0 / FAST));
+    println!("along, across, step: out of sight {out:.2?}, first half second in sight {first:.2?}, later {later:.2?} m");
+    assert!(first[0] < 3.0 && first[1] < 0.5 && first[2] < 1.0, "{first:?}");
+    assert!(first[1] < later[1] + 0.3 && first[2] < later[2] + 0.5, "{first:?}, later {later:?}");
 }
 
 /// Three friends, the second and the third through the first, who hosts, on a line that loses one packet of ten.

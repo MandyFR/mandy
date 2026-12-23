@@ -161,6 +161,7 @@ pub(crate) fn leonida_test_binding(veh_net_id: u64, bind: Option<u64>) -> u64 {
             epoch: 0,
             seat_mask: 0,
             local_veh_ptr: veh,
+            local_veh_number: number_of_vehicle(veh),
             released: false,
             updated_ms: 0,
         });
