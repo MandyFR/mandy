@@ -295,6 +295,7 @@ fn duo_engine() {
         leonida_say_alight(m.n() != 0);
         let cloud = |m: &mut Hear| Cloud { id: m.n() as u16, kind: 14, pos: m.v(), left_s: m.f() };
         leonida_say_clouds((0..m.n()).map(|_| cloud(&mut m)).collect());
+        leonida_say_streets((0..m.n()).map(|_| m.n() as u32).collect());
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {
@@ -433,6 +434,11 @@ fn duo_engine() {
         for (peer, age, c) in &clouds {
             say.n(u64::from(*peer)).f(&c.pos).f(&[c.left_s - *age as f32 / 1000.0]);
         }
+        let streets = leonida_streets_alight();
+        say.n(streets.len() as u64);
+        for id in &streets {
+            say.n(u64::from(*id));
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -469,6 +475,8 @@ struct Me {
     alight: bool,
     /// Their smoke and gas: number, place, and how long it goes on.
     clouds: Vec<(u16, [f32; 3], f32)>,
+    /// What burns in the streets of this game.
+    streets: Vec<u32>,
     /// The cars of this game's streets, if it is the host's: number, place, speed and heading.
     cars: Vec<Car>,
     /// The doors around them that are free.
@@ -526,6 +534,8 @@ struct Seen {
     alight: Vec<u32>,
     /// The others' smoke and gas: whose, where, and how long it goes on.
     clouds: Vec<(u32, [f32; 3], f32)>,
+    /// What burns in the host's streets.
+    streets: Vec<u32>,
 }
 
 struct Engine {
@@ -657,6 +667,10 @@ impl Engine {
         for (id, at, left_s) in &me.clouds {
             say.n(u64::from(*id)).f(at).f(&[*left_s]);
         }
+        say.n(me.streets.len() as u64);
+        for id in &me.streets {
+            say.n(u64::from(*id));
+        }
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -714,6 +728,8 @@ impl Engine {
         seen.alight = (0..alight).map(|_| m.n() as u32).collect();
         let clouds = if m.is_over() { 0 } else { m.n() };
         seen.clouds = (0..clouds).map(|_| (m.n() as u32, m.v(), m.f())).collect();
+        let streets = if m.is_over() { 0 } else { m.n() };
+        seen.streets = (0..streets).map(|_| m.n() as u32).collect();
         (seen, sent)
     }
 }
@@ -1700,6 +1716,46 @@ fn who_burns_is_known_to_the_others_until_they_do_not() {
             assert!(seen.0 >= when && seen.0 - when < 900, "{when}: {all:?}");
         }
         assert!((12_000..14_500).contains(&all[3].0), "the line went at 10 s: {all:?}");
+    }
+}
+
+/// Two of the host's passers-by burn for five seconds, and one of them for two more. A guest says the same of others: the
+/// streets are the host's to speak of.
+#[test]
+fn what_burns_in_the_streets_is_known_by_the_hosts_word_alone() {
+    let mut s = Session::new(2, 47);
+    (s.net, s.dice) = (Net { loss_pct: 10, ..FRIENDS }, Dice(47));
+    s.frames(&[28.0, 28.0, 60.0]);
+    s.run(1_000, |i, _| Some(standing(i)), |_, _, _| {});
+    let from = s.t;
+    let burn = |ms: u64| match ms {
+        1_000..6_000 => vec![301, 305],
+        6_000..8_000 => vec![305],
+        _ => Vec::new(),
+    };
+    let mut seen_by: [Vec<(u64, Vec<u32>)>; 3] = Default::default();
+    s.run(
+        12_000,
+        |i, t| {
+            let streets = match i {
+                0 => burn(t - from),
+                1 => vec![999],
+                _ => Vec::new(),
+            };
+            Some(Me { streets, ..standing(i) })
+        },
+        |i, t, seen| {
+            if seen_by[i].last().map_or(!seen.streets.is_empty(), |l| l.1 != seen.streets) {
+                seen_by[i].push((t - from, seen.streets.clone()));
+            }
+        },
+    );
+    assert!(seen_by[0].is_empty(), "{:?}", seen_by[0]);
+    for all in &seen_by[1..] {
+        assert_eq!(all.len(), 3, "{all:?}");
+        for ((at, there), when) in all.iter().zip([1_000, 6_000, 8_000]) {
+            assert!(*there == burn(when) && (when..when + 900).contains(at), "{when}: {all:?}");
+        }
     }
 }
 

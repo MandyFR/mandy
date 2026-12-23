@@ -44,7 +44,9 @@ fn is_worth_telling(rt: &mut CoopRuntime, pos: [f32; 3], tag: i32, now_ms: u64) 
 
 // ---- What burns and what flies ----
 
-use menyoo_mp_proto::burns::{BurnsMsg, BurnsPacket, Cloud, Fire, MAX_CLOUDS, MAX_FIRES, MAX_THROWN, Thrown};
+use menyoo_mp_proto::burns::{
+    BurnsMsg, BurnsPacket, Cloud, Fire, MAX_CLOUDS, MAX_FIRES, MAX_STREETS, MAX_THROWN, Thrown,
+};
 
 /// Fires are said when one begins or ends, this long after the last word at the soonest, a few times more in case that is
 /// lost, and again now and then.
@@ -75,6 +77,10 @@ struct TheirBurns {
     clouds: Vec<Cloud>,
     clouds_stamp: Option<u32>,
     clouds_ms: u64,
+    /// What burns in the streets, if they are the host.
+    streets: Vec<u32>,
+    streets_stamp: Option<u32>,
+    streets_ms: u64,
 }
 
 impl TheirBurns {
@@ -92,6 +98,9 @@ impl TheirBurns {
             clouds: Vec::new(),
             clouds_stamp: None,
             clouds_ms: 0,
+            streets: Vec::new(),
+            streets_stamp: None,
+            streets_ms: 0,
         }
     }
 }
@@ -108,7 +117,7 @@ impl Word {
 
     /// Whether it is to be said now: soon after a change and a few times more, and every `unchanged_ms` after that.
     fn is_due(&mut self, changed: bool, unchanged_ms: u64, now_ms: u64) -> bool {
-        let fresh = changed || now_ms.saturating_sub(self.changed_ms) < CHANGED_MS;
+        let fresh = changed || self.changed_ms != 0 && now_ms.saturating_sub(self.changed_ms) < CHANGED_MS;
         if now_ms.saturating_sub(self.said_ms) < if fresh { FIRES_SOONEST_MS } else { unchanged_ms } {
             return false;
         }
@@ -135,6 +144,9 @@ struct Burns {
     /// Which were said, and where: to half a metre.
     clouds_said: Vec<(u16, [i32; 3])>,
     clouds_word: Word,
+    streets: Vec<u32>,
+    streets_said: Vec<u32>,
+    streets_word: Word,
     others: Vec<TheirBurns>,
 }
 
@@ -152,6 +164,9 @@ static BURNS: Mutex<Burns> = Mutex::new(Burns {
     clouds: Vec::new(),
     clouds_said: Vec::new(),
     clouds_word: Word::NONE,
+    streets: Vec::new(),
+    streets_said: Vec::new(),
+    streets_word: Word::NONE,
     others: Vec::new(),
 });
 
@@ -178,6 +193,19 @@ pub fn leonida_others_alight() -> Vec<u32> {
     let now_ms = coop_now_ms();
     let burns = |o: &&TheirBurns| o.alight && now_ms.saturating_sub(o.alight_ms) < ALIGHT_LASTS_MS;
     self::burns().others.iter().filter(burns).map(|o| o.peer_id).collect()
+}
+
+/// What burns in this game's streets, which are the others' too: by the numbers they know them by.
+pub fn leonida_say_streets(all: Vec<u32>) {
+    burns().streets = all;
+}
+
+/// What burns in the host's streets.
+pub fn leonida_streets_alight() -> Vec<u32> {
+    let now_ms = coop_now_ms();
+    let burns = burns();
+    let heard = burns.others.iter().filter(|o| now_ms.saturating_sub(o.streets_ms) < ALIGHT_LASTS_MS);
+    heard.flat_map(|o| o.streets.iter().copied()).collect()
 }
 
 /// The smoke and the gas of this player's that hang in this game.
@@ -240,6 +268,19 @@ pub(crate) fn leonida_heard_clouds(peer_id: u32, clouds: Vec<Cloud>) {
     burns.others.push(TheirBurns { clouds, clouds_ms: coop_now_ms(), ..TheirBurns::none(peer_id) });
 }
 
+/// The same of what burns in the streets.
+#[cfg(test)]
+pub(crate) fn leonida_heard_streets(peer_id: u32, streets: Vec<u32>) {
+    let mut burns = burns();
+    burns.others.retain(|o| o.peer_id != peer_id);
+    burns.others.push(TheirBurns { streets, streets_ms: coop_now_ms(), ..TheirBurns::none(peer_id) });
+}
+
+#[cfg(test)]
+pub(crate) fn leonida_own_streets() -> Vec<u32> {
+    burns().streets.clone()
+}
+
 #[cfg(test)]
 pub(crate) fn leonida_own_clouds() -> Vec<Cloud> {
     burns().clouds.clone()
@@ -263,6 +304,7 @@ pub fn leonida_forget_burns() {
     burns.thrown.clear();
     burns.alight = false;
     burns.clouds.clear();
+    burns.streets.clear();
     burns.others.clear();
 }
 
@@ -310,6 +352,12 @@ fn say_burns(rt: &CoopRuntime, now_ms: u64) {
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Clouds(burns.clouds.clone())).encode());
         burns.clouds_said = clouds;
     }
+    burns.streets.truncate(MAX_STREETS);
+    let again = if burns.streets.is_empty() { u64::MAX } else { FIRES_AGAIN_MS };
+    if burns.streets_word.is_due(burns.streets != burns.streets_said, again, now_ms) {
+        send_raw_to_all_locked(rt, &packet(BurnsMsg::Streets(burns.streets.clone())).encode());
+        burns.streets_said = burns.streets.clone();
+    }
 }
 
 /// A player said it; a direct host tells the others.
@@ -340,6 +388,10 @@ fn hear_burns(rt: &CoopRuntime, heard: BurnsPacket, passes_on: bool) {
             theirs.thrown_ms =
                 peer.ways.clock.ours(heard.at_ms).unwrap_or_else(|| (coop_now_ms() as u32).wrapping_sub(half));
         }
+        // (The streets are the host's to speak of.)
+        BurnsMsg::Streets(all) if newer(theirs.streets_stamp) && speaks_for_host(rt, heard.peer_id) => {
+            (theirs.streets, theirs.streets_stamp, theirs.streets_ms) = (all, Some(heard.at_ms), coop_now_ms());
+        }
         BurnsMsg::Clouds(all) if newer(theirs.clouds_stamp) => {
             theirs.clouds = all.into_iter().filter(|c| near(c.pos)).collect();
             (theirs.clouds_stamp, theirs.clouds_ms) = (Some(heard.at_ms), coop_now_ms());
@@ -348,5 +400,20 @@ fn hear_burns(rt: &CoopRuntime, heard: BurnsPacket, passes_on: bool) {
             (theirs.alight, theirs.alight_stamp, theirs.alight_ms) = (alight, Some(heard.at_ms), coop_now_ms());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod leonida_burns_net_tests {
+    use super::*;
+
+    /// Who never burned, and never threw anything that smokes, says nothing of it: from the first moment on.
+    #[test]
+    fn what_never_was_is_not_said() {
+        let mut word = Word::NONE;
+        assert!((1..5_000).all(|ms| !word.is_due(false, u64::MAX, ms)));
+        // It begins, and is over: said at once, a few times more, and no longer.
+        let said: Vec<u64> = (5_000..9_000).filter(|ms| word.is_due(*ms == 5_000, u64::MAX, *ms)).collect();
+        assert_eq!(said, [5_000, 5_150, 5_300, 5_450, 5_600]);
     }
 }

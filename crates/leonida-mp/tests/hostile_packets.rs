@@ -216,6 +216,9 @@ fn check_mycp(p: &MycpPacket) {
                 all.iter().for_each(|f| assert_pos(f.pos));
             }
             leonida_mp::burns::BurnsMsg::Alight(_) => {}
+            leonida_mp::burns::BurnsMsg::Streets(all) => {
+                assert!(all.len() <= leonida_mp::burns::MAX_STREETS && all.iter().all(|id| *id != 0));
+            }
             leonida_mp::burns::BurnsMsg::Clouds(all) => {
                 assert!(all.len() <= leonida_mp::burns::MAX_CLOUDS);
                 for c in all {

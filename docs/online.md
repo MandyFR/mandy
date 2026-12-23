@@ -267,7 +267,8 @@ vehicle you drive. 48 a player at most, in one packet of 738 bytes, said once a 
 
 **A player who burns** is seen burning by the others, until they do not: each says whether there is a fire on their own
 character, and in the others' games one is lit on the character that stands for them, which loses nothing by it
-(`crates/leonida-coop/leonida_alight.rs`; `LEONIDA_ONLINE_ALIGHT=0`: not said and not shown).
+(`crates/leonida-coop/leonida_alight.rs`; `LEONIDA_ONLINE_ALIGHT=0`: not said and not shown). So are the cars and the people of
+the host's streets, by its word: 48 at most.
 
 **Smoke and gas** a player threw hang in the others' games too, where theirs do and for as long, 8 a player at most: the
 title keeps a cloud as an explosion that lasts, and one is made for it in the name of the character that stands for them.

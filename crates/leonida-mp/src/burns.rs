@@ -1,5 +1,6 @@
 //! What a player threw and set on fire: the things of theirs that fly or lie there, the fires that burn in their game,
-//! the smoke and the gas they threw, and whether they burn themselves. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share). Written for Leonida.
+//! the smoke and the gas they threw, and whether they burn themselves; and the host's, which of its streets' cars and
+//! people burn. Leonida's own packet of the `MYCP` protocol, like [`share`](crate::share). Written for Leonida.
 //!
 //! A player says all they have of a kind, again and again: what is not in the last list is over, and who comes later
 //! hears of the fires that still burn. An engine that does not know the packet's kind drops it.
@@ -25,6 +26,7 @@ const CLOUD_SIZE: usize = 17;
 pub const MAX_FIRES: usize = 48;
 pub const MAX_THROWN: usize = 12;
 pub const MAX_CLOUDS: usize = 8;
+pub const MAX_STREETS: usize = 48;
 
 /// A fire on the ground.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -76,6 +78,8 @@ pub enum BurnsMsg {
     /// Whether the player's own character burns.
     Alight(bool),
     Clouds(Vec<Cloud>),
+    /// The cars and the people of the host's streets that burn, by the numbers they go by in its word of the streets.
+    Streets(Vec<u32>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +122,11 @@ impl BurnsPacket {
                 }
             }
             BurnsMsg::Alight(burns) => w.write_bytes(&[3, u8::from(*burns)]),
+            BurnsMsg::Streets(all) => {
+                let all = &all[..all.len().min(MAX_STREETS)];
+                w.write_bytes(&[5, all.len() as u8]);
+                all.iter().for_each(|id| w.write_u32(*id));
+            }
             BurnsMsg::Clouds(all) => {
                 let all = &all[..all.len().min(MAX_CLOUDS)];
                 w.write_bytes(&[4, all.len() as u8]);
@@ -155,6 +164,10 @@ impl BurnsPacket {
             3 if count <= 1 && buf.len() == HEADER + 2 => BurnsMsg::Alight(count == 1),
             4 if whole(MAX_CLOUDS, CLOUD_SIZE) => {
                 BurnsMsg::Clouds((0..count).map(|_| read_cloud(&mut r)).collect::<Option<_>>()?)
+            }
+            5 if whole(MAX_STREETS, 4) => {
+                let id = |r: &mut WireReader<'_>| r.read_u32().filter(|id| *id != 0);
+                BurnsMsg::Streets((0..count).map(|_| id(&mut r)).collect::<Option<_>>()?)
             }
             _ => return None,
         };
@@ -221,9 +234,14 @@ mod tests {
         BurnsPacket { peer_id: 9, at_ms: 77, msg: BurnsMsg::Clouds((0..count).map(one).collect()) }
     }
 
+    fn streets(count: usize) -> BurnsPacket {
+        let all = (0..count).map(|i| 0x4000_0001 + i as u32).collect();
+        BurnsPacket { peer_id: 9, at_ms: 77, msg: BurnsMsg::Streets(all) }
+    }
+
     fn all() -> Vec<BurnsPacket> {
         let lists = vec![fires(0), fires(1), fires(MAX_FIRES), thrown(0), thrown(1), thrown(MAX_THROWN)];
-        [lists, vec![alight(false), alight(true), clouds(0), clouds(MAX_CLOUDS)]].concat()
+        [lists, vec![alight(false), alight(true), clouds(0), clouds(MAX_CLOUDS), streets(0), streets(MAX_STREETS)]].concat()
     }
 
     #[test]
@@ -238,6 +256,7 @@ mod tests {
         assert_eq!(BurnsPacket::decode(&fires(2).encode()), Some(fires(2)));
         assert_eq!(BurnsPacket::decode(&alight(true).encode()), Some(alight(true)));
         assert_eq!(BurnsPacket::decode(&clouds(2).encode()), Some(clouds(2)));
+        assert_eq!(BurnsPacket::decode(&streets(2).encode()), Some(streets(2)));
         let BurnsMsg::Thrown(all) = BurnsPacket::decode(&thrown(1).encode()).unwrap().msg else { panic!("what flies") };
         assert!((all[0].vel[2] - 6.25).abs() < 0.01 && (all[0].turn[2] + 45.0).abs() < 0.01);
         // More than a player has are not said.
@@ -289,6 +308,7 @@ mod tests {
         assert!(with(fires(2), 17, &[1]).is_none() && with(fires(2), 17, &[255]).is_none(), "another count");
         assert!(with(fires(2), 18, &[0, 0]).is_none() && with(thrown(1), 18, &[0, 0]).is_none(), "without a number");
         assert!(with(clouds(1), 18, &[0, 0]).is_none() && with(clouds(1), 17, &[2]).is_none());
+        assert!(with(streets(1), 18, &[0; 4]).is_none() && with(streets(2), 17, &[3]).is_none());
         assert!(with(thrown(1), 21, &[0; 8]).is_none(), "without a model");
         for bad in [f32::NAN, f32::INFINITY, 1.0e30] {
             assert!(with(fires(2), 20, &bad.to_le_bytes()).is_none(), "{bad} is no place");

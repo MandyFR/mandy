@@ -65,7 +65,10 @@ pub(crate) mod fake_fires {
         if REFUSES.load(Ordering::SeqCst) || proof {
             return -1;
         }
-        let on = TABLE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| title_word(BASE, t, t.ped_pool, new.on));
+        let on = TABLE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|_| new.on != 0).and_then(|t| {
+            let pool = if at::<u8>(new.on, 0x30) == 3 { t.ped_pool } else { t.vehicle_pool };
+            title_word(BASE, t, pool, new.on)
+        });
         assert!(new.on == 0 || on.is_some(), "on somebody who is there");
         let number = NEXT.fetch_add(1, Ordering::SeqCst);
         let at = if new.on == 0 { [new.at[0], new.at[1], new.at[2]] } else { super::fake_title::place(new.on) };

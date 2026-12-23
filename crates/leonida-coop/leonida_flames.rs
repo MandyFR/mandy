@@ -382,7 +382,7 @@ impl Flames {
         let safe = |peer: u32| !now.others.iter().find(|o| o.peer == peer).map_or(now.may_burn_me, |o| o.may_burn_me);
         let lit_by_safe = |by: u32| words.iter().zip(now.others).any(|(w, o)| *w == Some(by) && !o.may_burn_me);
         let burns = self.theirs.iter().any(|t| near(t.at) && safe(t.peer))
-            || self.alight.iter().any(|a| near(a.at) && safe(a.peer))
+            || self.alight.iter().any(|a| near(a.at) && matches!(a.who, Who::Player(peer) if safe(peer)))
             || self.clouds.theirs.iter().any(|c| near(c.at) && safe(c.peer))
             || here.iter().any(|f| near(f.at) && lit_by_safe(f.by));
         for (kept, entity) in self.spared.iter_mut().zip(now.me) {
