@@ -1,5 +1,5 @@
 //! Which members of the pool may share a heap tile where they overlap in part
-//! on the title's pages (`LEONIDA_ALIAS_PART`, off by default).
+//! on the title's pages (`LEONIDA_ALIAS_PART`, `1` by default).
 //!
 //! In tiles, two members that share a page and do not cover it alike are kept
 //! apart (`super::kept_apart`): on the console a write of one leaves the bytes
@@ -17,17 +17,22 @@
 //! and a tile in common would have each write over the other. So a pair is kept
 //! apart where it has no byte in common ([`Level::Textures`]).
 //!
-//! Two things are left. A buffer says nothing of when it is taken into use, so a
-//! pair with one stays apart as before. And a texture the title reads before it
-//! writes finds what the member before it left: that is so of any two that share
-//! a tile, whole or in part, and the few kinds the title reads so have memory of
-//! their own with this rule (`super::Own::READ`), which is what the rules by
-//! format were for: at [`Level::All`] those are left out too.
+//! A texture the title reads before it writes finds what the member before it
+//! left: that is so of any two that share a tile, whole or in part, and the few
+//! kinds the title reads so have memory of their own with this rule
+//! (`super::Own::READ`), which is what the rules by format were for: at
+//! [`Level::All`] those are left out too.
 //!
-//! That the title gives a texture up before it takes one that overlaps it is
-//! looked at in game by `super::watch` (`LEONIDA_ALIAS_WATCH=1`). The first
-//! layout's line says how many pairs of each kind there are and what the pool
-//! would take at each level, whatever the level is.
+//! That the title gives a texture up before it takes one that overlaps it was
+//! looked at in game by `super::watch` (`LEONIDA_ALIAS_WATCH=1`): over a million
+//! textures taken into use, in a house, the city, a drive, by day and by night,
+//! and 2.8 million times one that overlapped it in part had been given up by then,
+//! none still in use. A buffer has no layout to say so with, and the watch did not
+//! follow them: the pairs with one stay apart but at [`Level::Buffers`]. (888
+//! pairs with a buffer overlap whole, and share their tiles in every layout.)
+//!
+//! The first layout's line says how many pairs of each kind there are and what the
+//! pool would take at each level, whatever the level is.
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER};
 
@@ -43,6 +48,8 @@ pub(super) enum Level {
     /// As [`Self::Textures`], with no rule by format but the kinds read before
     /// they are written.
     All,
+    /// As [`Self::Textures`], and the pairs with a buffer.
+    Buffers,
 }
 
 impl Level {
@@ -50,16 +57,26 @@ impl Level {
         static LEVEL: std::sync::OnceLock<Level> = std::sync::OnceLock::new();
         *LEVEL.get_or_init(|| {
             let level = Self::of(std::env::var("LEONIDA_ALIAS_PART").ok().as_deref());
-            tracing::info!(?level, "alias pool: textures that overlap in part share memory (LEONIDA_ALIAS_PART)");
+            tracing::info!(?level, "alias pool: members that overlap in part share memory (LEONIDA_ALIAS_PART)");
             level
         })
     }
 
     fn of(value: Option<&str>) -> Self {
         match value.map(str::trim) {
-            Some("1") => Self::Textures,
             Some("2") => Self::All,
-            _ => Self::Off,
+            Some("3") => Self::Buffers,
+            Some(off) if ["0", "off", "false", "no", "none"].iter().any(|o| off.eq_ignore_ascii_case(o)) => Self::Off,
+            _ => Self::Textures,
+        }
+    }
+
+    /// Whether a pair that overlaps in part as `why` says stays apart.
+    fn apart(self, why: Pair) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Textures | Self::All => why != Pair::Textures,
+            Self::Buffers => why == Pair::Beside,
         }
     }
 }
@@ -126,7 +143,7 @@ pub(super) fn over_each_other(members: &[Formed], shares: &[Vec<bool>]) -> Vec<(
 /// here: how many.
 pub(super) fn keep_apart(pairs: &[(usize, usize, Pair)], level: Level, shares: &mut [Vec<bool>]) -> usize {
     let mut apart = 0;
-    for &(i, j, _) in pairs.iter().filter(|p| level == Level::Off || p.2 != Pair::Textures) {
+    for &(i, j, _) in pairs.iter().filter(|p| level.apart(p.2)) {
         (shares[i][j], shares[j][i]) = (false, false);
         apart += 1;
     }
@@ -156,13 +173,14 @@ pub(super) fn text(
     };
     format!(
         "; of the pairs overlapping in part {} have no byte in common, {} have a buffer and {} are textures; the heap \
-         where those textures share (LEONIDA_ALIAS_PART): {} MiB not, {} MiB at 1, {} MiB at 2",
+         where those textures share (LEONIDA_ALIAS_PART): {} MiB not, {} MiB at 1, {} MiB at 2, {} MiB with the buffers at 3",
         count(Pair::Beside),
         count(Pair::Buffer),
         count(Pair::Textures),
         at(Level::Off),
         at(Level::Textures),
         at(Level::All),
+        at(Level::Buffers),
     )
 }
 
@@ -204,8 +222,9 @@ mod tests {
         let (a, b) = (vec![([7, 1], 0, 100), ([7, 2], 0, P)], vec![([7, 1], 200, P), ([7, 2], 0, P)]);
         assert_eq!(pair((&texture(), &a), (&texture(), &b)), Some(Pair::Textures));
         assert_eq!(pair((&texture(), &a), (&buffer(), &b)), Some(Pair::Buffer));
-        assert_eq!(Level::of(None), Level::Off);
-        assert_eq!(["1", " 2 ", "0", "on"].map(|v| Level::of(Some(v))), [Level::Textures, Level::All, Level::Off, Level::Off]);
+        let levels = ["1", " 2 ", "3", "0", " Off", "on", ""].map(|v| Level::of(Some(v)));
+        use Level::{All, Buffers, Off, Textures};
+        assert_eq!((Level::of(None), levels), (Textures, [Textures, All, Buffers, Off, Off, Textures, Textures]));
     }
 
     struct Rng(u64);
@@ -347,16 +366,17 @@ mod tests {
     fn the_level_says_which_pairs_are_apart_and_the_line_counts_them() {
         let pairs = [(0, 1, Pair::Beside), (0, 2, Pair::Textures), (1, 2, Pair::Buffer)];
         let sharing = || (0..3).map(|i| (0..3).map(|j| i != j).collect::<Vec<bool>>()).collect::<Vec<_>>();
-        for (level, apart) in [(Level::Off, 3), (Level::Textures, 2), (Level::All, 2)] {
+        for (level, apart) in [(Level::Off, 3), (Level::Textures, 2), (Level::All, 2), (Level::Buffers, 1)] {
             let mut shares = sharing();
             assert_eq!(keep_apart(&pairs, level, &mut shares), apart);
-            assert_eq!((shares[0][1], shares[0][2], shares[2][1]), (false, level != Level::Off, false), "{level:?}");
+            let share = (false, level != Level::Off, level == Level::Buffers);
+            assert_eq!((shares[0][1], shares[0][2], shares[2][1]), share, "{level:?}");
         }
         let on = spans(0, P);
         let members = [0; 3].map(|_| Formed { desc: texture(), bytes: P as u64, spans: &on });
         let heap = |shares: &[Vec<bool>]| (shares.iter().flatten().filter(|&&s| !s).count() as u64) << 20;
         let said = text(&members, &pairs, &sharing(), heap);
         assert!(said.contains("1 have no byte in common, 1 have a buffer and 1 are textures"), "{said}");
-        assert!(said.ends_with("9 MiB not, 7 MiB at 1, 7 MiB at 2"), "{said}");
+        assert!(said.ends_with("9 MiB not, 7 MiB at 1, 7 MiB at 2, 5 MiB with the buffers at 3"), "{said}");
     }
 }

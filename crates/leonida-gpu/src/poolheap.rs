@@ -81,8 +81,9 @@
 //! of one scrambles the whole shared tile of the other (seen as a fringe at
 //! the water's edge). Overlapping whole on every page they share, nothing
 //! of either is kept there on the console either, and they share as the
-//! title has them. (Whether so many must be is [`part`]'s, `LEONIDA_ALIAS_PART`,
-//! and what the title has in use at once is looked at by [`watch`].)
+//! title has them. Two textures with a byte in common are not kept apart any
+//! more: the title cannot have both in use, and takes each anew ([`part`],
+//! `LEONIDA_ALIAS_PART`; [`watch`] looks at what it has in use at once).
 //!
 //! **Formats kept apart** ([`kept_apart_by`], in both layouts).
 //! Overlapping whole on every page they share is not enough for the HDR
@@ -100,8 +101,9 @@
 //!   RGBA16F and RGBA32F, written as targets or unordered views, share no
 //!   tile unless they cover the same title bytes, all of them;
 //! - a member `LEONIDA_ALIAS_OWN` names shares with no other member. By
-//!   default the word `half`: the `R11G11B10_FLOAT` textures shaders write of
-//!   half the size of another ([`light_of_half_a_size`]). The title traces the
+//!   default the word `read`: the few kinds the title reads before it writes
+//!   them ([`read_first`]), first the `R11G11B10_FLOAT` textures shaders write of
+//!   half the size of another, the word `half` ([`light_of_half_a_size`]). The title traces the
 //!   water's reflections into such a one, only where there is water, and its
 //!   temporal resolve looks for light around a texel in it: with the memory
 //!   shared it took what another member had left there, as vivid outlines at
@@ -1480,8 +1482,8 @@ fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
 
 /// The formats whose members share with no other (module comment, "Formats
 /// kept apart"): `LEONIDA_ALIAS_OWN`, DXGI format numbers above 0 or `half`
-/// ([`Own::HALF`]) separated by commas or spaces; not set, `half`; empty or an
-/// off word, none. Adapted from
+/// ([`Own::HALF`]) or `read` ([`Own::READ`]) separated by commas or spaces; not
+/// set, `read`, or `half` with `LEONIDA_ALIAS_PART=0`; empty or an off word, none. Adapted from
 /// skuza-oss/vodka 0585b40 (GPL-3.0-or-later, its `AliasPolicy`; see the
 /// README's credits).
 #[derive(Clone, Debug, PartialEq)]
@@ -1501,7 +1503,7 @@ impl Own {
     /// ([`light_of_half_a_size`]).
     const HALF: i32 = -1;
     /// The word `read`: those, and the other kinds the title reads before it
-    /// writes them ([`read_first`]). The default with `LEONIDA_ALIAS_PART`.
+    /// writes them ([`read_first`]). The default, but with `LEONIDA_ALIAS_PART=0`.
     const READ: i32 = -2;
 
     fn parse(value: Option<&str>, unset: i32) -> Self {
@@ -2029,8 +2031,8 @@ fn lay_out_with(
     // In tiles, a pair that overlaps only in part on a page it shares is
     // kept apart ([`kept_apart`]): no heap tile in common. (The placed
     // layout is left as it was by this rule: its image is the reference;
-    // the format rules below hold in both.) With `LEONIDA_ALIAS_PART` textures
-    // are not, where they have bytes in common ([`part`]). For the first
+    // the format rules below hold in both.) Textures are not, where they have
+    // bytes in common (`LEONIDA_ALIAS_PART`, [`part`]). For the first
     // layout's line, and with `LEONIDA_CARD_TIMES`, the layout is made without
     // the rule too, for what it costs, and at each level.
     let first_line = !FORMAT_SAID.load(Relaxed);
