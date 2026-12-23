@@ -15821,6 +15821,16 @@ impl HostList {
         Some((buffer, offset, gpu, data))
     }
 
+    /// As [`Self::scratch_view`], for the texels of a copy into a texture: on
+    /// 512 bytes, where a placed footprint begins.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_texels(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u8)> {
+        const ON: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+        let (place, _, data) = self.scratch_at::<ON>(len, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, data))
+    }
+
     /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
     /// zero; the shader reads a dword at the list's byte offset.
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
