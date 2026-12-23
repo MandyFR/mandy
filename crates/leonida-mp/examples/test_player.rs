@@ -117,9 +117,10 @@ Faux joueur de test pour le multijoueur.
                       hauteur    monte et descend une pente en courant, saute, conduit 3 s, monte de
                                  3 m d'un coup et redescend, puis saute et se tait 1 s en l'air ;
                                  un tour de 19 s, recommencé
-                      chute      à 12 m de l'hôte, debout en l'air à 10 m puis à 40 m, comme sur un
-                                 toit, et tombe à 3 s et à 9 s ; renversé à 16 s, se relève à 19 s ;
-                                 grimpe de 2,5 m à 21 s et redescend ; un tour de 25 s, recommencé
+                      chute      à 8 m droit devant l'hôte, debout en l'air à 6 m, puis 15 m, puis
+                                 40 m, comme sur un toit, et tombe à 3 s, 8 s et 14 s ; renversé à
+                                 20 s, se relève à 23 s ; grimpe de 2,5 m à 25 s et redescend ; un
+                                 tour de 29 s, recommencé
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate

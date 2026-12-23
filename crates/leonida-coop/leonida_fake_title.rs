@@ -568,6 +568,51 @@ pub(crate) mod fake_title {
         set_speed_of(entity, goes);
     }
 
+    // ---- The title's own fall ----
+
+    /// Whether a character falls, and the updates since it began or came down; its fall's state, seven bits from the
+    /// nineteenth on; the marks of a fall are where those of a jump are.
+    const FALL: usize = 0x740;
+    const FALL_SINCE: usize = 0x744;
+
+    pub(crate) fn set_fall(ped: u64, falls: bool) {
+        let was = at::<u32>(beside(ped), FALL) != 0;
+        let since = if was == falls { at::<u32>(beside(ped), FALL_SINCE) + 1 } else { 0 };
+        put(beside(ped), FALL, u32::from(falls));
+        put(beside(ped), FALL_SINCE, since);
+    }
+
+    extern "system" fn tasks_of(number: u32) -> u64 {
+        let Some(ped) = by_number(number).filter(|e| slot(*e).0 == Kind::Ped) else { return 0 };
+        put(beside(ped) + 0x200, 0x668, beside(ped));
+        beside(ped) + 0x200
+    }
+
+    /// It begins for two updates, falls, and lands for twenty.
+    extern "system" fn find_task(tasks: u64, which: u32) -> u64 {
+        let (falls, since) = (at::<u32>(tasks, FALL) != 0, at::<u32>(tasks, FALL_SINCE));
+        let state = match (falls, since) {
+            (true, 0..=1) => 0u32,
+            (true, _) => 1,
+            (false, ..=20) => 3,
+            _ => return 0,
+        };
+        assert_eq!(which, 0x1B6);
+        put(tasks + 0x750, 0xD0, state << 18);
+        tasks + 0x750
+    }
+
+    /// The part with those marks, 0xE40 and 0xE58 in it as [`super`] reads them.
+    extern "system" fn marks_of(number: u32) -> u64 {
+        let ped = by_number(number).unwrap_or(0);
+        if ped == 0 {
+            return 0;
+        }
+        put(beside(ped) + 0x828, 0, u64::from(at::<u32>(beside(ped), FALL)) << 3);
+        put(beside(ped) + 0x828, 0x18, 0u64);
+        beside(ped) + 0x828 - 0xE40
+    }
+
     // ---- What the tests do ----
 
     /// The points nothing parks around, and how far.
@@ -874,6 +919,14 @@ pub(crate) mod fake_title {
                 put(beside(*wagon), TRAIN_PART + 0x28, if i == 0 { 0 } else { all[i - 1] });
             }
             all
+        }
+
+        /// The characters fall by the title's own fall ([`set_fall`]).
+        pub(crate) fn has_falls(&mut self) {
+            let of = |f: *const ()| f as u64 - BASE;
+            self.table.leonida_set_rva("ped_tasks_of", of(tasks_of as *const ()));
+            self.table.leonida_set_rva("find_task", of(find_task as *const ()));
+            self.table.fn_get_ped_slot25_comp = of(marks_of as *const ());
         }
 
         /// The characters have bodies whose state can be read ([`set_body`]).
