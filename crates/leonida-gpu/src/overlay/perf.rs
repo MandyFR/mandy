@@ -162,12 +162,12 @@ pub(super) fn generation() -> u32 {
 /// One of the title's frames reached the host's present (on either path).
 /// (The frame line and the logged report that may come right behind it take
 /// counters back to 0, which neither size reads.)
-pub(crate) fn frame(_line: bool, _report: bool) {
+pub(crate) fn frame(_line: bool, _report: bool, now: std::time::Instant) {
     poll_key();
     match size() {
         Size::Off => {}
         Size::Small => super::pill::frame(),
-        Size::Medium => super::panel::frame(),
+        Size::Medium => super::panel::frame(now),
     }
 }
 

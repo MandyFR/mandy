@@ -230,7 +230,7 @@ fn a_hold_respects_the_original_timeout_tick_and_rebase() {
         time.set(t + us(1));
         t
     };
-    let actual = wait_with_timer(start + p.target, read, |d| time.set(time.get() + d), |_| false);
+    let actual = wait_with_timer(start + p.target, WaitMode::Precise, read, |d| time.set(time.get() + d), |_| false);
     assert_eq!(actual, (ms(3), Duration::ZERO));
     let mut p = plan(ms(1), ms(10), 0, 0, ms(10)).unwrap();
     p.hold(ms(2), ms(10)); // never shorten the title's own wait
@@ -306,6 +306,24 @@ fn relative_deadlines_are_bounded() {
 }
 
 #[test]
+fn coarse_release_sleeps_to_the_target_without_spinning_on_an_early_wake() {
+    let start = Instant::now();
+    let deadline = start + ms(4);
+    let early = deadline - us(50);
+    for available in [true, false] {
+        // (Without a timer the time is read once more before the sleep.)
+        let mut times = [start, start, early].into_iter().skip(usize::from(available));
+        let sleep = |remaining| assert_eq!(remaining, deadline - start);
+        let timer = |wake| {
+            assert_eq!(wake, deadline);
+            available
+        };
+        let actual = wait_with_timer(deadline, WaitMode::Coarse, || times.next().unwrap(), sleep, timer);
+        assert_eq!(actual, (early - start, Duration::ZERO));
+    }
+}
+
+#[test]
 fn a_waitable_timer_uses_the_original_deadline_and_measures_overshoot() {
     let epoch = Instant::now();
     let deadline = epoch + us(8_333);
@@ -321,7 +339,7 @@ fn a_waitable_timer_uses_the_original_deadline_and_measures_overshoot() {
             time.set(wake + us(jitter));
             true
         };
-        let actual = wait_with_timer(deadline, now, |_| unreachable!(), precise);
+        let actual = wait_with_timer(deadline, WaitMode::Precise, now, |_| unreachable!(), precise);
         assert_eq!(actual, (us(8_333 + late), us(late)));
     }
 }
@@ -348,7 +366,7 @@ fn failed_or_unavailable_timer_only_sleeps_for_the_remaining_slack() {
             slept = Some(d);
             time.set(time.get() + d);
         };
-        let actual = wait_with_timer(deadline, now, sleep, failed);
+        let actual = wait_with_timer(deadline, WaitMode::Precise, now, sleep, failed);
         assert_eq!(slept, (fallback != 0).then_some(us(fallback)));
         assert_eq!(actual, (us(spent.max(8_000)), us(spent.saturating_sub(8_000))));
     }
@@ -365,7 +383,7 @@ fn short_or_expired_waits_never_open_or_arm_a_timer() {
             instant
         };
         let actual =
-            wait_with_timer(epoch + TIMER_MARGIN, now, |_| unreachable!(), |_| unreachable!());
+            wait_with_timer(epoch + TIMER_MARGIN, WaitMode::Precise, now, |_| unreachable!(), |_| unreachable!());
         assert_eq!(
             actual,
             (TIMER_MARGIN.saturating_sub(us(offset)), us(offset).saturating_sub(TIMER_MARGIN))
@@ -394,14 +412,14 @@ fn deadlines_survive_preemption_and_coarse_overshoot() {
             t
         };
         let sleep = |d| now.set(now.get() + d);
-        let (actual, late) = wait_with_timer(epoch + p.target, read, sleep, |_| false);
+        let (actual, late) = wait_with_timer(epoch + p.target, WaitMode::Precise, read, sleep, |_| false);
         assert_eq!(actual, us(blocked));
         assert_eq!(late, us(delay).saturating_sub(p.planned));
     }
     let time = Cell::new(epoch);
     let sleep = |d| time.set(epoch + d + us(2_000));
     assert_eq!(
-        wait_with_timer(epoch + us(8_000), || time.get(), sleep, |_| false),
+        wait_with_timer(epoch + us(8_000), WaitMode::Precise, || time.get(), sleep, |_| false),
         (us(8_500), us(500))
     );
 }
@@ -416,7 +434,7 @@ fn timers_are_reused_but_never_shared_between_callers() {
     assert!(first == 0 || first != other);
     for _ in 0..3 {
         let deadline = Instant::now() + ms(4);
-        wait_for_deadline(deadline);
+        wait_for_deadline(deadline, WaitMode::Precise);
         assert!(Instant::now() >= deadline);
     }
 }

@@ -1199,6 +1199,8 @@ extern "system" fn present(
     let _between = crate::betweenruns::call();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // Consume even on a skipped frame. No later present may inherit this flip.
+    let gate = crate::frame::take_gate();
     crate::viewahead::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1306,7 +1308,7 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(texture, &over, frame);
+        let shown = host.present(texture, &over, frame, gate);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
