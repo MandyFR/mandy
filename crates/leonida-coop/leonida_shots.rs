@@ -359,6 +359,10 @@ fn set_sure_shot(base: u64, rvas: &RvaTable, ped: u64, sure: bool) {
     if ped <= 0x10000 || rvas.fn_set_ped_combat_attributes == 0 || rvas.fn_set_ped_accuracy_direct == 0 {
         return;
     }
+    // (The title makes the part both are kept in for who has none: `leonida_whole.rs`.)
+    if !can_be_given_parts(base, rvas, ped) {
+        return;
+    }
     let mut all = SURE.lock().unwrap_or_else(|e| e.into_inner());
     let was = all.contains(&ped);
     if !sure && !was {
