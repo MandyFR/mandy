@@ -1330,6 +1330,82 @@ mod leonida_far_tests {
         (bytes as f32 / 30.0 / 1_000.0, took / steps as f32, longest, most)
     }
 
+    /// A full street of the host's, 250 vehicles and 150 people, for a while: what goes at a guest's for want of a word,
+    /// though it is there at the host's. The guest is `apart` from the host and walks to and fro; the title takes away what
+    /// drives out of its reach and puts another in. How many a minute the title took away, and how many the guest lost besides,
+    /// with how far off each was; how far off those were that the title took; and of how many the guest was told.
+    fn goes_without_a_word(apart: f32) -> (f32, f32, Vec<f32>, Vec<f32>, usize) {
+        let t = title();
+        t.player(HOST);
+        let mut dice = 0x5EEDu64;
+        let mut roll = move || {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 40) as f32 / (1u64 << 24) as f32
+        };
+        // (As far around the host as its title has them; whoever drives keeps to a block's streets.)
+        const REACH: f32 = 320.0;
+        let mut put = |kind, model, far: f32, speed: f32| {
+            let (away, turn) = (far * roll().sqrt(), std::f32::consts::TAU * roll());
+            let one = t.make(kind, [HOST[0] + away * turn.cos(), HOST[1] + away * turn.sin(), HOST[2]]);
+            fake_title::set_model(one, model);
+            let way = (roll() * 4.0) as u32 as f32 * std::f32::consts::FRAC_PI_2;
+            (one, [speed * way.cos(), speed * way.sin(), 0.0], kind, model, speed)
+        };
+        let mut goes: Vec<_> = (0..100).map(|_| put(Kind::Vehicle, 11, REACH, 12.0)).collect();
+        goes.extend((0..60).map(|_| put(Kind::Ped, 13, 120.0, 1.3)));
+        (0..150).for_each(|_| _ = put(Kind::Vehicle, 12, REACH, 0.0));
+        (0..90).for_each(|_| _ = put(Kind::Ped, 14, 120.0, 0.0));
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let mut side = HostSide::new();
+        let (mut had, mut lost, mut taken) = (std::collections::BTreeMap::<u32, (u64, [f32; 3])>::new(), Vec::new(), 0);
+        let (mut gone, mut most) = (Vec::new(), 0);
+        const MINUTES: f32 = 0.4;
+        for ms in (1_000..1_000 + (60_000.0 * MINUTES) as u64).step_by(33) {
+            for one in &mut goes {
+                let is = fake_title::place(one.0);
+                let next: [f32; 3] = std::array::from_fn(|k| is[k] + one.1[k] * 0.033);
+                if on_the_map(next, HOST) > REACH {
+                    fake_title::remove(one.0);
+                    taken += 1;
+                    *one = put(one.2, one.3, REACH - 5.0, one.4);
+                    continue;
+                }
+                fake_title::set_place(one.0, next);
+                fake_title::set_speed_of(one.0, one.1);
+            }
+            let walks = 20.0 * (ms as f32 / 9_000.0).sin();
+            let at = from_host(apart, walks);
+            let guest = crate::coop::FarGuest { id: 9, at, room: 600, all: Some((VEHICLES_OF_ALL, PEOPLE_OF_ALL)) };
+            let _ = side.picture(&t.table, HOST, &not, &[guest], ms);
+            let told: std::collections::BTreeMap<u32, (u64, [f32; 3])> = side.views.of[0].told.iter().filter_map(|(n, o)| Some((*n, (o.entity, o.word?.pos)))).collect();
+            for (number, (entity, was)) in had.iter().filter(|(number, _)| !told.contains_key(number)) {
+                let there = t.live(*entity) && fake_title::number(*entity) == *number;
+                if there { &mut lost } else { &mut gone }.push(on_the_map(*was, at));
+            }
+            most = most.max(told.len());
+            had = told;
+        }
+        (taken as f32 / MINUTES, lost.len() as f32 / MINUTES, lost, gone, most)
+    }
+
+    /// (Counted for a minute: beside the host nothing goes besides, 200 m from them three do, all beyond 350 m. What the title
+    /// itself took away was within 200 m of that guest 45 times: that is `leonida_seen_by.rs`.)
+    #[test]
+    fn nothing_goes_for_want_of_a_word_that_is_there_at_the_hosts() {
+        for apart in [50.0, 200.0, 800.0] {
+            let (taken, lost, mut away, gone, most) = goes_without_a_word(apart);
+            away.sort_by(f32::total_cmp);
+            let within = |m: f32| gone.iter().filter(|a| **a < m).count();
+            let said = format!(
+                "{apart:4.0} m from the host, told of {most}: {taken:.0} a minute taken by the host's title, {} of them within 200 m of the guest, {} within \
+                 300; {lost:.1} lost besides, at {:?} m",
+                within(200.0), within(300.0), away.first()
+            );
+            println!("{said}");
+            assert!(lost < 12.0 && away.first().is_none_or(|m| *m > 300.0) && (most > 300 || apart > 300.0), "{said}");
+        }
+    }
+
     #[test]
     #[ignore = "prints what the host's streets cost"]
     fn far_the_table() {

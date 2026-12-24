@@ -224,6 +224,7 @@ fn set_sort_of(base: u64, rvas: &RvaTable, entity: u64, is_veh: bool, sort: u32)
 
 /// The session is over: nobody is held any more.
 fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
+    forget_what_is_seen();
     let held = std::mem::take(&mut *HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner()));
     for (entity, number, is_veh, was) in held {
         if entity_is_all_there(base, rvas, entity, number, is_veh) && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
@@ -232,15 +233,23 @@ fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// As a host, now and then: whom the guests have to do with is not given up by the title for being far from its own player,
-/// and is what they were before once it is over.
+/// As a host, at each update: whom the guests have to do with, and what they see (`leonida_seen_by.rs`), is not given up by the
+/// title for being far from its own player, and is what it was before once it is over.
 fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let theirs = pinned().theirs.clone();
+    let seen = held_for_they_are_seen(base, rvas, host, hook_monotonic_ms());
+    hold_these(base, rvas, host, &theirs, &seen);
+}
+
+/// `theirs`: whom the guests have to do with, by number; `seen`: what they see.
+fn hold_these(base: u64, rvas: &RvaTable, host: [f32; 3], theirs: &[u32], seen: &[OneOfTheHosts]) {
     let mut held = HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner());
     // (They come in turns, one of each player's after the other: no player has all the places. Whom two of them name takes one,
     // and who is not to be held, or needs it not beside the host, takes none.)
-    let to_hold = |number: u32| {
-        let (is_veh, entity) = the_hosts_own(number).filter(|one| entity_is_all_there(base, rvas, one.1, number, one.0))?;
+    let to_hold = |(is_veh, entity, number): OneOfTheHosts| {
+        if !entity_is_all_there(base, rvas, entity, number, is_veh) {
+            return None;
+        }
         let (_, _, _, at) = trainer::read_entity_basis_and_pos(entity, rvas)?;
         let was = read_entity_pop_type(entity, rvas);
         let is_kept = made_here(rvas, entity) || u32::from(was) >= VEH_POP_TYPE_PERMANENT || is_mission_entity(base, rvas, entity);
@@ -248,7 +257,7 @@ fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     };
     let (mut named, mut new) = (std::collections::BTreeSet::new(), Vec::new());
     let mut places = 0;
-    for number in theirs {
+    for &number in theirs {
         if places == HELD_AT_MOST {
             break;
         }
@@ -257,12 +266,16 @@ fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
         }
         if held.iter().any(|h| h.1 == number) {
             places += 1;
-        } else if let Some(one) = to_hold(number) {
+        } else if let Some(one) = the_hosts_own(number).and_then(|(is_veh, entity)| to_hold((is_veh, entity, number))) {
             places += 1;
             new.push(one);
         } else {
             named.remove(&number);
         }
+    }
+    let before: std::collections::HashSet<u32> = held.iter().map(|h| h.1).collect();
+    for one in seen.iter().filter(|one| named.insert(one.2)).filter(|one| !before.contains(&one.2)) {
+        new.extend(to_hold(*one));
     }
     held.retain(|&(entity, number, is_veh, was)| {
         // (One the title takes away all the same is its own.)

@@ -171,8 +171,16 @@ pub(crate) mod fake_title {
         (at::<u32>(e, NUMBER) == number && at::<u32>(flag(e), 0) != 0).then_some(e)
     }
 
+    /// (As the title's are: the place in the table, above it what it is, and above that how often the place was given. Some of
+    /// the title's calls, and of the engine's, take none that says another sort.)
     fn give_number(entity: u64) {
-        let number = NEXT_NUMBER.fetch_add(1, Ordering::SeqCst);
+        let next = NEXT_NUMBER.fetch_add(1, Ordering::SeqCst);
+        let sort = match slot(entity).0 {
+            Kind::Vehicle => 2,
+            Kind::Ped => 3,
+            Kind::Object => 4,
+        };
+        let number = next & 0x1_FFFF | sort << 17 | (next >> 17) << 22;
         put(entity, NUMBER, number);
         NUMBERS.lock().unwrap_or_else(|e| e.into_inner()).insert(number, entity);
     }

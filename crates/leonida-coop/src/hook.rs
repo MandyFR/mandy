@@ -47705,6 +47705,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if !keep {
                     if s.ent_ptr > 0x10000 {
                         crate::meter::went(s.is_veh, s.net_id, crate::meter::Why::NoWord);
+                        went_unsaid(base, rvas, s.target_pos, pos); // Leonida.
                         if !s.is_veh
                             && s.last_dead
                             && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, s.ent_ptr)
@@ -48240,6 +48241,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if !keep {
                         if s.ent_ptr > 0x10000 {
                             crate::meter::went(s.is_veh, s.net_id, crate::meter::Why::NoWord);
+                            went_unsaid(base, rvas, s.target_pos, pos); // Leonida.
                             if !s.is_veh
                                 && s.last_dead
                                 && trainer::is_entity_live_in_pool(
@@ -57232,6 +57234,7 @@ include!("../leonida_holds.rs");
 include!("../leonida_kept_off.rs");
 include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
+include!("../leonida_seen_by.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
