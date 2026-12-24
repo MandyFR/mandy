@@ -48410,6 +48410,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 expired_ws_ptrs.extend(step_drivers(base, rvas, &ws, &now));
             }
             let _part = cost_of(Part::Moves); // Leonida.
+            let read_ms = crate::coop::leonida_read_at_ms(); // Leonida: for the log.
             for slot in ws.iter_mut() {
                 if slot.ent_ptr <= 0x10000 {
                     continue;
@@ -48576,7 +48577,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     && let Some((_, _, _, at)) = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas)
                 {
                     let flies = matches!(read_vehicle_type(slot.ent_ptr, rvas), Some(1 | 5 | 6));
-                    crate::coop::leonida_street_body_is(slot.net_id, at, flies); // For the log.
+                    let near = on_the_map(slot.target_pos, pos) <= TABLE_NEAR_M;
+                    let which = crate::meter::StreetCar { flies, near, in_the_physics: is_in_the_physics(rvas, slot.ent_ptr) };
+                    crate::coop::leonida_street_body_is(slot.net_id, at, read_ms, which); // For the log.
                 }
                 let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().filter(|_| path.is_none()).and_then(|mut jslots| {
                     way_known(&mut jslots, (slot.is_veh, slot.net_id)).and_then(|way| way.look(now_ws_ms32)) // Leonida.

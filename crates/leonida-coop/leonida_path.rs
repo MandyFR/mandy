@@ -92,13 +92,21 @@ pub(crate) fn leonida_street_seen(
     street.path.look(now_ms, street.now)
 }
 
-/// The title has the body of the host's vehicle `net_id` at `at`: how far that is from its true way, where it should have been
-/// by then, for the log (`meter.rs`).
-pub(crate) fn leonida_street_body_is(net_id: u32, at: [f32; 3], flies: bool) {
+/// The moment the places are of that this update reads, by the session's clock (`leonida_moment.rs`): what an update finds is
+/// what the picture before made. Now, where that is not known.
+pub(crate) fn leonida_read_at_ms() -> u32 {
     let now_ms = coop_now_ms() as u32;
+    let said = COOP_RUNTIME.try_lock().ok().and_then(|rt| rt.moments.said).filter(|_| says_its_moment());
+    said.filter(|said| (0..250).contains(&(now_ms.wrapping_sub(*said) as i32))).unwrap_or(now_ms)
+}
+
+/// The title has the body of the host's vehicle `net_id` at `at`: how far that is from its true way, where it should have been
+/// by then, for the log (`meter.rs`). `read_ms`: [`leonida_read_at_ms`]. Held against where it should be at the update itself, a
+/// picture later, every car that goes was half a metre off at 24 pictures a second, and jolted whenever one took longer.
+pub(crate) fn leonida_street_body_is(net_id: u32, at: [f32; 3], read_ms: u32, which: crate::meter::StreetCar) {
     let mut paths = street_paths();
     let Some(street) = paths.get_mut(&(true, net_id)) else { return };
-    let shown_ms = now_ms.wrapping_sub(street.path.late_ms() as u32);
+    let shown_ms = read_ms.wrapping_sub(street.path.late_ms() as u32);
     street.drawn.is_at(shown_ms, at, true);
     let judged = street.judged_ms;
     for (at_ms, place) in street.path.places().filter(|p| (p.0.wrapping_sub(judged) as i32) > 0 && (shown_ms.wrapping_sub(p.0) as i32) >= 0) {
@@ -109,7 +117,7 @@ pub(crate) fn leonida_street_body_is(net_id: u32, at: [f32; 3], flies: bool) {
     let late_ms = if street.now { 0.0 } else { street.path.late_ms() };
     drop(paths);
     if !truths.is_empty() || jolts > 0 {
-        crate::meter::street(flies, &truths, jolts, late_ms);
+        crate::meter::street(which, &truths, jolts, late_ms);
     }
 }
 
@@ -157,12 +165,15 @@ mod leonida_path_tests {
             vel: [0.0, 20.0, 0.0],
             flags: 0,
         };
+        let which = crate::meter::StreetCar { flies: true, near: true, in_the_physics: false };
         for i in 0..60 {
             crate::clock::by_hand::set(1_000 + 15 * i);
             let read_ms = (coop_now_ms() as u32).wrapping_sub(15);
             hear_street_places(&[car(read_ms)], read_ms);
             let is = leonida_street_seen(true, 0x51A1_F00D, |_, _, _| false).unwrap();
-            leonida_street_body_is(0x51A1_F00D, [is.pos[0] + 0.4, is.pos[1], is.pos[2]], true);
+            // (Read an update later, as the title's are: it is of the moment it was put there.)
+            crate::clock::by_hand::set(1_000 + 15 * i + 9);
+            leonida_street_body_is(0x51A1_F00D, [is.pos[0] + 0.4, is.pos[1], is.pos[2]], leonida_read_at_ms() - 9, which);
         }
         let (mut off, beside, late) = crate::meter::street_for_tests(true);
         off.sort_by(f32::total_cmp);
