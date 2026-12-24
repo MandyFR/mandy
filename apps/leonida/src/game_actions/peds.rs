@@ -1250,7 +1250,17 @@ fn remove(game: &Game, frame: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Takes `mine` away.
+/// In an entity: the state it has and the one it is to have, two 16-bit numbers side by side.
+const STATES: usize = 0xC0;
+
+/// Whether the title is done making an entity whose states these are: it has one, and is on its way to no other. Asked away
+/// before that, a character is put in the world without its parts, and the game ends (`leonida_whole.rs` of the engine).
+/// One that cannot be read is the title's to look up, as before.
+fn is_made(states: Option<u32>) -> bool {
+    states.is_none_or(|both| both & 0xFFFF != 0 && both & 0xFFFF == both >> 16)
+}
+
+/// Takes `mine` away; those the title is still making are asked for again at the next update.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
@@ -1264,6 +1274,7 @@ unsafe fn destroy(game: &Game, mine: Vec<[u64; 2]>, frame: u64) -> Result<(), St
         )
     };
     let mut left = Vec::new();
+    let mut later = Vec::new();
     #[repr(C, align(16))]
     struct Two([u64; 2]);
     for ped in mine {
@@ -1273,11 +1284,16 @@ unsafe fn destroy(game: &Game, mine: Vec<[u64; 2]>, frame: u64) -> Result<(), St
         if entity == 0 {
             continue;
         }
+        if !is_made(mem::read_u32(entity + STATES)) {
+            later.push(ped);
+            continue;
+        }
         // SAFETY: as above.
         if !unsafe { destroy(entity) } {
             left.push(ped);
         }
     }
+    locked(&GOING).extend(later);
     if !left.is_empty() {
         log(&format!("update {frame}: NPCs: {} would not go", left.len()));
     }
@@ -1312,6 +1328,14 @@ unsafe fn freeze(game: &Game, on: bool) -> Result<(), String> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn who_is_still_being_made_is_not_taken_away() {
+        // (The state to be, the state it has.)
+        let made = |asked: u32, has: u32| is_made(Some(asked << 16 | has));
+        assert_eq!([made(12, 0), made(0, 0), made(3, 12), made(12, 12)], [false, false, false, true]);
+        assert!(is_made(None));
+    }
 
     /// Held by the tests that have the title make something: there is one list of it.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
