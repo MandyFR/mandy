@@ -3064,8 +3064,8 @@ fn read_ped_health_inner(base: u64, rvas: &RvaTable, ped: u64, create: u8) -> Op
     }
     let get_hc: extern "system" fn(u64, u8) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
-    // Leonida: made for who has none only while they are all there (`leonida_whole.rs`).
-    let hc = get_hc(ped, create.min(makes_their_health(base, rvas, ped)));
+    // Leonida: made for who has none only while they are all there (`leonida_whole.rs`); a mere reading asks nothing more.
+    let hc = get_hc(ped, if create == 0 { 0 } else { makes_their_health(base, rvas, ped) });
     if hc <= 0x10000 {
         return None;
     }
@@ -17894,6 +17894,10 @@ pub(crate) fn select_bodyguard_rel_group(rel_group_player: u32, rel_group_compan
 /// relationship group, anti-flee combat attributes (`CanFightArmedPedsWhenNotArmed` + `CM_WillAdvance`),
 /// and player-group membership so a bodyguard fights cops/hostiles without retaliating against the player.
 fn apply_bodyguard_loyalty_state(base: u64, rvas: &RvaTable, player: u64, npc: u64) {
+    // Leonida: the title makes the part with how they fight for who has none (`leonida_whole.rs`).
+    if !can_be_given_parts(base, rvas, npc) {
+        return;
+    }
     for &(flag, val) in BODYGUARD_LOYALTY_PCF {
         set_ped_config_flag(base, rvas, npc, flag, val);
     }
@@ -25402,7 +25406,8 @@ fn convert_ped_to_zombie(
     player: u64,
     apply_damage_pack: bool,
 ) {
-    if npc < 0x10000 || npc == player {
+    if npc < 0x10000 || npc == player || !can_be_given_parts(base, rvas, npc) // Leonida: as above.
+    {
         return;
     }
     remove_ped_weapons_any(base, rvas, npc);
@@ -47974,7 +47979,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             && let Some((cur_hp, max_hp)) = read_ped_health(base, rvas, slot.ent_ptr)
                         {
                             let target_hp = max_hp * (f32::from(st.health_pct) / 100.0);
-                            if cur_hp - target_hp >= 5.0 {
+                            // Leonida: once for each word of it: it is said again a few times (`leonida_deeds.rs`).
+                            if cur_hp - target_hp >= 5.0
+                                && is_a_new_harm(rvas, st.net_ent_id, slot.ent_ptr, st.health_pct, hook_monotonic_ms())
+                            {
                                 let _ = apply_network_damage_to_ped(base, rvas, slot.ent_ptr, cur_hp - target_hp, false);
                                 let post_hp = read_ped_health(base, rvas, slot.ent_ptr)
                                     .map(|(h, _)| h)

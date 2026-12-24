@@ -17,10 +17,8 @@ const LOOKS_ASKED_ANYWAY_MS: u64 = 4_000;
 /// A guest that has not said so for this long is one whose game does not.
 /// (Longer than a player is silent before they are taken for gone: what they were told is forgotten with it.)
 const LOOKS_TAKEN_FOR_MS: u64 = 25_000;
-/// A player's own vehicle: said again this soon after a change, three times in all, and then this often.
-const OWN_LOOK_SOON_MS: u64 = 150;
+/// A player's own vehicle: said this often, and oftener when it changed ([`Said`]).
 const OWN_LOOK_EVERY_MS: u64 = 4_000;
-const OWN_LOOK_CHANGE_SAID: u8 = 3;
 /// More vehicles than any host has: nothing more is kept.
 const LOOKS_KEPT: usize = 1_000;
 
@@ -32,10 +30,10 @@ struct CarLooks {
     asked_ms: u64,
     /// For a host: which guests take looks, when they said so last, and what they asked for since it was looked at.
     takes: Vec<(u32, u64, Vec<LookOf>)>,
-    /// The vehicle this player is in, how often it is still to be said soon, and when it was last; and the other players'.
+    /// The vehicle this player is in, whether it looks otherwise than was said, and when that was; and the other players'.
     own: Option<CarLook>,
-    again: u8,
-    said_ms: u64,
+    changed: bool,
+    when: Said,
     theirs: Vec<(u32, Arc<CarLook>)>,
 }
 
@@ -46,8 +44,8 @@ static CAR_LOOKS: Mutex<CarLooks> = Mutex::new(CarLooks {
     asked_ms: 0,
     takes: Vec::new(),
     own: None,
-    again: 0,
-    said_ms: 0,
+    changed: false,
+    when: Said::NEVER,
     theirs: Vec::new(),
 });
 
@@ -146,7 +144,7 @@ pub(crate) fn leonida_say_own_look(look: Option<CarLook>) {
     // (Dirt comes little by little: it goes with the next word.)
     let bare = |look: &Option<CarLook>| look.clone().map(|look| CarLook { dirt: None, ..look });
     if look.is_some() && bare(&look) != bare(&all.own) {
-        all.again = OWN_LOOK_CHANGE_SAID;
+        all.changed = true;
     }
     all.own = look;
 }
@@ -162,11 +160,17 @@ fn say_own_look(rt: &CoopRuntime, now_ms: u64) {
     }
     let mut all = car_looks();
     all.theirs.retain(|t| rt.peers.iter().any(|p| p.peer_id == t.0));
-    let every_ms = if all.again > 0 { OWN_LOOK_SOON_MS } else { OWN_LOOK_EVERY_MS };
-    let Some(own) = all.own.clone().filter(|_| now_ms.saturating_sub(all.said_ms) >= every_ms) else { return };
-    (all.again, all.said_ms) = (all.again.saturating_sub(1), now_ms);
+    let changed = all.changed;
+    let mut room = room_to_say_again(now_ms);
+    if all.own.is_none() || !all.when.is_due(changed, OWN_LOOK_EVERY_MS, now_ms, &room) {
+        return;
+    }
+    room.takes(1);
+    drop(room);
+    all.changed = false;
+    let own = all.own.clone();
     drop(all);
-    for packet in CarsPacket::of(rt.local_peer_id, &[own]) {
+    for packet in CarsPacket::of(rt.local_peer_id, own.as_slice()) {
         send_raw_to_all_locked(rt, &packet.encode());
     }
 }
@@ -224,7 +228,7 @@ fn forget_car_looks() {
     all.to_ask.clear();
     all.takes.clear();
     all.theirs.clear();
-    (all.any_ms, all.asked_ms, all.own, all.again, all.said_ms) = (0, 0, None, 0, 0);
+    (all.any_ms, all.asked_ms, all.own, all.changed, all.when) = (0, 0, None, false, Said::NEVER);
 }
 
 /// For the tests of what a guest does with it, and of what a host is asked.

@@ -497,12 +497,22 @@ pub(crate) mod fake_title {
         put(beside(vehicle), UNLOCKED, unlocked);
     }
 
+    extern "system" fn fights_as(ped: u64, _: u32, _: u8) {
+        seat_of(ped);
+    }
+
+    extern "system" fn aims_as(ped: u64, _: i32) {
+        seat_of(ped);
+    }
+
     /// The title's calls that make a part for who has none, for the tests that are about them; and one weapon it knows.
     pub(crate) fn makes_parts(table: &mut RvaTable) {
         let of = |f: *const ()| f as u64 - BASE;
         table.fn_set_ped_can_be_knocked_off_vehicle = of(may_fall_off as *const ());
         table.fn_equip_ped_weapon = of(takes_in_hand as *const ());
         table.fn_veh_set_lock_flag = of(unlocks as *const ());
+        table.fn_set_ped_combat_attributes = of(fights_as as *const ());
+        table.fn_set_ped_accuracy_direct = of(aims_as as *const ());
         table.weapon_unarmed_human = 0xF157;
     }
 

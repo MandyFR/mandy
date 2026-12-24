@@ -1758,7 +1758,7 @@ fn direct_a_host_whose_game_hangs_has_its_street_stand_still() {
         .collect();
     assert!(words.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1), "{words:?}");
     let stood: Vec<_> = words.iter().filter(|w| w.2 == 0.0).collect();
-    assert!((2..=3).contains(&stood.len()), "{words:?}");
+    assert!((5..=7).contains(&stood.len()), "{words:?}");
     let before = words.iter().rev().find(|w| w.0 < stood[0].0).unwrap();
     assert!(stood.iter().all(|w| w.1 == before.1) && (200..450).contains(&(stood[0].0 - before.0)), "{before:?} {stood:?}");
     assert!(words.last().unwrap().2 > 0.0 && words.iter().filter(|w| w.0 > stood[0].0 + 1_500 && w.2 > 0.0).count() > 12);
@@ -1881,11 +1881,13 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     let hears = |pal: &Pal| -> Vec<Riders> { pal.heard.iter().filter_map(|(_, p)| RidersPacket::decode(p)).flat_map(|p| p.cars).collect() };
     leonida_say_riders(vec![taxi.clone()]);
     go(&mut [&mut older, &mut newer], 500);
-    assert_eq!((hears(&newer), of_kind(&older, PKT_RIDERS)), (vec![taxi; 3], 0));
+    let said = hears(&newer);
+    assert!(said.len() > 6 && said.iter().all(|car| *car == taxi) && of_kind(&older, PKT_RIDERS) == 0, "{said:?}");
     newer.heard.clear();
     leonida_say_riders(Vec::new());
     go(&mut [&mut older, &mut newer], 500);
-    assert_eq!(hears(&newer), vec![Riders { net_id: 9, all: Vec::new() }; 3]);
+    let said = hears(&newer);
+    assert!(said.len() > 6 && said.iter().all(|car| *car == Riders { net_id: 9, all: Vec::new() }), "{said:?}");
     // (It is kept in mind for as long as a guest may be cut off, and said now and then.)
     assert!(leonida_own_riders().iter().all(|car| car.all.is_empty()));
     // And who is dead in them, the same way; with nobody dead that is said now and then, for them to know that it is.
@@ -1897,10 +1899,13 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     leonida_say_dead_riders(&[]);
     go(&mut [&mut older, &mut newer], 500);
     let said: Vec<_> = dead(&newer).into_iter().filter(|cars| !cars.is_empty()).collect();
-    assert_eq!((said, of_kind(&older, PKT_RIDERS)), ([vec![vec![(9, 0b101)]; 3], vec![vec![(9, 0)]; 3]].concat(), 0));
+    let times = |is: u16| said.iter().filter(|cars| **cars == [(9, is)]).count();
+    assert!(times(0b101) > 6 && times(0) > 6 && times(0b101) + times(0) == said.len(), "{said:?}");
+    assert_eq!(of_kind(&older, PKT_RIDERS), 0);
     newer.heard.clear();
     go(&mut [&mut older, &mut newer], 3_100);
-    assert_eq!(dead(&newer), [vec![(9, 0)]], "once in three seconds, and for a while that they are not any more");
+    let said = dead(&newer);
+    assert!((6..=13).contains(&said.len()) && said.iter().all(|cars| *cars == [(9, 0)]), "for a while that they are not any more: {said:?}");
     // Who is hurt goes as that of somebody on foot does, by a number of their own, until they are well.
     let hurt = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| match CoopEvent::decode(p)?.kind {
         CoopEventKind::WorldNpcCombatState { net_ent_id, health_pct, .. } => Some((net_ent_id, health_pct)),
@@ -1911,7 +1916,8 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     go(&mut [&mut older, &mut newer], 500);
     leonida_say_hurt_riders(&[]);
     go(&mut [&mut older, &mut newer], 300);
-    assert_eq!((hurt(&newer), hurt(&older)), (vec![(number_of(9, 1), 40); 3], vec![]));
+    let said = hurt(&newer);
+    assert!((3..=5).contains(&said.len()) && said.iter().all(|one| *one == (number_of(9, 1), 40)) && hurt(&older).is_empty(), "{said:?}");
     // Their places have the time they are of, not that of the sending.
     newer.heard.clear();
     let of = {
@@ -1972,16 +1978,17 @@ fn direct_who_holds_whom_is_known_to_all() {
     friend.send(Way::Straight(host), &says(2, Some(held)));
     go(&mut [&mut friend, &mut other], 200);
     assert!(leonida_who_holds().is_empty(), "an older word that comes later says nothing");
-    // The host's own: at once, three times, and then twice a second for as long as it lasts.
+    // The host's own: at once and for a while, and then twice a second for as long as it lasts.
     let us = COOP_RUNTIME.lock().unwrap().local_peer_id;
     assert!(of(&other, us).is_empty(), "nothing as long as nobody was held");
     leonida_say_holds(Some(held));
     go(&mut [&mut friend, &mut other], 1_300);
     let said = of(&other, us);
-    assert!((4..=7).contains(&said.len()) && said.iter().all(|h| *h == Some(held)), "{said:?}");
+    assert!(said.len() > 8 && said.iter().all(|h| *h == Some(held)), "{said:?}");
     leonida_say_holds(None);
     go(&mut [&mut friend, &mut other], 1_300);
-    assert_eq!(of(&other, us)[said.len()..], [None; 3]);
+    let over = of(&other, us).split_off(said.len());
+    assert!(over.len() > 8 && over.iter().all(Option::is_none), "{over:?}");
     forget_holds();
 }
 
@@ -2011,13 +2018,22 @@ fn direct_a_blow_is_heard_once_and_a_deed_by_the_host_alone() {
     let of = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| BlowsPacket::decode(p)).collect::<Vec<_>>();
     let passed: Vec<_> = of(&other).into_iter().filter(|p| p.peer_id == FRIEND).collect();
     assert!(passed.len() == 3 && passed.iter().all(|p| p.downs.is_empty() && p.blows.len() == 3), "{passed:?}");
-    // The host's own: three times over to both, with whose it is.
+    // Another one's many do not have it forgotten: said again, it is still the one that was heard.
+    let many = |from: u16| (from..from + 16).map(|seq| Blow { seq, who: Who::Player(OTHER), ..blow }).collect();
+    for i in 0..6 {
+        other.send(Way::Straight(host), &BlowsPacket { peer_id: OTHER, blows: many(100 + 16 * i), downs: Vec::new() }.encode());
+    }
+    go(&mut [&mut friend, &mut other], 200);
+    friend.send(Way::Straight(host), &all.encode());
+    go(&mut [&mut friend, &mut other], 200);
+    assert!(leonida_take_blows().0.iter().all(|one| one.who == Who::Player(OTHER)));
+    // The host's own: over and over for half a second to both, with whose it is.
     other.heard.clear();
     leonida_tell_blow(Who::Player(0), Some(Who::Street(77)), 0xCD);
     go(&mut [&mut friend, &mut other], 400);
     let us = COOP_RUNTIME.lock().unwrap().local_peer_id;
     let said: Vec<Blow> = of(&other).into_iter().filter(|p| p.peer_id == us).flat_map(|p| p.blows).collect();
-    assert!(said.len() == 3 && said.iter().all(|b| b.who == Who::Player(us) && b.blow == 0xCD && *b == said[0]), "{said:?}");
+    assert!(said.len() > 6 && said.iter().all(|b| b.who == Who::Player(us) && b.blow == 0xCD && *b == said[0]), "{said:?}");
     forget_blows();
 }
 
@@ -2051,9 +2067,11 @@ fn direct_whom_a_player_has_to_do_with_is_known_to_all() {
     leonida_say_pins(Vec::new());
     go(&mut [&mut friend, &mut other], 800);
     let said = of(&other, us);
-    assert_eq!((said[0].as_slice(), said[1].as_slice()), (&[9][..], &[9, 10][..]));
-    assert!((3..=8).contains(&said.iter().filter(|s| s.len() == 2).count()), "{said:?}");
-    assert_eq!(said.iter().filter(|s| s.is_empty()).count(), 3, "that it is over, three times");
+    let mut in_turn = said.clone();
+    in_turn.dedup();
+    assert_eq!(in_turn, [vec![9], vec![9, 10], vec![]]);
+    assert!(said.iter().filter(|s| s.len() == 2).count() > 8, "{said:?}");
+    assert!(said.iter().filter(|s| s.is_empty()).count() > 8, "that it is over: {said:?}");
     forget_pins();
 }
 
@@ -2147,14 +2165,14 @@ fn direct_looks_go_to_who_asks_and_a_players_own_to_all() {
     go(&mut [&mut older, &mut newer], 200);
     assert_eq!(leonida_look_of_theirs(OTHER).as_deref(), own.cars.first());
     assert!(heard(&older) == [own] && leonida_look_of_car(5).is_none());
-    // The host's own: three times when it changes, dirt apart, and then seldom.
+    // The host's own: at once and for a while when it changes, dirt apart, and then seldom.
     older.heard.clear();
     for step in 0..20u8 {
         leonida_say_own_look(Some(CarLook { dirt: Some(step), ..look(1, 4) }));
         go(&mut [&mut older, &mut newer], 50);
     }
     let said = heard(&older);
-    assert!(said.len() == 3 && said.iter().all(|p| p.cars[0].net_id == PLAYERS_OWN && p.cars[0].items.len() == 4), "{said:?}");
+    assert!((8..60).contains(&said.len()) && said.iter().all(|p| p.cars[0].net_id == PLAYERS_OWN && p.cars[0].items.len() == 4), "{said:?}");
     leonida_say_own_look(None);
     forget_car_looks();
 }
@@ -2185,7 +2203,7 @@ fn direct_whose_own_street_goes_on_is_known_to_the_host() {
     forget_able();
 }
 
-/// This engine as a guest: three times when it comes and then rarely, and nothing without the switch.
+/// This engine as a guest: for a while when it comes and then rarely, and nothing without the switch.
 #[test]
 fn direct_a_guest_whose_own_street_goes_on_says_so() {
     use menyoo_mp_proto::able::{AblePacket, KEEPS_ITS_OWN};
@@ -2204,6 +2222,7 @@ fn direct_a_guest_whose_own_street_goes_on_says_so() {
     go(&mut [&mut host], 3_500);
     two(false);
     let peer_id = COOP_RUNTIME.lock().unwrap().local_peer_id;
-    assert_eq!(said(&host), [AblePacket { peer_id, marks: KEEPS_ITS_OWN }; 3]);
+    let said = said(&host);
+    assert!(said.len() > 15 && said.iter().all(|one| *one == AblePacket { peer_id, marks: KEEPS_ITS_OWN }), "{said:?}");
     forget_able();
 }

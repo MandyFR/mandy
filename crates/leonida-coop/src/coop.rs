@@ -6827,7 +6827,7 @@ pub fn report_local_veh_radio(station_hash: u32) {
     }
     rt.last_veh_radio_tx_ms = now_ms;
     if changed {
-        rt.pending_veh_radio_retransmits = 2;
+        rt.pending_veh_radio_retransmits = 13; // Leonida: for three seconds (`leonida_said_net.rs`).
         rt.next_veh_radio_retransmit_ms = now_ms.saturating_add(120);
     }
     let pkt = CoopEvent {
@@ -21094,7 +21094,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             if retx_due {
                 rt.pending_veh_radio_retransmits =
                     rt.pending_veh_radio_retransmits.saturating_sub(1);
-                rt.next_veh_radio_retransmit_ms = now_ms.saturating_add(160);
+                rt.next_veh_radio_retransmit_ms = now_ms.saturating_add(SAID_SOON_MS); // Leonida.
             }
             rt.last_veh_radio_tx_ms = now_ms;
             let pkt = CoopEvent {
@@ -22402,6 +22402,7 @@ include!("../leonida_cut.rs");
 include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
+include!("../leonida_said_net.rs");
 include!("../leonida_looks.rs");
 include!("../leonida_lives_net.rs");
 include!("../leonida_doors.rs");

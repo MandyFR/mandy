@@ -39,9 +39,8 @@ const NAME_MS: u64 = 1_000;
 const STATE_MS: u64 = 500;
 /// Somebody's state is said again after this.
 const STATE_AGAIN_MS: u64 = 3_000;
-/// One that stands is said again this long after it was said first, in case a word was lost, and after that every so long:
+/// One that stands is said again a few times ([`SAID_AGAIN_AFTER_MS`]), in case a word was lost, and after that every so long:
 /// near the guest, and further off.
-const SAID_AGAIN_MS: [u64; 2] = [200, 1_200];
 const STANDS_SAID_MS: [u64; 2] = [5_000, 20_000];
 /// So many are said for the first time at one picture, the nearest first.
 const FIRST_AT_ONCE: usize = 33;
@@ -249,7 +248,10 @@ struct ToldOf {
     times: u8,
     word: Option<crate::coop::WorldSyncEntity>,
     state: SeenState,
+    /// When it was said last; when first as it is, and how often again.
     state_ms: u64,
+    state_since_ms: u64,
+    state_times: u8,
     lean: LeanTold,
     /// When its harm, or that it is whole, was said last; and that it is to be said again as it is (`leonida_back.rs`).
     harm_ms: u64,
@@ -431,6 +433,8 @@ impl Views {
                 word: None,
                 state: SeenState::default(),
                 state_ms: 0,
+                state_since_ms: 0,
+                state_times: 0,
                 lean: LeanTold::default(),
                 harm_ms: 0,
                 harm_again: false,
@@ -461,6 +465,7 @@ impl Views {
         let mut new: Vec<(f32, u32)> = new.map(|(number, _)| (place(number), *number)).collect();
         new.sort_by(|a, b| a.0.total_cmp(&b.0));
         let waits: std::collections::BTreeSet<u32> = new.into_iter().skip(FIRST_AT_ONCE).map(|one| one.1).collect();
+        let mut states = Vec::new();
         for (number, one) in told.iter_mut().filter(|(number, _)| !waits.contains(number)) {
             // (One that went is taken off the list by the next choice.)
             let Some(known) = self.known.get(number).filter(|k| k.entity == one.entity) else { continue };
@@ -471,15 +476,16 @@ impl Views {
             let says = match one.word.filter(|_| !one.unsaid) {
                 None => true,
                 Some(was) if goes => word.pos != was.pos && (!far || since >= far_every_ms(self.slow)),
-                Some(was) => is_another_word(&was, &word) || match SAID_AGAIN_MS.get(usize::from(one.times)) {
+                Some(was) => is_another_word(&was, &word) || match SAID_AGAIN_AFTER_MS.get(usize::from(one.times)) {
                     Some(after) => now_ms >= one.stood_ms + after,
                     None => since >= STANDS_SAID_MS[usize::from(far)],
                 },
             };
             if says {
-                if first || one.word.is_some_and(|was| is_another_word(&was, &word)) {
+                // (One that did not go out is said for the first time now.)
+                if first || one.unsaid || one.word.is_some_and(|was| is_another_word(&was, &word)) {
                     (one.stood_ms, one.times) = (now_ms, 0);
-                } else if !one.unsaid {
+                } else {
                     one.times = one.times.saturating_add(1);
                 }
                 (one.word, one.ms, one.unsaid) = (Some(word), now_ms, false);
@@ -504,18 +510,30 @@ impl Views {
                     news.harm.push((*number, said));
                     (one.state.harm, one.harm_ms, one.harm_again) = (harm, now_ms.max(1), false);
                 }
-            } else if (one.state_ms == 0 || state != one.state || now_ms.saturating_sub(one.state_ms) >= STATE_AGAIN_MS * if far { 4 } else { 1 })
-                && news.states.len() < STATES_AT_ONCE
-            {
-                (one.state, one.state_ms) = (state, now_ms.max(1));
-                news.states.push(crate::coop::WorldNpcCombatStateCmd {
-                    net_ent_id: *number,
-                    weapon_hash: state.weapon,
-                    health_pct: state.health,
-                    flags: if state.dead { crate::coop::WS_PED_FLAG_DEAD } else { 0 },
-                    outfit_hash: state.outfit,
-                });
+            } else {
+                let is_new = one.state_ms == 0 || state != one.state;
+                let again = || match SAID_AGAIN_AFTER_MS.get(usize::from(one.state_times)) {
+                    Some(after) => now_ms >= one.state_since_ms + after,
+                    None => now_ms.saturating_sub(one.state_ms) >= STATE_AGAIN_MS * if far { 4 } else { 1 },
+                };
+                if is_new || again() {
+                    states.push((!is_new, one.state_ms, *number, state));
+                }
             }
+        }
+        // (A packet each. What nobody was told yet goes first, and then who waits longest.)
+        states.sort_unstable_by_key(|(again, said_ms, number, _)| (*again, *said_ms, *number));
+        for (again, _, number, state) in states.into_iter().take(STATES_AT_ONCE) {
+            let Some(one) = told.get_mut(&number) else { continue };
+            (one.state, one.state_ms) = (state, now_ms.max(1));
+            (one.state_since_ms, one.state_times) = if again { (one.state_since_ms, one.state_times.saturating_add(1)) } else { (now_ms, 0) };
+            news.states.push(crate::coop::WorldNpcCombatStateCmd {
+                net_ent_id: number,
+                weapon_hash: state.weapon,
+                health_pct: state.health,
+                flags: if state.dead { crate::coop::WS_PED_FLAG_DEAD } else { 0 },
+                outfit_hash: state.outfit,
+            });
         }
         let view = &mut self.of[i];
         view.told = told;
@@ -1026,6 +1044,46 @@ mod leonida_far_tests {
         [HOST[0] + x, HOST[1], HOST[2] + z]
     }
 
+    /// What somebody wears, holds and has left goes in a packet each, and was said once, and again after three seconds or
+    /// twelve: one that was lost had them stand there in other clothes for as long.
+    #[test]
+    fn how_somebody_is_is_said_a_few_times_over_and_who_is_new_first() {
+        let t = title();
+        t.player(HOST);
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 600, all: None };
+        let mut side = HostSide::new();
+        let mut said = |from_ms: u64, to_ms: u64| -> Vec<(u64, u32)> {
+            let mut said = Vec::new();
+            for ms in (from_ms..to_ms).step_by(33) {
+                let picture = side.look(&t.table, HOST, &not, &[guest], ms);
+                side.views.take(&picture);
+                side.views.choose_in_time(&picture, &[guest]);
+                said.extend(side.views.news(&guest, &picture).states.iter().map(|s| (ms, s.net_ent_id)));
+            }
+            said
+        };
+        let make = |x: f32| {
+            let ped = t.make(Kind::Ped, from_host(x, 0.0));
+            fake_title::set_model(ped, 13);
+            fake_title::number(ped)
+        };
+        let first = make(10.0);
+        let times: Vec<u64> = said(1_000, 9_100).into_iter().map(|one| one.0).collect();
+        let since: Vec<u64> = times.iter().map(|ms| ms - times[0]).collect();
+        let due = [0].iter().chain(&SAID_AGAIN_AFTER_MS);
+        assert!(since.len() == 8 && since.iter().zip(due).all(|(is, due)| (*due..due + 34).contains(is)), "{since:?}");
+        assert!((STATE_AGAIN_MS..STATE_AGAIN_MS + 34).contains(&(since[7] - since[6])), "{since:?}");
+        // Thirty come at once: each is told of before anybody is told again.
+        let all: Vec<u32> = (0..30).map(|i| make(12.0 + i as f32)).collect();
+        let news = said(9_100, 9_700);
+        let mut told: Vec<u32> = news.iter().map(|one| one.1).filter(|id| *id != first).take(30).collect();
+        told.sort_unstable();
+        let mut those = all.clone();
+        those.sort_unstable();
+        assert_eq!(told, those);
+    }
+
     fn thing(number: u32, sort: SeenSort, at: [f32; 3], moves: bool) -> SeenThing {
         SeenThing { entity: 0x10_0000 + u64::from(number), number, sort, at, moves }
     }
@@ -1442,12 +1500,12 @@ mod leonida_far_tests {
         }
         let of = |one: u64| told.iter().filter(|t| t.1 == fake_title::number(one)).copied().collect::<Vec<_>>();
         let (planes, cars) = (of(plane), of(car));
-        assert!((7..=12).contains(&planes.len()), "once a second as long as it is the same: {planes:?}");
+        assert!((24..=34).contains(&planes.len()), "four times a second as long as it is the same: {planes:?}");
         assert!(planes.iter().all(|t| (t.2[0] - 4.0).abs() < 0.1 && (t.2[1] + 30.0).abs() < 0.1), "{planes:?}");
         type Told = Vec<(u64, u32, [f32; 2])>;
         let (over, flat): (Told, Told) = cars.iter().copied().partition(|t| t.2[1].abs() > 179.0);
-        assert!((3_000..3_400).contains(&over[0].0) && (3..=4).contains(&over.len()), "{cars:?}");
-        assert!((6_000..6_400).contains(&flat[0].0) && flat.len() == 3 && flat.iter().all(|t| t.2 == [0.0; 2]), "{cars:?}");
+        assert!((3_000..3_400).contains(&over[0].0) && (9..=13).contains(&over.len()), "{cars:?}");
+        assert!((6_000..6_400).contains(&flat[0].0) && flat.len() + 1 == usize::from(FLAT_TIMES) && flat.iter().all(|t| t.2 == [0.0; 2]), "{cars:?}");
         assert!(of(parked).is_empty());
     }
 
@@ -1507,7 +1565,7 @@ mod leonida_far_tests {
 
     /// A street of the host's by the tests' title, for one guest: what is said of it in a minute.
     #[test]
-    fn a_parked_car_is_said_three_times_and_then_rarely() {
+    fn a_parked_car_is_said_a_few_times_and_then_rarely() {
         let t = title();
         t.player(HOST);
         let parked = t.make(Kind::Vehicle, from_host(30.0, 0.0));
@@ -1535,7 +1593,7 @@ mod leonida_far_tests {
         }
         let times = |one: u64| said[&fake_title::number(one)];
         assert!(times(goes) > 400, "{said:?}");
-        assert!((10..=16).contains(&times(parked)) && (10..=16).contains(&times(somebody)), "{said:?}");
+        assert!((14..=20).contains(&times(parked)) && (14..=20).contains(&times(somebody)), "{said:?}");
         assert!((58..=64).contains(&lists), "{lists}");
         // It goes: a list soon after has it no more.
         fake_title::remove(parked);

@@ -298,7 +298,13 @@ struct LooksTold {
     takes: LookTakes,
     /// How often each guest was back after their line was cut, and when they were told all again for it (`leonida_back.rs`).
     backs: std::collections::BTreeMap<u32, (u32, u64)>,
+    /// What looks otherwise than a guest was told, and was said once since: when it is said again, to whom, and which. They
+    /// ask for none they have a word on.
+    twice: Vec<(u64, u32, u32)>,
 }
+
+/// So long after it changed.
+const SAID_TWICE_AFTER_MS: [u64; 2] = [250, 1_000];
 
 /// What a guest is told at one update.
 #[derive(Debug, Default)]
@@ -335,6 +341,12 @@ impl LooksTold {
     /// what looks otherwise since. As much of it as there is time for since `began`.
     fn answers(&mut self, base: u64, rvas: &RvaTable, id: u32, now_ms: u64, began: Instant) -> LookAnswers {
         let mut answers = LookAnswers::default();
+        for (_, _, number) in self.twice.extract_if(.., |one| one.1 == id && now_ms >= one.0) {
+            let one = LookOf::itself(number);
+            if self.due.iter().all(|due| (due.0, due.1) != (id, one)) {
+                self.due.push_back((id, one, 0));
+            }
+        }
         let look_at = |number: u32, wait: bool| {
             // (It went or goes, or is no vehicle: nothing is told, and nothing more asked once it is off the list.)
             let (_, entity) = the_hosts_own(number).filter(|one| one.0)?;
@@ -399,7 +411,12 @@ impl LooksTold {
                 self.due.push_front((id, LookOf::itself(look.net_id), 0));
                 continue;
             }
-            self.told.insert((id, look.net_id), (look_mark(look), now_ms));
+            let mark = look_mark(look);
+            let was = self.told.insert((id, look.net_id), (mark, now_ms));
+            if was.is_some_and(|was| was.0 != mark) {
+                self.twice.retain(|one| (one.1, one.2) != (id, look.net_id));
+                self.twice.extend(SAID_TWICE_AFTER_MS.map(|after| (now_ms + after, id, look.net_id)));
+            }
             (self.said, self.items, self.most) = (self.said + 1, self.items + look.items.len(), self.most.max(look.items.len()));
             self.nothing += usize::from(look.items.is_empty());
         }
@@ -450,6 +467,7 @@ fn step_what_they_look_like(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let guests = crate::coop::leonida_who_takes_looks();
     told.told.retain(|who, _| guests.iter().any(|g| g.0 == who.0));
     told.due.retain(|due| guests.iter().any(|g| g.0 == due.0));
+    told.twice.retain(|one| guests.iter().any(|g| g.0 == one.1));
     for (id, asked) in guests {
         told.asked(id, &asked);
         told.who_is_back(id, now_ms);
@@ -1226,11 +1244,15 @@ mod leonida_dress_tests {
         set_items(part_of(number(1)), &[0x177]);
         assert!(step(&[], 5_000).is_empty(), "it is not read all the time");
         assert_eq!(step(&[], 1_200 + LOOK_AGAIN_MS), [of(1, &[0x177])]);
+        // They ask for none they have a word on, and that one may be lost: it is said twice more, and no oftener.
+        assert!(step(&[], 11_400).is_empty());
+        assert_eq!([step(&[], 11_450), step(&[], 12_199), step(&[], 12_200)], [vec![of(1, &[0x177])], vec![], vec![of(1, &[0x177])]]);
+        assert!(step(&[], 13_000).is_empty());
         // One the title is at: said once that is over, and one it never sees to as it is.
         wait(part_of(number(0)), 0, 0x155);
-        assert!(step(&[number(0)], 12_000).is_empty());
+        assert!(step(&[number(0)], 14_000).is_empty());
         the_title_sees_to_it();
-        assert_eq!(step(&[], 12_100), [of(0, &[0x155])]);
+        assert_eq!(step(&[], 14_100), [of(0, &[0x155])]);
         wait(part_of(number(0)), 0, 0x166);
         assert!(step(&[number(0)], 40_000).is_empty());
         assert_eq!(step(&[], 40_000 + TITLE_SEES_WITHIN_MS), [of(0, &[0x155])]);
@@ -1269,7 +1291,8 @@ mod leonida_dress_tests {
         assert_eq!(step(&numbers, 1_000).len(), 2);
         set_items(part_of(numbers[0]), &[0x155]);
         assert_eq!(step(&[], 1_000 + LOOK_AGAIN_MS).get(&numbers[0]), Some(&vec![0x155]), "said, and lost");
-        assert!(step(&[], 12_000).is_empty());
+        assert!([11_250, 12_000].iter().all(|ms| step(&[], *ms).len() == 1), "and twice more, lost as well");
+        assert!(step(&[], 13_000).is_empty());
         crate::coop::leonida_back_for_tests(GUEST);
         let again = step(&[], 14_000);
         assert_eq!((again.len(), again.get(&numbers[0])), (2, Some(&vec![0x155])));
