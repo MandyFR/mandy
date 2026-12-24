@@ -244,8 +244,10 @@ impl Free {
 /// - `tree_quality`: above Medium, trees at some distance are gone. The title
 ///   has a tree give way to its flat stand-in 1, 1, 1.5 and 2 times as far at
 ///   its four levels (a table at +0x62034b8, one reader at +0xdc576f), and
-///   nothing keeps the tree itself that much longer. `imposter_quality` only
-///   picks a finer picture for the stand-in and is free.
+///   nothing keeps the tree itself that much longer. `imposter_quality` is
+///   free: its two numbers (tables at +0x615a110 and +0x5fc6ef0) are read
+///   where one of four levels is picked for the stand-in's picture
+///   (+0xc7034a, +0xea1c30 and +0xea1c38), at no distance of a tree's.
 fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
     match key {
         // Low, the console's own: the title's value read at its first apply

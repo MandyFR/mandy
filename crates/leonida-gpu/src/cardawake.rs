@@ -26,9 +26,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-/// A frame of fewer draws is a light one: a menu has under a hundred, the
-/// world thousands.
-const LIGHT: u64 = 500;
+/// A frame of fewer draws is a light one. In our players' logs, as means of
+/// five seconds: 4 to 12 on a loading screen; 372 and 484 in the pause menu
+/// with its map, 503 there in a game played together, and 631 in frames as
+/// quick as that menu's; 703 and up where the world is emptiest, thousands in
+/// a street.
+const LIGHT: u64 = 650;
 /// So many light frames in a row begin a stretch. One alone is the frame
 /// without a picture between two shots of a cutscene.
 const BEGINS: u32 = 4;
@@ -130,16 +133,21 @@ fn in_front() -> bool {
     }
 }
 
-/// The title has presented a frame, `drawn` draws run so far.
+/// The title has presented, a picture or none, `drawn` draws run so far.
 pub(crate) fn presented(drawn: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
-    if !on() {
-        return;
-    }
     let draws = drawn.saturating_sub(LAST.swap(drawn, Relaxed));
-    let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
-    crate::reflex::lift(watch.frame(draws, Instant::now(), may));
+    crate::reflex::lift(asked(crate::reflex::active(), on, || {
+        WATCH.lock().unwrap_or_else(PoisonError::into_inner).frame(draws, Instant::now(), may)
+    }));
+}
+
+/// Whether the card is to be kept awake: nothing is looked at, and the switch
+/// neither read nor said, while the driver has no low latency mode on, as on
+/// every card that is not NVIDIA's.
+fn asked(active: bool, on: impl FnOnce() -> bool, watch: impl FnOnce() -> bool) -> bool {
+    active && on() && watch()
 }
 
 #[cfg(test)]
@@ -215,6 +223,23 @@ mod tests {
         assert!(!rests_on(on(255, 0)), "Windows does not know");
         assert_eq!(size_of::<Power>(), 12);
         assert!(power().is_some());
+    }
+
+    /// The heaviest menu and the emptiest street of our logs.
+    #[test]
+    fn the_pause_menu_with_its_map_is_light_and_an_empty_street_is_not() {
+        for (draws, light) in [(503, true), (631, true), (700, false)] {
+            let (mut w, mut at) = (Watch::new(), Instant::now());
+            assert_eq!(play(&mut w, &mut at, draws, 1000, true), light, "{draws} draws");
+        }
+    }
+
+    #[test]
+    fn nothing_is_read_or_said_without_the_drivers_low_latency_mode() {
+        assert!(!asked(false, || panic!("the switch was read"), || panic!("the frame was looked at")));
+        assert!(!asked(true, || false, || panic!("the frame was looked at")));
+        assert!(asked(true, || true, || true));
+        assert!(!asked(true, || true, || false));
     }
 
     /// Windows is not asked at every frame of the world.
