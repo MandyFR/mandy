@@ -491,6 +491,36 @@ mod leonida_holds_tests {
         crate::coop::leonida_forget_holds_for_tests();
     }
 
+    /// In a process of its own ([`an_update_without_the_session_puts_nobody_down`]): the engine has the tests' title there.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_an_update_without_the_session_puts_nobody_down() {
+        let (t, who) = street();
+        let [_, friend, somebody] = who;
+        let host = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        leonida_attach(BASE, t.table.clone());
+        crate::coop::leonida_begin(None, false);
+        crate::coop::join_lobby(&host.local_addr().unwrap().to_string(), "Me").expect("join");
+        leonida_tick();
+        crate::coop::leonida_heard_holds(FRIEND, Some(Held { net_id: 77, place: 0 }));
+        step_holds(BASE, &t.table, &here(who, true), hook_monotonic_ms());
+        assert_eq!(carrier(somebody), friend);
+        // Another thread has the session.
+        crate::coop::leonida_test_gives(None);
+        leonida_tick();
+        assert_eq!((carrier(somebody), is_held(somebody)), (friend, true));
+        // Read, with nobody in it, they are put down.
+        leonida_tick();
+        assert_eq!((carrier(somebody), is_held(somebody)), (0, false));
+        crate::coop::leave_lobby_and_queue_despawns();
+    }
+
+    #[test]
+    fn an_update_without_the_session_puts_nobody_down() {
+        let test = "hook::leonida_holds_tests::alone_an_update_without_the_session_puts_nobody_down";
+        super::leonida_give_back_tests::alone_in_a_process(test);
+    }
+
     /// `LEONIDA_TITLE_EXE`: the title's own program, whose code is compared and not kept.
     #[test]
     fn the_title_has_the_calls_to_carry_where_the_table_says() {

@@ -17230,8 +17230,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     let now = crate::clock::now();
     let now_ms = coop_now_ms();
     let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
-        return actions;
+        return leonida_not_read(actions); // Leonida: with nobody in them (`leonida_session.rs`).
     };
+    #[cfg(test)]
+    if let Some(given) = LEONIDA_TEST_GIVES.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return given.unwrap_or_else(|| leonida_not_read(actions));
+    }
     forget_who_was_at(&mut rt, 0);
     if rt.mode == COOP_MODE_OFF {
         return actions;

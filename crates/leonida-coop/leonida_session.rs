@@ -158,6 +158,35 @@ pub fn leonida_begin(host: Option<HostRules>, story_open: bool) {
     guard::enter(if story.is_some() { guard::Mode::StoryHost } else { guard::Mode::Free });
 }
 
+/// The last update could not read the session.
+static NOT_READ: AtomicBool = AtomicBool::new(false);
+
+/// What an update has that could not read the session: nothing. What it had `taken` out of the lists is there again for the
+/// next one.
+fn leonida_not_read(taken: CoopTickActions) -> CoopTickActions {
+    NOT_READ.store(true, Ordering::Release);
+    if !taken.despawn_entities.is_empty() {
+        queue_pending_despawns(taken.despawn_entities);
+    }
+    taken.toasts.into_iter().for_each(|(title, body)| push_async_toast(title, body));
+    COOP_FORCE_WORLD_SYNC_CLEAR.fetch_or(taken.world_sync_clear, Ordering::AcqRel);
+    CoopTickActions::default()
+}
+
+/// Whether the update just now could not; told once.
+pub(crate) fn leonida_was_not_read() -> bool {
+    NOT_READ.swap(false, Ordering::AcqRel)
+}
+
+/// For the tests of `hook.rs`, in a process of their own: what the next update has, `None` for one that cannot read the session.
+#[cfg(test)]
+static LEONIDA_TEST_GIVES: Mutex<Option<Option<CoopTickActions>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn leonida_test_gives(what: Option<CoopTickActions>) {
+    *LEONIDA_TEST_GIVES.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+}
+
 /// After a session, and before one: nothing of its mode and rules is left.
 pub fn leonida_over() {
     guard::enter(guard::Mode::Free);
@@ -474,6 +503,31 @@ mod leonida_session_tests {
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), false), Free);
         assert_eq!(guest_mode(StoryGuest, &silent, Some(9), true), Free);
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), true), StoryGuest);
+    }
+
+    /// What was asked to be taken away, and what was to be said, is there again for the update after.
+    #[test]
+    fn an_update_that_cannot_read_the_session_loses_nothing() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+        join_lobby(&host.local_addr().unwrap().to_string(), "Me").expect("join");
+        let _ = (drain_pending_despawns(), drain_async_toasts(), leonida_was_not_read());
+        COOP_FORCE_WORLD_SYNC_CLEAR.store(true, Ordering::Release);
+        queue_pending_despawns(vec![0x5_0000]);
+        push_async_toast("Said".to_owned(), "once".to_owned());
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        let another = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..2 {
+            let a = tick_network_and_peers(&local);
+            assert!(a.despawn_entities.is_empty() && a.toasts.is_empty() && !a.world_sync_clear);
+            assert!(leonida_was_not_read() && !leonida_was_not_read(), "told once");
+        }
+        drop(another);
+        let a = tick_network_and_peers(&local);
+        assert!(!leonida_was_not_read() && a.world_sync_clear);
+        assert_eq!((a.despawn_entities, a.toasts.len()), (vec![0x5_0000], 1));
+        let _ = leave_lobby();
     }
 
     /// Windows' firewall told no (« Cancel » in its window) lets in what answers this PC's own packets and nothing

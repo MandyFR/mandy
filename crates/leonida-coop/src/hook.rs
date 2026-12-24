@@ -42387,6 +42387,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         crate::coop::leonida_title_clock_is(ms.unwrap_or(0));
     }
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
+    // Leonida: another thread had the session for longer than this one waits, and nobody was read. With nobody in it, an update
+    // put down whom a friend carries and forgot who had each address: this one is left out.
+    if crate::coop::leonida_was_not_read() {
+        return;
+    }
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
     take_shared(std::mem::take(&mut actions.shared));
