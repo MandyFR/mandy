@@ -251,10 +251,8 @@ pub fn on_ram_relief(report: fn(bool)) {
 }
 
 fn run() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    // SAFETY: this thread's own priority. Not the lowest: a pool's lock is held
-    // for a moment while a heap is taken out of it.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    // (Not below the title's threads: it takes the pools' lock (`crate::heaps`) and
+    // those of the memory it gives back, which they wait for. A look a second.)
     let (mut relief, mut said) = (Relief::default(), Said::default());
     line("at the start");
     let mut next = Instant::now();
