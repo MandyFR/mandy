@@ -27,7 +27,6 @@ impl View {
                 (one.word, one.times) = (None, 0);
                 again[0] += 1;
             }
-            // (What a car looks like and what somebody wears a guest asks for by itself, until it has it.)
             one.state_ms = 0;
             again[1] += u32::from(one.lean.is_said_again());
             let harm = &one.state.harm;
