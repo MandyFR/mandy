@@ -266,7 +266,7 @@ impl Meter {
         if let Some(s) = self.sent.take() {
             let _ = write!(
                 out,
-                "; told to the guests: {} things, {:.1} kB a second, {:.2} ms each time, {:.0}% of the most",
+                "; told to the guests: {} things, {:.1} kB a second, {:.2} ms each time, what is far {:.0}% as often as ever",
                 s.things,
                 s.bytes / 1_000.0,
                 s.took_us / 1_000.0,

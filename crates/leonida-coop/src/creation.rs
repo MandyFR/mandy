@@ -52,8 +52,8 @@ pub struct Order {
 pub enum Poll {
     /// Not there yet: asked again later.
     Pending,
-    /// Made, in an update before this one. `direct`: by the engine's direct creation (it still has to join the
-    /// world), else by the title's own asynchronous creation.
+    /// Made, in an update before this one, and in the world. `direct`: by the engine's direct creation, else by the
+    /// title's own asynchronous creation.
     Ready { entity: u64, direct: bool },
 }
 
