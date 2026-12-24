@@ -300,6 +300,87 @@ pub(super) fn own_rounding(c: &Container) -> bool {
     OWN_ROUNDING.binary_search(&hash(c)).is_ok()
 }
 
+/// The programs that write the picture's motion vectors, or find the picture before by them: the
+/// resolve of the scene's targets that gives every still pixel its motion from the depth, the
+/// temporal resolves and upsamples of the scene's colour, of light, reflections, shadows and
+/// volumes, and what denoises or keeps their history. They keep the title's exact arithmetic,
+/// each operation in its order, and none of their work goes behind a branch
+/// ([`super::passes::with_exact_motion`]): what one of them makes is compared with, and added to,
+/// what others made a frame before, so what a card's compiler makes of a sum it may reorder is
+/// kept from frame to frame.
+const EXACT_MOTION: &[u64] = &[
+    0x00ae_3e9b_98a0_ae26,
+    0x0354_6d9c_50d8_2518,
+    0x04e3_6794_ef6f_df63,
+    0x0687_86c4_b7e0_4851,
+    0x0c35_931f_9986_17b7,
+    0x0dec_87e3_f4dc_77a5,
+    0x0ea6_fac3_8d09_6770,
+    0x0ffd_3b91_1e35_e7d0,
+    0x1069_ceb5_74bc_92ca,
+    0x16a2_99aa_a23d_8bfb,
+    0x1782_9ac7_1aab_4e8d,
+    0x1963_cfb4_71a3_cf19,
+    0x1b1a_6244_4e4c_a639,
+    0x22f4_9712_93b8_fdcc,
+    0x2bed_88a0_3a2f_5558,
+    0x2c35_92e9_bbad_543f,
+    0x2d16_a9b3_0ad8_b6bb,
+    0x2f01_0181_4913_d7df,
+    0x2fc5_d11e_ce80_c884,
+    0x3499_2f2b_65a7_89a5,
+    0x34fb_51b8_a031_2e82,
+    0x3811_b073_4e38_9cd6,
+    0x3b4f_6eb5_edb7_9848,
+    0x3c9d_23fa_83d6_3d43,
+    0x3e55_d5ea_47db_cfb1,
+    0x4031_c6c0_5fa7_ec48,
+    0x441c_0b39_40dd_fa2d,
+    0x488b_12f5_81b3_7bfc,
+    0x5053_352a_c437_0ca1,
+    0x559f_b027_c6d5_b1db,
+    0x58ea_f4a1_7110_2e0a,
+    0x5c79_138e_77a3_3090,
+    0x6529_8064_04ce_c985,
+    0x6547_aeee_f562_cc81,
+    0x6fad_2980_c277_4c90,
+    0x7188_3e40_620a_567a,
+    0x72b0_7f16_06fb_310f,
+    0x7805_46be_ec57_8f2c,
+    0x81c5_35cf_85fd_9fd5,
+    0x83d6_b673_93c1_aa6d,
+    0x8571_44d0_87e8_dbcb,
+    0x8c8c_2931_614f_0d21,
+    0x9a33_a94e_2820_9a2f,
+    0x9e27_bded_35fe_7c33,
+    0xa7ea_75e2_653e_54d1,
+    0xa829_1de0_5d8b_095c,
+    0xac83_67cf_9998_10a6,
+    0xafee_a48b_bb99_13ad,
+    0xb1eb_5db3_61c1_0621,
+    0xb2b1_ea29_bc39_87db,
+    0xba26_3b6a_b4b6_d619,
+    0xbf41_04c2_4fc7_1d49,
+    0xc078_2359_1d4c_66c0,
+    0xc256_ba4a_5ae0_7ebe,
+    0xc47e_dcfd_4836_69bc,
+    0xc7fd_991b_910d_c7fe,
+    0xc89f_7bd3_8af4_f529,
+    0xcdaa_46da_629c_a631,
+    0xcf76_6305_7382_2d04,
+    0xd4c3_2d1e_a3b6_76be,
+    0xda73_a9a6_e262_b539,
+    0xdf11_dcd0_12cd_7382,
+    0xdf58_31eb_7400_953d,
+    0xdff2_3b06_e1a6_5b77,
+    0xfeca_b3f5_0f33_5172,
+];
+
+/// Whether `c` is one of [`EXACT_MOTION`].
+pub(super) fn exact_motion(c: &Container) -> bool {
+    EXACT_MOTION.binary_search(&hash(c)).is_ok()
+}
+
 thread_local! {
     /// The rules of the program being emitted on this thread ([`enter`]).
     static CURRENT: std::cell::Cell<Rules> =
@@ -1829,6 +1910,16 @@ mod tests {
             assert!(!forms[..k].contains(form), "form {k} has another's key");
         }
         assert!(CUBE_ARRAYS.iter().all(|h| !ROOT_LISTS.contains(h)), "no program is in both today");
+    }
+
+    /// The lists looked up by halves are in order, and none names a program twice.
+    #[test]
+    fn the_lists_of_arithmetic_are_in_order() {
+        for list in [SOUND_LEGACY_MULS, OWN_ROUNDING, EXACT_MOTION] {
+            assert!(list.windows(2).all(|w| w[0] < w[1]));
+        }
+        // (a tile's or a cell's edge, decided by a last bit, is none of a picture before)
+        assert!(OWN_ROUNDING.iter().all(|h| EXACT_MOTION.binary_search(h).is_err()));
     }
 
     /// The far lamps' six programs, and no other, sample a cube array.

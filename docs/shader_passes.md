@@ -57,6 +57,9 @@ memory beside HDR values that can be infinite. There a zero test goes only where
 product keeps its sign. A program found to show such points goes into that list. `by_hash::OWN_ROUNDING` lists the
 programs `full` translates as `flm3` does because a rule of ours decides a tile or a cell by a last bit.
 
+The programs that write the motion vectors or find the picture before by them (`by_hash::EXACT_MOTION`) take neither
+mode, nor `LEONIDA_WORK_GATES`: `LEONIDA_EXACT_MOTION`, on. An error of theirs is kept from frame to frame.
+
 ### What `LEONIDA_FAST_MATH=full` does
 
 In `emit/bitcode/opt/fast_math.rs`, and in `emit/lower.rs` where it says so:

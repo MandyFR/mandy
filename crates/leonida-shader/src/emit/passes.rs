@@ -49,7 +49,7 @@ mod switches {
         bounded_loops_enabled flm_fmad_enabled legacy_mul_zero_sign_enabled sink_lca shader_d2
         mesh_workgroup_fold_enabled mesh_workgroup_fold_v2_enabled mesh_fold_dyn_enabled native_f16_asked
         native_f16_ext_enabled demand_sink_enabled uniform_viewid_enabled pressure_hoist_enabled
-        pressure_v2_enabled f16_intrinsic joined_scans work_gates wave_scans
+        pressure_v2_enabled f16_intrinsic joined_scans work_gates wave_scans exact_motion
     }
 }
 
@@ -135,6 +135,11 @@ switch!(
     /// operations behind a wait of the whole group, which brings a wave's lanes together again.
     /// Unset: on NVIDIA's cards, where that was measured and checked.
     wave_scans, with_wave_scans, "LEONIDA_WAVE_SCANS", super::host_nvidia()
+);
+switch!(
+    /// `LEONIDA_EXACT_MOTION`: the programs of `by_hash::exact_motion` are translated with
+    /// [`FastMath::Exact`] and without [`work_gates`], whatever those say.
+    exact_motion, with_exact_motion_on, "LEONIDA_EXACT_MOTION", true
 );
 
 /// What the translation supposes of the console's 32-bit floats: `LEONIDA_FAST_MATH`, and
@@ -231,7 +236,7 @@ pub(crate) fn full_fast_math() -> bool {
 
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 20] = [
+pub(crate) const NAMES: [&str; 21] = [
     "LEONIDA_BOUNDED_LOOPS",
     "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
@@ -252,6 +257,7 @@ pub(crate) const NAMES: [&str; 20] = [
     "LEONIDA_JOINED_SCANS",
     "LEONIDA_WORK_GATES",
     "LEONIDA_WAVE_SCANS",
+    "LEONIDA_EXACT_MOTION",
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over
@@ -269,6 +275,12 @@ pub(crate) fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// (`by_hash::own_rounding`).
 pub(crate) fn with_own_rounding<R>(on: bool, f: impl FnOnce() -> R) -> R {
     if on && full_fast_math() { with_fast_math(FastMath::Flm3, f) } else { f() }
+}
+
+/// Runs `f` with exact arithmetic and no work behind branches when `on`
+/// (`by_hash::exact_motion`), unless `LEONIDA_EXACT_MOTION` is off.
+pub(crate) fn with_exact_motion<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    if on && exact_motion() { with_fast_math(FastMath::Exact, || with_work_gates(false, f)) } else { f() }
 }
 
 /// Whether the host has native 16-bit shader operations (`D3D12_OPTIONS4`): 0 not said (a tool
@@ -414,6 +426,24 @@ mod tests {
                     assert!(!super::flm_fmad_enabled());
                 });
                 super::with_own_rounding(false, || assert_eq!(fast_math(), mode));
+            });
+        }
+    }
+
+    /// A program of the motion vectors takes neither mode of fast maths and no gates, but where the
+    /// switch leaves it as any other; one of another kind keeps what it had.
+    #[test]
+    fn a_program_of_the_motion_vectors_is_exact() {
+        use super::{FastMath, fast_math, with_exact_motion, with_exact_motion_on, with_fast_math, with_work_gates, work_gates};
+        for mode in [FastMath::Full, FastMath::Flm3, FastMath::Exact] {
+            with_fast_math(mode, || {
+                with_work_gates(true, || {
+                    with_exact_motion(true, || assert_eq!((fast_math(), work_gates()), (FastMath::Exact, false)));
+                    with_exact_motion(false, || assert_eq!((fast_math(), work_gates()), (mode, true)));
+                    with_exact_motion_on(false, || {
+                        with_exact_motion(true, || assert_eq!((fast_math(), work_gates()), (mode, true)));
+                    });
+                });
             });
         }
     }

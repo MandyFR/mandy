@@ -1328,8 +1328,10 @@ fn emit_program(
     let lowered = || {
         lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
             lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
-                passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || {
-                    passes::with_own_rounding(by_hash::own_rounding(c), || lower::lower(&parts))
+                passes::with_exact_motion(by_hash::exact_motion(c), || {
+                    passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || {
+                        passes::with_own_rounding(by_hash::own_rounding(c), || lower::lower(&parts))
+                    })
                 })
             })
         })
