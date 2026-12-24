@@ -1657,6 +1657,50 @@ fn direct_only_players_of_the_session_are_in_a_race() {
     assert_eq!(std::mem::take(&mut rt.race_first_finish_ms), 11);
 }
 
+/// A guest says how many packets of the host's street came, and by it the host knows what was lost of what it sent. One of an
+/// older version, beside them, says nothing of it: the host judges as it did.
+#[test]
+fn direct_a_guest_says_what_came_of_the_street() {
+    use menyoo_mp_proto::heard::HeardPacket;
+    let (_shut, host, secret) = Shut::direct();
+    forget_heard();
+    let mut newer = Pal::comes(OTHER, host, Some(secret.clone()));
+    assert!(until(&mut [&mut newer], |p| p[0].hears_us() && there().len() == 1));
+    let car = |x: f32| WorldSyncEntity { net_id: 9, is_veh: true, model_hash: 7, pos: [x, 0.0, 0.0], ..WorldSyncEntity::default() };
+    let full = || {
+        let rt = COOP_RUNTIME.lock().unwrap();
+        guests_say_it_is_full(&rt, coop_now_ms())
+    };
+    // The guest's word after each twenty packets, of which it says that so many came.
+    let mut came = 0;
+    let mut twenty = |newer: &mut Pal, of_them: u32| {
+        let mut at_ms = 0;
+        for i in 0..20u32 {
+            at_ms = leonida_now_ms();
+            let news = StreetNews { read_ms: Some(at_ms), cars: vec![car(i as f32)], ..StreetNews::default() };
+            assert!(leonida_tell_streets(OTHER, &news).is_some());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        came += of_them;
+        newer.send(Way::Straight(host), &HeardPacket { peer_id: OTHER, came, newest_ms: at_ms, late_ms: 20, drawn_ms: 0 }.encode());
+        go(&mut [newer], 120);
+    };
+    assert_eq!(full(), None);
+    twenty(&mut newer, 20);
+    twenty(&mut newer, 20);
+    assert_eq!(full(), Some(false));
+    twenty(&mut newer, 14);
+    assert_eq!(full(), Some(true));
+    assert!(leonida_what_they_heard(OTHER).contains("30.0% of 20"), "{}", leonida_what_they_heard(OTHER));
+    // One who does not say it is told of the street too.
+    let mut older = Pal::comes(FRIEND, host, Some(secret));
+    assert!(until(&mut [&mut newer, &mut older], |p| p[1].hears_us() && there().len() == 2));
+    let news = StreetNews { cars: vec![car(1.0)], ..StreetNews::default() };
+    assert!(leonida_tell_streets(FRIEND, &news).is_some());
+    assert_eq!(full(), None);
+    forget_heard();
+}
+
 /// A car of the host's drives past a guest for a second, told by the thread of its own: the guest gets a word of each
 /// picture, each with a time of its own that is later than the one before, and nothing after the session has nobody.
 #[test]

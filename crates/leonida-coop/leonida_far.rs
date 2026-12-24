@@ -1162,7 +1162,7 @@ mod leonida_far_tests {
         assert_eq!(views.slow, 1.0);
         // Three of thirty places lost, each second.
         for s in 201..=210u64 {
-            views.line.now = LineNow { rtt_ms: Some(30), came: s * 30, lost: s * 3 };
+            views.line.now = LineNow { rtt_ms: Some(30), came: s * 30, lost: s * 3, guests_say: None };
             views.weigh(300.0, s * 1_000);
         }
         assert!(views.slow > 2.0);
@@ -1172,6 +1172,14 @@ mod leonida_far_tests {
         assert_eq!(views.slow, 1.0);
         views.line.now.rtt_ms = Some(140);
         pictures(&mut views, 300.0, 300, 310);
+        assert!(views.slow > 2.0, "{}", views.slow);
+        // The guests say themselves that all of it comes: that counts, and not what is seen of the other way; and the other
+        // way about.
+        views.line.now.guests_say = Some(false);
+        pictures(&mut views, 300.0, 310, 330);
+        assert_eq!(views.slow, 1.0);
+        views.line.now = LineNow { rtt_ms: Some(30), guests_say: Some(true), ..views.line.now };
+        pictures(&mut views, 300.0, 330, 340);
         assert!(views.slow > 2.0, "{}", views.slow);
     }
 

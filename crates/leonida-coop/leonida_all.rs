@@ -119,6 +119,8 @@ pub(crate) struct LineNow {
     pub(crate) rtt_ms: Option<u32>,
     pub(crate) came: u64,
     pub(crate) lost: u64,
+    /// Whether it is full by what the guests say came (`leonida_heard_net.rs`); `None`: one of them does not say it.
+    pub(crate) guests_say: Option<bool>,
 }
 
 /// The line has no most of its own: it is as wide as it carries.
@@ -141,7 +143,8 @@ impl Line {
         });
         let (came, lost) = (self.now.came.saturating_sub(self.was.came), self.now.lost.saturating_sub(self.was.lost));
         self.was = self.now;
-        is_late || lost >= 3 && lost * 25 > came
+        // (By the guests' word of what the host sent, before what is seen of the other way.)
+        self.now.guests_say.unwrap_or(is_late || lost >= 3 && lost * 25 > came)
     }
 }
 
@@ -410,8 +413,8 @@ fn say_what_is_told(views: &mut Views, guests: &[crate::coop::FarGuest], now_ms:
         }
         tracing::info!(
             "online, the world as player {:08x} is told of it: {} (0-50/50-100/100-150/150-300/300-600 m/beyond); what is \
-             far {:.1} times less often than ever",
-            view.guest, rings.map(|r| r.says()).join(", "), views.slow,
+             far {:.1} times less often than ever; {}",
+            view.guest, rings.map(|r| r.says()).join(", "), views.slow, crate::coop::leonida_what_they_heard(view.guest),
         );
     }
 }

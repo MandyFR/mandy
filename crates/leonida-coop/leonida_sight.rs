@@ -125,7 +125,7 @@ pub(crate) fn leonida_far_guests() -> Option<Vec<FarGuest>> {
 pub(crate) fn leonida_line() -> Option<crate::hook::LineNow> {
     let rt = COOP_RUNTIME.try_lock().ok()?;
     let of = |n: fn(&RemotePeer) -> u32| rt.peers.iter().map(|p| u64::from(n(p))).sum();
-    Some(crate::hook::LineNow { rtt_ms: rt.last_rtt_ms, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost) })
+    Some(crate::hook::LineNow { rtt_ms: rt.last_rtt_ms, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost), guests_say: guests_say_it_is_full(&rt, coop_now_ms()) })
 }
 
 /// Where the other players are.
@@ -185,6 +185,7 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
     let at_ms = if says { moment_of_the_streets(&mut rt, now_ms, &tell) } else { now_ms };
     drop(rt);
     let mut packets = if says { menyoo_mp_proto::streets::encode(me, &news.cars, &news.people, at_ms) } else { Vec::new() };
+    let with_places = packets.len();
     if let Some((vehicles, people, shares)) = news.named.clone() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let reach = news.reach.map(|m| if m < f32::from(WHOLE) { m as u16 } else { WHOLE });
@@ -217,6 +218,9 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
         bytes += packet.len();
         let rt = COOP_RUNTIME.try_lock().ok()?;
         send_raw_to_peer_locked(&rt, to, None, packet);
+    }
+    if with_places != 0 {
+        note_sent(to, at_ms, with_places);
     }
     if news.harm.is_empty() && bytes == 0 {
         return Some(0);
