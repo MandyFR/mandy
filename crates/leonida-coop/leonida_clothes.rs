@@ -659,7 +659,7 @@ mod leonida_clothes_tests {
     use menyoo_mp_proto::clothes::ClothesPacket;
 
     const HERE: [f32; 3] = [100.0, 100.0, 20.0];
-    const MODEL: u64 = 0xBEEF;
+    pub(super) const MODEL: u64 = 0xBEEF;
     /// A piece no game has.
     const UNKNOWN: u32 = 0xDEAD_BEEF;
     const ROOM: usize = 192;
@@ -676,7 +676,7 @@ mod leonida_clothes_tests {
     static IN_THE_MAKING: Mutex<Option<Clothes>> = Mutex::new(None);
     /// Who wears what: `(their number, how the title names it)`. The title has loaded all or nothing. And whom it dressed.
     static WORN: Mutex<Vec<(u32, [u8; 12])>> = Mutex::new(Vec::new());
-    static LOADED: AtomicBool = AtomicBool::new(true);
+    pub(super) static LOADED: AtomicBool = AtomicBool::new(true);
     /// The details that no piece here has, and never will.
     static HAS_NOT: AtomicU8 = AtomicU8::new(0);
     static DRESSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -837,7 +837,7 @@ mod leonida_clothes_tests {
         part
     }
 
-    fn street() -> Title {
+    pub(super) fn street() -> Title {
         let mut t = title();
         let of = |f: *const ()| f as u64 - BASE;
         let none = of(nothing as *const ());
@@ -878,7 +878,7 @@ mod leonida_clothes_tests {
         t
     }
 
-    fn over() {
+    pub(super) fn over() {
         *CLOTHING.lock().unwrap() = None;
         UNCLOTHED.lock().unwrap().clear();
         crate::coop::leonida_the_hosts_streets_for_tests(false);
@@ -914,7 +914,7 @@ mod leonida_clothes_tests {
     }
 
     /// What somebody wears here: pieces and lists.
-    fn worn(t: &Title, ped: u64) -> Option<Clothes> {
+    pub(super) fn worn(t: &Title, ped: u64) -> Option<Clothes> {
         match outfit_worn(BASE, &t.table, fake_title::number(ped)) {
             WearsOutfit::PutTogether(goes_by) => recipe_of(BASE, &t.table, goes_by),
             _ => None,
