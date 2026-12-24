@@ -25223,6 +25223,11 @@ fn destroy_ped_deferred_safe(base: u64, rvas: &RvaTable, ped: u64) -> bool {
     if is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) {
         return true;
     }
+    // Leonida: not while the title is not done with them in their seat (`leonida_way_out.rs`).
+    if read_ped_vehicle_ptr(base, rvas, ped).is_some_and(|in_it| !sits_still(base, rvas, ped, in_it)) {
+        is_taken_later(ped, entity_number(rvas, ped));
+        return true;
+    }
     if rvas.fn_clear_ped_tasks_immediately != 0 {
         let clr_imm: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks_immediately) as usize) };
