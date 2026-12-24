@@ -70,10 +70,10 @@ fn who_takes<R>(f: impl FnOnce(&mut WhoTakes) -> R) -> R {
     f(WHO_TAKES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
-/// `LEONIDA_ONLINE_WHO_TAKES=0`: nobody is listened to.
+/// A measure, for who looks for why a car goes: nobody is listened to without `LEONIDA_ONLINE_WHO_TAKES=1`.
 fn who_takes_is_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    stays_on(&ON, "LEONIDA_ONLINE_WHO_TAKES")
+    leonida_is_asked_for(&ON, "LEONIDA_ONLINE_WHO_TAKES")
 }
 
 /// Once, in a session.

@@ -342,7 +342,7 @@ as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.
 **Beside the host a guest sees all that the host has**: a busy street of the real game has 35 cars that go, 250 parked, 120
 boats and 220 people around its player. A guest whose game says that it takes all is told of up to 540 vehicles and 440
 people: what goes first, then what is parked by how far it is, then moored boats; vehicles from 600 m, people from 320 m.
-What stands is said three times and then every 5 s, or every 20 s from farther than 150 m, and the host looks at it less
+What stands is said seven times in its first three seconds and then every 5 s, or every 20 s from farther than 150 m, and the host looks at it less
 often than at what goes. What is parked
 within 600 m of the host is the host's; beyond that the guest's title parks its own, which is so far from the guest that
 none comes before their eyes. The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
@@ -447,7 +447,7 @@ its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
   let go (`crates/leonida-coop/leonida_seen_by.rs`; `LEONIDA_ONLINE_HOLD_SEEN=0`: as before). To see it end where a guest has
   gone: `test_player --invite INVITATION --scenario s-eloigne` drives 2 km away from a real host and back.
 
-The guest's log says of each of the host's things that the title takes away who did it, by the place in the title's code, and how
+With `LEONIDA_ONLINE_WHO_TAKES=1` on both, the guest's log says of each of the host's things that the title takes away who did it, by the place in the title's code, and how
 the thing was a moment before; the host's how many are held, and how far from its player the ground is there under its own
 vehicles (`crates/leonida-coop/leonida_who_takes.rs`, `leonida_where_ground.rs`).
 
