@@ -403,11 +403,6 @@ impl Clothing {
             }
             let since = Instant::now();
             if (calls.is_loaded)(&what.outfit) != 0 {
-                if rvas.fn_pin_outfit_record != 0 {
-                    // SAFETY: the title's own call: one more holds that outfit, which is let go of with the recipe.
-                    let hold: extern "system" fn(*const [u8; 12]) = unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-                    hold(&what.outfit);
-                }
                 let (a, b) = (AlignedZero32::default(), AlignedZero32::default());
                 if (calls.wear)(ped, &what.outfit, 2, std::ptr::null(), &a, &b) != 0 {
                     one.puts = PutsOn::On(what);
@@ -630,6 +625,8 @@ mod leonida_clothes_tests {
     /// What the title was asked to load: which outfit, and in which of its four lists it has written that down, by the finest
     /// detail that was asked for. An outfit is wanted for as long as it is in one of them.
     static ASKED: Mutex<Vec<([u8; 8], u8)>> = Mutex::new(Vec::new());
+    /// How often the title was made to load all there is to load, at once.
+    static STOOD_STILL: AtomicU32 = AtomicU32::new(0);
     /// In a recipe: that it is taken.
     const RECIPE_TAKEN: usize = 0x7A;
 
@@ -739,6 +736,9 @@ mod leonida_clothes_tests {
         DRESSED.lock().unwrap().push(ped);
         1
     }
+    extern "system" fn loads_all_now(_: *const [u8; 12]) {
+        STOOD_STILL.fetch_add(1, Ordering::SeqCst);
+    }
     extern "system" fn has_piece(_: u8, piece: u32, _: u32) -> u8 {
         u8::from(piece != UNKNOWN)
     }
@@ -775,6 +775,8 @@ mod leonida_clothes_tests {
         t.table.fn_request_metaped_handle_stream = of(loads as *const ());
         t.table.fn_is_metaped_handle_loaded = of(has_loaded as *const ());
         t.table.fn_apply_metaped_item_direct = of(is_put_on as *const ());
+        t.table.fn_pin_outfit_record = of(loads_all_now as *const ());
+        STOOD_STILL.store(0, Ordering::SeqCst);
         t.table.fn_metaped_validate_item_var = of(has_piece as *const ());
         t.table.fn_get_ped_metaped_comp = of(clothes_part as *const ());
         t.table.fn_get_ped_metaped_data = of(clothes_part as *const ());
@@ -880,9 +882,9 @@ mod leonida_clothes_tests {
         assert_eq!(worn(&t, ped), worn(&t, theirs));
         assert_eq!(worn(&t, ped).unwrap().pieces, outfit(number, 31).pieces);
         assert!(fake_title::is_there_for_all(ped)[1], "seen, as they are there");
-        // Nothing more is asked of the title.
+        // Nothing more is asked of the title, and it never stood still for it.
         updates(&t, &mut slots, 100);
-        assert_eq!(DRESSED.lock().unwrap().as_slice(), [ped]);
+        assert_eq!((DRESSED.lock().unwrap().as_slice(), STOOD_STILL.load(Ordering::SeqCst)), (&[ped][..], 0));
         // They go, and what was held for them goes back to the title.
         CLOTHING.lock().unwrap().as_mut().unwrap().takes = LookTakes::default();
         fake_title::remove(ped);

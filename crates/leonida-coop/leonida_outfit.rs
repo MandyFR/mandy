@@ -57,15 +57,13 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
     let apply = if rvas.fn_apply_metaped_item_direct != 0 { rvas.fn_apply_metaped_item_direct } else { rvas.fn_apply_metaped_outfit_direct };
     // SAFETY: the title's own functions by the table of its build, as the engine this comes from calls them: an outfit is
     // twelve bytes; the last two of `put_on` are a vector each, on sixteen bytes.
-    let (is_loaded, put_on, pin, let_go) = unsafe {
+    let (is_loaded, put_on, let_go) = unsafe {
         (
             std::mem::transmute::<usize, extern "system" fn(*const [u8; 12]) -> u8>((base + rvas.fn_is_metaped_handle_loaded) as usize),
             std::mem::transmute::<
                 usize,
                 extern "system" fn(u64, *const [u8; 12], u8, *const u8, *const AlignedZero32, *const AlignedZero32) -> u8,
             >((base + apply) as usize),
-            (rvas.fn_pin_outfit_record != 0)
-                .then(|| std::mem::transmute::<usize, extern "system" fn(*const [u8; 12])>((base + rvas.fn_pin_outfit_record) as usize)),
             std::mem::transmute::<usize, extern "system" fn(u32)>((base + rvas.fn_metaped_composer_release) as usize),
         )
     };
@@ -87,9 +85,8 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
             continue;
         }
         if whole && !dressed && is_loaded(&one.handle12b) != 0 {
-            if let Some(pin) = pin.filter(|_| !one.is_stripped) {
-                pin(&one.handle12b);
-            }
+            // (Nothing is held here: what the table calls a hold, `0x1db7ca0`, has the title go through all its outfits three
+            // times, and load at once whatever is not there, while the game stands still.)
             let (a, b) = (AlignedZero32::default(), AlignedZero32::default());
             // (2: in place of all they wear.)
             if put_on(one.ped, &one.handle12b, 2, std::ptr::null(), &a, &b) != 0 {
@@ -142,6 +139,8 @@ mod leonida_outfit_tests {
     static PUT_ON: Mutex<Vec<(u64, u8)>> = Mutex::new(Vec::new());
     static LET_GO: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static ASKED_FOR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    /// How often the title was made to load all there is to load, at once.
+    static STOOD_STILL: AtomicU32 = AtomicU32::new(0);
     /// With which details the title was asked whether it has one.
     static LOOKED_FOR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
@@ -158,6 +157,9 @@ mod leonida_outfit_tests {
         // SAFETY: as above.
         PUT_ON.lock().unwrap().push((ped, unsafe { (*outfit)[0] }));
         1
+    }
+    extern "system" fn loads_all_now(_: *const [u8; 12]) {
+        STOOD_STILL.fetch_add(1, Ordering::SeqCst);
     }
     extern "system" fn let_go(state: u32) {
         LET_GO.lock().unwrap().push(state);
@@ -178,6 +180,7 @@ mod leonida_outfit_tests {
         RvaTable {
             fn_is_metaped_handle_loaded: of(is_loaded as *const ()),
             fn_apply_metaped_item_direct: of(put_on as *const ()),
+            fn_pin_outfit_record: of(loads_all_now as *const ()),
             fn_metaped_composer_release: of(let_go as *const ()),
             fn_request_metaped_handle_stream: of(ask as *const ()),
             fn_get_ped_metaped_data: of(dressable as *const ()),
@@ -214,6 +217,7 @@ mod leonida_outfit_tests {
         [&LOADED, &ASKED_FOR, &LOOKED_FOR].into_iter().for_each(|l| l.lock().unwrap().clear());
         PUT_ON.lock().unwrap().clear();
         LET_GO.lock().unwrap().clear();
+        STOOD_STILL.store(0, Ordering::SeqCst);
     }
     fn taken<T>(from: &Mutex<Vec<T>>) -> Vec<T> {
         std::mem::take(&mut *from.lock().unwrap())
@@ -257,6 +261,7 @@ mod leonida_outfit_tests {
         step_outfits(BASE, &table);
         assert_eq!(taken(&PUT_ON), [(other, 2)]);
         assert_eq!(*COMPOSED_STRIP_STATES.lock().unwrap(), [(friend, 11, false), (other, 12, false)]);
+        assert_eq!(STOOD_STILL.load(Ordering::SeqCst), 0, "the game goes on meanwhile");
         assert!(!HAS_METAPED_WORK.load(Ordering::SeqCst), "nothing more to do");
         step_outfits(BASE, &table);
         assert!(taken(&PUT_ON).is_empty() && taken(&LET_GO).is_empty());
