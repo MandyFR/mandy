@@ -24,6 +24,7 @@ pub mod named;
 pub mod riders;
 pub mod turned;
 pub mod blows;
+pub mod heard;
 pub mod holds;
 pub mod myrl;
 pub mod share;

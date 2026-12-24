@@ -25,6 +25,8 @@ mod crowd;
 mod doors;
 #[path = "test_player/hosts.rs"]
 mod hosts;
+#[path = "test_player/jumps.rs"]
+mod jumps;
 #[path = "test_player/line.rs"]
 mod line;
 #[path = "test_player/player.rs"]
@@ -120,6 +122,16 @@ Faux joueur de test pour le multijoueur.
       --garees N           voitures garées (120 ; 300 au plus)
       --va-et-vient N      voitures remplacées par seconde, et presque autant de passants (5 ; 0 : aucune)
       --gel                l'hôte se fige 0,3 s toutes les 4 s
+    --sauts N         l'hôte est à 800 m de l'invité, dans une rue pleine (60 voitures avec conducteur, 40
+                      passants), et l'appelle à lui par le message du menu (« Amener tout le monde ici ») ; il
+                      reste à côté de lui, s'en va d'où il venait, et recommence : N appels (500 au plus).
+                      Séparés, l'invité a ses propres rues. Chaque saut est dit : appelé, arrivé, pas venu,
+                      plus rien de lui depuis 4 s. --seconds ne compte pas. Code 0 si l'invité est
+                      venu chaque fois et parle encore
+    --vers X,Y,Z      l'autre endroit des sauts ; sans lui, 800 m au nord, puis à l'est, au sud et à
+                      l'ouest si l'invité n'y arrive pas (de l'eau, un toit)
+    --separes N       secondes séparés avant chaque appel (20)
+    --ensemble N      secondes côte à côte après (25)
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)
@@ -371,6 +383,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut hosts, mut port, mut frames, mut people, mut burns) = (None, HOSTING_PORT, None, None, false);
     let (mut aircraft, mut parked) = (player::HELICOPTER, None);
     let (mut full, mut models, mut cars, mut walkers, mut turnover, mut freezes) = (false, None, 120, 100, 5, false);
+    let (mut jumps, mut jumps_to, mut apart, mut together) = (None, None, 20, 25);
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -444,6 +457,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--avion" => aircraft = model(&arg, &value()?)?,
             "--garees" => parked = Some(number(&arg, &value()?, 0, 300)?),
             "--feu" => burns = true,
+            "--sauts" => jumps = Some(number(&arg, &value()?, 1, 500)?),
+            "--vers" => jumps_to = Some(place(&arg, &value()?)?),
+            "--separes" => apart = number(&arg, &value()?, 1, 3_600)?,
+            "--ensemble" => together = number(&arg, &value()?, 1, 3_600)?,
             "--tenue" => {
                 outfit = match value()?.as_str() {
                     "hote" | "hôte" => Outfit::Host,
@@ -477,6 +494,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         return Err("--scenario rue : seulement avec --heberge".to_owned());
     }
     if let Some(secret) = hosts {
+        if full && jumps.is_some() {
+            return Err("--sauts a sa propre rue : sans --scenario rue".to_owned());
+        }
         let frames = frames.unwrap_or(if full { 30 } else { 28 });
         let street = if full {
             let counts = crowd::Counts { cars, people: walkers, parked: parked.unwrap_or(120), turnover: turnover as f32 };
@@ -485,7 +505,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             None
         };
         let parked = parked.unwrap_or(0).min(150);
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, street, freezes }));
+        let jumps = jumps.map(|many| jumps::Wanted { many, to: jumps_to, apart_s: apart as f32, together_s: together as f32 });
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, street, freezes, jumps }));
+    }
+    if jumps.is_some() {
+        return Err("--sauts : seulement avec --heberge".to_owned());
     }
     let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {
@@ -507,6 +531,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
 
 fn number(of: &str, v: &str, least: u32, most: u32) -> Result<u32, String> {
     v.parse().ok().filter(|n| (least..=most).contains(n)).ok_or_else(|| format!("{of} : un nombre de {least} à {most}"))
+}
+
+/// Three numbers, as the menu says a place.
+fn place(of: &str, v: &str) -> Result<[f32; 3], String> {
+    let all: Vec<f32> = v.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+    <[f32; 3]>::try_from(all).map_err(|_| format!("{of} : X,Y,Z comme -1334.2,819.0,4.2"))
 }
 
 /// A model's 64-bit key.
@@ -654,7 +684,9 @@ fn main() -> ExitCode {
         Ok(Command::Host(with)) => match hosts::run(&with) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => {
-                println!("Personne n'est venu dire où il est.");
+                if with.jumps.is_none() {
+                    println!("Personne n'est venu dire où il est.");
+                }
                 ExitCode::FAILURE
             }
             Err(e) => {
@@ -771,6 +803,10 @@ mod tests {
             "--to 127.0.0.1 --perte 95",
             "--heberge ZZ99",
             "--heberge 4HTQ-XB7P --port 0",
+            "--heberge 4HTQ-XB7P --sauts 0",
+            "--heberge 4HTQ-XB7P --sauts 3 --vers 1,2",
+            "--heberge 4HTQ-XB7P --sauts 3 --vers 1,2,NaN",
+            "--to 127.0.0.1 --sauts 3",
             "--to",
         ] {
             assert!(parse(no).is_err(), "{no}");
@@ -785,6 +821,12 @@ mod tests {
         assert_eq!((h.port, h.seconds, h.frames), (HOSTING_PORT, 300, 28));
         assert_eq!(h.line, Quality { ping_ms: 80, jitter_ms: 20, loss_pct: 2 });
         assert_eq!(hosts::invitation(h.port, &h.secret), "127.0.0.1:7790#4HTQ-XB7P");
+        assert_eq!(h.jumps, None);
+        let Ok(Command::Host(j)) = parse("--heberge 4htqxb7p --sauts 30 --vers -1334.2,819.0,4.2 --separes 12") else {
+            panic!("jumps must be read");
+        };
+        let to = Some([-1334.2, 819.0, 4.2]);
+        assert_eq!(j.jumps, Some(jumps::Wanted { many: 30, to, apart_s: 12.0, together_s: 25.0 }));
         assert!(!format!("{h:?}").contains("4HTQ"));
         let Ok(Command::Join(c)) = parse("--to 127.0.0.1 --perte 5") else { panic!("a bad line must be read") };
         assert_eq!(c.line, Quality { loss_pct: 5, ..Quality::default() });

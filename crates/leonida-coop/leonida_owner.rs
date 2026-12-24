@@ -647,7 +647,7 @@ enum Blast {
     OwnVehicle(u64),
     /// Of a vehicle of this game that is not told of, as one of the player's own they left for another: told as a
     /// vehicle's.
-    OfAnother,
+    OfAnother(u64),
     /// Any other: told as it is.
     Here,
 }
@@ -665,7 +665,7 @@ fn whose_blast(base: u64, rvas: &RvaTable, blast: u64, own: u64) -> Blast {
     if is_theirs(of) || made_here(rvas, of) {
         return Blast::Theirs;
     }
-    if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, of) { Blast::OfAnother } else { Blast::Here }
+    if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, of) { Blast::OfAnother(of) } else { Blast::Here }
 }
 
 /// An explosion of this player's own vehicle: when it was, where, its kind, and whether the vehicle was seen wrecked since.
@@ -804,6 +804,7 @@ fn step_shields(base: u64, rvas: &RvaTable, now: &HarmNow) {
 /// The session is over: nothing of all this is left on this player.
 fn forget_harm(base: u64, rvas: &RvaTable) {
     forget_lives();
+    forget_blasts();
     BLAST_UNTIL_MS.store(0, Ordering::Release);
     WORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OWN_BLASTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1022,7 +1023,7 @@ mod leonida_owner_tests {
         note_made(&s.t.table, traffic);
         let of_the_streets = s.t.make(Kind::Vehicle, HERE);
         assert_eq!([blast(s.car), blast(traffic)], [Blast::Theirs; 2], "neither the friend's nor the host's traffic");
-        assert_eq!([blast(own), blast(of_the_streets), blast(0)], [Blast::OwnVehicle(own), Blast::OfAnother, Blast::Here]);
+        assert_eq!([blast(own), blast(of_the_streets), blast(0)], [Blast::OwnVehicle(own), Blast::OfAnother(of_the_streets), Blast::Here]);
     }
 
     #[test]
