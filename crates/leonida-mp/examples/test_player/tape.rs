@@ -58,6 +58,7 @@ pub fn is_kept(bytes: &[u8], host: u32) -> Option<Vec<u8>> {
         MycpPacket::Colours(p) => (p.host_peer_id, true),
         MycpPacket::Turned(p) => (p.host_peer_id, true),
         MycpPacket::Riders(p) => (p.host_peer_id, true),
+        MycpPacket::DeadRiders(p) => (p.host_peer_id, true),
         MycpPacket::Event(e) => (e.peer_id, is_of_the_street(&e.kind)),
         MycpPacket::StorySync(_)
         | MycpPacket::PartySync(_)
@@ -183,6 +184,7 @@ fn said_at(bytes: &[u8]) -> Option<u32> {
         MycpPacket::WorldSync(_) => streets::at_ms(bytes),
         MycpPacket::Turned(t) => Some(t.at_ms),
         MycpPacket::Riders(r) => Some(r.at_ms),
+        MycpPacket::DeadRiders(r) => Some(r.at_ms),
         _ => None,
     }
 }
@@ -448,6 +450,11 @@ impl Replay {
                 (r.host_peer_id, r.at_ms) = (to.host, at(r.at_ms));
                 r.cars.iter_mut().for_each(|car| car.net_id = id(car.net_id));
                 one(MycpPacket::Riders(r))
+            }
+            MycpPacket::DeadRiders(mut r) => {
+                (r.host_peer_id, r.at_ms) = (to.host, at(r.at_ms));
+                r.cars.iter_mut().for_each(|car| car.0 = id(car.0));
+                one(MycpPacket::DeadRiders(r))
             }
             MycpPacket::Burns(b) => {
                 let msg = match b.msg {
