@@ -226,6 +226,15 @@ further than 0.26 s in a vehicle and 0.12 s on foot: with a friend that far away
 drawn late by the rest. A player whose packets stop slows down and stands. A game that stands still (a loading, the map, a
 hitch) says so for its player, who stays in the session however long it takes.
 
+**A line that is cut** (`leonida_cut.rs`, `leonida_back.rs`). While nothing is heard of the host for more than a second, the
+clocks of its things stand still at the guest's: its cars and people go on for a moment, stand, and wait, for up to the 20 s
+after which a silent player is taken for gone. They went after 2.5 to 4.5 s, the guest's own streets came back after ten, and
+went again with the line. When the host is gone its streets go and the guest's own are back at once. And a guest who is back, or
+who says that most of what was sent did not come, is told of the whole street again, the nearest first, a full one within a
+second: what stands, what burns or was repaired meanwhile, and what stands on its wheels again. That was said a few times when
+it happened, and was lost with the line: a car stood where it was not for up to 20 s more, or burned at one of the two alone for
+good (`LEONIDA_ONLINE_CUT=0`: as before). To try it without a second PC: `test_player --heberge neuf --coupe 15`.
+
 **A hitch of theirs is no stop.** That word came a tenth of a second into every hitch, and was believed: a friend's car stood
 still in the middle of the street, and set off again as from a light, up to three metres off for more than half a second; an
 aircraft was put back 13 m, stood in the air, and leapt 38 m. Whoever goes is now taken to go on, ever slower (to a third in

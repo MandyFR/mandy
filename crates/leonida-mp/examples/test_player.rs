@@ -159,6 +159,10 @@ Faux joueur de test pour le multijoueur.
   --ping N            mauvaise ligne, aussi avec --heberge : N ms aller et retour de plus,
   --gigue N           jusqu'à N ms de plus par paquet, qui peuvent se doubler,
   --perte N           et N paquets sur cent qui n'arrivent jamais
+  --coupe N           ligne coupée dans les deux sens pendant N s (60 au plus), après 30 s entière, et ainsi de
+                      suite ; dit quand. Avec --heberge et 15 : la rue de l'hôte doit rester là, arrêtée, sans
+                      rien qui disparaisse, et repartir sans doublon. Avec 25 : l'hôte est cru parti après 20 s, et
+                      les rues de l'invité reviennent aussitôt
   --objet 0xCLE       modèle de l'objet du scénario objets, par sa clé de 64 bits ; sans elle, celui
                       du premier objet que l'hôte partage
   --tenue NOM         hote : porte ce que porte l'hôte, et prend son personnage ; nue : ne porte rien.
@@ -444,6 +448,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--ping" => line.ping_ms = number(&arg, &value()?, 0, 2_000)?,
             "--gigue" => line.jitter_ms = number(&arg, &value()?, 0, 1_000)?,
             "--perte" => line.loss_pct = number(&arg, &value()?, 0, 90)?,
+            "--coupe" => line.cut_s = number(&arg, &value()?, 1, 60)?,
             "--name" => {
                 name = value()?.trim().to_owned();
                 if name.is_empty() {
@@ -861,7 +866,9 @@ mod tests {
             panic!("a host must be read");
         };
         assert_eq!((h.port, h.seconds, h.frames), (HOSTING_PORT, 300, 28));
-        assert_eq!(h.line, Quality { ping_ms: 80, jitter_ms: 20, loss_pct: 2 });
+        assert_eq!(h.line, Quality { ping_ms: 80, jitter_ms: 20, loss_pct: 2, cut_s: 0 });
+        let Ok(Command::Host(cut)) = parse("--heberge 4htqxb7p --coupe 15") else { panic!("a cut must be read") };
+        assert_eq!(cut.line.cut_s, 15);
         assert_eq!(hosts::invitation(h.port, &h.secret), "127.0.0.1:7790#4HTQ-XB7P");
         assert_eq!(h.jumps, None);
         let Ok(Command::Host(j)) = parse("--heberge 4htqxb7p --sauts 30 --vers -1334.2,819.0,4.2 --separes 12") else {

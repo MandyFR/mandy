@@ -23,6 +23,13 @@ const ROOM_FOR_THE_LAST: usize = 6;
 /// How old the host's last word of one may be for it to be made here. It speaks of each at least every 0.6 s.
 const WORD_IS_FRESH: Duration = Duration::from_millis(1_500);
 
+/// The line is cut: the host's things are not older for that, by so many ms (`leonida_cut.rs`).
+fn hold_what_is_not_heard_of(slots: &mut [CoopWorldSyncSlot], by_ms: u64) {
+    if by_ms > 0 {
+        slots.iter_mut().for_each(|slot| slot.last_rx_instant += Duration::from_millis(by_ms));
+    }
+}
+
 fn near(a: [f32; 3], b: [f32; 3], metres: f32) -> bool {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() <= metres * metres
 }
@@ -331,6 +338,23 @@ mod leonida_streets_tests {
             applied_dmg: crate::coop::VehDamageSnapshot::default(),
             repair_latched: false,
         }
+    }
+
+    /// The line is cut for fifteen seconds: a person, and a car, that were heard of half a second before are kept.
+    #[test]
+    fn what_is_not_heard_of_while_the_line_is_cut_is_no_older() {
+        let heard = Instant::now();
+        let mut slots = vec![slot(1, at(100.0)), slot(2, at(100.0))];
+        slots.iter_mut().for_each(|s| s.last_rx_instant = heard);
+        let kept = |slots: &[CoopWorldSyncSlot], after_ms: u64| {
+            let age = |s: &CoopWorldSyncSlot| (heard + Duration::from_millis(after_ms)).saturating_duration_since(s.last_rx_instant);
+            slots.iter().filter(|s| should_keep_world_sync_veh_slot(age(s).as_secs_f32(), 100.0)).count()
+        };
+        assert_eq!((kept(&slots, 2_000), kept(&slots, 15_500)), (2, 0), "without that");
+        // (From one second on, at every picture.)
+        (0..435).for_each(|_| hold_what_is_not_heard_of(&mut slots, 33));
+        assert_eq!(kept(&slots, 15_500), 2);
+        assert_eq!(kept(&slots, 18_500), 0, "and then their time goes on");
     }
 
     /// What the title says a car is, where the engine reads it.

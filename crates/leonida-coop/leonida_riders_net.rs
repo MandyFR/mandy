@@ -12,6 +12,8 @@ use menyoo_mp_proto::riders::{DeadRidersPacket, RidersPacket};
 const RIDERS_SOONEST_MS: u64 = 100;
 const RIDERS_AGAIN_MS: u64 = 3_000;
 const RIDERS_SAID: u8 = 3;
+/// That nobody is in a car any more is said for as long as a guest may be cut off, 24 s.
+const NOBODY_SAID: u8 = RIDERS_SAID + 8;
 /// A word of the host's holds for this long: it comes again five times within it.
 const RIDERS_HOLD_MS: u64 = 15_000;
 const RIDERS_KEPT: usize = 1_000;
@@ -129,6 +131,16 @@ pub(crate) fn leonida_dead_riders() -> Option<std::collections::BTreeMap<u32, u1
     Some(all.hosts_dead.iter().filter(|(_, d)| d.2 != 0 && lately(d.1)).map(|(id, d)| (*id, d.2)).collect())
 }
 
+/// Nothing is heard of the host: its words of them are no older for that (`leonida_cut.rs`).
+fn hold_the_riders(by_ms: u64) {
+    let mut all = all_riders();
+    all.hosts.values_mut().for_each(|car| car.heard_ms += by_ms);
+    all.hosts_dead.values_mut().for_each(|car| car.1 += by_ms);
+    if let Some(ms) = &mut all.dead_heard_ms {
+        *ms += by_ms;
+    }
+}
+
 /// The session is over.
 fn forget_riders() {
     let mut all = all_riders();
@@ -162,13 +174,13 @@ fn say_riders(rt: &CoopRuntime, now_ms: u64) {
         if is_said_now(&mut car.times, &mut car.said_ms, now_ms) {
             due.push(Riders { net_id: *net_id, all: car.all.clone() });
         }
-        !car.all.is_empty() || car.times < RIDERS_SAID
+        !car.all.is_empty() || car.times < NOBODY_SAID
     });
     all.own_dead.retain(|net_id, car| {
         if is_said_now(&mut car.times, &mut car.said_ms, now_ms) {
             dead.push((*net_id, car.seats));
         }
-        car.seats != 0 || car.times < RIDERS_SAID
+        car.seats != 0 || car.times < NOBODY_SAID
     });
     let mut hurt = Vec::new();
     all.own_hurt.retain(|number, one| {

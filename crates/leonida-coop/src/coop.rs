@@ -1825,6 +1825,7 @@ struct CoopRuntime {
     last_beacon_tx: Option<Instant>,
     last_world_sync_tx: Option<Instant>,
     last_world_sync_rx: Option<Instant>,
+    hearing: Hearing, // Leonida.
     world_sync_active: bool,
     world_sync_had_entities: bool,
     last_step: Option<Instant>,
@@ -2024,6 +2025,7 @@ impl CoopRuntime {
             last_beacon_tx: None,
             last_world_sync_tx: None,
             last_world_sync_rx: None,
+            hearing: Hearing::NONE, // Leonida.
             world_sync_active: false,
             world_sync_had_entities: false,
             last_step: None,
@@ -21114,6 +21116,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         }
     }
 
+    hold_the_hosts_streets(&mut rt, now, now_ms); // Leonida: while the line is cut (`leonida_cut.rs`).
+
     // 1c. Client proximity NPC & traffic sync (`PKT_WORLD_SYNC`) + >155m (or 350m in Story mission) / 3s zero-leak clear!
     let story_mission_active = story_sync_enabled() && rt.story.active;
     let ws_receive_allowed =
@@ -22376,6 +22380,7 @@ include!("../leonida_course.rs");
 include!("../leonida_truth.rs");
 include!("../leonida_beside_net.rs");
 include!("../leonida_path.rs");
+include!("../leonida_cut.rs");
 include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
