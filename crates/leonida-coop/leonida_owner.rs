@@ -827,6 +827,7 @@ fn forget_harm(base: u64, rvas: &RvaTable) {
     forget_blasts();
     forget_those_to_be_anew();
     BLAST_UNTIL_MS.store(0, Ordering::Release);
+    HURT_BY_THEM.lock().unwrap_or_else(|e| e.into_inner()).clear();
     WORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OWN_BLASTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     theirs().clear();

@@ -252,6 +252,8 @@ fn tell_deeds(base: u64, rvas: &RvaTable, here: &Here, drives: Option<[f32; 3]>,
         let by_the_host = who_lies().iter().any(|f| f.number == one.number);
         let deed = deeds().did(one.at, 1.2, now_ms);
         if let (false, Some(deed), Fighter::Street(net_id)) = (by_the_host, deed, one.is) {
+            // (What they lose when they come down comes of it, though they lost nothing yet.)
+            note_hurt_by_them(one.number, now_ms);
             let vel = drives.filter(|_| deed == Deed::Wheel).unwrap_or([0.0; 3]);
             crate::coop::leonida_tell_deed(Down { net_id, loose: true, dead: false, vel });
         }

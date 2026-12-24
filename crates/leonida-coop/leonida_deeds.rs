@@ -426,7 +426,11 @@ fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
         return HarmFound::Nothing;
     }
     let at = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas).map_or(slot.target_pos, |(_, _, _, at)| at);
-    if deeds().did(at, 1.2, now_ms).is_some() {
+    let number = entity_number(rvas, slot.ent_ptr);
+    // (Not what a fall under the street takes from whom they hurt before.)
+    let comes_of_it = || slot.target_pos[2] - at[2] <= FELL_M && was_hurt_by_them(number, now_ms);
+    if deeds().did(at, 1.2, now_ms).is_some() || comes_of_it() {
+        note_hurt_by_them(number, now_ms);
         return HarmFound::Theirs;
     }
     note_undone();
@@ -434,9 +438,29 @@ fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
         return HarmFound::Lost;
     }
     set_character_health(base, rvas, slot.ent_ptr, slot.last_hp);
-    // (The title does not give it back to somebody who has next to none left: they lie there, and die of it.)
-    let hurt_for = otherwise_for(entity_number(rvas, slot.ent_ptr), Otherwise::Hurt, is_hurt(), now_ms);
+    // (The title does not give it back to somebody who has next to none left: they lie there, and die of it. Whom the host has
+    // lying is not made anew, on their feet, to be put down by its next word.)
+    let is_so = is_hurt() && !who_lies().iter().any(|f| f.net_id == slot.net_id);
+    let hurt_for = otherwise_for(number, Otherwise::Hurt, is_so, now_ms);
     if hurt_for >= HURT_FOR_MS { HarmFound::Lost } else { HarmFound::Undone }
+}
+
+/// Whom this player hurt, by the title's number, and when they lost by it last. A deed is known by where it was and for half a
+/// second: whoever is shot goes down and bleeds, whoever is run over comes down again somewhere else, and dies of it seconds later.
+/// That was nobody's doing then, and they were made anew, on their feet, before who had shot them.
+static HURT_BY_THEM: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+/// What they lose within so long of the last they lost by it comes of it as well.
+const HURT_BY_THEM_MS: u64 = 10_000;
+
+fn note_hurt_by_them(number: u32, now_ms: u64) {
+    let mut all = HURT_BY_THEM.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|h| h.0 != number && now_ms.saturating_sub(h.1) < HURT_BY_THEM_MS);
+    all.push((number, now_ms));
+}
+
+fn was_hurt_by_them(number: u32, now_ms: u64) -> bool {
+    let all = HURT_BY_THEM.lock().unwrap_or_else(|e| e.into_inner());
+    number != 0 && all.iter().any(|h| h.0 == number && now_ms.saturating_sub(h.1) < HURT_BY_THEM_MS)
 }
 
 /// What a look at the health of somebody of the host's found here. Only what is this player's doing is told to the host. That
@@ -490,11 +514,17 @@ fn set_character_health(base: u64, rvas: &RvaTable, ped: u64, to: f32) {
     }
 }
 
-/// Whether the harm to who drives one of the host's cars here, now at `ped`, is this player's doing.
+/// Whether the harm to who drives one of the host's cars here, now at `ped`, is this player's doing, or comes of it.
 fn driver_harm_is_theirs(rvas: &RvaTable, ped: u64, now_ms: u64) -> bool {
-    !harm_has_a_doer()
+    let number = entity_number(rvas, ped);
+    let is = !harm_has_a_doer()
         || trainer::read_entity_basis_and_pos(ped, rvas)
             .is_some_and(|(_, _, _, at)| deeds().did(at, 1.5, now_ms) == Some(Deed::Round))
+        || was_hurt_by_them(number, now_ms);
+    if is {
+        note_hurt_by_them(number, now_ms);
+    }
+    is
 }
 
 /// How often something that happened to one of the host's here alone was undone: said at the first, the second, the fourth.
