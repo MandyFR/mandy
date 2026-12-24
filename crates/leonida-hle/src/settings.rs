@@ -1026,14 +1026,14 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 /// The output size `resolution` at `default` takes this run, as a choice's
-/// number, and the monitor it is for: the primary display (where the
-/// layer's window opens), by `leonida_ultrawide::automatic` on a wide one
-/// (`wide`: it may be used) and by
+/// number, and the monitor it is for: the display the window will open on
+/// (`leonida_gpu::windowplace`), the primary one where nothing says which, by
+/// `leonida_ultrawide::automatic` on a wide one (`wide`: it may be used) and by
 /// `leonida_game::settings::auto_output_size` on any other, at most 1080p's
 /// pixels on the Series S console. `None` where the monitor is not known or
 /// no listed size fits it.
 fn auto_output(wide: bool) -> Option<(f64, (u32, u32))> {
-    let monitor = leonida_gpu::hwinfo::primary_display_size()?;
+    let monitor = leonida_gpu::windowplace::opening_size().or_else(leonida_gpu::hwinfo::primary_display_size)?;
     let max = (crate::console::current() == crate::console::Console::SeriesS)
         .then_some(leonida_game::settings::SERIES_S_AUTO_PIXELS);
     let (w, h) = wide

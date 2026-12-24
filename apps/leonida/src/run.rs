@@ -199,9 +199,10 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     leonida_hle::modules::placement::start();
+    // Where the window was last, before the settings: the output size left to us is that of the display it opens on.
+    leonida_gpu::windowplace::remember_in(leonida_hle::runtime::title().window_file());
     // The settings file before the hooks that read it.
     leonida_hle::settings::load(leonida_hle::runtime::title().settings_file());
-    leonida_gpu::windowplace::remember_in(leonida_hle::runtime::title().window_file());
     crate::wide::output(&image, &hash, &original, matches!(console, Console::SeriesS))?;
     drop(original);
     crate::folders::try_all(

@@ -1494,7 +1494,7 @@
   "settings.graphics.gameDisplay.option.last": "Le dernier utilisé",
   "settings.graphics.gameDisplay.option.primary": "Écran principal",
   "settings.graphics.gameDisplay.unnamed": "Écran",
-  "settings.graphics.resolution.hint": "La taille de l’image sur ton écran. Auto prend celle du bureau",
+  "settings.graphics.resolution.hint": "La taille de l’image sur ton écran. Auto prend celle de l’écran où le jeu s’ouvre",
   "settings.graphics.resolution.label": "Résolution",
   "settings.graphics.resolution.option.1280x720": "1280 × 720",
   "settings.graphics.resolution.option.1664x936": "1664 × 936",

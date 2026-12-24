@@ -461,11 +461,16 @@ impl Memory {
         self.watch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The display the window opens on, of `all`; `None` where Windows and the title decide.
+    fn opens_on<'a>(&self, all: &'a [Display]) -> Option<&'a Display> {
+        gamedisplay::pick(&self.choice, self.saved.as_ref().map(|s| s.display.as_str()), all)
+    }
+
     fn restore(&self, size: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
         self.watch().requested = (size.0 > 0 && size.1 > 0).then_some(size);
         let all = displays();
         let saved = self.saved.as_ref();
-        let Some(display) = gamedisplay::pick(&self.choice, saved.map(|s| s.display.as_str()), &all) else {
+        let Some(display) = self.opens_on(&all) else {
             if saved.is_some() {
                 tracing::info!("game window: its last display is not attached");
             }
@@ -590,6 +595,15 @@ pub fn remember_in(path: PathBuf) {
         let path = gamedisplay::memory_enabled().then_some(path);
         Memory::open(path, asked().clone(), !crate::host::on_wine())
     });
+}
+
+/// The size, in its own pixels, of the display the title's window will open on
+/// ([`restore`]), before there is one: the output size left to us is that
+/// one's. `None` where nothing says which: the primary one, then.
+pub fn opening_size() -> Option<(u32, u32)> {
+    let all = displays();
+    let display = MEMORY.get()?.opens_on(&all)?;
+    crate::hwinfo::display_size(&display.device)
 }
 
 /// `LEONIDA_DISPLAY`, read once.
@@ -900,6 +914,24 @@ mod tests {
     }
 
     #[test]
+    fn the_display_is_known_before_the_window() {
+        let all = three();
+        let on = |choice: Choice, last: Option<&str>| {
+            let saved = last.map(|id| state(id, None));
+            let memory = Memory { choice, saved, opened: AtomicBool::new(false), watch: Mutex::default(), jobs: None };
+            memory.opens_on(&all).map(|d| d.id.clone())
+        };
+        let id = |id: &str| Some(id.to_owned());
+        assert_eq!(on(Choice::Last, Some(LEFT)), id(LEFT));
+        assert_eq!(on(Choice::Display(RIGHT.into()), Some(LEFT)), id(RIGHT));
+        assert_eq!(on(Choice::Primary, Some(LEFT)), id(MAIN));
+        assert_eq!(on(Choice::Display(r"\\?\DISPLAY#GONE#uid9".into()), Some(LEFT)), id(MAIN));
+        // Nothing says which: Windows' own, the primary one.
+        assert_eq!(on(Choice::Last, None), None);
+        assert_eq!(on(Choice::Last, Some("gone")), None);
+    }
+
+    #[test]
     fn a_choice_places_the_window_without_a_state_file() {
         let folder = Folder::new("choice");
         let all = displays();
@@ -1020,6 +1052,9 @@ mod tests {
         for d in displays() {
             assert!(!d.id.is_empty() && d.is(&d.device));
             assert!(d.work.right > d.work.left && d.work.bottom > d.work.top);
+            let size = crate::hwinfo::display_size(&d.device);
+            assert!(size.is_some(), "{}", d.device);
+            assert!(!d.primary || size == crate::hwinfo::primary_display_size());
         }
         assert!(displays().iter().filter(|d| d.primary).count() <= 1);
     }

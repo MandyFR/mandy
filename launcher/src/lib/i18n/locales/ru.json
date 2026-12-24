@@ -1500,7 +1500,7 @@
   "settings.graphics.gameDisplay.option.last": "Последний использованный",
   "settings.graphics.gameDisplay.option.primary": "Основной экран",
   "settings.graphics.gameDisplay.unnamed": "Экран",
-  "settings.graphics.resolution.hint": "Размер картинки на экране. Авто берёт размер рабочего стола",
+  "settings.graphics.resolution.hint": "Размер картинки на экране. Авто берёт размер того экрана, на котором открывается игра",
   "settings.graphics.resolution.label": "Разрешение",
   "settings.graphics.resolution.option.1280x720": "1280 × 720",
   "settings.graphics.resolution.option.1664x936": "1664 × 936",

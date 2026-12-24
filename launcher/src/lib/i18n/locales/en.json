@@ -1494,7 +1494,7 @@
   "settings.graphics.gameDisplay.option.last": "Last used",
   "settings.graphics.gameDisplay.option.primary": "Main display",
   "settings.graphics.gameDisplay.unnamed": "Display",
-  "settings.graphics.resolution.hint": "The size of the picture on your screen. Auto takes your desktop’s",
+  "settings.graphics.resolution.hint": "The size of the picture on your screen. Auto takes that of the screen the game opens on",
   "settings.graphics.resolution.label": "Resolution",
   "settings.graphics.resolution.option.1280x720": "1280 × 720",
   "settings.graphics.resolution.option.1664x936": "1664 × 936",
