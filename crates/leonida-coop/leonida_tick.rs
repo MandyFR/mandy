@@ -245,6 +245,8 @@ pub fn leonida_tick() {
     if has_coop {
         note_a_world_loaded(base, &rvas);
         ensure_update_entity_now_hook(base, &rvas);
+        ensure_who_takes_hooks(base, &rvas);
+        count_who_took(hook_monotonic_ms());
         note_the_group(base, &rvas);
         step_updates_left_out(tick);
         step_stops(base, &rvas, tick);

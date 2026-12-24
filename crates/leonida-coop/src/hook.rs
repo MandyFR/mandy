@@ -28916,6 +28916,7 @@ fn cancel_pending_ghost_preview_jobs(base: u64, rvas: &RvaTable) {
 /// Safely destroys a non-player `CVehicle*` if still live in `vehicle_pool`, preferring the
 /// serialized engine `fn_delete_vehicle_helper` (`DELETE_VEHICLE` queue, zero `CVehicleFactory`
 /// ring-buffer race!) before falling back to `fn_destroy_entity`.
+#[track_caller]
 fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     if veh <= 0x10000
         || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
@@ -28933,6 +28934,7 @@ fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     if !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) {
         return false;
     }
+    note_we_ask(&[(veh, entity_number(rvas, veh))]);
     let _ = call_damage_proof(base, rvas, veh, false);
     if rvas.fn_delete_vehicle_helper != 0 {
         let del_veh: extern "system" fn(u64) =
@@ -31199,6 +31201,7 @@ fn purge_what_was_noted_of(ptrs: &[u64]) {
 
 /// Leonida: takes away what the title made for the session among `ptrs`, and nothing else: a vehicle of this world that
 /// a player had borrowed, or a character of its own that a player stood for, stays (`leonida_made.rs`).
+#[track_caller]
 fn despawn_coop_entities(
     base: u64,
     rvas: &RvaTable,
@@ -31219,6 +31222,7 @@ fn despawn_coop_entities(
 /// (serialized engine `DELETE_VEHICLE` queue, zero `CVehicleFactory` ring-buffer race!) and `CPed*`
 /// via `fn_destroy_ped_deferred(ped)`, and NEVER touches `local_ped` or `local_veh`!
 /// Leonida: whatever it is given: for the session's own see [`despawn_coop_entities`].
+#[track_caller]
 fn despawn_any_entities(
     base: u64,
     rvas: &RvaTable,
@@ -31242,6 +31246,7 @@ fn despawn_any_entities(
     }
     // Leonida: a vehicle on its way out already, or that the title could not take, is not touched (`leonida_removal.rs`).
     let numbered = that_can_go(base, rvas, ptrs);
+    note_we_ask(&numbered);
     let clear_tasks: Option<extern "system" fn(u64)> = (rvas.fn_clear_ped_tasks != 0).then(|| {
         unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) }
     });
@@ -48418,9 +48423,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if !slot.is_veh
                     && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, slot.ent_ptr)
                 {
+                    say_who_took(base, rvas, slot, pos, now_mono_ms); // Leonida.
                     host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
                     slot.ent_ptr = 0;
                     continue;
+                }
+                if !slot.is_veh {
+                    note_how_it_is(base, rvas, slot, slot.target_pos, now_mono_ms); // Leonida: `leonida_who_takes.rs`.
                 }
                 // Leonida: somebody in a player's arms is where that player is (`leonida_holds.rs`).
                 if !slot.is_veh && is_held(slot.ent_ptr) {
@@ -48551,10 +48560,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             &peer_exclusions,
                         );
                         purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
+                        say_who_took(base, rvas, slot, pos, now_mono_ms); // Leonida.
                         host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
                         slot.ent_ptr = 0;
                         continue;
                     }
+                    note_how_it_is(base, rvas, slot, pred_pos, now_mono_ms); // Leonida.
                     // `v4.2.6` Guest->Host Synced Vehicle Damage forwarding: watch engine HP drops &
                     // fire/wreck transitions on synced mission/world cars and forward to Authority!
                     // Leonida: that of what this player did to them, and no other (`leonida_deeds.rs`).
@@ -57122,6 +57133,7 @@ include!("../leonida_way_out.rs");
 include!("../leonida_costs.rs");
 include!("../leonida_jump.rs");
 include!("../leonida_whole.rs");
+include!("../leonida_who_takes.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
