@@ -219,8 +219,12 @@ aircraft was put back 13 m, stood in the air, and leapt 38 m. Whoever goes is no
 they stand where they will be. Who says so again within a fifth of a second did run into a wall (`LEONIDA_ONLINE_HALTS=0`: as
 before).
 
+With a hitch of 0.26 s every four, on the bench: 601 jolts of over 40 m/s² a minute became 165, the hardest 8.7 m/s became 1.6;
+an aircraft is 16 m off at the most, and was 38. A car is not nearer to where it is for it (0.3 m as a rule and 2.9 at the
+most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of standing behind them.
+
 **Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
-costs 1 to 3 cm, 11 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
+costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
 costs 2 m at 20 m/s, and to both: of two who drive side by side each would see themselves ahead, and the one be touched by a
 car that the other sees behind them. And it would not hide a hitch of a quarter of a second.
 
