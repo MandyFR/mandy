@@ -1039,6 +1039,15 @@ fn main() {
             std::env::set_var("GST_PLUGIN_FEATURE_RANK", "vah264dec:NONE,vaapidecodebin:NONE,vaapih264dec:NONE");
         }
     }
+    // NVIDIA's own driver refuses the buffers WebKitGTK's DMA-BUF renderer asks for ("Failed to create GBM buffer"): the
+    // window stays blank. Its other renderer works there. A value the player sets is kept.
+    #[cfg(target_os = "linux")]
+    if Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: as above, no other thread runs yet.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

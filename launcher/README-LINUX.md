@@ -65,5 +65,5 @@ pnpm tauri dev
 ## Troubleshooting
 
 - **Black world/models in game**: Run the **Native `d3dcompiler_47.dll`** fix in **PC Setup**.
-- **Blank or flickering launcher window on NVIDIA + Wayland**: Start the launcher with `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./Mandy`.
+- **Blank launcher window**: the launcher turns WebKitGTK's DMA-BUF renderer off by itself on NVIDIA's driver. On another card, start it with `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./Mandy`.
 - **Advanced Linux environment variables**: Under **Settings → Advanced → Additional options**, you can pass `VKD3D_*`, `PROTON_*`, `WINE*`, `DXVK_*`, `RADV_*`, `MESA_*`, `AMD_*`, `DRI_PRIME`, `MANGOHUD*`, `__GL_*`, and `__NV_*` alongside `LEONIDA_*` variables.
