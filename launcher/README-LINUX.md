@@ -23,7 +23,7 @@ Before PLAY and Prepare Shaders (`src-tauri/src/proton_setup.rs`), each step onl
 3. **The Wine prefix**, in the launcher's own folder (`~/.config/app.mandy.launcher/prefix`), made again for another Proton build. Its log is `logs/proton-setup.log`.
 4. **Microsoft's `d3dcompiler_47.dll`** in that prefix: with Wine's own, the world is black.
 
-On every start, folders outside the home folder (a game on another drive) are shared with the Steam runtime's container. On NVIDIA cards vkd3d-proton gets `VKD3D_CONFIG=no_descriptor_heap,single_queue` and `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, against GPU faults seen on an RTX 3060; set either variable in the advanced options to replace it.
+On every start, folders outside the home folder (a game on another drive) are shared with the Steam runtime's container. On NVIDIA cards vkd3d-proton gets `VKD3D_CONFIG=single_queue` and `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, against GPU faults seen on an RTX 3060; set either variable in the advanced options to replace it.
 
 Updates replace `leonida.exe` and its files. The launcher itself is built from source and is not updated.
 

@@ -514,12 +514,17 @@ pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
     init
 }
 
-/// vkd3d-proton's options for NVIDIA cards. Its use of `VK_EXT_descriptor_heap` and `VK_NV_raw_access_chains`, and
-/// compute on a queue of its own, end in GPU faults (Xid 13, 31 and 109: the game stops on 0x887A0005) in this title on
-/// an RTX 3060 with driver 620.85.02. A value the player sets, in the environment or in the advanced options, replaces
-/// these.
-const NVIDIA_VKD3D_CONFIG: &str = "no_descriptor_heap,single_queue";
+/// vkd3d-proton's options for NVIDIA cards, against GPU faults (Xid 13, 31 and 109: the game stops on 0x887A0005) in
+/// this title on an RTX 3060 with driver 620.85.02: one queue, and no `VK_NV_raw_access_chains`. Not
+/// `no_descriptor_heap`: vkd3d-proton's older descriptor path, which that asks for, is the one that faults here. A
+/// value the player sets, in the environment or in the advanced options, replaces these.
+const NVIDIA_VKD3D_CONFIG: &str = "single_queue";
 const NVIDIA_VKD3D_DISABLE_EXTENSIONS: &str = "VK_NV_raw_access_chains";
+
+/// `VKD3D_CONFIG` for an NVIDIA card when the player set none; `diagnostic` adds vkd3d-proton's fault report.
+fn nvidia_vkd3d_config(diagnostic: bool) -> String {
+    merge_env_tokens(Some(NVIDIA_VKD3D_CONFIG), if diagnostic { &["fault"] } else { &[] }, ',')
+}
 
 /// The folders to share with the Steam runtime's container, which sees the home folder but not other drives: those of
 /// `dirs` that exist outside `home`, after what the player already shares.
@@ -705,10 +710,7 @@ pub fn wrap_windows_command(
         }
         if primary.vendor == 0x10de {
             if !vkd3d_chosen {
-                cmd.env(
-                    "VKD3D_CONFIG",
-                    if diagnostic { format!("{NVIDIA_VKD3D_CONFIG},fault") } else { NVIDIA_VKD3D_CONFIG.to_owned() },
-                );
+                cmd.env("VKD3D_CONFIG", nvidia_vkd3d_config(diagnostic));
             }
             if std::env::var_os("VKD3D_DISABLE_EXTENSIONS").is_none()
                 && !envs.iter().any(|(key, _)| key == "VKD3D_DISABLE_EXTENSIONS")
@@ -1674,6 +1676,17 @@ GPU1:
             "breadcrumbs,fault"
         );
         assert_eq!(merge_env_tokens(None, &["fault"], ','), "fault");
+    }
+
+    #[test]
+    fn nvidia_cards_keep_vkd3d_protons_descriptor_heap() {
+        for diagnostic in [false, true] {
+            let config = nvidia_vkd3d_config(diagnostic);
+            let options: Vec<&str> = config.split(',').collect();
+            assert!(!options.contains(&"no_descriptor_heap"), "{config}");
+            assert!(options.contains(&"single_queue"), "{config}");
+            assert_eq!(options.contains(&"fault"), diagnostic, "{config}");
+        }
     }
 
     #[test]
