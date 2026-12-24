@@ -557,8 +557,7 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     let file = files().get(&(hash, stage))?;
-    (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, leonida_shader::emit::postfx::left_out()))
-        .then_some(file)
+    (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, Left::now())).then_some(file)
 }
 
 /// The replaced programs that hold a screen effect the player can leave out (`leonida_shader::emit::postfx`): depth of
@@ -567,15 +566,44 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
 const DEPTH_OF_FIELD_PROGRAM: u64 = 0x456f_02b5_2910_aabc;
 const HEAT_HAZE_PROGRAM: u64 = 0x731a_3917_1b56_8298;
 
-/// Whether program `hash` runs as its translation with `strips` left out: the effect is gone from that, and not from
+/// The replaced programs that draw the title's permanent vignette (`leonida_shader::emit::vignette`): its two final
+/// composites in use, with and without the motion blur's layer. The other eleven programs that draw it have no
+/// replacement (the same test).
+const VIGNETTE_PROGRAMS: [u64; 2] = [0x6318_f669_e4f1_7d65, 0x7c64_9c42_2f62_08e4];
+
+/// What the player's options leave out of the picture, that a hand-written program may still have: the screen effects
+/// (`depth_of_field`, `heat_haze`) and the permanent vignette (`no_vignette`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Left {
+    pub strips: leonida_shader::emit::postfx::Strips,
+    pub vignette: bool,
+}
+
+impl Left {
+    fn now() -> Self {
+        Self { strips: leonida_shader::emit::postfx::left_out(), vignette: leonida_shader::emit::vignette::left_out() }
+    }
+}
+
+/// Whether program `hash` runs as its translation with `left` left out: the effect is gone from that, and not from
 /// the hand-written program.
-fn left_to_translation(hash: u64, strips: leonida_shader::emit::postfx::Strips) -> bool {
-    strips.dof && hash == DEPTH_OF_FIELD_PROGRAM || strips.heat_haze && hash == HEAT_HAZE_PROGRAM
+fn left_to_translation(hash: u64, left: Left) -> bool {
+    left.strips.dof && hash == DEPTH_OF_FIELD_PROGRAM
+        || left.strips.heat_haze && hash == HEAT_HAZE_PROGRAM
+        || left.vignette && VIGNETTE_PROGRAMS.contains(&hash)
 }
 
 /// [`left_to_translation`], for a program of the folder by its name.
-pub fn left_to_translation_named(hash: &str, strips: leonida_shader::emit::postfx::Strips) -> bool {
-    ReplacementHash::parse(hash).is_some_and(|hash| left_to_translation(hash.0, strips))
+pub fn left_to_translation_named(hash: &str, left: Left) -> bool {
+    ReplacementHash::parse(hash).is_some_and(|hash| left_to_translation(hash.0, left))
+}
+
+/// The replacements of the folder that stand aside for the `no_vignette` option ([`VIGNETTE_PROGRAMS`]), by hash; none
+/// before [`open`], or without a folder. For the line said at the start (`apps/leonida` `hooks.rs`).
+pub fn vignette_set_aside() -> Vec<String> {
+    let Some(Ok(files)) = FOLDER.get() else { return Vec::new() };
+    let there = |hash: &&u64| files.contains_key(&(ReplacementHash(**hash), "pixel"));
+    VIGNETTE_PROGRAMS.iter().filter(there).map(|hash| format!("{hash:016x}")).collect()
 }
 
 /// The compute replacements that declare `[WaveSize(32)]` (in their source or
@@ -2499,18 +2527,42 @@ mod tests {
         assert!(!host_allows(super::NVIDIA_ONLY, "compute", &intel));
     }
 
-    /// Two hand-written programs give way to their translation, each while its effect is left out, and none by itself.
+    /// The hand-written programs that have a screen effect or the vignette give way to their translation, each while its
+    /// own is left out, and none by itself.
     #[test]
     fn only_a_screen_effect_left_out_puts_a_replacement_aside() {
-        use super::{DEPTH_OF_FIELD_PROGRAM, HEAT_HAZE_PROGRAM, left_to_translation};
+        use super::{DEPTH_OF_FIELD_PROGRAM, HEAT_HAZE_PROGRAM, Left, VIGNETTE_PROGRAMS, left_to_translation};
         use leonida_shader::emit::postfx::Strips;
         let of = |hash| {
-            [(false, false), (true, false), (false, true)]
-                .map(|(dof, heat_haze)| left_to_translation(hash, Strips { dof, heat_haze }))
+            [(false, false, false), (true, false, false), (false, true, false), (false, false, true)].map(
+                |(dof, heat_haze, vignette)| left_to_translation(hash, Left { strips: Strips { dof, heat_haze }, vignette }),
+            )
         };
-        assert_eq!(of(DEPTH_OF_FIELD_PROGRAM), [false, true, false]);
-        assert_eq!(of(HEAT_HAZE_PROGRAM), [false, false, true]);
-        assert_eq!(of(0x191e_caed_66ee_a3b1), [false; 3]);
+        assert_eq!(of(DEPTH_OF_FIELD_PROGRAM), [false, true, false, false]);
+        assert_eq!(of(HEAT_HAZE_PROGRAM), [false, false, true, false]);
+        for hash in VIGNETTE_PROGRAMS {
+            assert_eq!(of(hash), [false, false, false, true], "{hash:016x}");
+        }
+        assert_eq!(of(0x191e_caed_66ee_a3b1), [false; 4]);
+    }
+
+    /// A hand-written pixel program that draws a vignette is one the `no_vignette` option sets aside: without that the
+    /// option changes a translation nobody runs, and the picture keeps its dark corners.
+    #[test]
+    fn every_source_with_a_vignette_is_set_aside_by_the_option() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut with: Vec<u64> = std::fs::read_dir(&folder)
+            .expect("shaders/replace")
+            .flatten()
+            .filter_map(|file| {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let hash = name.strip_suffix(".hlsl")?.split('.').next()?.to_owned();
+                let source = std::fs::read_to_string(file.path()).ok()?;
+                source.to_ascii_lowercase().contains("vignette").then(|| u64::from_str_radix(&hash, 16).expect("a hash"))
+            })
+            .collect();
+        with.sort_unstable();
+        assert_eq!(with, super::VIGNETTE_PROGRAMS);
     }
 
     /// What a program of `shaders/replace` reads in group shared memory was waited for: a barrier of that memory
