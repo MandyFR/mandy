@@ -2069,6 +2069,13 @@ fn direct_what_was_worn_in_a_seat_is_not_the_next_ones() {
     host.to = us().0;
     assert!(until(&mut [&mut host], |p| p[0].hears_us() && there() == [FRIEND]));
     (forget_clothes(), forget_riders());
+    // Unless it is asked for, what a host says of it is not kept.
+    crate::hook::SAY_YES.take();
+    let one = Clothes { net_id: 8, model: 7, pieces: vec![[1, 2]], ..Clothes::default() };
+    host.send(Way::Straight(host.to), &ClothesPacket { host_peer_id: FRIEND, people: vec![one] }.encode());
+    go(&mut [&mut host], 100);
+    assert!(leonida_clothes_of(LookOf::itself(8)).is_none() && !clothes().any);
+    leonida_clothes_on_for_tests();
     let to = Way::Straight(host.to);
     let wears = |seat: Option<u8>| Clothes { net_id: 9, seat, model: 7, pieces: vec![[1, 2]], ..Clothes::default() };
     let all = [None, Some(0), Some(1), Some(2)].map(wears);

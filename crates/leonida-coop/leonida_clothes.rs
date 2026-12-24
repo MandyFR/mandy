@@ -874,6 +874,7 @@ mod leonida_clothes_tests {
         crate::coop::leonida_forget_looks_for_tests();
         crate::coop::leonida_the_hosts_streets_for_tests(true);
         crate::coop::leonida_named_for_tests(&[], &[]);
+        crate::coop::leonida_clothes_on_for_tests();
         t
     }
 
@@ -977,9 +978,9 @@ mod leonida_clothes_tests {
         over();
     }
 
-    /// `LEONIDA_ONLINE_CLOTHES=0`: nobody asks for them, nobody is dressed or waited for, and a host says nothing.
+    /// Without `LEONIDA_ONLINE_CLOTHES=1`: nobody asks for them, nobody is dressed or waited for, and a host says nothing.
     #[test]
-    fn turned_off_they_stay_as_the_title_made_them() {
+    fn unless_it_is_asked_for_they_stay_as_the_title_made_them() {
         let t = street();
         t.player(HERE);
         let theirs = t.make(Kind::Ped, at(30.0));
@@ -987,7 +988,7 @@ mod leonida_clothes_tests {
         let number = fake_title::number(theirs);
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some([(number, (false, theirs, number))].into_iter().collect());
         crate::coop::leonida_clothes_for_tests(outfit(1, 5));
-        SAY_NO.with_borrow_mut(|all| all.push("LEONIDA_ONLINE_CLOTHES"));
+        SAY_YES.take();
         let mut slots = [somebody(&t, 1, 40.0), somebody(&t, 2, 41.0)];
         assert!(slots.iter().all(|s| fake_title::is_there_for_all(s.ent_ptr)[1]), "nobody is waited for");
         updates(&t, &mut slots, 40);
@@ -997,7 +998,8 @@ mod leonida_clothes_tests {
             told.answers(BASE, &t.table, 9, 1_000, Instant::now()).people.len()
         };
         assert_eq!(answers(&mut LooksTold::default()), 0);
-        SAY_NO.take();
+        assert!(CLOTHING.lock().unwrap().is_none(), "nothing of it runs, nor says anything in the log");
+        crate::coop::leonida_clothes_on_for_tests();
         updates(&t, &mut slots, 12);
         assert_eq!((DRESSED.lock().unwrap().len(), answers(&mut LooksTold::default())), (1, 1), "it was that alone");
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;

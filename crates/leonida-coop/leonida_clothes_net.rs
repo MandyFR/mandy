@@ -22,11 +22,17 @@ fn clothes() -> std::sync::MutexGuard<'static, ClothesHeard> {
     CLOTHES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LEONIDA_ONLINE_CLOTHES=0`: what the host's people wear that has no key is neither told by this host nor asked for by this
-/// guest: they stand there in an outfit by chance, as before.
+/// Off until it was seen in the game: with `LEONIDA_ONLINE_CLOTHES=1` this host tells what its people wear that has no key, and
+/// this guest asks for it. Without, on either side, they stand there in an outfit by chance, as before.
 pub(crate) fn leonida_clothes_are_told() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::hook::leonida_stays_on(&ON, "LEONIDA_ONLINE_CLOTHES")
+    crate::hook::leonida_is_asked_for(&ON, "LEONIDA_ONLINE_CLOTHES")
+}
+
+/// The tests of it have it on.
+#[cfg(test)]
+pub(crate) fn leonida_clothes_on_for_tests() {
+    crate::hook::SAY_YES.with_borrow_mut(|all| all.push("LEONIDA_ONLINE_CLOTHES"));
 }
 
 /// What one of the host's people wears, if it was said.

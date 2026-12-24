@@ -438,7 +438,9 @@ impl LooksTold {
 fn step_what_they_look_like(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let now_ms = hook_monotonic_ms();
     hold_for_the_guests(base, rvas, host);
-    say_what_they_wear(base, rvas, now_ms);
+    if crate::coop::leonida_clothes_are_told() {
+        say_what_they_wear(base, rvas, now_ms);
+    }
     if !crate::coop::leonida_looks_are_told() && !crate::coop::leonida_clothes_are_told() {
         return;
     }
