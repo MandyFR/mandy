@@ -43834,8 +43834,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // Leonida: a vehicle of theirs that nobody was in: the one here blows up, and nothing beside it.
                 let told = owner_info.map_or([0; 2], |p| [p.spawned_veh_ptr, p.parked_veh_ptr]);
+                let spared = protect_local.then_some((ped, local_veh));
                 if cmd.explosion_tag & OF_A_VEHICLE != 0
-                    && blows_up_with(base, rvas, cmd.peer_id, told, cmd.pos, now_mono_ms)
+                    && (blows_up_with(base, rvas, cmd.peer_id, told, cmd.pos, now_mono_ms)
+                        || crate::coop::leonida_is_the_host(cmd.peer_id)
+                            && the_hosts_car_goes_up(base, rvas, cmd.pos, tick, local_veh, spared))
                 {
                     continue;
                 }
@@ -48891,7 +48894,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             // Real explosions sync via `EVT_EXPLOSION_EX`; here just cut the engine cleanly.
                             call_damage_proof(base, rvas, slot.ent_ptr, false);
                             apply_coop_remote_veh_engine_audio(base, rvas, slot.ent_ptr, false);
-                            the_hosts_car_blew_up(base, rvas, slot, tick, (ped, local_veh)); // Leonida.
+                            let spared = (!ff_enabled || local_passive).then_some((ped, local_veh)); // Leonida.
+                            the_hosts_car_blew_up(base, rvas, slot, tick, spared);
                         }
                         slot.applied_veh_flags |= vdiff;
                     }

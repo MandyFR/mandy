@@ -17,6 +17,11 @@ pub fn leonida_blast_is_mine(at: [f32; 3]) {
     all.push(at);
 }
 
+/// Whether player `id` is the one whose streets these are.
+pub fn leonida_is_the_host(id: u32) -> bool {
+    COOP_RUNTIME.try_lock().is_ok_and(|rt| speaks_for_host(&rt, id))
+}
+
 /// Whether `veh`, a vehicle of this game, is one the others have as well: in the streets a host shares, or one that a player
 /// of the session drove. (Not known at this moment: it is.)
 pub fn leonida_is_shared_vehicle(veh: u64) -> bool {
