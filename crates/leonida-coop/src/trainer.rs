@@ -7533,8 +7533,10 @@ pub(crate) struct Asked {
     /// How long it took to say, in microseconds: all of them, and the one that took longest.
     pub us: f32,
     pub longest_us: f32,
-    /// How many reads found nothing (`reads.rs`): for those nothing was asked.
+    /// How many reads found nothing (`reads.rs`): for those nothing was asked. And how many faults that took, some millionths
+    /// of a second each: none where it was known already.
     pub missed: u32,
+    pub faults: u32,
 }
 
 impl Asked {
@@ -7545,12 +7547,13 @@ impl Asked {
             us: self.us + other.us,
             longest_us: self.longest_us.max(other.longest_us),
             missed: self.missed + other.missed,
+            faults: self.faults + other.faults,
         }
     }
 }
 
 impl Asked {
-    pub(crate) const NOTHING: Self = Self { to_read: 0, to_write: 0, us: 0.0, longest_us: 0.0, missed: 0 };
+    pub(crate) const NOTHING: Self = Self { to_read: 0, to_write: 0, us: 0.0, longest_us: 0.0, missed: 0, faults: 0 };
 }
 
 // (Plain numbers, with nothing to do at the end of a thread, as below.)
@@ -7561,10 +7564,10 @@ pub(crate) fn take_asked() -> Asked {
     ASKED.take()
 }
 
-/// Leonida: a read of this thread found nothing (`reads.rs`).
+/// Leonida: a read of this thread found nothing, by so many faults (`reads.rs`).
 #[cold]
-pub(crate) fn count_missed() {
-    ASKED.set(ASKED.get().and(Asked { missed: 1, ..Asked::default() }));
+pub(crate) fn count_missed(faults: u32) {
+    ASKED.set(ASKED.get().and(Asked { missed: 1, faults, ..Asked::NOTHING }));
 }
 
 /// Called once per title main tick to advance tiered volatile page-cache TTLs without flushing
@@ -7679,7 +7682,7 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
         )
     };
     let us = began.elapsed().as_secs_f32() * 1_000_000.0;
-    ASKED.set(ASKED.get().and(Asked { to_read: u32::from(!need_write), to_write: u32::from(need_write), us, longest_us: us, missed: 0 }));
+    ASKED.set(ASKED.get().and(Asked { to_read: u32::from(!need_write), to_write: u32::from(need_write), us, longest_us: us, ..Asked::NOTHING }));
     if n == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize == 0 {
         return None;
     }
@@ -7782,7 +7785,7 @@ pub fn is_writable_range(addr: usize, len: usize) -> bool {
 }
 
 pub fn safe_read<T: Copy>(addr: usize) -> Option<T> {
-    // Leonida: nothing is asked of the system, which takes milliseconds to say (`reads.rs`); so in the two below.
+    // Leonida: in a session nothing is asked of the system, which takes milliseconds to say (`reads.rs`); so in the two below.
     if crate::reads::on() {
         let mut value = std::mem::MaybeUninit::<T>::uninit();
         // SAFETY: room for one `T`; it is one once all its bytes were taken, as below.
@@ -7813,6 +7816,19 @@ pub fn safe_read_bytes(addr: usize, dst: &mut [u8]) -> bool {
         return unsafe { crate::reads::copy(dst.as_mut_ptr(), addr, dst.len()) };
     }
     read_after_asking(addr, dst)
+}
+
+/// Leonida: what the runtime says of memory where a watched read found nothing: whether it was away for a moment only, and is
+/// there now (`reads.rs`).
+pub fn leonida_memory_comes_back(asks: fn(usize) -> bool) {
+    crate::reads::memory_comes_back(asks);
+}
+
+/// Leonida: a watched read, session or none and whatever the switch says, for the runtime's tests of its own fault handlers.
+#[doc(hidden)]
+pub fn leonida_reads_watched(addr: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: room for as many bytes; whatever `addr` is, the read is watched.
+    crate::reads::is_watched() && unsafe { crate::reads::copy(dst.as_mut_ptr(), addr, dst.len()) }
 }
 
 /// Leonida: the way before, with the system asked first.

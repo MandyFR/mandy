@@ -356,6 +356,7 @@ name = "leonida-coop"
 version = "2.2.0"
 dependencies = [
  "anyhow",
+ "leonida-core",
  "leonida-invite",
  "leonida-loader",
  "leonida-mp",

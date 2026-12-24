@@ -1730,32 +1730,10 @@ fn install_gap() {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // (The thread that makes a change touches none of its bytes.)
-        if CHANGING.get() != 0 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        use std::sync::atomic::Ordering::Relaxed;
         let (what, at) = (r.ExceptionInformation[0], r.ExceptionInformation[1]);
         const READ: usize = 0;
         const WRITE: usize = 1;
-        if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
-        let mut s = spans();
-        if held(&s) {
-            while held(&s) {
-                s = spans_wait(s, crate::stall::Doing::Handler, at);
-            }
-            drop(s);
-            VIEW_CALLS[6].fetch_add(1, Relaxed);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        // Looked at under the spans' lock: no change begins meanwhile.
-        let again = accessible(at, what == WRITE);
-        drop(s);
-        if again {
-            VIEW_CALLS[7].fetch_add(1, Relaxed);
+        if (what == READ || what == WRITE) && gap_is_over(at, what == WRITE) {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
@@ -1766,6 +1744,41 @@ fn install_gap() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_gap));
     });
+}
+
+/// An access (`write`, or a read) of `at` faulted: whether that was in the gap of a change of mapping, so that the
+/// instruction is to be run again. Waits for the end of a change under way there.
+fn gap_is_over(at: usize, write: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (The thread that makes a change touches none of its bytes.)
+    if CHANGING.get() != 0 || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
+        return false;
+    }
+    let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
+    let mut s = spans();
+    if held(&s) {
+        while held(&s) {
+            s = spans_wait(s, crate::stall::Doing::Handler, at);
+        }
+        drop(s);
+        VIEW_CALLS[6].fetch_add(1, Relaxed);
+        return true;
+    }
+    // Looked at under the spans' lock: no change begins meanwhile.
+    let again = accessible(at, write);
+    drop(s);
+    if again {
+        VIEW_CALLS[7].fetch_add(1, Relaxed);
+    }
+    again
+}
+
+/// For a reader of title memory that takes its own faults (`leonida_coop`'s `reads.rs`): whether `at`, where it found
+/// nothing, was in the gap of a change of mapping and is to be read again, after the wait for the change to end. Which of
+/// the two handlers is asked first depends on which was registered last ([`install_gap`] has this one serve everybody
+/// else).
+pub fn title_memory_comes_back(at: usize) -> bool {
+    gap_is_over(at, false)
 }
 
 /// What the runtime holds while it changes what title memory shows

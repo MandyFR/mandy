@@ -11,19 +11,24 @@
 //! and not in use, not to be read, a guard page, no address at all), with one difference to the good: memory that goes between
 //! the question and the read could end the game, and now it is one more read that found nothing.
 //!
+//! Some of the title's memory is away for a moment and comes back: to change one page of a view the runtime takes the whole
+//! view away and maps it again. A handler of the runtime's has whoever touches it wait and try again, but only if it is asked
+//! before the one here, which nothing fixes. So a read that finds nothing asks the runtime ([`memory_comes_back`]), and is
+//! done again if that was all.
+//!
 //! A read that finds nothing costs some microseconds, for the system has to find the handler. Who asks for the same page a
 //! third time within a moment is told no without another try ([`MISSED`]).
 //!
 //! Writes are not done this way: whether memory may be written is asked of the system as before (`trainer::safe_write`).
 //!
-//! `LEONIDA_ONLINE_READS=0`: the system is asked before each read, as before.
+//! In a session, with `LEONIDA_ONLINE_READS=1`. Without either the system is asked before each read, as before.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, EXCEPTION_RECORD,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery,
@@ -41,7 +46,8 @@ std::arch::global_asm!(
     ".section .text,\"xr\"",
     // Up to 64 bytes, from both ends towards the middle. It has no frame and keeps to the registers any function may use. A
     // number of 1, 2, 4, 8 or 16 bytes is taken by one instruction and stored by one: another thread of the title writes it
-    // meanwhile, and half of what it was is no number.
+    // meanwhile, and half of what it was is no number. 0: they were taken; or what the handler puts there, the address where
+    // nothing was.
     ".p2align 4",
     ".globl leonida_coop_read_short",
     ".def leonida_coop_read_short; .scl 2; .type 32; .endef",
@@ -103,7 +109,6 @@ std::arch::global_asm!(
     "ret",
     ".globl leonida_coop_read_short_missed",
     "leonida_coop_read_short_missed:",
-    "mov eax, 1",
     "ret",
     // More than that.
     ".p2align 4",
@@ -128,7 +133,6 @@ std::arch::global_asm!(
     "ret",
     ".globl leonida_coop_read_long_missed",
     "leonida_coop_read_long_missed:",
-    "mov eax, 1",
     "pop rsi",
     "pop rdi",
     "ret",
@@ -136,12 +140,12 @@ std::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    /// `(to, from, bytes)`, 1 to 64 of them: 0 if they were taken, 1 if something was not there, and nothing stored then.
-    fn leonida_coop_read_short(to: *mut u8, from: *const u8, bytes: usize) -> u32;
+    /// `(to, from, bytes)`, 1 to 64 of them: 0 if they were taken, or an address that is not there, and nothing stored then.
+    fn leonida_coop_read_short(to: *mut u8, from: *const u8, bytes: usize) -> usize;
     static leonida_coop_read_short_from: u8;
     static leonida_coop_read_short_missed: u8;
     /// The same for any number of them; what was taken before the first that is not there is stored.
-    fn leonida_coop_read_long(to: *mut u8, from: *const u8, bytes: usize) -> u32;
+    fn leonida_coop_read_long(to: *mut u8, from: *const u8, bytes: usize) -> usize;
     static leonida_coop_read_long_at: u8;
     static leonida_coop_read_long_missed: u8;
 }
@@ -169,28 +173,36 @@ unsafe fn guard_again(at: usize) {
     }
 }
 
+/// Where a read of memory that is not there was, if the fault is one. (The copies store into memory of ours too: a fault there
+/// is a fault of ours, and is reported as any other.)
+fn read_of(what: &EXCEPTION_RECORD) -> Option<usize> {
+    const READ: usize = 0;
+    let is_known = matches!(what.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR | STATUS_GUARD_PAGE_VIOLATION);
+    (is_known && what.NumberParameters >= 2 && what.ExceptionInformation[0] == READ).then_some(what.ExceptionInformation[1])
+}
+
 unsafe extern "system" fn found_nothing(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: what the system hands to a handler: the exception, and the registers of the thread that has it.
     unsafe {
         let (what, registers) = (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord);
-        let is = |code: NTSTATUS| what.ExceptionCode == code;
-        let guarded = is(STATUS_GUARD_PAGE_VIOLATION);
-        if !guarded && !is(EXCEPTION_ACCESS_VIOLATION) && !is(EXCEPTION_IN_PAGE_ERROR) {
-            return EXCEPTION_CONTINUE_SEARCH;
+        let Some((at, goes_on)) = read_of(what).zip(goes_on_at(registers.Rip as usize)) else { return EXCEPTION_CONTINUE_SEARCH };
+        if what.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION {
+            guard_again(at);
         }
-        let Some(goes_on) = goes_on_at(registers.Rip as usize) else { return EXCEPTION_CONTINUE_SEARCH };
-        if guarded && what.NumberParameters >= 2 {
-            guard_again(what.ExceptionInformation[1]);
-        }
-        registers.Rip = goes_on as u64;
+        (registers.Rip, registers.Rax) = (goes_on as u64, at.max(1) as u64);
         EXCEPTION_CONTINUE_EXECUTION
     }
 }
 
 /// Whether somebody watches the copies: without, none is tried.
-fn is_watched() -> bool {
+pub(crate) fn is_watched() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
     *IS.get_or_init(|| {
+        // (Handlers that commit what is touched leave these alone, whichever of us is asked first.)
+        leonida_core::watched::answer_for_themselves(
+            (&raw const leonida_coop_read_short_from) as usize,
+            (&raw const leonida_coop_read_long_missed) as usize,
+        );
         // SAFETY: it only ever moves a thread that is in one of the copies above, to where that copy says that it failed.
         let watched = !unsafe { AddVectoredExceptionHandler(1, Some(found_nothing)) }.is_null();
         if !watched {
@@ -200,19 +212,41 @@ fn is_watched() -> bool {
     })
 }
 
-/// Whether reads are done this way, and not by asking first.
+/// Whether reads are done this way, and not by asking first: in a session alone. (What else reads this way, the trainer's part
+/// of the engine, does as before without one.)
 #[inline]
 pub(crate) fn on() -> bool {
-    /// 0: not known yet. 1: they are. 2: they are not.
-    static ON: AtomicU8 = AtomicU8::new(0);
+    in_a_session() && are_wanted()
+}
+
+#[inline]
+fn in_a_session() -> bool {
+    // (All tests are in one, but one of them: with the switch set, the whole suite goes this way.)
     #[cfg(test)]
-    if !wanted() {
-        return false;
+    return tests::SESSION.get();
+    #[cfg(not(test))]
+    crate::coop::is_active()
+}
+
+#[inline]
+fn are_wanted() -> bool {
+    // (Each test says for itself what it wants.)
+    #[cfg(test)]
+    return wanted() && is_watched();
+    #[cfg(not(test))]
+    {
+        static ON: AtomicU8 = AtomicU8::new(0);
+        decided(&ON, wanted, is_watched)
     }
-    match ON.load(Ordering::Acquire) {
+}
+
+/// Whether they are wanted and can be, asked once. `known`: 0, not yet; 1, they are; 2, they are not.
+#[inline]
+fn decided(known: &AtomicU8, wanted: impl FnOnce() -> bool, can: impl FnOnce() -> bool) -> bool {
+    match known.load(Ordering::Acquire) {
         0 => {
-            let on = wanted() && is_watched();
-            ON.store(if on { 1 } else { 2 }, Ordering::Release);
+            let on = wanted() && can();
+            known.store(if on { 1 } else { 2 }, Ordering::Release);
             on
         }
         known => known == 1,
@@ -221,8 +255,19 @@ pub(crate) fn on() -> bool {
 
 fn wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    crate::hook::leonida_stays_on(&WANTED, "LEONIDA_ONLINE_READS")
+    crate::hook::leonida_is_asked_for(&WANTED, "LEONIDA_ONLINE_READS")
 }
+
+/// What the runtime says of an address where nothing was found: whether it was away for a moment, and is to be read again. It
+/// waits until it is back.
+static COMES_BACK: OnceLock<fn(usize) -> bool> = OnceLock::new();
+
+pub(crate) fn memory_comes_back(asks: fn(usize) -> bool) {
+    let _ = COMES_BACK.set(asks);
+}
+
+/// So often one read waits for memory that comes back, and goes again meanwhile: each time was a change of its own that ended.
+const COMES_BACK_AT_MOST: u32 = 100;
 
 /// Pages where nothing was found just now, each in the place of its number: the page, how often it was tried (two bits), and
 /// when, in the system's count of milliseconds, which goes on every 15 or so (its lowest 26 bits). All in one number, for all
@@ -241,6 +286,11 @@ fn missed(at: usize) -> (u64, &'static AtomicU64) {
 fn now() -> u64 {
     // SAFETY: no arguments; it reads the system's count.
     (unsafe { GetTickCount64() }) & MISSED_WHEN
+}
+
+/// A step of the session begins: the title went on since the one before, and what was not there may be.
+pub(crate) fn a_step_begins() {
+    MISSED.iter().for_each(|one| one.store(0, Ordering::Relaxed));
 }
 
 /// Whether it is known that there is nothing on the page of `at`.
@@ -273,36 +323,67 @@ pub(crate) unsafe fn copy(to: *mut u8, from: usize, bytes: usize) -> bool {
         return false;
     }
     if is_known_missed(from) {
-        crate::trainer::count_missed();
+        crate::trainer::count_missed(0);
         return false;
     }
-    // SAFETY: the room is the caller's word; whatever `from` is, the copies are watched ([`on`] was asked before).
-    let there = unsafe {
-        if bytes <= SHORT {
-            leonida_coop_read_short(to, from as *const u8, bytes) == 0
-        } else {
-            all_there(from, last) && leonida_coop_read_long(to, from as *const u8, bytes) == 0
-        }
-    };
-    if !there {
-        crate::trainer::count_missed();
-        if from / PAGE == last / PAGE {
-            note_missed(from);
+    // SAFETY: the room is the caller's word, so below; whatever `from` is, the copies are watched ([`on`] was asked before).
+    unsafe {
+        match take(to, from, bytes, last) {
+            0 => true,
+            missing => take_again(missing, to, from, bytes, last),
         }
     }
-    there
 }
 
-/// One byte of each page from the one of `first` to that of `last` can be read: a long copy that stops in the middle would
-/// have stored what is before.
-unsafe fn all_there(first: usize, last: usize) -> bool {
+/// 0, or an address where nothing was.
+///
+/// # Safety
+///
+/// As [`copy`]'s; the copies are watched.
+#[inline]
+unsafe fn take(to: *mut u8, from: usize, bytes: usize, last: usize) -> usize {
+    // SAFETY: the caller's word.
+    unsafe {
+        if bytes <= SHORT {
+            return leonida_coop_read_short(to, from as *const u8, bytes);
+        }
+        match first_missing(from, last) {
+            0 => leonida_coop_read_long(to, from as *const u8, bytes),
+            missing => missing,
+        }
+    }
+}
+
+/// Nothing was at `missing`: that counts unless the runtime says that it was away for a moment.
+#[cold]
+unsafe fn take_again(mut missing: usize, to: *mut u8, from: usize, bytes: usize, last: usize) -> bool {
+    let mut tries = 0;
+    while tries < COMES_BACK_AT_MOST {
+        tries += 1;
+        if !COMES_BACK.get().is_some_and(|comes_back| comes_back(missing)) {
+            note_missed(missing);
+            break;
+        }
+        // SAFETY: the caller's word.
+        missing = unsafe { take(to, from, bytes, last) };
+        if missing == 0 {
+            return true;
+        }
+    }
+    crate::trainer::count_missed(tries);
+    false
+}
+
+/// The first address, one of each page from the one of `first` to that of `last`, that cannot be read; 0: they all can. (A long
+/// copy that stops in the middle would have stored what is before.)
+unsafe fn first_missing(first: usize, last: usize) -> usize {
     if first / PAGE == last / PAGE {
-        return true;
+        return 0;
     }
     let mut one = 0u8;
-    let pages = std::iter::once(first).chain((first / PAGE + 1..=last / PAGE).map(|page| page * PAGE));
+    let mut pages = std::iter::once(first).chain((first / PAGE + 1..=last / PAGE).map(|page| page * PAGE));
     // SAFETY: one byte into one of ours.
-    pages.into_iter().all(|at| unsafe { leonida_coop_read_short(&mut one, at as *const u8, 1) } == 0)
+    pages.find_map(|at| Some(unsafe { leonida_coop_read_short(&mut one, at as *const u8, 1) }).filter(|at| *at != 0)).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -313,6 +394,11 @@ mod tests {
         MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
         PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
+
+    thread_local! {
+        /// This thread's test is in a session.
+        pub(super) static SESSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
 
     /// Pages of the test's own, set aside; those in use are filled with a byte that tells their place.
     struct Pages(usize);
@@ -539,6 +625,8 @@ mod tests {
         let mut tries = || unsafe { copy(value.as_mut_ptr(), at + 8, 8) };
         let known = (0..1_000).find(|_| !tries() && is_known_missed(at));
         assert!(known.is_some(), "it is known after the second in the same moment");
+        // (That of another page is not.)
+        assert!(!is_known_missed(at + PAGE) && !is_known_missed(at - PAGE));
         pages.is(9, PAGE_READWRITE);
         std::thread::sleep(std::time::Duration::from_millis(40));
         assert!(!is_known_missed(at) && tries());
@@ -552,7 +640,7 @@ mod tests {
         const OVER: &str = "the reads are over";
         if std::env::var_os(CHILD).is_some() {
             leonida_loader::report_crashes();
-            assert!(on());
+            assert!(is_watched());
             let pages = Pages::new();
             pages.is(3, PAGE_READWRITE | PAGE_GUARD);
             let mut into = [0u8; 200];
@@ -578,9 +666,38 @@ mod tests {
         assert!(of_the_other.contains("first-chance exception") && !child.status.success(), "{of_the_other}");
     }
 
-    /// `LEONIDA_ONLINE_READS=0` asks the system, and this way does not.
+    /// Only a read of the copies is theirs to answer for: not a fault of what they store into, and not one of anybody else's.
     #[test]
-    fn the_switch_goes_back_to_asking() {
+    fn a_fault_that_is_no_read_of_theirs_is_left_alone() {
+        use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
+        let copies = [
+            ((&raw const leonida_coop_read_short_from) as usize + 8, (&raw const leonida_coop_read_short_missed) as usize),
+            ((&raw const leonida_coop_read_long_at) as usize, (&raw const leonida_coop_read_long_missed) as usize),
+        ];
+        let answer = |code: NTSTATUS, does: usize, rip: usize| {
+            let mut what = EXCEPTION_RECORD { ExceptionCode: code, NumberParameters: 2, ..Default::default() };
+            what.ExceptionInformation[..2].copy_from_slice(&[does, 0x7FF0_0000]);
+            let mut registers = CONTEXT { Rip: rip as u64, Rax: 5, ..Default::default() };
+            let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut what, ContextRecord: &mut registers };
+            // SAFETY: what a handler is given, made up here; there is no guard page at that address.
+            let says = unsafe { found_nothing(&mut info) };
+            (says == EXCEPTION_CONTINUE_EXECUTION).then_some((registers.Rip as usize, registers.Rax))
+        };
+        let [reads, writes, runs] = [0, 1, 8];
+        for (rip, goes_on) in copies {
+            for code in [EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, STATUS_GUARD_PAGE_VIOLATION] {
+                assert_eq!(answer(code, reads, rip), Some((goes_on, 0x7FF0_0000)));
+                assert_eq!(answer(code, writes, rip), None, "what they store into is ours");
+                assert_eq!(answer(code, runs, rip), None);
+                assert_eq!(answer(code, reads, goes_on + 64), None, "of somebody else's code");
+            }
+            assert_eq!(answer(0xC000_001D_u32 as NTSTATUS, reads, rip), None, "no such instruction");
+        }
+    }
+
+    /// `LEONIDA_ONLINE_READS=1` does not ask the system, in a session; without either it is asked.
+    #[test]
+    fn the_switch_and_a_session_end_the_asking() {
         let pages = Pages::new();
         let at = pages.is(1, PAGE_READONLY);
         let is = u64::from_ne_bytes(std::array::from_fn(|i| Pages::byte(at + i)));
@@ -594,17 +711,53 @@ mod tests {
             assert!(trainer::safe_read::<u64>(pages.at(2)).is_none());
             trainer::take_asked()
         };
+        let asks = |asked: trainer::Asked| asked.to_read >= 2 && asked.missed == 0;
+        if std::env::var_os("LEONIDA_ONLINE_READS").is_none() {
+            assert!(asks(asked_for()), "it is off");
+        }
+        crate::hook::SAY_YES.with_borrow_mut(|all| all.push("LEONIDA_ONLINE_READS"));
         let now = asked_for();
         assert_eq!((now.to_read, now.to_write, now.missed), (0, 0, 1));
-        crate::hook::SAY_NO.with_borrow_mut(|all| all.push("LEONIDA_ONLINE_READS"));
-        let before = asked_for();
-        crate::hook::SAY_NO.with_borrow_mut(|all| all.clear());
-        assert!(before.to_read >= 2 && before.missed == 0, "{before:?}");
+        SESSION.set(false);
+        assert!(asks(asked_for()), "there is no session");
+        SESSION.set(true);
         // Whether it may be written is asked either way.
         trainer::take_asked();
         assert!(!trainer::safe_write::<u64>(at, 1));
         assert_eq!(trainer::take_asked().to_write, 1);
         assert_eq!(trainer::safe_read::<u64>(at), Some(is));
+        crate::hook::SAY_YES.with_borrow_mut(|all| all.clear());
+    }
+
+    /// Whether they are on is asked once, and both the player and the system have to say yes.
+    #[test]
+    fn they_are_on_if_they_are_wanted_and_can_be() {
+        for (wants, can) in [(true, true), (true, false), (false, true), (false, false)] {
+            let known = AtomicU8::new(0);
+            assert_eq!(decided(&known, || wants, || can), wants && can);
+            assert_eq!(decided(&known, || unreachable!(), || unreachable!()), wants && can, "asked once");
+        }
+        // Without the player's word nobody is registered.
+        assert!(!decided(&AtomicU8::new(0), || false, || unreachable!()));
+    }
+
+    /// An object that is made in the next step where a dead pointer led in the one before is there at once.
+    #[test]
+    fn what_was_missed_in_one_step_is_tried_in_the_next() {
+        let pages = Pages::new();
+        let at = pages.at(7);
+        assert!(is_watched());
+        let mut value = [0u8; 8];
+        // SAFETY: room of ours.
+        let mut tries = || unsafe { copy(value.as_mut_ptr(), at, 8) };
+        for _ in 0..50 {
+            (0..1_000).find(|_| !tries() && is_known_missed(at)).expect("it is known");
+            pages.is(7, PAGE_READWRITE);
+            a_step_begins();
+            assert!(tries());
+            // SAFETY: a page of ours.
+            unsafe { VirtualFree(at as *mut _, PAGE, MEM_DECOMMIT) };
+        }
     }
 
     /// Not a test: what each way costs here. `cargo test --release -p leonida-coop reads -- --ignored --nocapture`

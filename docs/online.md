@@ -489,9 +489,9 @@ making the host's cars and people, who sits in the cars, moving them, this playe
 the streets, what they look like, doors and things, and the rest (`crates/leonida-coop/leonida_costs.rs`). Then how much of it
 the thread had the processor for, how often and how long it asked the system what memory it may read or write, and how long it
 waited for the session. A step of more than 20 ms has a line of its own, `one step of the session took ... ms`, at most one in
-ten seconds. The game's memory is read without asking first whether it is there: Windows walks a region page by page to say so,
-milliseconds for those of the game (`crates/leonida-coop/src/reads.rs`; `LEONIDA_ONLINE_READS=0` asks, as before). Whether it may
-be written is asked as ever. That the title makes characters itself, later in its update, is not in it. To see it without a
+ten seconds. Before the game's memory is read Windows is asked whether it is there, and to say so it walks a region page by page,
+milliseconds for those of the game. With `LEONIDA_ONLINE_READS=1` nothing is asked, in a session, and a read of what is not there
+says so itself (`crates/leonida-coop/src/reads.rs`). Whether it may be written is asked either way. That the title makes characters itself, later in its update, is not in it. To see it without a
 second game in a full street:
 `test_player --heberge SECRET --scenario rue --modeles FILE` (`crates/leonida-mp/examples/test_player/crowd.rs`). Or a real
 street: `test_player --invite INVITATION --scenario passager --enregistre FILE` writes down what a real host tells, and

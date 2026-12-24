@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use leonida_coop::invite::{self, Found, Why};
 use leonida_coop::menu::BRIDGE;
-use leonida_coop::{config, coop, hook, trainer::RvaTable};
+use leonida_coop::{config, coop, hook, trainer, trainer::RvaTable};
 use leonida_core::i18n::{format, text as t};
 
 /// The switch: on unless `LEONIDA_ONLINE` is `0` (or `off`).
@@ -259,6 +259,8 @@ fn attach(settings: &Path) -> Result<(), String> {
         coop::set_accept_summons(true);
         coop::set_lobby_public(false);
         coop::leonida_share_traffic(shares_traffic(shares_everything()));
+        // What the engine reads may be away for a moment, while the runtime changes a view of title memory.
+        trainer::leonida_memory_comes_back(leonida_gpu::title_memory_comes_back);
         hook::leonida_attach(title.base as u64, table);
         hook::leonida_gets_in_and_out(title.gets_into, title.gets_out);
         hook::leonida_lamps(title.lamps, title.set_lamps);

@@ -171,7 +171,7 @@ impl Costs {
             "online: the session's step takes {:.2} ms of an update, {:.1} ms at the worst, over the last {}: {} (on average, and at \
              the worst); {:.2} ms of it on the processor; the system was asked {:.1} times what memory may be read and {:.1} times \
              what may be written, {:.2} ms ({:.1}), {:.1} ms for the longest answer; {:.1} reads found \
-             nothing; the session was waited for {:.2} ms ({:.1})",
+             nothing, {:.1} of them by a fault; the session was waited for {:.2} ms ({:.1})",
             each(self.sum.iter().sum()),
             self.longest,
             self.updates,
@@ -183,6 +183,7 @@ impl Costs {
             self.asked_worst_ms,
             self.asked.longest_us / 1_000.0,
             each(f64::from(self.asked.missed)),
+            each(f64::from(self.asked.faults)),
             each(self.waited),
             self.waited_worst,
         )
@@ -205,7 +206,7 @@ impl Costs {
         let unsaid = std::mem::take(&mut self.long_unsaid);
         Some(format!(
             "online: one step of the session took {:.1} ms, {:.1} of them on the processor: {}; the system was asked {} times what \
-             memory may be read and {} times what may be written, {:.1} ms, {:.1} for the longest answer; {} reads found nothing; \
+             memory may be read and {} times what may be written, {:.1} ms, {:.1} for the longest answer; {} reads found nothing, {} of them by a fault; \
              the session was waited for {:.1} ms; {unsaid} other steps \
              of more than {LONG_STEP_MS:.0} ms since the last such line",
             took.all_ms,
@@ -216,6 +217,7 @@ impl Costs {
             asked.us / 1_000.0,
             asked.longest_us / 1_000.0,
             asked.missed,
+            asked.faults,
             took.beside.waited_ms,
         ))
     }
@@ -263,6 +265,7 @@ struct StepBegan {
 fn a_step_begins() -> StepBegan {
     // (What this thread asked and waited for before is not the step's.)
     _ = (trainer::take_asked(), crate::lock::this_thread_waited());
+    crate::reads::a_step_begins();
     let began = StepBegan { at: Instant::now(), counts: processor_counts() };
     let mut costs = costs();
     (costs.is_in, costs.now) = (Some((Part::Rest, began.at)), [0.0; PARTS.len()]);
@@ -313,7 +316,7 @@ mod leonida_costs_tests {
         for i in 1..=100u32 {
             costs.now[..3].copy_from_slice(&[0.5, 0.25, if i == 60 { 8.0 } else { 1.0 }]);
             let all_ms = if i == 60 { 9.5 } else { 2.5 };
-            let asked = trainer::Asked { to_read: 3, to_write: 1, us: if i == 60 { 5_000.0 } else { 0.0 }, longest_us: 4_000.0, missed: 2 };
+            let asked = trainer::Asked { to_read: 3, to_write: 1, us: if i == 60 { 5_000.0 } else { 0.0 }, longest_us: 4_000.0, missed: 2, faults: 1 };
             let beside = Beside { asked, waited_ms: 0.0 };
             let [long, line] = costs.update_over(Took { all_ms, ran_ms: 1.0, beside }, 1_000 + 100 * u64::from(i));
             assert_eq!(long, None);
@@ -322,7 +325,7 @@ mod leonida_costs_tests {
         let said = said.expect("after ten seconds");
         for part in [
             "takes 2.57 ms", "9.5 ms at the worst", "the last 100", "people 0.50 (0.5)", "cars 0.25 (0.2)", "them 1.07 (8.0)",
-            "rest 0.75 (0.8)", "1.00 ms of it on the processor", "asked 3.0 times", "and 1.0 times", "0.05 ms (5.0), 4.0 ms for the longest answer; 2.0 reads found nothing;",
+            "rest 0.75 (0.8)", "1.00 ms of it on the processor", "asked 3.0 times", "and 1.0 times", "0.05 ms (5.0), 4.0 ms for the longest answer; 2.0 reads found nothing, 1.0 of them by a fault;",
             "waited for 0.00 ms (0.0)",
         ] {
             assert!(said.contains(part), "{part} in: {said}");
@@ -335,7 +338,7 @@ mod leonida_costs_tests {
     fn a_long_step_is_said_once_in_ten_seconds_with_what_took_it() {
         let mut costs = Costs::new();
         costs.update_over(step_of(1.0), 1_000);
-        let asked = trainer::Asked { to_read: 12, to_write: 0, us: 80_000.0, longest_us: 21_300.0, missed: 7 };
+        let asked = trainer::Asked { to_read: 12, to_write: 0, us: 80_000.0, longest_us: 21_300.0, missed: 7, faults: 6 };
         let long = Took { all_ms: 89.0, ran_ms: 84.0, beside: Beside { asked, waited_ms: 1.5 } };
         let mut said = Vec::new();
         for at_ms in [1_100, 1_200, 1_300, 11_050, 11_200] {
@@ -347,7 +350,7 @@ mod leonida_costs_tests {
         let [Some(first), None, None, None, Some(second)] = &said[..] else { panic!("{said:?}") };
         for part in [
             "took 89.0 ms, 84.0 of them on the processor: what they look like 85.0, this player 3.0, the rest 1.0;",
-            "asked 12 times what memory may be read and 0 times", "80.0 ms, 21.3 for the longest answer; 7 reads found nothing;", "waited for 1.5 ms", "; 0 other steps",
+            "asked 12 times what memory may be read and 0 times", "80.0 ms, 21.3 for the longest answer; 7 reads found nothing, 6 of them by a fault;", "waited for 1.5 ms", "; 0 other steps",
         ] {
             assert!(first.contains(part), "{part} in: {first}");
         }

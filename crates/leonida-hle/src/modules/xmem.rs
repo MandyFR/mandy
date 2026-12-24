@@ -856,6 +856,10 @@ pub fn alias_pool_pages(count: usize) {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 || r.ExceptionInformation[0] > 1 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // A read of the online engine's down a pointer that may be dead: it is answered « nothing there », and takes no page.
+        if leonida_core::watched::answers_for_itself(r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         let at = r.ExceptionInformation[1];
         // Whether the page is the pool's is read from the host's own record
         // of it, with no lock: the mapping table is held across a whole
@@ -3027,5 +3031,149 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+}
+
+/// The online engine's reads of title memory (`leonida_coop`, `reads.rs`) take their own faults, and handlers of this layer
+/// serve the same faults for the title. Windows asks the one that was registered last first: each case is a process of its
+/// own, with the two registered in one order or in the other.
+#[cfg(test)]
+mod watched_reads_tests {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const CASE: &str = "LEONIDA_TEST_WATCHED_READS";
+    const DONE: &str = "watched reads child done";
+    const VIEW: usize = 8;
+
+    fn reads(at: usize) -> Option<u64> {
+        let mut bytes = [0; 8];
+        leonida_coop::trainer::leonida_reads_watched(at, &mut bytes).then(|| u64::from_ne_bytes(bytes))
+    }
+
+    /// Registers the engine's handler.
+    fn engine_reads() {
+        let ours = 0x5EA5_u64;
+        assert_eq!(reads(&raw const ours as usize), Some(ours));
+    }
+
+    fn state(at: usize) -> u32 {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space into a value of ours.
+        unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        info.State
+    }
+
+    /// A view of some pages in one, each marked with its place; and pages to put in the place of the first.
+    fn a_view() -> (usize, [usize; VIEW], usize) {
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), VIEW * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_NOACCESS) as usize;
+        assert_ne!(at, 0);
+        let (mut pages, mut other, mut count, mut one) = ([0; VIEW], [0; 1], VIEW, 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut one, other.as_mut_ptr()), 1);
+        assert!(!XMemMapPhysicalPages(at as *mut c_void, VIEW, pages.as_ptr()).is_null());
+        (at, pages, other[0])
+    }
+
+    /// One thread changes the first page of a view, which takes the whole view away and maps it again, all the time; this one
+    /// reads the others, which do not change. How often it found nothing, and how often it read.
+    fn reads_beside_changes(nothing_is_enough: bool) -> (u32, u32) {
+        let (at, pages, other) = a_view();
+        for k in 1..VIEW {
+            // SAFETY: a page just mapped there, read-write.
+            unsafe { ((at + k * PAGE) as *mut u64).write(0x1000 + k as u64) };
+        }
+        let over = AtomicBool::new(false);
+        let (mut nothing, mut read) = (0, 0);
+        std::thread::scope(|on| {
+            on.spawn(|| {
+                while !over.load(Relaxed) {
+                    assert!(!XMemMapPhysicalPages(at as *mut c_void, 1, &other).is_null());
+                    assert!(!XMemMapPhysicalPages(at as *mut c_void, VIEW, pages.as_ptr()).is_null());
+                }
+            });
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(1_500) && !(nothing_is_enough && nothing > 0) {
+                for k in 1..VIEW {
+                    match reads(at + k * PAGE) {
+                        Some(is) => assert_eq!(is, 0x1000 + k as u64),
+                        None => nothing += 1,
+                    }
+                    read += 1;
+                }
+            }
+            over.store(true, Relaxed);
+        });
+        (nothing, read)
+    }
+
+    /// Runs only as a process of its own ([`the_engines_reads_and_the_layers_handlers`]).
+    #[test]
+    fn watched_reads_child() {
+        let Ok(case) = std::env::var(CASE) else { return };
+        let (what, engine_first) = case.split_once(", ").map(|(what, order)| (what, order == "the engine first")).unwrap();
+        if what == "a view that changes" {
+            leonida_coop::trainer::leonida_memory_comes_back(leonida_gpu::title_memory_comes_back);
+        }
+        if engine_first {
+            engine_reads();
+        }
+        match what {
+            "a view that changes" | "a view that changes and nobody says so" => {
+                // (The first change registers the runtime's handler.)
+                a_view();
+                engine_reads();
+                let told = what == "a view that changes";
+                let (nothing, read) = reads_beside_changes(!told);
+                println!("{case}: nothing {nothing} times of {read}");
+                assert_eq!(nothing == 0, told || engine_first, "{nothing} of {read}");
+            }
+            "the alias pool" => {
+                const POOL: usize = 3;
+                alias_pool_pages(POOL);
+                engine_reads();
+                let at = XMemVirtualAlloc(std::ptr::null_mut(), POOL * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_NOACCESS) as usize;
+                let (mut pages, mut count) = ([0; POOL], POOL);
+                assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+                assert!(!XMemMapPhysicalPages(at as *mut c_void, POOL, pages.as_ptr()).is_null());
+                assert_eq!(state(at), MEM_RESERVE, "the pool has no memory");
+                assert_eq!((reads(at + 8), state(at)), (None, MEM_RESERVE), "and takes none for a pointer that leads there");
+                // SAFETY: the pool's handler commits the page for whoever else touches it.
+                assert_eq!((unsafe { (at as *const u64).read_volatile() }, state(at)), (0, MEM_COMMIT));
+            }
+            "the heap on demand" => {
+                // SAFETY: new address space.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+                assert_ne!(at, 0);
+                leonida_gpu::wcdemand::reserved(at, 4 * PAGE, PAGE_READWRITE);
+                engine_reads();
+                assert_eq!((reads(at + 8), state(at)), (None, MEM_RESERVE));
+                // SAFETY: the heap's handler commits the page for whoever else touches it.
+                assert_eq!((unsafe { (at as *const u64).read_volatile() }, state(at)), (0, MEM_COMMIT));
+            }
+            _ => panic!("{case}"),
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn the_engines_reads_and_the_layers_handlers() {
+        let mut failed = Vec::new();
+        for what in ["a view that changes", "a view that changes and nobody says so", "the alias pool", "the heap on demand"] {
+            for order in ["the engine first", "the layer first"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "modules::xmem::watched_reads_tests::watched_reads_child", "--nocapture"])
+                    .env(CASE, format!("{what}, {order}"))
+                    .output()
+                    .unwrap();
+                let (text, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                if !out.status.success() || !text.contains(DONE) {
+                    failed.push(format!("{what}, {order}: {text}{errors}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
