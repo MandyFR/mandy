@@ -39,11 +39,13 @@ pub(crate) fn leonida_say_pins(own: Vec<u32>) {
     pins().own = own;
 }
 
-/// The same of all the other players, by their last word.
+/// The same of all the other players, by their last word: one of each player's after the other, so that whoever has room for
+/// some of them alone has some of everybody's.
 pub(crate) fn leonida_pins_of_the_others() -> Vec<u32> {
     let now_ms = coop_now_ms();
     let all = pins();
-    all.others.iter().filter(|o| now_ms.saturating_sub(o.1) < PINS_FOR_MS).flat_map(|o| o.0.net_ids.iter().copied()).collect()
+    let of = || all.others.iter().filter(|o| now_ms.saturating_sub(o.1) < PINS_FOR_MS).map(|o| &o.0.net_ids);
+    (0..PINS_MOST).flat_map(|i| of().filter_map(move |ids| ids.get(i).copied())).collect()
 }
 
 /// The session is over.
