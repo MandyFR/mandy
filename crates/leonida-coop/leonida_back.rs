@@ -27,7 +27,7 @@ impl View {
                 (one.word, one.times) = (None, 0);
                 again[0] += 1;
             }
-            (one.colours_ms, one.state_ms) = (0, 0);
+            one.state_ms = 0;
             again[1] += u32::from(one.lean.is_said_again());
             let harm = &one.state.harm;
             let is_harmed = harm.has_any_damage() || harm.doors_open_mask != 0 || harm.lights_state_mask & LAMPS_ON != 0;
