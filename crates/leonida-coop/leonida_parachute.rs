@@ -44,7 +44,7 @@ const IS_PARACHUTING: u32 = 0x44;
 const FOR_GOOD: u16 = 0xFFFF;
 /// The sort the title lends its own characters for a jump, those who follow their leader and those its scripts have jump. It
 /// is counted nowhere, and taken off them again once they stand; the player's own is another.
-const LENT: u32 = 8;
+const LENT_SORT: u32 = 8;
 
 /// The title's calls for it.
 #[derive(Clone, Copy)]
@@ -147,7 +147,7 @@ impl AirCalls {
     /// be asked again costs nothing while the pack is loaded.
     fn lends_one(&self, rvas: &RvaTable, ped: u64) {
         if self.part_of(rvas, ped).is_none() {
-            (self.put_on)(ped, 0, 0, LENT); // (The part is made with the first.)
+            (self.put_on)(ped, 0, 0, LENT_SORT); // (The part is made with the first.)
         }
         let Some(part) = self.part_of(rvas, ped) else { return };
         let at = (part + WORN_MARKS) as usize;
@@ -155,7 +155,7 @@ impl AirCalls {
             trainer::safe_write::<u32>(at, marks | PACK_IS_SHOWN);
         }
         if !self.worn_by(rvas, ped).pack {
-            (self.put_on)(ped, 1, 0, LENT);
+            (self.put_on)(ped, 1, 0, LENT_SORT);
         }
     }
 
@@ -445,8 +445,8 @@ mod leonida_parachute_tests {
         for worn in [READY, BARE] {
             let told = |high: bool| {
                 let mut c = Canopy::of(1, 2);
-                let mut next = |ms| c.next(AIR_OPEN, AIR_NONE, worn, || high, 1_000 + ms);
-                (0..60_000).step_by(16).filter_map(|ms| next(ms)).collect::<Vec<_>>()
+                let mut next = |ms: u64| c.next(AIR_OPEN, AIR_NONE, worn, || high, 1_000 + ms);
+                (0..60_000u64).step_by(16).filter_map(|ms| next(ms)).collect::<Vec<_>>()
             };
             assert!(told(false).is_empty(), "it landed a moment before its player");
             let told = told(true);
@@ -649,7 +649,8 @@ mod leonida_parachute_tests {
             let all = ["is lent one", "jumps", "opens", "is cut", "opens", "lands", "is taken off"];
             assert_eq!(went.words(), all, "{went:?}");
             assert!(went.when("opens") - 3_000 <= 200 && went.when("is cut") - 12_000 <= 60, "{went:?}");
-            assert!(went.free_beside_ms <= 400 && went.off_m < 1.5, "{went:?}");
+            // (No more off than they fall in one update, at thirty metres a second, and a hand.)
+            assert!(went.free_beside_ms <= 400 && went.off_m < 30.0 / fps as f32 + 0.2, "{went:?}");
             assert!(went.when("is taken off") - went.when("lands") <= 4_000, "{went:?}");
         }
     }
