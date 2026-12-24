@@ -32302,7 +32302,8 @@ fn read_veh_damage_snapshot(
                 if trainer::safe_read::<u8>((lc + hb_off) as usize).unwrap_or(0) != 0 {
                     lights_mask |= crate::coop::VEH_LIGHT_ON_HIGHBEAMS;
                 }
-                if (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
+                // Leonida: that mark is no foot on the brake (`leonida_controls.rs`).
+                if !brake_lamps_are_the_titles() && (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
                     lights_mask |= crate::coop::VEH_LIGHT_ON_BRAKES;
                 }
             }
@@ -32450,6 +32451,7 @@ fn apply_remote_veh_damage_snapshot(
             set_fb(veh, u8::from(hb_on));
         }
         if (ldiff & crate::coop::VEH_LIGHT_ON_BRAKES) != 0
+            && !brake_lamps_are_the_titles() // Leonida.
             && rvas.fn_get_veh_lights_comp != 0
             && rvas.fn_veh_set_brake_lights != 0
         {
@@ -32599,7 +32601,8 @@ fn read_local_veh_controls_and_flags(base: u64, rvas: &RvaTable, veh: u64) -> (f
             headlights = trainer::safe_read::<u8>((lc + hl_off) as usize).unwrap_or(0) != 0
                 || trainer::safe_read::<u8>((lc + frc_off) as usize).unwrap_or(0) != 0;
             highbeams = trainer::safe_read::<u8>((lc + hb_off) as usize).unwrap_or(0) != 0;
-            if (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
+            // Leonida: nor is it here.
+            if !brake_lamps_are_the_titles() && (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
                 brake_lights = true;
             }
         }
@@ -32833,6 +32836,7 @@ fn apply_remote_veh_controls_and_flags(
                 }
             }
             if (changed & crate::coop::VEH_FLAG_BRAKE_LIGHTS) != 0
+                && !brake_lamps_are_the_titles() // Leonida: the brake is written above.
                 && rvas.fn_veh_set_brake_lights != 0
             {
                 let brk = u8::from((veh_flags & crate::coop::VEH_FLAG_BRAKE_LIGHTS) != 0);

@@ -10,6 +10,19 @@
 //
 // Here each is written as what it is, over whatever the title would have a driver of its own do.
 
+// The lamps at the back are part of it. The title lights them itself, wherever it draws a vehicle's lamps, for as long as its
+// brake is down at all: the very control that is written here. What the engine had for them is something else. The mark it
+// read says that all of a vehicle's lamps are to be made anew at their next update, which then takes it off; and the function
+// it called has that done, and puts something of its own on each lamp or takes it off. So a friend was said to brake when their
+// lamps were made anew, for whatever reason, and all lamps of their car here were each time that they did brake; and of each
+// car of the host's streets that mark was told among its harm.
+
+/// `LEONIDA_ONLINE_BRAKE_LAMPS=0`: with the mark and the function as before.
+fn brake_lamps_are_the_titles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    stays_on(&ON, "LEONIDA_ONLINE_BRAKE_LAMPS")
+}
+
 /// How a control is written: it takes the place of what others write at this update.
 const IN_PLACE: u32 = 1;
 /// As the engine did: added to what there is.
@@ -221,6 +234,55 @@ mod leonida_controls_tests {
         write(0, VEH_CTRL_CHAN_THROTTLE, &CtrlChanVal { val: 1.0, flags: 0, _pad: [0; 2] }, 0, 0);
         work_the_controls(BASE, &t.table, car, &Controls::default());
         assert_eq!(update(), [0.0; 4]);
+    }
+
+    /// What a player does at the wheel, by way of their game's own reading and a packet, is what the car that stands for theirs
+    /// has: the wheel to the same side and as far, for it is read and written as one and the same value; and the brake, by
+    /// which the title lights the lamps at the back. That their lamps are to be made anew says nothing of the brake, and those
+    /// of the car here are not made anew for it.
+    #[test]
+    fn the_wheel_and_the_brake_are_here_as_at_their_players() {
+        static LAMPS: [AtomicU64; 0x100] = [const { AtomicU64::new(0) }; 0x100];
+        static MADE_ANEW: AtomicU32 = AtomicU32::new(0);
+        const IS_TO_BE_MADE_ANEW: u64 = 2;
+        extern "system" fn lamps_of(_: u32) -> u64 {
+            LAMPS.as_ptr() as u64
+        }
+        extern "system" fn makes_anew(_: u64, _: u8) {
+            MADE_ANEW.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn wheel(_: u64) -> f32 {
+            KEPT.lock().unwrap().there[0]
+        }
+        extern "system" fn brake(_: u64) -> f32 {
+            KEPT.lock().unwrap().there[2]
+        }
+        let mut t = title();
+        let car = car(&mut t);
+        let of = |f: *const ()| f as u64 - BASE;
+        t.table.fn_get_veh_lights_comp = of(lamps_of as *const ());
+        t.table.fn_veh_set_brake_lights = of(makes_anew as *const ());
+        t.table.fn_veh_ctrl_get_steering = of(wheel as *const ());
+        t.table.fn_veh_ctrl_get_brake = of(brake as *const ());
+        MADE_ANEW.store(0, Ordering::SeqCst);
+        for (steer, down) in [(0.62, 0.0), (-0.62, 0.0), (0.0, 0.8), (-0.2, 0.3), (0.0, 0.0), (0.05, 1.0)] {
+            for mark in [0, IS_TO_BE_MADE_ANEW] {
+                LAMPS[0x584 / 8].store(mark << (8 * (0x584 % 8)), Ordering::SeqCst);
+                KEPT.lock().unwrap().there = [steer, 0.0, down, 0.0];
+                let (veh_steer_rad, veh_throttle_brake, veh_flags) = read_local_veh_controls_and_flags(BASE, &t.table, car);
+                let harm = read_veh_damage_snapshot(BASE, &t.table, car, true);
+                assert_eq!(harm.lights_state_mask & crate::coop::VEH_LIGHT_ON_BRAKES, 0, "that is no harm");
+                let kind = menyoo_mp_proto::PKT_STATE;
+                let said = crate::coop::CoopPacket { kind, peer_id: 7, veh_steer_rad, veh_throttle_brake, veh_flags, ..Default::default() };
+                let Some(menyoo_mp_proto::MycpPacket::State(heard)) = menyoo_mp_proto::MycpPacket::decode(&said.encode()) else {
+                    panic!("a player's packet")
+                };
+                let [has_steer, _, has_brake, _] = told(&t, car, heard.veh_steer_rad, heard.veh_throttle_brake, heard.veh_flags, false);
+                assert!((has_steer - steer).abs() < 0.01 && (has_brake - down).abs() < 0.01, "{steer} {down}: {has_steer} {has_brake}");
+                assert_eq!(heard.veh_flags & crate::coop::VEH_FLAG_BRAKE_LIGHTS != 0, down > 0.0, "{down}, the mark {mark}");
+            }
+        }
+        assert_eq!(MADE_ANEW.load(Ordering::SeqCst), 0, "all lamps of it were made anew");
     }
 
     #[test]
