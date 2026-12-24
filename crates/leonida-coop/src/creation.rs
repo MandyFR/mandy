@@ -17,7 +17,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-/// Updates a model may take to arrive before it is given up ([`Queue::model_wait`]), and before it is asked again.
+/// Updates a model may take to arrive, once the title was asked for it, before it is given up ([`Queue::model_wait`]), and
+/// before it is asked again.
 pub const MODEL_WAIT: u64 = 1500;
 pub const MODEL_RETRY: u64 = 3600;
 /// Updates the title may take to make what was asked of it.
@@ -91,8 +92,11 @@ struct Entry {
 struct Wait {
     key: u64,
     model: u64,
+    /// When it was given up.
     since: u64,
     last: u64,
+    /// How many updates the title has been asked for it.
+    waited: u64,
     given_up: bool,
 }
 
@@ -325,26 +329,31 @@ impl Queue {
     }
 
     /// Whether the model wanted for `key` is worth waiting for still. Called each time it is asked for and has not
-    /// arrived.
-    pub fn model_wait(&mut self, key: u64, model: u64) -> ModelWait {
+    /// arrived. `asked`: the title has been asked for it. Only so many are asked for at a time, and with a street of two
+    /// hundred people the last ones stood in line for longer than a model may take: that is not counted.
+    pub fn model_wait(&mut self, key: u64, model: u64, asked: bool) -> ModelWait {
         let now = self.now;
+        let anew = Wait { key, model, since: now, last: now, waited: 0, given_up: false };
         let Some(w) = self.waits.iter_mut().find(|w| w.key == key) else {
-            self.waits.push(Wait { key, model, since: now, last: now, given_up: false });
+            self.waits.push(anew);
             return ModelWait::Keep;
         };
-        w.last = now;
+        let passed = now - std::mem::replace(&mut w.last, now);
         if w.model != model {
-            *w = Wait { key, model, since: now, last: now, given_up: false };
+            *w = anew;
             return ModelWait::Keep;
         }
         if w.given_up {
             if now - w.since >= MODEL_RETRY {
-                *w = Wait { key, model, since: now, last: now, given_up: false };
+                *w = anew;
                 return ModelWait::Keep;
             }
             return ModelWait::Given;
         }
-        if now - w.since >= MODEL_WAIT {
+        if asked {
+            w.waited += passed;
+        }
+        if w.waited >= MODEL_WAIT {
             w.given_up = true;
             w.since = now;
             return ModelWait::GiveUp;
@@ -466,9 +475,9 @@ pub fn cancel(key: u64) {
     flush(&mut q);
 }
 
-pub fn model_wait(key: u64, model: u64) -> ModelWait {
+pub fn model_wait(key: u64, model: u64, asked: bool) -> ModelWait {
     let mut q = queue();
-    let out = q.model_wait(key, model);
+    let out = q.model_wait(key, model, asked);
     sync(&q);
     out
 }
@@ -753,7 +762,7 @@ mod tests {
         q.begin_update();
         let b = q.next(0, all).unwrap();
         q.asked(b.key, 2);
-        assert_eq!(q.model_wait(99, MODEL), ModelWait::Keep);
+        assert_eq!(q.model_wait(99, MODEL, true), ModelWait::Keep);
         let keys = q.clear();
         assert_eq!(keys, vec![PLAYER, PLAYER2, 99, WS, WS2]);
         assert_eq!(q.len(), 0);
@@ -812,7 +821,7 @@ mod tests {
         let mut given = 0;
         for _ in 0..MODEL_WAIT + 200 {
             q.begin_update();
-            match q.model_wait(WS, 0xBAD) {
+            match q.model_wait(WS, 0xBAD, true) {
                 ModelWait::GiveUp => given_up += 1,
                 ModelWait::Given => given += 1,
                 ModelWait::Keep => {}
@@ -826,9 +835,48 @@ mod tests {
         // Asked again after a while.
         for _ in 0..MODEL_RETRY {
             q.begin_update();
-            q.model_wait(WS, 0xBAD);
+            q.model_wait(WS, 0xBAD, true);
         }
-        assert_eq!(q.model_wait(WS, 0xBAD), ModelWait::Keep);
+        assert_eq!(q.model_wait(WS, 0xBAD, true), ModelWait::Keep);
+    }
+
+    /// A hundred and sixty models, sixteen asked for at a time, two hundred updates each: the last ones stand in line for longer than a
+    /// model may take, and none is given up. One that never comes is, by the updates it was asked for alone.
+    #[test]
+    fn standing_in_line_is_no_wait_for_a_model() {
+        let mut q = Queue::new();
+        let mut asked: Vec<(u64, u64)> = Vec::new();
+        let mut waits: Vec<u64> = (1..=160).collect();
+        let mut updates = 0;
+        while !waits.is_empty() && updates < 10_000 {
+            q.begin_update();
+            updates += 1;
+            asked.iter_mut().for_each(|a| a.1 += 1);
+            for came in asked.extract_if(.., |a| a.1 >= 200) {
+                q.model_ready(came.0);
+                waits.retain(|key| *key != came.0);
+            }
+            for key in &waits {
+                let is_asked = asked.iter().any(|a| a.0 == *key);
+                assert_eq!(q.model_wait(*key, *key, is_asked), ModelWait::Keep, "{key} after {updates}");
+                if !is_asked && asked.len() < 16 {
+                    asked.push((*key, 0));
+                }
+            }
+        }
+        assert!(waits.is_empty() && updates > MODEL_WAIT, "{updates}");
+        // In line for as long, then asked for by turns, and it never comes.
+        let mut was_asked = 0;
+        for update in 0..20_000 {
+            q.begin_update();
+            let is_asked = update > 3_000 && update % 1_000 < 480;
+            was_asked += u64::from(is_asked);
+            if q.model_wait(7_000, 1, is_asked) == ModelWait::GiveUp {
+                assert_eq!(was_asked, MODEL_WAIT);
+                return;
+            }
+        }
+        panic!("it was never given up");
     }
 
     #[test]
@@ -837,12 +885,12 @@ mod tests {
         q.begin_update();
         for _ in 0..MODEL_WAIT - 1 {
             q.begin_update();
-            assert_eq!(q.model_wait(PLAYER, MODEL), ModelWait::Keep);
+            assert_eq!(q.model_wait(PLAYER, MODEL, true), ModelWait::Keep);
         }
         q.model_ready(PLAYER);
         for _ in 0..MODEL_WAIT - 1 {
             q.begin_update();
-            assert_eq!(q.model_wait(PLAYER, MODEL), ModelWait::Keep);
+            assert_eq!(q.model_wait(PLAYER, MODEL, true), ModelWait::Keep);
         }
     }
 

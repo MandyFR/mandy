@@ -1657,6 +1657,26 @@ fn direct_only_players_of_the_session_are_in_a_race() {
     assert_eq!(std::mem::take(&mut rt.race_first_finish_ms), 11);
 }
 
+/// Two words of a host that tells all come between two updates of a slow guest: all of both is kept, the newest place of
+/// each; and what there is no room for is counted.
+#[test]
+fn all_that_comes_at_once_of_the_hosts_streets_is_kept() {
+    let some = |ids: std::ops::Range<u32>, x: f32| -> Vec<WorldSyncEntity> {
+        ids.map(|net_id| WorldSyncEntity { net_id, is_veh: net_id % 2 == 0, model_hash: 7, pos: [x, 0.0, 0.0], ..WorldSyncEntity::default() })
+            .collect()
+    };
+    let mut there = Vec::new();
+    assert_eq!(merge_streets(&mut there, some(1..151, 1.0), streets_at_once()), 0);
+    assert_eq!(merge_streets(&mut there, some(100..301, 2.0), streets_at_once()), 0);
+    assert_eq!(there.len(), 300);
+    assert!(there.iter().all(|e| e.pos[0] == if e.net_id < 100 { 1.0 } else { 2.0 }));
+    // As many as a host tells one guest in all have room.
+    assert!(streets_at_once() >= 540 + 440 + 40);
+    let mut there = Vec::new();
+    assert_eq!(merge_streets(&mut there, some(1..151, 1.0), WORLD_SYNC_MAX_TOTAL), 22);
+    assert_eq!(there.len(), WORLD_SYNC_MAX_TOTAL);
+}
+
 /// Three hundred of the host's cars and three hundred people for a guest that takes all: a list in parts, that is one when
 /// all came. A guest of an older game, beside them, gets the list it always got, and reads it.
 #[test]
