@@ -901,6 +901,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        leonida_gpu::storage_reads_free(move || leonida_gpu::lock_is_free(&scheduler.lanes));
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         let explicit = std::env::var("LEONIDA_DSTORAGE_WORKERS")
@@ -974,7 +975,7 @@ fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
 
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
-        // (A wait for it that lasts is said, with who had it.)
+        // (A wait for it that lasts is said, with who took it last.)
         let lanes = leonida_gpu::WatchedLock::Reads.lock(&self.lanes);
         #[cfg(test)]
         level::tests::note(level::tests::At::Locked);
@@ -3809,11 +3810,16 @@ mod queue_tests {
     }
 
     /// The scheduler's own workers: never below the title's threads with its lock, nor as a read lands, one that
-    /// failed too; and below them while they read, unless the read has waited.
+    /// failed too; and below them while they read, unless the read has waited. (Not with fewer than three workers, as on
+    /// a small processor: the first two run a read into a mip buffer above the title's threads, [`shield`].)
     #[test]
     fn a_worker_is_below_the_title_for_its_read_alone() {
         use level::tests::{At, forget, lowest};
         let _alone = alone_on_the_scheduler();
+        if scheduler().is_none_or(|scheduler| scheduler.lock().primary_workers < 3) {
+            println!("skipped: fewer than three storage workers");
+            return;
+        }
         let _one = mip_buffers();
         let q = queue_for_test();
         let source = [3u8; 64];
