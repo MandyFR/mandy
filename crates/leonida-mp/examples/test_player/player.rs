@@ -369,7 +369,7 @@ impl Player {
             riding: None,
             placed: None,
             wears: Wears::new(config.outfit),
-            throws: Throws::new(config.object),
+            throws: Throws::new(config.object, config.weapon),
             burning: Burning::default(),
             spoken: Spoken::default(),
             news: Vec::new(),
@@ -764,11 +764,16 @@ impl Player {
         if fights {
             state.action_flags |= ACT_MELEE;
         }
-        if self.scenario == Scenario::Throw
-            && let Some((weapon, does, to)) = self.throws.arm(t, (host_pos, host_looks))
-        {
-            (state.weapon_hash, state.aim_pos) = (weapon, to);
-            state.action_flags |= does;
+        if self.scenario == Scenario::Throw {
+            let (weapon, does) = self.throws.arm(t, (host_pos, host_looks));
+            state.weapon_hash = weapon;
+            if let Some((does, to)) = does {
+                state.action_flags |= does;
+                state.aim_pos = to;
+                // (Who throws faces that way, and stays so.)
+                self.heading = (state.pos[0] - to[0]).atan2(to[1] - state.pos[1]).to_degrees();
+                state.heading_deg = self.heading;
+            }
         }
         if self.wears.as_the_host() {
             // Of the same person: a piece made for the other's body is not in the game for this one.
