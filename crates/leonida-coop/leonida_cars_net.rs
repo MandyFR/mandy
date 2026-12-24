@@ -15,7 +15,8 @@ pub(crate) use menyoo_mp_proto::cars::{LookOf, CarLook};
 const LOOKS_ASKED_EVERY_MS: u64 = 60;
 const LOOKS_ASKED_ANYWAY_MS: u64 = 4_000;
 /// A guest that has not said so for this long is one whose game does not.
-const LOOKS_TAKEN_FOR_MS: u64 = 15_000;
+/// (Longer than a player is silent before they are taken for gone: what they were told is forgotten with it.)
+const LOOKS_TAKEN_FOR_MS: u64 = 25_000;
 /// A player's own vehicle: said again this soon after a change, three times in all, and then this often.
 const OWN_LOOK_SOON_MS: u64 = 150;
 const OWN_LOOK_EVERY_MS: u64 = 4_000;

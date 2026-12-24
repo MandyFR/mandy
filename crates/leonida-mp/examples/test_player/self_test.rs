@@ -4,7 +4,7 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use leonida_invite::Secret;
-use leonida_mp::{BagKind, Offer, OfferKind, PED_APPEARANCE_FLAG_STRIPPED, Reply, ThingKind};
+use leonida_mp::{BagKind, Offer, OfferKind, PED_APPEARANCE_FLAG_STRIPPED, Reply, ThingKind, VEH_DMG_FLAG_REPAIRED, VEH_DMG_FLAG_WRECKED};
 
 use crate::player::{
     CAR, FALLS_HIGH, HEIGHTS_STEP, HELICOPTER, JUMP_HIGH, PISTOL, PROTAGONISTS, Player, RADIUS_ON_FOOT, RADIUS_WITH_CAR,
@@ -66,6 +66,13 @@ const CASES: &[Case] = &[
         seconds: 12,
         players: 1,
         check: drive,
+    },
+    Case {
+        title: "epave",
+        scenario: Scenario::Wreck,
+        seconds: 24,
+        players: 1,
+        check: wreck,
     },
     Case {
         title: "usure",
@@ -408,14 +415,33 @@ fn aim(_: &[Player], guests: &[Guest]) -> Result<(), String> {
 }
 
 fn drive(_: &[Player], guests: &[Guest]) -> Result<(), String> {
-    let g = &guests[0];
-    stays_at(g, RADIUS_WITH_CAR)?;
+    stays_at(&guests[0], RADIUS_WITH_CAR)?;
+    drives_between_walks(&guests[0])
+}
+
+fn drives_between_walks(g: &Guest) -> Result<(), String> {
     ensure(
         g.driving > 100 && g.walking > 100,
         "il doit conduire, à pied avant et après",
     )?;
     ensure(g.cars == [CAR], "véhicule inattendu")?;
     ensure(g.said_bye, "départ non annoncé")
+}
+
+fn wreck(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    drives_between_walks(g)?;
+    // A wreck stands where it burned out, and the host strolls on: half a metre a second, for six seconds.
+    let strolls = 0.5 * 6.0 + 0.5;
+    ensure(
+        (g.near - RADIUS_WITH_CAR).abs() < strolls && (g.far - RADIUS_WITH_CAR).abs() < strolls && g.far - g.near > 1.0,
+        &format!("de {:.1} à {:.1} m de l'hôte", g.near, g.far),
+    )?;
+    // It blows up, is whole again, and both are said more than once.
+    let mut said = guests[0].harms.clone();
+    let times = said.len();
+    said.dedup();
+    ensure(said == [VEH_DMG_FLAG_WRECKED, VEH_DMG_FLAG_REPAIRED] && times >= 6, &format!("dit {times} fois : {said:?}"))
 }
 
 fn wear(players: &[Player], guests: &[Guest]) -> Result<(), String> {

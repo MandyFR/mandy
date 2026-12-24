@@ -28,6 +28,8 @@ struct Without {
     /// When it is given another, and how often it was.
     due_ms: u64,
     given: u8,
+    /// How often it was given what to throw, of those: whatever was in vain before does not count for that.
+    filled: u8,
 }
 
 static WITHOUT: Mutex<Vec<Without>> = Mutex::new(Vec::new());
@@ -94,7 +96,7 @@ fn another_to_throw(base: u64, rvas: &RvaTable, (peer, ped): (u32, u64), weapon:
     }
     let Some(is) = all.iter_mut().find(|w| (w.peer, w.ped, w.weapon) == (peer, ped, weapon)) else {
         all.retain(|w| w.peer != peer);
-        all.push(Without { peer, ped, weapon, lacks: lack, due_ms: now_ms + WITHOUT_MS, given: 0 });
+        all.push(Without { peer, ped, weapon, lacks: lack, due_ms: now_ms + WITHOUT_MS, given: 0, filled: 0 });
         return;
     };
     // (The one that was asked for is there: it is taken in the hand at once.)
@@ -102,8 +104,11 @@ fn another_to_throw(base: u64, rvas: &RvaTable, (peer, ped): (u32, u64), weapon:
     if now_ms < is.due_ms && !is_there {
         return;
     }
-    if lack == Lacks::WhatToThrow && is.given >= FILLED_MOST {
-        return;
+    if lack == Lacks::WhatToThrow {
+        if is.filled >= FILLED_MOST {
+            return;
+        }
+        is.filled += 1;
     }
     is.given = is.given.saturating_add(1);
     is.due_ms = now_ms + GIVEN_AGAIN_MS * u64::from(is.given.min(LATER_MOST));
@@ -284,6 +289,26 @@ mod leonida_another_tests {
         *pockets() = Pockets { empty: true, bottles: 0, gun: false, chosen: BOTTLE, comes_in: 0, given: 0 };
         assert_eq!(goes_on(&table, ped, BOTTLE, true, 20_000, 30_000), None);
         assert_eq!(pockets().given, u32::from(FILLED_MOST));
+    }
+
+    /// On a ladder it takes nothing in its hand, however often it is told to; on its feet again with an empty hand it is given
+    /// what to throw all the same.
+    #[test]
+    fn a_hand_that_took_nothing_for_a_while_is_filled_after() {
+        extern "system" fn takes_nothing(_ped: u64, _weapon: u32, _: u8, _: i32, _: u8, _: u8, _: u32) {}
+        let (t, mut table, ped) = friend();
+        table.fn_get_ped_held_weapon_obj = in_the_hand as *const () as u64 - BASE;
+        table.fn_get_script_handle_for_entity = t.table.fn_get_script_handle_for_entity;
+        table.fn_inv_add_weapon_ammo = fills as *const () as u64 - BASE;
+        table.fn_equip_ped_weapon = takes_nothing as *const () as u64 - BASE;
+        *pockets() = Pockets { empty: true, bottles: 0, gun: false, chosen: 0xFA57, comes_in: 0, given: 0 };
+        assert_eq!(goes_on(&table, ped, BOTTLE, true, 1_000, 15_000), None);
+        let tried = WITHOUT.lock().unwrap()[0];
+        assert!(tried.given >= FILLED_MOST && tried.lacks == Lacks::TheHand && pockets().given == 0, "{tried:?}");
+        pockets().chosen = BOTTLE;
+        assert!(goes_on(&table, ped, BOTTLE, true, 16_000, 15_000).is_some());
+        assert_eq!(pockets().given, 1);
+        forget_who_is_without();
     }
 
     /// The title gives none, for whatever reason: it is asked now and then, and not at each look for the rest of the session.
