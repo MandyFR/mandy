@@ -177,7 +177,7 @@ fn drivers_wanted(
     may_drive: impl Fn(u64) -> bool,
 ) -> Drivers {
     let seated: Vec<u64> = COOP_WS_DRIVER_PEDS.try_lock().map(|all| all.iter().map(|d| d.1).collect()).unwrap_or_default();
-    let is_wreck = |s: &&CoopWorldSyncSlot| s.is_veh && s.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0;
+    let is_wreck = |s: &&CoopWorldSyncSlot| s.is_veh && is_a_wreck_there(s);
     let wrecks: std::collections::BTreeSet<u32> = slots.iter().filter(is_wreck).map(|s| s.net_id).collect();
     // (The host's got out: so does the one here, wherever the car is.)
     let cars: Vec<DrivenCar> = slots
@@ -1103,12 +1103,22 @@ mod leonida_drivers_tests {
     fn nobody_is_made_for_a_wreck() {
         let mut s = Street::new();
         let (wreck, burns) = (s.car(40.0), s.car(50.0));
-        s.slots[0].veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        s.slots[0].veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED | crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE;
         s.updates(20);
         let was = s.sits(burns, 0);
-        s.slots[1].veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        s.slots[1].veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED | crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE;
         s.updates(20);
         assert!(s.sits(wreck, 0).is_none() && was.is_some() && s.sits(burns, 0) == was, "{:x?}", s.asked);
+    }
+
+    /// An older host says that each of its cars whose engine runs is a wreck: half of those that went by had nobody in them.
+    #[test]
+    fn a_car_that_only_has_the_mark_of_a_wreck_is_driven() {
+        let mut s = Street::new();
+        let car = s.car(40.0);
+        s.slots[0].veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        s.updates(20);
+        assert!(s.sits(car, 0).is_some(), "{:x?}", s.asked);
     }
 
     /// The title took a car of the host's away, and made another where it was.

@@ -144,7 +144,7 @@ fn share_the_fate_of_the_hosts(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyn
             }
         }
         // (A wreck at the host's has whoever was in it when it blew up.)
-        let wreck = || slots.iter().any(|s| s.is_veh && s.net_id == car && s.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0);
+        let wreck = || slots.iter().any(|s| s.is_veh && s.net_id == car && is_a_wreck_there(s));
         let alone = is_dead && !died && !wreck();
         if dead_alone_for(ped, entity_number(rvas, ped), alone, now_ms) >= DEAD_ALONE_MS {
             note_undone();
@@ -255,7 +255,7 @@ mod leonida_riders_harm_tests {
             let number = fake_title::number(was);
             fake_title::set_health_to(was, 0.0);
             if wreck {
-                s.slots[0].veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+                s.slots[0].veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED | crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE;
             }
             s.updates(80);
             assert!(s.sits(car, 0) == Some(was) && fake_title::number(was) == number, "what this player did may be on its way");

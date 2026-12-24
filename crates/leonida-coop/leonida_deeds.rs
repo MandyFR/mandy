@@ -176,7 +176,7 @@ fn no_longer_kept_from_harm(base: u64, rvas: &RvaTable, entity: u64) {
 /// The engine of one of the host's cars here: what this player did to it is announced, and the rest undone.
 fn street_car_harm(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, player: [f32; 3], tick: u64, now_ms: u64) {
     // (What is left of a wreck burns out by itself; one that blew up by the host's word may not be said to be one yet.)
-    if (slot.veh_flags | slot.applied_veh_flags) & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0 {
+    if is_a_wreck_there(slot) {
         return;
     }
     let burns = slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE != 0;
@@ -261,13 +261,24 @@ static REMADE_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// Nor one the player stands beside, on foot: they may have its door in their hand.
 const AT_ITS_DOOR_M: f32 = 3.0;
 
+/// Whether one of the host's cars is a wreck there: the host told of its explosion, or says that it is one and that it burns.
+/// Its mark alone is not enough: an older host has it on each car whose engine runs, and none of those burns.
+fn is_a_wreck_there(slot: &CoopWorldSyncSlot) -> bool {
+    use crate::coop::{WORLD_ENT_FLAG_VEH_ON_FIRE as BURNS, WORLD_ENT_FLAG_VEH_WRECKED as WRECK};
+    slot.applied_veh_flags & WRECK != 0 || slot.veh_flags & (WRECK | BURNS) == WRECK | BURNS
+}
+
+/// The mark of a wreck where it is not believed, for what is done by the marks of a car of the host's.
+fn wreck_not_believed(slot: &CoopWorldSyncSlot) -> u8 {
+    if is_a_wreck_there(slot) { 0 } else { crate::coop::WORLD_ENT_FLAG_VEH_WRECKED }
+}
+
 /// Whether one of the host's cars blew up here alone. Its health can be given back, but it stays black, and drove on so.
 fn street_car_is_lost(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> bool {
     if !harm_has_a_doer()
         || !near(slot.target_pos, player, REMADE_WITHIN_M)
         || slot.is_mission
         || slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0
-        || rvas.fn_get_veh_damage_comp == 0
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, slot.ent_ptr)
     {
         return false;
@@ -276,11 +287,7 @@ fn street_car_is_lost(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
         return false;
     }
     let number = entity_number(rvas, slot.ent_ptr);
-    // SAFETY: the title's own look-up, by the number of a vehicle, as in `set_engine_health`.
-    let part_of: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_veh_damage_comp) as usize) };
-    let part = if number == 0 { 0 } else { part_of(number) };
-    let is = part > 0x10000 && trainer::safe_read::<u8>((part + 0x10) as usize).is_some_and(|marks| marks & 4 != 0);
+    let is = has_blown_up(base, rvas, slot.ent_ptr);
     if is {
         say_what_wrecked(base, rvas, slot, player, now_ms);
     }
@@ -321,10 +328,10 @@ fn stands_up_again(
     (at, heading, goes): ([f32; 3], f32, [f32; 3]),
     now_ms: u64,
 ) -> bool {
-    use crate::coop::{WORLD_ENT_FLAG_HAS_DRIVER, WORLD_ENT_FLAG_VEH_WRECKED};
+    use crate::coop::WORLD_ENT_FLAG_HAS_DRIVER;
     let told = crate::coop::leonida_lean_of(slot.net_id);
-    let marks = slot.veh_flags & (WORLD_ENT_FLAG_HAS_DRIVER | WORLD_ENT_FLAG_VEH_WRECKED);
-    let drives = marks == WORLD_ENT_FLAG_HAS_DRIVER && !near(goes, [0.0; 3], ON_ITS_WHEELS_M_S);
+    let driven = slot.veh_flags & WORLD_ENT_FLAG_HAS_DRIVER != 0 && !is_a_wreck_there(slot);
+    let drives = driven && !near(goes, [0.0; 3], ON_ITS_WHEELS_M_S);
     if !harm_has_a_doer() || told.is_none() && !drives {
         return false;
     }
@@ -361,6 +368,8 @@ fn the_hosts_car_blew_up(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, t
     if let Some((ped, vehicle)) = spared {
         shield_from_blast(base, rvas, ped, vehicle);
     }
+    let marked = slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0;
+    say_blown_up(rvas, slot.ent_ptr, if marked { "the host's is a wreck that burns" } else { "the host told of its explosion" }, 0);
     blow_up(base, rvas, slot.ent_ptr);
 }
 
@@ -721,6 +730,45 @@ mod leonida_deeds_tests {
         forget_harm(BASE, &t.table);
     }
 
+    /// From the host's own car to the guest's: one whose engine runs, and one that blew up. `goes_up` is the guest's title.
+    #[test]
+    fn a_car_of_the_hosts_that_starts_stays_whole_and_one_that_blew_up_goes_up_once() {
+        use crate::coop::{WORLD_ENT_FLAG_VEH_ON_FIRE as BURNS, WORLD_ENT_FLAG_VEH_WRECKED as WRECK};
+        let mut t = title();
+        t.table.leonida_set_rva("vehicle_blow_up", goes_up as *const () as u64 - BASE);
+        WENT_UP.lock().unwrap().clear();
+        *deeds() = Deeds::NONE;
+        forget_harm(BASE, &t.table);
+        let [hosts, here] = [8.0, 20.0].map(|m| t.make(Kind::Vehicle, at(m)));
+        let mut its = slot(here, true);
+        // (As the session's own step does with the marks it hears.)
+        let hears = |its: &mut CoopWorldSyncSlot, flags: u8, tick: u64| {
+            its.veh_flags = flags;
+            let news = its.veh_flags & !its.applied_veh_flags & !wreck_not_believed(its);
+            if news & WRECK != 0 {
+                the_hosts_car_blew_up(BASE, &t.table, its, tick, None);
+            }
+            its.applied_veh_flags |= news;
+            std::mem::take(&mut *WENT_UP.lock().unwrap())
+        };
+        fake_title::set_ignition(hosts, false);
+        assert_eq!(vehicle_state(BASE, &t.table, hosts).flags & WRECK, 0);
+        fake_title::set_ignition(hosts, true);
+        let flags = vehicle_state(BASE, &t.table, hosts).flags;
+        assert_eq!((flags & WRECK, hears(&mut its, flags, 100)), (0, vec![]), "it starts, and is no wreck");
+        // An older host says that it is one.
+        assert_eq!(hears(&mut its, WRECK, 110), []);
+        assert!(!is_a_wreck_there(&its) && its.applied_veh_flags & WRECK == 0);
+        // It blows up.
+        fake_title::set_wreck(hosts, true);
+        let flags = vehicle_state(BASE, &t.table, hosts).flags;
+        assert_eq!(flags & WRECK, WRECK);
+        assert_eq!(hears(&mut its, flags | BURNS, 120), [here]);
+        assert_eq!((hears(&mut its, flags | BURNS, 130), hears(&mut its, flags, 140)), (vec![], vec![]), "once");
+        assert!(is_a_wreck_there(&its), "though it has burnt out");
+        forget_harm(BASE, &t.table);
+    }
+
     /// It blew up here alone: it is made again, once the host had the time to say that its own did too.
     #[test]
     fn a_wreck_that_is_none_at_the_hosts_is_made_again() {
@@ -809,7 +857,7 @@ mod leonida_deeds_tests {
         assert_eq!(looks(&its, 9.0, 13_000, 13_400), None);
         // One that stands at the host's, or is a wreck there, may lie there too.
         assert_eq!(looks(&its, 0.0, 14_000, 16_000), None);
-        its.veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        its.veh_flags |= crate::coop::WORLD_ENT_FLAG_VEH_WRECKED | crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE;
         assert_eq!(looks(&its, 9.0, 17_000, 19_000), None);
         assert!(up() < -0.99);
     }

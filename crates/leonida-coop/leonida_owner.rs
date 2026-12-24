@@ -54,6 +54,24 @@ pub(crate) const OF_A_VEHICLE: i32 = 0x80;
 /// The one here is this near to where theirs blew up.
 const BLOWS_UP_WITH_M: f32 = 2.0;
 
+/// In an entity's own part for what destroys it: that it blew up. The title's function that blows a vehicle up looks at it
+/// first, does nothing when it is set, and sets it (`0x37fd370`).
+const BLEW_UP: u64 = 0x60;
+
+/// Whether the title has blown `veh` up. (The engine read `[0x50572a0 + 0x10] & 4` for that, which says that the ignition is
+/// on: in a game by itself 50 vehicles had that mark, all that went among them, and none had blown up. So each car that was
+/// started was a wreck for the others, whose games blew it up.)
+fn has_blown_up(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    let number = entity_number(rvas, veh);
+    if veh <= 0x10000 || number == 0 || rvas.fn_get_entity_damage_comp == 0 {
+        return false;
+    }
+    // SAFETY: the title's own look-up by number, that only reads its tables.
+    let part_of: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_get_entity_damage_comp) as usize) };
+    let part = part_of(number);
+    part > 0x10000 && trainer::safe_read::<u8>((part + BLEW_UP) as usize).is_some_and(|mark| mark != 0)
+}
+
 /// Whether the title has all of `veh` still: one it is taking away keeps its number and its place in the tables for some
 /// updates while its parts go, and is not to be touched meanwhile (`leonida_removal.rs`).
 fn is_all_there(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
@@ -132,6 +150,7 @@ fn blows_up_with(base: u64, rvas: &RvaTable, peer: u32, told: [u64; 2], at: [f32
     };
     tell_the_gates();
     let _ = call_damage_proof(base, rvas, veh, false);
+    say_blown_up(rvas, veh, "a player told of the explosion of a vehicle they had left", 0);
     blow_up(base, rvas, veh);
     true
 }
@@ -305,6 +324,8 @@ struct Theirs {
     blown_up_ms: Option<u64>,
     /// It was blown up here as well: it looks it.
     burnt: bool,
+    /// They say that it is a wreck, and sat at its wheel alive as they said so.
+    doubted: bool,
 }
 
 static THEIRS: Mutex<Vec<Theirs>> = Mutex::new(Vec::new());
@@ -356,6 +377,8 @@ struct TheirVehicle {
     /// They are at its wheel; and they say what becomes of it (not of one they made appear and nobody took yet).
     driven: bool,
     told: bool,
+    /// They are alive.
+    lives: bool,
     /// Where they have it, and how it goes.
     at: [f32; 3],
     goes: [f32; 3],
@@ -395,6 +418,7 @@ fn vehicles_of_the_others(
             spares_me: blocked(p),
             driven,
             told: true,
+            lives: !p.is_dead,
             at: if driven { p.interp_veh_pos } else { p.parked_veh_pos },
             goes: if driven { p.vel } else { [0.0; 3] },
         })
@@ -427,6 +451,7 @@ fn becomes_theirs(base: u64, rvas: &RvaTable, all: &mut Vec<Theirs>, peer: u32, 
         had: false,
         blown_up_ms: None,
         burnt: false,
+        doubted: false,
     });
     if harm_is_the_owners() {
         let _ = call_damage_proof(base, rvas, veh, true);
@@ -507,8 +532,14 @@ fn step_harm(base: u64, rvas: &RvaTable, now: &HarmNow) {
         // (The last word is of the vehicle they have now.)
         let its = |w: &&Word| w.peer == t.owner && (w.net_id == 0 || t.net_id == 0 || w.net_id == t.net_id);
         let has_it = now.vehicles.iter().find(|v| (v.peer, v.veh, v.told) == (t.owner, t.veh, true));
-        if let Some((v, word)) = has_it.zip(words.iter().find(its)).filter(|(_, w)| w.said_ms != t.of_ms) {
-            show_harm(base, rvas, &mut t, word, now, v.spares_me);
+        if let Some((v, word)) = has_it.zip(words.iter().find(its)) {
+            // (Who blows up with their vehicle dies of it, some updates after they said so. Who gets out alive was in none.)
+            let late = now.now_ms.saturating_sub(word.said_ms) >= JUST_SAID_MS;
+            let died = t.doubted && !v.lives;
+            t.doubted &= v.lives && v.driven && !late;
+            if word.said_ms != t.of_ms || died {
+                show_harm(base, rvas, &mut t, word, now, v);
+            }
         }
         if kept && now.now_ms.saturating_sub(t.looked_ms) >= HARM_LOOKED_AT_MS {
             t.looked_ms = now.now_ms;
@@ -520,9 +551,17 @@ fn step_harm(base: u64, rvas: &RvaTable, now: &HarmNow) {
     }
 }
 
-/// The owner's `word` on what stands here for their vehicle.
-fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &HarmNow, spares_me: bool) {
+/// The owner's `word` on what stands here for their vehicle. That it is a wreck is not believed of who sits at its wheel
+/// alive: an older game said so of each vehicle whose engine ran.
+fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &HarmNow, of: &TheirVehicle) {
     use crate::coop::{VEH_DMG_FLAG_ON_FIRE, VEH_DMG_FLAG_WRECKED};
+    let mut word = *word;
+    let is_news = word.snap.damage_flags & !t.shown.damage_flags & VEH_DMG_FLAG_WRECKED != 0;
+    if is_news && of.driven && of.lives {
+        t.doubted = true;
+        word.snap.damage_flags &= !VEH_DMG_FLAG_WRECKED;
+        note_wreck_not_believed();
+    }
     let blows_up = word.snap.damage_flags & !t.shown.damage_flags & VEH_DMG_FLAG_WRECKED != 0;
     t.of_ms = word.said_ms;
     apply_remote_veh_damage_snapshot(base, rvas, t.veh, &mut t.shown, &mut t.repaired, word.snap);
@@ -538,9 +577,10 @@ fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &Harm
         tell_the_gates();
         if now.now_ms.saturating_sub(word.said_ms) < JUST_SAID_MS {
             // (Who sits in it goes with it.)
-            if spares_me && now.local_veh != t.veh {
+            if of.spares_me && now.local_veh != t.veh {
                 shield_from_blast(base, rvas, now.local_ped, if now.drives { now.local_veh } else { 0 });
             }
+            say_blown_up(rvas, t.veh, "its player says that it is a wreck", now.now_ms.saturating_sub(word.said_ms));
             blow_up(base, rvas, t.veh);
             t.burnt = true;
         }
@@ -556,6 +596,21 @@ fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &Harm
         // (The engine takes it all off for a fire to be seen.)
         let burns = word.snap.damage_flags & VEH_DMG_FLAG_ON_FIRE != 0;
         keep_from(base, rvas, t.veh, if burns { PROOFS_OF_ONE_THAT_BURNS } else { PROOFS });
+    }
+}
+
+/// For the log, each time: by whose word one blows up here that nothing here harmed.
+fn say_blown_up(rvas: &RvaTable, veh: u64, why: &str, ago_ms: u64) {
+    let number = entity_number(rvas, veh);
+    tracing::info!(target: "leonida_coop::meter", "online: vehicle {number:#x} blows up here by another's word, said {ago_ms} ms ago: {why}");
+}
+
+/// Of a vehicle said to be a wreck that shows none of the signs of one. For the log: the first, the second, the fourth...
+fn note_wreck_not_believed() {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(target: "leonida_coop::meter", "online: a vehicle is said to be a wreck with nothing to show for it, and is left whole here: {n} so far");
     }
 }
 
@@ -858,7 +913,8 @@ mod leonida_owner_tests {
     }
 
     static HARMS: Mutex<Vec<Harm>> = Mutex::new(Vec::new());
-    /// The part of a vehicle whose mark at 0x10 says that it is a wreck, by the vehicle's number.
+    /// The part of a vehicle whose mark at 0x60 says that it blew up, by the vehicle's number, and the one whose mark at 0x10
+    /// says that its ignition is on. (One for both.)
     static PARTS: [[AtomicU64; 32]; 8] = [const { [const { AtomicU64::new(0) }; 32] }; 8];
 
     fn with<R>(veh: u64, f: impl FnOnce(&mut Harm) -> R) -> R {
@@ -868,6 +924,14 @@ mod leonida_owner_tests {
             all.len() - 1
         });
         f(&mut all[i])
+    }
+
+    fn has_the_mark(veh: u64, blown: bool) {
+        PARTS[fake_title::number(veh) as usize % PARTS.len()][BLEW_UP as usize / 8].store(u64::from(blown), Ordering::SeqCst);
+    }
+
+    fn starts(veh: u64) {
+        PARTS[fake_title::number(veh) as usize % PARTS.len()][2].store(0x4004, Ordering::SeqCst);
     }
 
     fn harm(veh: u64) -> Harm {
@@ -894,7 +958,7 @@ mod leonida_owner_tests {
         assert_eq!(unsafe { *with_what }, [0; 3]);
         with(veh, |h| h.blown_up += 1);
         mark(veh, true);
-        PARTS[fake_title::number(veh) as usize % PARTS.len()][2].store(4, Ordering::SeqCst);
+        has_the_mark(veh, true);
     }
 
     extern "system" fn part_of(number: u32) -> u64 {
@@ -922,7 +986,7 @@ mod leonida_owner_tests {
     extern "system" fn repair(veh: u64) -> u64 {
         mark(veh, false);
         with(veh, |h| *h = Harm { veh, mended: h.mended + 1, blown_up: h.blown_up, ..Harm::default() });
-        PARTS[fake_title::number(veh) as usize % PARTS.len()][2].store(0, Ordering::SeqCst);
+        has_the_mark(veh, false);
         0
     }
 
@@ -935,6 +999,7 @@ mod leonida_owner_tests {
         let mut t = title();
         let of = |f: *const ()| f as u64 - BASE;
         t.table.fn_get_veh_damage_comp = of(part_of as *const ());
+        t.table.fn_get_entity_damage_comp = of(part_of as *const ());
         t.table.leonida_set_rva("light_entity_fire", of(set_alight as *const ()));
         t.table.leonida_set_rva("put_out_entity_fire", of(put_out as *const ()));
         t.table.fn_vehicle_repair_silent = of(repair as *const ());
@@ -961,6 +1026,8 @@ mod leonida_owner_tests {
         /// The friend is at its wheel; and this PC tells what becomes of it.
         by_them: bool,
         tells: bool,
+        /// They are alive.
+        they_live: bool,
     }
 
     impl Scene {
@@ -969,12 +1036,12 @@ mod leonida_owner_tests {
             let me = t.player(HERE);
             let car = t.make(Kind::Vehicle, [HERE[0] + 5.0, HERE[1], HERE[2]]);
             note_made(&t.table, car);
-            Self { t, me, car, now_ms: hook_monotonic_ms(), peace: false, in_it: false, drives: false, by_them: true, tells: false }
+            Self { t, me, car, now_ms: hook_monotonic_ms(), peace: false, in_it: false, drives: false, by_them: true, tells: false, they_live: false }
         }
 
         fn theirs(&self) -> [TheirVehicle; 1] {
             let driven = !self.drives && self.by_them;
-            [TheirVehicle { peer: FRIEND, veh: self.car, net_id: 9, spares_me: self.peace, driven, told: true, at: HERE, goes: [0.0; 3] }]
+            [TheirVehicle { peer: FRIEND, veh: self.car, net_id: 9, spares_me: self.peace, driven, told: true, lives: self.they_live, at: HERE, goes: [0.0; 3] }]
         }
 
         fn update(&mut self, ms: u64) {
@@ -1018,7 +1085,7 @@ mod leonida_owner_tests {
         mark(s.car, true);
         (0..20).for_each(|_| s.update(16));
         assert!(!harm(s.car).burns && harm(s.car).mended == 0);
-        PARTS[fake_title::number(s.car) as usize % PARTS.len()][2].store(4, Ordering::SeqCst);
+        has_the_mark(s.car, true);
         (0..80).for_each(|_| s.update(16));
         assert_eq!(read_veh_damage_snapshot(BASE, &s.t.table, s.car, false).damage_flags & VEH_DMG_FLAG_WRECKED, 0);
         assert_eq!(harm(s.car).mended, 1);
@@ -1046,6 +1113,55 @@ mod leonida_owner_tests {
         let of_the_streets = s.t.make(Kind::Vehicle, HERE);
         assert_eq!([blast(s.car), blast(traffic)], [Blast::Theirs; 2], "neither the friend's nor the host's traffic");
         assert_eq!([blast(own), blast(of_the_streets), blast(0)], [Blast::OwnVehicle(own), Blast::OfAnother(of_the_streets), Blast::Here]);
+    }
+
+    /// Their engine runs. It was a wreck by that for each game it was told to, and blew up there with who sat in it.
+    #[test]
+    fn a_car_whose_engine_runs_is_no_wreck_and_one_that_blew_up_is() {
+        let s = Scene::new();
+        let own = s.t.make(Kind::Vehicle, HERE);
+        let is_wreck = || read_veh_damage_snapshot(BASE, &s.t.table, own, false).damage_flags & VEH_DMG_FLAG_WRECKED != 0;
+        assert!(!is_wreck());
+        starts(own);
+        assert!(!is_wreck(), "its ignition is on, and that is all");
+        blow_up_detour(own, 0, 0, &[0; 3]);
+        assert!(harm(own).blown_up == 1 && is_wreck());
+    }
+
+    /// An older game says so all the same, of who drives about in it.
+    #[test]
+    fn a_wreck_with_somebody_alive_at_its_wheel_is_none() {
+        let mut s = Scene::new();
+        s.they_live = true;
+        s.update(16);
+        for _ in 0..4 {
+            s.says(VEH_DMG_FLAG_WRECKED);
+            (0..320).for_each(|_| s.update(16));
+        }
+        assert_eq!((harm(s.car).blown_up, proofs(s.car) & PROOFS), (0, PROOFS), "nor is it let burn");
+        // They get out of it, and are shot in the street some time later.
+        s.by_them = false;
+        (0..100).for_each(|_| s.update(16));
+        s.they_live = false;
+        (0..100).for_each(|_| s.update(16));
+        assert_eq!(harm(s.car).blown_up, 0);
+    }
+
+    /// It does blow up: that is said a moment before they are dead of it, and it blows up here as soon as they are, once.
+    #[test]
+    fn a_wreck_whose_driver_dies_of_it_blows_up_here_too() {
+        let mut s = Scene::new();
+        s.they_live = true;
+        s.update(16);
+        s.says(VEH_DMG_FLAG_WRECKED);
+        (0..20).for_each(|_| s.update(16));
+        assert_eq!(harm(s.car).blown_up, 0);
+        s.they_live = false;
+        s.update(16);
+        assert_eq!(harm(s.car).blown_up, 1);
+        s.by_them = false;
+        (0..600).for_each(|_| s.update(16));
+        assert_eq!((harm(s.car).blown_up, harm(s.car).mended), (1, 0));
     }
 
     #[test]
@@ -1211,7 +1327,7 @@ mod leonida_owner_tests {
         assert!(harm(s.car).mended == 1 && !is_to_be_anew(&s.t.table, s.car));
         // The title has it a wreck, theirs is none, and no repair takes that away.
         for _ in 0..8 * 60 {
-            PARTS[fake_title::number(s.car) as usize % PARTS.len()][2].store(4, Ordering::SeqCst);
+            has_the_mark(s.car, true);
             s.update(16);
         }
         assert!(harm(s.car).mended <= 1 + u32::from(MENDED_TIMES) && is_to_be_anew(&s.t.table, s.car));

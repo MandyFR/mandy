@@ -32187,23 +32187,18 @@ fn read_veh_broken_lights_mask(base: u64, rvas: &RvaTable, ent_id: u32) -> u8 {
 /// Reads a live vehicle's `v4.1.5` destruction, broken/open doors, lights, tires, fire & wrecked
 /// snapshot using strictly disassembly-verified, null-guarded engine reads.
 /// Pure `v4.2.3` (`@.dawidos` 100m Co-Op explosion fix) classifier for `CVehicleDamageComp`
-/// (`0x050572a0`): matches native `IsVehicleWrecked` (`0x00260400`: `([vdc + 0x10] & 0x04) != 0`)
-/// and native engine health guard (`0x0012a8da`: `[vdc + 0xa8]` = max, `[vdc + 0xa4]` = current).
-/// NEVER treats `ehp_max == 0.0` (trailers/bikes/uninitialized cars) or ped `CHealthComp` as wrecked!
+/// (`0x050572a0`): native engine health guard (`0x0012a8da`: `[vdc + 0xa8]` = max, `[vdc + 0xa4]` = current).
+/// NEVER treats `ehp_max == 0.0` (trailers/bikes/uninitialized cars) or ped `CHealthComp` as smoking!
+/// Leonida: whether it is a wreck is asked of [`has_blown_up`]. `[vdc + 0x10] & 0x04`, that was read for it, says that the
+/// ignition is on.
 #[inline]
-pub(crate) fn classify_veh_damage_wrecked_and_smoking(
-    vdc_flags_10: u8,
-    ehp_cur: f32,
-    ehp_max: f32,
-) -> (bool, bool) {
-    let wrecked = (vdc_flags_10 & 0x04) != 0;
-    let smoking = !wrecked
+pub(crate) fn is_veh_engine_smoking(wrecked: bool, ehp_cur: f32, ehp_max: f32) -> bool {
+    !wrecked
         && ehp_max.is_finite()
         && ehp_max > 0.0
         && ehp_cur.is_finite()
         && ehp_cur > 0.0
-        && ehp_cur < ehp_max * 0.35;
-    (wrecked, smoking)
+        && ehp_cur < ehp_max * 0.35
 }
 
 fn read_veh_damage_snapshot(
@@ -32293,22 +32288,18 @@ fn read_veh_damage_snapshot(
     if is_entity_on_fire_safe(base, rvas, veh) {
         snap.damage_flags |= crate::coop::VEH_DMG_FLAG_ON_FIRE;
     }
-    // Wrecked / smoking engine via verified `CVehicleDamageComp` (`0x050572a0`):
-    // - `[vdc + 0x10] & 0x04` = native `IsVehicleWrecked` (`0x00260400`)
+    // Smoking engine via verified `CVehicleDamageComp` (`0x050572a0`):
     // - `[vdc + 0xa4]` = current engine HP, `[vdc + 0xa8]` = max engine HP (`0x0012a8da`)
-    // (`v4.2.3`: removed bogus `ehp_max <= 0.0` & ped `CHealthComp` checks that falsely flagged
-    // healthy vehicles as wrecked inside the 100m `WORLD_SYNC_RADIUS_M` bubble and blew them up!)
-    let mut wrecked = false;
+    let wrecked = has_blown_up(base, rvas, veh); // Leonida: by the title's own mark (`leonida_owner.rs`).
     let mut smoking = false;
     if rvas.fn_get_veh_damage_comp != 0 {
         let get_vdc: extern "system" fn(u32) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_veh_damage_comp) as usize) };
         let vdc = get_vdc(ent_id);
         if vdc > 0x10000 {
-            let f10 = trainer::safe_read::<u8>((vdc + 0x10) as usize).unwrap_or(0);
             let ehp_cur = trainer::safe_read::<f32>((vdc + 0xa4) as usize).unwrap_or(0.0);
             let ehp_max = trainer::safe_read::<f32>((vdc + 0xa8) as usize).unwrap_or(0.0);
-            (wrecked, smoking) = classify_veh_damage_wrecked_and_smoking(f10, ehp_cur, ehp_max);
+            smoking = is_veh_engine_smoking(wrecked, ehp_cur, ehp_max);
         }
     }
     if wrecked {
@@ -48652,7 +48643,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                     // Mirror Host NPC vehicle destruction & fire (`WorldSyncEntity.flags`)!
                     // Leonida: which of its tyres burst is told with its harm. By this mark all four went for one.
-                    let vdiff = slot.veh_flags & !slot.applied_veh_flags;
+                    // Leonida: that one is a wreck is not taken by its mark alone (`leonida_deeds.rs`).
+                    let vdiff = slot.veh_flags & !slot.applied_veh_flags & !wreck_not_believed(slot);
                     if vdiff != 0 {
                         if (vdiff & crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE) != 0 {
                             call_damage_proof(base, rvas, slot.ent_ptr, false);
