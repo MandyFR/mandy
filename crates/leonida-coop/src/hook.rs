@@ -44072,36 +44072,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         for pid in stale_veh_pids {
             release_coop_veh_pin_for_peer(base, rvas, pid);
         }
-        let mut stale_ped_pids: Vec<u64> = Vec::new();
-        if let Ok(ppins) = COOP_PED_PINS.try_lock() {
-            for &(pid, _, _, req_t) in ppins.iter() {
-                if !coop_is_world_sync_spawn_key(pid) {
-                    if !actions
-                        .peers
-                        .iter()
-                        .any(|p| coop_peer_spawn_key(p.peer_id) == pid)
-                    {
-                        stale_ped_pids.push(pid);
-                    }
-                } else if tick.saturating_sub(req_t) >= 240
-                    || !active_ws_ids.iter().any(|&(iv, id)| !iv && id == pid)
-                {
-                    stale_ped_pids.push(pid);
-                }
-            }
-        }
-        for pid in stale_ped_pids {
-            release_coop_ped_pin_for_peer(base, rvas, pid);
-            // Gone altogether (not only its pin run out): what it waits for in the queue goes too.
-            let gone = if coop_is_world_sync_spawn_key(pid) {
-                !active_ws_ids.iter().any(|&(iv, id)| !iv && id == pid)
-            } else {
-                true
-            };
-            if gone {
-                crate::creation::cancel(pid);
-            }
-        }
+        // Leonida: who sits in the host's cars is waited for too (`leonida_model_pins.rs`).
+        let players: Vec<u64> = actions.peers.iter().map(|p| coop_peer_spawn_key(p.peer_id)).collect();
+        let_go_of_ped_models(base, rvas, tick, &players, &active_ws_ids);
     }
 
     // Collect peer entity pointers for Host world-sync exclusion list.
@@ -57574,6 +57547,7 @@ include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_pins.rs");
 include!("../leonida_drivers.rs");
+include!("../leonida_model_pins.rs");
 include!("../leonida_riders_harm.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");

@@ -120,6 +120,7 @@ pub(crate) fn leonida_forget_faces() {
     WOULD_NOT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     WAIT_FOR_DRIVERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SAID_WAIT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    riders_awaited().clear();
 }
 
 /// In updates: a car that gets its driver back within this gets the same one.
@@ -542,6 +543,7 @@ fn ask_for(base: u64, rvas: &RvaTable, one: &RiderWanted, drivers: &Drivers, now
     if ped <= 0x10000 {
         // (It waits in the queue: before the passers-by, for a car goes by empty until it comes.)
         crate::creation::before_the_passersby(one.key());
+        riders_awaited().insert(one.key(), now.tick);
         return Vec::new();
     }
     let came = with_ws_seating(|q| q.arrived(one.key(), one.veh, ped, now.tick));
@@ -822,6 +824,12 @@ mod leonida_drivers_tests {
             }
         }
 
+        /// What the engine does with the models once a second.
+        fn a_second_is_over(&self) {
+            let there: Vec<_> = self.slots.iter().map(|s| (s.is_veh, coop_world_sync_spawn_key(s.net_id))).collect();
+            let_go_of_ped_models(BASE, &self.t.table, self.tick, &[], &there);
+        }
+
         pub(super) fn sits(&self, veh: u64, seat: i32) -> Option<u64> {
             read_veh_seat_ped_safe(BASE, &self.t.table, veh, seat)
         }
@@ -933,6 +941,43 @@ mod leonida_drivers_tests {
         fake_title::give_seating_part(driver);
         s.updates(2);
         assert_eq!(s.sits(car, 0), Some(driver));
+    }
+
+    /// The model of the host's driver takes a second and a half to come. It is held for all that time, and it is them who sit
+    /// down; it was let go after a second, and somebody of this street was put there. Of a car that goes meanwhile it is let
+    /// go, and nobody is made for it.
+    #[test]
+    fn the_model_of_a_driver_is_waited_for_until_it_comes_or_the_car_goes() {
+        use crate::coop::{Rider, leonida_riders_for_tests as say};
+        let mut s = Street::new();
+        s.t.has_models_to_come();
+        s.tick = 119;
+        let car = s.car(40.0);
+        say(1, vec![Rider { seat: 0, model: 0xD21, outfit: 0 }]);
+        for _ in 0..3 {
+            s.updates(30);
+            assert_eq!((fake_title::models_held(), fake_title::models_let_go()), (1, 0));
+            s.a_second_is_over();
+        }
+        assert_eq!((fake_title::models_held(), fake_title::models_let_go()), (1, 0));
+        fake_title::the_models_are_there();
+        s.updates(6);
+        assert_eq!(s.sits(car, 0).map(read_entity_model_hash64), Some(0xD21));
+        assert_eq!(fake_title::models_held(), 0, "who has it is there");
+        // Another, whose car is gone before it comes.
+        s.t.has_models_to_come();
+        s.car(50.0);
+        say(2, vec![Rider { seat: 0, model: 0xD22, outfit: 0 }]);
+        s.updates(10);
+        assert_eq!(fake_title::models_held(), 1);
+        s.slots.remove(1);
+        s.updates(RIDER_IS_AWAITED as usize + 1);
+        s.a_second_is_over();
+        assert_eq!(fake_title::models_held(), 0);
+        let asked = s.asked.len();
+        fake_title::the_models_are_there();
+        s.updates(10);
+        assert_eq!((s.asked.len(), crate::creation::busy()), (asked, false));
     }
 
     /// The host says who drives and who sits beside: it is them, in their seats; they go when the host's got out, and with
