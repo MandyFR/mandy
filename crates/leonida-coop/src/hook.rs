@@ -28178,7 +28178,9 @@ fn bypass_vehicle_immobilizer_ex(
                 0
             };
             let state_locked = (flags60 & 0x38) != 0 || (flags60 & 7) >= 2;
-            let door_is_locked = bitset20 != 0 || state_locked;
+            // Leonida: what is read of its state here is the siren, and to open that lock turned it off (`leonida_sirens.rs`).
+            let sounds = flags60 & u32::from(SIREN_SOUND) != 0;
+            let door_is_locked = !sounds && (bitset20 != 0 || state_locked);
 
             if door_is_locked {
                 if rvas.fn_veh_set_doors_locked_direct != 0 {
@@ -32564,9 +32566,7 @@ fn read_local_veh_controls_and_flags(base: u64, rvas: &RvaTable, veh: u64) -> (f
             }
         }
     }
-    if rvas.veh_siren_flags != 0 {
-        siren = (trainer::safe_read::<u32>((veh + rvas.veh_siren_flags) as usize).unwrap_or(0) & 0x01) != 0;
-    }
+    siren |= siren_is_on(base, rvas, veh); // Leonida: by its own part (`leonida_sirens.rs`).
     let veh_h_opt = get_entity_script_handle(base, rvas, veh);
     if !siren
         && rvas.fn_veh_is_siren_on != 0
@@ -36341,9 +36341,7 @@ fn take_own_streets_away(
         if !own_car_goes(dist, at, &wanted) || is_mission_entity(base, rvas, vp) || stays_with_the_guest(base, rvas, vp) {
             continue;
         }
-        let is_cop_veh = (rvas.veh_siren_flags != 0
-            && (trainer::safe_read::<u32>((vp + rvas.veh_siren_flags) as usize).unwrap_or(0) & 0x01)
-                != 0)
+        let is_cop_veh = siren_is_on(base, rvas, vp) // Leonida.
             || read_veh_driver_ped_safe(base, rvas, vp)
                 .is_some_and(|drv| is_law_or_emergency_driver(base, rvas, vp, drv));
         if should_exempt_police_from_ambient_cull(wanted_level, is_cop_veh) {
@@ -41118,7 +41116,7 @@ fn read_veh_driver_ped_safe(base: u64, rvas: &RvaTable, veh: u64) -> Option<u64>
 }
 
 /// Returns `true` when a synced vehicle's driver is law enforcement / emergency personnel.
-fn is_law_or_emergency_driver(_base: u64, rvas: &RvaTable, veh: u64, drv_ped: u64) -> bool {
+fn is_law_or_emergency_driver(base: u64, rvas: &RvaTable, veh: u64, drv_ped: u64) -> bool {
     let m = read_entity_model_hash64(drv_ped);
     if m != 0
         && crate::names::lookup_ped(m).is_some_and(|e| {
@@ -41127,12 +41125,7 @@ fn is_law_or_emergency_driver(_base: u64, rvas: &RvaTable, veh: u64, drv_ped: u6
     {
         return true;
     }
-    if rvas.veh_siren_flags != 0
-        && (trainer::safe_read::<u32>((veh + rvas.veh_siren_flags) as usize).unwrap_or(0) & 0x01) != 0
-    {
-        return true;
-    }
-    false
+    siren_is_on(base, rvas, veh) // Leonida.
 }
 
 /// Picks an already-loaded ambient civilian or law-enforcement ped model for seating inside Host-synced
@@ -47204,14 +47197,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         }
                     }
                     // `v4.3.0` WorldSync cop sirens (bits 2/3) so synced police cars flash & wail on Guests!
-                    // Leonida: by the car's own mark. The title's call takes a script's handle, and was given the car.
-                    if rvas.veh_siren_flags != 0 {
-                        let marks = trainer::safe_read::<u32>((vp + rvas.veh_siren_flags) as usize).unwrap_or(0);
-                        if marks & 0x01 != 0 {
-                            vflags |= WS_VEH_FLAG_SIREN_ON
-                                | WS_VEH_FLAG_SIREN_ACTIVE_AUDIO
-                                | crate::coop::WORLD_ENT_FLAG_COP_DRIVER;
-                        }
+                    // Leonida: as the title reads it (`leonida_sirens.rs`).
+                    if siren_is_on(base, rvas, vp) {
+                        vflags |= WS_VEH_FLAG_SIREN_ON
+                            | WS_VEH_FLAG_SIREN_ACTIVE_AUDIO
+                            | crate::coop::WORLD_ENT_FLAG_COP_DRIVER;
                     }
                     // `v4.3.0` (`#1783` §3a): Replicate seated mission occupants (guards, gunners,
                     // chase drivers, hostages) with real model, weapon & hostility into Guest seats!
@@ -56609,18 +56599,21 @@ fn apply_world_sync_veh_siren(base: u64, rvas: &RvaTable, veh_ptr: u64, siren_on
     if !changed {
         return;
     }
-    if rvas.fn_veh_set_emergency_siren_state != 0 {
-        let set_em: extern "system" fn(u64, u8) = unsafe {
-            std::mem::transmute((base + rvas.fn_veh_set_emergency_siren_state) as usize)
-        };
-        set_em(veh_ptr, u8::from(siren_on));
-    }
-    if rvas.fn_veh_set_siren != 0
+    // Leonida: each by what it takes, as for a friend's vehicle. The first was given the car itself, and the second, which
+    // writes into the part it is given and queues it, a handle on this thread's stack.
+    if rvas.fn_veh_set_emergency_siren_state != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh_ptr)
     {
-        let set_s: extern "system" fn(*const trainer::ScriptHandle, u8) =
+        let set_em: extern "system" fn(*const trainer::ScriptHandle, i32, i32, i32) = unsafe {
+            std::mem::transmute((base + rvas.fn_veh_set_emergency_siren_state) as usize)
+        };
+        set_em(&vh, i32::from(siren_on), 0, 0);
+    }
+    let part = read_veh_engine_comp(base, rvas, veh_ptr);
+    if rvas.fn_veh_set_siren != 0 && part > 0x10000 {
+        let set_s: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_siren) as usize) };
-        set_s(&vh, u8::from(siren_on));
+        set_s(part, u8::from(siren_on));
     }
 }
 
@@ -57181,6 +57174,7 @@ include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_lamps.rs");
+include!("../leonida_sirens.rs");
 include!("../leonida_doors_title.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
