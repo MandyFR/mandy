@@ -421,6 +421,16 @@ fn unknown_prepare_line(lower: &str) -> bool {
             || lower.contains("unknown subcommand"))
 }
 
+/// In a session the game reads its own memory with nothing asked of Windows before, which held a picture back every ten
+/// seconds or so (docs/online.md). leonida.exe waits to be asked for it, so PLAY asks; "0" is the game's old way.
+const ONLINE_READS: &str = "LEONIDA_ONLINE_READS";
+
+/// What PLAY says for [`ONLINE_READS`]: the player's own word when they set the variable in Windows (`set`), else on.
+/// One typed in the advanced options goes over both.
+fn online_reads(set: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    set.filter(|value| !value.is_empty()).unwrap_or_else(|| "1".into())
+}
+
 /// The child with what PLAY says to the game in its environment (and, for the shader and profile tools, their
 /// arguments too); `prepare_command` adds PLAY's own arguments.
 fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -562,6 +572,7 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(display) = displays::launch_value(&launch.game_display) {
         child.env("LEONIDA_DISPLAY", display);
     }
+    child.env(ONLINE_READS, online_reads(std::env::var_os(ONLINE_READS)));
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
     // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
     for (name, value) in parse_advanced(&launch.advanced).0 {
@@ -3464,6 +3475,28 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(workers(&config), None);
         config.launch.advanced = "LEONIDA_SUBRENDER_WORKERS=8".into();
         assert_eq!(workers(&config).as_deref(), Some("8"), "typed in the advanced options, it is passed");
+    }
+
+    /// The game is asked to read its memory the quick way in a session, unless the player says no: in Windows' own
+    /// variables, or in the advanced options, which go over them.
+    #[test]
+    fn play_asks_for_the_quick_reads_of_a_session_unless_the_player_says_no() {
+        assert_eq!(online_reads(None), "1");
+        assert_eq!(online_reads(Some("".into())), "1", "an empty variable says nothing");
+        assert_eq!(online_reads(Some("0".into())), "0", "set in Windows, it is kept");
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        let said = |config: &Config| env_value(&prepare_command(config, &root, Kind::Play).unwrap(), ONLINE_READS);
+        // Whatever this PC has set, the launcher's own word is that of `online_reads`.
+        assert_eq!(said(&config), Some(online_reads(std::env::var_os(ONLINE_READS)).to_string_lossy().into_owned()));
+        config.launch.advanced = "LEONIDA_ONLINE_READS=0".into();
+        assert_eq!(said(&config).as_deref(), Some("0"), "typed in the advanced options, it wins");
+
+        // Only the game is told: the shader step has no session.
+        config.launch.advanced = String::new();
+        let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(env_value(&shaders, ONLINE_READS), None);
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.
