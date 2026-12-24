@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use leonida_mp::edge::{CARS_GO_M, PEOPLE_ARE_M};
 use leonida_mp::named::{COLOURS_MOST, CarColours, ColoursPacket, NamedPacket, WHOLE};
 use leonida_mp::riders::{Rider, Riders, RidersPacket};
 use leonida_mp::turned::{Turned, TurnedPacket};
@@ -199,6 +200,8 @@ enum Moves {
 }
 
 struct One {
+    /// It is on the guest's list.
+    on: bool,
     moves: Moves,
     is: WorldSyncEntity,
     riders: Vec<Rider>,
@@ -232,8 +235,26 @@ const COLOURS_MS: u64 = 10_000;
 const RIDERS_MS: [u64; 2] = [100, 3_000];
 const TURNED_MS: u64 = 100;
 
-pub struct Crowd {
+/// Of a host that leaves the guest and comes back (`leaves.rs`): where the two are, and whether the guest has its street;
+/// and where it was when it last had cars parked around it.
+#[derive(Clone, Copy, Debug)]
+struct Apart {
+    host: [f32; 3],
     guest: [f32; 3],
+    shares: Option<u16>,
+    parked: [f32; 2],
+}
+
+/// From how near one comes onto a guest's list, and how far it goes off it: cars and people, as a real host does.
+const LISTED_M: [(f32, f32); 2] = [(600.0, 640.0), (320.0, 360.0)];
+/// Cars are parked anew once the host is this much farther on.
+const PARKS_EVERY_M: f32 = 30.0;
+
+pub struct Crowd {
+    /// Where the guest was met: the blocks are laid out from there.
+    guest: [f32; 3],
+    /// `None`: the host stays with the guest.
+    apart: Option<Apart>,
     counts: Counts,
     models: Models,
     dice: Dice,
@@ -255,6 +276,7 @@ impl Crowd {
     pub fn new(guest: [f32; 3], counts: Counts, models: Models) -> Self {
         let mut crowd = Self {
             guest,
+            apart: None,
             counts,
             models,
             dice: Dice(0x9E37_79B9_7F4A_7C15),
@@ -294,21 +316,31 @@ impl Crowd {
                 riders.push(Rider { seat, model: self.dice.one_of(&self.models.people), outfit: 0 });
             }
         }
-        let mut one = One { moves, is, riders, colours, told: Told::default() };
+        // (Of a host that leaves, what is on the list is looked at after this.)
+        let on = self.apart.is_none();
+        let mut one = One { on, moves, is, riders, colours, told: Told::default() };
         one.is_where(self.guest);
         self.all.insert(self.last_id, one);
         self.another_list = true;
         self.came += 1;
     }
 
-    /// Some block, the nearer the likelier, but none that comes nearer to the guest than about `from_m`.
+    /// Around whom the street is: the guest, or a host that leaves them.
+    fn middle(&self) -> [f32; 3] {
+        self.apart.map_or(self.guest, |apart| apart.host)
+    }
+
+    /// Some block, the nearer the likelier, but none that comes nearer to the middle than about `from_m`.
     fn block(&mut self, within_m: f32, from_m: f32) -> [i32; 2] {
+        let middle = self.middle();
+        let [x, y] = [middle[0] - self.guest[0], middle[1] - self.guest[1]];
         loop {
             let away = from_m + (within_m - from_m) * self.dice.part().powf(1.4);
             let (sin, cos) = (TAU * self.dice.part()).sin_cos();
-            let block = [((away * cos + STREET_M) / BLOCK[0]).floor() as i32, (away * sin / BLOCK[1]).round() as i32];
+            let block =
+                [((x + away * cos + STREET_M) / BLOCK[0]).floor() as i32, ((y + away * sin) / BLOCK[1]).round() as i32];
             let way = Way::around(block, self.guest, 0.0);
-            let off = |i: usize| ((way.middle[i] - self.guest[i]).abs() - way.half[i]).max(0.0);
+            let off = |i: usize| ((way.middle[i] - middle[i]).abs() - way.half[i]).max(0.0);
             if from_m == 0.0 || off(0).hypot(off(1)) >= from_m * 0.5 {
                 return block;
             }
@@ -317,10 +349,12 @@ impl Crowd {
 
     fn a_car_comes(&mut self, from_m: f32) {
         let (mut block, mut m) = ([0, 0], 0.0);
+        let within_m = if self.apart.is_some() { CARS_GO_M - 20.0 } else { CITY_M - 80.0 };
         for _ in 0..60 {
-            block = self.block(CITY_M - 80.0, from_m);
+            block = self.block(within_m, from_m);
             m = self.dice.part() * Way::around(block, self.guest, LANE_M).length();
-            if self.room_there(block, m) {
+            let near = self.apart.is_none() || self.is_within(block, LANE_M, m, within_m);
+            if near && self.room_there(block, m) {
                 break;
             }
         }
@@ -329,6 +363,12 @@ impl Crowd {
         let car = Car { block, m, speed, cruises, stops_s: 0.0, waits_s: 0.0, startled_s: 0.0 };
         let model = self.dice.one_of(&self.models.cars);
         self.add(model, true, Moves::Drives(car));
+    }
+
+    /// Whether that place on the way round a block is within so far of the middle.
+    fn is_within(&self, block: [i32; 2], in_m: f32, m: f32, far_m: f32) -> bool {
+        let (at, middle) = (Way::around(block, self.guest, in_m).at(m).0, self.middle());
+        (at[0] - middle[0]).hypot(at[1] - middle[1]) <= far_m
     }
 
     /// Whether a car can be put there: none is near it on its way round.
@@ -344,8 +384,15 @@ impl Crowd {
     }
 
     fn somebody_comes(&mut self, from_m: f32) {
-        let block = self.block(PEOPLE_WITHIN_M, from_m);
-        let m = self.dice.part() * Way::around(block, self.guest, WALK_M).length();
+        let within_m = if self.apart.is_some() { PEOPLE_ARE_M - 5.0 } else { PEOPLE_WITHIN_M };
+        let (mut block, mut m) = ([0, 0], 0.0);
+        for _ in 0..60 {
+            block = self.block(within_m, from_m);
+            m = self.dice.part() * Way::around(block, self.guest, WALK_M).length();
+            if self.apart.is_none() || self.is_within(block, WALK_M, m, within_m) {
+                break;
+            }
+        }
         let pace = if self.dice.part() < 0.06 { 3.4 } else { self.dice.between(1.0, 1.7) };
         let walker = Walker { block, m, back: self.dice.part() < 0.5, pace, goes: pace, stands_s: 0.0 };
         let model = self.dice.one_of(&self.models.people);
@@ -394,6 +441,91 @@ impl Crowd {
         }
     }
 
+    /// The host is at `host` now and the guest at `guest`, who has the host's street or not (`shares`: how far around the
+    /// host what stands is its own). What is as far from the host as its game has nothing any more goes, and as many come.
+    pub fn follows(&mut self, host: [f32; 3], guest: [f32; 3], shares: Option<u16>) {
+        let begins = self.apart.is_none();
+        let parked = self.apart.map_or([f32::INFINITY; 2], |was| was.parked);
+        self.apart = Some(Apart { host, guest, shares, parked });
+        let away = |one: &One, from: [f32; 3]| (one.is.pos[0] - from[0]).hypot(one.is.pos[1] - from[1]);
+        let far: Vec<(u32, usize)> = self
+            .all
+            .iter()
+            .filter_map(|(id, one)| {
+                let (which, far_m) = match one.moves {
+                    Moves::Drives(_) => (0, CARS_GO_M),
+                    Moves::Walks(_) => (1, PEOPLE_ARE_M),
+                    Moves::Stands => (2, CARS_GO_M),
+                    Moves::Circles(_) => return None,
+                };
+                (away(one, host) > far_m).then_some((*id, which))
+            })
+            .collect();
+        for (id, which) in far {
+            self.all.remove(&id);
+            self.went += 1;
+            // (At the edge of what the host's game has, but for the first time.)
+            match which {
+                0 => self.a_car_comes(if begins { 0.0 } else { CARS_GO_M - 100.0 }),
+                1 => self.somebody_comes(if begins { 0.0 } else { PEOPLE_ARE_M - 60.0 }),
+                _ => {}
+            }
+        }
+        if !((host[0] - parked[0]).hypot(host[1] - parked[1]) < PARKS_EVERY_M) {
+            self.park_around(host);
+        }
+        for one in self.all.values_mut() {
+            let on = match one.moves {
+                Moves::Circles(_) => true,
+                _ if shares.is_none() => false,
+                _ => {
+                    let (from, until) = LISTED_M[usize::from(!one.is.is_veh)];
+                    away(one, guest) <= if one.on { until } else { from }
+                }
+            };
+            if on != one.on {
+                (one.on, one.told) = (on, Told::default());
+                self.another_list = true;
+            }
+        }
+    }
+
+    /// Along the kerbs within what the host's game parks around it, where nothing stands yet. The same places are taken each
+    /// time the host comes by, by other cars.
+    fn park_around(&mut self, host: [f32; 3]) {
+        if let Some(apart) = &mut self.apart {
+            apart.parked = [host[0], host[1]];
+        }
+        let stand = |crowd: &Self| -> Vec<[f32; 3]> {
+            crowd.all.values().filter(|one| matches!(one.moves, Moves::Stands)).map(|one| one.is.pos).collect()
+        };
+        let stand = stand(self);
+        let block = [0, 1].map(|i| (host[i] - self.guest[i]) / BLOCK[i]).map(|b| b.round() as i32);
+        let mut places = Vec::new();
+        for (x, y) in (-4..=4).flat_map(|x| (-2..=2).map(move |y| (block[0] + x, block[1] + y))) {
+            let way = Way::around([x, y], self.guest, KERB_M);
+            for i in 0..(way.length() / 7.5) as i32 {
+                let (at, yaw, corner) = way.at(7.5 * i as f32);
+                let away = (at[0] - host[0]).hypot(at[1] - host[1]);
+                let of_the_guest = (at[0] - self.guest[0]).hypot(at[1] - self.guest[1]);
+                let taken = Dice((x as u64).wrapping_mul(0x9E37_79B9) ^ (y as u64).wrapping_mul(0x85EB_CA6B) ^ (i as u64 + 1) << 40).part() < 0.4;
+                let free = stand.iter().all(|s| (s[0] - at[0]).hypot(s[1] - at[1]) > 5.0);
+                if corner > 6.0 && of_the_guest > 12.0 && away < CARS_GO_M - 5.0 && taken && free {
+                    places.push((away, at, yaw));
+                }
+            }
+        }
+        places.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let room = (self.counts.parked as usize).saturating_sub(stand.len());
+        for (_, at, yaw) in places.into_iter().take(room) {
+            let model = self.dice.one_of(&self.models.cars);
+            self.add(model, true, Moves::Stands);
+            if let Some(one) = self.all.get_mut(&self.last_id) {
+                (one.is.pos, one.is.heading_deg) = ([at[0], at[1], self.guest[2] - DROP_M], yaw);
+            }
+        }
+    }
+
     /// `dt` seconds later.
     pub fn step(&mut self, dt: f32) {
         self.others_come(dt);
@@ -430,7 +562,8 @@ impl Crowd {
                 self.turned_over[which] -= 1.0;
                 let from_m = if self.dice.part() < 0.1 { 25.0 } else { edge_m };
                 let of = |one: &One| matches!((&one.moves, which), (Moves::Drives(_), 0) | (Moves::Walks(_), 1));
-                let away = |one: &One| (one.is.pos[0] - self.guest[0]).hypot(one.is.pos[1] - self.guest[1]);
+                let middle = self.middle();
+                let away = |one: &One| (one.is.pos[0] - middle[0]).hypot(one.is.pos[1] - middle[1]);
                 let may: Vec<u32> = self.all.iter().filter(|(_, one)| of(one) && away(one) > from_m).map(|(id, _)| *id).collect();
                 let Some(goes) = may.get((self.dice.part() * may.len() as f32) as usize) else { continue };
                 self.all.remove(goes);
@@ -448,14 +581,14 @@ impl Crowd {
 
     /// What the host says of all that at this picture. `now_ms`: its own time, never 0.
     pub fn told(&mut self, host: u32, now_ms: u64) -> Vec<Vec<u8>> {
-        let guest = self.guest;
+        let guest = self.apart.map_or(self.guest, |apart| apart.guest);
         let away = |is: &WorldSyncEntity| (is.pos[0] - guest[0]).hypot(is.pos[1] - guest[1]);
         let mut news: Vec<(f32, u32)> =
-            self.all.iter().filter(|(_, one)| one.told.word.is_none()).map(|(id, one)| (away(&one.is), *id)).collect();
+            self.all.iter().filter(|(_, one)| one.on && one.told.word.is_none()).map(|(id, one)| (away(&one.is), *id)).collect();
         news.sort_by(|a, b| a.0.total_cmp(&b.0));
         let waits: Vec<u32> = news.into_iter().skip(FIRST_AT_ONCE).map(|one| one.1).collect();
         let (mut cars, mut people, mut colours, mut riders, mut states) = (vec![], vec![], vec![], vec![], vec![]);
-        for (id, one) in self.all.iter_mut().filter(|(id, _)| !waits.contains(id)) {
+        for (id, one) in self.all.iter_mut().filter(|(id, one)| one.on && !waits.contains(id)) {
             let far = away(&one.is) > FAR_M;
             let told = &mut one.told;
             let other = told.word.is_none_or(|was| was.pos != one.is.pos || was.vel != one.is.vel);
@@ -509,18 +642,22 @@ impl Crowd {
             return Vec::new();
         }
         (self.named_ms, self.another_list, self.seq) = (now_ms, false, self.seq.wrapping_add(1));
-        let of = |vehicle: bool| self.all.iter().filter(|(_, one)| one.is.is_veh == vehicle).map(|(id, _)| *id).collect();
+        let of = |vehicle: bool| self.all.iter().filter(|(_, one)| one.on && one.is.is_veh == vehicle).map(|(id, _)| *id).collect();
         let list = NamedPacket {
             host_peer_id: host,
             seq: self.seq,
-            shares: true,
+            shares: self.apart.is_none_or(|apart| apart.shares.is_some()),
             reach: [WHOLE; 4],
             vehicles: of(true),
             people: of(false),
             long: None,
         };
-        let centre = [self.guest[0] as i32, self.guest[1] as i32];
-        list.in_parts(centre, CITY_M as u16).iter().map(NamedPacket::encode).collect()
+        let (centre, stands_m) = match self.apart {
+            None => (self.guest, CITY_M as u16),
+            Some(Apart { host, shares: Some(stands_m), .. }) => (host, stands_m),
+            Some(_) => ([0.0; 3], 0),
+        };
+        list.in_parts([centre[0] as i32, centre[1] as i32], stands_m).iter().map(NamedPacket::encode).collect()
     }
 
     /// The aircraft lie in their bends.
@@ -682,6 +819,55 @@ mod tests {
         assert!((540..=580).contains(&crowd.came) && crowd.came == crowd.went, "{} came in a minute", crowd.came);
         let (go, with) = crowd.who_goes();
         assert!(go == 208 && (50..90).contains(&with), "{with} of {go} with passengers");
+    }
+
+    /// The host goes from 50 m to 800 m and back, at 100 km/h: its street goes with it, as much as it was; the guest is told
+    /// of what they may see of it and of nothing once the street is their own, and of all of it anew when the host is back.
+    #[test]
+    fn the_street_goes_with_a_host_that_leaves() {
+        let mut crowd = crowd(60, 80, 5.0);
+        let at = |m: f32| [GUEST[0] + 8.0, GUEST[1] + m, GUEST[2]];
+        let mut places: BTreeMap<u32, WorldSyncEntity> = BTreeMap::new();
+        let mut parts: Vec<NamedPacket> = Vec::new();
+        let (mut now_ms, mut lists) = (1_000u64, Vec::new());
+        let mut meters: Vec<f32> = (0..800).map(|i| 50.0 + 0.93 * i as f32).collect();
+        meters.extend(meters.clone().into_iter().rev());
+        for (i, m) in meters.iter().enumerate() {
+            let (host, shares) = (at(*m), *m < 600.0);
+            crowd.step(1.0 / 30.0);
+            crowd.follows(host, GUEST, shares.then_some(300));
+            let count = |is: fn(&Moves) -> bool, far_m: f32| {
+                let those = crowd.all.values().filter(|one| is(&one.moves));
+                let away: Vec<f32> = those.map(|one| (one.is.pos[0] - host[0]).hypot(one.is.pos[1] - host[1])).collect();
+                (away.len(), away.iter().all(|m| *m <= far_m))
+            };
+            assert_eq!(count(|m| matches!(m, Moves::Drives(_)), CARS_GO_M), (60, true), "at {m} m");
+            assert_eq!(count(|m| matches!(m, Moves::Walks(_)), PEOPLE_ARE_M), (80, true), "at {m} m");
+            let (parked, near) = count(|m| matches!(m, Moves::Stands), CARS_GO_M);
+            assert!((90..=120).contains(&parked) && near, "{parked} parked at {m} m");
+            now_ms += 33;
+            for packet in crowd.told(7, now_ms) {
+                match MycpPacket::decode(&packet).expect("a game reads it") {
+                    MycpPacket::WorldSync(w) => places.extend(w.entities.iter().map(|e| (e.net_id, *e))),
+                    MycpPacket::Named(n) => {
+                        parts.retain(|p| p.seq == n.seq);
+                        parts.push(n);
+                        if parts.len() == usize::from(parts[0].long.unwrap().parts) {
+                            let listed: Vec<u32> = parts.iter().flat_map(|p| p.vehicles.iter().chain(&p.people)).copied().collect();
+                            places.retain(|id, _| listed.contains(id));
+                            lists.push((i, parts[0].shares, listed.len(), places.len()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let of = |from: usize, to: usize| lists.iter().filter(move |l| (from..to).contains(&l.0));
+        // (Three aircraft and five boats are told all the time.)
+        assert!(of(0, 200).all(|l| l.1 && l.2 > 200), "{:?}", of(0, 200).next());
+        assert!(of(620, 980).all(|l| !l.1 && l.2 == 8 && l.3 <= 8));
+        let (_, shares, listed, told) = *lists.last().unwrap();
+        assert!(shares && listed > 200 && told + 12 >= listed, "{told} of {listed}");
     }
 
     /// What is said of it is what a game reads: all that is on the list is told, who drives is known, and what stands is not

@@ -27,6 +27,8 @@ mod doors;
 mod hosts;
 #[path = "test_player/jumps.rs"]
 mod jumps;
+#[path = "test_player/leaves.rs"]
+mod leaves;
 #[path = "test_player/line.rs"]
 mod line;
 #[path = "test_player/player.rs"]
@@ -122,6 +124,13 @@ Faux joueur de test pour le multijoueur.
       --garees N           voitures garées (120 ; 300 au plus)
       --va-et-vient N      voitures remplacées par seconde, et presque autant de passants (5 ; 0 : aucune)
       --gel                l'hôte se fige 0,3 s toutes les 4 s
+      --s-eloigne N        l'hôte, en voiture, reste 20 s à 50 m de l'invité, part à N km/h jusqu'à 800 m (10 à
+                           250), y reste 20 s, revient, et recommence. Sa rue le suit : voitures jusqu'à 300 m de
+                           lui, passants jusqu'à 150 m. Comme chez un vrai hôte, l'invité a cette rue jusqu'à
+                           235 m quand l'hôte part, et dès 200 m quand il revient ; si son jeu a
+                           LEONIDA_ONLINE_TWO_STREETS=1, jusqu'à 600 m et 8 s de plus, et dès 560 m. Chaque
+                           changement est dit ici, et dans le journal du jeu avec ce qui est apparu ou a disparu
+                           et à combien de mètres (« change of street »)
     --sauts N         l'hôte est à 800 m de l'invité, dans une rue pleine (60 voitures avec conducteur, 40
                       passants), et l'appelle à lui par le message du menu (« Amener tout le monde ici ») ; il
                       reste à côté de lui, s'en va d'où il venait, et recommence : N appels (500 au plus).
@@ -383,6 +392,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut hosts, mut port, mut frames, mut people, mut burns) = (None, HOSTING_PORT, None, None, false);
     let (mut aircraft, mut parked) = (player::HELICOPTER, None);
     let (mut full, mut models, mut cars, mut walkers, mut turnover, mut freezes) = (false, None, 120, 100, 5, false);
+    let mut leaves = None;
     let (mut jumps, mut jumps_to, mut apart, mut together) = (None, None, 20, 25);
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -415,6 +425,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--voitures" => cars = number(&arg, &value()?, 0, 400)?,
             "--va-et-vient" => turnover = number(&arg, &value()?, 0, 50)?,
             "--gel" => freezes = true,
+            "--s-eloigne" => leaves = Some(number(&arg, &value()?, 10, 250)?),
             "--ping" => line.ping_ms = number(&arg, &value()?, 0, 2_000)?,
             "--gigue" => line.jitter_ms = number(&arg, &value()?, 0, 1_000)?,
             "--perte" => line.loss_pct = number(&arg, &value()?, 0, 90)?,
@@ -490,6 +501,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             _ => return Err(format!("option inconnue : {arg}")),
         }
     }
+    if leaves.is_some() && !full {
+        return Err("--s-eloigne : seulement avec --heberge et --scenario rue".to_owned());
+    }
     if full && hosts.is_none() {
         return Err("--scenario rue : seulement avec --heberge".to_owned());
     }
@@ -506,7 +520,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         };
         let parked = parked.unwrap_or(0).min(150);
         let jumps = jumps.map(|many| jumps::Wanted { many, to: jumps_to, apart_s: apart as f32, together_s: together as f32 });
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, street, freezes, jumps }));
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, street, leaves, freezes, jumps }));
     }
     if jumps.is_some() {
         return Err("--sauts : seulement avec --heberge".to_owned());

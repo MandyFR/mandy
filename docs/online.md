@@ -348,7 +348,9 @@ are together far from the host still have a street each (`crates/leonida-coop/le
 **Each change of street is in the log** of both games, with and without that switch: whose the street is from then on and how
 far apart the two are, and ten seconds later what came and went - how many cars and people, how far from the guest the
 nearest was, and the nearest where the camera looked - with the same of the ten seconds before it, for a title makes and
-takes away its own all the time (`crates/leonida-coop/leonida_change.rs`).
+takes away its own all the time (`crates/leonida-coop/leonida_change.rs`). To see them with one game:
+`test_player --heberge SECRET --scenario rue --s-eloigne KMH --modeles FILE` is a host that drives from 50 m to 800 m and back,
+its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
 
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
