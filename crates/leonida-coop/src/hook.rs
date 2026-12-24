@@ -48415,7 +48415,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     continue;
                 }
                 // Leonida: those far away are brought to their place less often.
-                if slot.ent_ptr != local_veh && slot.ent_ptr != last_local_ptr && rests_now(slot, pos, tick) {
+                if slot.ent_ptr != local_veh
+                    && slot.ent_ptr != last_local_ptr
+                    && rests_now(slot, pos, tick)
+                    && !is_put_there(rvas, slot, pos) // (But for those nothing else moves: `leonida_follow.rs`.)
+                {
                     continue;
                 }
                 // `v4.3.0` (`#1783` §3c + `#1792`): ONLY detach & claim `COOP_GUEST_CLAIMED_WS_VEHS`

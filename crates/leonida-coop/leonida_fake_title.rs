@@ -466,6 +466,11 @@ pub(crate) mod fake_title {
         put(entity, UNSEEN, u32::from(on == 0));
     }
 
+    /// Its body is taken out of the physics, as those far from the player are.
+    pub(crate) fn leaves_the_physics(entity: u64) {
+        put(entity, BODY, 0u32);
+    }
+
     pub(crate) fn set_instance(entity: u64, to: u64) {
         put(entity, INSTANCE, to);
     }

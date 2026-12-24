@@ -425,6 +425,9 @@ are held against the way as well: one that is said wrong all along, or not at al
 - *Nothing came*: it goes on for 0.06 s as it went, and then ever slower (to a third in 0.3 s). When the host's game hung, and
   its whole street with it, what it is shown too far is made good without a stop or a step of its speed.
 - *Somewhere else at once* (it was put there at the host's): it is put there.
+- *Out of the title's physics*, as every vehicle far from its player is: no speed moves it, so it is put along its way at every
+  update up to 300 m. It stood, and was put on once it was four metres behind and a third of a second of its way: from afar the
+  street went by leaps of six to twelve metres (`LEONIDA_ONLINE_FAR_CARS=0`: as before).
 - *About to be touched*: within 10 m of a guest who drives, or on its way to within 6 m of them in the next 0.9 s; or it runs at
   a guest on foot, to within 2.5 m. It is shown where it is now, as before, for who runs into it is to hit it in both games: at
   50 km/h a tenth of a second is 1.4 m. It goes there a quarter faster, and back as gently. Never an aircraft.
