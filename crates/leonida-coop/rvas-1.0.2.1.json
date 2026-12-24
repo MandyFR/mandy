@@ -1752,6 +1752,8 @@
   "ped_wears_parachute": "0x147c7b0",
   "ped_put_on_parachute": "0xd30540",
   "entity_carried_by": "0x4de6230",
+  "ped_worn_part": "0x4dd490",
+  "ped_take_off_parachute": "0xd303a0",
   "parachute_task_table": "0x63b60c0"
  }
 }

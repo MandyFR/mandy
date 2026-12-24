@@ -232,11 +232,16 @@ and the states its body was in (0 and 2: it does as it is told, 6: loose). `LEON
 **A parachute is seen** (`leonida_parachute.rs`). How a player is in the air - falling free, opening, open, lost - is told as
 their game has it, four times within a quarter of a second when it changes. Their character is told to jump, to open and to
 cut by the game's own means, which the characters of the story follow each other with, and steers to where its player will be
-in three seconds; the game makes the parachute and the landing. It has to have one on its back: the game ends the jump of who
-has none, and nothing opens. So it is given the usual one before it jumps, as the game gives one to the characters that
-follow their leader. Under an open parachute it is the parachute that is moved, and the character hangs on it. It is told no
-more than six things until its player does something else, and
-stopped three seconds after its player is down if it still hangs there. An earlier version sees them fall without one.
+in three seconds; the game makes the parachute and the landing. It has to have one on its back, and be seen to: the game ends
+the jump of who has none, makes the parachute that opens only for who has the pack on their back, and hangs the character on
+it before it opens. So it is lent one before it jumps, the sort and the way the game lends one to the characters who follow
+their leader, and it comes off again once they stand. (In the game it had been given the player's sort and no pack: it fell
+free for fifteen seconds.) Under a parachute it is that one which is moved, and the character hangs on it. One whose own is
+not open four seconds after its player's comes down upright beside them, and is told to jump and to open again if what it
+lacked is there later. It is told no more than six things until its player does something else, and stopped three seconds after
+its player is down if it still hangs there. The log says at each step what is there: whether it wears one, of which sort, the
+pack, the parachute, and whether the game is at it; and the same of this PC's own player, to compare. An earlier version sees
+them fall without one.
 `LEONIDA_ONLINE_PARACHUTE=0` turns it off.
 
 What is said once - a hit, a word in the chat, who has a vehicle, the start of a race - is sent to each player on their own

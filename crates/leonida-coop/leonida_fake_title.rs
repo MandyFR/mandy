@@ -637,19 +637,34 @@ pub(crate) mod fake_title {
     /// `s` seconds of the title for one that moves: it goes at its speed and falls, down to the `floor` where it is, its
     /// middle a metre over it.
     pub(crate) fn falls_for(entity: u64, s: f32, floor: impl Fn([f32; 3]) -> f32) {
-        let (mut is, mut goes) = (place(entity), speed(entity));
-        goes[2] -= 9.81 * s;
+        parachute_goes(entity, s);
+        // (Who hangs on a parachute goes where it goes.)
+        let on = Some(*HANGS_ON.lock().unwrap()).filter(|h| h.0 == entity && h.1 != 0).map(|h| h.1);
+        let moves = on.unwrap_or(entity);
+        let (mut is, mut goes) = (place(entity), speed(moves));
+        goes[2] = if on.is_some() { goes[2] + (-4.5 - goes[2]) * s } else { goes[2] - 9.81 * s };
+        if !TAKES_SPEED.load(Ordering::SeqCst) {
+            goes = [0.0; 3];
+        }
+        if let Some(on) = on {
+            is = place(on);
+            is[2] -= UNDER_IT_M;
+        }
         (0..3).for_each(|i| is[i] += goes[i] * s);
         let least = floor(is);
         if is[2] <= least {
             (is[2], goes[2]) = (least, 0.0);
             if at::<u32>(beside(entity), AIR) != 0 {
-                set_air(entity, 0);
+                over(entity);
                 did(Did::Air("lands"));
             }
         }
         set_place(entity, is);
         set_speed_of(entity, goes);
+        if let Some(on) = on {
+            set_place(on, [is[0], is[1], is[2] + UNDER_IT_M]);
+            set_speed_of(on, goes);
+        }
     }
 
     // ---- The title's own fall ----
@@ -713,9 +728,110 @@ pub(crate) mod fake_title {
         put(beside(ped), AIR, u32::from(air));
     }
 
-    /// The characters with a parachute on their back; and one that hangs on something, and on what.
-    static WEARS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    // What the title does with a parachute from one update to the next, as its own code has it. Who is marked to show the pack
+    // and is lent one the way that has it made gets the pack, once it is loaded; who has the pack, the parachute that opens,
+    // once that is loaded; and who is told to open goes on falling free until that one is there, is hung on it, and it opens.
+
+    /// One that hangs on something, and on what.
     static HANGS_ON: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    /// The part with what is worn, one for all: the marks, the sorts, what opens and the pack.
+    static WORN: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+    const MARKS: usize = 0x10 / 4;
+    const SORTS: usize = 0x7C / 4;
+    const CANOPY: usize = 0x90 / 4;
+    const PACK: usize = 0xA8 / 4;
+    const NONE: u32 = 0x1_FFFF;
+    static MAKES_PACKS: AtomicBool = AtomicBool::new(true);
+    const UNDER_IT_M: f32 = 6.0;
+
+    #[derive(Clone, Copy)]
+    struct Chute {
+        /// Who it is made for; and what opens, an object.
+        ped: u64,
+        canopy: u64,
+        open: bool,
+        loads_ms: f32,
+        /// So long until the pack, and until what opens, is there: once it is being loaded.
+        pack_in: Option<f32>,
+        canopy_in: Option<f32>,
+        /// How long it is as it is now; and so many jumps are over by themselves before long, as was seen.
+        for_ms: f32,
+        ends: u32,
+    }
+
+    impl Chute {
+        const NEW: Self =
+            Self { ped: 0, canopy: 0, open: false, loads_ms: 300.0, pack_in: None, canopy_in: None, for_ms: 0.0, ends: 0 };
+    }
+
+    static CHUTE: Mutex<Chute> = Mutex::new(Chute::NEW);
+
+    fn there(what: usize) -> bool {
+        WORN[what].load(Ordering::SeqCst) != NONE
+    }
+
+    fn is_now(ped: u64, c: &mut Chute, air: u8) {
+        c.for_ms = 0.0;
+        set_air(ped, air);
+    }
+
+    fn loaded(left: &mut Option<f32>, takes_ms: f32, ms: f32) -> bool {
+        let still = left.get_or_insert(takes_ms);
+        *still -= ms;
+        let is = *still <= 0.0;
+        if is {
+            *left = None;
+        }
+        is
+    }
+
+    fn parachute_goes(ped: u64, s: f32) {
+        let mut c = CHUTE.lock().unwrap();
+        if c.ped != ped || ped == 0 {
+            return;
+        }
+        let ms = s * 1_000.0;
+        c.for_ms += ms;
+        let takes_ms = c.loads_ms;
+        if c.pack_in.is_some() && loaded(&mut c.pack_in, takes_ms, ms) {
+            WORN[PACK].store(0x20_0001, Ordering::SeqCst);
+        } else if there(PACK) && !there(CANOPY) && loaded(&mut c.canopy_in, takes_ms, ms) {
+            WORN[CANOPY].store(0x20_0002, Ordering::SeqCst);
+        } else if !there(PACK) {
+            WORN[CANOPY].store(NONE, Ordering::SeqCst);
+        }
+        let hangs = *HANGS_ON.lock().unwrap() != (0, 0);
+        match air(ped) {
+            // (Who has none on is not jumping any longer at the next look.)
+            1 if WORN[SORTS].load(Ordering::SeqCst) == 0 => is_now(ped, &mut c, 0),
+            1 if c.ends > 0 && c.for_ms > 600.0 => {
+                (c.ends, c.open) = (c.ends - 1, false);
+                is_now(ped, &mut c, 0);
+                did(Did::Air("is over"));
+            }
+            1 if c.open && there(CANOPY) && !hangs => {
+                let [x, y, z] = place(ped);
+                set_place(c.canopy, [x, y, z + UNDER_IT_M]);
+                set_speed_of(c.canopy, speed(ped));
+                *HANGS_ON.lock().unwrap() = (ped, c.canopy);
+            }
+            1 if c.open && hangs => {
+                is_now(ped, &mut c, 2);
+                did(Did::Air("opens"));
+            }
+            2 if c.for_ms > 800.0 => is_now(ped, &mut c, 3),
+            _ => {}
+        }
+    }
+
+    /// It hangs on nothing any more, and its parachute is gone; the pack is not.
+    fn over(ped: u64) {
+        let mut c = CHUTE.lock().unwrap();
+        c.open = false;
+        *HANGS_ON.lock().unwrap() = (0, 0);
+        WORN[CANOPY].store(NONE, Ordering::SeqCst);
+        is_now(ped, &mut c, 0);
+    }
 
     pub(crate) fn hang(ped: u64, on: u64) {
         *HANGS_ON.lock().unwrap() = (ped, on);
@@ -726,14 +842,50 @@ pub(crate) mod fake_title {
         if by_number(number) == Some(ped) { on } else { 0 }
     }
 
-    extern "system" fn wears(number: u32) -> u8 {
-        u8::from(by_number(number).is_some_and(|ped| WEARS.lock().unwrap().contains(&ped)))
+    extern "system" fn wears(_number: u32) -> u8 {
+        u8::from(WORN[SORTS].load(Ordering::SeqCst) & 0xE != 0)
     }
 
-    extern "system" fn puts_on(ped: u64, _: u8, _: u32, which: u32) {
-        assert_eq!(which, 2);
-        WEARS.lock().unwrap().push(ped);
-        did(Did::Air("puts one on"));
+    extern "system" fn puts_on(ped: u64, shown: u8, looks: u32, sort: u32) {
+        assert!(looks == 0 && sort == 8, "the one the title lends: {looks} {sort}");
+        let mut c = CHUTE.lock().unwrap();
+        c.ped = ped;
+        if WORN[SORTS].fetch_or(sort, Ordering::SeqCst) == 0 {
+            did(Did::Air("is lent one"));
+        }
+        let made = shown != 0 && WORN[MARKS].load(Ordering::SeqCst) & 1 != 0 && MAKES_PACKS.load(Ordering::SeqCst);
+        if made && !there(PACK) {
+            let takes_ms = c.loads_ms;
+            c.pack_in.get_or_insert(takes_ms);
+        }
+    }
+
+    extern "system" fn takes_off(ped: u64, how: u8) {
+        assert!(how == 1 && air(ped) == 0, "once it stands");
+        WORN[PACK].store(NONE, Ordering::SeqCst);
+        WORN[CANOPY].store(NONE, Ordering::SeqCst);
+        did(Did::Air("is taken off"));
+    }
+
+    extern "system" fn worn(_number: u32) -> u64 {
+        WORN.as_ptr() as u64
+    }
+
+    pub(crate) fn makes_packs(on: bool) {
+        MAKES_PACKS.store(on, Ordering::SeqCst);
+    }
+
+    /// The pack takes so long, and then what opens as long again.
+    pub(crate) fn loads_a_parachute_in(ms: f32) {
+        CHUTE.lock().unwrap().loads_ms = ms;
+    }
+
+    pub(crate) fn ends_jumps(times: u32) {
+        CHUTE.lock().unwrap().ends = times;
+    }
+
+    pub(crate) fn air(ped: u64) -> u8 {
+        at::<u32>(beside(ped), AIR) as u8
     }
 
     pub(crate) fn steered(ped: u64) -> [f32; 3] {
@@ -746,31 +898,35 @@ pub(crate) mod fake_title {
         at::<i32>(beside(ped), AIR) - 1
     }
 
+    /// (The title's command has it opened at once.)
     extern "system" fn jumps(handle: *const trainer::ScriptHandle) {
         // SAFETY: what the engine gives the title.
         let ped = unsafe { (*handle).0[0] };
-        if WEARS.lock().unwrap().contains(&ped) {
-            set_air(ped, 1);
-            did(Did::Air("jumps"));
-        }
+        let mut c = CHUTE.lock().unwrap();
+        (c.ped, c.open) = (ped, true);
+        is_now(ped, &mut c, 1);
+        did(Did::Air("jumps"));
     }
 
     extern "system" fn free_fall(ped: u64, on: u8, _: u16) {
-        if on == 0 {
-            set_air(ped, 0);
+        if on == 0 && air(ped) != 0 {
+            over(ped);
             did(Did::Air("stops"));
         }
     }
 
+    /// (Only who falls free can open; and one that is open is cut.)
     extern "system" fn opens(ped: u64, on: u8, _: u16) {
-        let is = at::<u32>(beside(ped), AIR);
-        if on == 0 && is != 0 {
-            set_air(ped, 1);
-            did(Did::Air("shut"));
-        } else if on != 0 && is == 1 {
-            set_air(ped, 3);
-            did(Did::Air("open"));
+        if on != 0 {
+            CHUTE.lock().unwrap().open |= air(ped) == 1;
+            return;
         }
+        if air(ped) >= 2 {
+            over(ped);
+            set_air(ped, 1);
+            did(Did::Air("is cut"));
+        }
+        CHUTE.lock().unwrap().open = false;
     }
 
     extern "system" fn steers(task: u64, whom: u64, to: *const trainer::Vec4A) {
@@ -943,7 +1099,10 @@ pub(crate) mod fake_title {
         ALONG.store(0, Ordering::SeqCst);
         TAKES_SPEED.store(true, Ordering::SeqCst);
         AFRESH.store(0, Ordering::SeqCst);
-        WEARS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *CHUTE.lock().unwrap_or_else(|e| e.into_inner()) = Chute::NEW;
+        WORN.iter().for_each(|word| word.store(0, Ordering::SeqCst));
+        [CANOPY, PACK].iter().for_each(|what| WORN[*what].store(NONE, Ordering::SeqCst));
+        MAKES_PACKS.store(true, Ordering::SeqCst);
         *HANGS_ON.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1128,10 +1287,14 @@ pub(crate) mod fake_title {
                 ("ped_wears_parachute", wears as *const ()),
                 ("ped_put_on_parachute", puts_on as *const ()),
                 ("entity_carried_by", carried_by as *const ()),
+                ("ped_worn_part", worn as *const ()),
+                ("ped_take_off_parachute", takes_off as *const ()),
                 ("parachute_task_table", find_task as *const ()),
             ] {
                 self.table.leonida_set_rva(name, of(f));
             }
+            let canopy = self.make(Kind::Object, [0.0; 3]);
+            CHUTE.lock().unwrap().canopy = canopy;
         }
 
         /// The characters have bodies whose state can be read ([`set_body`]).
