@@ -24618,7 +24618,8 @@ fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: b
 }
 
 fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
-    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 {
+    // Leonida: no wagon the title cannot follow to the first of its train (`leonida_removal.rs`).
+    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, ent) {
         return;
     }
     if let Some(sh) = get_entity_script_handle(base, rvas, ent) {
@@ -40660,13 +40661,8 @@ fn ensure_coop_vehicle_visible_and_lod0_ex(
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
         reset_alpha(veh_ptr);
     }
-    if need_vis
-        && rvas.fn_entity_set_visible != 0
-        && let Some(vh) = get_entity_script_handle(base, rvas, veh_ptr)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&vh, 1);
+    if need_vis {
+        apply_entity_visible_native(base, rvas, veh_ptr, true); // Leonida: by the one place that looks first.
     }
     if rvas.fn_get_veh_mod_comp != 0
         && rvas.fn_veh_comp_set_forced_lod != 0

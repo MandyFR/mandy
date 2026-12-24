@@ -389,13 +389,29 @@ pub(crate) mod fake_title {
 
     pub(crate) fn set_speed_of(entity: u64, to: [f32; 3]) {
         put(entity, SPEED, to);
+        has_its_body(entity);
+    }
+
+    fn has_its_body(entity: u64) {
         put(entity, BODY, number(entity));
         put(entity, INSTANCE, entity + BODY as u64 - BODY_NUMBER);
     }
 
+    /// (With a wagon the title goes on to the one before it by a part of each, without a look.)
     extern "system" fn shows(handle: *const trainer::ScriptHandle, on: u8) {
         // SAFETY: as above.
-        put(unsafe { (*handle).0[0] }, UNSEEN, u32::from(on == 0));
+        let entity = unsafe { (*handle).0[0] };
+        let mut wagon = entity;
+        while wagon != 0 && slot(wagon).0 == Kind::Vehicle && (12..=14).contains(&at::<u8>(wagon, RAILS)) {
+            let part = train_part_of(number(wagon));
+            assert_ne!(part, 0, "the title follows a train's part that is not there");
+            wagon = at(part, 0x28);
+        }
+        put(entity, UNSEEN, u32::from(on == 0));
+    }
+
+    pub(crate) fn set_instance(entity: u64, to: u64) {
+        put(entity, INSTANCE, to);
     }
 
     extern "system" fn health_of(ped: u64, _: u8) -> u64 {
@@ -1003,6 +1019,10 @@ pub(crate) mod fake_title {
         put(beside(wagon), HAS_TRAIN_PART, 0u32);
     }
 
+    pub(crate) fn give_train_part(wagon: u64) {
+        put(beside(wagon), HAS_TRAIN_PART, 1u32);
+    }
+
     /// The kind of a vehicle that goes on rails: 12 to 14.
     pub(crate) fn set_rails(vehicle: u64, kind: u8) {
         put(vehicle, RAILS, kind);
@@ -1282,6 +1302,7 @@ pub(crate) mod fake_title {
         put(entity, 0, unsafe { &raw const (*memory()).calls as u64 });
         put(entity, 0x30, if kind == Kind::Ped { 3u8 } else { 2 });
         give_number(entity);
+        has_its_body(entity);
         for i in 0..3 {
             put(entity, RIGHT + 0x14 * i, 1.0f32);
         }

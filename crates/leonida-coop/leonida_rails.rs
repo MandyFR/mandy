@@ -29,10 +29,10 @@ fn own_trains_stay() -> bool {
 /// Who rides in them is looked for this often, and whenever another wagon goes out of sight.
 const RIDERS_EVERY_MS: u64 = 1_000;
 
-/// Seen and in the way, or neither; it goes on by itself all the same. False: nothing was changed, for the title has no
-/// handle left to have it unseen by.
+/// Seen and in the way, or neither; it goes on by itself all the same. False: nothing was changed, for the title is still
+/// making it or done with it ([`can_go_out_of_sight`]), or has no handle left to have it unseen by.
 fn set_there(base: u64, rvas: &RvaTable, entity: u64, there: bool) -> bool {
-    if get_entity_script_handle(base, rvas, entity).is_none() {
+    if !can_go_out_of_sight(base, rvas, entity) || get_entity_script_handle(base, rvas, entity).is_none() {
         return false;
     }
     apply_entity_collision_native(base, rvas, entity, there);
@@ -75,7 +75,7 @@ fn hide_own_trains(base: u64, rvas: &RvaTable, player: [f32; 3], mine: u64) {
     unseen.retain(|u| {
         let there = still_stands(base, rvas, u.0, u.1);
         // (One the title is done with, or still at, is looked at again the next time.)
-        let whole = || has_a_body(rvas, u.0) && !is_torn(base, rvas, u.0);
+        let whole = || can_go_out_of_sight(base, rvas, u.0);
         if there && (theirs.contains(&u.0) || rides_in(base, rvas, u.0).is_some_and(|w| theirs.contains(&w))) && whole() {
             comes.push(u.0);
             return false;
@@ -85,12 +85,7 @@ fn hide_own_trains(base: u64, rvas: &RvaTable, player: [f32; 3], mine: u64) {
     let mut another = false;
     for wagon in wagons.into_iter().filter(|w| !theirs.contains(w)) {
         let is = known(wagon);
-        // (As in `put_out_of_sight`: not one the title is done with, nor one still being made.)
-        if !unseen.contains(&is)
-            && has_a_body(rvas, wagon)
-            && !is_torn(base, rvas, wagon)
-            && set_there(base, rvas, wagon, false)
-        {
+        if !unseen.contains(&is) && set_there(base, rvas, wagon, false) {
             unseen.push(is);
             another = true;
         }
@@ -106,7 +101,6 @@ fn hide_own_trains(base: u64, rvas: &RvaTable, player: [f32; 3], mine: u64) {
             if rides
                 && !made_here(rvas, rider)
                 && !unseen.contains(&known(rider))
-                && has_a_body(rvas, rider)
                 && set_there(base, rvas, rider, false)
             {
                 unseen.push(known(rider));
@@ -130,7 +124,7 @@ fn rides_in(base: u64, rvas: &RvaTable, entity: u64) -> Option<u64> {
 fn show_own_trains(base: u64, rvas: &RvaTable) {
     let unseen = std::mem::take(&mut *trains_unseen());
     for (one, number) in unseen {
-        if still_stands(base, rvas, one, number) && has_a_body(rvas, one) && !is_torn(base, rvas, one) {
+        if still_stands(base, rvas, one, number) {
             set_there(base, rvas, one, true);
         }
     }
@@ -211,6 +205,67 @@ mod leonida_rails_tests {
         fake_title::take_handles(0);
         look(&t, me, HERE, 0, 8);
         assert_eq!(is_there_for_all(tram[0]), [false; 2]);
+    }
+
+    /// (The tests' title ends the test where the real one ends the game.)
+    #[test]
+    fn a_wagon_or_a_rider_that_is_not_whole_is_left_as_it_is() {
+        let t = title();
+        trains_unseen().clear();
+        let me = t.player(HERE);
+        let tram = t.train(13, 5, |i| at(40.0 + 10.0 * i as f32));
+        let [rider, leaves] = [50.0, 51.0].map(|m| t.make(Kind::Ped, at(m)));
+        t.sit(rider, tram[0], 1);
+        t.sit(leaves, tram[0], 2);
+        // One has no part of a train yet: the title would follow the ones behind it to there. One the title is taking away.
+        fake_title::take_train_part(tram[2]);
+        fake_title::mark_going(tram[1]);
+        fake_title::mark_going(leaves);
+        look(&t, me, HERE, 0, 0);
+        let seen = |t: &[u64]| t.iter().map(|one| is_there_for_all(*one)).collect::<Vec<_>>();
+        assert_eq!(seen(&[tram[0], rider]), [[false; 2]; 2]);
+        assert_eq!(seen(&[tram[1], tram[2], tram[3], tram[4], leaves]), [[true; 2]; 5]);
+        // The next time the tram is whole, and it goes with who rides in it.
+        fake_title::give_train_part(tram[2]);
+        look(&t, me, HERE, 0, 8);
+        assert_eq!(seen(&tram[2..]), [[false; 2]; 3]);
+        // And the way back: what is not whole then stays as it is.
+        fake_title::take_train_part(tram[2]);
+        fake_title::mark_going(rider);
+        show_own_trains(BASE, &t.table);
+        assert_eq!(seen(&[tram[0], rider, tram[2], tram[4]]), [[true; 2], [false; 2], [false; 2], [false; 2]]);
+        assert!(t.did().iter().all(|d| !matches!(d, Did::Froze(_) | Did::Deleted(_))));
+    }
+
+    /// The engine makes one wagon for the train another player is in, unseen until it has its paint, and shows it again and
+    /// again: it is of no train, and the title cannot have it unseen.
+    #[test]
+    fn a_wagon_of_no_train_is_never_asked_out_of_sight() {
+        let t = title();
+        t.player(HERE);
+        let wagon = t.make(Kind::Vehicle, at(30.0));
+        fake_title::set_rails(wagon, 12);
+        made_unpainted(BASE, &t.table, wagon);
+        ensure_warped_vehicle_ready(BASE, &t.table, wagon);
+        put_out_of_sight(BASE, &t.table, wagon);
+        assert_eq!(is_there_for_all(wagon), [true; 2]);
+        fresh_cars().clear();
+        OUT_OF_SIGHT.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn who_has_no_body_is_not_moved_and_what_leads_nowhere_is_not_hidden() {
+        let t = title();
+        OUT_OF_SIGHT.lock().unwrap().clear();
+        t.player(HERE);
+        let [somebody, car] = [Kind::Ped, Kind::Vehicle].map(|kind| t.make(kind, at(10.0)));
+        for (body, has, hides) in [(0, false, true), (0x7FF0_0000_0000, false, false), (somebody, true, true)] {
+            for one in [somebody, car] {
+                fake_title::set_instance(one, body);
+                assert_eq!(has_a_body(&t.table, one), has, "{body:#x}");
+                assert_eq!(can_go_out_of_sight(BASE, &t.table, one), hides, "{body:#x}");
+            }
+        }
     }
 
     /// What stands here for the train another player is in is left as it is.
