@@ -48407,6 +48407,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Named Story companions & mission actors spawn FIRST, retrying every 6 ticks while models stream!
     // Leonida: once the streets there had their time (`leonida_jump.rs`).
     if the_hosts_may_come(spawn_and_bridge_suspended) {
+        let _part = cost_of(Part::Makes); // Leonida: (`leonida_costs.rs`).
         let claimed_guest_veh_ids: Vec<u32> = COOP_GUEST_CLAIMED_WS_VEHS
             .try_lock()
             .map(|mut gc| {
@@ -48689,6 +48690,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
             // Leonida: who sits in the host's cars (`leonida_drivers.rs`).
             if !cutscene_paused {
+                let _part = cost_of(Part::Drivers);
                 let now = GuestNow {
                     player: pos,
                     ped,
@@ -48701,6 +48703,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 };
                 expired_ws_ptrs.extend(step_drivers(base, rvas, &ws, &now));
             }
+            let _part = cost_of(Part::Moves); // Leonida.
             for slot in ws.iter_mut() {
                 if slot.ent_ptr <= 0x10000 {
                     continue;
@@ -57557,6 +57560,7 @@ include!("../leonida_share_weapons.rs");
 include!("../leonida_share_people.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_way_out.rs");
+include!("../leonida_costs.rs");
 include!("../leonida_jump.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
