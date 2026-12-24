@@ -2,7 +2,7 @@ import type { Backend, Commands, Events } from '../../backend'
 import { createMockBackend } from '../../backend/mock/mockBackend'
 import type { ScenarioName } from '../../backend/mock/scenarios'
 import type { Bootstrap, LauncherStats, LogLine, ProcessStatus, UpdateProgress } from '../../backend/types'
-import type { WindowControls } from '../../backend/window'
+import type { FileDrag, WindowControls } from '../../backend/window'
 
 type Handler<T> = (payload: T) => void
 
@@ -58,13 +58,16 @@ export function testBackend(options: TestBackendOptions = {}) {
   const status = bus<ProcessStatus>()
   const log = bus<LogLine[]>()
   const stats = bus<LauncherStats>()
+  const playtime = bus<void>()
   const update = bus<UpdateProgress>()
+  const files = bus<FileDrag>()
   const selfInstall = bus<UpdateProgress>()
   const events: Events = {
     ...base.events,
     onProcessStatus: (h) => Promise.resolve(status.on(h)),
     onProcessLog: (h) => Promise.resolve(log.on(h)),
     onLauncherStats: (h) => Promise.resolve(stats.on(h)),
+    onPlaytimeChanged: (h) => Promise.resolve(playtime.on(h)),
     onUpdateProgress: (h) => Promise.resolve(update.on(h)),
     onSelfInstallProgress: (h) => Promise.resolve(selfInstall.on(h)),
   }
@@ -94,6 +97,7 @@ export function testBackend(options: TestBackendOptions = {}) {
     onResized: (h) => Promise.resolve(resized.on(() => h())),
     isFocused: () => Promise.resolve(focused),
     onFocusChanged: (h) => Promise.resolve(focus.on(h)),
+    onFiles: (h) => Promise.resolve(files.on(h)),
     ...options.window,
   }
 
@@ -107,6 +111,8 @@ export function testBackend(options: TestBackendOptions = {}) {
       log: (lines: LogLine[]) => log.emit(lines),
       stats: (s: LauncherStats) => stats.emit(s),
       updateProgress: (p: UpdateProgress) => update.emit(p),
+      /** Files dragged over the window, or dropped on it. */
+      files: (drag: FileDrag) => files.emit(drag),
       selfInstallProgress: (p: UpdateProgress) => selfInstall.emit(p),
     },
     /** Moves the window to maximised or normal and tells the resize listeners. */
@@ -130,6 +136,7 @@ export function testBackend(options: TestBackendOptions = {}) {
       stats: stats.size,
       resized: resized.size,
       focus: focus.size,
+      files: files.size,
     }),
   }
 }

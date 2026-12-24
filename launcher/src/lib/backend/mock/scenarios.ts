@@ -3,6 +3,7 @@ import type {
   Bootstrap,
   Config,
   FgTools,
+  GivenZip,
   Hardware,
   LaunchOptions,
   LauncherStats,
@@ -12,6 +13,7 @@ import type {
   ProcessStatus,
   SentReport,
   SetupCheck,
+  StartCheck,
   TeamMessage,
   UpdateInfo,
   Values,
@@ -32,7 +34,18 @@ export const SCENARIO_NAMES = [
   'playing',
   'stopping',
   'failed',
+  'card-hung',
+  'card-compiler',
+  'card-refused',
+  'files-missing',
+  'sites-silent',
+  'zip-unknown',
+  'zip-another',
+  'disk-low',
+  'dll-gone',
+  'one-channel',
   'setup-problems',
+  'setup-full',
   'settings-loaded',
   'console-busy',
   'runtime-missing',
@@ -68,7 +81,13 @@ export interface StatusStep {
 export interface Scenario {
   bootstrap: Bootstrap
   prepareState: PrepareState
+  /** What PLAY asks first. */
+  startCheck: StartCheck
   update: UpdateInfo
+  /** The backend's error when Mandy's sites do not answer. */
+  sitesSilent: string | null
+  /** What the zip the player gives is. */
+  givenZip: GivenZip
   /** The team's message to show, if any. */
   message: TeamMessage | null
   /** What the relay says to a report. Nothing leaves a mock. */
@@ -89,16 +108,16 @@ export interface Scenario {
 const defaultLaunch: LaunchOptions = {
   console: 'series-x',
   resolution: '1920x1080',
-  skipIntro: false,
   streamBudget: null,
   cardBudget: null,
   dlssPreset: 'default',
-  textureSharpness: 'default',
   subrenderWorkers: 6,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
+  gameDisplay: 'last',
+  gameDisplayName: '',
   hdr: 'off',
   advanced: '',
 }
@@ -141,9 +160,7 @@ const upToDate: UpdateInfo = {
   releaseName: 'Sample release 2.0.0',
   releaseUrl: '',
   notes: '',
-  assetUrl: null,
   assetSize: null,
-  checksumsUrl: null,
 }
 
 const newerRelease: UpdateInfo = {
@@ -152,9 +169,15 @@ const newerRelease: UpdateInfo = {
   updateAvailable: true,
   releaseName: 'Sample release 1.10.0',
   notes: 'Sample notes: faster start, new themes.',
-  assetUrl: 'sample-asset',
   assetSize: 12_582_912,
-  checksumsUrl: 'sample-checksums',
+}
+
+const officialZip: GivenZip = {
+  path: '',
+  version: '2.2.1',
+  currentVersion: '2.2.0',
+  origin: 'official',
+  older: false,
 }
 
 const hardware: Hardware = {
@@ -223,6 +246,28 @@ const problemChecks: SetupCheck[] = [
     reboot: false,
   },
 ]
+
+// The checks a PC gets, by their real ids: PC SETUP as a player sees it, with two rows to fix.
+const fullChecks: SetupCheck[] = [
+  ['gpu', 'ok', '{gpu} · {gb} GB', { gpu: 'NVIDIA GeForce RTX 4070', gb: '12' }],
+  ['driver', 'ok', '999.99', {}],
+  ['preset', 'ok', 'Series X', {}],
+  ['pagefile', 'warn', 'Up to {gb} GB', { gb: '8' }],
+  ['nvprofile', 'bad', '{mb} MiB (driver default)', { mb: '512' }],
+  ['hags', 'ok', 'On', {}],
+  ['gamefiles', 'ok', '{all} files with their sizes', { all: '109' }],
+  ['memory', 'ok', '{ram} GB RAM · {free} GB free', { ram: '32', free: '412' }],
+].map(([id, status, text, vars]) => ({
+  id: id as string,
+  title: id as string,
+  status: status as SetupCheck['status'],
+  detail: 'Sample.',
+  ...(status !== 'ok' && { fix: 'Fix' }),
+  admin: status !== 'ok',
+  reboot: id === 'pagefile',
+  measured: { text: text as string, vars: vars as Record<string, string> },
+  ...(id === 'pagefile' && { expected: { text: 'System managed or {gb} GB', vars: { gb: '32' } } }),
+}))
 
 const packages: Package[] = [
   {
@@ -306,6 +351,29 @@ const failedStatus = status({
   reportable: true,
 })
 
+const clearStart: StartCheck = { missing: [], missingCount: 0, room: null, gone: [] }
+
+const refusedCard: Partial<Scenario> = {
+  startOnLoad: true,
+  statusScript: [
+    { delayMs: 0, status: starting },
+    {
+      delayMs: 200,
+      status: status({
+        active: false,
+        failed: true,
+        message: 'Play ended (sample message).',
+        reason: 'unsupported_gpu',
+        playedSecs: 1,
+        said:
+          'the graphics card of this PC cannot run the game: it has no DirectX ray tracing (DXR). Update the graphics ' +
+          'driver first: an old one hides what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an ' +
+          'Intel Arc or a newer card. This PC: Sample GPU 6 GB, driver 999.99.',
+      }),
+    },
+  ],
+}
+
 const crashed: Partial<Scenario> = {
   startOnLoad: true,
   statusScript: [
@@ -313,6 +381,26 @@ const crashed: Partial<Scenario> = {
     { delayMs: 200, status: madeBefore },
     { delayMs: 200, status: failedStatus },
   ],
+}
+
+const endedWith = (end: Partial<ProcessStatus>): Partial<Scenario> => ({
+  ...crashed,
+  statusScript: [
+    { delayMs: 0, status: starting },
+    { delayMs: 200, status: { ...failedStatus, ...end } },
+  ],
+})
+
+const oneChannel: SetupCheck = {
+  id: 'memory_channels',
+  title: 'Memory channels',
+  status: 'warn',
+  detail: '2 memory modules on channel A alone (sample).',
+  fix: null,
+  admin: false,
+  reboot: false,
+  measured: { text: '{modules} modules on channel {channel} alone', vars: { modules: '2', channel: 'A' } },
+  expected: { text: "Two channels (the motherboard's manual says which slots)", vars: {} },
 }
 
 const busyScript: StatusStep[] = [
@@ -331,7 +419,10 @@ function scenario(overrides: Partial<Scenario>): Scenario {
   return {
     bootstrap: bootstrap(sampleConfig),
     prepareState: 'prepared',
+    startCheck: clearStart,
     update: upToDate,
+    sitesSilent: null,
+    givenZip: officialZip,
     message: null,
     sent: { kind: 'sent', number: 3 },
     checks: okChecks,
@@ -425,6 +516,11 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     checks: problemChecks,
   }),
   'update-ready': scenario({ update: newerRelease }),
+  'sites-silent': scenario({
+    sitesSilent: '[unreachable] at git.forge.example/team/mandy, mandy.example;: sample',
+  }),
+  'zip-unknown': scenario({ givenZip: { ...officialZip, version: '1.9.0', origin: 'unknown', older: true } }),
+  'zip-another': scenario({ givenZip: { ...officialZip, origin: 'another' } }),
   ready: scenario({}),
   'first-start': scenario({
     prepareState: 'not_prepared',
@@ -463,7 +559,29 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   // The game plays; press STOP to see Stopping (the game takes 5 s to stop here).
   stopping: scenario({ startOnLoad: true, stopDelayMs: 5000 }),
   failed: scenario(crashed),
+  // The card gave up: why, and the driver's own compiler at fault.
+  'card-hung': scenario(endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' })),
+  'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
+  'card-refused': scenario(refusedCard),
+  'files-missing': scenario({
+    startCheck: { ...clearStart, missing: ['audio.rpf', 'data/ttdb/ui/ttdb_ui.ttpf', 'levels.rpf'], missingCount: 4 },
+  }),
+  'disk-low': scenario({
+    prepareState: 'not_prepared',
+    stats: freshStats,
+    statusScript: firstStartScript,
+    startCheck: { ...clearStart, room: { drive: 'C:', free: 3.2 * 1024 ** 3, needed: 4.99 * 1024 ** 3 } },
+  }),
+  'dll-gone': scenario({
+    hardware: { ...hardware, gpu: 'NVIDIA GeForce RTX 4070' },
+    startCheck: { ...clearStart, gone: [{ package: 'dlss', file: 'dlss\\nvngx_dlss.dll' }] },
+  }),
   'setup-problems': scenario({ checks: problemChecks }),
+  'setup-full': {
+    ...onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),
+    checks: fullChecks,
+  },
+  'one-channel': scenario({ checks: [...okChecks, oneChannel] }),
   'settings-loaded': scenario({
     settings: { upscaler: 'fsr', upscaler_mode: 'balanced', shadow_soft_shadows: 'medium', gamma: '18' },
   }),

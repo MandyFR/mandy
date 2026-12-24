@@ -15,7 +15,7 @@ import type {
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
-import { sampleMods } from './mods'
+import { catalogueMods, sampleMods, settle } from './mods'
 import { isScenarioName, scenarios, type ScenarioName, type StatusStep } from './scenarios'
 
 /**
@@ -48,7 +48,18 @@ export function langFromSearch(search: string): string | null {
   return new URLSearchParams(search).get('lang')
 }
 
+/**
+ * `?mods=catalogue` shows the mods the launcher ships instead of the samples, none of them there; `?mods=installed` the
+ * same with two of them installed.
+ */
+export function modsFromSearch(search: string): 'catalogue' | 'installed' | null {
+  const asked = new URLSearchParams(search).get('mods')
+  return asked === 'catalogue' || asked === 'installed' ? asked : null
+}
+
 export interface MockOptions {
+  /** The Mods page shows the catalogue the launcher ships (see `modsFromSearch`). */
+  mods?: 'catalogue' | 'installed' | null
   /** Replaces the scenario's saved language. */
   lang?: string | null
   /** Replaces the scenario's `hardware.gpu` (and the prepared-for card); the prepare state stays the scenario's. */
@@ -133,7 +144,9 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
   let loaded = false
   let packages: Package[] = scenario.packages
   let settings = scenario.settings
-  let mods: ModsReport = sampleMods()
+  let mods: ModsReport = options.mods ? catalogueMods(options.mods) : sampleMods()
+  // 14 h 32 min.
+  let played = 52379
 
   const clearTimers = (): void => {
     for (const t of timers) clearTimeout(t)
@@ -176,6 +189,8 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       const { lang } = options
       return Promise.resolve(lang ? { ...boot, config: { ...boot.config, language: lang } } : boot)
     },
+    findGame: () => Promise.resolve(null),
+    startCheck: () => Promise.resolve(scenario.startCheck),
     startProcess: (_config, kind, diagnostic) => {
       loaded = true
       const script = scenario.statusScript.map((s) =>
@@ -230,7 +245,9 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     },
     saveConfig: () => Promise.resolve(),
     checkPath: () => Promise.resolve(),
-    checkUpdate: () => Promise.resolve(scenario.update),
+    checkUpdate: () => (scenario.sitesSilent ? Promise.reject(scenario.sitesSilent) : Promise.resolve(scenario.update)),
+    lookAtZip: (path) => Promise.resolve({ ...scenario.givenZip, path }),
+    installZip: () => Promise.resolve(),
     teamMessage: () => Promise.resolve(scenario.message),
     openMessageLink: () => Promise.resolve(),
     installUpdate: () => {
@@ -276,8 +293,12 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       modBus.emit({ id, bytes: found.size / 2, total: found.size })
       mods = {
         ...mods,
-        mods: mods.mods.map((m) =>
-          m.id === id ? { ...m, state: 'installed', installedVersion: m.version, changed: [] } : m,
+        mods: settle(
+          mods.mods.map((m) =>
+            m.id === id
+              ? { ...m, state: 'installed', installedVersion: m.version, changed: [], files: [`${m.id}.asi`] }
+              : m,
+          ),
         ),
       }
       return Promise.resolve({ report: mods, kept: [] })
@@ -285,10 +306,43 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     removeMod: (_exe, id) => {
       mods = {
         ...mods,
-        mods: mods.mods.map((m) => (m.id === id ? { ...m, state: 'notInstalled', installedVersion: null } : m)),
+        mods: settle(
+          mods.mods.map((m) =>
+            m.id === id ? { ...m, state: 'notInstalled', installedVersion: null, files: [], off: false } : m,
+          ),
+        ),
       }
       return Promise.resolve({ report: mods, kept: [] })
     },
+    switchMods: (_exe, files, on) => {
+      mods = {
+        ...mods,
+        mods: settle(mods.mods.map((m) => (m.files.some((name) => files.includes(name)) ? { ...m, off: !on } : m))),
+        others: mods.others.map((f) => (files.includes(f.name) ? { ...f, enabled: on } : f)),
+      }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    modProfile: (_exe, action, active) => {
+      const names = [...(mods.profiles?.saved ?? []), active]
+      if ('name' in action && action.kind !== 'select' && names.includes(action.name)) {
+        return Promise.reject(new Error('There is already a profile of that name.'))
+      }
+      const next = 'name' in action ? action.name : 'Default'
+      const kept = action.kind === 'rename' || action.kind === 'delete' ? names.filter((n) => n !== active) : names
+      const on = action.kind !== 'create'
+      mods = {
+        ...mods,
+        ...(action.kind === 'rename'
+          ? {}
+          : {
+              mods: mods.mods.map((m) => (m.files.length > 0 ? { ...m, off: !on } : m)),
+              others: mods.others.map((f) => ({ ...f, enabled: on })),
+            }),
+        profiles: { active: next, saved: kept.filter((n) => n !== next), pending: false },
+      }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    checkModRelease: () => Promise.resolve({ tag: 'v9.1.0', newer: true }),
     openModPage: () => Promise.resolve(),
     findSaves: () =>
       Promise.resolve([
@@ -302,6 +356,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           title: 'Sample chapter',
           auto: true,
           current: true,
+          dataDir: 'C:\\Example\\Older\\data',
         },
         {
           savesDir: 'C:\\Example\\Mandy15\\data\\7952987A\\saves',
@@ -313,7 +368,28 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           title: 'Sample prologue',
           auto: false,
           current: false,
+          dataDir: null,
         },
+        // Two a day before an online game, as many as the game keeps.
+        ...Array.from({ length: 18 }, (_, at) => {
+          const day = String(5 - Math.floor(at / 2) > 0 ? 5 - Math.floor(at / 2) : 35 - Math.floor(at / 2)).padStart(
+            2,
+            '0',
+          )
+          const label = `2025-${at < 10 ? '12' : '11'}-${day}_${at % 2 === 0 ? '213005' : '184512'}`
+          return {
+            savesDir: `C:\\Example\\Mandy2\\data\\7952987A\\online\\saves-${label}`,
+            kind: 'beforeOnline' as const,
+            label,
+            slots: 3,
+            newest: 1_764_900_000 - at * 40_000,
+            copied: 1_764_966_605 - at * 40_000,
+            title: at < 12 ? 'Sample chapter' : 'Sample prologue',
+            auto: at % 3 === 0,
+            current: false,
+            dataDir: null,
+          }
+        }),
         {
           savesDir: 'C:\\Example\\Mandy2\\data\\7952987A\\saves-backup-1763000000',
           kind: 'mandyCopy',
@@ -324,11 +400,25 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           title: null,
           auto: false,
           current: false,
+          dataDir: null,
         },
       ]),
     // Mandy holds a save already: the start's import notice stays away (a test answers 0 slots to see it).
     currentSave: () => Promise.resolve({ slots: 3, newest: 1_765_000_000, title: 'Sample chapter', auto: true }),
-    importSaves: () => Promise.resolve('Imported 3 slots (sample).'),
+    importSaves: (_source, dataDir) =>
+      Promise.resolve({
+        code: 'imported',
+        folder: `${dataDir}\\7952987A\\saves-backup-1766000000`,
+        listed: true,
+        detail: null,
+      }),
+    usableSaveFolder: (savesDir) =>
+      Promise.resolve({
+        code: 'usable',
+        folder: savesDir.replace(/\\7952987A\\saves$/, ''),
+        listed: false,
+        detail: null,
+      }),
     clearShaderCache: () => Promise.resolve(1234),
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),
     saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),
@@ -346,6 +436,17 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       Promise.resolve({ dir: /\\mandy$/i.test(dir) ? dir : `${dir.replace(/\\$/, '')}\\Mandy`, freeBytes: 2 ** 40 }),
     selfInstall: () => Promise.resolve(),
     finishSelfInstall: () => Promise.resolve(null),
+    dittoFound: () => Promise.resolve(false),
+    playtimeSeconds: () => Promise.resolve(played),
+    resetPlaytime: () => {
+      played = 0
+      return Promise.resolve()
+    },
+    gameDisplays: () =>
+      Promise.resolve([
+        { id: '\\\\?\\DISPLAY#SAMPLE1', name: 'Sample 27', width: 2560, height: 1440, primary: true, number: 1 },
+        { id: '\\\\?\\DISPLAY#SAMPLE2', name: '', width: 1920, height: 1080, primary: false, number: 2 },
+      ]),
     fgTools: () => Promise.resolve(scenario.fgTools),
     recommend: () => Promise.resolve(null),
     prepareStatus: () => Promise.resolve({ state: scenario.prepareState }),
@@ -361,6 +462,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     onModProgress: (h) => Promise.resolve(modBus.on(h)),
     onUpdateProgress: (h) => Promise.resolve(updateBus.on(h)),
     onLauncherStats: (h) => Promise.resolve(statsBus.on(h)),
+    onPlaytimeChanged: () => Promise.resolve(() => {}),
     onSelfInstallProgress: () => Promise.resolve(() => {}),
   }
 
@@ -385,6 +487,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
         globalThis.removeEventListener('blur', onBlur)
       })
     },
+    onFiles: () => Promise.resolve(() => {}),
   }
 
   const dialogs: Dialogs = {

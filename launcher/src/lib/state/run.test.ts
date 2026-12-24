@@ -78,6 +78,21 @@ describe('reduceRun: starting a run', () => {
     })
   })
 
+  test('a failure keeps what the game itself gave up with', () => {
+    const failed = { active: false, failed: true, reason: 'other', message: 'x' } as const
+    expect(reduceRun(STARTING, status({ ...failed, said: 'the disk is full' }))).toMatchObject({
+      kind: 'failed',
+      said: 'the disk is full',
+    })
+    expect(reduceRun(STARTING, status({ ...failed, said: null }))).not.toHaveProperty('said')
+    const removed = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
+    expect(reduceRun(STARTING, status({ ...failed, removed }))).toMatchObject({ removed })
+    expect(reduceRun(STARTING, status({ ...failed, removed: null, nvidiaCompiler: false }))).not.toHaveProperty(
+      'removed',
+    )
+    expect(reduceRun(STARTING, status({ ...failed, nvidiaCompiler: true }))).toMatchObject({ nvidiaCompiler: true })
+  })
+
   test('a failure the backend reports at the end of a run is not a refused start', () => {
     const next = reduceRun(STARTING, status({ active: false, failed: true, reason: 'other', message: 'x' }))
     expect(next.kind).toBe('failed')

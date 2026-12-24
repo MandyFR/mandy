@@ -74,7 +74,8 @@
       clearTimeout(flashTimer)
       flashTimer = setTimeout(() => (upToDate = false), UP_TO_DATE_MS)
     } else if (state.kind === 'failed') {
-      notices.push({ tone: 'error', title: t('update.check_failed'), body: state.message })
+      if (state.silent) notices.push({ tone: 'info', title: t('settings.section.updates'), body: state.message })
+      else notices.push({ tone: 'error', title: t('update.check_failed'), body: state.message })
     }
   }
 
@@ -185,14 +186,14 @@
   .card {
     position: absolute;
     top: var(--update-card-top);
-    right: var(--update-card-right);
+    left: var(--update-card-left);
     width: var(--update-card-w);
     z-index: 9;
     padding: var(--update-card-pad);
     border-radius: var(--r-update);
     background: var(--surface-update);
     box-shadow: var(--shadow-update);
-    transform-origin: 85% 0;
+    transform-origin: 15% 0;
     animation: card-in var(--dur-update-move) var(--ease-out) both;
   }
   .card b {

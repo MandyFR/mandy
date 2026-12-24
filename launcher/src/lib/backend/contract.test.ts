@@ -25,7 +25,7 @@ describe('the Rust side matches the front end', () => {
     const found = new Set<string>()
     for (const file of rustFiles) {
       const text = readFileSync(join(rustDir, file), 'utf8')
-      for (const m of text.matchAll(/"([a-z]+-(?:status|log|progress|stats))"/g)) found.add(m[1]!)
+      for (const m of text.matchAll(/"([a-z]+-(?:status|log|progress|stats|changed))"/g)) found.add(m[1]!)
     }
     expect(found).toEqual(new Set(EVENT_NAMES))
   })

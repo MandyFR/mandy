@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { flushSync } from 'svelte'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
@@ -59,6 +59,8 @@ const definitions: Definition[] = [
   def('taa', ['0', '1', '2']),
   def('sync_interval', ['1', '2', '3', '4']),
   def('scaling_mode', ['1/1', '2/3']),
+  def('texture_sharpness', ['off', 'soft', 'full'], false, { defaultDetail: 'soft' }),
+  def('anisotropic_16', ['off', 'on'], false, { defaultDetail: 'on' }),
   // not placed by any row
   def('first_person', ['off', 'on']),
   def('hud_scale', ['50%', '100%', '150%']),
@@ -173,17 +175,33 @@ describe('the tabs', () => {
   })
 })
 
+describe('the sync interval', () => {
+  test('has its row only when no frame-rate cap is set, and no search finds it otherwise', async () => {
+    await open({ tab: /^Display/ })
+    const row = () => screen.queryByText('V-Sync interval', { selector: 'b' })
+    expect(row()).not.toBeInTheDocument()
+    await stores.settings.setLaunch('advanced', 'LEONIDA_FRAME_RATE=0')
+    await waitFor(() => expect(row()).toBeInTheDocument())
+    await stores.settings.setLaunch('advanced', '')
+    await waitFor(() => expect(row()).not.toBeInTheDocument())
+    await userEvent.setup().type(screen.getByRole('searchbox'), 'V-Sync')
+    expect(row()).not.toBeInTheDocument()
+  })
+})
+
 describe('a change goes to the store of its source', () => {
-  test('launch: a switch and a segmented control', async () => {
+  test('launch: a segmented control; the F1 menu’s file: a switch', async () => {
     await open()
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
     await userEvent.setup().click(within(rowOf('Graphics preset')).getByRole('radio', { name: 'Series S' }))
     expect(setLaunch).toHaveBeenLastCalledWith('console', 'series-s')
     await goTab(/^Game/)
     const skip = within(rowOf('Skip intro movies')).getByRole('switch')
-    const on = skip.getAttribute('aria-checked') === 'true'
+    expect(skip).toHaveAttribute('aria-checked', 'false')
+    const setValue = vi.spyOn(stores.settings, 'setValue')
     await userEvent.setup().click(skip)
-    expect(setLaunch).toHaveBeenLastCalledWith('skipIntro', !on)
+    expect(setValue).toHaveBeenLastCalledWith('menu_style.skip_intro', '1')
+    expect(skip).toHaveAttribute('aria-checked', 'true')
   })
 
   test('the graphics preset: PS5 Pro says what it also sets, keeps the other settings, and a console takes it off', async () => {
@@ -612,7 +630,7 @@ describe('a path and the Saved mark', () => {
     expect(await within(rowOf('Data folder')).findByRole('alert')).toHaveTextContent('Folder not found')
     expect(screen.queryByText('Saved')).not.toBeInTheDocument()
     const writes = stores.settings.saves
-    stores.settings.setLaunch('textureSharpness', 'auto')
+    stores.settings.setLaunch('dlssPreset', 'K')
     await waitFor(() => expect(stores.settings.saves).toBeGreaterThan(writes))
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(screen.queryByText('Saved')).not.toBeInTheDocument()
@@ -821,8 +839,9 @@ describe('the MFG Unlocker row', () => {
 })
 
 describe('the frame generation stack', () => {
-  test('the Upscaler and Generator rows offer every choice settings.rs defines: DittoSR, MVFG and Auto stay', async () => {
-    await open({ tab: /^Image/, values: { frame_generation: '2x' } })
+  test('the Upscaler and Generator rows offer every choice settings.rs defines, DittoSR with its file there', async () => {
+    await open({ tab: /^Image/, values: { frame_generation: '2x' }, commands: { dittoFound: async () => true } })
+    await waitFor(() => expect(stores.ditto.current).toBe(true))
     const choices = (label: string) =>
       within(rowOf(label))
         .getAllByRole('radio')
@@ -870,7 +889,7 @@ describe('the profiles', () => {
     )
     expect(marked).toEqual([id])
     const name = id === 'performance' ? 'Performance' : 'Balanced'
-    expect(screen.getByText(`${name} suits your ${card}`)).toBeInTheDocument()
+    expect(screen.getByText(`Recommended for this PC: ${name} (${card})`)).toBeInTheDocument()
   })
 
   test('nothing is recommended for a card that is not known', async () => {
@@ -879,7 +898,7 @@ describe('the profiles', () => {
     })
     expect(screen.queryByText('Recommended')).not.toBeInTheDocument()
     expect(screen.getByText('Choose a profile, then change what you like')).toBeInTheDocument()
-    expect(screen.queryByText(/suits your/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Recommended for this PC/)).not.toBeInTheDocument()
   })
 
   test('a click applies it and nothing else, Undo takes it back, and Custom keeps the player’s own', async () => {
@@ -926,6 +945,21 @@ describe('the profiles', () => {
     expect((handle.calls.saveConfig!.at(-1)![0] as Config).ownSettings).toMatchObject({ upscaler: 'fsr' })
   })
 
+  test('while a profile is on, the Custom card shows the mix it puts back, without applying it', async () => {
+    await open({
+      ...RTX_4070_LAPTOP,
+      values: { upscaler: 'fsr', upscaler_mode: 'balanced', texture_detail: '2 levels down' },
+    })
+    const user = userEvent.setup()
+    expect(profile('custom')).toHaveTextContent('Your current choices')
+    await user.click(profile('ultra'))
+    expect(profile('custom')).toHaveTextContent(/Put back.*textures −2.*FSR Balanced/)
+    expect(stores.settings.values.upscaler_mode).not.toBe('balanced')
+    await user.click(profile('custom'))
+    expect(stores.settings.values).toMatchObject({ upscaler: 'fsr', upscaler_mode: 'balanced' })
+    expect(profile('custom')).toHaveTextContent('Your current choices')
+  })
+
   test('a setting of the profile changed by hand makes it Custom; one it does not set leaves it', async () => {
     await open(RTX_4070_LAPTOP)
     const user = userEvent.setup()
@@ -949,6 +983,24 @@ describe('the profiles', () => {
     expect(pressed()).toEqual(['performance'])
     expect(profile('custom')).toBeDisabled()
     expect(profile('custom')).toHaveTextContent('Your own choices will go here')
+  })
+})
+
+describe('the time played', () => {
+  const button = (name: string) => within(rowOf('Time played')).getByRole('button', { name })
+
+  test('is shown in hours and minutes, and reset only once asked twice; the config is not touched', async () => {
+    await open({ tab: /^Launcher/ })
+    const user = userEvent.setup()
+    expect(await within(rowOf('Time played')).findByText('14 hr 32 min')).toBeInTheDocument()
+    const saved = handle.calls.saveConfig?.length ?? 0
+    await user.click(button('Reset'))
+    expect(handle.calls.resetPlaytime ?? []).toHaveLength(0)
+    await user.click(button('Reset it to zero?'))
+    expect(handle.calls.resetPlaytime).toHaveLength(1)
+    expect(await within(rowOf('Time played')).findByText('Nothing yet')).toBeInTheDocument()
+    expect(within(rowOf('Time played')).queryByRole('button')).toBeNull()
+    expect(handle.calls.saveConfig?.length ?? 0).toBe(saved)
   })
 })
 
@@ -1092,6 +1144,15 @@ describe('the video memory card', () => {
 })
 
 describe('the count of the games', () => {
+  test('a launcher built without any address says that it does not look for updates, and one with them says nothing', async () => {
+    const sentence = /^This Mandy was built without the team’s addresses: it does not look for updates/
+    await open({ tab: /^Launcher/, bootstrap: (boot) => ({ ...boot, knowsPlaces: false }) })
+    expect(within(rowOf('Install from a file')).getByText(sentence)).toBeInTheDocument()
+    cleanup()
+    await open({ tab: /^Launcher/ })
+    expect(screen.queryByText(sentence)).not.toBeInTheDocument()
+  })
+
   test('is shown by a launcher that has a relay, on, and saved when turned off', async () => {
     await open({ tab: /^Launcher/, bootstrap: (boot) => ({ ...boot, definitions, liveCount: true }) })
     const toggle = within(rowOf('Count my games')).getByRole('switch')
@@ -1143,7 +1204,7 @@ describe('XeFG (Intel XeSS frame generation)', () => {
     await waitFor(() => expect(stores.runtimes.checked).toBe(true))
     expect(within(rowOf('Generator')).getByRole('radio', { name: 'XeFG' })).toHaveAttribute('aria-checked', 'true')
     expect(
-      await screen.findByText(/Install the Intel XeSS Frame Generation runtime to use this setting\./),
+      await screen.findByText(/Install the Intel XeSS Frame Generation component to use this setting\./),
     ).toBeInTheDocument()
     // Nothing installed it by itself at start.
     expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
@@ -1220,6 +1281,85 @@ describe('NVIDIA Streamline for DLSS frame generation', () => {
   })
 })
 
+describe('DittoSR and its file', () => {
+  const openWith = (found: boolean, values: Record<string, string> = {}) =>
+    open({ tab: /^Image/, values: { frame_generation: '2x', ...values }, commands: { dittoFound: async () => found } })
+  const names = (label: string) =>
+    within(rowOf(label))
+      .getAllByRole('radio')
+      .map((radio) => radio.textContent?.trim())
+
+  test('is not offered while its file is not there', async () => {
+    await openWith(false)
+    await waitFor(() => expect(stores.ditto.current).toBe(false))
+    expect(names('Upscaler')).toEqual(['Auto', 'Off', 'DLSS', 'FSR'])
+    expect(names('Generator')).not.toContain('DittoSR')
+    expect(screen.queryByText(/DittoSR's files are not there/)).not.toBeInTheDocument()
+  })
+
+  test('is offered once it is there', async () => {
+    await openWith(true)
+    await waitFor(() => expect(names('Upscaler')).toContain('DittoSR'))
+    expect(names('Generator')).toContain('DittoSR')
+  })
+
+  test('stays on view for who has chosen it, with what the game does without it', async () => {
+    await openWith(false, { upscaler: 'dittosr', frame_generator: 'ditto' })
+    await waitFor(() =>
+      expect(within(rowOf('Upscaler')).getByText(/uses its own upscaler instead/)).toBeInTheDocument(),
+    )
+    expect(within(rowOf('Upscaler')).getByRole('radio', { name: 'DittoSR' })).toBeChecked()
+    expect(within(rowOf('Generator')).getByText(/no frames are generated/)).toBeInTheDocument()
+    // Another one picked: it goes, and its sentence with it.
+    await userEvent.setup().click(within(rowOf('Upscaler')).getByRole('radio', { name: 'FSR' }))
+    await waitFor(() => expect(names('Upscaler')).not.toContain('DittoSR'))
+    expect(within(rowOf('Upscaler')).queryByText(/DittoSR's files/)).not.toBeInTheDocument()
+  })
+})
+
+describe('the file of DLSS Ray Reconstruction', () => {
+  const rr = (status: 'Missing' | 'Verified') => ({
+    id: 'dlss-rr',
+    title: 'NVIDIA DLSS Ray Reconstruction 310.9.16',
+    detail: '',
+    folder: 'dlss',
+    status,
+    missing: [],
+    mismatched: [],
+    // (Not installed by itself here, as if its install at the start had failed.)
+    onRequest: true,
+  })
+  const openWith = (values: Record<string, string>, gpu: string) =>
+    open({
+      tab: /^Image/,
+      gpu,
+      values,
+      commands: { runtimeStatus: async () => [rr('Missing')], installRuntimes: async () => [rr('Verified')] },
+    })
+
+  test('missing with Ray Reconstruction on: it is said, and installed from there', async () => {
+    await openWith({ dlss_rr: 'on' }, 'NVIDIA GeForce RTX 3060')
+    const callout = await screen.findByTestId('dlss-rr-callout')
+    expect(callout).toHaveTextContent('Install the NVIDIA DLSS Ray Reconstruction component to use this setting.')
+    await userEvent
+      .setup()
+      .click(within(callout).getByRole('button', { name: 'Install NVIDIA DLSS Ray Reconstruction' }))
+    await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+    expect(handle.calls.installRuntimes![0]![1]).toBe('dlss-rr')
+    await waitFor(() => expect(screen.queryByTestId('dlss-rr-callout')).not.toBeInTheDocument())
+  })
+
+  test.each([
+    ['off, on an RTX', { dlss_rr: 'off' }, 'NVIDIA GeForce RTX 3060'],
+    ['on, on a GTX', { dlss_rr: 'on' }, 'NVIDIA GeForce GTX 1650'],
+    ['on, on an AMD card', { dlss_rr: 'on' }, 'AMD Radeon RX 7900 XTX'],
+  ])('nothing is said with it %s', async (_, values, gpu) => {
+    await openWith(values, gpu)
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(screen.queryByTestId('dlss-rr-callout')).not.toBeInTheDocument()
+  })
+})
+
 describe('DLSS 5 (Neural Rendering)', () => {
   const nr = (status: 'Missing' | 'Installed' | 'Verified') => ({
     id: 'dlss-nr',
@@ -1288,7 +1428,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
       await waitFor(() => expect(stores.runtimes.checked).toBe(true))
       expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
       const user = userEvent.setup()
-      await user.click(within(section).getByRole('button', { name: 'Download the compatibility build (745 MB)' }))
+      await user.click(within(section).getByRole('button', { name: 'Download the compatibility build (192 MB)' }))
       await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
       expect(handle.calls.installRuntimes![0]![1]).toBe('dlss-nr-compat')
       await waitFor(() =>
@@ -1316,7 +1456,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
     expect(within(section).queryByRole('radio')).not.toBeInTheDocument()
     expect(within(section).queryByText(/Strong/)).not.toBeInTheDocument()
     expect(within(section).getByText(/Not tested with frame generation yet/)).toBeInTheDocument()
-    expect(within(section).getByText(/557 MB to download, 254 MB kept/)).toBeInTheDocument()
+    expect(within(section).getByText(/188 MB to download, 254 MB kept/)).toBeInTheDocument()
     expect(
       within(section).getByText(/taken from NVIDIA's RTX Remix 1\.6\.1 release; we do not redistribute it/),
     ).toBeInTheDocument()
@@ -1328,7 +1468,7 @@ describe('DLSS 5 (Neural Rendering)', () => {
     expect(stores.settings.values.neural_rendering).toBe('on')
     expect('dlssNr' in stores.settings.config.launch).toBe(false)
 
-    await user.click(within(section).getByRole('button', { name: 'Download (557 MB)' }))
+    await user.click(within(section).getByRole('button', { name: 'Download (188 MB)' }))
     await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
     expect(handle.calls.installRuntimes![0]![1]).toBe('dlss-nr')
     await user.click(within(section).getByRole('button', { name: "NVIDIA's release" }))
@@ -1341,11 +1481,11 @@ describe('DLSS 5 (Neural Rendering)', () => {
     await waitFor(() =>
       expect(within(section).getByText("NVIDIA's DLSS 5 DLL is installed and verified.")).toBeInTheDocument(),
     )
-    expect(within(section).queryByRole('button', { name: 'Download (557 MB)' })).not.toBeInTheDocument()
+    expect(within(section).queryByRole('button', { name: 'Download (188 MB)' })).not.toBeInTheDocument()
     const user = userEvent.setup()
     await user.click(within(section).getByRole('button', { name: 'Remove' }))
     await waitFor(() => expect(handle.calls.removeRuntime).toEqual([[expect.any(String), 'dlss-nr']]))
-    await waitFor(() => expect(within(section).getByRole('button', { name: 'Download (557 MB)' })).toBeInTheDocument())
+    await waitFor(() => expect(within(section).getByRole('button', { name: 'Download (188 MB)' })).toBeInTheDocument())
   })
 
   test('a warning, nothing blocked, while frame generation is on too', async () => {
@@ -1609,14 +1749,18 @@ describe('Advanced', () => {
     expect(setLaunch).toHaveBeenCalledTimes(2)
   })
 
-  test('the texture sharpness: three choices, the game’s own first', async () => {
-    await open({ tab: /^Advanced/ })
-    const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
+  test('the texture sharpness and the 16x filtering are on Image: the game’s defaults, written to its settings', async () => {
+    await open()
+    const setValue = vi.spyOn(stores.settings, 'setValue')
     const radios = within(rowOf('Texture sharpness')).getAllByRole('radio')
-    expect(radios.map((r) => r.textContent?.trim())).toEqual(['Original', 'Sharper', 'Very sharp'])
-    expect(radios[0]).toBeChecked()
+    expect(radios.map((r) => r.textContent?.trim())).toEqual(['Off', 'Soft', 'Full'])
+    expect(radios[1]).toBeChecked()
     await userEvent.setup().click(radios[2]!)
-    expect(setLaunch).toHaveBeenLastCalledWith('textureSharpness', 'auto')
+    expect(setValue).toHaveBeenLastCalledWith('texture_sharpness', 'full')
+    const filtering = within(rowOf('Roads and walls sharp far away (16x)')).getByRole('switch')
+    expect(filtering).toBeChecked()
+    await userEvent.setup().click(filtering)
+    expect(setValue).toHaveBeenLastCalledWith('anisotropic_16', 'off')
   })
 
   test('the untested fold is closed, counts the definitions, groups them, and its rows write through setValue', async () => {
@@ -1719,9 +1863,9 @@ describe('search', () => {
     await open()
     const user = userEvent.setup()
     await user.type(screen.getByRole('searchbox', { name: 'Search settings' }), 'sharpness')
-    const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
-    await user.click(within(rowOf('Texture sharpness')).getByRole('radio', { name: 'Sharper' }))
-    expect(setLaunch).toHaveBeenCalledWith('textureSharpness', 'auto-soft')
+    const setValue = vi.spyOn(stores.settings, 'setValue')
+    await user.click(within(rowOf('Texture sharpness')).getByRole('radio', { name: 'Off' }))
+    expect(setValue).toHaveBeenCalledWith('texture_sharpness', 'off')
   })
 })
 

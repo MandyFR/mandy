@@ -224,6 +224,8 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod gamedisplay;
+pub mod windowplace;
 #[cfg(feature = "diagnostics")]
 mod writers;
 

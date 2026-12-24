@@ -94,6 +94,12 @@ export class NoticeStore {
     notice.ondismiss?.()
   }
 
+  /** Takes away the notice with this key, if it is on screen. */
+  withdraw(key: string): void {
+    const notice = this.#items.find((n) => n.key === key)
+    if (notice) this.dismiss(notice.id)
+  }
+
   /**
    * The player is reading the notice (the pointer is over it, or the focus inside it): an information notice does not
    * go while anything holds it. Only notices that go by themselves are held; anything else is left as it is.

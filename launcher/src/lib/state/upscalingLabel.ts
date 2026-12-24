@@ -1,9 +1,9 @@
 import type { Hardware, Values } from '../backend/types'
 import { t, tId, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
-import { PS5_PRO, hasDlss } from '../settings/profile'
+import { PS5_PRO } from '../settings/profile'
 import type { ProfileId } from '../settings/profiles'
-import { cardName, settingValue } from '../settings/rules'
+import { cardName, hasDlss, settingValue } from '../settings/rules'
 
 /** The profiles' names (written out in full so that `pnpm i18n` sees every id). */
 export const PROFILE_LABEL: Readonly<Record<ProfileId, MessageId>> = {

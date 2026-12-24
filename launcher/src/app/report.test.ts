@@ -185,6 +185,26 @@ describe('a report on a crash', () => {
     }
   })
 
+  test('a launcher built without the relay offers to save the report, never to send it', async () => {
+    const boot = await testBackend().backend.commands.bootstrap()
+    await start(undefined, {
+      bootstrap: () => Promise.resolve({ ...boot, sendsReports: false }),
+      saveReport: () => Promise.resolve('C:\\Example\\logs\\mandy-report-5.txt'),
+    })
+    crash()
+    await user.click(screen.getByRole('button', { name: 'Save the report' }))
+    await waitFor(() => expect(within(dialog()!).getByRole('button', { name: 'Save the report' })).toBeEnabled())
+    expect(dialog()).toHaveTextContent('This Mandy has nowhere to send it: save it')
+    expect(within(dialog()!).queryByRole('button', { name: 'Send' })).not.toBeInTheDocument()
+    await user.type(screen.getByRole('textbox', { name: /What were you doing\?/ }), 'driving')
+    await user.click(within(dialog()!).getByRole('button', { name: 'Save the report' }))
+    await waitFor(() => expect(status()).toHaveTextContent('Saved: mandy-report-5.txt'))
+    expect(calls('saveReport')).toEqual([['driving', '']])
+    expect(calls('sendReport')).toEqual([])
+    await user.click(button('Close'))
+    expect(dialog()).not.toBeInTheDocument()
+  })
+
   test('one press sends one report, and the window stays until it is known how it went', async () => {
     let answer: (sent: SentReport) => void = () => {}
     await start(undefined, { sendReport: () => new Promise((resolve) => (answer = resolve)) })

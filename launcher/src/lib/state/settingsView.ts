@@ -4,7 +4,7 @@ import { choiceId } from '../settings/choices'
 import { holdOf, shownUnder } from '../settings/holds'
 import { SETTINGS_LAYOUT, isDimmed, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../settings/layout'
 import { graphicsPreset } from '../settings/profile'
-import { f1Choice } from '../settings/rules'
+import { MENU_PREFIX, advancedValue, f1Choice } from '../settings/rules'
 import type { ThemeId } from './theme'
 
 export type RowValue = string | number | boolean
@@ -85,6 +85,10 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
       if (source.key === 'advanced') return { value, isDefault: String(current).trim() === '' }
       return { value, isDefault: current === ctx.defaultLaunch[source.key] }
     }
+    case 'f1': {
+      const on = ctx.values[MENU_PREFIX + source.key] === '1'
+      return { value: on, isDefault: !on }
+    }
     case 'app': {
       if (source.key === 'language') return { value: ctx.app.language, isDefault: ctx.app.language === '' }
       if (source.key === 'theme') return { value: ctx.app.theme, isDefault: ctx.app.theme === 'sunset' }
@@ -115,6 +119,16 @@ export function rowF1Choice(row: LayoutRow, ctx: RowContext): string | null {
     : null
 }
 
+/**
+ * Whether a row has a place as the others stand, as in F1: the sync interval does nothing under a frame-rate cap, and
+ * every choice of the cap is one. Only a cap of 0 in the advanced options takes it away.
+ */
+export function hasPlace(row: LayoutRow, ctx: RowContext): boolean {
+  return (
+    row.id !== 'sync_interval' || Number(advancedValue(ctx.config.launch.advanced, 'LEONIDA_FRAME_RATE') || 1) === 0
+  )
+}
+
 /** The state of one row: its value, whether it is at its default and whether a row it depends on greys it out. */
 export function rowState(row: LayoutRow, ctx: RowContext): RowState {
   const { value, isDefault } = valueAndDefault(row, ctx)
@@ -139,7 +153,7 @@ export function tabModifiedCount(tab: SettingsTabId, ctx: RowContext): number {
   let count = 0
   for (const section of SETTINGS_LAYOUT[tab]) {
     for (const row of section.rows) {
-      if (row.source.kind !== 'app' && !valueAndDefault(row, ctx).isDefault) count++
+      if (row.source.kind !== 'app' && hasPlace(row, ctx) && !valueAndDefault(row, ctx).isDefault) count++
     }
   }
   if (tab === 'advanced') {

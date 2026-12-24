@@ -1,3 +1,20 @@
+//! The launcher's updates. No address of Mandy is written here: the places it is published at come from the program's list
+//! and from the address book (`address_book.rs`).
+//!
+//! 1. **The book decides.** When two voices agree on one now, its version, its SHA-256 and its hosts are the update, whatever
+//!    the places of releases answer.
+//! 2. The places of releases of the list, a forge and GitHub, are asked all the same, for the book somebody forgot: a version
+//!    newer than the book's is taken when **both** have it with the same file. One of them alone never goes over a book,
+//!    since a single name that was lost and taken again would be enough.
+//! 3. Without an agreement now, they decide by themselves: a version is offered when every one that answers has it, with the
+//!    same SHA-256 for mandy-win64.zip. The one that cannot be reached, refuses requests, or no longer has the repository
+//!    is not waited for. The last book agreed on still holds for a version they do not go beyond.
+//! 4. With nobody, the last book kept decides, if it is newer than this launcher; else there is no update.
+//!
+//! Never a version older than this launcher's. A host that a book says is no longer Mandy's has no part in any of it.
+//! Wherever the zip comes from, it is kept only with the SHA-256 decided on. The standalone install (`selfinstall.rs`)
+//! follows the same rules, and so does a zip the player has ([`look_at_zip`]). launcher.log says which way was taken.
+
 use std::{
     cmp::Ordering,
     fs::{self, File},
@@ -15,91 +32,118 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::{
+    address_book::{self, Known},
+    config::Config,
+    place::{self, host as host_of, plain_name},
+    process, replace,
+    selfinstall::{self, GAME_RUNTIME, LAUNCHER_EXE},
+};
 
-/// Mandy's repository on GitHub, `owner/name`: the one source for versions and checksums. The number of a release, its
-/// notes, its page and its SHA256SUMS.txt come from there and nowhere else, for the updates and for the standalone
-/// install alike. When GitHub cannot be reached there is no update: no other host is asked.
-pub(crate) const GITHUB_REPO: &str = "MandyFR/mandy";
-
-/// Where the mirror serves the files of a release (`<this>v<version>/mandy-win64.zip`). It is only ever a second place to
-/// download the zip from, kept when its SHA-256 is the one GitHub's SHA256SUMS.txt gives: nothing it says about a
-/// release is read.
-const MIRROR_DOWNLOADS: &str = "https://clearfieldswimming.com/leonida/mandy/releases/download/";
-
-/// GitHub's description of the latest release: what the updater offers, and what a standalone launcher installs when its
-/// own release is gone.
-pub(crate) fn latest_api() -> String {
-    format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
-}
-
-/// GitHub's description of the release of one tag (`v2.0.0`), whatever the latest is: a standalone launcher installs its
-/// own version (the latest only when that release is gone, see `selfinstall::resolve_release`).
-pub(crate) fn tag_api(version: &str) -> String {
-    format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{version}")
-}
-
-fn latest_page() -> String {
-    format!("https://github.com/{GITHUB_REPO}/releases/latest")
-}
-
-/// A host the release's zip is downloaded from: GitHub first, the mirror when GitHub does not give it
-/// ([`download_verified_zip_with`]).
+/// The two kinds of places that publish releases; the program's list has one of each at most, or none. Every address asked
+/// is made here, from the version: none is read from a host's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ZipHost {
+pub(crate) enum Host {
+    /// Mandy's own forge (Forgejo): asked first.
+    Forge,
     GitHub,
-    Mirror,
 }
 
-impl ZipHost {
-    fn name(self) -> &'static str {
+impl Host {
+    pub(crate) const BOTH: [Host; 2] = [Host::Forge, Host::GitHub];
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            ZipHost::GitHub => "GitHub",
-            ZipHost::Mirror => "the mirror",
+            Host::Forge => self.repository().and_then(host_of).unwrap_or("the forge"),
+            Host::GitHub => "GitHub",
         }
     }
 
-    /// The zip's address there: the one GitHub's metadata name, or the same tag's file on the mirror (its address is
-    /// made here, the mirror is not asked where it is).
-    fn zip_url(self, info: &UpdateInfo) -> Result<String> {
-        let (url, allowed) = match self {
-            ZipHost::GitHub => {
-                let url = info.asset_url.clone().context("Release is missing mandy-win64.zip")?;
-                let allowed = allowed_update_url(&url);
-                (url, allowed)
+    /// Mandy's repository there, if the list has one.
+    pub(crate) fn repository(self) -> Option<&'static str> {
+        address_book::repository(self == Host::GitHub)
+    }
+
+    /// Its host, and the repository on it (`team/repository`).
+    fn parts(self) -> Option<(&'static str, &'static str)> {
+        self.repository()?.strip_prefix("https://")?.split_once('/')
+    }
+
+    /// The description of its latest release (the same fields on both).
+    pub(crate) fn latest_api(self) -> Option<String> {
+        let (host, repository) = self.parts()?;
+        Some(match self {
+            Host::Forge => format!("https://{host}/api/v1/repos/{repository}/releases/latest"),
+            Host::GitHub => format!("https://api.github.com/repos/{repository}/releases/latest"),
+        })
+    }
+
+    /// A file of the release of `version`, found by its tag (`v2.0.0`). Asked only of a host of the list.
+    pub(crate) fn file(self, version: &str, name: &str) -> String {
+        format!("{}/releases/download/v{version}/{name}", self.repository().unwrap_or_default())
+    }
+
+    /// The host `url` is an address of, among the only ones opened.
+    pub(crate) fn of(url: &str) -> Option<Self> {
+        Self::BOTH.into_iter().find(|host| host.allows(url))
+    }
+
+    /// The only addresses opened, over https, the exact host name (no port number, no user part). On the forge, the
+    /// description of the latest release and a release's zip and checksums. On GitHub, Mandy's repository: its releases
+    /// in the API, its release downloads and its latest release; the two hosts GitHub's downloads redirect to are taken
+    /// whole (their paths are signed and change).
+    fn allows(self, url: &str) -> bool {
+        let (Some(home), Some((_, repository))) = (self.repository(), self.parts()) else { return false };
+        if self == Host::Forge {
+            return Some(url) == self.latest_api().as_deref()
+                || url
+                    .strip_prefix(home)
+                    .and_then(|rest| rest.strip_prefix("/releases/download/"))
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(tag, file)| plain_name(tag) && [ASSET_NAME, CHECKSUMS_NAME].contains(&file));
+        }
+        let Some((host, path)) = https_parts(url) else { return false };
+        let releases = |start: &str| path.strip_prefix(start)?.strip_prefix(repository)?.strip_prefix("/releases/");
+        match host {
+            "api.github.com" => plain_path(path) && releases("/repos/").is_some(),
+            "github.com" => {
+                plain_path(path)
+                    && releases("/")
+                        .is_some_and(|rest| rest.starts_with("download/") || rest == "latest" || rest.starts_with("latest/"))
             }
-            ZipHost::Mirror => {
-                let url = format!("{MIRROR_DOWNLOADS}v{}/{ASSET_NAME}", info.latest_version);
-                let allowed = allowed_mirror_zip(&url);
-                (url, allowed)
-            }
-        };
-        ensure!(allowed, "Refusing download from an unknown host");
-        Ok(url)
+            "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+            _ => false,
+        }
     }
 }
 
-/// How slow GitHub's download of the zip may be before it is given up for the mirror's: fewer than `min_bytes` in
-/// `window` (no answer at all included). The mirror keeps the client's own timeouts.
+/// The page of the release of `version` in a repository.
+pub(crate) fn release_page(repository: &str, version: &str) -> String {
+    format!("{repository}/releases/tag/v{version}")
+}
+
+/// How slow the first host's download of the zip may be before it is given up for the other's: fewer than `min_bytes` in
+/// `window` (no answer at all included). The second host keeps the client's own timeouts.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stall {
     pub window: Duration,
     pub min_bytes: u64,
 }
 
-/// GitHub is given up under about 100 KB/s held for 20 s.
-pub(crate) const GITHUB_STALL: Stall = Stall { window: Duration::from_secs(20), min_bytes: 20 * 100 * 1024 };
+/// The first host is given up under about 100 KB/s held for 20 s.
+pub(crate) const FIRST_HOST_STALL: Stall = Stall { window: Duration::from_secs(20), min_bytes: 20 * 100 * 1024 };
 
-/// The connection to GitHub for the zip: given up after this (the mirror keeps the client's 15 s).
-const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The connection to the first host for the zip: given up after this (the second one keeps the client's 15 s).
+const FIRST_HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const ASSET_NAME: &str = "mandy-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
 
+/// What the window is told of an update. Nothing is installed from it: see [`Offer`].
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {
@@ -109,9 +153,7 @@ pub struct UpdateInfo {
     pub release_name: String,
     pub release_url: String,
     pub notes: String,
-    pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
-    pub checksums_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -134,19 +176,20 @@ pub struct Fallback {
     pub latest: String,
 }
 
-/// An answer of HTTP 404: the release (or file) is not there. Told apart from a connection that fails.
+/// An answer that says the release (or file) is not there: HTTP 404, 410, or 451 for a repository taken down. Told apart
+/// from a connection that fails.
 #[derive(Debug)]
 pub(crate) struct NotFound(pub(crate) String);
 
 impl std::fmt::Display for NotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} returned HTTP 404 Not Found", self.0)
+        write!(f, "{} is not there", self.0)
     }
 }
 
 impl std::error::Error for NotFound {}
 
-/// The error, or one it was made from, is an HTTP 404.
+/// The error, or one it was made from, is a [`NotFound`].
 pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<NotFound>())
 }
@@ -191,59 +234,74 @@ pub(crate) fn is_rate_limited(error: &anyhow::Error) -> bool {
     error.downcast_ref::<RateLimited>().is_some() || error.chain().any(|cause| cause.is::<RateLimited>())
 }
 
-/// Why GitHub gave neither a version nor checksums, when it is not the release's fault. The code in brackets starts the
+/// Why there is no release to offer or install, when it is not a failure of this PC. The code in brackets starts the
 /// error's text: the front end shows its own sentence for it, in the player's language (`releaseError.ts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NoMetadata {
+pub(crate) enum NoRelease {
+    /// Neither host answers.
     Unreachable,
+    /// The forge does not answer, and GitHub refuses requests for now.
     RateLimited,
+    /// Each host has another mandy-win64.zip for the same version.
+    FilesDiffer,
+    /// The version a standalone launcher installs is not on both hosts, nor is a newer one.
+    NotAvailable,
+    /// The launcher was built without a list of places: it knows no address of Mandy.
+    NoPlaces,
 }
 
-impl std::fmt::Display for NoMetadata {
+impl NoRelease {
+    const fn code(self) -> &'static str {
+        match self {
+            NoRelease::Unreachable => "unreachable",
+            NoRelease::RateLimited => "rate-limited",
+            NoRelease::FilesDiffer => "files-differ",
+            NoRelease::NotAvailable => "not-available",
+            NoRelease::NoPlaces => "no-places",
+        }
+    }
+}
+
+impl std::fmt::Display for NoRelease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            NoMetadata::Unreachable => "[github-unreachable] GitHub cannot be reached. Check your connection and try again later",
-            NoMetadata::RateLimited => "[github-rate-limited] GitHub takes no more requests from this connection for now. Try again later",
-        })
+        let text = match self {
+            NoRelease::Unreachable => "No place where Mandy is published can be reached. Check your connection and try again later",
+            NoRelease::RateLimited => {
+                "The forge cannot be reached, and GitHub takes no more requests from this connection for now. Try again later"
+            }
+            NoRelease::FilesDiffer => "The places where Mandy is published do not have the same file for this version: nothing is installed",
+            NoRelease::NotAvailable => "This version of Mandy cannot be downloaded for now. Try again later",
+            NoRelease::NoPlaces => "This launcher was built without the addresses of Mandy: it cannot look for updates",
+        };
+        write!(f, "[{}] {text}", self.code())
     }
 }
 
-/// `error`, said as a [`NoMetadata`] when GitHub could not be reached or refuses requests for now.
-fn metadata_error(error: anyhow::Error) -> anyhow::Error {
-    if is_rate_limited(&error) {
-        error.context(NoMetadata::RateLimited)
-    } else if is_unreachable(&error) {
-        error.context(NoMetadata::Unreachable)
-    } else {
-        error
-    }
-}
-
-/// GitHub's API gives `null` for a release without a title or notes.
+/// A host's API gives `null` for a release without a title or notes.
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// A release as GitHub's API describes it.
+/// A release as the API of either host describes it.
 #[derive(Deserialize)]
-struct GitHubRelease {
+struct ReleaseJson {
     tag_name: String,
     #[serde(default, deserialize_with = "null_as_empty")]
     name: String,
     #[serde(default, deserialize_with = "null_as_empty")]
     body: String,
-    #[serde(default, deserialize_with = "null_as_empty")]
-    html_url: String,
     #[serde(default)]
-    assets: Vec<GitHubAsset>,
+    assets: Vec<AssetJson>,
 }
 
 #[derive(Deserialize)]
-struct GitHubAsset {
+struct AssetJson {
     name: String,
-    browser_download_url: String,
     #[serde(default)]
     size: u64,
+    /// GitHub's own SHA-256 of the file (`sha256:…`); the forge gives none.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -305,10 +363,17 @@ pub(crate) fn is_version(text: &str) -> bool {
 }
 
 pub fn is_newer(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
-        _ => false,
-    }
+    compare_versions(current, latest) == Some(Ordering::Less)
+}
+
+/// How two versions compare, when both are versions.
+pub(crate) fn compare_versions(current: &str, latest: &str) -> Option<Ordering> {
+    Some(parse_semver(current)?.cmp(&parse_semver(latest)?))
+}
+
+/// A SHA-256 as text, in lower case.
+pub(crate) fn sha256_of(text: &str) -> Option<String> {
+    (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())).then(|| text.to_ascii_lowercase())
 }
 
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
@@ -320,51 +385,17 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
         let mut parts = trimmed.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next().unwrap_or("").trim_start_matches('*');
-        if hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        if let Some(hash) = sha256_of(hash)
             && (name.eq_ignore_ascii_case(filename)
                 || Path::new(name)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case(filename)))
         {
-            return Some(hash.to_ascii_lowercase());
+            return Some(hash);
         }
     }
     None
-}
-
-/// The only addresses a release's metadata and checksums are read from, and GitHub's download of the zip: over https, the
-/// exact host name (no port number, no user part). Only Mandy's repository ([`GITHUB_REPO`]): its releases in the API,
-/// its release downloads and its latest release page. The two hosts GitHub's downloads redirect to are taken whole
-/// (their paths are signed and change). The mirror is not one of them: see [`allowed_mirror_zip`].
-pub(crate) fn allowed_update_url(url: &str) -> bool {
-    let Some((host, path)) = https_parts(url) else { return false };
-    match host {
-        "api.github.com" => plain_path(path) && path.starts_with(&format!("/repos/{GITHUB_REPO}/releases/")),
-        "github.com" => {
-            let latest = format!("/{GITHUB_REPO}/releases/latest");
-            plain_path(path)
-                && (path.starts_with(&format!("/{GITHUB_REPO}/releases/download/"))
-                    || path == latest
-                    || path.starts_with(&format!("{latest}/")))
-        }
-        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
-        _ => false,
-    }
-}
-
-/// The only addresses opened on the mirror: `mandy-win64.zip` of a release ([`MIRROR_DOWNLOADS`]). Not its API, its pages
-/// or its SHA256SUMS.txt.
-fn allowed_mirror_zip(url: &str) -> bool {
-    url.strip_prefix(MIRROR_DOWNLOADS)
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(tag, file)| !tag.is_empty() && plain_path(tag) && !tag.contains(['?', '#']) && file == ASSET_NAME)
-}
-
-/// The addresses the zip is downloaded from: GitHub's and the mirror's.
-pub(crate) fn allowed_zip_url(url: &str) -> bool {
-    allowed_update_url(url) || allowed_mirror_zip(url)
 }
 
 /// The host and the path (without query or fragment) of an https address.
@@ -388,15 +419,17 @@ const MAX_REDIRECTS: usize = 5;
 
 /// Whether a redirect to `url` is followed, when `previous` addresses were asked before it (the start address `start`
 /// included, as reqwest counts them: the first redirect comes with one, the fifth with five). A request stays on the
-/// side it started on: one to GitHub is never sent to the mirror, nor one to the mirror anywhere but its own zips.
+/// host it started on: GitHub's go only where GitHub's files are, and the forge, which redirects nowhere, is followed
+/// nowhere. An address of the address book is followed on its own host.
 fn may_redirect(start: &str, previous: usize, url: &str) -> std::result::Result<(), String> {
-    let allowed = if allowed_mirror_zip(start) { allowed_mirror_zip(url) } else { allowed_update_url(url) };
     if previous > MAX_REDIRECTS {
         Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
-    } else if allowed {
+    } else if Host::of(start) == Some(Host::GitHub) && Host::GitHub.allows(url)
+        || Host::of(start).is_none() && host_of(start).is_some() && host_of(start) == host_of(url)
+    {
         Ok(())
     } else {
-        Err(format!("Refusing a redirect to an unknown host: {url}"))
+        Err(format!("Refusing a redirect to {url}"))
     }
 }
 
@@ -431,146 +464,591 @@ fn http_client_with(connect: Duration, timeout: Duration) -> Result<Client> {
         .context("Creating HTTP client for updater")
 }
 
-/// Remove any `.old` / `.new` launcher artifact left behind by a previous self-update.
-pub fn cleanup_old_launcher() {
-    let Ok(exe) = std::env::current_exe() else {
+/// At the launcher's start: ends or undoes an update cut short, then takes away what is left of the last one, beside this
+/// exe and in the folder of `core_exe`.
+pub fn clean_up_after_update(core_exe: &Path) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let own = exe.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let mut dirs: Vec<&Path> = [exe.parent(), core_exe.parent()].into_iter().flatten().collect();
+    dirs.retain(|dir| !dir.as_os_str().is_empty());
+    dirs.dedup();
+    dirs.iter().for_each(|dir| clean_up(dir, own));
+}
+
+/// In `dir`: the files an update moved aside (`own` is the launcher's), and its unfinished ones. An update of 2.1.4 or
+/// before kept no note: a file of its whose new one never came gets its old one back.
+fn clean_up(dir: &Path, own: &str) {
+    replace::recover(dir);
+    // It could not be undone yet: what it needs stays.
+    if dir.join(replace::NOTE).exists() {
         return;
-    };
-    let old = append_suffix(&exe, ".old");
-    if old.is_file() {
-        let _ = fs::remove_file(&old);
     }
-    let staged = append_suffix(&exe, ".new");
-    if staged.is_file() {
-        let _ = fs::remove_file(&staged);
+    let ours: Vec<&str> = RELEASE_FILES.iter().copied().chain([own]).filter(|name| !name.is_empty()).collect();
+    for name in &ours {
+        let (file, old) = (dir.join(name), replace::aside(&dir.join(name)));
+        if old.is_file() && !file.exists() {
+            let _ = fs::rename(&old, &file);
+        }
     }
-    // Runtime DLLs an update moved aside because this launcher had them loaded.
-    if let Some(dir) = exe.parent() {
-        for dll in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
-            let aside = append_suffix(&dir.join(dll), ".old");
-            if aside.is_file() {
-                let _ = fs::remove_file(&aside);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        // `<name>.new`, `<name>.old`, and `<name>.old1` for one that still ran.
+        let left = entry.file_name().to_str().and_then(|name| name.rsplit_once('.')).is_some_and(|(name, kind)| {
+            let digits = kind.trim_start_matches("old");
+            ours.contains(&name) && (kind == "new" || kind.starts_with("old") && digits.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if left && entry.path().is_file() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    for folder in std::iter::once(dir.to_owned()).chain(RELEASE_FOLDERS.iter().map(|name| dir.join(name))) {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            if is_unfinished(&entry.file_name().to_string_lossy()) && entry.path().is_file() {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
 }
 
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
+/// The name `NamedTempFile` gives: `.tmp` and six letters or digits.
+fn is_unfinished(name: &str) -> bool {
+    name.strip_prefix(".tmp").is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-/// How long GitHub is left alone after it refused a request ([`RateLimited`]).
+/// Whether a leonida.exe of `dir` runs, whoever started it: Windows would let the update rename it under the game.
+fn game_runs_in(dir: &Path) -> bool {
+    game_runs(|folder| folder.is_some_and(|folder| crate::selfinstall::same_dir(folder, dir)))
+}
+
+/// Whether a leonida.exe runs from any folder: one this launcher did not start, or started before it was closed.
+pub(crate) fn any_game_runs() -> bool {
+    game_runs(|_| true)
+}
+
+/// Whether a leonida.exe runs whose folder `counts` (none when Windows does not say it).
+#[cfg(windows)]
+fn game_runs(counts: impl Fn(Option<&Path>) -> bool) -> bool {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+                },
+                Threading::{
+                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                },
+            },
+        },
+        core::PWSTR,
+    };
+    // SAFETY: each handle is owned as soon as it is made, and each buffer is this frame's.
+    let owned = |handle: HANDLE| unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    let folder_of = |id: u32| {
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) }.ok()?;
+        let _process = owned(process);
+        let (mut path, mut length) = ([0u16; 1024], 1024);
+        let text = PWSTR(path.as_mut_ptr());
+        unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, text, &mut length) }.ok()?;
+        Path::new(&String::from_utf16_lossy(&path[..length as usize])).parent().map(Path::to_owned)
+    };
+    let Ok(all) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return false };
+    let _all = owned(all);
+    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut more = unsafe { Process32FirstW(all, &mut entry) }.is_ok();
+    while more {
+        // What follows the name's end is of the process before.
+        let name = entry.szExeFile.split(|unit| *unit == 0).next().unwrap_or_default();
+        if String::from_utf16_lossy(name).eq_ignore_ascii_case("leonida.exe")
+            && counts(folder_of(entry.th32ProcessID).as_deref())
+        {
+            return true;
+        }
+        more = unsafe { Process32NextW(all, &mut entry) }.is_ok();
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn game_runs(_counts: impl Fn(Option<&Path>) -> bool) -> bool {
+    false
+}
+
+/// A code the interface words, as those of [`NoRelease`].
+const GAME_RUNNING: &str = "game-running";
+
+/// The update waits for the game's end.
+pub(crate) fn ensure_game_closed(dir: &Path) -> Result<()> {
+    ensure!(!game_runs_in(dir), "[{GAME_RUNNING}] leonida.exe runs in {}: close the game, then update again", dir.display());
+    Ok(())
+}
+
+/// How long GitHub's API is left alone after it refused a request ([`RateLimited`]).
 const RATE_LIMIT_HOLD: Duration = Duration::from_secs(15 * 60);
 
-/// What GitHub answered about the latest release, kept so that one launch asks it once: the start's check, a click on
-/// the version and the install share the answer. A check that could not reach GitHub is not kept, a refusal is kept for
-/// [`RATE_LIMIT_HOLD`].
-pub(crate) struct LaunchCheck(Mutex<Option<Answer>>);
+/// Where the lines about what the hosts say go: launcher.log ([`log_line`]).
+pub(crate) type Log<'a> = &'a dyn Fn(&str);
 
-enum Answer {
-    Release(UpdateInfo),
-    Refused(Instant),
+/// What a check found: what the window is told, and what an install then takes.
+#[derive(Clone, Debug)]
+pub(crate) struct Checked {
+    info: UpdateInfo,
+    offer: Option<Offer>,
+}
+
+/// What the check found, kept so that one launch asks each host once: the start's check, a click on the version and the
+/// install share it. A check that failed is not kept; GitHub's refusal is, for [`RATE_LIMIT_HOLD`]: the forge is still
+/// asked meanwhile.
+pub(crate) struct LaunchCheck(Mutex<Kept>);
+
+struct Kept {
+    checked: Option<Checked>,
+    refused: Option<Instant>,
 }
 
 static LAUNCH_CHECK: LaunchCheck = LaunchCheck::new();
 
 impl LaunchCheck {
     pub(crate) const fn new() -> Self {
-        Self(Mutex::new(None))
+        Self(Mutex::new(Kept { checked: None, refused: None }))
     }
 
-    /// The answer kept, or GitHub's ([`check_with`]). Two checks at the same time make one request.
-    pub(crate) fn check(&self, fetch: &dyn Fetch) -> Result<UpdateInfo> {
+    /// What was found before, or what the hosts say now ([`check_with`]), `book` being read meanwhile. Two checks at the
+    /// same time ask once.
+    /// `last` is the book of the launch before: what it says is gone is not asked.
+    fn check(
+        &self,
+        fetch: &dyn Fetch,
+        last: &Known,
+        book: impl FnOnce() -> Known + Send + 'static,
+        log: Log<'_>,
+    ) -> Result<Checked> {
         let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match &*kept {
-            Some(Answer::Release(info)) => return Ok(info.clone()),
-            Some(Answer::Refused(at)) if at.elapsed() < RATE_LIMIT_HOLD => {
-                return Err(metadata_error(RateLimited("api.github.com".to_owned()).into()));
-            }
-            _ => {}
+        if let Some(checked) = &kept.checked {
+            return Ok(checked.clone());
         }
-        let answer = check_with(fetch);
-        *kept = match &answer {
-            Ok(info) => Some(Answer::Release(info.clone())),
-            Err(error) if is_rate_limited(error) => Some(Answer::Refused(Instant::now())),
-            Err(_) => None,
+        let book = std::thread::spawn(book);
+        let forge = Latest::ask(fetch, Host::Forge, last);
+        let github = if kept.refused.is_some_and(|at| at.elapsed() < RATE_LIMIT_HOLD) {
+            Latest::Silent(RateLimited("api.github.com".to_owned()).into())
+        } else {
+            let github = Latest::ask(fetch, Host::GitHub, last);
+            kept.refused = github.is_rate_limited().then(Instant::now);
+            github
         };
-        answer
+        let book = book.join().unwrap_or_else(|_| last.clone());
+        let checked = check_with(fetch, &Sides { forge, github }.after(&book), &book, log)?;
+        kept.checked = Some(checked.clone());
+        Ok(checked)
     }
 
-    /// After an install that failed: the release may have been replaced since, the next check asks GitHub again.
+    /// After an install that failed: the release may have been replaced since, the next check asks again.
     fn forget_release(&self) {
-        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*kept, Some(Answer::Release(_))) {
-            *kept = None;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).checked = None;
+    }
+}
+
+/// The update there is, asked once per launch ([`LaunchCheck`]).
+pub fn check(base: &Path) -> Result<UpdateInfo> {
+    checked(base).map(|checked| checked.info)
+}
+
+fn checked(base: &Path) -> Result<Checked> {
+    ensure_places(base)?;
+    let last = address_book::last(base);
+    let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &last);
+    LAUNCH_CHECK
+        .check(&fetch, &last, read_book(base), &|line| log_line(base, line))
+        .map_err(|error| with_places(base, error))
+}
+
+/// An error for a launcher that knows no address of Mandy: nothing is asked of anybody.
+pub(crate) fn ensure_places(base: &Path) -> Result<()> {
+    if address_book::nowhere(base) { Err(anyhow!("no list of places").context(NoRelease::NoPlaces)) } else { Ok(()) }
+}
+
+/// An error that says that no host answers, with where Mandy can be looked for: the window says it (`releaseError.ts`).
+pub(crate) fn with_places(base: &Path, error: anyhow::Error) -> anyhow::Error {
+    match no_answer(&error) {
+        Some(why) => {
+            let places = address_book::last(base).shown();
+            if places.is_empty() { error } else { error.context(format!("[{}] at {};", why.code(), places.join(", "))) }
+        }
+        None => error,
+    }
+}
+
+/// Reads the address book, on a thread of its own: its lines go to launcher.log.
+fn read_book(base: &Path) -> impl FnOnce() -> Known + Send + 'static {
+    let base = base.to_owned();
+    move || address_book::current(&base, &|line| log_line(&base, line))
+}
+
+/// Why, when the error says that no host answers.
+pub(crate) fn no_answer(error: &anyhow::Error) -> Option<NoRelease> {
+    error.downcast_ref::<NoRelease>().copied().filter(|why| matches!(why, NoRelease::Unreachable | NoRelease::RateLimited))
+}
+
+/// The update there is, by the rules at the top of this file.
+fn check_with(fetch: &dyn Fetch, sides: &Sides, book: &Known, log: Log<'_>) -> Result<Checked> {
+    let offer = decide(fetch, sides, CURRENT_VERSION, book, log)?;
+    let page = |known: &Known, version: &str| known.repositories().first().map(|one| release_page(one, version)).unwrap_or_default();
+    let mut info = UpdateInfo {
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version: CURRENT_VERSION.to_owned(),
+        update_available: false,
+        release_name: String::new(),
+        release_url: page(book, CURRENT_VERSION),
+        notes: String::new(),
+        asset_size: None,
+    };
+    if let Some(offer) = &offer {
+        info.latest_version = offer.version.clone();
+        info.update_available = true;
+        info.release_url = page(book, &offer.version);
+        if let Some(release) = sides.announced(&offer.version) {
+            info.release_name = release.name.clone();
+            info.notes = release.notes.clone();
+        }
+        info.asset_size = offer.size;
+    }
+    Ok(Checked { info, offer })
+}
+
+/// A release a host announces as its latest.
+struct Announced {
+    /// `2.0.0`, of the tag `v2.0.0`.
+    version: String,
+    name: String,
+    notes: String,
+    /// It lists mandy-win64.zip.
+    has_zip: bool,
+    /// The zip's size, when the host says it.
+    size: Option<u64>,
+    /// GitHub's own SHA-256 of the zip.
+    digest: Option<String>,
+}
+
+/// What a host answers about its latest release.
+enum Latest {
+    Release(Announced),
+    /// The repository answers, but its latest release is not a version of Mandy.
+    NoVersion,
+    /// The repository is gone, or has no release at all ([`NotFound`]).
+    Gone,
+    /// It cannot be reached, refuses, or answers something that cannot be read.
+    Silent(anyhow::Error),
+    /// The list has none, or it is no longer Mandy's, whatever it answers ([`Known::is_gone`]).
+    Left,
+}
+
+impl Latest {
+    fn ask(fetch: &dyn Fetch, host: Host, book: &Known) -> Self {
+        let Some(latest) = host.latest_api().filter(|latest| !book.is_gone(latest)) else { return Latest::Left };
+        let body = match fetch.text(&latest, 4 * 1024 * 1024) {
+            Ok(body) => body,
+            Err(error) if is_not_found(&error) => return Latest::Gone,
+            Err(error) => return Latest::Silent(error),
+        };
+        let release: ReleaseJson = match serde_json::from_str(&body) {
+            Ok(release) => release,
+            Err(error) => return Latest::Silent(anyhow!(error).context("Reading its latest release")),
+        };
+        let Some(version) = release.tag_name.strip_prefix('v').filter(|version| is_version(version)) else {
+            return Latest::NoVersion;
+        };
+        let zip = release.assets.iter().find(|asset| asset.name == ASSET_NAME);
+        Latest::Release(Announced {
+            version: version.to_owned(),
+            name: if release.name.trim().is_empty() { release.tag_name.clone() } else { release.name },
+            notes: release.body,
+            has_zip: zip.is_some(),
+            size: zip.map(|zip| zip.size).filter(|&size| size > 0),
+            digest: zip.and_then(|zip| zip.digest.as_deref()).and_then(|digest| digest.strip_prefix("sha256:")).and_then(sha256_of),
+        })
+    }
+
+    /// Why the host is not waited for; `None` when its repository answers.
+    fn silence(&self) -> Option<String> {
+        match self {
+            Latest::Release(_) | Latest::NoVersion => None,
+            Latest::Gone => Some("no release of Mandy there any more".to_owned()),
+            Latest::Silent(error) => Some(format!("{error:#}")),
+            Latest::Left => Some("not a place of Mandy".to_owned()),
+        }
+    }
+
+    fn is_rate_limited(&self) -> bool {
+        matches!(self, Latest::Silent(error) if is_rate_limited(error))
+    }
+}
+
+/// What both hosts answer about their latest release.
+pub(crate) struct Sides {
+    forge: Latest,
+    github: Latest,
+}
+
+impl Sides {
+    /// Asks the forge, then GitHub.
+    pub(crate) fn ask(fetch: &dyn Fetch, book: &Known) -> Self {
+        Self { forge: Latest::ask(fetch, Host::Forge, book), github: Latest::ask(fetch, Host::GitHub, book) }
+    }
+
+    /// Without the word of a host that `book`, read meanwhile, says is no longer Mandy's.
+    fn after(self, book: &Known) -> Self {
+        let without = |latest: Latest, host: Host| if host.repository().is_none_or(|home| book.is_gone(home)) { Latest::Left } else { latest };
+        Self { forge: without(self.forge, Host::Forge), github: without(self.github, Host::GitHub) }
+    }
+
+    /// The host is no place of Mandy: nothing is downloaded from it.
+    fn left(&self, host: Host) -> bool {
+        let latest = if host == Host::Forge { &self.forge } else { &self.github };
+        matches!(latest, Latest::Left)
+    }
+
+    fn releases(&self) -> impl Iterator<Item = &Announced> {
+        [&self.forge, &self.github].into_iter().filter_map(|latest| match latest {
+            Latest::Release(release) => Some(release),
+            _ => None,
+        })
+    }
+
+    /// What a host announces of `version`, the forge's words first.
+    fn announced(&self, version: &str) -> Option<&Announced> {
+        self.releases().find(|release| release.version == version)
+    }
+
+    /// The versions announced that are newer than `current`, the newest first.
+    pub(crate) fn newer_than(&self, current: &str) -> Vec<String> {
+        let mut versions: Vec<String> =
+            self.releases().map(|release| release.version.clone()).filter(|version| is_newer(current, version)).collect();
+        versions.sort_by_key(|version| std::cmp::Reverse(parse_semver(version)));
+        versions.dedup();
+        versions
+    }
+
+    fn no_answer(&self, forge: &str, github: &str) -> anyhow::Error {
+        let why = if self.github.is_rate_limited() { NoRelease::RateLimited } else { NoRelease::Unreachable };
+        anyhow!("{}: {forge}; {}: {github}", Host::Forge.name(), Host::GitHub.name()).context(why)
+    }
+}
+
+/// What a host says of one version.
+enum Word {
+    /// It has it: the SHA-256 of its zip.
+    Has(String),
+    /// Its repository answers, and does not vouch for the version (why): it is not offered.
+    Lacks(String),
+    /// It is not waited for (why): the other host is enough.
+    Silent(String),
+}
+
+impl std::fmt::Display for Word {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Word::Has(sha256) => write!(f, "has it ({sha256})"),
+            Word::Lacks(why) => f.write_str(why),
+            Word::Silent(why) => write!(f, "does not answer ({why})"),
         }
     }
 }
 
-/// The latest release, from GitHub ([`GITHUB_REPO`]) alone, asked once per launch ([`LaunchCheck`]).
-pub fn check() -> Result<UpdateInfo> {
-    LAUNCH_CHECK.check(&HttpFetch(http_client(Duration::from_secs(20))?))
-}
-
-/// The latest release through `fetch`.
-fn check_with(fetch: &dyn Fetch) -> Result<UpdateInfo> {
-    release_info(fetch, &latest_api())
-}
-
-/// What one release (the JSON of GitHub's release API at `url`) offers, read through `fetch`.
-pub(crate) fn release_info(fetch: &dyn Fetch, url: &str) -> Result<UpdateInfo> {
-    let body = fetch
-        .text(url, 4 * 1024 * 1024)
-        .context("Checking GitHub for Mandy releases")
-        .map_err(metadata_error)?;
-    let release: GitHubRelease = serde_json::from_str(&body).context("Parsing the GitHub release metadata")?;
-    let latest_version = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_owned();
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
-    let checksums = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
-    let update_available = is_newer(CURRENT_VERSION, &latest_version) && asset.is_some();
-
-    Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_owned(),
-        latest_version,
-        update_available,
-        release_name: if release.name.trim().is_empty() {
-            release.tag_name
+impl Word {
+    /// The host's SHA256SUMS.txt of `version` says it, `latest` being what the host's API answered.
+    fn ask(fetch: &dyn Fetch, host: Host, latest: &Latest, version: &str) -> Self {
+        let silence = latest.silence();
+        // The forge's files are where its API is. GitHub's are on another host, not under its API's limit of requests:
+        // when only the API is out, they still say whether GitHub has the version.
+        if let Some(why) = &silence
+            && (host == Host::Forge || matches!(latest, Latest::Gone | Latest::Left))
+        {
+            return Word::Silent(why.clone());
+        }
+        let announced = match latest {
+            Latest::Release(release) if release.version == version => Some(release),
+            _ => None,
+        };
+        let no_zip = || Word::Lacks(format!("has it without {ASSET_NAME}"));
+        if announced.is_some_and(|release| !release.has_zip) {
+            return no_zip();
+        }
+        let error = match fetch.text(&host.file(version, CHECKSUMS_NAME), MAX_CHECKSUMS) {
+            Ok(sums) => return parse_checksum(&sums, ASSET_NAME).map_or_else(no_zip, Word::Has),
+            Err(error) => error,
+        };
+        if is_not_found(&error) {
+            // With its API out, a GitHub that still serves its latest release is there, and lacks this one. One that
+            // does not is gone, or refuses here too.
+            let newest = format!("{}/releases/latest/download/{CHECKSUMS_NAME}", host.repository().unwrap_or_default());
+            match silence {
+                Some(why) if fetch.text(&newest, MAX_CHECKSUMS).is_err() => Word::Silent(why),
+                _ => Word::Lacks("does not have it".to_owned()),
+            }
+        } else if let Some(digest) = announced.and_then(|release| release.digest.clone()) {
+            Word::Has(digest)
+        } else if silence.is_none() && announced.is_none() {
+            // Its API answers and does not name this version, and nothing else can tell.
+            Word::Lacks(format!("cannot say whether it has it ({error:#})"))
         } else {
-            release.name
-        },
-        release_url: if release.html_url.is_empty() {
-            latest_page()
-        } else {
-            release.html_url
-        },
-        notes: release.body,
-        asset_url: asset.map(|a| a.browser_download_url.clone()),
-        asset_size: asset.map(|a| a.size),
-        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-    })
+            Word::Silent(format!("{error:#}"))
+        }
+    }
 }
+
+/// Where a zip is downloaded from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Host(Host),
+    /// An address of the address book.
+    Address(String),
+}
+
+impl Source {
+    fn zip(&self, version: &str) -> String {
+        match self {
+            Source::Host(host) => host.file(version, ASSET_NAME),
+            Source::Address(address) => address.clone(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Source::Host(host) => host.name(),
+            Source::Address(address) => host_of(address).unwrap_or(address),
+        }
+    }
+}
+
+/// The release to go to from `current`: a newer one, or none. The rules are at the top of this file.
+pub(crate) fn decide(fetch: &dyn Fetch, sides: &Sides, current: &str, known: &Known, log: Log<'_>) -> Result<Option<Offer>> {
+    let book = known.book().filter(|book| is_newer(current, &book.version));
+    let beyond = book.map_or(current, |book| &book.version);
+    let silent = sides.forge.silence().zip(sides.github.silence());
+    let found = match &silent {
+        Some((forge, github)) => Err(sides.no_answer(forge, github)),
+        None => find(fetch, sides, &sides.newer_than(beyond), log),
+    };
+    if known.fresh {
+        // Two voices agree now. Only both places of releases together go over them.
+        if let Ok(Some(offer)) = found {
+            if offer.both {
+                log(&format!("v{}: newer than the address book, and both places of releases have it: taken from them", offer.version));
+                return Ok(Some(offer));
+            }
+            log(&format!("v{}: newer than the address book, but one place alone has it: not taken", offer.version));
+        }
+        log(&book.map_or_else(|| "The address book decides: nothing newer".to_owned(), |book| format!("The address book decides: v{}", book.version)));
+        return Ok(book.map(|_| from_book(sides, known)));
+    }
+    match (found, book) {
+        (Ok(Some(offer)), _) => {
+            log(&format!("No address book agreed on now: the places of releases decide, v{}", offer.version));
+            Ok(Some(offer))
+        }
+        (_, Some(book)) => {
+            log(&format!("No address book agreed on now: the last one decides, v{}", book.version));
+            Ok(Some(from_book(sides, known)))
+        }
+        (found, None) => found,
+    }
+}
+
+/// The release of the book, from its hosts in their order, then from the places of releases: the SHA-256 is the book's.
+fn from_book(sides: &Sides, known: &Known) -> Offer {
+    let book = known.book().expect("a book was found");
+    let mut sources: Vec<Source> = known.downloads().into_iter().map(Source::Address).collect();
+    for host in Host::BOTH.into_iter().filter(|host| !sides.left(*host)).map(Source::Host) {
+        if !sources.iter().any(|source| source.zip(&book.version) == host.zip(&book.version)) {
+            sources.push(host);
+        }
+    }
+    Offer { version: book.version.clone(), sha256: book.sha256.clone(), sources, size: Some(book.size), both: false }
+}
+
+/// The release a standalone launcher of `version` installs, and whether its own was looked for and is not there: the one the
+/// places agree on, when it is that one or a newer one, else its own.
+pub(crate) fn find_own(fetch: &dyn Fetch, version: &str, known: &Known, log: Log<'_>) -> Result<Option<(Offer, bool)>> {
+    let sides = Sides::ask(fetch, known);
+    if let Some(offer) = decide(fetch, &sides, version, known, log).ok().flatten().filter(|_| known.fresh) {
+        return Ok(Some((offer, false)));
+    }
+    if known.book().is_some_and(|book| book.version == version) {
+        return Ok(Some((from_book(&sides, known), false)));
+    }
+    match find(fetch, &sides, &[version.to_owned()], log) {
+        Ok(Some(offer)) => return Ok(Some((offer, false))),
+        Err(error) if no_answer(&error).is_none() => return Err(error),
+        _ => {}
+    }
+    Ok(decide(fetch, &sides, version, known, log)?.map(|offer| (offer, true)))
+}
+
+/// A release that may be installed ([`find`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Offer {
+    pub version: String,
+    /// What the SHA-256 of its mandy-win64.zip must be, wherever the zip comes from.
+    pub sha256: String,
+    /// Where the zip is taken from, and where from when that fails: the host that has it, the forge when both do, then the
+    /// address book's.
+    pub sources: Vec<Source>,
+    /// The zip's size, when a host says it.
+    pub size: Option<u64>,
+    /// Both places of releases say that it is the file of that version.
+    both: bool,
+}
+
+impl Offer {
+    /// The addresses of the address book among its sources: what the client may open besides the two hosts.
+    pub(crate) fn addresses(&self) -> Vec<String> {
+        let address = |source: &Source| match source {
+            Source::Address(address) => Some(address.clone()),
+            Source::Host(_) => None,
+        };
+        self.sources.iter().filter_map(address).collect()
+    }
+}
+
+/// The first of `versions` that every place of releases that answers has, with one SHA-256. What the hosts say of each goes to `log`.
+/// An error when a version is not the same on both, or when neither host answers about it.
+fn find(fetch: &dyn Fetch, sides: &Sides, versions: &[String], log: Log<'_>) -> Result<Option<Offer>> {
+    let (ours, theirs) = (Host::Forge, Host::GitHub);
+    for version in versions {
+        let forge = Word::ask(fetch, ours, &sides.forge, version);
+        let github = Word::ask(fetch, theirs, &sides.github, version);
+        let said = format!("v{version}: {} {forge}, {} {github}", ours.name(), theirs.name());
+        let both = matches!((&forge, &github), (Word::Has(_), Word::Has(_)));
+        let (sha256, hosts) = match (forge, github) {
+            (Word::Has(forge), Word::Has(github)) if forge != github => {
+                return Err(anyhow!("{said}").context(NoRelease::FilesDiffer));
+            }
+            (Word::Has(sha256), Word::Has(_) | Word::Silent(_)) => (sha256, [ours, theirs]),
+            (Word::Silent(_), Word::Has(sha256)) => (sha256, [theirs, ours]),
+            (Word::Silent(forge), Word::Silent(github)) => return Err(sides.no_answer(&forge, &github)),
+            _ => {
+                log(&format!("{said}: not offered until both have it"));
+                continue;
+            }
+        };
+        log(&said);
+        let size = sides.announced(version).and_then(|release| release.size);
+        let sources = hosts.into_iter().filter(|host| !sides.left(*host)).map(Source::Host).collect();
+        return Ok(Some(Offer { version: version.clone(), sha256, sources, size, both }));
+    }
+    Ok(None)
+}
+
+/// The most a SHA256SUMS.txt may weigh.
+const MAX_CHECKSUMS: u64 = 1024 * 1024;
 
 /// Reads a URL: HTTP through reqwest in the launcher, a table of answers in the tests (no network).
 pub(crate) trait Fetch {
     /// The body as a stream, and its length when the server says it. An answer that is not a success is an error.
     fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)>;
 
-    /// The body as text, at most `limit` bytes: a release's metadata or its checksums, from GitHub only
-    /// ([`allowed_update_url`]).
+    /// The body as text, at most `limit` bytes: a host's description of its latest release, or checksums.
     fn text(&self, url: &str, limit: u64) -> Result<String> {
-        ensure!(allowed_update_url(url), "Refusing to read {url}: versions and checksums come from GitHub only");
         let (reader, _) = self.open(url)?;
         read_text(reader, url, limit)
     }
@@ -681,17 +1159,49 @@ fn read_text(reader: Box<dyn Read>, url: &str, limit: u64) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("Reading {url}"))
 }
 
-pub(crate) struct HttpFetch(pub(crate) Client);
+pub(crate) struct HttpFetch {
+    client: Client,
+    /// The address book's downloads: opened too, those very addresses.
+    also: Vec<String>,
+    /// The hosts that are no longer Mandy's: never opened.
+    gone: Vec<String>,
+}
 
-/// The longest a small answer (a release's metadata, SHA256SUMS.txt) takes, whatever the client's own timeout (five
+/// The longest a small answer (a release's description, SHA256SUMS.txt) takes, whatever the client's own timeout (five
 /// minutes for the zip).
 const SMALL_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What an answer that is not a success (HTTP `status`) says of `host`; `None` for a success.
+fn status_error(status: u16, url: &str, host: String) -> Option<anyhow::Error> {
+    let error = anyhow!("{url} returned HTTP {status}");
+    match status {
+        200..=299 => None,
+        404 | 410 | 451 => Some(NotFound(format!("{url} (HTTP {status})")).into()),
+        403 | 429 => Some(error.context(RateLimited(host))),
+        500..=599 => Some(error.context(Unreachable(host))),
+        _ => Some(error),
+    }
+}
+
 impl HttpFetch {
+    pub(crate) fn new(client: Client, book: &Known) -> Self {
+        Self { client, also: Vec::new(), gone: book.gone().to_vec() }
+    }
+
+    pub(crate) fn with(self, also: Vec<String>) -> Self {
+        Self { also, ..self }
+    }
+
+    fn ensure_known(&self, url: &str) -> Result<()> {
+        ensure!(!place::is_gone(url, &self.gone), "Refusing to connect to a host that is no longer Mandy's: {url}");
+        ensure!(Host::of(url).is_some() || self.also.iter().any(|known| known == url), "Refusing to connect to an unknown host: {url}");
+        Ok(())
+    }
+
     fn send(&self, url: &str, timeout: Option<Duration>) -> Result<(Box<dyn Read + Send>, Option<u64>)> {
-        ensure!(allowed_zip_url(url), "Refusing to connect to an unknown host: {url}");
+        self.ensure_known(url)?;
         let host = url.trim_start_matches("https://").split('/').next().unwrap_or(url).to_owned();
-        let mut request = self.0.get(url).header("Accept", "application/json, application/octet-stream, */*");
+        let mut request = self.client.get(url).header("Accept", "application/json, application/octet-stream, */*");
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
@@ -701,16 +1211,9 @@ impl HttpFetch {
             Err(error) if error.is_redirect() => return Err(error).with_context(|| format!("Connecting to {url}")),
             Err(error) => return Err(anyhow!(error).context(Unreachable(host)).context(format!("Connecting to {url}"))),
         };
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(NotFound(url.to_owned()).into());
+        if let Some(error) = status_error(response.status().as_u16(), url, host) {
+            return Err(error);
         }
-        if matches!(response.status().as_u16(), 403 | 429) {
-            return Err(anyhow!("{url} returned HTTP {}", response.status()).context(RateLimited(host)));
-        }
-        if response.status().is_server_error() {
-            return Err(anyhow!("{url} returned HTTP {}", response.status()).context(Unreachable(host)));
-        }
-        ensure!(response.status().is_success(), "{url} returned HTTP {}", response.status());
         let length = response.content_length();
         Ok((Box::new(response), length))
     }
@@ -723,16 +1226,16 @@ impl Fetch for HttpFetch {
     }
 
     fn open_guarded(&self, url: &str, stall: Stall) -> Result<(Box<dyn Read>, Option<u64>)> {
-        ensure!(allowed_zip_url(url), "Refusing to connect to an unknown host: {url}");
+        self.ensure_known(url)?;
         // Its own client: a short connection timeout; the total one bounds how long the thread can stay behind.
-        let fetch = HttpFetch(http_client_with(GITHUB_CONNECT_TIMEOUT, Duration::from_secs(300))?);
+        let client = http_client_with(FIRST_HOST_CONNECT_TIMEOUT, Duration::from_secs(300))?;
+        let fetch = HttpFetch { client, also: self.also.clone(), gone: self.gone.clone() };
         let host = url.trim_start_matches("https://").split('/').next().unwrap_or(url).to_owned();
         let owned = url.to_owned();
         pump(move || fetch.send(&owned, None), host, stall.window)
     }
 
     fn text(&self, url: &str, limit: u64) -> Result<String> {
-        ensure!(allowed_update_url(url), "Refusing to read {url}: versions and checksums come from GitHub only");
         let (reader, _) = self.send(url, Some(SMALL_ANSWER_TIMEOUT))?;
         read_text(reader, url, limit)
     }
@@ -764,18 +1267,19 @@ pub(crate) fn log_line(base: &Path, text: &str) {
     let logs = base.join("logs");
     let _ = fs::create_dir_all(&logs);
     if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(logs.join("launcher.log")) {
-        let _ = writeln!(log, "[updater] {text}");
+        let _ = writeln!(log, "[updater] {}", address_book::unsaid(text));
     }
 }
 
 fn download_verified_zip(
     app: &AppHandle,
     client: &Client,
-    info: &UpdateInfo,
+    offer: &Offer,
     dir: &Path,
     base: &Path,
 ) -> Result<NamedTempFile> {
-    download_verified_zip_with(&HttpFetch(client.clone()), info, Some(dir), &|stage, message, bytes, total| {
+    let fetch = HttpFetch::new(client.clone(), &address_book::last(base)).with(offer.addresses());
+    download_verified_zip_with(&fetch, offer, Some(dir), &|stage, message, bytes, total| {
         if stage == SOURCE_STAGE {
             log_line(base, &message);
         } else {
@@ -786,18 +1290,21 @@ fn download_verified_zip(
 
 /// A failure on this PC (the temporary file), not of the host: the other host is not tried for it.
 #[derive(Debug)]
-struct LocalFailure(&'static str);
+struct LocalFailure(String);
 
 impl std::fmt::Display for LocalFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for LocalFailure {}
 
 fn local(what: &'static str) -> impl FnOnce(std::io::Error) -> anyhow::Error {
-    move |error| anyhow::Error::new(error).context(LocalFailure(what))
+    move |error| {
+        let said = format!("{}{what}", replace::code(&error));
+        anyhow::Error::new(error).context(LocalFailure(said))
+    }
 }
 
 /// A download given up because it was under the rate of [`Stall`].
@@ -812,28 +1319,26 @@ impl std::fmt::Display for TooSlow {
 
 impl std::error::Error for TooSlow {}
 
-/// Downloads mandy-win64.zip from `from` into a temporary file, within the size limit, and gives it only when its
-/// SHA-256 is `expected`. With `stall`, the download is given up when it is that slow ([`Stall`]).
+/// Downloads mandy-win64.zip of `offer` from `host` into a temporary file, within the size limit, and gives it only when
+/// its SHA-256 is the offer's. With `stall`, the download is given up when it is that slow ([`Stall`]).
 fn download_zip_from(
     fetch: &dyn Fetch,
-    info: &UpdateInfo,
-    from: ZipHost,
-    expected_hash: &str,
+    offer: &Offer,
+    source: &Source,
     dir: Option<&Path>,
     progress: Progress<'_>,
     stall: Option<Stall>,
 ) -> Result<NamedTempFile> {
-    let host = from.name();
-    let asset_url = from.zip_url(info)?;
-    let asset_size = info.asset_size.filter(|&size| size > 0);
-    let downloading = format!("Downloading Mandy v{} from {host}…", info.latest_version);
-    progress("downloading", downloading.clone(), 0, asset_size);
+    let url = source.zip(&offer.version);
+    let (host, expected_hash) = (source.name(), &offer.sha256);
+    let downloading = format!("Downloading Mandy v{} from {host}…", offer.version);
+    progress("downloading", downloading.clone(), 0, offer.size);
     let (mut response, length) = match stall {
-        Some(stall) => fetch.open_guarded(&asset_url, stall),
-        None => fetch.open(&asset_url),
+        Some(stall) => fetch.open_guarded(&url, stall),
+        None => fetch.open(&url),
     }
     .context("Downloading mandy-win64.zip")?;
-    let total = length.or(asset_size);
+    let total = length.or(offer.size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
     }
@@ -899,64 +1404,36 @@ fn download_zip_from(
     Ok(temp)
 }
 
-/// Downloads the release's SHA256SUMS.txt from GitHub, then its mandy-win64.zip: from GitHub, and from the mirror's
-/// release of the same tag when GitHub does not have the file, cannot be reached (HTTP 5xx), cuts the download, is too
-/// slow ([`GITHUB_STALL`]: under about 100 KB/s for 20 s, its connection given 10 s) or serves a zip whose SHA-256 is not
-/// the one SHA256SUMS.txt names. When GitHub was only slow and the mirror fails too, GitHub is taken again at its own
-/// pace. Wherever the zip comes from, it is given only with the SHA-256 of GitHub's SHA256SUMS.txt, within the size
-/// limits, and a temporary file goes otherwise. Without GitHub's SHA256SUMS.txt nothing is downloaded. `dir` is where
-/// the temporary file is made (the system's temporary folder when absent or not writable). Where each file came from,
-/// and a switch of host, are told as [`SOURCE_STAGE`] progress lines.
+/// Downloads the mandy-win64.zip of `offer`: from its first source, and from the next one when that one does not have the
+/// file, cannot be reached (HTTP 5xx), cuts the download, is too slow ([`FIRST_HOST_STALL`]: under about 100 KB/s for
+/// 20 s, its connection given 10 s) or serves a zip with another SHA-256. When one was only slow and all the others
+/// fail, it is taken again at its own pace. Wherever the zip comes from, it is given only with the offer's
+/// SHA-256, within the size limits, and a temporary file goes otherwise. `dir` is where the temporary file is made (the
+/// system's temporary folder when absent or not writable). Where the zip came from, and a switch of host, are told as
+/// [`SOURCE_STAGE`] progress lines.
 pub(crate) fn download_verified_zip_with(
     fetch: &dyn Fetch,
-    info: &UpdateInfo,
+    offer: &Offer,
     dir: Option<&Path>,
     progress: Progress<'_>,
 ) -> Result<NamedTempFile> {
-    download_verified_zip_tuned(fetch, info, dir, progress, GITHUB_STALL)
+    download_verified_zip_tuned(fetch, offer, dir, progress, FIRST_HOST_STALL)
 }
 
-/// [`download_verified_zip_with`], GitHub given up as slow as `github_stall` says.
+/// [`download_verified_zip_with`], the first host given up as slow as `stall` says.
 fn download_verified_zip_tuned(
     fetch: &dyn Fetch,
-    info: &UpdateInfo,
+    offer: &Offer,
     dir: Option<&Path>,
     progress: Progress<'_>,
-    github_stall: Stall,
+    stall: Stall,
 ) -> Result<NamedTempFile> {
-    let checksums_url = info
-        .checksums_url
-        .as_deref()
-        .context("Release is missing SHA256SUMS.txt — cannot verify update integrity")?;
-    ensure!(
-        allowed_update_url(checksums_url),
-        "Refusing checksums from an unknown host"
-    );
-
-    progress(
-        "checking",
-        format!("Fetching checksums for v{} from GitHub…", info.latest_version),
-        0,
-        info.asset_size,
-    );
-    let sums_text = fetch
-        .text(checksums_url, 1024 * 1024)
-        .context("Downloading SHA256SUMS.txt")
-        .map_err(metadata_error)?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
-
-    progress(
-        SOURCE_STAGE,
-        format!("{CHECKSUMS_NAME} of v{} from GitHub", info.latest_version),
-        0,
-        None,
-    );
-
-    let mut failures: Vec<(ZipHost, anyhow::Error)> = Vec::new();
-    let mut attempts = vec![(ZipHost::GitHub, Some(github_stall)), (ZipHost::Mirror, None)];
+    let mut failures: Vec<(Source, anyhow::Error)> = Vec::new();
+    let last = offer.sources.len().saturating_sub(1);
+    let mut attempts: Vec<(Source, Option<Stall>)> =
+        offer.sources.iter().enumerate().map(|(at, source)| (source.clone(), (at < last).then_some(stall))).collect();
     let mut next = 0;
-    while let Some(&(host, stall)) = attempts.get(next) {
+    while let Some((host, stall)) = attempts.get(next).cloned() {
         next += 1;
         if let Some((failed, error)) = failures.last() {
             progress(
@@ -966,15 +1443,11 @@ fn download_verified_zip_tuned(
                 None,
             );
         }
-        match download_zip_from(fetch, info, host, &expected_hash, dir, progress, stall) {
+        match download_zip_from(fetch, offer, &host, dir, progress, stall) {
             Ok(temp) => {
                 progress(
                     SOURCE_STAGE,
-                    format!(
-                        "{ASSET_NAME} of v{} from {}, SHA-256 checked against the {CHECKSUMS_NAME} of GitHub",
-                        info.latest_version,
-                        host.name()
-                    ),
+                    format!("{ASSET_NAME} of v{} from {}, SHA-256 checked", offer.version, host.name()),
                     0,
                     None,
                 );
@@ -983,15 +1456,34 @@ fn download_verified_zip_tuned(
             Err(error) if error.downcast_ref::<LocalFailure>().is_some() => return Err(error),
             Err(error) => {
                 if error.downcast_ref::<TooSlow>().is_some() {
-                    attempts.push((ZipHost::GitHub, None));
+                    attempts.push((host.clone(), None));
                 }
                 failures.push((host, error));
             }
         }
     }
     let tried: Vec<String> = failures.iter().map(|(host, error)| format!("from {} ({error:#})", host.name())).collect();
-    bail!("{ASSET_NAME} of v{} could not be downloaded {}", info.latest_version, tried.join(", nor "))
+    let error = anyhow!("{ASSET_NAME} of v{} could not be downloaded {}", offer.version, tried.join(", nor "));
+    let nobody = failures.iter().all(|(_, error)| is_unreachable(error));
+    Err(if nobody { error.context(NoRelease::Unreachable) } else { error })
 }
+
+/// The files of a release beside the launcher, and its folders.
+const RELEASE_FILES: &[&str] = &[
+    "mandy.exe",
+    "leonida.exe",
+    "mandy-launcher.exe",
+    "LICENSE",
+    "README.md",
+    // Microsoft's Visual C++ runtime, shipped beside leonida.exe (app-local copy): the game's own imports.
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    // The shipped pipeline list (recipes, no shader code), made before the game on a first start.
+    "pipeline-recipes.bin",
+    "CHANGELOG.md",
+];
+const RELEASE_FOLDERS: &[&str] = &["scripts", "licenses", "shader-replace"];
 
 /// Relative path allowed to be extracted from a Mandy release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
@@ -1012,92 +1504,8 @@ pub(crate) fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let mut iter = clean.components();
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
-    match (first, second) {
-        (
-            "mandy.exe" | "leonida.exe" | "mandy-launcher.exe" | "LICENSE" | "README.md"
-            // Microsoft's Visual C++ runtime, shipped beside leonida.exe (app-local copy): the game's own imports.
-            | "vcruntime140.dll" | "vcruntime140_1.dll" | "msvcp140.dll"
-            // The shipped pipeline list (recipes, no shader code), made before the game on a first start.
-            | "pipeline-recipes.bin"
-            | "CHANGELOG.md",
-            None,
-        ) => Some(clean),
-        ("scripts" | "licenses" | "shader-replace", Some(_)) => Some(clean),
-        _ => None,
-    }
-}
-
-pub(crate) fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = dest
-        .parent()
-        .context("Missing destination parent directory")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Creating folder {}", parent.display()))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("Creating temp file in {}", parent.display()))?;
-    temp.write_all(bytes)
-        .with_context(|| format!("Writing {}", dest.display()))?;
-    temp.flush()?;
-    match temp.persist(dest) {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            // On Windows `persist` fails if destination is read-only or locked; try explicit replace.
-            let file = err.file;
-            if dest.exists() && fs::remove_file(dest).is_err() {
-                // A DLL this launcher itself has loaded (vcruntime140.dll and its
-                // kin sit beside Mandy.exe and are found there first) cannot be
-                // deleted while it runs, but Windows lets it be renamed: move it
-                // aside as `.old` (removed at the next start) and write the new one.
-                let aside = append_suffix(dest, ".old");
-                let _ = fs::remove_file(&aside);
-                fs::rename(dest, &aside).with_context(|| {
-                    format!(
-                        "Could not replace {} — close Mandy / the game before updating",
-                        dest.display()
-                    )
-                })?;
-            }
-            file.persist(dest)
-                .map(|_| ())
-                .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
-        }
-    }
-}
-
-fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
-    let parent = current_exe
-        .parent()
-        .context("Current launcher path has no parent directory")?;
-    let staged = append_suffix(current_exe, ".new");
-    let backup = append_suffix(current_exe, ".old");
-
-    {
-        let mut f = File::create(&staged)
-            .with_context(|| format!("Staging {}", staged.display()))?;
-        f.write_all(new_bytes)
-            .with_context(|| format!("Writing {}", staged.display()))?;
-        f.flush()?;
-    }
-
-    if backup.exists() {
-        let _ = fs::remove_file(&backup);
-    }
-
-    // Windows allows renaming a running executable on the same volume.
-    fs::rename(current_exe, &backup).with_context(|| {
-        format!(
-            "Backing up running launcher in {} before replacement",
-            parent.display()
-        )
-    })?;
-
-    if let Err(err) = fs::rename(&staged, current_exe) {
-        let _ = fs::rename(&backup, current_exe);
-        let _ = fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("Installing updated {}", current_exe.display()));
-    }
-
-    Ok(())
+    let known = if second.is_some() { RELEASE_FOLDERS } else { RELEASE_FILES };
+    known.contains(&first).then_some(clean)
 }
 
 /// A release archive read whole and checked: every file whose name [`allowed_release_entry`] takes, within the size
@@ -1137,7 +1545,7 @@ pub(crate) fn read_release_archive(archive_file: File) -> Result<ReleaseFiles> {
             "Archive member {} exceeded size limit",
             rel.display()
         );
-        if rel == Path::new("mandy-launcher.exe") {
+        if rel == Path::new(LAUNCHER_EXE) {
             launcher = Some(bytes);
         } else {
             entries.push((rel, bytes));
@@ -1151,22 +1559,14 @@ pub(crate) fn read_release_archive(archive_file: File) -> Result<ReleaseFiles> {
     Ok(ReleaseFiles { entries, launcher })
 }
 
-/// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns any new `mandy-launcher.exe` bytes separately so the caller can perform
-/// self-replacement only after every non-launcher file (including `mandy.exe`) succeeds.
+/// Puts the files of `archive_file` in `install_dir`, all of them or none ([`replace`]), the launcher last. Gives the new
+/// launcher's bytes, for one that runs from elsewhere, and whether there was a `mandy.exe`.
 pub(crate) fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
     let ReleaseFiles { mut entries, launcher } = read_release_archive(archive_file)?;
     let installed_mandy_exe = entries.iter().any(|(rel, _)| rel == Path::new("mandy.exe"));
 
-    // Replace mandy.exe first so if an external game process holds a lock we abort cleanly
-    // before touching the other files or the launcher executable.
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("mandy.exe") { 0 } else { 1 });
-
-    for (rel, bytes) in entries {
-        let dest = install_dir.join(&rel);
-        write_atomic_file(&dest, &bytes)?;
-    }
-
+    entries.extend(launcher.iter().map(|bytes| (PathBuf::from(LAUNCHER_EXE), bytes.clone())));
+    replace::replace_all(install_dir, &entries, |_, _| {})?;
     Ok((launcher, installed_mandy_exe))
 }
 
@@ -1176,47 +1576,49 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     if installed.is_err() {
         LAUNCH_CHECK.forget_release();
     }
-    installed
+    installed.map_err(|error| if error.to_string().contains("] at ") { error } else { with_places(base, error) })
+}
+
+/// The folder an update goes in: the game's, else the launcher's. The game is closed and the folder can be written, which
+/// is asked before a download that would be for nothing.
+fn folder_to_update(core_exe: &Path) -> Result<PathBuf> {
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let install_dir = [core_exe, &current_exe]
+        .into_iter()
+        .filter(|exe| !exe.as_os_str().is_empty())
+        .find_map(Path::parent)
+        .context("Could not determine Mandy install directory")?
+        .to_owned();
+    ensure_game_closed(&install_dir)?;
+    NamedTempFile::new_in(&install_dir).map_err(|error| replace::said(&error, &install_dir))?;
+    Ok(install_dir)
 }
 
 fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
-    if !info.update_available {
-        bail!("Mandy v{} is already up to date", info.current_version);
-    }
+    let Checked { info, offer } = checked(base)?;
+    let Some(offer) = offer else { bail!("Mandy v{} is already up to date", info.current_version) };
 
-    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = if !core_exe.as_os_str().is_empty() {
-        core_exe
-            .parent()
-            .map(Path::to_owned)
-            .or_else(|| current_exe.parent().map(Path::to_owned))
-            .context("Could not determine Mandy install directory")?
-    } else {
-        current_exe
-            .parent()
-            .map(Path::to_owned)
-            .context("Could not determine Mandy install directory")?
-    };
-
+    let install_dir = folder_to_update(core_exe)?;
     let client = http_client(Duration::from_secs(300))?;
-    let temp = download_verified_zip(app, &client, &info, &install_dir, base)?;
+    let temp = download_verified_zip(app, &client, &offer, &install_dir, base)?;
+    // The download takes minutes: started meanwhile, from a shortcut?
+    ensure_game_closed(&install_dir)?;
+    apply_and_restart(app, base, &install_dir, temp, &info.latest_version)?;
+    Ok(info)
+}
 
-    emit_progress(
-        app,
-        "installing",
-        format!("Installing Mandy v{}…", info.latest_version),
-        0,
-        None,
-    );
+/// Puts the release in `temp`, checked, in `install_dir`, and starts the new launcher in the place of this one.
+fn apply_and_restart(app: &AppHandle, base: &Path, install_dir: &Path, temp: NamedTempFile, version: &str) -> Result<()> {
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    emit_progress(app, "installing", format!("Installing Mandy v{version}…"), 0, None);
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
-    let (launcher_bytes, installed_mandy_exe) = apply_archive(archive_file, &install_dir)?;
+    let (launcher_bytes, installed_mandy_exe) = apply_archive(archive_file, install_dir)?;
     drop(temp);
 
     // Migrate saved launcher-config.json from legacy leonida.exe -> mandy.exe if applicable.
     if installed_mandy_exe {
         if let Ok(mut cfg) = Config::load(base)
-            && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
+            && crate::config::migrate_core_exe(&mut cfg.paths, Some(install_dir))
         {
             let _ = cfg.save(base);
         }
@@ -1229,31 +1631,133 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
 
     let mut relaunch_target = current_exe.clone();
     if let Some(new_launcher) = launcher_bytes {
-        self_replace_executable(&current_exe, &new_launcher)?;
-        let canonical_launcher = install_dir.join("mandy-launcher.exe");
-        if canonical_launcher != current_exe {
-            let _ = write_atomic_file(&canonical_launcher, &new_launcher);
-            relaunch_target = canonical_launcher;
+        relaunch_target = install_dir.join(LAUNCHER_EXE);
+        // Started under another name, or from another folder: that one is replaced too, as best it can.
+        if !crate::selfinstall::same_dir(&relaunch_target, &current_exe)
+            && let (Some(folder), Some(name)) = (current_exe.parent(), current_exe.file_name())
+        {
+            match replace::replace_all(folder, &[(name.into(), new_launcher)], |_, _| {}) {
+                // Its settings are beside it: the one in the install folder would not find them.
+                Ok(()) if folder == base && !crate::selfinstall::same_dir(folder, install_dir) => {
+                    relaunch_target = current_exe.clone();
+                }
+                Ok(()) => {}
+                Err(error) => log_line(base, &format!("{} stays the old one: {error:#}", current_exe.display())),
+            }
         }
     }
 
     emit_progress(
         app,
         "restarting",
-        format!("Updated to v{} — restarting Mandy…", info.latest_version),
+        format!("Updated to v{version} — restarting Mandy…"),
         0,
         None,
     );
 
+    #[cfg(windows)]
+    crate::single_instance::release();
     process::command(&relaunch_target)
         .spawn()
         .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
     app.exit(0);
-    Ok(info)
+    Ok(())
+}
+
+/// Whether a zip the player gives is Mandy's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    /// The very file of that version, as the hosts or the address book have it.
+    Official,
+    /// Nobody could be asked, or nobody has that version: the player decides.
+    Unknown,
+    /// That version has another file: it is not installed.
+    Another,
+}
+
+/// A zip the player gave, looked at: what the window says of it before anything is installed.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GivenZip {
+    path: PathBuf,
+    sha256: String,
+    pub version: String,
+    current_version: String,
+    pub origin: Origin,
+    older: bool,
+}
+
+/// The last zip looked at: the only one [`install_zip`] takes, as it was then.
+static GIVEN: Mutex<Option<GivenZip>> = Mutex::new(None);
+
+/// What starts the message about a file that is no zip of Mandy, for the interface to word.
+const NOT_MANDY: &str = "not-mandy";
+
+/// Looks at a zip the player gave: that it is one of Mandy, its version (its launcher's), and whether it is the official
+/// file. Nothing is written.
+pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
+    let not_mandy = |why: &str| anyhow!("[{NOT_MANDY}] {}: {why}", path.display());
+    let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+    ensure!(file.metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_RELEASE_ZIP), not_mandy("no release has this size"));
+    let release = read_release_archive(file).map_err(|error| not_mandy(&format!("{error:#}")))?;
+    let version = release_version(&release).map_err(|error| not_mandy(&format!("{error:#}")))?;
+    ensure!(is_version(&version), not_mandy(&format!("{version} is no version of Mandy")));
+    let (_, sha256) = selfinstall::file_digest(path)?;
+    let log = |line: &str| log_line(base, line);
+    let known = address_book::current(base, &log);
+    let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
+    let origin = origin_of(&fetch, &version, &sha256, &known, &log);
+    log(&format!("a zip given by hand, v{version} ({sha256}): {origin:?}"));
+    let older = is_newer(&version, CURRENT_VERSION);
+    let given = GivenZip { path: path.to_owned(), sha256, version, current_version: CURRENT_VERSION.to_owned(), origin, older };
+    *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(given.clone());
+    Ok(given)
+}
+
+/// The version of a release: the one Windows shows for its launcher. The game has to be there too.
+fn release_version(release: &ReleaseFiles) -> Result<String> {
+    ensure!(release.entries.iter().any(|(rel, _)| rel == Path::new(GAME_RUNTIME)), "it has no {GAME_RUNTIME}");
+    let launcher = release.launcher.as_ref().with_context(|| format!("it has no {LAUNCHER_EXE}"))?;
+    let mut exe = NamedTempFile::new().map_err(local("Reading its version"))?;
+    exe.write_all(launcher).and_then(|()| exe.flush()).map_err(local("Reading its version"))?;
+    // Closed: Windows does not read the version of a file that is open for writing.
+    let exe = exe.into_temp_path();
+    selfinstall::file_version(&exe).with_context(|| format!("its {LAUNCHER_EXE} has no version"))
+}
+
+/// What the address book says of the file of `version`, or the places of releases when it is about another version.
+fn origin_of(fetch: &dyn Fetch, version: &str, sha256: &str, known: &Known, log: Log<'_>) -> Origin {
+    let same = |official: &str| if official == sha256 { Origin::Official } else { Origin::Another };
+    if let Some(book) = known.book().filter(|book| book.version == version) {
+        return same(&book.sha256);
+    }
+    match find(fetch, &Sides::ask(fetch, known), &[version.to_owned()], log) {
+        Ok(Some(offer)) => same(&offer.sha256),
+        Err(error) if error.downcast_ref::<NoRelease>() == Some(&NoRelease::FilesDiffer) => Origin::Another,
+        _ => Origin::Unknown,
+    }
+}
+
+/// Installs the zip [`look_at_zip`] looked at last, if it is still the same file, as an update: all of it or nothing, and
+/// not while the game runs.
+pub fn install_zip(app: &AppHandle, base: &Path, core_exe: &Path, path: &Path) -> Result<()> {
+    let given = GIVEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let given = given.filter(|given| given.path == path && given.origin != Origin::Another).context("This file was not looked at")?;
+    let install_dir = folder_to_update(core_exe)?;
+    emit_progress(app, "verifying", "Verifying SHA-256 checksum…", 0, None);
+    // Installed from a copy: the file itself may be on a USB stick, or change meanwhile.
+    let mut temp = NamedTempFile::new_in(&install_dir).map_err(local("Copying the zip"))?;
+    let mut from = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+    std::io::copy(&mut from, &mut temp).and_then(|_| temp.flush()).map_err(local("Copying the zip"))?;
+    let (_, sha256) = selfinstall::file_digest(temp.path())?;
+    ensure!(sha256 == given.sha256, "{} has changed since it was looked at: give it again", path.display());
+    log_line(base, &format!("installing v{} from a zip given by hand ({sha256}, {:?})", given.version, given.origin));
+    apply_and_restart(app, base, &install_dir, temp, &given.version)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
 
@@ -1294,6 +1798,52 @@ mod tests {
         assert_eq!(parse_checksum(&format!("{exe}  Mandy.exe\n"), ASSET_NAME), None);
     }
 
+    /// What an update left goes at the next start; a file it had moved aside and never replaced comes back.
+    #[test]
+    fn what_an_update_left_is_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir_all(at("shader-replace")).unwrap();
+        fs::create_dir_all(at("data")).unwrap();
+        let kept = ["leonida.exe", "Mandy.exe", "notes.old", "leonida.exe.older", "shader-replace/mine.old", ".tmpfile", "data/.tmpAb12Cd"];
+        let gone = [
+            "leonida.exe.old", "Mandy.exe.old", "mandy-launcher.exe.old1", "leonida.exe.new", ".tmpAb12Cd",
+            "shader-replace/.tmpzZ90xY",
+        ];
+        for name in kept.iter().chain(&gone).chain(&["msvcp140.dll.old"]) {
+            fs::write(at(name), name).unwrap();
+        }
+        clean_up(dir.path(), "Mandy.exe");
+        for name in kept {
+            assert_eq!(fs::read_to_string(at(name)).unwrap(), name);
+        }
+        for name in gone {
+            assert!(!at(name).exists(), "{name}");
+        }
+        assert_eq!(fs::read_to_string(at("msvcp140.dll")).unwrap(), "msvcp140.dll.old", "its new one never came");
+        assert!(!at("msvcp140.dll.old").exists());
+    }
+
+    /// A leonida.exe that runs from the folder is found, one of another folder is not.
+    #[cfg(windows)]
+    #[test]
+    fn a_game_that_runs_from_the_folder_holds_the_update() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert!(ensure_game_closed(dir.path()).is_ok());
+        let exe = dir.path().join("leonida.exe");
+        fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe"), &exe).unwrap();
+        // It waits for its input.
+        let mut child = process::command(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let found = (game_runs_in(dir.path()), game_runs_in(other.path()));
+        let refused = ensure_game_closed(dir.path());
+        // An import of saves waits for any game, from whatever folder.
+        let any = any_game_runs();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((found, any), ((true, false), true));
+        assert!(refused.unwrap_err().to_string().starts_with("[game-running] "));
+    }
+
     #[test]
     fn visual_cpp_runtime_dlls_are_release_files() {
         for name in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
@@ -1304,50 +1854,69 @@ mod tests {
         assert_eq!(allowed_release_entry("pipeline-recipes.bin"), Some(PathBuf::from("pipeline-recipes.bin")));
     }
 
-    /// One source for versions and checksums: every address the metadata are read from is on Mandy's GitHub repository.
+    /// Every address is one of Mandy's two repositories, each named in one place, and no other host is known.
     #[test]
-    fn versions_and_checksums_come_from_mandys_github_repository_only() {
-        assert_eq!(latest_api(), "https://api.github.com/repos/MandyFR/mandy/releases/latest");
-        assert_eq!(tag_api("2.0.5"), "https://api.github.com/repos/MandyFR/mandy/releases/tags/v2.0.5");
-        assert_eq!(latest_page(), "https://github.com/MandyFR/mandy/releases/latest");
-        for url in [latest_api(), tag_api("2.0.5"), latest_page()] {
-            assert!(allowed_update_url(&url), "{url}");
+    fn the_addresses_are_mandys_two_repositories() {
+        let (forge, github) = (Host::Forge, Host::GitHub);
+        assert_eq!(api(forge), "https://git.forge.example/api/v1/repos/Mandy/Mandy/releases/latest");
+        assert_eq!(api(github), "https://api.github.com/repos/sample-team/mandy/releases/latest");
+        assert_eq!(forge.file("2.0.5", ASSET_NAME), "https://git.forge.example/Mandy/Mandy/releases/download/v2.0.5/mandy-win64.zip");
+        assert_eq!(github.file("2.0.5", CHECKSUMS_NAME), "https://github.com/sample-team/mandy/releases/download/v2.0.5/SHA256SUMS.txt");
+        assert_eq!(release_page(forge.repository().unwrap(), "2.0.5"), "https://git.forge.example/Mandy/Mandy/releases/tag/v2.0.5");
+        assert_eq!(release_page(github.repository().unwrap(), "2.0.5"), "https://github.com/sample-team/mandy/releases/tag/v2.0.5");
+        for host in Host::BOTH {
+            for url in [api(host), host.file("2.0.5", ASSET_NAME), host.file("2.0.5", CHECKSUMS_NAME)] {
+                assert_eq!(Host::of(&url), Some(host), "{url}");
+            }
         }
-        // The repository is named once: a renamed organisation is one line to change. So is the mirror.
-        let code = include_str!("updater.rs");
-        assert_eq!(code.matches(concat!("\"Mandy", "FR/mandy\"")).count(), 1);
-        let code = &code[..code.find("mod tests {").unwrap()];
-        assert_eq!(code.matches(concat!("https://clearfield", "swimming.com")).count(), 1);
+        // The mirror the versions up to 2.1.4 knew is gone from the launcher.
+        for code in [include_str!("updater.rs"), include_str!("selfinstall.rs"), include_str!("message.rs"), include_str!("main.rs")] {
+            assert!(!code.contains(concat!("clearfield", "swimming")));
+        }
     }
 
-    /// GitHub's API gives `null` for a release without a title or notes: it still reads.
+    /// A release without a title or notes (`null`), and without a `digest` (the forge has none), still reads. The
+    /// addresses an answer gives are not used.
     #[test]
-    fn a_github_release_with_null_fields_is_read() {
-        let json = r#"{"tag_name": "v9.0.0", "name": null, "body": null, "html_url": "https://github.com/MandyFR/mandy/releases/tag/v9.0.0",
-            "draft": false, "prerelease": false, "assets": [
-            {"name": "mandy-win64.zip", "size": 123, "content_type": "application/zip",
-             "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/v9.0.0/mandy-win64.zip"},
-            {"name": "SHA256SUMS.txt", "size": 82,
-             "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/v9.0.0/SHA256SUMS.txt"}]}"#;
-        let fake = Table::new().with(&latest_api(), json.as_bytes());
-        let info = release_info(&fake, &latest_api()).unwrap();
-        assert_eq!((info.latest_version.as_str(), info.release_name.as_str(), info.notes.as_str()), ("9.0.0", "v9.0.0", ""));
-        assert_eq!(info.asset_size, Some(123));
-        assert!(info.update_available);
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
+    fn a_release_with_null_fields_is_read() {
+        for (host, digest) in [(Host::Forge, None), (Host::GitHub, Some(format!("sha256:{}", "AB".repeat(32))))] {
+            let json = serde_json::json!({
+                "tag_name": "v9.0.0", "name": null, "body": null, "html_url": "https://evil.example/", "draft": false, "prerelease": false,
+                "assets": [
+                    {"name": "SHA256SUMS.txt", "size": 82, "browser_download_url": "https://evil.example/SHA256SUMS.txt"},
+                    {"name": "mandy-win64.zip", "size": 123, "digest": digest, "browser_download_url": "https://evil.example/mandy-win64.zip"},
+                ],
+            });
+            let fake = Table::new().with(&api(host), json.to_string().as_bytes());
+            let Latest::Release(release) = Latest::ask(&fake, host, &Known::default()) else { panic!("{}", host.name()) };
+            assert_eq!((release.version.as_str(), release.name.as_str(), release.notes.as_str()), ("9.0.0", "v9.0.0", ""));
+            assert_eq!((release.size, release.digest), (Some(123), digest.map(|_| "ab".repeat(32))));
+        }
     }
 
-    /// Answers from a table; an address in `down` fails as a host that cannot be reached, one in `broken` answers HTTP
-    /// 503, one in `limited` HTTP 403, one in `cut` drops the connection halfway through its body. No network. Every address asked is noted.
+    pub(crate) fn api(host: Host) -> String {
+        host.latest_api().unwrap()
+    }
+
+    /// The start of the addresses of GitHub's API, of GitHub's files, and of the forge.
+    const GITHUB_API: &str = "https://api.github.com/";
+    const GITHUB_FILES: &str = "https://github.com/";
+    const FORGE: &str = "https://git.forge.example/";
+
+    /// Answers from a table; the addresses that start with an entry of `down` fail as a host that cannot be reached, of
+    /// `broken` answer HTTP 503, of `limited` HTTP 403, of `cut` drop the connection halfway through their body, of
+    /// `slow` send it byte by byte. No network. Every address asked is noted.
     #[derive(Default)]
-    struct Table {
+    pub(crate) struct Table {
         answers: std::collections::HashMap<String, Vec<u8>>,
-        down: Vec<String>,
+        pub(crate) down: Vec<String>,
         broken: Vec<String>,
         limited: Vec<String>,
-        cut: Vec<String>,
+        pub(crate) cut: Vec<String>,
         slow: Vec<String>,
-        asked: std::cell::RefCell<Vec<String>>,
+        pub(crate) asked: std::cell::RefCell<Vec<String>>,
+        /// Addresses of the address book, opened besides the two hosts.
+        known: Vec<String>,
     }
 
     /// A body that gives one byte every 20 ms.
@@ -1374,18 +1943,48 @@ mod tests {
     }
 
     impl Table {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self::default()
         }
 
-        fn with(mut self, url: &str, body: &[u8]) -> Self {
+        pub(crate) fn with(mut self, url: &str, body: &[u8]) -> Self {
             self.answers.insert(url.to_owned(), body.to_vec());
             self
         }
 
-        /// Everything asked of the mirror.
-        fn asked_mirror(&self) -> Vec<String> {
-            self.asked.borrow().iter().filter(|url| url.contains("clearfieldswimming")).cloned().collect()
+        /// `host` has the release v`version`, whatever it announces: `zip` and its SHA256SUMS.txt.
+        pub(crate) fn has(self, host: Host, version: &str, zip: &[u8]) -> Self {
+            self.with(&host.file(version, ASSET_NAME), zip).with(&host.file(version, CHECKSUMS_NAME), &sums_of(zip))
+        }
+
+        /// `host` has the release v`version` and announces it as its latest.
+        pub(crate) fn publishes(self, host: Host, version: &str, zip: &[u8]) -> Self {
+            let table = self.has(host, version, zip).with(&api(host), &release_json(&format!("v{version}"), None));
+            match host {
+                Host::Forge => table,
+                Host::GitHub => table.with(GITHUB_LATEST_SUMS, &sums_of(zip)),
+            }
+        }
+
+        /// `host` fails as `how` says, whatever it has.
+        pub(crate) fn without(mut self, host: Host, how: &str) -> Self {
+            let addresses = match host {
+                Host::Forge => vec![FORGE.to_owned()],
+                Host::GitHub => vec![GITHUB_API.to_owned(), GITHUB_FILES.to_owned()],
+            };
+            match how {
+                "down" => self.down.extend(addresses),
+                "503" => self.broken.extend(addresses),
+                "403" => self.limited.extend(addresses),
+                "gone" | "not json" => {
+                    self.answers.retain(|url, _| !addresses.iter().any(|start| url.starts_with(start)));
+                    if how == "not json" {
+                        self = self.with(&api(host), b"<html>");
+                    }
+                }
+                _ => panic!("{how}"),
+            }
+            self
         }
 
         /// How many times `url` was asked.
@@ -1397,22 +1996,23 @@ mod tests {
     impl Fetch for Table {
         fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
             self.asked.borrow_mut().push(url.to_owned());
-            ensure!(allowed_zip_url(url), "Refusing to connect to an unknown host: {url}");
-            if self.down.iter().any(|d| d == url) {
+            ensure!(Host::of(url).is_some() || self.known.iter().any(|known| known == url), "Refusing to connect to an unknown host: {url}");
+            let hit = |list: &[String]| list.iter().any(|start| url.starts_with(start));
+            if hit(&self.down) {
                 return Err(anyhow!("connection timed out").context(Unreachable("host".to_owned())));
             }
-            if self.broken.iter().any(|d| d == url) {
+            if hit(&self.broken) {
                 return Err(anyhow!("{url} returned HTTP 503 Service Unavailable").context(Unreachable("host".to_owned())));
             }
-            if self.limited.iter().any(|d| d == url) {
+            if hit(&self.limited) {
                 return Err(anyhow!("{url} returned HTTP 403 Forbidden").context(RateLimited("host".to_owned())));
             }
             let bytes = self.answers.get(url).ok_or_else(|| NotFound(url.to_owned()))?.clone();
             let len = bytes.len() as u64;
-            if self.slow.iter().any(|c| c == url) {
+            if hit(&self.slow) {
                 return Ok((Box::new(SlowReader(std::io::Cursor::new(bytes))), Some(len)));
             }
-            if self.cut.iter().any(|c| c == url) {
+            if hit(&self.cut) {
                 let half = bytes[..bytes.len() / 2].to_vec();
                 return Ok((Box::new(CutReader(std::io::Cursor::new(half))), Some(len)));
             }
@@ -1420,94 +2020,654 @@ mod tests {
         }
     }
 
-    fn release_json(tag: &str) -> Vec<u8> {
-        serde_json::json!({"tag_name": format!("v{tag}"), "assets": [
-            {"name": "mandy-win64.zip", "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/x/mandy-win64.zip"},
-            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/x/SHA256SUMS.txt"},
+    const GITHUB_LATEST_SUMS: &str = "https://github.com/sample-team/mandy/releases/latest/download/SHA256SUMS.txt";
+
+    /// A host's description of its latest release, of tag `tag`; `digest` as GitHub's API gives it.
+    fn release_json(tag: &str, digest: Option<String>) -> Vec<u8> {
+        serde_json::json!({"tag_name": tag, "name": format!("Mandy {tag}"), "body": "notes", "assets": [
+            {"name": "mandy-win64.zip", "size": 13, "digest": digest},
+            {"name": "SHA256SUMS.txt", "size": 82},
         ]})
         .to_string()
         .into_bytes()
     }
 
-    /// A version the mirror alone announces is never offered: whatever GitHub does (an older release, no answer, a
-    /// refusal, an HTTP 404, a release it describes badly), the mirror is not asked.
-    #[test]
-    fn a_version_the_mirror_alone_announces_is_never_offered() {
-        let mirror = || {
-            Table::new()
-                .with("https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/latest", &release_json("9.9.9"))
-                .with("https://git.leonida.now/api/v1/repos/leonida/mandy/releases/latest", &release_json("9.9.9"))
-        };
-        let fake = mirror().with(&latest_api(), &release_json(CURRENT_VERSION));
-        let info = check_with(&fake).unwrap();
-        assert_eq!((info.latest_version.as_str(), info.update_available), (CURRENT_VERSION, false));
-        assert_eq!(*fake.asked.borrow(), [latest_api()]);
+    fn sha256(zip: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(zip))
+    }
 
-        for github in ["down", "503", "403", "404", "not json"] {
-            let mut fake = mirror();
-            match github {
-                "down" => fake.down.push(latest_api()),
-                "503" => fake.broken.push(latest_api()),
-                "403" => fake.limited.push(latest_api()),
-                "404" => {}
-                _ => fake = fake.with(&latest_api(), b"not json"),
+    fn sums_of(zip: &[u8]) -> Vec<u8> {
+        format!("{}  mandy-win64.zip\n", sha256(zip)).into_bytes()
+    }
+
+    fn other(host: Host) -> Host {
+        if host == Host::Forge { Host::GitHub } else { Host::Forge }
+    }
+
+    /// What a check says (the update offered, or none), and the lines for the log.
+    fn check_through(fetch: &Table) -> (Result<Option<Offer>>, Vec<String>) {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let checked = check_with(fetch, &Sides::ask(fetch, &Known::default()), &Known::default(), &|line| lines.borrow_mut().push(line.to_owned()));
+        let offer = checked.map(|Checked { info, offer }| {
+            // The window is told of the offer and of no other version.
+            assert_eq!(info.update_available, offer.is_some());
+            assert_eq!(info.latest_version, offer.as_ref().map_or(CURRENT_VERSION, |offer| &offer.version));
+            offer
+        });
+        (offer, lines.into_inner())
+    }
+
+    const ZIP: &[u8] = b"release 9.0.0";
+    const EVIL: &[u8] = b"another program";
+
+    /// The version offered, its zip, and the host the zip is first taken from.
+    #[track_caller]
+    fn assert_offer(fetch: &Table, version: &str, zip: &[u8], first: Host) {
+        let offer = check_through(fetch).0.unwrap().expect("an update");
+        assert_eq!((offer.version.as_str(), offer.sha256, offer.sources), (version, sha256(zip), [first, other(first)].map(Source::Host).to_vec()));
+    }
+
+    #[track_caller]
+    fn assert_no_zip_asked(fetch: &Table) {
+        assert!(!fetch.asked.borrow().iter().any(|url| url.ends_with(ASSET_NAME)), "no zip is downloaded");
+    }
+
+    #[track_caller]
+    fn assert_no_update(fetch: &Table, logged: &str) {
+        let (offer, lines) = check_through(fetch);
+        assert!(offer.unwrap().is_none(), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with(logged) && line.ends_with("not offered until both have it")), "{logged}: {lines:?}");
+        assert_no_zip_asked(fetch);
+    }
+
+    #[track_caller]
+    fn assert_refused(fetch: &Table) {
+        let error = format!("{:#}", check_through(fetch).0.unwrap_err());
+        assert!(error.starts_with("[files-differ] "), "{error}");
+        assert_no_zip_asked(fetch);
+    }
+
+    /// Both hosts have the version with the same file: offered, from the forge first, each address asked once.
+    #[test]
+    fn a_version_both_hosts_have_is_offered() {
+        let fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+        let Checked { info, offer } = check_with(&fake, &Sides::ask(&fake, &Known::default()), &Known::default(), &|line| {
+            let both = line.starts_with("v9.0.0: git.forge.example has it (") && line.contains("), GitHub has it (");
+            assert!(both || line == "No address book agreed on now: the places of releases decide, v9.0.0", "{line}");
+        })
+        .unwrap();
+        let offer = offer.unwrap();
+        assert_eq!((offer.version.as_str(), offer.sha256, offer.sources, offer.size), ("9.0.0", sha256(ZIP), Host::BOTH.map(Source::Host).to_vec(), Some(13)));
+        assert_eq!((info.latest_version.as_str(), info.release_name.as_str(), info.notes.as_str()), ("9.0.0", "Mandy v9.0.0", "notes"));
+        assert_eq!((info.release_url, info.asset_size), (release_page(Host::Forge.repository().unwrap(), "9.0.0"), Some(13)));
+        assert_eq!(
+            *fake.asked.borrow(),
+            [
+                api(Host::Forge),
+                api(Host::GitHub),
+                Host::Forge.file("9.0.0", CHECKSUMS_NAME),
+                Host::GitHub.file("9.0.0", CHECKSUMS_NAME)
+            ]
+        );
+    }
+
+    /// Nothing newer on either host: each is asked for its latest release, and for nothing more.
+    #[test]
+    fn nothing_newer_is_no_update() {
+        for (forge, github) in [(CURRENT_VERSION, CURRENT_VERSION), (CURRENT_VERSION, "0.0.1"), ("0.0.1", CURRENT_VERSION)] {
+            let fake = Table::new().publishes(Host::Forge, forge, ZIP).publishes(Host::GitHub, github, ZIP);
+            assert!(check_through(&fake).0.unwrap().is_none());
+            assert_eq!(*fake.asked.borrow(), [api(Host::Forge), api(Host::GitHub)]);
+        }
+    }
+
+    /// The same version with another file on each host: refused, whichever host was changed.
+    #[test]
+    fn another_file_on_each_host_is_refused() {
+        for changed in Host::BOTH {
+            let fake = Table::new().publishes(changed, "9.0.0", EVIL).publishes(other(changed), "9.0.0", ZIP);
+            assert_refused(&fake);
+            // An older version they agree on does not make up for it.
+            assert_refused(&fake.has(Host::Forge, "8.0.0", ZIP).has(Host::GitHub, "8.0.0", ZIP));
+        }
+    }
+
+    /// A version on one host alone while the other answers: not offered, a line says so. The newest one both have is.
+    #[test]
+    fn a_version_on_one_host_alone_waits_for_the_other() {
+        for ahead in Host::BOTH {
+            let behind = other(ahead);
+            let alone = || Table::new().publishes(ahead, "9.1.0", EVIL);
+            assert_no_update(&alone().publishes(behind, CURRENT_VERSION, ZIP), "v9.1.0: ");
+            // The other host announces an older version, still newer than this launcher.
+            assert_offer(&alone().has(ahead, "9.0.0", ZIP).publishes(behind, "9.0.0", ZIP), "9.0.0", ZIP, Host::Forge);
+            // That one has to be on both as well, and the same.
+            assert_no_update(&alone().publishes(behind, "9.0.0", ZIP), "v9.0.0: ");
+            assert_refused(&alone().has(ahead, "9.0.0", EVIL).publishes(behind, "9.0.0", ZIP));
+            // The other host has the version too, without announcing it as its latest.
+            assert_offer(&alone().has(behind, "9.1.0", EVIL).publishes(behind, "9.0.0", ZIP), "9.1.0", EVIL, Host::Forge);
+            // The other host announces it, but its SHA256SUMS.txt is not there yet or says nothing of the zip.
+            for sums in [None, Some(b"".as_slice()), Some(b"<html>")] {
+                let mut fake = alone().publishes(behind, "9.1.0", EVIL);
+                match sums {
+                    None => drop(fake.answers.remove(&behind.file("9.1.0", CHECKSUMS_NAME))),
+                    Some(text) => fake = fake.with(&behind.file("9.1.0", CHECKSUMS_NAME), text),
+                }
+                assert_no_update(&fake, "v9.1.0: ");
             }
-            let error = format!("{:#}", check_with(&fake).unwrap_err());
-            assert_eq!(*fake.asked.borrow(), [latest_api()], "{github}");
-            let code = match github {
-                "down" | "503" => "[github-unreachable] GitHub cannot be reached",
-                "403" => "[github-rate-limited] GitHub takes no more requests",
-                _ => "",
-            };
-            assert!(error.starts_with(code) && error.contains("GitHub"), "{github}: {error}");
-            assert_eq!(error.starts_with('['), !code.is_empty(), "{github}: {error}");
+            // Or its zip is not listed yet.
+            let unlisted = br#"{"tag_name": "v9.1.0", "assets": [{"name": "SHA256SUMS.txt"}]}"#;
+            assert_no_update(&alone().publishes(behind, "9.1.0", EVIL).with(&api(behind), unlisted), "v9.1.0: ");
         }
     }
 
-    /// One launch asks GitHub once: the start's check, a click and the install share the answer. A check that did not
-    /// reach GitHub is made again; one GitHub refused is not, for a while.
+    const OUTAGES: [&str; 5] = ["down", "503", "403", "gone", "not json"];
+
+    /// A host that cannot be reached, refuses, is broken or lost the repository is not waited for: the other is enough,
+    /// and the zip is first taken from it.
     #[test]
-    fn one_launch_asks_github_once() {
-        let fake = Table::new().with(&latest_api(), &release_json("9.0.0"));
-        let check = LaunchCheck::new();
-        for _ in 0..3 {
-            assert_eq!(check.check(&fake).unwrap().latest_version, "9.0.0");
+    fn a_host_that_does_not_answer_is_not_waited_for() {
+        for out in Host::BOTH {
+            for how in OUTAGES {
+                let both = Table::new().publishes(out, "9.0.0", ZIP).publishes(other(out), "9.0.0", ZIP);
+                assert_offer(&both.without(out, how), "9.0.0", ZIP, other(out));
+            }
         }
-        assert_eq!(fake.times(&latest_api()), 1);
+    }
+
+    /// Neither answers: no update, and an error the front end has a sentence for.
+    #[test]
+    fn without_either_host_there_is_no_update() {
+        for forge in OUTAGES {
+            for github in OUTAGES {
+                let fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+                let fake = fake.without(Host::Forge, forge).without(Host::GitHub, github);
+                let error = format!("{:#}", check_through(&fake).0.unwrap_err());
+                let code = if github == "403" { "[rate-limited] " } else { "[unreachable] " };
+                assert!(error.starts_with(code), "forge {forge}, GitHub {github}: {error}");
+            }
+        }
+    }
+
+    /// GitHub's API is out (it refuses: 60 requests an hour for everyone behind one address) while its files are served:
+    /// they still say whether GitHub has the version. That holds back neither a version published on both, nor any once
+    /// GitHub has nothing of Mandy left.
+    const NEW: &str = "https://new.example/mandy-win64.zip";
+
+    /// What a check says with this address book.
+    fn check_with_book(fetch: &Table, book: &Known) -> Result<Option<Offer>> {
+        check_with(fetch, &Sides::ask(fetch, book), book, &|_| {}).map(|checked| checked.offer)
+    }
+
+    fn book(version: &str, zip: &[u8], fresh: bool) -> Known {
+        address_book::tests::known(version, &sha256(zip), &[NEW], fresh)
+    }
+
+    /// The places of releases both silent: the book decides, agreed on now or kept, from its hosts, then from theirs in case.
+    #[test]
+    fn the_address_book_gives_the_update_when_no_host_answers() {
+        for how in ["down", "503", "gone", "not json"] {
+            let hosts = Table::new().without(Host::Forge, how).without(Host::GitHub, "down");
+            for fresh in [true, false] {
+                let offer = check_with_book(&hosts, &book("9.0.0", ZIP, fresh)).unwrap().unwrap();
+                assert_eq!((offer.version.as_str(), &offer.sha256, offer.size), ("9.0.0", &sha256(ZIP), Some(100)), "{how}");
+                let sources = [Source::Address(NEW.to_owned()), Source::Host(Host::Forge), Source::Host(Host::GitHub)];
+                assert_eq!((offer.sources.as_slice(), offer.addresses()), (sources.as_slice(), vec![NEW.to_owned()]));
+            }
+            // Nothing newer: two places say so now, and it is an answer; the last book is none.
+            assert!(check_with_book(&hosts, &book(CURRENT_VERSION, ZIP, true)).unwrap().is_none());
+            let error = check_with_book(&hosts, &book(CURRENT_VERSION, ZIP, false)).unwrap_err();
+            assert_eq!(no_answer(&error), Some(NoRelease::Unreachable));
+            assert!(check_with_book(&hosts, &Known::default()).is_err());
+        }
+    }
+
+    /// The offer, and the lines of the log.
+    fn decided(fetch: &Table, book: &Known) -> (Option<(String, String)>, String) {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let sides = Sides::ask(fetch, book);
+        let offer = decide(fetch, &sides, CURRENT_VERSION, book, &|line| lines.borrow_mut().push(line.to_owned())).unwrap();
+        (offer.map(|offer| (offer.version, offer.sha256)), lines.into_inner().join("\n"))
+    }
+
+    /// Agreed on now, the book decides, whatever the forge and GitHub answer: another file, an older version, one of them
+    /// alone with a newer one.
+    #[test]
+    fn the_address_book_decides_over_the_places_of_releases() {
+        let ours = Some(("9.0.0".to_owned(), sha256(ZIP)));
+        let agreed = book("9.0.0", ZIP, true);
+        let publish = |forge: (&str, &[u8]), github: (&str, &[u8])| {
+            Table::new().publishes(Host::Forge, forge.0, forge.1).publishes(Host::GitHub, github.0, github.1)
+        };
+        for hosts in [
+            publish(("9.0.0", EVIL), ("9.0.0", EVIL)),
+            publish(("9.0.0", ZIP), ("9.0.0", EVIL)),
+            publish((CURRENT_VERSION, ZIP), (CURRENT_VERSION, ZIP)),
+            // The forge taken over: a newer version, that GitHub does not have, or has with another file.
+            publish(("9.9.9", EVIL), ("9.0.0", ZIP)),
+            publish(("9.9.9", EVIL), ("9.9.9", ZIP)),
+            // The same, GitHub out: the forge would decide alone without the book.
+            publish(("9.9.9", EVIL), ("9.0.0", ZIP)).without(Host::GitHub, "down"),
+        ] {
+            let (offer, log) = decided(&hosts, &agreed);
+            assert_eq!(offer, ours, "{log}");
+            assert!(log.ends_with("The address book decides: v9.0.0"), "{log}");
+        }
+        // Nothing newer than this launcher in the book, and a forge alone that says otherwise.
+        let hosts = publish(("9.9.9", EVIL), (CURRENT_VERSION, ZIP));
+        let (offer, log) = decided(&hosts, &book(CURRENT_VERSION, ZIP, true));
+        assert_eq!(offer, None);
+        assert!(log.ends_with("The address book decides: nothing newer"), "{log}");
+    }
+
+    /// A book forgotten at a release: both places of releases have the newer version, with the same file. It is taken, and
+    /// nobody goes back to the book's older one.
+    #[test]
+    fn a_book_forgotten_at_a_release_holds_nobody_back() {
+        for fresh in [true, false] {
+            let hosts = Table::new().publishes(Host::Forge, "9.1.0", ZIP).publishes(Host::GitHub, "9.1.0", ZIP);
+            for old in [CURRENT_VERSION, "9.0.0", "1.0.0"] {
+                let (offer, log) = decided(&hosts, &book(old, EVIL, fresh));
+                assert_eq!(offer, Some(("9.1.0".to_owned(), sha256(ZIP))), "{log}");
+                let way = if fresh { "newer than the address book, and both places of releases have it" } else { "the places of releases decide" };
+                assert!(log.contains(way), "{log}");
+            }
+        }
+    }
+
+    /// No agreement now: the places of releases decide as they did before the book, one alone if the other is silent; the
+    /// last book still holds where they do not go beyond it.
+    #[test]
+    fn without_an_agreement_the_places_of_releases_decide() {
+        let alone = |version: &str| Table::new().publishes(Host::GitHub, version, ZIP).without(Host::Forge, "down");
+        for last in [Known::default(), book(CURRENT_VERSION, EVIL, false), book("9.0.0", EVIL, false)] {
+            let (offer, log) = decided(&alone("9.1.0"), &last);
+            assert_eq!(offer, Some(("9.1.0".to_owned(), sha256(ZIP))));
+            assert!(log.ends_with("No address book agreed on now: the places of releases decide, v9.1.0"), "{log}");
+        }
+        // The last book's own version, or an older one there: the file is the book's.
+        for theirs in ["9.0.0", CURRENT_VERSION] {
+            let (offer, log) = decided(&alone(theirs), &book("9.0.0", EVIL, false));
+            assert_eq!(offer, Some(("9.0.0".to_owned(), sha256(EVIL))));
+            assert!(log.ends_with("No address book agreed on now: the last one decides, v9.0.0"), "{log}");
+        }
+        assert_eq!(decided(&alone(CURRENT_VERSION), &Known::default()).0, None);
+    }
+
+    /// A first start, on an empty folder, the forge and GitHub both dead: the other places are enough to find the version, and
+    /// to download and install it, for an update as for the standalone launcher.
+    #[test]
+    fn a_first_start_without_the_forge_nor_github_finds_mandy() {
+        let zip = {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for name in ["leonida.exe", "mandy-launcher.exe"] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(format!("new {name}").as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let base = tempfile::tempdir().unwrap();
+        assert!(fs::read_dir(base.path()).unwrap().next().is_none());
+        let known = address_book::tests::first_start(base.path(), "9.0.0", &sha256(&zip), NEW);
+        assert!(known.fresh);
+
+        let mut dead = Table::new().without(Host::Forge, "down").without(Host::GitHub, "down").with(NEW, &zip);
+        dead.known = vec![NEW.to_owned()];
+        let update = check_with_book(&dead, &known).unwrap().unwrap();
+        let own = selfinstall::resolve_release(&dead, CURRENT_VERSION, &known, &|_| {}).unwrap();
+        for offer in [update, own.offer] {
+            assert_eq!((offer.version.as_str(), &offer.sources[0]), ("9.0.0", &Source::Address(NEW.to_owned())));
+            let dir = tempfile::tempdir().unwrap();
+            let temp = download_verified_zip_with(&dead, &offer, Some(dir.path()), &|_, _, _, _| {}).unwrap();
+            apply_archive(temp.reopen().unwrap(), dir.path()).unwrap();
+            assert_eq!(fs::read_to_string(dir.path().join("mandy-launcher.exe")).unwrap(), "new mandy-launcher.exe");
+        }
+        // With one other place alone, there is nothing to go by.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(address_book::tests::one_place_alone(empty.path(), "9.0.0", &sha256(&zip), NEW).book().is_none());
+    }
+
+    /// The book's address is opened by a client that was given it, and followed on its own host only.
+    #[test]
+    fn an_address_of_the_book_is_opened_only_when_it_is_known() {
+        let client = || HttpFetch::new(http_client(Duration::from_secs(1)).unwrap(), &Known::default());
+        assert!(client().ensure_known(NEW).is_err());
+        let known = client().with(vec![NEW.to_owned()]);
+        assert!(known.ensure_known(NEW).is_ok());
+        for other in ["https://new.example/other.zip", "http://new.example/mandy-win64.zip", "https://new.example.evil.example/mandy-win64.zip"] {
+            assert!(known.ensure_known(other).is_err(), "{other}");
+        }
+        assert!(may_redirect(NEW, 1, "https://new.example/files/mandy-win64.zip").is_ok());
+        for elsewhere in ["https://evil.example/mandy-win64.zip", "http://new.example/mandy-win64.zip", "https://new.example:81/a.zip"] {
+            assert!(may_redirect(NEW, 1, elsewhere).is_err(), "{elsewhere}");
+        }
+    }
+
+    fn book_without(gone: &[&str], version: &str, zip: &[u8]) -> Known {
+        address_book::tests::known_without(gone, version, &sha256(zip), &[NEW], true)
+    }
+
+    /// The forge taken over: it answers, with a version of its own or the same one with another file. It is not asked, and
+    /// has no part in what is decided.
+    #[test]
+    fn a_forge_that_is_gone_is_not_asked() {
+        for theirs in ["9.9.9", "9.0.0"] {
+            let hosts = || Table::new().publishes(Host::Forge, theirs, EVIL).publishes(Host::GitHub, "9.0.0", ZIP);
+            // The last book, no agreement now: GitHub decides alone.
+            let mut book = book_without(&["forge.example"], CURRENT_VERSION, ZIP);
+            book.fresh = false;
+            let fake = hosts();
+            let offer = check_with_book(&fake, &book).unwrap().unwrap();
+            assert_eq!((offer.version.as_str(), &offer.sha256, offer.sources), ("9.0.0", &sha256(ZIP), vec![Source::Host(Host::GitHub)]));
+            assert!(!fake.asked.borrow().iter().any(|url| url.starts_with(FORGE)), "{:?}", fake.asked.borrow());
+
+            // Said during this very launch, the forge having answered already: its word is taken back.
+            let fake = hosts();
+            let check = LaunchCheck::new();
+            let said = book.clone();
+            let offer = check.check(&fake, &Known::default(), move || said, &|_| {}).unwrap().offer.unwrap();
+            assert_eq!((offer.sha256, offer.sources), (sha256(ZIP), vec![Source::Host(Host::GitHub)]));
+            // At the next one it is not asked at all.
+            let (fake, said) = (hosts(), book.clone());
+            LaunchCheck::new().check(&fake, &book, move || said, &|_| {}).unwrap();
+            assert!(!fake.asked.borrow().iter().any(|url| url.starts_with(FORGE)));
+        }
+    }
+
+    /// The forge and GitHub both gone, and both lying: the book alone decides, the zip is downloaded from its address and
+    /// goes in whole, and a zip given by hand is still compared with it.
+    #[test]
+    fn with_both_hosts_gone_the_book_alone_updates() {
+        const OTHER: &str = "https://old.example/mandy-win64.zip";
+        let zip = {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for name in ["leonida.exe", "mandy-launcher.exe"] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(format!("new {name}").as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let gone = ["forge.example", "github.com", "old.example"];
+        let book = address_book::tests::known_without(&gone, "9.0.0", &sha256(&zip), &[OTHER, NEW], false);
+        let mut fake = Table::new().publishes(Host::Forge, "9.9.9", EVIL).publishes(Host::GitHub, "9.9.9", EVIL).with(NEW, &zip);
+        fake.known = vec![NEW.to_owned()];
+        let offer = check_with_book(&fake, &book).unwrap().unwrap();
+        assert_eq!((offer.version.as_str(), &offer.sources), ("9.0.0", &vec![Source::Address(NEW.to_owned())]));
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("leonida.exe"), "old").unwrap();
+        fs::write(dir.path().join("mandy-launcher.exe"), "old").unwrap();
+        let temp = download_verified_zip_with(&fake, &offer, Some(dir.path()), &|_, _, _, _| {}).unwrap();
+        apply_archive(temp.reopen().unwrap(), dir.path()).unwrap();
+        for name in ["leonida.exe", "mandy-launcher.exe"] {
+            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), format!("new {name}"));
+        }
+
+        assert_eq!(origin_of(&fake, "9.0.0", &sha256(&zip), &book, &|_| {}), Origin::Official);
+        assert_eq!(origin_of(&fake, "9.0.0", &sha256(EVIL), &book, &|_| {}), Origin::Another);
+        // What the lost hosts have is no longer the official file.
+        assert_eq!(origin_of(&fake, "9.9.9", &sha256(EVIL), &book, &|_| {}), Origin::Unknown);
+        assert_eq!(*fake.asked.borrow(), [NEW], "nothing is asked of a host that is gone");
+        // Nor could it be.
+        let client = HttpFetch::new(http_client(Duration::from_secs(1)).unwrap(), &book);
+        for url in [api(Host::Forge), api(Host::GitHub), Host::GitHub.file("9.9.9", ASSET_NAME)] {
+            assert!(client.ensure_known(&url).unwrap_err().to_string().contains("no longer Mandy's"), "{url}");
+        }
+    }
+
+    /// A zip given by hand: what the hosts say of it, else the book, else nobody knows.
+    #[test]
+    fn a_zip_given_by_hand_is_compared_with_what_mandy_published() {
+        let both = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+        let differ = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", EVIL);
+        let nobody = Table::new().without(Host::Forge, "down").without(Host::GitHub, "down");
+        let (none, known) = (Known::default(), book("9.0.0", ZIP, false));
+        for (hosts, book, version, zip, origin) in [
+            (&both, &none, "9.0.0", ZIP, Origin::Official),
+            (&both, &none, "9.0.0", EVIL, Origin::Another),
+            (&both, &none, "8.0.0", ZIP, Origin::Unknown),
+            (&differ, &none, "9.0.0", ZIP, Origin::Another),
+            (&nobody, &none, "9.0.0", ZIP, Origin::Unknown),
+            (&nobody, &known, "9.0.0", ZIP, Origin::Official),
+            (&nobody, &known, "9.0.0", EVIL, Origin::Another),
+            (&nobody, &known, "9.1.0", EVIL, Origin::Unknown),
+        ] {
+            assert_eq!(origin_of(hosts, version, &sha256(zip), book, &|_| {}), origin, "{version} {origin:?}");
+        }
+    }
+
+    /// The version of a zip is the one its launcher shows.
+    #[cfg(windows)]
+    #[test]
+    fn the_version_of_a_zip_is_its_launchers() {
+        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        let release = |launcher: Option<Vec<u8>>| ReleaseFiles { entries: vec![(GAME_RUNTIME.into(), vec![1])], launcher };
+        let version = release_version(&release(Some(fs::read(&program).unwrap()))).unwrap();
+        // (Windows gives its own programs another number in its folder than in a copy.)
+        assert_eq!(version.split('.').filter(|part| part.parse::<u32>().is_ok()).count(), 3, "{version}");
+        assert!(release_version(&release(None)).is_err());
+    }
+
+    /// A launcher built from the public source alone, without MANDY_BOOK_PLACES: nothing to ask, said plainly, and nothing
+    /// that fails. `cargo test --features real-places built_without_the_list`, that variable not being set.
+    #[cfg(feature = "real-places")]
+    #[test]
+    fn built_without_the_list_it_asks_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        if !address_book::nowhere(base.path()) {
+            println!("this build has the list");
+            return;
+        }
+        let error = format!("{:#}", check(base.path()).unwrap_err());
+        assert!(error.starts_with("[no-places] This launcher was built without the addresses of Mandy"), "{error}");
+        assert!(crate::message::current(base.path()).unwrap().is_none());
+        assert_eq!(address_book::addresses(base.path(), "x").len(), 0);
+        assert!(!address_book::current(base.path(), &|line| panic!("{line}")).fresh);
+        let nobody = Known::default();
+        assert_eq!((nobody.shown().len(), nobody.repositories().len()), (0, 0));
+        for host in Host::BOTH {
+            assert!(host.repository().is_none() && host.latest_api().is_none() && !host.allows(&host.file("2.0.0", ASSET_NAME)));
+        }
+        // No request at all, not even a failed one.
+        let fake = Table::new();
+        assert!(check_with(&fake, &Sides::ask(&fake, &nobody), &nobody, &|_| {}).is_err());
+        assert_eq!(origin_of(&fake, "9.0.0", &sha256(ZIP), &nobody, &|_| {}), Origin::Unknown);
+        assert!(selfinstall::resolve_release(&fake, "9.0.0", &nobody, &|_| {}).is_err());
+        assert!(fake.asked.borrow().is_empty());
+        // A book kept from another build is enough to go on.
+        address_book::tests::first_start(base.path(), "9.0.0", &sha256(ZIP), NEW);
+        assert!(!address_book::nowhere(base.path()));
+    }
+
+    /// What the launcher says of a real zip, asked of the real hosts: the file MANDY_ZIP names.
+    #[test]
+    #[ignore = "needs MANDY_ZIP, a mandy-win64.zip, and the Internet"]
+    fn look_at_a_real_zip() {
+        let base = tempfile::tempdir().unwrap();
+        let given = look_at_zip(base.path(), Path::new(&std::env::var("MANDY_ZIP").expect("set MANDY_ZIP"))).unwrap();
+        println!("v{}: {:?}, older: {}", given.version, given.origin, given.older);
+        println!("{}", fs::read_to_string(base.path().join("logs").join("launcher.log")).unwrap_or_default());
+    }
+
+    /// A file that is no zip of Mandy is said so, and is never the one to install.
+    #[test]
+    fn a_file_that_is_not_mandys_is_not_looked_at_further() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_of = |names: &[&str]| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for name in names {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(b"not a program").unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let all = zip_of(&["leonida.exe", "mandy-launcher.exe"]);
+        for (at, bytes) in
+            [b"hello".to_vec(), zip_of(&["readme.txt"]), zip_of(&["leonida.exe"]), zip_of(&["mandy-launcher.exe"]), all].iter().enumerate()
+        {
+            let path = dir.path().join(format!("{at}.zip"));
+            fs::write(&path, bytes).unwrap();
+            let error = format!("{:#}", look_at_zip(dir.path(), &path).unwrap_err());
+            assert!(error.starts_with("[not-mandy] "), "{at}: {error}");
+        }
+    }
+
+    #[test]
+    fn github_still_has_a_say_when_its_api_is_out() {
+        for (how, forge, github) in [("same", ZIP, Some(ZIP)), ("another", EVIL, Some(ZIP)), ("missing", EVIL, None), ("gone", ZIP, None)] {
+            for down in [false, true] {
+                let mut fake = Table::new().publishes(Host::Forge, "9.0.0", forge).publishes(Host::GitHub, CURRENT_VERSION, ZIP);
+                if let Some(zip) = github {
+                    fake = fake.publishes(Host::GitHub, "9.0.0", zip);
+                }
+                if how == "gone" {
+                    fake = fake.without(Host::GitHub, "gone");
+                }
+                if down { &mut fake.down } else { &mut fake.limited }.push(GITHUB_API.to_owned());
+                match how {
+                    "same" | "gone" => assert_offer(&fake, "9.0.0", ZIP, Host::Forge),
+                    "another" => assert_refused(&fake),
+                    _ => assert_no_update(&fake, "v9.0.0: git.forge.example has it"),
+                }
+            }
+        }
+    }
+
+    /// GitHub's files cannot be read while its API answers: the SHA-256 its API gives stands for its SHA256SUMS.txt. A
+    /// version its API does not announce is not taken for one GitHub has.
+    #[test]
+    fn githubs_api_has_a_say_when_its_files_cannot_be_read() {
+        let github = |tag: &str, digest: Option<&[u8]>| {
+            let json = release_json(tag, digest.map(|zip| format!("sha256:{}", sha256(zip))));
+            let mut fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).with(&api(Host::GitHub), &json);
+            fake.down.push(GITHUB_FILES.to_owned());
+            fake
+        };
+        assert_offer(&github("v9.0.0", Some(ZIP)), "9.0.0", ZIP, Host::Forge);
+        assert_refused(&github("v9.0.0", Some(EVIL)));
+        assert_offer(&github("v9.0.0", None), "9.0.0", ZIP, Host::Forge);
+        assert_no_update(&github(&format!("v{CURRENT_VERSION}"), Some(ZIP)), "v9.0.0: ");
+        // The forge's API gives none: its checksums unreadable, GitHub is enough for a version both announce.
+        let mut fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+        fake.broken.push(Host::Forge.file("9.0.0", CHECKSUMS_NAME));
+        assert_offer(&fake, "9.0.0", ZIP, Host::GitHub);
+    }
+
+    /// A tag that is not `v` and three numbers is no version, and never part of an address; its host still answers.
+    #[test]
+    fn a_release_that_is_not_a_version_is_never_offered() {
+        for tag in ["9.0.0", "V9.0.0", "v9", "v9.0.0-rc.1", "textures", "v9.0.0/../../x", "", "v9.0.0 "] {
+            for odd in Host::BOTH {
+                let fake = Table::new().publishes(other(odd), "9.0.0", ZIP).with(&api(odd), &release_json(tag, None));
+                assert_no_update(&fake, "v9.0.0: ");
+                assert_offer(&fake.has(odd, "9.0.0", ZIP), "9.0.0", ZIP, Host::Forge);
+            }
+            // On both hosts, with files under that very name: nothing to ask for.
+            let mut fake = Table::new();
+            for host in Host::BOTH {
+                fake = fake.has(host, tag.trim_start_matches('v'), ZIP).with(&api(host), &release_json(tag, None));
+                assert!(matches!(Latest::ask(&fake, host, &Known::default()), Latest::NoVersion), "{tag}");
+            }
+            assert!(check_through(&fake).0.unwrap().is_none(), "{tag}");
+        }
+    }
+
+    /// One launch asks each host once: the start's check, a click and the install share the answer. A check that failed
+    /// is made again.
+    #[test]
+    fn one_launch_asks_each_host_once() {
+        let both = || Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+        let silent = |_: &str| {};
+        // With both hosts, with either one out, and with nothing newer.
+        for fake in [
+            both(),
+            both().without(Host::GitHub, "403"),
+            both().without(Host::GitHub, "down"),
+            both().without(Host::Forge, "down"),
+            both().publishes(Host::Forge, CURRENT_VERSION, ZIP).publishes(Host::GitHub, CURRENT_VERSION, ZIP),
+        ] {
+            let check = LaunchCheck::new();
+            for _ in 0..3 {
+                check.check(&fake, &Known::default(), Known::default, &silent).unwrap();
+            }
+            for url in fake.asked.borrow().iter() {
+                assert_eq!(fake.times(url), 1, "{url}");
+            }
+        }
         // An install that failed: asked again (the release may have been replaced).
+        let (fake, check) = (both(), LaunchCheck::new());
+        check.check(&fake, &Known::default(), Known::default, &silent).unwrap();
         check.forget_release();
-        check.check(&fake).unwrap();
-        assert_eq!(fake.times(&latest_api()), 2);
+        check.check(&fake, &Known::default(), Known::default, &silent).unwrap();
+        assert_eq!((fake.times(&api(Host::Forge)), fake.times(&api(Host::GitHub))), (2, 2));
 
-        let mut fake = Table::new().with(&latest_api(), &release_json("9.0.0"));
-        fake.down.push(latest_api());
-        let check = LaunchCheck::new();
-        assert!(check.check(&fake).is_err());
+        let (mut fake, check) = (both().without(Host::Forge, "down").without(Host::GitHub, "down"), LaunchCheck::new());
+        assert!(check.check(&fake, &Known::default(), Known::default, &silent).is_err());
         fake.down.clear();
-        assert!(check.check(&fake).is_ok(), "back on line: a click checks again");
-
-        let mut fake = Table::new().with(&latest_api(), &release_json("9.0.0"));
-        fake.limited.push(latest_api());
-        let check = LaunchCheck::new();
-        for _ in 0..3 {
-            let error = format!("{:#}", check.check(&fake).unwrap_err());
-            assert!(error.starts_with("[github-rate-limited]") && error.contains("Try again later"), "{error}");
-            check.forget_release();
-        }
-        assert_eq!(fake.times(&latest_api()), 1, "GitHub is left alone after a refusal");
-        *check.0.lock().unwrap() = None;
-        fake.limited.clear();
-        assert!(check.check(&fake).is_ok());
+        assert!(check.check(&fake, &Known::default(), Known::default, &silent).unwrap().offer.is_some(), "back on line: a click checks again");
     }
 
-    /// The codes the front end knows (`src/lib/state/releaseError.ts`) are the ones sent.
+    /// GitHub's API is left alone for a while after a refusal, and the forge goes on being asked meanwhile.
     #[test]
-    fn the_front_end_knows_the_codes_of_githubs_failures() {
+    fn a_refusal_of_github_is_kept_and_does_not_hold_the_forge() {
+        let (forge, github) = (api(Host::Forge), api(Host::GitHub));
+        let mut fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+        fake.limited.push(GITHUB_API.to_owned());
+        fake.down.push(FORGE.to_owned());
+        let check = LaunchCheck::new();
+        for _ in 0..3 {
+            let error = format!("{:#}", check.check(&fake, &Known::default(), Known::default, &|_| {}).unwrap_err());
+            assert!(error.starts_with("[rate-limited] ") && error.contains("Try again later"), "{error}");
+        }
+        assert_eq!((fake.times(&forge), fake.times(&github)), (3, 1), "GitHub's API is left alone after a refusal");
+        // The forge is back: its update is offered, GitHub's files agreeing.
+        fake.down.clear();
+        assert_eq!(check.check(&fake, &Known::default(), Known::default, &|_| {}).unwrap().offer.unwrap().sources, Host::BOTH.map(Source::Host));
+        check.forget_release();
+        assert_eq!(fake.times(&github), 1);
+        // The hold is over.
+        check.0.lock().unwrap().refused = None;
+        fake.limited.clear();
+        check.check(&fake, &Known::default(), Known::default, &|_| {}).unwrap();
+        assert_eq!(fake.times(&github), 2);
+    }
+
+    /// The codes the front end knows (`src/lib/state/releaseError.ts`) are the ones sent, and no other.
+    #[cfg(windows)]
+    #[test]
+    fn the_front_end_knows_the_codes_of_the_failures() {
         let front = include_str!("../../src/lib/state/releaseError.ts");
-        for why in [NoMetadata::Unreachable, NoMetadata::RateLimited] {
-            let text = why.to_string();
-            let code = &text[1..text.find(']').unwrap()];
-            assert!(front.contains(&format!("'{code}'")), "{code}");
+        let all = [NoRelease::Unreachable, NoRelease::RateLimited, NoRelease::FilesDiffer, NoRelease::NotAvailable, NoRelease::NoPlaces];
+        for why in all {
+            assert!(why.to_string().starts_with(&format!("[{}] ", why.code())));
+            assert!(front.contains(&format!("case '{}':", why.code())), "{}", why.code());
+        }
+        let files = [112, 32, 5].map(|n| replace::code(&std::io::Error::from_raw_os_error(n)).trim_matches(['[', ']', ' ']));
+        for code in files.into_iter().chain([GAME_RUNNING, NOT_MANDY]) {
+            assert!(front.contains(&format!("case '{code}':")), "{code}");
+        }
+        assert_eq!(front.matches("case '").count(), all.len() + 5);
+    }
+
+    /// A repository taken down (HTTP 451) or gone is not one that cannot be reached, nor one that refuses for now.
+    #[test]
+    fn what_an_http_status_says() {
+        let said = |status: u16| {
+            status_error(status, "https://x/y", "x".to_owned()).map(|error| {
+                assert!(format!("{error:#}").contains(&format!("HTTP {status}")), "{error:#}");
+                (is_not_found(&error), is_rate_limited(&error), is_unreachable(&error))
+            })
+        };
+        assert_eq!((said(200), said(206)), (None, None));
+        for (statuses, expected) in [
+            ([404, 410, 451].as_slice(), (true, false, false)),
+            (&[403, 429], (false, true, false)),
+            (&[500, 502, 503, 504], (false, false, true)),
+            (&[304, 400, 401], (false, false, false)),
+        ] {
+            for &status in statuses {
+                assert_eq!(said(status), Some(expected), "HTTP {status}");
+            }
         }
     }
 
@@ -1523,60 +2683,20 @@ mod tests {
         assert!(!is_unreachable(&anyhow!("Parsing the release metadata")));
     }
 
-    const MIRROR_ZIP: &str = "https://clearfieldswimming.com/leonida/mandy/releases/download/v9.0.0/mandy-win64.zip";
-    const MIRROR_SUMS: &str = "https://clearfieldswimming.com/leonida/mandy/releases/download/v9.0.0/SHA256SUMS.txt";
-
-    fn github_zip(tag: &str) -> String {
-        format!("https://github.com/MandyFR/mandy/releases/download/v{tag}/mandy-win64.zip")
-    }
-
-    fn github_sums(tag: &str) -> String {
-        format!("https://github.com/MandyFR/mandy/releases/download/v{tag}/SHA256SUMS.txt")
-    }
-
-    fn sums_of(zip: &[u8]) -> Vec<u8> {
-        format!("{:x}  mandy-win64.zip\n", Sha256::digest(zip)).into_bytes()
-    }
-
-    /// GitHub with release v9.0.0: `github` as its zip and the SHA256SUMS.txt of `sums_for`. The mirror with the same
-    /// tag: `mirror` as its zip, and a SHA256SUMS.txt and an API of its own that vouch for it.
-    fn github_and_mirror(github: Option<&[u8]>, sums_for: &[u8], mirror: &[u8]) -> Table {
-        let release = serde_json::json!({"tag_name": "v9.0.0", "name": null, "body": null, "assets": [
-            {"name": "mandy-win64.zip", "browser_download_url": github_zip("9.0.0"), "size": sums_for.len()},
-            {"name": "SHA256SUMS.txt", "browser_download_url": github_sums("9.0.0")},
-        ]})
-        .to_string();
-        let theirs = serde_json::json!({"tag_name": "v9.0.0", "assets": [
-            {"name": "mandy-win64.zip", "browser_download_url": MIRROR_ZIP},
-            {"name": "SHA256SUMS.txt", "browser_download_url": MIRROR_SUMS},
-        ]})
-        .to_string();
-        let table = Table::new()
-            .with(&latest_api(), release.as_bytes())
-            .with(&github_sums("9.0.0"), &sums_of(sums_for))
-            .with("https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/tags/v9.0.0", theirs.as_bytes())
-            .with(MIRROR_ZIP, mirror)
-            .with(MIRROR_SUMS, &sums_of(mirror));
-        match github {
-            Some(zip) => table.with(&github_zip("9.0.0"), zip),
-            None => table,
-        }
-    }
-
-    /// The check, then the download: the zip's bytes (or the error) and the lines that say where the files came from.
+    /// The check, then the download: the zip's bytes (or the error) and the lines that say where it came from.
     fn update_through(fetch: &Table) -> (Result<Vec<u8>>, Vec<String>) {
-        update_through_with(fetch, GITHUB_STALL)
+        update_through_with(fetch, FIRST_HOST_STALL)
     }
 
-    fn update_through_with(fetch: &Table, github_stall: Stall) -> (Result<Vec<u8>>, Vec<String>) {
-        let info = check_with(fetch).unwrap();
+    fn update_through_with(fetch: &Table, stall: Stall) -> (Result<Vec<u8>>, Vec<String>) {
+        let offer = check_through(fetch).0.unwrap().expect("an update");
         let lines = std::cell::RefCell::new(Vec::new());
-        let result = download_verified_zip_tuned(fetch, &info, None, &|stage, message, _, _| {
+        let progress = |stage: &str, message: String, _: u64, _: Option<u64>| {
             if stage == SOURCE_STAGE {
                 lines.borrow_mut().push(message);
             }
-        }, github_stall)
-        .map(|mut temp| {
+        };
+        let result = download_verified_zip_tuned(fetch, &offer, None, &progress, stall).map(|mut temp| {
             let mut bytes = Vec::new();
             temp.read_to_end(&mut bytes).unwrap();
             bytes
@@ -1584,129 +2704,109 @@ mod tests {
         (result, lines.into_inner())
     }
 
-    /// GitHub has the release: its zip and its SHA256SUMS.txt, the mirror is not asked, and the log says so.
+    fn zip_at(host: Host) -> String {
+        host.file("9.0.0", ASSET_NAME)
+    }
+
+    /// Both hosts have the release: its zip comes from the forge, GitHub's is not asked for, and the log says so.
     #[test]
-    fn the_zip_comes_from_github() {
-        let zip = b"release 9.0.0".as_slice();
-        let fake = github_and_mirror(Some(zip), zip, zip);
+    fn the_zip_comes_from_the_forge() {
+        let fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
         let (bytes, lines) = update_through(&fake);
-        assert_eq!(bytes.unwrap(), zip);
-        assert_eq!(*fake.asked.borrow(), [latest_api(), github_sums("9.0.0"), github_zip("9.0.0")]);
-        assert!(lines.iter().any(|l| l == "SHA256SUMS.txt of v9.0.0 from GitHub"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from GitHub,")), "{lines:?}");
+        assert_eq!(bytes.unwrap(), ZIP);
+        assert_eq!((fake.times(&zip_at(Host::Forge)), fake.times(&zip_at(Host::GitHub))), (1, 0));
+        assert_eq!(lines, ["mandy-win64.zip of v9.0.0 from git.forge.example, SHA-256 checked"]);
     }
 
-    /// GitHub's zip is missing, cannot be reached (a timeout, an HTTP 5xx), is refused or is cut halfway: the zip comes
-    /// from the mirror, checked against GitHub's SHA256SUMS.txt. The zip is all the mirror is asked for.
+    /// The first host's zip is missing, cannot be reached (a timeout, an HTTP 5xx), is refused, is cut halfway or is
+    /// another file: the zip comes from the other host, checked the same. The first one is the forge, or GitHub when the
+    /// forge did not answer the check.
     #[test]
-    fn the_zip_alone_comes_from_the_mirror_when_github_fails() {
-        let zip = b"release 9.0.0".as_slice();
-        for failure in ["missing", "down", "503", "403", "cut"] {
-            let mut fake = github_and_mirror((failure != "missing").then_some(zip), zip, zip);
-            match failure {
-                "down" => fake.down.push(github_zip("9.0.0")),
-                "503" => fake.broken.push(github_zip("9.0.0")),
-                "403" => fake.limited.push(github_zip("9.0.0")),
-                "cut" => fake.cut.push(github_zip("9.0.0")),
-                _ => {}
-            }
-            let (bytes, lines) = update_through(&fake);
-            assert_eq!(bytes.unwrap(), zip, "{failure}");
-            assert_eq!(fake.asked_mirror(), [MIRROR_ZIP], "{failure}");
-            assert_eq!((fake.times(&github_zip("9.0.0")), fake.times(&github_sums("9.0.0"))), (1, 1), "{failure}");
-            assert!(
-                lines.iter().any(|l| l.starts_with("GitHub did not give mandy-win64.zip (")
-                    && l.ends_with("): downloading it from the mirror instead")),
-                "{failure}: {lines:?}"
-            );
-            assert!(
-                lines.iter().any(|l| l == "mandy-win64.zip of v9.0.0 from the mirror, SHA-256 checked against the SHA256SUMS.txt of GitHub"),
-                "{failure}: {lines:?}"
-            );
-        }
-    }
-
-    /// The mirror's zip is not the one GitHub's SHA256SUMS.txt names: refused, although the mirror's own SHA256SUMS.txt
-    /// vouches for it, and that file is never read.
-    #[test]
-    fn a_mirror_zip_with_another_sum_is_refused() {
-        let zip = b"release 9.0.0".as_slice();
-        for github in [None, Some(b"a damaged zip".as_slice())] {
-            let fake = github_and_mirror(github, zip, b"another zip");
-            let error = update_through(&fake).0.unwrap_err().to_string();
-            assert!(error.contains("SHA-256 mismatch for mandy-win64.zip from the mirror"), "{error}");
-            assert_eq!(error.contains("SHA-256 mismatch for mandy-win64.zip from GitHub"), github.is_some(), "{error}");
-            assert_eq!((fake.times(MIRROR_SUMS), fake.times(MIRROR_ZIP), fake.times(&github_zip("9.0.0"))), (0, 1, 1));
-        }
-    }
-
-    /// Without GitHub's SHA256SUMS.txt (it cannot be reached, it is missing, the release does not list it, or it is said
-    /// to be on the mirror) no zip is downloaded, and the mirror's SHA256SUMS.txt is not read.
-    #[test]
-    fn the_mirrors_checksums_are_never_read() {
-        let zip = b"release 9.0.0".as_slice();
-        for github in ["down", "missing", "unlisted", "elsewhere"] {
-            let mut fake = github_and_mirror(Some(zip), zip, zip);
-            let listed = |url: &str| {
-                serde_json::json!({"tag_name": "v9.0.0", "assets": [
-                    {"name": "mandy-win64.zip", "browser_download_url": github_zip("9.0.0")},
-                    {"name": if url.is_empty() { "other.txt" } else { "SHA256SUMS.txt" }, "browser_download_url": url},
-                ]})
-                .to_string()
-            };
-            match github {
-                "down" => fake.down.push(github_sums("9.0.0")),
-                "missing" => {
-                    fake.answers.remove(&github_sums("9.0.0"));
+    fn the_zip_comes_from_the_other_host_when_the_first_fails() {
+        for first in Host::BOTH {
+            let second = other(first);
+            for failure in ["missing", "down", "503", "403", "cut", "another"] {
+                let mut fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+                if first == Host::GitHub {
+                    fake.down.push(api(Host::Forge));
                 }
-                "unlisted" => fake = fake.with(&latest_api(), listed("").as_bytes()),
-                _ => fake = fake.with(&latest_api(), listed(MIRROR_SUMS).as_bytes()),
-            }
-            let error = format!("{:#}", update_through(&fake).0.unwrap_err());
-            assert_eq!(error.starts_with("[github-unreachable]"), github == "down", "{github}: {error}");
-            assert_eq!(fake.asked_mirror(), [""; 0], "{github}");
-            assert_eq!(fake.times(&github_zip("9.0.0")), 0, "{github}");
-        }
-        // Read as text, the way metadata and checksums are, an address of the mirror is refused before any connection.
-        let real = HttpFetch(http_client(Duration::from_secs(5)).unwrap());
-        for url in [MIRROR_SUMS, MIRROR_ZIP, "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/latest"] {
-            for error in [Table::new().text(url, 1024).unwrap_err(), real.text(url, 1024).unwrap_err()] {
-                assert!(error.to_string().contains("versions and checksums come from GitHub only"), "{error}");
+                let zip = zip_at(first);
+                match failure {
+                    "missing" => drop(fake.answers.remove(&zip)),
+                    "down" => fake.down.push(zip),
+                    "503" => fake.broken.push(zip),
+                    "403" => fake.limited.push(zip),
+                    "cut" => fake.cut.push(zip),
+                    _ => fake = fake.with(&zip, EVIL),
+                }
+                let (bytes, lines) = update_through(&fake);
+                assert_eq!(bytes.unwrap(), ZIP, "{failure}");
+                assert_eq!((fake.times(&zip_at(first)), fake.times(&zip_at(second))), (1, 1), "{failure}");
+                assert_eq!(lines.len(), 2, "{failure}: {lines:?}");
+                assert!(lines[0].starts_with(&format!("{} did not give mandy-win64.zip (", first.name())), "{lines:?}");
+                assert!(lines[0].ends_with(&format!("): downloading it from {} instead", second.name())), "{lines:?}");
+                assert_eq!(lines[1], format!("mandy-win64.zip of v9.0.0 from {}, SHA-256 checked", second.name()));
             }
         }
     }
 
-    /// GitHub sends the zip too slowly (under the rate for a whole window): it is given up and the zip comes from the
-    /// mirror, which is not held to that rate. When the mirror fails, GitHub is taken again at its own pace. The window
-    /// is shortened here (50 ms); a fast GitHub is kept with it.
+    /// A zip that is not the one the checksums name is refused wherever it comes from. When no host can be reached any
+    /// more, the front end has a sentence for it.
     #[test]
-    fn a_slow_github_gives_way_to_the_mirror_then_is_waited_for() {
-        let zip = b"release 9.0.0".as_slice();
-        let short = Stall { window: Duration::from_millis(50), min_bytes: 1000 };
-        let mut fake = github_and_mirror(Some(zip), zip, zip);
-        fake.slow.push(github_zip("9.0.0"));
-        fake.slow.push(MIRROR_ZIP.to_owned());
-        let (bytes, lines) = update_through_with(&fake, short);
-        assert_eq!(bytes.unwrap(), zip);
-        assert!(lines.iter().any(|l| l.contains("GitHub sent") && l.contains("given up")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from the mirror,")), "{lines:?}");
+    fn a_zip_with_another_sum_is_refused() {
+        let both = || Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+        let fake = both().with(&zip_at(Host::Forge), EVIL).with(&zip_at(Host::GitHub), b"a damaged zip");
+        let error = update_through(&fake).0.unwrap_err().to_string();
+        for host in Host::BOTH {
+            assert!(error.contains(&format!("SHA-256 mismatch for mandy-win64.zip from {}", host.name())), "{error}");
+            assert_eq!(fake.times(&zip_at(host)), 1);
+        }
+        // GitHub did not answer the check and gives another zip when the forge's download fails: refused all the same.
+        let mut fake = both().publishes(Host::GitHub, "9.0.0", EVIL);
+        fake.down.extend([GITHUB_API.to_owned(), Host::GitHub.file("9.0.0", CHECKSUMS_NAME), zip_at(Host::Forge)]);
+        let error = update_through(&fake).0.unwrap_err().to_string();
+        assert!(error.contains("SHA-256 mismatch for mandy-win64.zip from GitHub"), "{error}");
 
-        // The mirror serves another zip, or does not answer.
+        let mut fake = both();
+        fake.down.extend([zip_at(Host::Forge), zip_at(Host::GitHub)]);
+        let error = format!("{:#}", update_through(&fake).0.unwrap_err());
+        assert!(error.starts_with("[unreachable] "), "{error}");
+    }
+
+    /// The forge sends the zip too slowly (under the rate for a whole window): it is given up and the zip comes from
+    /// GitHub, which is not held to that rate. When GitHub fails, the forge is taken again at its own pace. The window
+    /// is shortened here (50 ms); a fast forge is kept with it.
+    #[test]
+    fn a_slow_forge_gives_way_to_github_then_is_waited_for() {
+        let short = Stall { window: Duration::from_millis(50), min_bytes: 1000 };
+        let slow = || {
+            let mut fake = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+            fake.slow.push(zip_at(Host::Forge));
+            fake
+        };
+        let mut fake = slow();
+        fake.slow.push(zip_at(Host::GitHub));
+        let (bytes, lines) = update_through_with(&fake, short);
+        assert_eq!(bytes.unwrap(), ZIP);
+        assert!(lines[0].contains("git.forge.example sent") && lines[0].contains("given up"), "{lines:?}");
+        assert_eq!(lines[1], "mandy-win64.zip of v9.0.0 from GitHub, SHA-256 checked");
+
+        // GitHub serves another zip, or does not answer.
         for down in [false, true] {
-            let mut fake = github_and_mirror(Some(zip), zip, b"another zip");
-            fake.slow.push(github_zip("9.0.0"));
+            let mut fake = slow().with(&zip_at(Host::GitHub), EVIL);
             if down {
-                fake.down.push(MIRROR_ZIP.to_owned());
+                fake.down.push(zip_at(Host::GitHub));
             }
             let (bytes, lines) = update_through_with(&fake, short);
-            assert_eq!(bytes.unwrap(), zip);
-            assert_eq!((fake.times(&github_zip("9.0.0")), fake.times(MIRROR_ZIP)), (2, 1));
-            assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from GitHub,")), "{lines:?}");
+            assert_eq!(bytes.unwrap(), ZIP);
+            assert_eq!((fake.times(&zip_at(Host::Forge)), fake.times(&zip_at(Host::GitHub))), (2, 1));
+            assert_eq!(lines.last().unwrap(), "mandy-win64.zip of v9.0.0 from git.forge.example, SHA-256 checked");
         }
 
-        let fake = github_and_mirror(Some(zip), zip, zip);
-        assert_eq!(update_through_with(&fake, short).0.unwrap(), zip);
-        assert_eq!(fake.asked_mirror(), [""; 0]);
+        let mut fake = slow();
+        fake.slow.clear();
+        assert_eq!(update_through_with(&fake, short).0.unwrap(), ZIP);
+        assert_eq!(fake.times(&zip_at(Host::GitHub)), 0);
     }
 
     /// The real client's guarded open ([`pump`]): an answer that does not come, or a body that stops sending, fails
@@ -1792,68 +2892,87 @@ mod tests {
     }
 
     #[test]
-    fn allowed_hosts_are_githubs_release_hosts_only() {
+    fn allowed_hosts_are_the_two_release_hosts_only() {
+        // GitHub's API, its release downloads and the two hosts they redirect to.
         for url in [
-            "https://git.leonida.now/leonida/mandy/releases/download/v0.2.0/mandy-win64.zip",
-            "https://clearfieldswimming.com/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850",
-            "https://clearfieldswimming.com.evil.example/x.zip",
-            "https://git.gtahub.st/attachments/x",
-            "https://evil.example.com/mandy-win64.zip",
-            MIRROR_ZIP,
-            MIRROR_SUMS,
-        ] {
-            assert!(!allowed_update_url(url), "{url}");
-        }
-        // Its API, its release downloads and the two hosts they redirect to.
-        for url in [
-            "https://api.github.com/repos/MandyFR/mandy/releases/latest",
-            "https://github.com/MandyFR/mandy/releases/download/v2.0.5/mandy-win64.zip",
+            "https://api.github.com/repos/sample-team/mandy/releases/latest",
+            "https://github.com/sample-team/mandy/releases/download/v2.0.5/mandy-win64.zip",
             "https://objects.githubusercontent.com/github-production-release-asset/1/2?X-Amz-Signature=x",
             "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=x",
         ] {
-            assert!(allowed_update_url(url) && allowed_zip_url(url), "{url}");
+            assert_eq!(Host::of(url), Some(Host::GitHub), "{url}");
         }
-        // Nothing else of GitHub, no look-alike, no http, no port number, no user part.
+        // No other host, no look-alike, nothing else of GitHub, no http, no port number, no user part.
         for url in [
-            "https://github.com.evil.example/MandyFR/mandy/releases/download/v1/mandy-win64.zip",
-            "https://evilgithub.com/MandyFR/mandy/releases/download/v1/mandy-win64.zip",
+            "https://evil.example.com/mandy-win64.zip",
+            "https://forge.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://github.com.evil.example/sample-team/mandy/releases/download/v1/mandy-win64.zip",
+            "https://evilgithub.com/sample-team/mandy/releases/download/v1/mandy-win64.zip",
             "https://api.github.com.evil.example/repos/x",
             "https://evil.objects.githubusercontent.com/x",
-            "https://raw.githubusercontent.com/MandyFR/mandy/main/mandy-win64.zip",
-            "https://codeload.github.com/MandyFR/mandy/zip/refs/heads/main",
+            "https://raw.githubusercontent.com/sample-team/mandy/main/mandy-win64.zip",
+            "https://codeload.github.com/sample-team/mandy/zip/refs/heads/main",
             "https://gist.github.com/x",
-            "https://mandyfr.github.io/mandy-win64.zip",
-            "http://github.com/MandyFR/mandy",
-            "https://github.com:8443/MandyFR/mandy",
+            "https://sample-team.github.io/mandy-win64.zip",
+            "http://github.com/sample-team/mandy/releases/latest",
+            "https://github.com:8443/sample-team/mandy/releases/latest",
             "https://github.com@evil.example/x.zip",
             "https://evil.example?github.com/x",
             "https://evil.example#github.com/x",
             "https://GITHUB.COM.evil.example/x",
         ] {
-            assert!(!allowed_update_url(url), "{url}");
+            assert_eq!(Host::of(url), None, "{url}");
         }
     }
 
-    /// Of the mirror, a release's mandy-win64.zip and nothing else.
+    /// Of the forge, the latest release's description and a release's zip and checksums, and nothing else.
     #[test]
-    fn the_mirror_gives_the_zip_and_nothing_else() {
-        assert!(allowed_mirror_zip(MIRROR_ZIP) && allowed_zip_url(MIRROR_ZIP));
+    fn the_forge_gives_a_releases_files_and_nothing_else() {
         for url in [
-            MIRROR_SUMS,
-            "https://clearfieldswimming.com/",
-            "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/latest",
-            "https://clearfieldswimming.com/leonida/mandy/releases",
-            "https://clearfieldswimming.com/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850",
-            "https://clearfieldswimming.com/someone/mandy/releases/download/v9.0.0/mandy-win64.zip",
-            "https://clearfieldswimming.com/leonida/mandy/releases/download/v9.0.0/Mandy.exe",
-            "https://clearfieldswimming.com/leonida/mandy/releases/download/v9.0.0/x/mandy-win64.zip",
-            "https://clearfieldswimming.com/leonida/mandy/releases/download/../mandy-win64.zip",
-            "https://clearfieldswimming.com/leonida/mandy/releases/download/x?y/mandy-win64.zip",
-            "https://clearfieldswimming.com/leonida/mandy/releases/download//mandy-win64.zip",
-            "http://clearfieldswimming.com/leonida/mandy/releases/download/v9.0.0/mandy-win64.zip",
-            "https://git.leonida.now/leonida/mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example/api/v1/repos/Mandy/Mandy/releases/latest",
+            "https://git.forge.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download/v9.0.0/SHA256SUMS.txt",
         ] {
-            assert!(!allowed_zip_url(url), "{url}");
+            assert_eq!(Host::of(url), Some(Host::Forge), "{url}");
+        }
+        for url in [
+            "https://git.forge.example/",
+            "https://git.forge.example/Mandy/Mandy",
+            "https://git.forge.example/Mandy/Mandy/releases",
+            "https://git.forge.example/Mandy/Mandy/releases/latest",
+            "https://git.forge.example/Mandy/Mandy/raw/branch/main/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/archive/v9.0.0.zip",
+            "https://git.forge.example/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850",
+            "https://git.forge.example/api/v1/repos/Mandy/Mandy",
+            "https://git.forge.example/api/v1/repos/Mandy/Mandy/releases/latest?x=1",
+            "https://git.forge.example/api/v1/repos/Mandy/Mandy/releases/latest/",
+            "https://git.forge.example/api/v1/repos/someone/Mandy/releases/latest",
+            // Another repository, of another owner or of the same one.
+            "https://git.forge.example/someone/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example/Mandy/other/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy-fork/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example/mandy/mandy/releases/download/v9.0.0/mandy-win64.zip",
+            // Another file, or a way out of the release.
+            "https://git.forge.example/Mandy/Mandy/releases/download/v9.0.0/Mandy.exe",
+            "https://git.forge.example/Mandy/Mandy/releases/download/v9.0.0/x/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip?x=1",
+            "https://git.forge.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip#x",
+            "https://git.forge.example/Mandy/Mandy/releases/download/../mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download/%2e%2e/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download/x%2f..%2fy/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download/v1\\..\\x/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download/x?y/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download/x#y/mandy-win64.zip",
+            "https://git.forge.example/Mandy/Mandy/releases/download//mandy-win64.zip",
+            // Another host, http, a port number, a user part.
+            "http://git.forge.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example:8443/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example@evil.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://x@git.forge.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.example.evil.example/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+            "https://git.forge.examplex/Mandy/Mandy/releases/download/v9.0.0/mandy-win64.zip",
+        ] {
+            assert_eq!(Host::of(url), None, "{url}");
         }
     }
 
@@ -1862,44 +2981,45 @@ mod tests {
     #[test]
     fn github_addresses_are_mandys_repository_only() {
         for url in [
-            "https://github.com/MandyFR/mandy/releases/latest",
-            "https://github.com/MandyFR/mandy/releases/download/v2.0.5-rc.1/SHA256SUMS.txt",
-            "https://api.github.com/repos/MandyFR/mandy/releases/tags/v2.0.5",
-            "https://api.github.com/repos/MandyFR/mandy/releases/latest?per_page=1",
+            "https://github.com/sample-team/mandy/releases/latest",
+            "https://github.com/sample-team/mandy/releases/download/v2.0.5-rc.1/SHA256SUMS.txt",
+            "https://api.github.com/repos/sample-team/mandy/releases/tags/v2.0.5",
+            "https://api.github.com/repos/sample-team/mandy/releases/latest?per_page=1",
+            GITHUB_LATEST_SUMS,
         ] {
-            assert!(allowed_update_url(url), "{url}");
+            assert_eq!(Host::of(url), Some(Host::GitHub), "{url}");
         }
         for url in [
             // Another repository, of another owner or of the same one.
             "https://github.com/someone/mandy/releases/download/v2.0.5/mandy-win64.zip",
-            "https://github.com/MandyFR/other/releases/download/v2.0.5/mandy-win64.zip",
-            "https://github.com/MandyFR/mandy-fork/releases/download/v2.0.5/mandy-win64.zip",
-            "https://github.com/MandyFR/mandyx/releases/latest",
+            "https://github.com/sample-team/other/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/sample-team/mandy-fork/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/sample-team/mandyx/releases/latest",
             "https://api.github.com/repos/someone/mandy/releases/latest",
-            "https://api.github.com/repos/MandyFR/mandy-fork/releases/latest",
+            "https://api.github.com/repos/sample-team/mandy-fork/releases/latest",
             // Mandy's repository, but not its releases.
-            "https://github.com/MandyFR/mandy",
-            "https://github.com/MandyFR/mandy/archive/refs/heads/main.zip",
-            "https://github.com/MandyFR/mandy/releases/tag/v2.0.5",
-            "https://github.com/MandyFR/mandy/releases/latestx",
-            "https://api.github.com/repos/MandyFR/mandy",
-            "https://api.github.com/repos/MandyFR/mandy/contents/x",
+            "https://github.com/sample-team/mandy",
+            "https://github.com/sample-team/mandy/archive/refs/heads/main.zip",
+            "https://github.com/sample-team/mandy/releases/tag/v2.0.5",
+            "https://github.com/sample-team/mandy/releases/latestx",
+            "https://api.github.com/repos/sample-team/mandy",
+            "https://api.github.com/repos/sample-team/mandy/contents/x",
             "https://api.github.com/user",
-            "https://github.com/?/MandyFR/mandy/releases/download/x",
+            "https://github.com/?/sample-team/mandy/releases/download/x",
             // A way out of the release folders.
-            "https://github.com/MandyFR/mandy/releases/download/../../../someone/mandy/releases/download/v1/x.zip",
-            "https://github.com/MandyFR/mandy/releases/download/%2e%2e/%2E%2E/x.zip",
-            "https://github.com/MandyFR/mandy/releases/download/v1%2f..%2fx.zip",
-            "https://github.com/MandyFR/mandy/releases/download/v1\\..\\x.zip",
-            "https://api.github.com/repos/MandyFR/mandy/releases/../../someone/mandy/releases/latest",
+            "https://github.com/sample-team/mandy/releases/download/../../../someone/mandy/releases/download/v1/x.zip",
+            "https://github.com/sample-team/mandy/releases/download/%2e%2e/%2E%2E/x.zip",
+            "https://github.com/sample-team/mandy/releases/download/v1%2f..%2fx.zip",
+            "https://github.com/sample-team/mandy/releases/download/v1\\..\\x.zip",
+            "https://api.github.com/repos/sample-team/mandy/releases/../../someone/mandy/releases/latest",
         ] {
-            assert!(!allowed_update_url(url), "{url}");
+            assert_eq!(Host::of(url), None, "{url}");
         }
         for url in [
             "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/456?X-Amz-Signature=x",
             "https://release-assets.githubusercontent.com/github-production-release-asset/123/456?sp=r&sig=x",
         ] {
-            assert!(allowed_update_url(url), "{url}");
+            assert_eq!(Host::of(url), Some(Host::GitHub), "{url}");
         }
     }
 
@@ -1907,27 +3027,48 @@ mod tests {
     /// sixth.
     #[test]
     fn five_redirects_are_followed_and_not_six() {
-        let (from, to) = (github_zip("9.0.0"), "https://release-assets.githubusercontent.com/x");
+        let (from, to) = (zip_at(Host::GitHub), "https://release-assets.githubusercontent.com/x");
         for previous in 1..=MAX_REDIRECTS {
             assert_eq!(may_redirect(&from, previous, to), Ok(()), "redirect {previous}");
         }
         assert!(may_redirect(&from, MAX_REDIRECTS + 1, to).unwrap_err().contains("too many redirects"));
-        // A request stays on its side: GitHub's never goes to the mirror, the mirror's only to a zip of its own.
-        for (from, to) in [
-            (from.as_str(), "https://github.com/someone/mandy/releases/download/v1/x.zip"),
-            (from.as_str(), MIRROR_ZIP),
-            (latest_api().as_str(), MIRROR_ZIP),
-            (github_sums("9.0.0").as_str(), MIRROR_SUMS),
-            (MIRROR_ZIP, MIRROR_SUMS),
-            (MIRROR_ZIP, "https://evil.example/mandy-win64.zip"),
-            (MIRROR_ZIP, github_zip("9.0.0").as_str()),
-        ] {
-            assert!(may_redirect(from, 1, to).unwrap_err().contains("unknown host"), "{from} -> {to}");
-        }
         assert_eq!(MAX_REDIRECTS, 5);
     }
 
-    /// The real client: a redirect to a host [`allowed_update_url`] refuses is not followed, and the start address is
+    /// GitHub's redirects go only where GitHub's files are; the forge has none, and none of its own is followed. An
+    /// address of neither host leads nowhere.
+    #[test]
+    fn a_redirect_never_leaves_its_host() {
+        let sums = |host: Host| host.file("9.0.0", CHECKSUMS_NAME);
+        let (forge, github) = (zip_at(Host::Forge), zip_at(Host::GitHub));
+        for (from, to) in [
+            (GITHUB_LATEST_SUMS, sums(Host::GitHub).as_str()),
+            (sums(Host::GitHub).as_str(), "https://release-assets.githubusercontent.com/x"),
+            (github.as_str(), "https://objects.githubusercontent.com/x"),
+        ] {
+            assert_eq!(may_redirect(from, 1, to), Ok(()), "{from} -> {to}");
+        }
+        for (from, to) in [
+            (github.as_str(), "https://github.com/someone/mandy/releases/download/v1/x.zip"),
+            (github.as_str(), "https://evil.example/mandy-win64.zip"),
+            (github.as_str(), forge.as_str()),
+            (&api(Host::GitHub), &api(Host::Forge)),
+            (sums(Host::GitHub).as_str(), sums(Host::Forge).as_str()),
+            (forge.as_str(), github.as_str()),
+            (forge.as_str(), "https://release-assets.githubusercontent.com/x"),
+            (forge.as_str(), "https://objects.githubusercontent.com/x"),
+            (forge.as_str(), "https://evil.example/mandy-win64.zip"),
+            (forge.as_str(), forge.as_str()),
+            (&api(Host::Forge), &api(Host::GitHub)),
+            (sums(Host::Forge).as_str(), sums(Host::GitHub).as_str()),
+            ("https://evil.example/x", github.as_str()),
+            ("", github.as_str()),
+        ] {
+            assert_eq!(may_redirect(from, 1, to), Err(format!("Refusing a redirect to {to}")), "{from}");
+        }
+    }
+
+    /// The real client: a redirect [`may_redirect`] refuses is not followed, and the start address is
     /// checked too. A local server stands for the release host (no Internet): it answers only with a redirect.
     #[test]
     fn the_client_follows_no_redirect_to_an_unknown_host() {
@@ -1947,10 +3088,10 @@ mod tests {
         let error = client.get(format!("http://127.0.0.1:{port}/start")).send().unwrap_err();
         assert!(error.is_redirect(), "{error:?}");
         let text = format!("{:#}", anyhow::Error::from(error));
-        assert!(text.contains("unknown host") && text.contains("github.com.evil.example"), "{text}");
+        assert!(text.contains("Refusing a redirect to https://github.com.evil.example/x.zip"), "{text}");
         server.join().unwrap();
         // HttpFetch checks the address it starts from as well, before any connection.
-        let fetch = HttpFetch(http_client(Duration::from_secs(5)).unwrap());
+        let fetch = HttpFetch::new(http_client(Duration::from_secs(5)).unwrap(), &Known::default());
         let error = fetch.open(&format!("http://127.0.0.1:{port}/start")).err().unwrap();
         assert!(error.to_string().contains("unknown host"), "{error}");
         assert!(!is_unreachable(&error), "a refused address is not a host that cannot be reached");
@@ -2033,20 +3174,44 @@ mod tests {
         println!("accepted: {names:?}, sha256 {expected}");
     }
 
-    /// Network: `cargo test -- --ignored github_release_is_usable`.
+    /// Network: `cargo test -- --ignored release_is_usable --nocapture`. The host's latest release, its checksums and its
+    /// zip, through the launcher's own client.
+    fn latest_release_is_usable(host: Host) {
+        let fetch = HttpFetch::new(http_client(Duration::from_secs(300)).unwrap(), &Known::default());
+        let latest = Latest::ask(&fetch, host, &Known::default());
+        assert_eq!(latest.silence(), None);
+        let Latest::Release(release) = &latest else { panic!("its latest release is not a version") };
+        let sha256 = match Word::ask(&fetch, host, &latest, &release.version) {
+            Word::Has(sha256) => sha256,
+            other => panic!("{other}"),
+        };
+        assert!(release.digest.as_ref().is_none_or(|digest| *digest == sha256), "its API and its SHA256SUMS.txt agree");
+        let offer = Offer { version: release.version.clone(), sha256, sources: [host, other(host)].map(Source::Host).to_vec(), size: release.size, both: false };
+        download_zip_from(&fetch, &offer, &Source::Host(host), None, &|_, _, _, _| {}, Some(FIRST_HOST_STALL)).unwrap();
+        println!("{}: v{} {} ({:?} bytes)", host.name(), offer.version, offer.sha256, offer.size);
+    }
+
     #[test]
-    #[ignore]
+    #[ignore = "network"]
+    fn forge_release_is_usable() {
+        latest_release_is_usable(Host::Forge);
+    }
+
+    #[test]
+    #[ignore = "network"]
     fn github_release_is_usable() {
-        let info = check().expect("GitHub answers");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("GitHub latest v{} {:?}", info.latest_version, info.asset_url);
-        // Its zip downloads and matches, and so does the mirror's when the mirror has it.
-        let fetch = HttpFetch(http_client(Duration::from_secs(300)).unwrap());
-        let sums = fetch.text(info.checksums_url.as_deref().unwrap(), 1024 * 1024).unwrap();
-        let expected = parse_checksum(&sums, ASSET_NAME).unwrap();
-        download_zip_from(&fetch, &info, ZipHost::GitHub, &expected, None, &|_, _, _, _| {}, Some(GITHUB_STALL)).unwrap();
-        let mirror = download_zip_from(&fetch, &info, ZipHost::Mirror, &expected, None, &|_, _, _, _| {}, None);
-        println!("mirror: {:?}", mirror.map(|_| "same zip").map_err(|e| format!("{e:#}")));
+        latest_release_is_usable(Host::GitHub);
+    }
+
+    /// Network: `cargo test -- --ignored both_hosts_agree --nocapture`. What a launcher older than every release is
+    /// offered now.
+    #[test]
+    #[ignore = "network"]
+    fn both_hosts_agree_on_the_latest_release() {
+        let fetch = HttpFetch::new(http_client(Duration::from_secs(300)).unwrap(), &Known::default());
+        let sides = Sides::ask(&fetch, &Known::default());
+        let offer = find(&fetch, &sides, &sides.newer_than("0.0.0"), &|line| println!("{line}")).unwrap().unwrap();
+        assert_eq!(offer.sources, Host::BOTH.map(Source::Host));
+        println!("offered: v{} {}", offer.version, offer.sha256);
     }
 }

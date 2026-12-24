@@ -165,6 +165,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// Where the game window was last (`leonida_gpu::windowplace`): beside
+    /// the settings.
+    pub fn window_file(&self) -> PathBuf {
+        self.storage.with_file_name("game-window.txt")
+    }
 }
 
 /// The package's version in a manifest's `text`: the `Version` of its `Identity`.

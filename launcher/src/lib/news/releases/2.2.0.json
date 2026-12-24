@@ -1,26 +1,29 @@
 {
   "version": "2.2.0",
-  "draft": true,
   "texts": {
     "en": {
       "title": "Play with your friends",
-      "lead": "Start a game in F1, send the code, and you are all in the same city.",
+      "lead": "Start a game in F1, send the invitation, and you are all in the same city.",
       "items": [
         {
           "name": "Online (beta)",
-          "text": "Up to 8 players. Nothing is encrypted and the others see your IP address: only play with people you know"
+          "text": "Up to 8 players in free roam, 2 or 4 in the story. It is encrypted, but the others see your IP address: only play with people you know"
         },
         {
-          "name": "F1 menu",
-          "text": "Six clear tabs, and what limits your frame rate"
-        },
-        {
-          "name": "F4 menu",
-          "text": "An autopilot and a speedometer"
+          "name": "F1, F3 and F4 menus",
+          "text": "F1 is redone, F3 is smaller and no longer covers your health, F4 has a speedometer"
         },
         {
           "name": "Picture",
-          "text": "Shadows, lighting and roads as before 2.1.0, and less flicker on hair"
+          "text": "Rain falls in free roam, roads and textures are sharper. On RTX cards the launcher installs Ray Reconstruction's file by itself"
+        },
+        {
+          "name": "Smoothness",
+          "text": "Far less stutter, above all when driving (F1 can turn it off). Two crashes in missions are fixed"
+        },
+        {
+          "name": "Launcher",
+          "text": "Much smaller downloads, and your old save folders are found again. After a crash, one click sends the team a report"
         },
         {
           "name": "First start",
@@ -35,27 +38,31 @@
     },
     "fr": {
       "title": "Joue avec tes potes",
-      "lead": "Crée une partie dans F1, envoie le code, et vous êtes dans la même ville.",
+      "lead": "Crée une partie dans F1, envoie l’invitation, et vous êtes dans la même ville.",
       "items": [
         {
           "name": "En ligne (bêta)",
-          "text": "Jusqu’à 8 joueurs. Rien n’est chiffré et les autres voient ton adresse IP : ne joue qu’avec des gens que tu connais"
+          "text": "Jusqu’à 8 en jeu libre, 2 ou 4 dans l’histoire. C’est chiffré, mais les autres voient ton adresse IP : ne joue qu’avec des gens que tu connais"
         },
         {
-          "name": "Menu F1",
-          "text": "Six onglets clairs, et ce qui limite tes images par seconde"
-        },
-        {
-          "name": "Menu F4",
-          "text": "Un autopilote et un compteur de vitesse"
+          "name": "Menus F1, F3 et F4",
+          "text": "F1 est refait, F3 ne cache plus la vie, F4 a un compteur de vitesse"
         },
         {
           "name": "Image",
-          "text": "Ombres, éclairage et routes comme avant la 2.1.0, et des cheveux qui scintillent moins"
+          "text": "Il pleut en jeu libre, routes et textures sont plus nettes. Sur RTX, le launcher installe le fichier de Ray Reconstruction"
+        },
+        {
+          "name": "Fluidité",
+          "text": "Bien moins d’à-coups, surtout en voiture (se coupe dans F1). Deux plantages en mission corrigés"
+        },
+        {
+          "name": "Launcher",
+          "text": "Téléchargements bien plus petits, anciens dossiers de sauvegarde retrouvés. Après un plantage, un clic envoie un rapport"
         },
         {
           "name": "Premier démarrage",
-          "text": "Les shaders sont préparés à nouveau, une fois. Laisse finir : les suivants sont rapides"
+          "text": "Les shaders sont préparés à nouveau, une fois. Laisse finir : après, le jeu démarre vite"
         },
         {
           "name": "Compteur de joueurs",
@@ -66,27 +73,31 @@
     },
     "de": {
       "title": "Mit Freunden spielen",
-      "lead": "Partie in F1 starten, Code schicken, und alle sind in derselben Stadt.",
+      "lead": "Partie in F1 starten, Einladung schicken, und alle sind in derselben Stadt.",
       "items": [
         {
           "name": "Online (Beta)",
-          "text": "Bis zu 8 Spieler. Nichts ist verschlüsselt und die anderen sehen Ihre IP-Adresse: nur mit Leuten spielen, die man kennt"
+          "text": "Bis zu 8 im freien Spiel, 2 oder 4 in der Story. Verschlüsselt, aber die anderen sehen Ihre IP-Adresse: nur mit Leuten spielen, die man kennt"
         },
         {
-          "name": "F1-Menü",
-          "text": "Sechs klare Reiter, und was die Bildrate begrenzt"
-        },
-        {
-          "name": "F4-Menü",
-          "text": "Ein Autopilot und ein Tachometer"
+          "name": "F1-, F3- und F4-Menü",
+          "text": "F1 ist neu, F3 verdeckt die Lebensanzeige nicht mehr, F4 hat einen Tachometer"
         },
         {
           "name": "Bild",
-          "text": "Schatten, Licht und Straßen wie vor 2.1.0, und weniger Flimmern bei Haaren"
+          "text": "Im freien Spiel regnet es, Straßen und Texturen sind schärfer. Auf RTX installiert der Launcher Ray Reconstructions Datei"
+        },
+        {
+          "name": "Flüssiges Bild",
+          "text": "Viel weniger Ruckler, vor allem im Auto (in F1 abschaltbar). Zwei Abstürze in Missionen behoben"
+        },
+        {
+          "name": "Launcher",
+          "text": "Viel kleinere Downloads, alte Speicherordner werden wiedergefunden. Nach Abstürzen sendet ein Klick den Bericht"
         },
         {
           "name": "Erster Start",
-          "text": "Die Shader werden einmal neu vorbereitet. Einmal durchlaufen lassen: Danach startet es schnell"
+          "text": "Die Shader werden einmal neu vorbereitet. Durchlaufen lassen: Danach startet es schnell"
         },
         {
           "name": "Spielerzähler",
@@ -97,27 +108,31 @@
     },
     "es": {
       "title": "Juega con tus amigos",
-      "lead": "Crea una partida en F1, envía el código y estaréis en la misma ciudad.",
+      "lead": "Crea una partida en F1, envía la invitación y estaréis en la misma ciudad.",
       "items": [
         {
           "name": "En línea (beta)",
-          "text": "Hasta 8 jugadores. Nada va cifrado y los demás ven tu dirección IP: juega solo con gente que conozcas"
+          "text": "Hasta 8 en modo libre, 2 o 4 en la historia. Va cifrado, pero los demás ven tu dirección IP: juega solo con gente que conozcas"
         },
         {
-          "name": "Menú F1",
-          "text": "Seis pestañas claras, y lo que limita tus imágenes por segundo"
-        },
-        {
-          "name": "Menú F4",
-          "text": "Un piloto automático y un velocímetro"
+          "name": "Menús F1, F3 y F4",
+          "text": "F1 es nuevo, F3 ya no tapa la salud, F4 tiene velocímetro"
         },
         {
           "name": "Imagen",
-          "text": "Sombras, luz y carreteras como antes de la 2.1.0, y menos parpadeo en el pelo"
+          "text": "Llueve en el modo libre, calles y texturas son más nítidas. En RTX, el launcher instala el archivo de Ray Reconstruction"
+        },
+        {
+          "name": "Fluidez",
+          "text": "Muchos menos tirones, sobre todo en coche (se desactiva en F1). Corregidos dos cierres en misiones"
+        },
+        {
+          "name": "Launcher",
+          "text": "Descargas mucho más pequeñas, y se encuentran tus antiguas carpetas de partidas. Tras un cierre inesperado, un clic envía un informe"
         },
         {
           "name": "Primer inicio",
-          "text": "Los shaders se preparan de nuevo, una vez. Déjalo terminar: los siguientes son rápidos"
+          "text": "Los shaders se preparan de nuevo, una vez. Déjalo terminar: después el juego arranca rápido"
         },
         {
           "name": "Contador de jugadores",
@@ -128,27 +143,31 @@
     },
     "pt": {
       "title": "Jogue com seus amigos",
-      "lead": "Crie uma partida no F1, envie o código e vocês estarão na mesma cidade.",
+      "lead": "Crie uma partida no F1, envie o convite e vocês estarão na mesma cidade.",
       "items": [
         {
           "name": "Online (beta)",
-          "text": "Até 8 jogadores. Nada é criptografado e os outros veem seu endereço IP: jogue só com quem você conhece"
+          "text": "Até 8 no modo livre, 2 ou 4 na história. É criptografado, mas os outros veem seu endereço IP: jogue só com quem você conhece"
         },
         {
-          "name": "Menu F1",
-          "text": "Seis abas claras, e o que limita seus quadros por segundo"
-        },
-        {
-          "name": "Menu F4",
-          "text": "Um piloto automático e um velocímetro"
+          "name": "Menus F1, F3 e F4",
+          "text": "O F1 é novo, o F3 não cobre mais a vida, o F4 tem velocímetro"
         },
         {
           "name": "Imagem",
-          "text": "Sombras, luz e ruas como antes da 2.1.0, e menos cintilação nos cabelos"
+          "text": "Chove no modo livre, ruas e texturas estão mais nítidas. Em placas RTX, o launcher instala o arquivo do Ray Reconstruction"
+        },
+        {
+          "name": "Fluidez",
+          "text": "Bem menos engasgos, principalmente ao dirigir (dá para desligar no F1). Dois travamentos em missões corrigidos"
+        },
+        {
+          "name": "Launcher",
+          "text": "Downloads bem menores, e suas pastas antigas de saves são encontradas. Depois de um travamento, um clique envia um relatório"
         },
         {
           "name": "Primeiro início",
-          "text": "Os shaders são preparados de novo, uma vez. Deixe terminar: os próximos são rápidos"
+          "text": "Os shaders são preparados de novo, uma vez. Deixe terminar: depois o jogo abre rápido"
         },
         {
           "name": "Contagem de jogadores",
@@ -159,23 +178,27 @@
     },
     "ru": {
       "title": "Играйте с друзьями",
-      "lead": "Создайте игру в F1, отправьте код, и вы окажетесь в одном городе.",
+      "lead": "Создайте игру в F1, отправьте приглашение, и вы окажетесь в одном городе.",
       "items": [
         {
           "name": "По сети (бета)",
-          "text": "До 8 игроков. Ничего не шифруется, и другие видят ваш IP-адрес: играйте только с теми, кого знаете"
+          "text": "До 8 игроков в свободной игре, 2 или 4 в сюжете. Обмен шифруется, но другие видят ваш IP-адрес: играйте только с теми, кого знаете"
         },
         {
-          "name": "Меню F1",
-          "text": "Шесть понятных вкладок и то, что ограничивает FPS"
+          "name": "Меню F1, F3 и F4",
+          "text": "F1 переделано, F3 стало компактнее и не закрывает здоровье, в F4 есть спидометр"
         },
         {
-          "name": "Меню F4",
-          "text": "Автопилот и спидометр"
+          "name": "Изображение",
+          "text": "В свободной игре идёт дождь, дороги и текстуры чётче. На картах RTX лаунчер сам ставит файл Ray Reconstruction"
         },
         {
-          "name": "Картинка",
-          "text": "Тени, свет и дороги как до 2.1.0, а волосы мерцают меньше"
+          "name": "Плавность",
+          "text": "Рывков намного меньше, особенно за рулём (отключается в F1). Исправлены два вылета в миссиях"
+        },
+        {
+          "name": "Лаунчер",
+          "text": "Загрузки намного меньше, а старые папки с сохранениями находятся снова. После сбоя один клик отправляет отчёт"
         },
         {
           "name": "Первый запуск",

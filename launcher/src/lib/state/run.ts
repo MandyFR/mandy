@@ -30,6 +30,11 @@ export type RunState =
       mods?: string[]
       /** A report on it can be sent to the team. */
       reportable?: true
+      /** What the game itself gave up with, when it said it. */
+      said?: string
+      /** Why the graphics card was lost, in DXGI's name for it. */
+      removed?: string
+      nvidiaCompiler?: true
       /** The start was refused (by the backend, or the settings could not be saved first): the game never opened. */
       refused?: true
     }
@@ -45,6 +50,8 @@ export type RunEvent =
   | { type: 'start-failed'; message: string; kind: 'play' | 'shaders' }
   /** The run was stopped while its settings were being saved: its start was never sent. */
   | { type: 'start-cancelled' }
+  /** The player is asked something first: the start was not sent. */
+  | { type: 'start-held' }
   | { type: 'dismiss' }
 
 const CRASH_REASONS: readonly CrashReason[] = [
@@ -109,6 +116,9 @@ function reduceStatus(state: RunState, status: ProcessStatus): RunState {
           playedSecs: status.playedSecs,
           ...(status.mods?.length ? { mods: status.mods } : {}),
           ...(status.reportable ? { reportable: true as const } : {}),
+          ...(status.said ? { said: status.said } : {}),
+          ...(status.removed ? { removed: status.removed } : {}),
+          ...(status.nvidiaCompiler ? { nvidiaCompiler: true as const } : {}),
         }
     }
   }
@@ -204,6 +214,8 @@ export function reduceRun(state: RunState, event: RunEvent): RunState {
         : state
     case 'start-cancelled':
       return state.kind === 'stopping' ? { kind: 'ready' } : state
+    case 'start-held':
+      return state.kind === 'starting' ? { kind: 'ready' } : state
     case 'dismiss':
       return state.kind === 'failed' ? { kind: 'ready' } : state
   }

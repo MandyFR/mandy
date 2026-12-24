@@ -10,7 +10,7 @@
    * A bug report from the player to the team (report.svelte.ts): what they were doing and where to answer them, both if
    * they want, and the very text that leaves, one press away. Only the press of Send sends it.
    */
-  const { report } = useStores()
+  const { report, sendsReports } = useStores()
 
   const OUTCOMES = {
     sent: 'report.sent',
@@ -39,9 +39,11 @@
 
 <div class="veil" data-testid="report">
   <div class="card" bind:this={card} role="dialog" aria-modal="true" aria-labelledby="report-title" use:modal={close}>
-    <h2 id="report-title">{t(report.crash ? 'report.title.crash' : 'report.title.manual')}</h2>
+    <h2 id="report-title">
+      {t(!report.crash ? 'report.title.manual' : sendsReports ? 'report.title.crash' : 'report.save')}
+    </h2>
     {#if !sent}
-      <p class="lead">{t('report.lead')}</p>
+      <p class="lead">{t(sendsReports ? 'report.lead' : 'report.lead_file')}</p>
 
       <label class="line" for="report-said">
         {t('report.said')}
@@ -70,7 +72,7 @@
       />
 
       <details>
-        <summary>{t('report.preview')}</summary>
+        <summary>{t(sendsReports ? 'report.preview' : 'report.preview_file')}</summary>
         {#if report.report}
           <!-- A long log scrolls, by the keyboard too. -->
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -100,6 +102,11 @@
     <div class="acts">
       {#if sent}
         <Button variant="primary" onclick={close}>{t('report.close')}</Button>
+      {:else if !sendsReports}
+        <Button variant="ghost" onclick={close}>{t(report.saved ? 'report.close' : 'report.cancel')}</Button>
+        <Button variant="primary" disabled={!report.report} onclick={() => void report.save()}>
+          {t('report.save')}
+        </Button>
       {:else}
         <Button variant="ghost" disabled={report.sending} onclick={close}>{t('report.cancel')}</Button>
         {#if stuck}

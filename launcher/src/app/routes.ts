@@ -1,7 +1,7 @@
 import type { MessageId } from '../lib/i18n/index.svelte'
 
 /** Pages in the order of the top bar. */
-export const PAGES = ['play', 'benchmark', 'setup', 'settings', 'mods', 'console'] as const
+export const PAGES = ['play', 'setup', 'settings', 'mods', 'benchmark', 'console'] as const
 export type Page = (typeof PAGES)[number]
 
 // Written out in full so that `pnpm i18n` sees every id.

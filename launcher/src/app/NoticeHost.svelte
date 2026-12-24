@@ -9,6 +9,8 @@
    * it gets a fresh 6 s once both have left (`NoticeStore.hold` / `release`; other notices wait for the player anyway).
    */
   function holdWhileRead(node: HTMLElement, id: string): { destroy(): void } {
+    // The newest is the last: seen even where the column scrolls.
+    node.scrollIntoView?.({ block: 'nearest' })
     const enter = (): void => notices.hold(id, 'pointer')
     const leave = (): void => notices.release(id, 'pointer')
     const focusIn = (): void => notices.hold(id, 'focus')
@@ -72,8 +74,8 @@
     top: var(--page-content-top);
     width: var(--side-w);
     /*
-     * The column is narrow, so a long warning or two stacked ones run tall: it ends above the help card's buttons and
-     * scrolls inside. The column takes the pointer there, so its scroll bar can be taken.
+     * The column is narrow, so a long warning or two stacked ones run tall: it ends with the side column and scrolls
+     * inside. The column takes the pointer there, so its scroll bar can be taken.
      */
     max-height: var(--setup-notice-max-h);
     overflow-y: auto;

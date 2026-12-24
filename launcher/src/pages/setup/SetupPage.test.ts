@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { render, screen, waitFor, within } from '@testing-library/svelte'
-import userEvent from '@testing-library/user-event'
+import userEvent, { type UserEvent } from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import App from '../../app/App.svelte'
 import type { Backend } from '../../lib/backend'
@@ -13,6 +13,7 @@ import type {
   PrepareState,
   RecommendReport,
   SaveSource,
+  SavesAnswer,
   SetupCheck,
 } from '../../lib/backend/types'
 import { i18n } from '../../lib/i18n/index.svelte'
@@ -187,26 +188,32 @@ describe('the head', () => {
     expect(stores.setup.problemCount).toBe(2)
   })
 
-  test('Fix all (n) runs every fix; at nothing to fix it is disabled', async () => {
+  test('Fix all (n) runs every fix', async () => {
     const { user } = await openSetup()
     const fixAll = vi.spyOn(stores.setup, 'fixAll').mockResolvedValue(undefined)
     await user.click(await screen.findByRole('button', { name: 'Fix all (2)' }))
     expect(fixAll).toHaveBeenCalledTimes(1)
   })
 
-  test('Nothing to fix is disabled and does nothing', async () => {
-    const { user } = await openSetup({ checks: ALL_OK })
-    const fixAll = vi.spyOn(stores.setup, 'fixAll').mockResolvedValue(undefined)
-    const button = await screen.findByRole('button', { name: 'Nothing to fix' })
-    expect(button).toBeDisabled()
-    await user.click(button)
-    expect(fixAll).not.toHaveBeenCalled()
+  test('with nothing to fix there is no Fix all: a dead button says less than the summary', async () => {
+    await openSetup({ checks: ALL_OK })
+    await waitFor(() => expect(screen.getByTestId('setup-summary')).toHaveTextContent('All 3 OK'))
+    expect(screen.queryByRole('button', { name: /^Fix all/ })).toBeNull()
+  })
+
+  test('what is to sort out is a group of its own, above the rest', async () => {
+    await openSetup()
+    const first = await screen.findByRole('region', { name: 'To do' })
+    expect(within(first).getByText('Windows pagefile')).toBeInTheDocument()
+    expect(within(screen.getByRole('region', { name: 'Card and driver' })).getAllByRole('listitem')).toHaveLength(1)
+    expect(document.querySelector('.checks section')).toBe(first)
   })
 
   test('a warning that only links elsewhere is not counted by Fix all', async () => {
     const link: SetupCheck = { ...HEAP, id: 'gpu', title: 'Graphics card', fix: 'Open Mandy releases', admin: false }
     await openSetup({ checks: [link] })
-    expect(await screen.findByRole('button', { name: 'Nothing to fix' })).toBeDisabled()
+    await screen.findByRole('button', { name: 'Open Mandy releases' })
+    expect(screen.queryByRole('button', { name: /^Fix all/ })).toBeNull()
   })
 
   test('Check again runs the checks again', async () => {
@@ -270,7 +277,7 @@ describe('before the checks have run', () => {
     const summary = screen.getByTestId('setup-summary')
     expect(summary).toHaveTextContent('The PC checks have not run yet. Press Check again.')
     expect(summary).not.toHaveTextContent('OK')
-    expect(screen.getByRole('button', { name: 'Nothing to fix' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: /^Fix all/ })).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Check again' }))
     await waitFor(() => expect(t.calls.pcChecks?.length).toBe(2))
   })
@@ -307,8 +314,8 @@ describe('runtime packages that do not match', () => {
   test('the row is a warning that names the package and reinstalls it by its id', async () => {
     const { user } = await openSetup({ checks: ALL_OK, packages: [mismatched], commands: NVIDIA })
     const installMany = vi.spyOn(stores.runtimes, 'installMany').mockResolvedValue(undefined)
-    await screen.findByText('Runtime files')
-    expect(row('Runtime files')).toHaveTextContent('Files do not match their SHA-256: Package dlss')
+    await screen.findByText("Mandy's components")
+    expect(row("Mandy's components")).toHaveTextContent('Files do not match their SHA-256: Package dlss')
     expect(screen.getByTestId('setup-summary')).toHaveTextContent('3 of 4 OK · 1 to fix')
     await user.click(screen.getByRole('button', { name: 'Install' }))
     expect(installMany).toHaveBeenCalledExactlyOnceWith(['dlss'])
@@ -330,16 +337,16 @@ describe('a failed install, by the packages this card uses', () => {
       },
     })
     await waitFor(() => expect(stores.hardware.current?.gpu).toBe('Sample GPU 12 GB'))
-    await screen.findByText('Runtime files')
-    await user.click(within(row('Runtime files')).getByRole('button', { name: 'Install' }))
-    await waitFor(() => expect(row('Runtime files')).toHaveTextContent('All installed'))
+    await screen.findByText("Mandy's components")
+    await user.click(within(row("Mandy's components")).getByRole('button', { name: 'Install' }))
+    await waitFor(() => expect(row("Mandy's components")).toHaveTextContent('All installed'))
     // The Agility SDK's files are changed again: Check again finds them.
     list = list.map((p) => (p.id === 'agility' ? { ...p, status: 'Installed' as const } : p))
     await user.click(screen.getByRole('button', { name: 'Check again' }))
-    await waitFor(() => expect(row('Runtime files')).toHaveTextContent('Files do not match their SHA-256'))
+    await waitFor(() => expect(row("Mandy's components")).toHaveTextContent('Files do not match their SHA-256'))
     // The last install did all it had to for this card: the row offers the install again, not the files dialog.
-    expect(within(row('Runtime files')).getByRole('button', { name: 'Install' })).toBeInTheDocument()
-    expect(within(row('Runtime files')).queryByRole('button', { name: 'Choose files…' })).not.toBeInTheDocument()
+    expect(within(row("Mandy's components")).getByRole('button', { name: 'Install' })).toBeInTheDocument()
+    expect(within(row("Mandy's components")).queryByRole('button', { name: 'Choose files…' })).not.toBeInTheDocument()
   })
 })
 
@@ -381,7 +388,7 @@ describe('the rows', () => {
   test('the shaders row is there, and shows the compiled pipelines', async () => {
     await openSetup()
     await screen.findByText('Windows pagefile')
-    expect(row('Shaders')).toHaveTextContent('All 400 pipelines compiled')
+    expect(row('Shaders')).toHaveTextContent('All ready (400)')
   })
 
   test('during the first session the shaders row is right from "The pipeline list is made" on, not at the run’s end', async () => {
@@ -400,7 +407,7 @@ describe('the rows', () => {
       preparedFor: { exeSha256: 'a'.repeat(64), gpu: 'Sample GPU 12 GB', driver: '999.99', cacheDir: 'C:\\Example' },
       ready: 400,
     })
-    await waitFor(() => expect(row('Shaders')).toHaveTextContent('All 400 pipelines compiled'))
+    await waitFor(() => expect(row('Shaders')).toHaveTextContent('All ready (400)'))
     expect(stores.run.state.kind).toBe('playing')
   })
 
@@ -493,8 +500,8 @@ describe('the rows', () => {
     await startInstallTried(t)
     const install = vi.spyOn(stores.runtimes, 'install').mockResolvedValue(undefined)
     const importFiles = vi.spyOn(stores.runtimes, 'importFiles').mockResolvedValue(undefined)
-    await screen.findByText('Runtime files')
-    expect(row('Runtime files')).toHaveTextContent('Package dlss')
+    await screen.findByText("Mandy's components")
+    expect(row("Mandy's components")).toHaveTextContent('Package dlss')
     await user.click(screen.getByRole('button', { name: 'Install' }))
     expect(install).toHaveBeenCalledExactlyOnceWith(null)
     await user.click(await screen.findByRole('button', { name: 'Choose files…' }))
@@ -505,11 +512,18 @@ describe('the rows', () => {
     const present = (id: string): Package => ({ ...missing(id), status: 'Verified' })
     // user-event installs its own clipboard when it is set up, so the spy goes on after `openSetup`.
     const clipboard = () => vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
+    /** The folders are behind a button of the row: closed until they are asked for. */
+    const openFolders = async (user: UserEvent) => {
+      const button = await screen.findByRole('button', { name: 'Folders' })
+      expect(screen.queryByRole('button', { name: 'Copy the path of the components folder' })).toBeNull()
+      await user.click(button)
+      expect(button).toHaveAttribute('aria-expanded', 'true')
+    }
 
     test('an Open button per package that is on disk calls runtimes.openFolder with its id', async () => {
       const { user } = await openSetup({ packages: [present('a'), missing('b'), present('c')] })
       const openFolder = vi.spyOn(stores.runtimes, 'openFolder').mockResolvedValue(undefined)
-      await screen.findByText('Runtime files')
+      await openFolders(user)
       expect(screen.queryByRole('button', { name: 'Open Package b' })).toBeNull()
       await user.click(screen.getByRole('button', { name: 'Open Package c' }))
       expect(openFolder).toHaveBeenCalledExactlyOnceWith('c')
@@ -517,19 +531,21 @@ describe('the rows', () => {
       expect(openFolder).toHaveBeenLastCalledWith('a')
     })
 
-    test('Copy runtime folder path writes the folder of leonida.exe and says so', async () => {
+    test('Copy the path of the components folder writes the folder of leonida.exe and says so', async () => {
       const { user } = await openSetup({ packages: [present('a')] })
       const write = clipboard()
-      await user.click(await screen.findByRole('button', { name: 'Copy runtime folder path' }))
+      await openFolders(user)
+      await user.click(await screen.findByRole('button', { name: 'Copy the path of the components folder' }))
       expect(write).toHaveBeenCalledExactlyOnceWith('C:\\Example\\Leonida')
       await waitFor(() => expect(stores.notices.items).toHaveLength(1))
-      expect(stores.notices.items[0]).toMatchObject({ tone: 'info', title: 'Copied runtime directory path.' })
+      expect(stores.notices.items[0]).toMatchObject({ tone: 'info', title: 'Path of the components folder copied.' })
     })
 
     test('the copy shows an error notice when the clipboard refuses', async () => {
       const { user } = await openSetup({ packages: [present('a')] })
       clipboard().mockRejectedValue(new Error('Clipboard blocked'))
-      await user.click(await screen.findByRole('button', { name: 'Copy runtime folder path' }))
+      await openFolders(user)
+      await user.click(await screen.findByRole('button', { name: 'Copy the path of the components folder' }))
       await waitFor(() => expect(stores.notices.items).toHaveLength(1))
       expect(stores.notices.items[0]).toMatchObject({ tone: 'error', body: 'Clipboard blocked' })
     })
@@ -537,7 +553,8 @@ describe('the rows', () => {
     test('without a leonida.exe path both are disabled and nothing is copied', async () => {
       const { user } = await openSetup({ packages: [present('a')] })
       const write = clipboard()
-      const copy = await screen.findByRole('button', { name: 'Copy runtime folder path' })
+      await openFolders(user)
+      const copy = await screen.findByRole('button', { name: 'Copy the path of the components folder' })
       expect(copy).toBeEnabled()
       await stores.settings.setPath('leonidaExe', '')
       await waitFor(() => expect(copy).toBeDisabled())
@@ -586,16 +603,17 @@ describe('CheckRow motion', () => {
     expect(item).not.toHaveClass('in')
   })
 
-  test('the folder buttons of a runtimes row are disabled while the root is missing', () => {
+  test('the folder buttons of a runtimes row are disabled while the root is missing', async () => {
     const folders = [{ id: 'a', name: 'Package a' }]
     render(CheckRow, { props: { ...base, row: { ...model, folders }, index: 0, animate: false, rootMissing: true } })
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Folders' }))
     expect(screen.getByRole('button', { name: 'Open Package a' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Copy runtime folder path' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Copy the path of the components folder' })).toBeDisabled()
   })
 
   test('a plain row has no folder buttons', () => {
     render(CheckRow, { props: { ...base, row: model, index: 0, animate: false } })
-    expect(screen.queryByRole('button', { name: 'Copy runtime folder path' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Folders' })).toBeNull()
   })
 
   test('a busy row shows its progress bar', () => {
@@ -912,6 +930,7 @@ describe('Saves', () => {
     title: null,
     auto: false,
     current: false,
+    dataDir: null,
     ...over,
   })
   const SOURCES: SaveSource[] = [
@@ -985,6 +1004,84 @@ describe('Saves', () => {
     expect(list.querySelectorAll('.auto')).toHaveLength(1)
   })
 
+  const ONLINE = source({
+    savesDir: 'C:\\Mandy\\data\\7952987A\\online\\saves-2026-12-21_213005',
+    kind: 'beforeOnline',
+    label: '2026-12-21_213005',
+    title: 'Sample chapter two',
+    copied: 1_700_000_000,
+  })
+
+  test('a copy made before an online game is named by the date of its folder, and is imported as the others', async () => {
+    const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([...SOURCES, ONLINE]) } })
+    // This PC's own time, as the folder's name has it: never the date of the save in it, which is another one.
+    const radio = await waitFor(() => within(card()).getByRole('radio', { name: /^Mon, Dec 21.*09:30/ }))
+    const row = radio.closest('label') as HTMLElement
+    expect(row.querySelector('.where')).toHaveTextContent('Before an online game · Sample chapter two')
+    expect(row.textContent?.match(/\d\d:\d\d/g)).toHaveLength(1)
+    await user.click(radio)
+    await user.click(within(card()).getByRole('button', { name: 'Import' }))
+    await waitFor(() => expect(t.calls.importSaves?.[0]?.[0]).toBe(ONLINE.savesDir))
+  })
+
+  /** What the game keeps at the most: eighteen, here one a day, given in no order. */
+  const EIGHTEEN = Array.from({ length: 18 }, (_, at) => ((at * 7) % 18) + 1).map((day) => ({
+    ...ONLINE,
+    savesDir: `C:\\Mandy\\data\\7952987A\\online\\saves-2026-12-${String(day).padStart(2, '0')}_213005`,
+    label: `2026-12-${String(day).padStart(2, '0')}_213005`,
+  }))
+
+  test('of many copies the five latest show, the older ones on demand; the other sources are never hidden', async () => {
+    const { user } = await openSetup({ commands: { findSaves: () => Promise.resolve([...EIGHTEEN, ...SOURCES]) } })
+    const more = await waitFor(() => within(card()).getByRole('button', { name: 'Show 13 older copies' }))
+    const days = () =>
+      within(card())
+        .getAllByRole('radio')
+        .map((radio) => /Dec (\d+)/.exec(radio.closest('label')?.querySelector('.name')?.textContent ?? '')?.[1])
+        .filter(Boolean)
+        .map(Number)
+    expect(days()).toEqual([18, 17, 16, 15, 14])
+    expect(within(card()).getAllByRole('radio')).toHaveLength(5 + SOURCES.length)
+
+    await user.click(more)
+    expect(days()).toEqual(Array.from({ length: 18 }, (_, at) => 18 - at))
+    expect(more).toHaveAttribute('aria-expanded', 'true')
+    // One of the old ones is chosen: it stays in sight once they are folded again.
+    await user.click(within(card()).getByRole('radio', { name: /Dec 3,/ }))
+    await user.click(within(card()).getByRole('button', { name: 'Hide the older copies' }))
+    expect(days()).toEqual([18, 17, 16, 15, 14, 3])
+    expect(within(card()).getByRole('radio', { name: /Dec 3,/ })).toBeChecked()
+  })
+
+  test('with few copies there is nothing to unfold', async () => {
+    await openSetup({ commands: { findSaves: () => Promise.resolve([...EIGHTEEN.slice(0, 5), ...SOURCES]) } })
+    await waitFor(() => expect(within(card()).getAllByRole('radio')).toHaveLength(5 + SOURCES.length))
+    expect(within(card()).queryByRole('button', { name: /older cop/ })).toBeNull()
+  })
+
+  test('what the import answers is in the player’s language: where the old saves are, or why it was refused', async () => {
+    let next: SavesAnswer = {
+      code: 'imported',
+      folder: 'C:\\Mandy\\7952987A\\saves-backup-1',
+      listed: true,
+      detail: null,
+    }
+    const { user, t } = await openSetup({
+      commands: { findSaves: () => Promise.resolve([ONLINE]), importSaves: () => Promise.resolve(next) },
+    })
+    i18n.setLang('fr')
+    const list = await waitFor(() => document.querySelector<HTMLElement>('.saves .list')!)
+    await user.click(within(list).getByRole('radio'))
+    await user.click(screen.getByRole('button', { name: 'Importer' }))
+    const said = await screen.findByText(/^Sauvegardes importées\. Celles que tu avais sont gardées dans /)
+    expect(said).toHaveTextContent('saves-backup-1')
+    expect(said).not.toHaveClass('failed')
+    next = { code: 'gameRuns', folder: null, listed: true, detail: null }
+    await user.click(screen.getByRole('button', { name: 'Importer' }))
+    expect(await screen.findByText(/^Ferme d’abord le jeu/)).toHaveClass('failed')
+    expect(t.calls.importSaves).toHaveLength(2)
+  })
+
   test('the row chosen is the one Import copies', async () => {
     const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
     const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
@@ -994,9 +1091,54 @@ describe('Saves', () => {
     expect(imp).toHaveBeenCalledExactlyOnceWith('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')
     await waitFor(() => expect(t.calls.importSaves).toHaveLength(1))
     expect(t.calls.importSaves?.[0]?.[0]).toBe('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')
-    await waitFor(() => expect(card()).toHaveTextContent('Imported 3 slots (sample).'))
+    await waitFor(() =>
+      expect(card()).toHaveTextContent(/Saves imported\. The ones you had are kept in .*saves-backup-/),
+    )
     // Looked again afterwards: Mandy's previous saves are now a copy to list.
     await waitFor(() => expect(t.calls.findSaves?.length).toBeGreaterThanOrEqual(2))
+  })
+
+  const BEFORE = source({
+    savesDir: 'D:\\Mandy 2.1\\data\\7952987A\\saves',
+    kind: 'before',
+    label: 'Games\\Mandy 2.1',
+    dataDir: 'D:\\Mandy 2.1\\data',
+  })
+  const use = () => within(card()).queryByRole('button', { name: 'Use this folder' })
+
+  test('a folder Mandy used before can be used again: asked once more, and only the setting changes', async () => {
+    const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([BEFORE, ...SOURCES]) } })
+    const old = stores.settings.config.paths.dataDir
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    // Another program's folder can only be copied from.
+    await user.click(within(list).getByRole('radio', { name: /^Another port/ }))
+    expect(use()).not.toBeInTheDocument()
+    await user.click(within(list).getByRole('radio', { name: /^Used before: Mandy 2\.1/ }))
+    await user.click(use()!)
+    const asked = within(card()).getByTestId('saves-use')
+    expect(asked).toHaveTextContent('D:\\Mandy 2.1\\data')
+    expect(asked).toHaveTextContent(`what is in ${old} stays there`)
+    // Canceled: nothing happened.
+    await user.click(within(asked).getByRole('button', { name: 'Cancel' }))
+    expect(t.calls.usableSaveFolder).toBeUndefined()
+    await user.click(use()!)
+    await user.click(within(within(card()).getByTestId('saves-use')).getByRole('button', { name: 'Use this folder' }))
+    await waitFor(() => expect(stores.settings.config.paths.dataDir).toBe('D:\\Mandy 2.1\\data'))
+    expect(t.calls.usableSaveFolder).toEqual([[BEFORE.savesDir, old]])
+    expect(t.calls.importSaves).toBeUndefined()
+    await waitFor(() => expect(card()).toHaveTextContent('Mandy now uses D:\\Mandy 2.1\\data.'))
+    await waitFor(() => expect(t.calls.findSaves?.at(-1)?.[0]).toBe('D:\\Mandy 2.1\\data'))
+  })
+
+  test('while the game runs, nothing is imported nor used', async () => {
+    const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([BEFORE]) } })
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    await user.click(within(list).getByRole('radio', { name: /^Used before/ }))
+    expect(within(card()).getByRole('button', { name: 'Import' })).toBeEnabled()
+    t.emit.status(processStatus({ message: 'Starting Play' }))
+    await waitFor(() => expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled())
+    expect(use()).toBeDisabled()
+    expect(card()).toHaveTextContent('Close the game first: it is using its saves.')
   })
 
   test('the save in use is on top in green, and the source holding the same save is tagged', async () => {
@@ -1046,7 +1188,7 @@ describe('Saves', () => {
           ),
         importSaves: () => {
           imported = true
-          return Promise.resolve('Imported 2 save files.')
+          return Promise.resolve({ code: 'imported' as const, folder: null, listed: true, detail: null })
         },
       },
     })
@@ -1064,11 +1206,18 @@ describe('Saves', () => {
     ).not.toBeNull()
   })
 
-  test('the card comes right under This PC, before the help and the game files', async () => {
-    await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+  test('the card comes right under This PC, before the help and the game files, while nothing is wrong', async () => {
+    await openSetup({ checks: [GPU], commands: { findSaves: () => Promise.resolve(SOURCES) } })
     const titles = [...document.querySelectorAll('.side section h3')].map((h) => h.textContent)
     expect(titles.indexOf('Import saves?')).toBe(1)
     expect(titles.indexOf('Import saves?')).toBeLessThan(titles.indexOf('Game files'))
+  })
+
+  test('when something is to fix, the help comes before it', async () => {
+    await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+    const titles = [...document.querySelectorAll('.side section h3')].map((h) => h.textContent)
+    expect(titles.indexOf('Something wrong?')).toBe(1)
+    expect(titles.indexOf('Import saves?')).toBe(2)
   })
 
   test('with nothing found it says so', async () => {
@@ -1090,6 +1239,65 @@ describe('Saves', () => {
     await waitFor(() => expect(within(card()).getByRole('radio', { name: /^Elsewhere/ })).toBeChecked())
     await user.click(within(card()).getByRole('button', { name: 'Import' }))
     await waitFor(() => expect(t.calls.importSaves?.[0]?.[0]).toBe('E:\\Elsewhere\\data\\7952987A\\saves'))
+  })
+
+  test('a copy picked itself is the one chosen, under its own name', async () => {
+    const { user } = await openSetup({
+      commands: { findSaves: (_data, _game, extra) => Promise.resolve(extra ? [...SOURCES, ONLINE] : SOURCES) },
+      dialogs: { pickFolder: vi.fn().mockResolvedValue(ONLINE.savesDir) },
+    })
+    await user.click(screen.getByRole('button', { name: 'Pick a folder…' }))
+    await waitFor(() => expect(within(card()).getByRole('radio', { name: /^Mon, Dec 21/ })).toBeChecked())
+  })
+
+  /** Picks folders one after the other, with `found` in the list whatever is picked. */
+  async function picking(found: SaveSource[]) {
+    const pickFolder = vi.fn<() => Promise<string | null>>()
+    const { user } = await openSetup({ commands: { findSaves: () => Promise.resolve(found) }, dialogs: { pickFolder } })
+    return async (folder: string) => {
+      pickFolder.mockResolvedValueOnce(folder)
+      await user.click(screen.getByRole('button', { name: 'Pick a folder…' }))
+      return waitFor(() => {
+        const said = card().querySelector('[role="status"]')?.textContent ?? ''
+        const chosen = within(card()).queryAllByRole('radio', { checked: true })[0]
+        expect(said !== '' || chosen !== undefined).toBe(true)
+        return said || (chosen as HTMLInputElement).value
+      })
+    }
+  }
+
+  test('a folder that gives nothing says why', async () => {
+    const pick = await picking(SOURCES)
+    expect(await pick('E:\\Pictures')).toMatch(/^Nothing to import in E:\\Pictures: pick a folder/)
+    const own = stores.settings.config.paths.dataDir
+    for (const folder of [own, `${own}\\7952987A`, `${own}\\7952987A\\saves`, own.replace(/\\data$/i, '')]) {
+      expect(await pick(folder), folder).toBe("These are Mandy's own saves already.")
+    }
+    // A copy of before an online game that lost its name, or is half made: it is no save Mandy uses.
+    for (const name of ['before the bank', 'saves-2026-12-21_213005.new']) {
+      expect(await pick(`${own}\\7952987A\\online\\${name}`)).toMatch(
+        /^This folder does not have the name of a whole copy/,
+      )
+    }
+    expect(await pick('E:\\USB\\saves-2026-12-21_213005.new')).toMatch(
+      /^This folder does not have the name of a whole copy/,
+    )
+    // A whole one with no save of the story in it, and a folder of another program's that has the same name.
+    for (const folder of [
+      `${own}\\7952987A\\online\\saves-2026-12-21_213005`,
+      'E:\\online\\maps',
+      `${own}\\7952987A\\logs`,
+    ]) {
+      expect(await pick(folder), folder).toMatch(/^Nothing to import in /)
+    }
+  })
+
+  test('a folder whose saves are in the list already: the only one is chosen, of several it says so', async () => {
+    const pick = await picking(SOURCES)
+    expect(await pick('C:\\Local\\Leonida\\d3d12')).toBe('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')
+    // A whole drive, written with its backslash.
+    expect(await pick('C:\\')).toBe('The saves found in C:\\ are in the list already: tick the one you want.')
+    expect(await pick('D:\\')).toMatch(/^Nothing to import in D:\\: /)
   })
 
   test('a folder dialog that is dismissed changes nothing', async () => {
@@ -1120,8 +1328,8 @@ describe('the Shaders row after a Compile only', () => {
     state = 'prepared'
     t.emit.stats(record)
     t.emit.status(processStatus({ kind: 'shaders', active: false, message: 'Prepare Shaders finished' }))
-    await waitFor(() => expect(row('Shaders')).toHaveTextContent('All 61,234 pipelines compiled'))
-    expect(row('Shaders')).toHaveTextContent('First preparation took 14 min 5 sec')
+    await waitFor(() => expect(row('Shaders')).toHaveTextContent('All ready (61,234)'))
+    expect(row('Shaders')).toHaveAttribute('title', 'First preparation took 14 min 5 sec')
     expect(row('Shaders')).not.toHaveTextContent('2,345')
   })
 })

@@ -8,6 +8,7 @@
   import { recommendedProfile } from '../../lib/state/recommended'
   import {
     definitionRow,
+    hasPlace,
     matches,
     rowHint,
     rowLabel,
@@ -74,8 +75,8 @@
   const otherRows = $derived(unplaced.filter((d) => !d.advanced && !d.launchOnly).map(definitionRow))
   const untested = $derived(untestedDefinitions(settings.definitions))
 
-  /** The switch of a launcher that has nobody to tell is not there. */
-  const offered = (row: LayoutRow): boolean => row.id !== 'countPlays' || stores.liveCount
+  /** The switch of a launcher that has nobody to tell is not there, nor is a row that does nothing for now. */
+  const offered = (row: LayoutRow): boolean => (row.id !== 'countPlays' || stores.liveCount) && hasPlace(row, ctx)
 
   const searching = $derived(query.trim() !== '')
   // What search shows: the rows of each tab that hold the query.
@@ -136,8 +137,11 @@
   onDestroy(() => clearTimeout(savedTimer))
 
   onMount(() => {
-    // The page shows the file as it is now.
+    // The page shows the file as it is now, and DittoSR's if it was put there since.
     void settings.loadValues()
+    void stores.ditto.refresh()
+    void stores.displays.refresh()
+    void stores.playtime.refresh()
   })
 
   // A new tab, or a search, starts at the top, with the help of its first row.

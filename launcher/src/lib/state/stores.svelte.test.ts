@@ -67,6 +67,7 @@ describe('createStores', () => {
       'prepare',
       'update',
       'fgTools',
+      'ditto',
       'recommend',
       'console',
       'motion',
@@ -129,7 +130,7 @@ describe('createStores', () => {
         },
       },
     })
-    stores.settings.setLaunch('skipIntro', !stores.settings.config.launch.skipIntro)
+    stores.settings.setLaunch('hdr', 'on')
     await stores.run.play()
     expect(order).toEqual(['saveConfig', 'startProcess'])
   })
@@ -219,7 +220,7 @@ describe('createStores', () => {
       },
     })
     await stores.recommend.refresh()
-    stores.settings.setLaunch('skipIntro', !stores.settings.config.launch.skipIntro)
+    stores.settings.setLaunch('hdr', 'on')
     const started = stores.run.play()
     // PLAY says Starting from the press; the settings are still being saved.
     expect(stores.run.state.kind).toBe('starting')

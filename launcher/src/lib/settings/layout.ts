@@ -14,9 +14,11 @@ export type FieldSource =
   | { kind: 'path'; key: keyof Paths }
   /** A settings.rs definition key (settings.ini). */
   | { kind: 'setting'; key: string }
+  /** An option kept in the file of the game's F1 menu alone (settings.rs `SKIP_INTRO`): `1`, or no line. */
+  | { kind: 'f1'; key: 'skip_intro' }
   | { kind: 'app'; key: AppKey }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
-  | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' }
+  | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' | 'givenZip' | 'playtime' }
 
 /** The sources of the rows that are not a settings.rs key. */
 type OwnSource = Exclude<FieldSource, { kind: 'setting' }>
@@ -117,7 +119,7 @@ const launch = (key: keyof LaunchOptions): OwnSource => ({ kind: 'launch', key }
 const path = (key: keyof Paths): OwnSource => ({ kind: 'path', key })
 const setting = (key: string): Extract<FieldSource, { kind: 'setting' }> => ({ kind: 'setting', key })
 const app = (key: AppKey): OwnSource => ({ kind: 'app', key })
-const action = (key: 'nvProfile' | 'clearCache' | 'shortcuts'): OwnSource => ({ kind: 'action', key })
+const action = (key: Extract<OwnSource, { kind: 'action' }>['key']): OwnSource => ({ kind: 'action', key })
 
 /** Frame generation reads Off for `default` (the setting's default) and for an explicit `off`. */
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
@@ -151,6 +153,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         label: 'settings.image.mode',
         dimWhen: UPSCALER_OFF,
       }),
+      // Beside what decides the picture's cost, not with the other textures: it is the first thing to lower on 8 GB.
       row('texture_detail', setting('texture_detail'), 'stepper'),
       row('upscaler_sharpening', setting('upscaler_sharpening'), 'stepper', { dimWhen: UPSCALER_OFF }),
       row('dlss_rr', setting('dlss_rr'), 'switch', { dimWhen: NOT_DLSS }),
@@ -181,6 +184,10 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       }),
       row('reflex', setting('reflex'), 'segmented'),
     ]),
+    section('textures', 'settings.section.textures', [
+      row('texture_sharpness', setting('texture_sharpness'), 'segmented'),
+      row('anisotropic_16', setting('anisotropic_16'), 'switch'),
+    ]),
     section('post_processing', 'settings.graphics.section.post_processing', [
       row('motion_blur', setting('motion_blur'), 'segmented'),
       row('motion_blur_limit', setting('motion_blur_limit'), 'stepper', { dimWhen: MOTION_BLUR_OFF }),
@@ -204,6 +211,18 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       own(
+        'gameDisplay',
+        launch('gameDisplay'),
+        'select',
+        { label: 'settings.graphics.gameDisplay.label', hint: 'settings.graphics.gameDisplay.hint' },
+        {
+          options: [
+            opt('last', 'settings.graphics.gameDisplay.option.last'),
+            opt('primary', 'settings.graphics.gameDisplay.option.primary'),
+          ],
+        },
+      ),
+      own(
         'resolution',
         launch('resolution'),
         'select',
@@ -222,6 +241,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
+      row('sync_interval', setting('sync_interval'), 'segmented'),
       own('hdr', launch('hdr'), 'switch', {
         label: 'settings.graphics.hdr.label',
         hint: 'settings.graphics.hdr.hint',
@@ -250,7 +270,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
     ]),
     // The trainer menu (F4), off by default: the game's F1 menu shows the same option, changed while the game runs.
     section('in_game', 'settings.paths.section.in_game', [
-      own('skipIntro', launch('skipIntro'), 'switch', {
+      own('skipIntro', { kind: 'f1', key: 'skip_intro' }, 'switch', {
         label: 'settings.paths.skipIntro.label',
         hint: 'settings.paths.skipIntro.hint',
       }),
@@ -315,10 +335,20 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         label: 'settings.paths.shortcuts.label',
         hint: 'settings.paths.shortcuts.hint',
       }),
+      own('playtime', action('playtime'), 'button', {
+        label: 'settings.launcher.playtime.label',
+        hint: 'settings.launcher.playtime.hint',
+      }),
       // Shown only by a launcher that has a relay to tell (`Bootstrap.liveCount`).
       own('countPlays', app('countPlays'), 'switch', {
         label: 'settings.launcher.countPlays.label',
         hint: 'settings.launcher.countPlays.hint',
+      }),
+    ]),
+    section('updates', 'settings.section.updates', [
+      own('givenZip', action('givenZip'), 'button', {
+        label: 'settings.launcher.givenZip.label',
+        hint: 'settings.launcher.givenZip.hint',
       }),
     ]),
   ],
@@ -332,22 +362,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         { options: WORKERS.map((count) => opt(count)) },
       ),
       row('taa', setting('taa'), 'segmented'),
-      row('sync_interval', setting('sync_interval'), 'segmented'),
       row('renderScale', setting('scaling_mode'), 'select'),
-      // The game adds the bias to its textures' sampling while DLSS or FSR scales the picture up (LEONIDA_MIP_BIAS).
-      own(
-        'textureSharpness',
-        launch('textureSharpness'),
-        'segmented',
-        { label: 'settings.advanced.textureSharpness.label', hint: 'settings.advanced.textureSharpness.hint' },
-        {
-          options: [
-            opt('default', 'settings.advanced.textureSharpness.option.default'),
-            opt('auto-soft', 'settings.advanced.textureSharpness.option.auto_soft'),
-            opt('auto', 'settings.advanced.textureSharpness.option.auto'),
-          ],
-        },
-      ),
       own('streamBudget', launch('streamBudget'), 'number', {
         label: 'settings.advanced.streamBudget.label',
         hint: 'settings.advanced.streamBudget.hint',

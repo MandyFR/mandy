@@ -260,7 +260,7 @@ describe('PLAY on the other pages', () => {
   test('is at the foot of every page but PLAY, with the state and what it starts with', async () => {
     await start()
     expect(bar()).not.toBeInTheDocument()
-    for (const name of [/^Benchmark/, /^PC Setup/, /^Settings/, /^Mods/, /^Console/]) {
+    for (const name of [/^Benchmark/, /^PC Setup/, /^Settings/, /^Mods/, /^Log/]) {
       await go(name)
       expect(within(bar()!).getByTestId('chip-text')).toHaveTextContent('Ready')
       expect(within(bar()!).getByTestId('play-bar-summary')).toHaveTextContent('Series X · 1920 × 1080 · v2.2.0')
@@ -309,7 +309,7 @@ describe('PLAY on the other pages', () => {
     expect(alert.closest('[data-notice-slot]')).not.toBeNull()
     await go(/^Play/)
     expect(screen.getByRole('alert')).toBeInTheDocument()
-    await go(/^Console/)
+    await go(/^Log/)
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })

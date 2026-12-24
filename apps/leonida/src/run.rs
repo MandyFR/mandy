@@ -201,6 +201,7 @@ pub fn run(
     leonida_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     leonida_hle::settings::load(leonida_hle::runtime::title().settings_file());
+    leonida_gpu::windowplace::remember_in(leonida_hle::runtime::title().window_file());
     crate::wide::output(&image, &hash, &original, matches!(console, Console::SeriesS))?;
     drop(original);
     crate::folders::try_all(

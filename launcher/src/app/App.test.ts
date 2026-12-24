@@ -110,20 +110,20 @@ describe('tabs', () => {
     const tabs = screen.getAllByRole('tab')
     expect(tabs).toHaveLength(6)
     expect(tabs[0]).toHaveAccessibleName('Play')
-    expect(tabs[1]).toHaveAccessibleName('Benchmark')
-    expect(tabs[2]).toHaveAccessibleName(/^PC Setup/)
-    expect(tabs[3]).toHaveAccessibleName('Settings')
-    expect(tabs[4]).toHaveAccessibleName('Mods')
-    expect(tabs[5]).toHaveAccessibleName('Console')
+    expect(tabs[1]).toHaveAccessibleName(/^PC Setup/)
+    expect(tabs[2]).toHaveAccessibleName('Settings')
+    expect(tabs[3]).toHaveAccessibleName('Mods')
+    expect(tabs[4]).toHaveAccessibleName('Benchmark')
+    expect(tabs[5]).toHaveAccessibleName('Log')
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Play')
   })
 
-  test('clicking Console shows the console tab panel', async () => {
+  test('clicking Log shows the log’s tab panel', async () => {
     await startPlain()
-    await userEvent.setup().click(screen.getByRole('tab', { name: 'Console' }))
-    expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Console')
-    expect(screen.getByRole('tab', { name: 'Console' })).toHaveAttribute('aria-selected', 'true')
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Log' }))
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Log')
+    expect(screen.getByRole('tab', { name: 'Log' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tab', { name: 'Play' })).toHaveAttribute('aria-selected', 'false')
   })
 
@@ -132,15 +132,15 @@ describe('tabs', () => {
     const user = userEvent.setup()
     screen.getByRole('tab', { name: 'Play' }).focus()
     await user.keyboard('{ArrowRight}')
-    expect(screen.getByRole('tab', { name: 'Benchmark' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: /^PC Setup/ })).toHaveAttribute('aria-selected', 'true')
     await user.keyboard('{ArrowLeft}{ArrowLeft}')
-    expect(screen.getByRole('tab', { name: 'Console' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: 'Log' })).toHaveAttribute('aria-selected', 'true')
   })
 
   test('a tab points only at a panel that is there: the selected tab at the one panel shown', async () => {
     await startPlain()
     const user = userEvent.setup()
-    for (const name of ['Play', /PC Setup/, 'Settings', 'Console']) {
+    for (const name of ['Play', /PC Setup/, 'Settings', 'Log']) {
       await user.click(screen.getByRole('tab', { name }))
       for (const tab of screen.getAllByRole('tab')) {
         const controls = tab.getAttribute('aria-controls')
@@ -164,6 +164,15 @@ describe('tabs', () => {
     await userEvent.setup().click(screen.getByRole('tab', { name: 'Settings' }))
     expect(start).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Settings')
+  })
+
+  // They jumped by 88 px between PLAY and the other pages, and were off the middle by what the right side held.
+  test('the tabs are in the middle of the window, at the same place on every page: two sides of one fixed width', () => {
+    // jsdom keeps no grid it cannot resolve: the source is what says there is one for every page, and none for PLAY.
+    const css = readFileSync(join(process.cwd(), 'src', 'app', 'TopBar.svelte'), 'utf8')
+    const grids = css.match(/grid-template-columns:[^;]*/g) ?? []
+    expect(grids).toEqual(['grid-template-columns: var(--topbar-side-w) minmax(0, 1fr) var(--topbar-side-w)'])
+    expect(css).toMatch(/\.tabs-slot \{[^}]*justify-content: center/)
   })
 
   // withViewTransition replays a press lost to a page change only where what was seen is what the click would hit.
@@ -237,7 +246,7 @@ describe('theme and motion', () => {
     await startSkippingIntro()
     expect(document.documentElement.dataset.motion).toBe('on')
     expect(document.querySelector('video')?.paused).toBe(false)
-    await userEvent.setup().click(screen.getByRole('tab', { name: 'Console' }))
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Log' }))
     expect(document.querySelector('video')?.paused).toBe(true)
     await userEvent.setup().click(screen.getByRole('tab', { name: 'Play' }))
     expect(document.querySelector('video')?.paused).toBe(false)
@@ -275,7 +284,7 @@ describe('theme and motion', () => {
     await userEvent.setup().click(screen.getByRole('tab', { name: /PC Setup/ }))
     expect(frame).toHaveAttribute('data-page', 'setup')
     expect(document.querySelector('.still.setup')).not.toBeNull()
-    await userEvent.setup().click(screen.getByRole('tab', { name: 'Console' }))
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Log' }))
     expect(document.querySelector('.still.console')).not.toBeNull()
     expect(document.querySelector('.still.setup')).toBeNull()
   })
@@ -379,7 +388,7 @@ describe('intro', () => {
 
   test('a tab is not followed while the intro plays (a click alone, without the press that skips it)', async () => {
     await start()
-    fireEvent.click(screen.getByRole('tab', { name: 'Console' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Log' }))
     expect(screen.getByRole('tab', { name: 'Play' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByTestId('app-frame')).toHaveAttribute('data-page', 'play')
   })
@@ -463,14 +472,14 @@ describe('setup badge and live dot', () => {
     expect(screen.queryByTestId('setup-badge')).not.toBeInTheDocument()
   })
 
-  test('the live dot on Console exists only while a run is active, and blinks as a loop', async () => {
+  test('the live dot on Log exists only while a run is active, and blinks as a loop', async () => {
     const t = await startPlain()
     expect(screen.queryByTestId('live-dot')).not.toBeInTheDocument()
     t.emit.status(processStatus({ message: 'Starting Play' }))
     flushSync()
     const dot = screen.getByTestId('live-dot')
     expect(dot).toHaveClass('loop')
-    expect(screen.getByRole('tab', { name: 'Console' })).toContainElement(dot)
+    expect(screen.getByRole('tab', { name: 'Log' })).toContainElement(dot)
     t.emit.status(processStatus({ active: false, message: 'Stopped' }))
     flushSync()
     expect(screen.queryByTestId('live-dot')).not.toBeInTheDocument()
@@ -730,9 +739,7 @@ describe('version and update', () => {
       releaseName: '',
       releaseUrl: '',
       notes: '',
-      assetUrl: null,
       assetSize: null,
-      checksumsUrl: null,
     }
     await startPlain({
       commands: {
@@ -765,17 +772,19 @@ describe('version and update', () => {
     expect(alert).toHaveTextContent('offline')
   })
 
-  test('GitHub out of reach: no update on offer, and a click says why', async () => {
+  test('no host in reach: no update on offer, and a click says why', async () => {
     const gone =
-      '[github-unreachable] GitHub cannot be reached. Try again later: Connecting to https://api.github.com/x'
+      '[unreachable] at git.forge.example/team/mandy;: [unreachable] No place can be reached: Connecting to https://x'
     await startPlain({ commands: { checkUpdate: () => Promise.reject(new Error(gone)) } })
     await waitFor(() => expect(stores.update.state.kind).toBe('failed'))
     expect(screen.queryByTestId('update-pill')).not.toBeInTheDocument()
     await userEvent.setup().click(screen.getByRole('button', { name: 'v2.0.0' }))
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('Could not check for updates')
-    expect(alert).toHaveTextContent("GitHub, where Mandy's versions are published, cannot be reached.")
-    expect(alert).not.toHaveTextContent('github-unreachable')
+    // Said, and not as an error: the game needs none of them.
+    const notice = (await screen.findByText(/^Mandy’s sites do not answer\./)).closest('.notice')
+    expect(notice).toHaveTextContent('You can play as usual.')
+    expect(notice).toHaveTextContent('The last known addresses: git.forge.example/team/mandy')
+    expect(notice).not.toHaveTextContent('[unreachable]')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
 
@@ -945,18 +954,18 @@ describe('the notice column, through the styles', () => {
     const host = getComputedStyle(screen.getByTestId('notice-host'))
     const side = getComputedStyle(document.querySelector('.setup .side') as HTMLElement)
     expect([host.top, host.right, host.width]).toEqual([side.top, side.right, side.width])
-    expect([host.top, host.right, host.width]).toEqual(['178px', '50px', '262px'])
+    expect([host.top, host.right, host.width]).toEqual(['164px', '50px', '288px'])
   })
 
-  // In that 262 px column the gave-up warning alone was 211 px tall in English and 286 px in German, and two stacked
-  // notices 399 and 528 px (Edge, 1040 x 700): they covered the help card's buttons (Copy PC info from 395 px down).
-  // The column ends above them, at This PC and the help card's title, and a taller stack scrolls inside it.
-  test('on PC SETUP a tall stack of notices scrolls in a column that ends above the help card’s buttons', async () => {
+  // In a side column of 262 px the gave-up warning alone was 211 px tall in English and 286 px in German, and two stacked
+  // notices 399 and 528 px (Edge, 1040 x 700). The column ended after 190 px: PLAY's question about missing files had
+  // its button below. It ends with the side column, above the bar, and a taller stack scrolls inside it.
+  test('on PC SETUP a tall stack of notices scrolls in a column as tall as the side column', async () => {
     await startPlain()
     await userEvent.setup().click(screen.getByRole('tab', { name: /PC Setup/ }))
     await screen.findByRole('heading', { name: 'PC Setup' })
     const host = getComputedStyle(screen.getByTestId('notice-host'))
-    expect([host.maxHeight, host.overflowY]).toEqual(['190px', 'auto'])
+    expect([host.maxHeight, host.overflowY]).toEqual(['calc(100% - 244px)', 'auto'])
     // Its scroll bar can be taken: the column itself takes the pointer there (it lets it through elsewhere).
     expect(host.pointerEvents).toBe('auto')
   })
@@ -965,12 +974,12 @@ describe('the notice column, through the styles', () => {
   // There it starts at the log's own top, under the head and the filters' row: a notice covers log lines only.
   test('on CONSOLE the column starts at the log’s top, so a notice never covers Copy, Clear or the filters', async () => {
     await startPlain()
-    await userEvent.setup().click(screen.getByRole('tab', { name: 'Console' }))
-    await screen.findByRole('heading', { name: 'Console' })
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Log' }))
+    await screen.findByRole('heading', { name: 'Log' })
     const host = getComputedStyle(screen.getByTestId('notice-host'))
     const log = getComputedStyle(screen.getByTestId('console-log').parentElement as HTMLElement)
     expect([host.top, host.right]).toEqual([log.top, log.right])
-    expect([host.top, host.right, host.width]).toEqual(['234px', '50px', '470px'])
+    expect([host.top, host.right, host.width]).toEqual(['210px', '50px', '470px'])
   })
 })
 
@@ -1042,7 +1051,7 @@ describe('runtimes that install themselves', () => {
     // On the package's row, and beside PLAY, which waits for it.
     expect(await screen.findAllByText('Installing sample_b…')).toHaveLength(2)
     finish()
-    expect(await screen.findByText('Runtimes installed and verified.')).toBeInTheDocument()
+    expect(await screen.findByText('Components installed and verified.')).toBeInTheDocument()
     expect(await screen.findByText('All installed')).toBeInTheDocument()
   })
 
@@ -1063,13 +1072,13 @@ describe('runtimes that install themselves', () => {
     await vi.advanceTimersByTimeAsync(0)
     flushSync()
     const notice = within(screen.getByTestId('notice-host')).getByRole('status')
-    expect(notice).toHaveTextContent('Runtimes installed and verified.')
+    expect(notice).toHaveTextContent('Components installed and verified.')
     expect(within(notice).queryByRole('button', { name: /^(?!Dismiss$)/ })).toBeNull()
     await vi.advanceTimersByTimeAsync(5999)
     flushSync()
-    expect(screen.getByText('Runtimes installed and verified.')).toBeInTheDocument()
+    expect(screen.getByText('Components installed and verified.')).toBeInTheDocument()
     await vi.advanceTimersByTimeAsync(1)
     flushSync()
-    expect(screen.queryByText('Runtimes installed and verified.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Components installed and verified.')).not.toBeInTheDocument()
   })
 })

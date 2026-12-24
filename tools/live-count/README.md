@@ -64,8 +64,8 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
    touch these four names and nothing else.
 3. The channels' ids in `wrangler.toml`. For bug reports, a private text channel where the bot has View channel, Send
    messages, Create public threads, Send messages in threads and Attach files.
-4. In this folder: `npx wrangler login`, then `npx wrangler deploy`. The address it prints, plus `/v1/play`, is what the
-   launcher is built with.
+4. In this folder: `npx wrangler login`, then `npx wrangler deploy`. The address it prints, with a `/` at its end, is
+   the `relay` line of the file the launcher is built with ([where-is-mandy.md](../../docs/where-is-mandy.md)).
 5. `npx wrangler secret put DISCORD_BOT_TOKEN`, and paste the bot's token. It is a secret: it goes there and nowhere
    else, never in the repository or the launcher.
 

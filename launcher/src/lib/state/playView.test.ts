@@ -15,6 +15,7 @@ import {
   compileSteps,
   headlineId,
   mmss,
+  neverOpened,
   notOpacity,
   quickSummary,
   recommendFailureBody,
@@ -264,12 +265,53 @@ describe('the crash notice text', () => {
     expect(crashBody(failed(), false)).toBe('The graphics driver reset (0x887A0005).')
   })
 
+  test('a lost card says why in Windows’ name for it; NVIDIA’s own compiler is told apart', () => {
+    const removed = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
+    expect(crashBody(failed({ removed }), false)).toBe(
+      `The graphics driver reset (0x887A0005). Windows gives this reason: ${removed}.`,
+    )
+    expect(crashBody(failed({ reason: 'access_violation', nvidiaCompiler: true }), false)).toMatch(
+      /^The game crashed in the shader compiler of NVIDIA’s driver, a fault known in version 621\.47\./,
+    )
+  })
+
   test('the mods the game had loaded are named, after any reason', () => {
     const mods = ['one', 'two']
     const advice = 'Mods were loaded (one, two): try once without them first, a mod can cause this.'
     expect(crashBody(failed({ mods }), false)).toBe(`The graphics driver reset (0x887A0005). ${advice}`)
     expect(crashBody(failed({ mods, reason: 'other' }), false)).toBe(`The backend says so. ${advice}`)
     expect(crashBody(failed({ mods: [] }), false)).toBe('The graphics driver reset (0x887A0005).')
+  })
+
+  test('what the game itself gave up with comes before any general sentence', () => {
+    const said = 'the disk is full'
+    for (const reason of ['other', 'unsupported_gpu'] as const)
+      expect(crashBody(failed({ reason, said, playedSecs: 1 }), false)).toBe('The game says: the disk is full.')
+    // An older game says nothing.
+    expect(crashBody(failed({ reason: 'unsupported_gpu' }), false)).toBe(
+      'This graphics card does not support hardware ray tracing.',
+    )
+  })
+
+  test('a leonida.exe that Windows does not start is told as that, with where to look', () => {
+    const message = 'Starting leonida.exe: Access is denied. (os error 5)'
+    const backend = readFileSync(join('src-tauri', 'src', 'process.rs'), 'utf8')
+    expect(backend).toContain('command.spawn().context("Starting leonida.exe")')
+    const run = failed({ reason: 'other', message, playedSecs: 0 })
+    expect(neverOpened(run, false)).toBe(true)
+    expect(crashBody(run, false)).toBe(
+      'Windows did not start leonida.exe: Access is denied. It is often the antivirus, or a damaged file: look in its quarantine, or install Mandy again.',
+    )
+    i18n.setLang('fr')
+    expect(crashBody(run, false)).toMatch(/^Windows n’a pas lancé leonida\.exe\s: Access is denied\. C’est souvent/)
+  })
+
+  test('a game that gave up before it played never opened', () => {
+    expect(neverOpened(failed(), false)).toBe(false)
+    expect(neverOpened(failed({ said: 'the disk is full' }), false)).toBe(true)
+    expect(neverOpened(failed({ said: 'the disk is full' }), true)).toBe(false)
+    expect(neverOpened(failed({ reason: 'unsupported_gpu' }), true)).toBe(true)
+    expect(neverOpened(failed({ refused: true }), false)).toBe(true)
   })
 
   test('in French the minutes keep a no-break space', () => {
@@ -295,7 +337,7 @@ describe('the crash notice text', () => {
 
   test('a refused start without a reason says no reason was given, never a crash sentence', () => {
     const refused = failed({ reason: 'other', message: '', playedSecs: null, refused: true })
-    const generic = 'No reason was given. The console may say more.'
+    const generic = 'No reason was given. The log may say more.'
     expect(crashBody(refused, false)).toBe(generic)
     expect(crashBody({ ...refused, message: '  \n ' }, false)).toBe(generic)
     expect(crashBody(refused, false)).not.toBe('The game closed with an error.')
@@ -304,7 +346,17 @@ describe('the crash notice text', () => {
       'An operation is already running',
     )
     i18n.setLang('fr')
-    expect(crashBody(refused, false)).toBe('Aucune raison n’a été donnée. La console en dit peut-être plus.')
+    expect(crashBody(refused, false)).toBe('Aucune raison n’a été donnée. Le journal en dit peut-être plus.')
+  })
+
+  test('a start refused because something installs says so in the language', () => {
+    const message = '[installing] Mandy is installing something: start again when it is done'
+    const refused = failed({ reason: 'other', message, playedSecs: null, refused: true })
+    expect(crashBody(refused, false)).toBe(
+      'Mandy is installing something: an update, components or a mod. Start again when it is done.',
+    )
+    i18n.setLang('fr')
+    expect(crashBody(refused, false)).toMatch(/^Mandy installe quelque chose\s: une mise à jour, /)
   })
 
   // 0xC0000409 is a fail-fast (the game ended itself at once): memory running out and the integrated GPU are common

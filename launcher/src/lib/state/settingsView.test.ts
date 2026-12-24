@@ -7,6 +7,7 @@ import { SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings
 import { TEST_LAUNCH, testConfig } from './fixtures/testConfig'
 import {
   definitionRow,
+  hasPlace,
   rowState,
   searchRows,
   settingChoices,
@@ -56,13 +57,13 @@ describe('tabModifiedCount', () => {
   test('every tab counts exactly the rows its markers show as changed', () => {
     const config = testConfig()
     config.launch.console = 'series-s'
-    config.launch.skipIntro = false
     config.launch.subrenderWorkers = 6
     const ctx = context({
       config,
-      values: { upscaler: 'dlss', frame_rate: '60' },
+      values: { upscaler: 'dlss', frame_rate: '60', 'menu_style.skip_intro': '1' },
       app: { language: 'fr', theme: 'ocean', uiSize: 1.15 },
     })
+    expect(rowState(row('skipIntro'), ctx)).toMatchObject({ value: true, isDefault: false })
     for (const tab of TABS) {
       const marked = SETTINGS_LAYOUT[tab]
         .flatMap((section) => section.rows)
@@ -115,6 +116,27 @@ describe('tabModifiedCount', () => {
     const config = testConfig()
     config.launch.advanced = '  \n '
     expect(tabModifiedCount('advanced', context({ config }))).toBe(0)
+  })
+})
+
+describe('a row that does nothing for now has no place', () => {
+  const at = (advanced: string, values: Record<string, string> = {}) => {
+    const config = testConfig()
+    return context({ config: { ...config, launch: { ...config.launch, advanced } }, values })
+  }
+
+  test('the sync interval only shows without a frame-rate cap', () => {
+    for (const frame_rate of ['default', '30', 'unlimited'])
+      expect(hasPlace(row('sync_interval'), at('', { frame_rate }))).toBe(false)
+    expect(hasPlace(row('sync_interval'), at('LEONIDA_FRAME_RATE=60'))).toBe(false)
+    expect(hasPlace(row('sync_interval'), at('LEONIDA_FRAME_RATE=0'))).toBe(true)
+    expect(hasPlace(row('frame_rate'), at(''))).toBe(true)
+  })
+
+  test('nor is it counted as changed', () => {
+    const values = { sync_interval: '2' }
+    expect(tabModifiedCount('display', at('', values))).toBe(0)
+    expect(tabModifiedCount('display', at('LEONIDA_FRAME_RATE=0', values))).toBe(1)
   })
 })
 
@@ -223,8 +245,8 @@ describe('searchRows', () => {
     const hits = find('frame')
     expect(hits.map((h) => h.tab)).toEqual(['image', 'display', 'advanced'])
     expect(hits.find((h) => h.tab === 'image')!.rows.map((r) => r.id)).toContain('frame_generation')
-    expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual(['frame_rate'])
-    expect(hits.find((h) => h.tab === 'advanced')!.rows.map((r) => r.id)).toEqual(['workers', 'sync_interval'])
+    expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual(['frame_rate', 'sync_interval'])
+    expect(hits.find((h) => h.tab === 'advanced')!.rows.map((r) => r.id)).toEqual(['workers'])
     expect(find('zzzzz')).toEqual([])
   })
 

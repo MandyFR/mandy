@@ -240,8 +240,6 @@
   }
   .src {
     font: var(--fw-label) var(--fs-source) / var(--lh-source) var(--font-sans);
-    letter-spacing: var(--tracking-source);
-    text-transform: uppercase;
     color: var(--sub);
   }
   .sys {

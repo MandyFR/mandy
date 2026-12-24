@@ -2,8 +2,10 @@
   import { t } from '../../lib/i18n/index.svelte'
   import { PROFILE_IDS, profileSettings, type ProfileId } from '../../lib/settings/profiles'
   import { settingValue } from '../../lib/settings/rules'
+  import { PS5_PRO } from '../../lib/settings/profile'
   import { useStores } from '../../lib/state/context'
   import { recommendedProfile } from '../../lib/state/recommended'
+  import { knownDefault } from '../../lib/state/settingsView'
   import { PROFILE_LABEL, modeLabel, presetLabel, upscalerName } from '../../lib/state/upscalingLabel'
   import { fit } from '../../lib/ui/fit'
   import { useTouch } from './saveContext'
@@ -40,6 +42,22 @@
 
   /** Nothing of the player's own was replaced, and a profile is on: there is nothing to go back to. */
   const nothingKept = $derived(active !== null && !settings.hasOwnSettings)
+
+  /** What a click on the player's own card puts back, written as on the other cards. */
+  const kept = $derived.by(() => {
+    const own = active === null ? null : settings.ownSettings
+    if (!own) return null
+    const upscaler = own.upscaler ?? 'default'
+    const name = upscalerName(upscaler, hardware.current)
+    const byDefault = knownDefault(settings.definitions.find((d) => d.key === 'upscaler_mode'))
+    const mode = own.upscaler_mode === undefined || own.upscaler_mode === 'default' ? byDefault : own.upscaler_mode
+    const less = Number.parseInt(own.texture_detail ?? '', 10)
+    const preset = presetLabel(own.picture_preset === PS5_PRO ? PS5_PRO : (own.console ?? 'series-s'))
+    return {
+      preset: less > 0 ? `${preset} · ${t('settings.profile.textures', { level: `−${less}` })}` : preset,
+      mode: upscaler === 'off' ? t('settings.profile.no_upscaling') : mode === null ? name : modeLabel(name, mode),
+    }
+  })
 
   function choose(id: ProfileId): void {
     settings.applyProfile(id, hardware.current)
@@ -82,18 +100,21 @@
     aria-labelledby="profile-custom"
     aria-describedby="profile-custom-is"
     data-profile="custom"
+    title={kept ? t('settings.profile.custom_kept') : undefined}
     disabled={nothingKept}
     onclick={own}
   >
     <span class="name" id="profile-custom" use:fit={t('settings.profile.custom')}>{t('settings.profile.custom')}</span>
     <span class="is" id="profile-custom-is">
-      <span class="line two">
-        {active === null
-          ? t('settings.profile.custom_now')
-          : nothingKept
-            ? t('settings.profile.custom_none')
-            : t('settings.profile.custom_kept')}
-      </span>
+      {#if kept}
+        <span class="advised back">{t('settings.profile.custom_back')}</span>
+        <span class="line">{kept.preset}</span>
+        <span class="line">{kept.mode}</span>
+      {:else}
+        <span class="line two">
+          {active === null ? t('settings.profile.custom_now') : t('settings.profile.custom_none')}
+        </span>
+      {/if}
     </span>
   </button>
 </div>
@@ -141,7 +162,8 @@
   .own .name {
     color: var(--mute);
   }
-  .own.on .name {
+  .own.on .name,
+  .own:not(:disabled) .name {
     color: var(--fg);
   }
   .line {
@@ -178,32 +200,11 @@
     line-height: 16px;
     color: var(--ok);
   }
-  /* The chosen one has the PLAY button's cut frame: the gradient, and the card over all of it but the edge. */
+  .advised.back {
+    color: var(--fg);
+  }
   .on {
-    background: none;
-    box-shadow: none;
-    isolation: isolate;
-  }
-  .on::before,
-  .on::after {
-    --cut: var(--profile-cut);
-    content: '';
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    background: var(--grad);
-    clip-path: polygon(
-      var(--cut) 0,
-      100% 0,
-      100% calc(100% - var(--cut)),
-      calc(100% - var(--cut)) 100%,
-      0 100%,
-      0 var(--cut)
-    );
-  }
-  .on::after {
-    --cut: calc(var(--profile-cut) - 0.9px);
-    inset: 1.5px;
     background: var(--surface-profile-on);
+    box-shadow: inset 0 0 0 2px var(--accent);
   }
 </style>

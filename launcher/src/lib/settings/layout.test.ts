@@ -50,10 +50,10 @@ describe('the tabs', () => {
   test('hold their sections, in order', () => {
     const titles = Object.fromEntries(TABS.map((tab) => [tab, SETTINGS_LAYOUT[tab].map((s) => s.id)]))
     expect(titles).toEqual({
-      image: ['quality', 'smoothness', 'post_processing'],
+      image: ['quality', 'smoothness', 'textures', 'post_processing'],
       display: ['screen'],
       paths: ['folders', 'in_game', 'driver'],
-      launcher: ['appearance', 'behaviour'],
+      launcher: ['appearance', 'behaviour', 'updates'],
       advanced: ['engine', 'overrides', 'launch_options'],
     })
   })
@@ -103,8 +103,16 @@ describe('the rows', () => {
   })
   test('Display mode and HDR are launch rows of Display, the game’s default first', () => {
     const display = rowsOf('display')
-    expect(display.map((r) => r.id)).toEqual(['displayMode', 'resolution', 'frame_rate', 'hdr', 'gamma'])
-    const [mode, , , hdr] = display
+    expect(display.map((r) => r.id)).toEqual([
+      'displayMode',
+      'gameDisplay',
+      'resolution',
+      'frame_rate',
+      'sync_interval',
+      'hdr',
+      'gamma',
+    ])
+    const [mode, , , , , hdr] = display
     expect(mode).toMatchObject({ source: { kind: 'launch', key: 'displayMode' }, control: 'segmented' })
     expect(hdr).toMatchObject({ source: { kind: 'launch', key: 'hdr' }, control: 'switch' })
     expect(mode!.options!.map((o) => o.value)).toEqual(['default', 'borderless', 'windowed'])
@@ -113,11 +121,30 @@ describe('the rows', () => {
   test('the trainer menu (F4) is the setting row of Game & Paths › In game, off by default in settings.rs', () => {
     const inGame = SETTINGS_LAYOUT.paths.find((section) => section.id === 'in_game')!.rows
     expect(inGame.map((r) => [r.id, r.source, r.control])).toEqual([
-      ['skipIntro', { kind: 'launch', key: 'skipIntro' }, 'switch'],
+      ['skipIntro', { kind: 'f1', key: 'skip_intro' }, 'switch'],
       ['trainer', { kind: 'setting', key: 'trainer' }, 'switch'],
     ])
     expect(definitionKeys).toContain('trainer')
     expect(rust).toMatch(/Target::Trainer => Some\("off"\)/)
+  })
+  test('the detail of textures is with the picture’s quality, seen without scrolling: it is what 8 GB cards lower', () => {
+    const rows = SETTINGS_LAYOUT.image.find((section) => section.id === 'quality')!.rows
+    expect(rows.slice(0, 4).map((r) => r.id)).toEqual(['console', 'upscaler', 'upscaler_mode', 'texture_detail'])
+  })
+  test('the other textures are together on Image: the game’s own sharpness (the one of F1), the 16x filtering', () => {
+    const rows = SETTINGS_LAYOUT.image.find((section) => section.id === 'textures')!.rows
+    expect(rows.map((r) => [r.source, r.control])).toEqual([
+      [{ kind: 'setting', key: 'texture_sharpness' }, 'segmented'],
+      [{ kind: 'setting', key: 'anisotropic_16' }, 'switch'],
+    ])
+    expect(rust).toMatch(
+      /TEXTURE_SHARPNESS: &\[Choice\] = &\[c\("off", 0\.0\), c\("soft", 1\.0\), c\("full", 2\.0\)\];/,
+    )
+    expect(rust).toMatch(/Target::TextureSharpness => Some\("soft"\)/)
+    expect(rust).toMatch(/Target::Anisotropic16 => Some\("on"\)/)
+    // The launcher's own option of that name, passed as LEONIDA_MIP_BIAS until 2.2.0, is gone: one row says it.
+    const named = allRows.filter(({ row }) => en[row.label as keyof typeof en] === 'Texture sharpness')
+    expect(named.map(({ row }) => row.id)).toEqual(['texture_sharpness'])
   })
   test('the two buttons of "Driver and cache" are action rows: no value, no options', () => {
     const driver = SETTINGS_LAYOUT.paths.find((section) => section.id === 'driver')!.rows
@@ -150,7 +177,6 @@ describe('the rows', () => {
     // PS5 Pro is no console the backend knows: the Series X with one line of settings.ini (`graphicsPreset`).
     expect(values('console')).toEqual([...LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices!, 'ps5-pro'])
     expect(values('dlssPreset')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssPreset')!.choices)
-    expect(values('textureSharpness')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'textureSharpness')!.choices)
     expect(values('displayMode')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'displayMode')!.choices)
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
     expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de', 'ru'])

@@ -9,6 +9,7 @@
   import { dueNews, latestNews, type News } from '../lib/news'
   import { withViewTransition } from '../lib/ui/viewTransition'
   import Intro from './Intro.svelte'
+  import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
   import NewsDialog from './NewsDialog.svelte'
   import NoticeHost from './NoticeHost.svelte'
@@ -118,6 +119,20 @@
     return () => delete root.dataset.motion
   })
 
+  // A Mandy zip dropped anywhere on the window.
+  $effect(() => {
+    let gone = false
+    let unlisten: (() => void) | undefined
+    void stores.window
+      .onFiles((drag) => stores.givenZip.drag(drag))
+      .then((stop) => (gone ? stop() : (unlisten = stop)))
+      .catch(() => {})
+    return () => {
+      gone = true
+      unlisten?.()
+    }
+  })
+
   $effect(() => {
     const onResize = () => (size = { width: window.innerWidth, height: window.innerHeight })
     window.addEventListener('resize', onResize)
@@ -160,6 +175,7 @@
   {:else if !introing && news}
     <NewsDialog {news} updated={!reopened} onclose={closeNews} />
   {/if}
+  {#if !introing}<GivenZipPrompt />{/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />
   {/if}

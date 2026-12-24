@@ -15,25 +15,43 @@ function mod(id: string, over: Partial<ModStatus> = {}): ModStatus {
     kind: 'menu',
     version: 'v1',
     repo: `https://github.com/someone/${id}`,
+    licence: 'MIT',
+    pitch: { en: text, fr: text, de: text, es: text, pt: text, ru: text },
     description: { en: text, fr: text, de: text, es: text, pt: text, ru: text },
+    key: null,
+    clashes: [],
+    latest: null,
+    tried: null,
+    waits: null,
     needs: [],
+    needsMods: [],
     missingNeeds: [],
+    missingMods: [],
     size: 10,
     pending: false,
     state: 'notInstalled',
     installedVersion: null,
     changed: [],
+    files: [],
+    off: false,
     ...over,
   }
 }
 
-const report = (mods: ModStatus[]): ModsReport => ({ folder: 'C:/game/mods', mods })
+const report = (mods: ModStatus[]): ModsReport => ({
+  folder: 'C:/game/mods',
+  mods,
+  others: [],
+  profiles: { active: 'Default', saved: ['Photos'], pending: false },
+})
 
 function setup(
   over: {
     modsStatus?: Commands['modsStatus']
     installMod?: Commands['installMod']
     removeMod?: Commands['removeMod']
+    checkModRelease?: Commands['checkModRelease']
+    modProfile?: Commands['modProfile']
     processActive?: boolean
     runtimesBusy?: boolean
     leonidaExe?: string
@@ -56,18 +74,35 @@ function setup(
   )
   const removeMod = vi.fn(over.removeMod ?? (() => Promise.resolve({ report: report([mod('ready')]), kept: [] })))
   const openModPage = vi.fn(() => Promise.resolve())
+  const checkModRelease = vi.fn(over.checkModRelease ?? (() => Promise.resolve({ tag: 'v2', newer: true })))
+  const switchMods = vi.fn((_exe: string, _files: string[], on: boolean) =>
+    Promise.resolve({ report: report([mod('ready', { state: 'installed', files: ['a.dll'], off: !on })]), kept: [] }),
+  )
+  const modProfile = vi.fn(over.modProfile ?? (() => Promise.resolve({ report: report([mod('ready')]), kept: [] })))
   const notify = vi.fn()
   const config = testConfig()
   if (over.leonidaExe !== undefined) config.paths.leonidaExe = over.leonidaExe
   const store = new ModsStore({
-    commands: { modsStatus, installMod, removeMod, openModPage },
+    commands: { modsStatus, installMod, removeMod, openModPage, checkModRelease, switchMods, modProfile },
     events,
     config: () => config,
     processActive: () => over.processActive ?? false,
     runtimesBusy: () => over.runtimesBusy ?? false,
     notify,
   })
-  return { store, modsStatus, installMod, removeMod, openModPage, notify, handlers, off }
+  return {
+    store,
+    modsStatus,
+    installMod,
+    removeMod,
+    openModPage,
+    checkModRelease,
+    switchMods,
+    modProfile,
+    notify,
+    handlers,
+    off,
+  }
 }
 
 beforeEach(() => i18n.setLang('en'))
@@ -118,8 +153,8 @@ describe('ModsStore', () => {
   test('a mod without a checked hash is never sent to the backend', async () => {
     const s = setup()
     await s.store.refresh()
-    await s.store.install('soon')
-    await s.store.install('unknown')
+    expect(await s.store.install('soon')).toBe(false)
+    expect(await s.store.install('unknown')).toBe(false)
     expect(s.installMod).not.toHaveBeenCalled()
   })
 
@@ -144,6 +179,23 @@ describe('ModsStore', () => {
     expect(s.modsStatus).toHaveBeenCalledTimes(2)
   })
 
+  test('no internet, or a game this launcher did not start, is said in the player’s language', async () => {
+    const said = async (message: string) => {
+      const s = setup({ installMod: () => Promise.reject(new BackendError('install_mod', message)) })
+      await s.store.refresh()
+      expect(await s.store.install('ready')).toBe(false)
+      return (s.notify.mock.lastCall![0] as { body: string }).body
+    }
+    i18n.setLang('fr')
+    expect(await said('[offline] Nobody answers: Downloading ready.zip: error sending request')).toMatch(
+      /^Pas d’internet/,
+    )
+    expect(await said('[game-running] Close the game first: it holds the mods it loaded.')).toMatch(
+      /^Ferme d’abord le jeu/,
+    )
+    i18n.setLang('en')
+  })
+
   test('remove names the files it kept', async () => {
     const s = setup({
       modsStatus: () => Promise.resolve(report([mod('ready', { state: 'installed' })])),
@@ -163,5 +215,64 @@ describe('ModsStore', () => {
     const s = setup()
     await s.store.openPage('ready')
     expect(s.openModPage).toHaveBeenCalledWith('ready')
+  })
+})
+
+describe('a mod’s latest release', () => {
+  test('is asked of that mod’s page alone, on the player’s click', async () => {
+    const { store, checkModRelease } = setup()
+    await store.refresh()
+    expect(checkModRelease).not.toHaveBeenCalled()
+    const asked = store.checkRelease('ready')
+    expect(store.release('ready')).toBe('checking')
+    // A second click meanwhile asks nothing more.
+    await store.checkRelease('ready')
+    await asked
+    expect(checkModRelease.mock.calls).toEqual([[testConfig().paths.leonidaExe, 'ready']])
+    expect(store.release('ready')).toEqual({ tag: 'v2', newer: true })
+    expect(store.release('soon')).toBeNull()
+  })
+
+  test('that cannot be read is said, and can be asked again', async () => {
+    const { store, notify } = setup({ checkModRelease: () => Promise.reject('Too many requests. Try again later.') })
+    await store.refresh()
+    i18n.setLang('fr')
+    await store.checkRelease('ready')
+    i18n.setLang('en')
+    expect(store.release('ready')).toBeNull()
+    expect(notify.mock.lastCall![0]).toMatchObject({ tone: 'error', body: 'Trop de demandes. Réessaie plus tard.' })
+  })
+})
+
+describe('mods on and off', () => {
+  test('a switch says nothing when it is done, and nothing is switched while the game runs', async () => {
+    const { store, switchMods, notify } = setup()
+    await store.refresh()
+    await store.toggle(['a.dll'], false)
+    expect(switchMods.mock.calls).toEqual([[testConfig().paths.leonidaExe, ['a.dll'], false]])
+    expect(store.report!.mods[0]!.off).toBe(true)
+    expect(notify).not.toHaveBeenCalled()
+
+    const playing = setup({ processActive: true })
+    await playing.store.refresh()
+    await playing.store.toggle(['a.dll'], false)
+    expect(playing.switchMods).not.toHaveBeenCalled()
+  })
+
+  test('a profile is changed from the one the page shows; a refusal is said in the language', async () => {
+    const { store, modProfile } = setup()
+    expect(await store.profile({ kind: 'delete' })).toBe(false)
+    await store.refresh()
+    expect(await store.profile({ kind: 'select', name: 'Photos' })).toBe(true)
+    expect(modProfile.mock.calls).toEqual([
+      [testConfig().paths.leonidaExe, { kind: 'select', name: 'Photos' }, 'Default'],
+    ])
+
+    const taken = setup({ modProfile: () => Promise.reject('There is already a profile of that name.') })
+    await taken.store.refresh()
+    i18n.setLang('fr')
+    expect(await taken.store.profile({ kind: 'create', name: 'photos' })).toBe(false)
+    i18n.setLang('en')
+    expect(taken.notify.mock.lastCall![0]).toMatchObject({ tone: 'error', body: 'Un profil porte déjà ce nom.' })
   })
 })

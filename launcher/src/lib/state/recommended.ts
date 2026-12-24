@@ -2,7 +2,7 @@ import type { Config, Hardware, LaunchOptions, Values } from '../backend/types'
 import { t, tId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { graphicsPreset } from '../settings/profile'
-import { profileSettings, type ProfileId } from '../settings/profiles'
+import { BESIDE_KEYS, profileSettings, type ProfileId } from '../settings/profiles'
 import { cardName, isNvidiaOrUnknown, isRtx40or50, settingValue } from '../settings/rules'
 import type { SettingsStore } from './settings.svelte'
 import { recommendedPreset } from './setup.svelte'
@@ -95,7 +95,7 @@ export function isRecommendedApplied(reco: Recommended | null, config: Config, v
 
 /**
  * Sets every part of the advice that differs, at once, then waits for the writes: the profile as SETTINGS does it (the
- * player's own settings are kept aside, and "Custom" puts them back), then what goes beside it.
+ * player's own settings are kept aside, and "Custom" puts them back) with what goes beside it, kept aside as well.
  */
 export async function applyRecommended(
   settings: Pick<SettingsStore, 'config' | 'values' | 'applyProfile' | 'setLaunch' | 'setValue' | 'flush'>,
@@ -103,7 +103,11 @@ export async function applyRecommended(
   hardware: Hardware | null,
 ): Promise<void> {
   if (!reco) return
-  settings.applyProfile(reco.profile, hardware)
+  const beside = reco.advised.filter(
+    (item) =>
+      BESIDE_KEYS.some((key) => key === item.key) && currentOf(item, settings.config, settings.values) !== item.value,
+  )
+  settings.applyProfile(reco.profile, hardware, Object.fromEntries(beside.map(({ key, value }) => [key, value])))
   for (const item of reco.advised) {
     if (currentOf(item, settings.config, settings.values) === item.value) continue
     if (item.kind === 'launch') settings.setLaunch(item.key as 'console', item.value)

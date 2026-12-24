@@ -154,7 +154,7 @@
     transform-origin: 0 50%;
   }
   .busy .bar2 i {
-    background: var(--grad);
+    background: var(--accent);
   }
   .problems {
     list-style: none;

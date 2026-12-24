@@ -3,16 +3,16 @@ import type { Bootstrap, Config, LaunchOptions } from '../../backend/types'
 export const TEST_LAUNCH: LaunchOptions = {
   console: 'series-x',
   resolution: 'default',
-  skipIntro: true,
   streamBudget: null,
   cardBudget: null,
   dlssPreset: 'default',
-  textureSharpness: 'default',
   subrenderWorkers: 8,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
+  gameDisplay: 'last',
+  gameDisplayName: '',
   hdr: 'off',
   advanced: '',
 }

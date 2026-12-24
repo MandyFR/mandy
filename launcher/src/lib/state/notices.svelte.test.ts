@@ -17,6 +17,16 @@ test('two notices get two ids, in the order they came', () => {
   expect(store.items[0]?.body).toBe('text')
 })
 
+test('withdraw takes away the notice with a key, and nothing else', () => {
+  const store = new NoticeStore()
+  store.push({ tone: 'warn', title: 'A', key: 'a' })
+  const b = store.push({ tone: 'warn', title: 'B' })
+  store.withdraw('b')
+  expect(store.items).toHaveLength(2)
+  store.withdraw('a')
+  expect(store.items.map((n) => n.id)).toEqual([b])
+})
+
 test('dismiss removes that notice only; an unknown id changes nothing', () => {
   const store = new NoticeStore()
   const a = store.push({ tone: 'info', title: 'A' })

@@ -173,23 +173,41 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     persist_patiently(file, path).with_context(|| format!("Replacing {}", path.display()))
 }
 
+/// How often what another program holds is tried again, and how long after: about 2 s in all.
+const TRIES: u32 = 20;
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Windows refused because another program has the file, or one of the folder, open.
+pub fn is_held(error: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
 /// Puts `file` in `path`'s place, tried again for about 2 s while another program has `path` open (an antivirus, a
 /// backup or the search index reading it right after a write): Windows refuses the replacement until it is closed.
 fn persist_patiently(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    const TRIES: u32 = 20;
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
-    let held = |error: &std::io::Error| cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33));
     for tried in 1.. {
         match file.persist(path) {
             Ok(_) => break,
-            Err(error) if tried < TRIES && held(&error.error) => {
+            Err(error) if tried < TRIES && is_held(&error.error) => {
                 file = error.file;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(PAUSE);
             }
             Err(error) => return Err(error.into()),
         }
     }
     Ok(())
+}
+
+/// Renames the folder `from`, tried again for as long: no folder is renamed while a file in it is open.
+pub fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 1..TRIES {
+        match fs::rename(from, to) {
+            Err(error) if is_held(&error) => std::thread::sleep(PAUSE),
+            done => return done,
+        }
+    }
+    fs::rename(from, to)
 }
 
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
@@ -341,16 +359,20 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 /// for these four; at their launcher default they pass nothing, and the game then takes the F1 choice
 /// (`leonida run`'s `menu_choices`). The window gets the file's values with the other values, each key after
 /// [`MENU_PREFIX`] ([`with_menu`]), to show the F1 choice on those rows; a change the launcher makes of one goes there
-/// too ([`save_menu`]).
+/// too ([`save_menu`]). A fifth, [`SKIP_INTRO`], is in this file alone: its row reads and writes it.
 pub const MENU_PREFIX: &str = "menu_style.";
 
 /// The F1 menu's keys the launcher reads, each with the values the game takes from the file.
-const MENU_KEYS: [(&str, fn(&str) -> bool); 4] = [
+const MENU_KEYS: [(&str, fn(&str) -> bool); 5] = [
     ("display_mode", |v| matches!(v, "borderless" | "windowed")),
     ("stream_budget", menu_budget),
     ("card_budget", menu_budget),
     ("mfg_unlocker", |v| matches!(v, "0" | "1")),
+    (SKIP_INTRO, |v| matches!(v, "0" | "1")),
 ];
+
+/// The game starts without its opening film: `1`, or no line. A game before 2.2.0 does not know it, and keeps the line.
+pub const SKIP_INTRO: &str = "skip_intro";
 
 /// A budget as the game reads it (`parse_budget_mb`): a whole number of MB, 1 to 1,048,576.
 fn menu_budget(value: &str) -> bool {
