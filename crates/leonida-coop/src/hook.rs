@@ -48082,7 +48082,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 })
                 .map(|(i, s)| {
                     let d = (s.target_pos[0] - pos[0]).hypot(s.target_pos[1] - pos[1]);
-                    let prio = if s.is_mission || counts(s) { 0u8 } else { 1u8 }; // Leonida: whom a player has to do with.
+                    let prio = made_before(s, counts(s), pos); // Leonida: whom a player has to do with (`leonida_places.rs`).
                     (i, prio, d)
                 })
                 .collect();
@@ -48170,6 +48170,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         tick,
                         slot.outfit_hash,
                     );
+                    if slot.is_mission && ent_ptr <= 0x10000 {
+                        crate::creation::is_of_a_mission(coop_world_sync_spawn_key(slot.net_id)); // Leonida.
+                    }
                     if ent_ptr > 0x10000 {
                         host_thing_made(false, slot.net_id);
                         slot.ent_ptr = ent_ptr;
@@ -57216,6 +57219,7 @@ include!("../leonida_back.rs");
 include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
+include!("../leonida_places.rs");
 include!("../leonida_edge.rs");
 include!("../leonida_change.rs");
 include!("../leonida_leans.rs");
