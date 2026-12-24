@@ -472,6 +472,7 @@ fn step_flames(base: u64, rvas: &RvaTable, now: &FlamesNow) {
 /// The session is over: the friends' fires go out here, and nothing is left on this player.
 fn forget_flames(base: u64, rvas: &RvaTable) {
     crate::coop::leonida_forget_burns();
+    OWED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let Some(flames) = FLAMES.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let lit = flames.theirs.iter().filter_map(|t| t.number).chain(flames.alight.iter().filter_map(|a| a.number));
     lit.for_each(|n| put_out(base, rvas, n));

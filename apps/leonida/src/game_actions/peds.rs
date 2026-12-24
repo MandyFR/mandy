@@ -1023,7 +1023,7 @@ fn spot(here: [f32; 3], way: [f32; 2], i: u32, count: u32) -> ([f32; 3], f32) {
 unsafe fn greet(game: &Game, frame: u64) {
     // The multiplayer's are its own: nothing is told them here.
     hand_over();
-    let made = std::mem::take(&mut *locked(&MADE));
+    let made = made_for_the_page();
     if made.is_empty() {
         return;
     }
@@ -1042,6 +1042,14 @@ unsafe fn greet(game: &Game, frame: u64) {
             Err(why) => log(&format!("update {frame}: NPCs: {id} is there; its behaviour: {why}")),
         }
     }
+}
+
+/// What the title made for the NPC page. Any of its threads may make one for the multiplayer meanwhile, after
+/// [`hand_over`]: that one is left for the next update. (Taken here, another player's character wandered off as an NPC of
+/// the page, and that player had none here for a minute.)
+fn made_for_the_page() -> Vec<(i32, usize)> {
+    let (mut made, coop) = (locked(&MADE), locked(&COOP_MAKING));
+    made.extract_if(.., |(id, _)| coop.iter().all(|of| of.0 != *id)).collect()
 }
 
 /// What the title made for the multiplayer goes back to its queue; the rest stays for the NPC page ([`greet`]).
@@ -1298,9 +1306,26 @@ unsafe fn freeze(game: &Game, on: bool) -> Result<(), String> {
 pub(super) mod tests {
     use super::*;
 
+    /// Held by the tests that have the title make something: there is one list of it.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// The multiplayer's is made while the NPC page takes its own: it stays, and goes back to its queue at the next update.
+    #[test]
+    fn what_is_made_for_the_multiplayer_meanwhile_is_not_the_pages() {
+        let _one = locked(&ONE_AT_A_TIME);
+        locked(&COOP_MAKING).push((81, 1));
+        hand_over();
+        locked(&MADE).extend([(81, 0x5_0000), (82, 0x6_0000)]);
+        assert_eq!(made_for_the_page(), [(82, 0x6_0000)]);
+        assert_eq!(*locked(&MADE), [(81, 0x5_0000)]);
+        hand_over();
+        assert!(locked(&MADE).is_empty() && locked(&COOP_MAKING).iter().all(|of| of.0 != 81));
+    }
+
     /// The title made what was asked of it as `id` for the multiplayer, and as `other` for the NPC page: whether each is
     /// where it belongs once `step` was taken.
     pub(in crate::game_actions) fn hands_over_what_was_made(id: i32, other: i32, step: impl FnOnce()) -> bool {
+        let _one = locked(&ONE_AT_A_TIME);
         locked(&COOP_MAKING).push((id, 1));
         COOP_ANY.store(true, Ordering::Release);
         locked(&MADE).extend([(id, 0x5_0000), (other, 0x6_0000)]);
