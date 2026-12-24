@@ -563,7 +563,7 @@ impl Views {
         if self.second_ms != 0 && (over > 1.0 || full) {
             self.slow = (self.slow * 1.25).min(SLOWEST);
         } else if over < 0.8 {
-            self.slow = (self.slow / 1.1).max(1.0);
+            self.slow = (self.slow / 1.45).max(1.0);
         }
         crate::meter::sent(self.took_us, a_second, 1.0 / self.slow, self.of.iter().map(|v| v.told.len()).sum());
         (self.bytes, self.second_ms) = (0, now_ms);
@@ -1239,8 +1239,8 @@ mod leonida_far_tests {
         pictures(&mut views, 2_500.0, 21, 60);
         assert_eq!(views.slow, SLOWEST, "it takes too long");
         assert!(far_every_ms(1.0) == 0 && far_every_ms(SLOWEST) == 90, "ten times a second at the least");
-        pictures(&mut views, 300.0, 60, 200);
-        assert_eq!(views.slow, 1.0);
+        pictures(&mut views, 300.0, 60, 66);
+        assert_eq!(views.slow, 1.0, "three seconds after it does no more");
         // Three of thirty places lost, each second.
         for s in 201..=210u64 {
             views.line.now = LineNow { rtt_ms: Some(30), came: s * 30, lost: s * 3, guests_say: None };
