@@ -135,13 +135,17 @@ fn show_own_streets(base: u64, rvas: &RvaTable) {
     cars_park_again(base, rvas);
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
-    let there = |h: &(u64, u32)| {
-        still_stands(base, rvas, h.0, h.1) && can_go_out_of_sight(base, rvas, h.0)
-    };
-    for (entity, _) in hidden.into_iter().filter(there) {
-        set_in_sight(base, rvas, entity, true);
-    }
+    show_what_was_hidden(base, rvas);
+}
+
+/// Those that cannot be shown right now are at an update after this (`leonida_rails.rs`).
+fn show_what_was_hidden(base: u64, rvas: &RvaTable) {
+    let mut hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
+    hidden.retain(|h| still_stands(base, rvas, h.0, h.1));
+    let (now, later): (Vec<_>, Vec<_>) = hidden.into_iter().partition(|h| can_go_out_of_sight(base, rvas, h.0));
+    now.iter().for_each(|h| set_in_sight(base, rvas, h.0, true));
+    stays_unseen(!later.is_empty());
+    OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
 }
 
 // ---- The cars that are left ----
@@ -272,11 +276,15 @@ fn cars_of_others(base: u64, rvas: &RvaTable, center: [f32; 3], metres: f32, tra
         .collect()
 }
 
-/// Whether the only one in this car is the driver made here for the host's traffic: a player who takes it on the host's
-/// side has it here too, with that driver gone.
+/// Whether nobody is in this car but the driver made here for the host's traffic, and passengers made with them: a player who
+/// takes it on the host's side has it here too, with those gone.
 fn only_traffics_driver_in(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     let driver = COOP_WS_DRIVER_PEDS.try_lock().ok().and_then(|d| d.iter().find(|d| d.1 == veh).map(|d| d.2));
-    driver.is_some_and(|d| d > 0x10000 && !coop_vehicle_has_other_occupant(base, rvas, veh, d))
+    let theirs = |d: u64| {
+        let sits = |seat| read_veh_seat_ped_safe(base, rvas, veh, seat);
+        (0..read_veh_max_seats(base, rvas, veh)).filter_map(sits).all(|ped| ped == d || is_a_passenger(ped))
+    };
+    driver.is_some_and(|d| d > 0x10000 && theirs(d))
 }
 
 #[cfg(test)]

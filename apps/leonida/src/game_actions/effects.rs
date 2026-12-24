@@ -1481,7 +1481,9 @@ unsafe fn explosion(game: &Game) -> Result<String, String> {
     // SAFETY: forwarded from this function's contract.
     let here = unsafe { game.world_position() }.ok_or("no player")?;
     let ahead = game.forward().unwrap_or([0.0, 1.0, 0.0]);
-    let [x, y, z] = [here[0] + ahead[0] * 15.0, here[1] + ahead[1] * 15.0, here[2]].map(f32::to_bits);
+    let at = [here[0] + ahead[0] * 15.0, here[1] + ahead[1] * 15.0, here[2]];
+    leonida_hle::online::share::makes_an_explosion(at);
+    let [x, y, z] = at.map(f32::to_bits);
     let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
     // SAFETY: the place (two slots), an int, a float, two BOOLs and a float.
     unsafe { game.native(ADD_EXPLOSION, &[place[0], place[1], 0, float(1.0), 1, 0, float(1.0)]) }?;

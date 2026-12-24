@@ -17,6 +17,18 @@ pub fn leonida_blast_is_mine(at: [f32; 3]) {
     all.push(at);
 }
 
+/// Whether player `id` is the one whose streets these are.
+pub fn leonida_is_the_host(id: u32) -> bool {
+    COOP_RUNTIME.try_lock().is_ok_and(|rt| speaks_for_host(&rt, id))
+}
+
+/// Whether `veh`, a vehicle of this game, is one the others have as well: in the streets a host shares, or one that a player
+/// of the session drove. (Not known at this moment: it is.)
+pub fn leonida_is_shared_vehicle(veh: u64) -> bool {
+    is_world_sync_authority() && proximity_traffic_sync_enabled()
+        || COOP_RUNTIME.try_lock().map_or(true, |rt| rt.veh_ownership.iter().any(|r| r.local_veh_ptr == veh))
+}
+
 /// Whether an explosion of this game's is to be told to the others.
 ///
 /// A friend's is made here too and is not told back. It was known by its place alone, five metres around for a second

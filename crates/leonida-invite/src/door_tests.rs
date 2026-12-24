@@ -1204,6 +1204,48 @@ fn a_friend_comes_in_while_somebody_tries_secrets() {
     assert_eq!(net.door(HOST).at(new), Some(ANA));
 }
 
+/// A friend with the invitation comes from the same public address (one home, one PC) as somebody
+/// with another one, who goes on trying: they get in with the next try there is, and do not lose
+/// one after the other to them, each twice as far off as the last.
+#[test]
+fn a_friend_is_not_kept_out_by_who_tries_beside_them() {
+    let salt = [7; SALT];
+    let strong = |s: Secret| Some((salt, s.strengthen(&salt, &[])));
+    let (good, bad) = (strong(secret()), strong(wrong()));
+    let home = |id: u32| SocketAddr::new(addr(ANA).ip(), 40_000 + id as u16);
+    // (How long they had tried, and how long there is to wait then at most.)
+    for (tried_ms, most_ms) in [(1_500, 3_000), (20_000, 17_500)] {
+        let waits = |phase: u64| {
+            let mut net = Net::direct();
+            net.door(HOST).strong = good.clone();
+            let comes = |net: &mut Net, id, secret, strong: &Option<([u8; SALT], Strong)>| {
+                net.calls(id, secret);
+                let pc = net.pcs.last_mut().unwrap();
+                (pc.at, pc.door.strong) = (home(id), strong.clone());
+            };
+            comes(&mut net, EVE, wrong(), &bad);
+            net.run(tried_ms + phase * 16);
+            comes(&mut net, ANA, secret(), &good);
+            let from = net.now_ms;
+            while !net.door(ANA).is_in() && net.now_ms - from < 300_000 {
+                net.run(16);
+            }
+            assert!(
+                net.door(EVE)
+                    .take_news()
+                    .contains(&News::Refused(Why::Wrong))
+            );
+            assert!(net.door(HOST).members().eq([ANA]) && !net.door(EVE).is_in());
+            net.now_ms - from
+        };
+        let all: Vec<u64> = (0..64).step_by(6).map(waits).collect();
+        assert!(
+            all.iter().all(|ms| *ms <= most_ms),
+            "after {tried_ms} ms: {all:?}"
+        );
+    }
+}
+
 #[test]
 fn a_full_session_says_so_and_who_was_in_comes_back() {
     let mut net = Net::direct();

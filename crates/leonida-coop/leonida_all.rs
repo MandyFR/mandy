@@ -5,9 +5,8 @@
 // 600 m: two who stood beside each other did not see the same street. Now a guest whose game says that it takes all
 // (`RoomPacket::all`) has all of it: what goes first, then what is parked by how far it is, then the moored boats.
 //
-// The guest's own parked cars are out of the way where the host's are, and there only. The title parks cars around its own
-// player, few beyond 300 m: beside the host a guest has the host's as far as there are any; further off, those within
-// 300 m of the host, and past that their own ([`stands_within`]).
+// The guest's own parked cars are out of the way as far as the host sees any, 600 m around the host, and there only: past
+// that their title parks its own ([`park_beyond_the_hosts`]).
 //
 // The title has room for 700 vehicles and 600 people, what its missions make among them. So the guest's real table is read
 // at each update ([`the_table`]): from 550 and 450 on nothing more is made that is far, and what is over goes, what is seen
@@ -24,14 +23,39 @@ pub(crate) fn leonida_all_is_told() -> bool {
 const VEHICLES_OF_ALL: usize = 540;
 const PEOPLE_OF_ALL: usize = 440;
 
-/// How far from the host what stands is told, with the two together, and with them as far apart as they share a street.
-const STANDS_TOGETHER_M: f32 = 600.0;
-const STANDS_APART_M: f32 = 300.0;
+/// How far from the host what stands is the host's: as far as its title parks any that its player could see.
+const STANDS_M: u16 = 600;
+/// So much wider is the circle in which nothing of the guest's own parks, and so far may the host be from its middle before
+/// it is given anew: whichever way the host drives, the guest's own are gone before the host's come there.
+const CIRCLE_FOLLOWS_M: f32 = 40.0;
 
-/// Around which point of the map, and how far, what stands is the host's for a guest at `eye`.
-fn stands_within(host: [f32; 3], eye: [f32; 3]) -> ([i32; 2], u16) {
-    let far = (STANDS_TOGETHER_M - 1.5 * on_the_map(host, eye)).max(STANDS_APART_M);
-    ([host[0] as i32, host[1] as i32], (far / 10.0) as u16 * 10)
+/// Around which point of the map, and how far, what stands is the host's.
+fn stands_within(host: [f32; 3]) -> ([i32; 2], u16) {
+    ([host[0] as i32, host[1] as i32], STANDS_M)
+}
+
+/// While the streets are the host's the guest's title makes nothing of its own, and that went for parked cars too, wherever
+/// they were: past the host's circle there was not one. As long as the title has the order that nothing parks within that
+/// circle, it parks its own beyond it again.
+fn park_beyond_the_hosts(base: u64, rvas: &RvaTable) {
+    if parked_cars_stay() || !the_hosts_circle_is_clear(base, rvas) {
+        return;
+    }
+    let as_asked = f32::from_bits(VEH_DENSITY_BITS.load(Ordering::Relaxed));
+    for rva in [rvas.veh_parked_density_frame, rvas.veh_parked_density_persist].into_iter().filter(|rva| *rva != 0) {
+        let _ = trainer::safe_write::<f32>((base + rva) as usize, as_asked);
+    }
+}
+
+/// Whether the title has the order that keeps the guest's own parked cars out of all of the circle that is the host's.
+fn the_hosts_circle_is_clear(base: u64, rvas: &RvaTable) -> bool {
+    let Some(([x, y], stands)) = crate::coop::leonida_told_all().filter(|_| crate::coop::leonida_named_by_the_host()) else {
+        return false;
+    };
+    let ours = *NOTHING_PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    ours.is_some_and(|(point, far)| {
+        stands > 0.0 && on_the_map(point, [x, y, 0.0]) + stands <= far + 1.0 && order_stands(base, rvas, (point, far))
+    })
 }
 
 /// [`chosen_for`], for a guest that takes all and has room for so many vehicles and people.
@@ -95,6 +119,8 @@ pub(crate) struct LineNow {
     pub(crate) rtt_ms: Option<u32>,
     pub(crate) came: u64,
     pub(crate) lost: u64,
+    /// Whether it is full by what the guests say came (`leonida_heard_net.rs`); `None`: one of them does not say it.
+    pub(crate) guests_say: Option<bool>,
 }
 
 /// The line has no most of its own: it is as wide as it carries.
@@ -117,7 +143,8 @@ impl Line {
         });
         let (came, lost) = (self.now.came.saturating_sub(self.was.came), self.now.lost.saturating_sub(self.was.lost));
         self.was = self.now;
-        is_late || lost >= 3 && lost * 25 > came
+        // (By the guests' word of what the host sent, before what is seen of the other way.)
+        self.now.guests_say.unwrap_or(is_late || lost >= 3 && lost * 25 > came)
     }
 }
 
@@ -218,6 +245,11 @@ impl PeopleHeld {
     }
 }
 
+/// Whether it was seen that people made here take a place each among what scripts hold.
+fn people_take_places() -> bool {
+    PEOPLE_HELD.lock().unwrap_or_else(|e| e.into_inner()).said
+}
+
 /// What is held back: what is far, for the title's tables, and all there is, for what scripts hold; of vehicles and people.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct HeldBack {
@@ -286,7 +318,9 @@ fn let_go_of_the_far(
     };
     let mut gone = Vec::new();
     for which in 0..2 {
-        let over = (taken[which].saturating_sub(TABLE_FULL[which]) as usize).min(TABLE_GOES);
+        // (And people for what scripts hold, if they are seen to take places there.)
+        let held = if which == 1 && people_take_places() { held_now(base, rvas).saturating_sub(HELD_FULL[0]) } else { 0 };
+        let over = (taken[which].saturating_sub(TABLE_FULL[which]).max(held) as usize).min(TABLE_GOES);
         if over == 0 {
             continue;
         }
@@ -386,8 +420,8 @@ fn say_what_is_told(views: &mut Views, guests: &[crate::coop::FarGuest], now_ms:
         }
         tracing::info!(
             "online, the world as player {:08x} is told of it: {} (0-50/50-100/100-150/150-300/300-600 m/beyond); what is \
-             far {:.1} times less often than ever",
-            view.guest, rings.map(|r| r.says()).join(", "), views.slow,
+             far {:.1} times less often than ever; {}",
+            view.guest, rings.map(|r| r.says()).join(", "), views.slow, crate::coop::leonida_what_they_heard(view.guest),
         );
     }
 }
@@ -397,7 +431,13 @@ fn say_what_is_told(views: &mut Views, guests: &[crate::coop::FarGuest], now_ms:
 fn nothing_parks_where(player: [f32; 3], (centre, stands): ([f32; 2], f32), told_until: f32) -> ([f32; 3], f32) {
     let centre = [centre[0], centre[1], player[2]];
     let apart = on_the_map(centre, player);
-    if told_until >= stands + apart { (centre, stands) } else { (player, told_until.min((stands - apart).max(0.0))) }
+    // (What is farther than a guest is told of anything is not seen by them.)
+    let all = seen_from(SeenSort::Car, false, true).1;
+    if told_until >= (stands + apart).min(all) {
+        (centre, stands + CIRCLE_FOLLOWS_M)
+    } else {
+        (player, told_until.min((stands - apart).max(0.0)))
+    }
 }
 
 #[cfg(test)]
@@ -448,7 +488,7 @@ mod leonida_all_tests {
     #[test]
     fn beside_the_host_a_guest_has_all_that_the_host_has() {
         let things = street();
-        let (chosen, whole) = all_for(&things, HOST, stands_within(HOST, HOST), |_| false, |_| false, ROOM, AIRCRAFT_MOST);
+        let (chosen, whole) = all_for(&things, HOST, stands_within(HOST), |_| false, |_| false, ROOM, AIRCRAFT_MOST);
         assert_eq!(of_each(&things, &chosen), [35, 252, 96, 214]);
         assert_eq!(whole, [f32::INFINITY; 4], "nothing was left out");
         // As it was before.
@@ -632,6 +672,52 @@ mod leonida_all_tests {
         assert!((10..=13).contains(&of(far_car, 7_500, 8_500).len()), "{}", of(far_car, 7_500, 8_500).len());
     }
 
+    /// The host opens the pause menu, in which its game goes on and its world does not, for two seconds; and later its game
+    /// hangs for three. Everything that went stands meanwhile, once told, and nobody goes off the list; then it goes on, at
+    /// the very picture, on wheels, on foot and out of the physics.
+    #[test]
+    fn a_host_that_is_held_or_hangs_loses_nobody() {
+        let t = title();
+        t.player(HOST);
+        let mut make = |kind, model, x: f32| {
+            let one = t.make(kind, [HOST[0] + x, HOST[1], HOST[2]]);
+            fake_title::set_model(one, model);
+            one
+        };
+        let [drives, walks, far] = [make(Kind::Vehicle, 11, 20.0), make(Kind::Ped, 13, 25.0), make(Kind::Vehicle, 12, 250.0)];
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 900, all: Some(ROOM) };
+        let mut side = HostSide::new();
+        let (mut said, mut lists): (Vec<(u64, u32, f32, f32)>, Vec<(u64, usize)>) = Default::default();
+        let mut ms = 1_000u64;
+        while ms < 14_000 {
+            let held = (4_000..6_000).contains(&ms);
+            for (one, mps) in [(drives, 14.0), (walks, 1.4), (far, 11.0)] {
+                let is = fake_title::place(one);
+                if !held {
+                    fake_title::set_place(one, [is[0], is[1] + mps * 0.025, is[2]]);
+                }
+                // (One so far off is not in the physics: it has no speed there.)
+                fake_title::set_speed_of(one, [0.0, if one == far { 0.0 } else { mps }, 0.0]);
+            }
+            let news = side.picture(&t.table, HOST, &not, &[guest], ms).remove(0);
+            said.extend(news.cars.iter().chain(&news.people).map(|w| (ms, w.net_id, w.pos[1], w.vel[1])));
+            lists.extend(news.named.map(|(cars, people, _)| (ms, cars.len() + people.len())));
+            ms += if ms == 9_000 { 3_000 } else { 25 };
+        }
+        assert!(lists.iter().filter(|l| l.0 > 2_500).all(|l| l.1 == 3), "{lists:?}");
+        for one in [drives, walks, far] {
+            let of = |from: u64, to: u64| said.iter().filter(move |s| s.1 == fake_title::number(one) && (from..to).contains(&s.0));
+            let stops: Vec<u64> = of(3_900, 6_000).filter(|s| s.3 == 0.0).map(|s| s.0).collect();
+            assert!((2..=3).contains(&stops.len()) && (4_150..4_350).contains(&stops[0]), "{stops:?}");
+            let goes_on = of(6_000, 7_000).find(|s| s.3 != 0.0).unwrap().0;
+            assert!(goes_on <= if one == far { 6_125 } else { 6_025 }, "{goes_on}");
+            // After the three seconds: at the first picture, as fast as before.
+            let (before, after) = (of(8_900, 9_001).last().unwrap(), of(12_000, 12_050).next().unwrap());
+            assert!((after.3 - before.3).abs() < 1.5 && after.0 == 12_000, "{before:?} {after:?}");
+        }
+    }
+
     /// Whoever stands within 25 m of somebody who plays is on the list whatever room there is, before all that goes; and so
     /// is one beside another player, out of this one's reach.
     #[test]
@@ -646,7 +732,7 @@ mod leonida_all_tests {
         let due: Vec<u32> = all.iter().filter(|t| first(t)).map(|t| t.number).collect();
         assert!(due.len() > 20, "{}", due.len());
         for room in [(0, 0), (10, 5), ROOM] {
-            let (chosen, _) = all_for(&all, HOST, stands_within(HOST, HOST), |_| false, first, room, AIRCRAFT_MOST);
+            let (chosen, _) = all_for(&all, HOST, stands_within(HOST), |_| false, first, room, AIRCRAFT_MOST);
             let told: Vec<u32> = chosen.iter().map(|i| all[*i].number).collect();
             assert!(due.iter().all(|n| told.contains(n)), "{room:?}");
         }
@@ -657,7 +743,7 @@ mod leonida_all_tests {
     fn what_goes_comes_first_then_the_parked_and_the_moored_last() {
         let things = street();
         let with = |vehicles, people| {
-            let (chosen, whole) = all_for(&things, HOST, stands_within(HOST, HOST), |_| false, |_| false, (vehicles, people), AIRCRAFT_MOST);
+            let (chosen, whole) = all_for(&things, HOST, stands_within(HOST), |_| false, |_| false, (vehicles, people), AIRCRAFT_MOST);
             (of_each(&things, &chosen), chosen, whole)
         };
         let (of, _, whole) = with(300, 400);
@@ -672,24 +758,80 @@ mod leonida_all_tests {
         assert_eq!((nearer, told), (65, 65), "the nearest, and no hole among them");
     }
 
-    /// What stands is the host's within one circle and the guest's own out of it, for the two sides alike.
+    /// The host drives through a town with a car parked every 25 m, and back again, and the guest behind, up to 230 m; the
+    /// guest's title parks its own wherever it may, and takes ten away at a look. Nowhere is the host's and the guest's own
+    /// in one place, whichever way the edge at 600 m goes over it; and within 350 m of the guest nothing of their own comes.
     #[test]
     fn what_is_parked_is_either_the_hosts_or_the_guests_own() {
-        let things = street();
-        for apart in [0.0, 60.0, 120.0, 200.0, 235.0] {
-            let eye = [HOST[0] + apart, HOST[1], HOST[2]];
-            let (centre, stands) = stands_within(HOST, eye);
-            let (chosen, whole) = all_for(&things, eye, (centre, stands), |_| false, |_| false, ROOM, AIRCRAFT_MOST);
-            let told = ([centre[0] as f32, centre[1] as f32], f32::from(stands));
-            let (point, far) = nothing_parks_where(eye, told, seen_from(SeenSort::Car, false, true).1.min(whole[2]));
-            for (i, t) in things.iter().enumerate().filter(|(_, t)| t.sort == SeenSort::Car && !t.moves) {
-                let cleared = on_the_map(t.at, point) <= far;
-                assert_eq!(chosen.contains(&i), cleared, "{apart} m apart: {t:?}");
+        let places: Vec<[f32; 3]> = (0..90i32).flat_map(|x| (0..56i32).map(move |y| [x as f32 * 25.0, y as f32 * 25.0, 20.0])).collect();
+        let along = |s: f32| [1_100.0 + 380.0 * (s / 19.0).sin(), 700.0 + 25.0 * (s / 7.0).cos(), 20.0];
+        let mut own = vec![false; places.len()];
+        let (mut order, mut most, mut near_ones) = (None::<([f32; 3], f32)>, 0, 0);
+        let (mut own_there, mut hosts_there) = (0, 0);
+        for step in 0..2_400 {
+            let s = step as f32 / 10.0;
+            let (host, eye) = (along(s), along((s - 9.0).max(0.0)));
+            assert!(on_the_map(host, eye) < 235.0);
+            let (centre, stands) = stands_within(host);
+            let told_all = ([centre[0] as f32, centre[1] as f32], f32::from(stands));
+            let (point, far) = nothing_parks_where(eye, told_all, seen_from(SeenSort::Car, false, true).1);
+            // (As `nothing_parked_around` follows it.)
+            if order.is_none_or(|(was, _)| on_the_map(was, point) > CIRCLE_FOLLOWS_M - 5.0) {
+                order = Some((point, far));
             }
-            assert!(stands >= 300 && (apart > 0.0 || stands == 600));
+            let (from, wide) = order.unwrap();
+            assert!(on_the_map(from, host) + f32::from(stands) <= wide + 1.0, "the order has all of the circle");
+            let mut goes = 10;
+            for (place, own) in places.iter().zip(&mut own) {
+                let (away, is_the_hosts) = (on_the_map(*place, eye), on_the_map(*place, host) <= f32::from(stands));
+                let may = on_the_map(*place, from) > wide;
+                // Its title parks one where it may, as far as it parks any; and forgets it farther off.
+                if !*own && may && away < 640.0 {
+                    *own = true;
+                    near_ones += usize::from(step > 0 && away < 350.0);
+                }
+                let taken = *own && !may && goes > 0;
+                goes -= usize::from(taken);
+                *own &= !taken && away < 700.0;
+                most = most.max(usize::from(*own && is_the_hosts && away <= 600.0));
+                (own_there, hosts_there) = (own_there + usize::from(*own), hosts_there + usize::from(is_the_hosts));
+            }
         }
+        assert_eq!((most, near_ones), (0, 0));
+        assert!(own_there > 10_000 && hosts_there > 10_000, "{own_there} {hosts_there}");
         // Some were left out: around the guest, and no further than those that were told.
         assert_eq!(nothing_parks_where(HOST, ([1_000.0, 1_000.0], 600.0), 140.0), (HOST, 140.0));
+    }
+
+    /// The guest's title parks cars again while the order for the host's circle stands, and not a picture longer.
+    #[test]
+    fn the_guests_title_parks_beyond_the_hosts_circle_and_only_while_it_is_clear() {
+        let mut t = title();
+        let me = t.player(HOST);
+        let kept: &'static mut [f32; 2] = Box::leak(Box::new([0.0; 2]));
+        let place: [u64; 2] = std::array::from_fn(|i| &raw const kept[i] as u64 - BASE);
+        (t.table.veh_traffic_density_frame, t.table.veh_parked_density_frame) = (place[0], place[1]);
+        crate::coop::leonida_the_hosts_streets_for_tests(true);
+        crate::coop::leonida_named_for_tests(&[1], &[]);
+        crate::coop::leonida_told_all_for_tests([HOST[0] as i32, HOST[1] as i32], STANDS_M);
+        let parks = || {
+            let _ = trainer::direct_set_veh_density(BASE, &t.table, 0.0);
+            park_beyond_the_hosts(BASE, &t.table);
+            place.map(|at| trainer::safe_read::<f32>((BASE + at) as usize).unwrap())
+        };
+        assert_eq!(parks(), [0.0, 0.0], "there is no order yet");
+        let order = |x: f32| nothing_parked_around(BASE, &t.table, [HOST[0] + x, HOST[1], fake_title::place(me)[2]], 640.0);
+        assert!(order(0.0));
+        assert_eq!(parks(), [0.0, 1.0], "parked ones, and none that goes");
+        // The host is farther on than the order reaches.
+        crate::coop::leonida_told_all_for_tests([HOST[0] as i32 + 90, HOST[1] as i32], STANDS_M);
+        assert_eq!(parks(), [0.0, 0.0]);
+        assert!(order(90.0));
+        assert_eq!(parks(), [0.0, 1.0]);
+        cars_park_again(BASE, &t.table);
+        assert_eq!(parks(), [0.0, 0.0]);
+        crate::coop::leonida_the_hosts_streets_for_tests(false);
+        crate::coop::leonida_forget_named_for_tests();
     }
 
     fn slot(net_id: u32, is_veh: bool, entity: u64, x: f32) -> CoopWorldSyncSlot {
@@ -734,7 +876,8 @@ mod leonida_all_tests {
         assert_eq!(waits(340), [true; 3]);
         assert_eq!(waits(270), [true; 3]);
         assert_eq!(waits(269), [false; 3]);
-        // The host is asked for no more people than there are places for, nor for any more drivers.
+        // The host is asked for no more people than there are places for. Drivers come before the passers-by, and stop before
+        // the cars do.
         t.table.leonida_set_rva("script_handles", 0);
         let mut room = |held| {
             fake_title::set_held_by_scripts(held);
@@ -742,12 +885,18 @@ mod leonida_all_tests {
         };
         assert_eq!((room(46), room(280), room(300)), ((540, 304), (540, 70), (540, 50)));
         assert_eq!(room(345), (100, 50));
-        fake_title::set_held_by_scripts(310);
+        fake_title::set_held_by_scripts(DRIVERS_HELD_FULL);
         let mut car = [slot(1, true, t.make(Kind::Vehicle, HOST), 9.0)];
         car[0].veh_flags = crate::coop::WORLD_ENT_FLAG_HAS_DRIVER;
         assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 0);
-        fake_title::set_held_by_scripts(40);
-        assert!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most > 0);
+        fake_title::set_held_by_scripts(345);
+        assert_eq!(held_stops(BASE, &t.table), [true; 2]);
+        fake_title::set_held_by_scripts(310);
+        assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 0, "nothing at all until it is under 270");
+        for held in [40, 310] {
+            fake_title::set_held_by_scripts(held);
+            assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 1, "with {held}");
+        }
     }
 
     /// A table of the title's that cannot be read has no room, where it had all.
@@ -811,6 +960,29 @@ mod leonida_all_tests {
         assert_eq!(look(551), (1, vec![4]), "the boat");
         assert_eq!(look(552), (2, vec![1, 2, 4]), "then the farthest");
         assert_eq!(look(690), (1, vec![1, 2, 3, 4]), "and nothing else, however many there are");
+    }
+
+    /// The title's own mission takes places among what scripts hold, and the title ends when there is none left: people of the
+    /// host's who stand far off go, once it was seen that they take a place each.
+    #[test]
+    fn people_make_room_among_what_scripts_hold() {
+        let mut t = title();
+        t.has_what_scripts_hold();
+        let person = |i: u32| {
+            let x = 50.0 + 20.0 * i as f32;
+            slot(i + 1, false, t.make(Kind::Ped, [HOST[0] + x, HOST[1], HOST[2]]), x)
+        };
+        let mut slots: Vec<CoopWorldSyncSlot> = (0..8).map(person).collect();
+        let mut look = |held: u32| {
+            fake_title::set_held_by_scripts(held);
+            let_go_of_the_far(BASE, &t.table, &mut slots, &[], [0; 2], HOST).len()
+        };
+        let before = look(350);
+        PEOPLE_HELD.lock().unwrap().said = true;
+        let gone = [340, 342, 390].map(&mut look);
+        PEOPLE_HELD.lock().unwrap().said = false;
+        assert_eq!((before, gone), (0, [0, 2, 5]));
+        assert!(slots[0].ent_ptr != 0, "never one who is near");
     }
 
     /// The room a guest says is what its real table leaves, theirs and the title's together never over 550 and 450.

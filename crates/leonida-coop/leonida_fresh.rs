@@ -114,7 +114,8 @@ fn step_fresh(base: u64, rvas: &RvaTable) {
         }
         !car.is_done(now_ms)
     });
-    for (veh, painted, after_ms) in shown {
+    // (Nor before its driver sits in it: `leonida_drivers.rs`.)
+    for (veh, painted, after_ms) in shown.into_iter().filter(|car| !waits_for_its_driver(car.0)) {
         apply_entity_visible_native(base, rvas, veh, true);
         let how = if painted {
             "in its paint"

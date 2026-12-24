@@ -1705,6 +1705,8 @@
   "stat_perm_cardio": "0x151fa137",
   "loco_eval_ctx_callsite": "0x889331",
   "update_entity_now": "0x5ba6e30",
+  "finish_vehicles": "0xdcd860",
+  "finish_characters": "0xde7370",
   "seating_component_of": "0x4e29d40",
   "make_pause_token": "0x22269b0",
   "pause_menu_token_callsite": "0x2356a54",

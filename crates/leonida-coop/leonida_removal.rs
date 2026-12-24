@@ -258,7 +258,12 @@ static LOOSE: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 /// A wagon the title could not take away stays, out of sight and with nothing to run into.
 fn leave_loose_wagon(base: u64, rvas: &RvaTable, veh: u64, number: u32) {
     let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    if loose.contains(&(veh, number)) {
+    // (One that cannot be out of sight now stays as it is, all of it, and is looked at again the next time it is to go.)
+    if loose.contains(&(veh, number))
+        || read_current_vehicle(base, rvas) == Some(veh)
+        || !has_a_body(rvas, veh)
+        || !can_go_out_of_sight(base, rvas, veh)
+    {
         return;
     }
     loose.retain(|l| entity_number(rvas, l.0) == l.1);
@@ -266,9 +271,11 @@ fn leave_loose_wagon(base: u64, rvas: &RvaTable, veh: u64, number: u32) {
     drop(loose);
     let kind = vehicle_kind(rvas, veh).unwrap_or(0);
     tracing::warn!("online: a wagon stays, out of sight: its train is not all there (kind {kind}, {veh:#x}, number {number:#x})");
-    if read_current_vehicle(base, rvas) != Some(veh) && has_a_body(rvas, veh) {
-        set_in_sight(base, rvas, veh, false);
+    // One of this game's own is seen again with the rest of its streets.
+    if !made_here(rvas, veh) {
+        OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()).push((veh, number));
     }
+    set_in_sight(base, rvas, veh, false);
 }
 
 #[cfg(test)]
@@ -357,6 +364,29 @@ mod leonida_removal_tests {
         assert_eq!(car, alone);
         despawn_any_entities(BASE, &t.table, &[car], me, 0, &[]);
         assert_eq!(t.deleted(), [car]);
+    }
+
+    /// One the title cannot have out of sight, for the wagon before it has no part of a train, is not half hidden: seen,
+    /// held where it is and with nothing to run into. It is once that can be, and is seen again with the streets.
+    #[test]
+    fn a_wagon_that_cannot_be_unseen_is_left_whole_until_it_can() {
+        let t = fresh();
+        let me = t.player(HERE);
+        let train = t.train(12, 3, |i| at(30.0 + 3.0 * i as f32));
+        fake_title::take_train_part(train[0]);
+        for _ in 0..3 {
+            despawn_any_entities(BASE, &t.table, &[train[2]], me, 0, &[]);
+            assert_eq!((fake_title::is_there_for_all(train[2]), t.did()), ([true; 2], vec![]));
+        }
+        assert!(LOOSE.lock().unwrap().is_empty());
+        // Another wagon lacks it now: the one before is whole, the train is not.
+        fake_title::give_train_part(train[0]);
+        fake_title::take_train_part(train[2]);
+        despawn_any_entities(BASE, &t.table, &[train[1]], me, 0, &[]);
+        assert_eq!(fake_title::is_there_for_all(train[1]), [false; 2]);
+        show_own_streets(BASE, &t.table);
+        assert_eq!(fake_title::is_there_for_all(train[1]), [true; 2]);
+        LOOSE.lock().unwrap().clear();
     }
 
     #[test]

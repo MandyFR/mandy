@@ -124,10 +124,17 @@ fn nothing_parked_around(base: u64, rvas: &RvaTable, player: [f32; 3], far: f32)
     let Some(parked_within) = parked_within(base, rvas) else { return false };
     let mut ours = NOTHING_PARKED.lock().unwrap_or_else(|e| e.into_inner());
     let named = crate::coop::leonida_named_by_the_host();
-    let (follows, off) = if named { (NAMED_FOLLOWS_M, NAMED_OFF_M) } else { (PARKED_FOLLOWS_M, 0.0) };
+    // (A circle around the host is that much wider than what is the host's: `leonida_all.rs`.)
+    let around_the_host = named && far > f32::from(STANDS_M);
+    let (follows, off) = match named {
+        _ if around_the_host => (CIRCLE_FOLLOWS_M - 5.0, 0.0),
+        true => (NAMED_FOLLOWS_M, NAMED_OFF_M),
+        false => (PARKED_FOLLOWS_M, 0.0),
+    };
     if let Some((point, its_far)) = *ours {
         let stands = order_stands(base, rvas, (point, its_far));
-        if stands && (its_far - far).abs() <= off && near(point, player, follows) {
+        let is_there = if around_the_host { on_the_map(point, player) <= follows } else { near(point, player, follows) };
+        if stands && (its_far - far).abs() <= off && is_there {
             return true;
         }
         // First what is given back, then the new one: giving one back lets cars park in all of it, whatever else is said.

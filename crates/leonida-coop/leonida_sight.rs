@@ -125,7 +125,16 @@ pub(crate) fn leonida_far_guests() -> Option<Vec<FarGuest>> {
 pub(crate) fn leonida_line() -> Option<crate::hook::LineNow> {
     let rt = COOP_RUNTIME.try_lock().ok()?;
     let of = |n: fn(&RemotePeer) -> u32| rt.peers.iter().map(|p| u64::from(n(p))).sum();
-    Some(crate::hook::LineNow { rtt_ms: rt.last_rtt_ms, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost) })
+    Some(crate::hook::LineNow { rtt_ms: rt.last_rtt_ms, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost), guests_say: guests_say_it_is_full(&rt, coop_now_ms()) })
+}
+
+/// Who is reached through the relay alone, for a host.
+pub(crate) fn leonida_by_relay() -> Vec<u32> {
+    let Ok(rt) = COOP_RUNTIME.try_lock() else { return Vec::new() };
+    if rt.relay_addr.is_none() || rt.room_code.is_zero() {
+        return Vec::new();
+    }
+    rt.peers.iter().filter(|p| !p.direct_verified).map(|p| p.peer_id).collect()
 }
 
 /// Where the other players are.
@@ -185,6 +194,7 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
     let at_ms = if says { moment_of_the_streets(&mut rt, now_ms, &tell) } else { now_ms };
     drop(rt);
     let mut packets = if says { menyoo_mp_proto::streets::encode(me, &news.cars, &news.people, at_ms) } else { Vec::new() };
+    let with_places = packets.len();
     if let Some((vehicles, people, shares)) = news.named.clone() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let reach = news.reach.map(|m| if m < f32::from(WHOLE) { m as u16 } else { WHOLE });
@@ -212,11 +222,19 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
         CoopEvent { peer_id: me, kind }.encode()
     }));
     // (The packing took the longest: the title's thread, which wants the session at every picture, has it meanwhile.)
-    let mut bytes = 0;
+    let (mut bytes, mut sent) = (0, 0);
     for packet in &packets {
+        let Ok(rt) = COOP_RUNTIME.try_lock() else { break };
         bytes += packet.len();
-        let rt = COOP_RUNTIME.try_lock().ok()?;
+        sent += 1;
         send_raw_to_peer_locked(&rt, to, None, packet);
+    }
+    // (Those that went count, though the rest is said again.)
+    if with_places != 0 {
+        note_sent(to, at_ms, with_places.min(sent));
+    }
+    if sent < packets.len() {
+        return None;
     }
     if news.harm.is_empty() && bytes == 0 {
         return Some(0);
@@ -466,6 +484,12 @@ fn forget_named() {
 pub(crate) fn leonida_named_for_tests(vehicles: &[u32], people: &[u32]) {
     let (at_ms, vehicles, people) = (coop_now_ms(), vehicles.to_vec(), people.to_vec());
     *last_named() = Some(LastNamed { host: 1, seq: 1, at_ms, news: true, vehicles, people, reach: [WHOLE; 4], long: None });
+}
+
+/// That list was one of all there is.
+#[cfg(test)]
+pub(crate) fn leonida_told_all_for_tests(centre: [i32; 2], stands_m: u16) {
+    last_named().as_mut().unwrap().long = Some(Long { part: 0, parts: 1, centre, stands_m });
 }
 
 #[cfg(test)]

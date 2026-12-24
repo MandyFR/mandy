@@ -1,16 +1,30 @@
-// Leonida's part of the co-op engine's game-thread side, included into `hook.rs`: the title's update of one entity it has
-// just made. Written for Leonida.
+// Leonida's part of the co-op engine's game-thread side, included into `hook.rs`: what the title has just made is finished
+// once it is whole. Written for Leonida.
 //
-// The title brings its entities to the state asked of them with a group of some 600 tasks: one task of the frame starts it,
-// a later one waits for it. A vehicle just made may be brought there at once, alone, with the same group, by the task that
-// finishes the vehicles made (0xdcd840 in the image of 1.0.2.1), which may run between those two. That update then waits
-// for the run under way. But a task does not start while one that uses the same data runs, and some of the group's use
-// what the waiting one does: each waits for the other, and the main thread for both, for ever. The title also numbers the
-// group's tasks anew before it waits, and one that ends in between reads a number of -1 (an access violation).
+// The title brings its entities to the state asked of them, which is what gives them their parts, with a group of some 600
+// tasks: one task of the frame starts it, a later one waits for it. Vehicles and characters that were asked for are finished
+// by two loops of their own, one a kind, which may run between those two: put in the world, and handed to whoever asked. One
+// that has not its state by then is brought there first, at once and alone, by the same group; that waits for the run under
+// way. But a task does not start while one that uses the same data runs, and some of the group's use what the waiting one
+// does: each waits for the other, and the main thread for both, for ever. The title also numbers the group's tasks anew
+// before it waits, and one that ends in between reads a number of -1 (an access violation).
 //
-// Waiting better does not help, whoever does it, and the group may start just after a look at it. So, in a session, that
-// update is always left out: the state asked for stays written in the entity, and the next run of the group brings it
-// there. Those left out are followed until they have it, for the log to say so.
+// Leaving that update out, as was done here first, is no better: the loop then goes on with an entity that has not its
+// parts, while the group works on the same one. A game ended there again and again, a host's as a guest's, with a part of a
+// character that was not there, and once a vehicle was read that lacked one.
+//
+// The title has the answer itself: a loop leaves alone whatever is not marked as ready, and looks at it again the next time.
+// So, in a session, what has not its state yet is not ready ([`finishes`]): nothing of the title's is left out, nothing
+// waits, and nobody meets a thing that is half made. Those that wait are followed until they have it, for the log to say so.
+//
+// A mark taken away and put back is safe for this alone: in the title's list of a frame's tasks each loop is one task, there
+// once, and nothing else runs it, so there are never two at it. What was asked for is made, and marked as ready, by a task
+// that comes before the group starts; the loops come after the one that waits for it. Should one come to a thing that is not
+// whole all the same, the log says so ([`update_entity_now_detour`]): it is the title's to deal with then, as it always was.
+//
+// What is made at once, and not asked for, does not go through the loops: whoever makes it has the title bring it to its
+// state there and then. The title does so for its own; here it is only done where the title's creation was not found, or for
+// a player who changes who they are, and the log says each time ([`note_made_at_once`]).
 
 /// `(entities, entity, info)`: brings one entity up to date at once. Nothing reads what it returns.
 type UpdateNow = extern "system" fn(u64, u64, u64) -> u64;
@@ -26,13 +40,187 @@ const UPDATED_STATES: usize = 0xC0;
 const FOLLOWED: usize = 64;
 const FOLLOWED_FOR: u64 = 600;
 
-/// Hooks that update, at the first step of a session; `LEONIDA_ONLINE_FORCED_UPDATES=1` leaves it as the title has it.
+/// One of those two loops: the title's, and where a request has what it looks at.
+struct Finishing<const N: usize> {
+    key: PrologueKey<N>,
+    hook: Mutex<Option<ActiveInlineHookN<N>>>,
+    title: AtomicUsize,
+    in_a_request: (usize, usize),
+}
+
+static VEHICLES_MADE: Finishing<16> = Finishing {
+    key: PrologueKey::new("finish_vehicles", 0xa1f9_3b15_c423_ef14),
+    hook: Mutex::new(None),
+    title: AtomicUsize::new(0),
+    in_a_request: OF_VEHICLES,
+};
+static CHARACTERS_MADE: Finishing<17> = Finishing {
+    key: PrologueKey::new("finish_characters", 0x8864_f161_8933_17ed),
+    hook: Mutex::new(None),
+    title: AtomicUsize::new(0),
+    in_a_request: OF_CHARACTERS,
+};
+/// In a request: its marks, and the number of the entity made for it.
+const OF_VEHICLES: (usize, usize) = (0xB72, 0xB74);
+const OF_CHARACTERS: (usize, usize) = (0x5C2, 0x5C4);
+
+/// Among the marks of a request: its entity is made and waits to be finished.
+const TO_BE_FINISHED: u16 = 0x40;
+/// In what a loop goes over: how many requests, where they are, and how many go over them right now.
+const REQUESTS: usize = 0x74;
+const REQUESTS_AT: usize = 0x78;
+const GONE_OVER_BY: usize = 0xA8;
+/// More than there ever are.
+const REQUESTS_MOST: u32 = 4_096;
+/// In a character's part ([`RvaTable::fn_get_ped_player_comp`]): that it is being put in the world, and that it is there.
+const IN_THE_WORLD: usize = 0x158;
+const BEGUN: u8 = 1;
+const DONE: u8 = 2;
+
+/// The title's image and the table, for the loops: they run on the title's own threads.
+static FINISHES_IN: OnceLock<(u64, RvaTable)> = OnceLock::new();
+
+/// Goes over the requests as the title does (`title`), those whose entity is not whole (`is_whole`) not marked as ready
+/// meanwhile. Gives back what the title did, and those that wait.
+fn finishes(
+    factory: usize,
+    (marks, entity): (usize, usize),
+    is_whole: impl Fn(u32) -> bool,
+    title: impl FnOnce() -> u64,
+) -> (u64, Vec<u32>) {
+    let requests = || -> Vec<usize> {
+        let count = trainer::safe_read::<u32>(factory + REQUESTS).unwrap_or(0).min(REQUESTS_MOST) as usize;
+        let all = trainer::safe_read::<usize>(factory + REQUESTS_AT).filter(|at| count != 0 && *at > 0x10000);
+        let one = |at: usize| (0..count).filter_map(move |i| trainer::safe_read::<usize>(at + 8 * i)).filter(|r| *r > 0x10000);
+        all.map_or_else(Vec::new, |at| one(at).collect())
+    };
+    let number = |request: usize| trainer::safe_read::<u32>(request + entity);
+    let ready = |request: usize| trainer::safe_read::<u16>(request + marks).is_some_and(|m| m & TO_BE_FINISHED != 0);
+    // SAFETY: the marks of a request that is in the title's list, just read; the title's other threads change them so too.
+    let marked = |request: usize| unsafe { std::sync::atomic::AtomicU16::from_ptr((request + marks) as *mut u16) };
+    let waits = |request: &usize| ready(*request) && number(*request).is_some_and(|n| !is_whole(n));
+    if !requests().iter().any(waits) {
+        return (title(), Vec::new());
+    }
+    // Nobody takes one out of the list while somebody goes over it: said as the title says it.
+    // SAFETY: a counter of the title's, in what it just gave its own function.
+    let gone_over = unsafe { std::sync::atomic::AtomicU8::from_ptr((factory + GONE_OVER_BY) as *mut u8) };
+    gone_over.fetch_add(1, Ordering::AcqRel);
+    let held: Vec<(usize, u32)> = requests().into_iter().filter(waits).filter_map(|r| Some((r, number(r)?))).collect();
+    held.iter().for_each(|h| _ = marked(h.0).fetch_and(!TO_BE_FINISHED, Ordering::AcqRel));
+    let did = title();
+    // (One taken back by whoever asked, meanwhile, may be another's request already.)
+    let there = requests();
+    for h in held.iter().filter(|h| there.contains(&h.0) && number(h.0) == Some(h.1)) {
+        marked(h.0).fetch_or(TO_BE_FINISHED, Ordering::AcqRel);
+    }
+    gone_over.fetch_sub(1, Ordering::AcqRel);
+    (did, held.into_iter().map(|h| h.1).collect())
+}
+
+/// Whether what the title made has the state asked of it, and nobody else is putting it in the world this moment. `part`: of
+/// a character, the one that says so.
+fn is_made_whole(entity: usize, part: Option<usize>) -> bool {
+    let being_put = part.and_then(|part| trainer::safe_read::<u8>(part + IN_THE_WORLD)).is_some_and(|m| m & (BEGUN | DONE) == BEGUN);
+    !being_put && updated_entity(entity).is_none_or(|e| e.has_its_state)
+}
+
+/// Of a character, the part that says whether it is in the world.
+fn part_that_says(base: u64, rvas: &RvaTable, number: u32, character: bool) -> Option<usize> {
+    if !character || rvas.fn_get_ped_player_comp == 0 {
+        return None;
+    }
+    // SAFETY: the title's own look-up: it reads its tables.
+    let of: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_get_ped_player_comp) as usize) };
+    Some(of(number) as usize).filter(|part| *part > 0x10000)
+}
+
+/// In an entity: the title's kind of it. 3: a character.
+const ENTITY_KIND: usize = 0x30;
+
+/// How one that is followed is now: as the loops see it.
+fn followed_entity(entity: usize) -> Option<UpdatedEntity> {
+    let is = updated_entity(entity)?;
+    let character = trainer::safe_read::<u8>(entity + ENTITY_KIND) == Some(3);
+    let part = FINISHES_IN.get().and_then(|(base, rvas)| part_that_says(*base, rvas, is.id, character));
+    Some(UpdatedEntity { has_its_state: is_made_whole(entity, part), ..is })
+}
+
+/// The entity of a number, in the title's table of its kind.
+fn entity_of_number(base: u64, rvas: &RvaTable, pool: u64, number: u32) -> Option<u64> {
+    let pool = trainer::safe_read::<u64>((base + pool) as usize).filter(|pool| *pool > 0x10000)?;
+    let (place, places) = (number & 0x1_FFFF, trainer::safe_read::<u32>((pool + rvas.pool_max_count) as usize)?);
+    let first = trainer::safe_read::<u64>((pool + rvas.pool_storage) as usize).filter(|first| *first > 0x10000)?;
+    let each = trainer::safe_read::<u32>((pool + rvas.pool_elem_size) as usize)?;
+    let entity = first + u64::from(place) * u64::from(each);
+    (place < places && entity_number(rvas, entity) == number).then_some(entity)
+}
+
+/// The title's thread that is in one of the loops now; 0: none.
+static IN_A_LOOP: AtomicU32 = AtomicU32::new(0);
+
+/// What a loop does in a session.
+fn finishes_what_is_whole<const N: usize>(which: &'static Finishing<N>, characters: bool, factory: u64) -> u64 {
+    // SAFETY: set before the hook was placed, to the loop as it was.
+    let title: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(which.title.load(Ordering::Acquire)) };
+    let Some((base, rvas)) = FINISHES_IN.get().filter(|_| crate::coop::is_active()) else { return title(factory) };
+    let pool = if characters { rvas.ped_pool } else { rvas.vehicle_pool };
+    let is_whole = |number: u32| {
+        // (One that is not there is left alone by the title too.)
+        let Some(entity) = entity_of_number(*base, rvas, pool, number) else { return true };
+        is_made_whole(entity as usize, part_that_says(*base, rvas, number, characters))
+    };
+    let (did, wait) = finishes(factory as usize, which.in_a_request, is_whole, || {
+        // SAFETY: it only says which thread this is.
+        IN_A_LOOP.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        let did = title(factory);
+        IN_A_LOOP.store(0, Ordering::Release);
+        did
+    });
+    if !wait.is_empty() {
+        let mut left_out = UPDATES_LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        for number in wait {
+            if let Some(entity) = entity_of_number(*base, rvas, pool, number) {
+                left_out.add(entity as usize, number, MAIN_TICKS.load(Ordering::Relaxed));
+            }
+        }
+    }
+    did
+}
+
+extern "system" fn finish_vehicles_detour(factory: u64) -> u64 {
+    finishes_what_is_whole(&VEHICLES_MADE, false, factory)
+}
+
+extern "system" fn finish_characters_detour(factory: u64) -> u64 {
+    finishes_what_is_whole(&CHARACTERS_MADE, true, factory)
+}
+
+/// Hooks the two loops. False: one of them could not be, and none of them is to be counted on.
+fn hook_the_finishing(base: u64, rvas: &RvaTable) -> bool {
+    fn one<const N: usize>(base: u64, rvas: &RvaTable, which: &'static Finishing<N>, detour: usize) -> bool {
+        let rva = rvas.leonida_rva(which.key.name);
+        let mut slot = which.hook.lock().unwrap_or_else(|e| e.into_inner());
+        rva != 0 && install_inline_hook_n((base + rva) as usize, &which.key, detour, &mut slot, &which.title).is_ok()
+    }
+    let _ = FINISHES_IN.set((base, rvas.clone()));
+    one(base, rvas, &VEHICLES_MADE, finish_vehicles_detour as *const () as usize)
+        && one(base, rvas, &CHARACTERS_MADE, finish_characters_detour as *const () as usize)
+}
+
+/// Hooks the loops, at the first step of a session; `LEONIDA_ONLINE_FORCED_UPDATES=1` leaves it all as the title has it. The
+/// update itself is left out, as before, only where the loops are not where the table says, or with `0`, to compare.
 fn ensure_update_entity_now_hook(base: u64, rvas: &RvaTable) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if std::env::var("LEONIDA_ONLINE_FORCED_UPDATES").is_ok_and(|v| v.trim() == "1") {
+        let asked = std::env::var("LEONIDA_ONLINE_FORCED_UPDATES").unwrap_or_default();
+        if asked.trim() == "1" {
             tracing::info!("online: the update of one entity is left as the title has it (LEONIDA_ONLINE_FORCED_UPDATES=1)");
             return;
+        }
+        if asked.trim() != "0" && hook_the_finishing(base, rvas) {
+            tracing::info!("online: what the title makes is finished once it is whole");
+            LEFT_OUT.store(false, Ordering::Release);
         }
         let rva = rvas.leonida_rva("update_entity_now");
         if rva == 0 {
@@ -42,13 +230,79 @@ fn ensure_update_entity_now_hook(base: u64, rvas: &RvaTable) {
         let detour = update_entity_now_detour as *const () as usize;
         let at = (base + rva) as usize;
         if install_inline_hook_n(at, &UPDATE_ENTITY_NOW_PROLOGUE, detour, &mut slot, &UPDATE_NOW_TRAMP).is_ok() {
-            tracing::debug!("online: no entity is updated alone in a session");
+            if LEFT_OUT.load(Ordering::Acquire) {
+                tracing::warn!("online: no entity is updated alone in a session: one may be met half made");
+            }
         }
     });
 }
 
+/// Whether that update is left out: only where the loops could not be hooked, or to compare.
+static LEFT_OUT: AtomicBool = AtomicBool::new(true);
+
+/// In what the update takes first, the group of tasks; in the group, the tasks left to run (0: it is not running).
+const UPDATE_GROUP: usize = 0x3960;
+const GROUP_LEFT: usize = 0x48;
+
+/// Whether the group of `entities` is running.
+fn entities_are_updated_now(entities: usize) -> bool {
+    trainer::safe_read::<usize>(entities + UPDATE_GROUP)
+        .filter(|&group| group > 0x10000)
+        .and_then(|group| trainer::safe_read::<u32>(group + GROUP_LEFT))
+        .is_some_and(|left| left != 0)
+}
+
+/// `LEONIDA_ONLINE_UPDATES_TOLD=1`: the log says each time the title asks for that update.
+fn updates_are_told() -> bool {
+    static TOLD: OnceLock<bool> = OnceLock::new();
+    *TOLD.get_or_init(|| switched("LEONIDA_ONLINE_UPDATES_TOLD", "1"))
+}
+
+/// The title has one entity brought to its state at once. In a loop that is not to be: said each time. For one that is made
+/// at once it is; how often, and how often the group ran at that moment, is said now and then.
 extern "system" fn update_entity_now_detour(entities: u64, entity: u64, info: u64) -> u64 {
-    if crate::coop::is_active() {
+    static AT_ONCE: AtomicU32 = AtomicU32::new(0);
+    static OUTSIDE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let left_out = LEFT_OUT.load(Ordering::Acquire);
+    if !crate::coop::is_active() {
+        return update_entity_now_or_not(entities, entity, info, left_out);
+    }
+    // SAFETY: it only says which thread this is.
+    let thread = unsafe { GetCurrentThreadId() };
+    let runs = entities_are_updated_now(entities as usize);
+    let others = AT_ONCE.fetch_add(1, Ordering::AcqRel);
+    let what = || {
+        let kind = trainer::safe_read::<u8>(entity as usize + ENTITY_KIND);
+        let done = if left_out { "left out" } else { "let through" };
+        format!("{done}: {entity:#x}, kind {kind:?} (2 vehicle, 3 character), the group running {runs}, {others} others at it, thread {thread}")
+    };
+    if !left_out && IN_A_LOOP.load(Ordering::Acquire) == thread {
+        tracing::warn!("online: a thing that is not whole was finished all the same, {}", what());
+    } else {
+        let ran = OUTSIDE[1].fetch_add(u32::from(runs), Ordering::Relaxed) + u32::from(runs);
+        let n = OUTSIDE[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if updates_are_told() {
+            tracing::info!("online: an update of one entity, {}", what());
+        } else if n.is_power_of_two() {
+            tracing::info!("online: {n} things made at once were brought to their state alone so far, the group running for {ran} of them");
+        }
+    }
+    let did = update_entity_now_or_not(entities, entity, info, left_out);
+    AT_ONCE.fetch_sub(1, Ordering::AcqRel);
+    did
+}
+
+/// The engine makes a character at once in a session, and does not have the title make it: said now and then.
+fn note_made_at_once(why: &str) {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if crate::coop::is_active() && n.is_power_of_two() {
+        tracing::warn!("online: {n} characters made at once so far, not by the title's own creation: {why}");
+    }
+}
+
+fn update_entity_now_or_not(entities: u64, entity: u64, info: u64, left_out: bool) -> u64 {
+    if left_out && crate::coop::is_active() {
         if let Some(seen) = updated_entity(entity as usize) {
             let mut left_out = UPDATES_LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner());
             left_out.add(entity as usize, seen.id, MAIN_TICKS.load(Ordering::Relaxed));
@@ -66,13 +320,14 @@ fn step_updates_left_out(tick: u64) {
     if left_out.waiting.is_empty() {
         return;
     }
-    if left_out.look(tick, updated_entity) {
+    if left_out.look(tick, followed_entity) {
         let UpdatesLeftOut { waiting, asked, done, longest, gone, late, unseen } = &*left_out;
         let waiting = waiting.len();
+        let things = done + gone + late + waiting as u64;
         tracing::info!(
-            "online: {asked} updates of one entity left to the title's next run so far: {done} done, {longest} updates of the \
-             game later at most, {waiting} to come, {gone} gone before, {late} not done after {FOLLOWED_FOR}, \
-             {unseen} not followed"
+            "online: {things} things the title made waited for their state so far, for {asked} looks in all: {done} have it, \
+             {longest} updates of the game later at most, {waiting} to come, {gone} gone before, {late} not done after \
+             {FOLLOWED_FOR}, {unseen} looks not followed"
         );
     }
 }
@@ -147,6 +402,138 @@ impl UpdatesLeftOut {
 mod leonida_updates_tests {
     use super::*;
 
+    /// A factory of the title's and its requests, where the title has them: (marks, the number of the entity).
+    struct Factory {
+        own: Box<[u64; 32]>,
+        requests: Vec<Box<[u64; 0x200]>>,
+        list: Vec<u64>,
+    }
+
+    impl Factory {
+        fn new(requests: &[(u16, u32)]) -> Self {
+            let mut f = Self { own: Box::new([0; 32]), requests: Vec::new(), list: Vec::new() };
+            for (marks, number) in requests {
+                let mut r = Box::new([0u64; 0x200]);
+                let at = r.as_mut_ptr() as usize;
+                assert!(trainer::safe_write::<u16>(at + OF_VEHICLES.0, *marks) && trainer::safe_write::<u32>(at + OF_VEHICLES.1, *number));
+                f.list.push(at as u64);
+                f.requests.push(r);
+            }
+            let (at, list) = (f.at(), f.list.as_ptr() as u64);
+            assert!(trainer::safe_write::<u32>(at + REQUESTS, requests.len() as u32) && trainer::safe_write::<u64>(at + REQUESTS_AT, list));
+            f
+        }
+
+        fn at(&self) -> usize {
+            self.own.as_ptr() as usize
+        }
+
+        fn marks(&self) -> Vec<u16> {
+            self.list.iter().map(|r| trainer::safe_read::<u16>(*r as usize + OF_VEHICLES.0).unwrap()).collect()
+        }
+
+        /// The title's loop, as it is: whatever is ready is finished. One that has not its state would wait there for a group
+        /// of tasks that waits for it, for ever; left out, it would be met half made.
+        fn finishes(&self, whole: &[u32]) -> u64 {
+            for r in &self.list {
+                let (marks, number) = (*r as usize + OF_VEHICLES.0, trainer::safe_read::<u32>(*r as usize + OF_VEHICLES.1).unwrap());
+                let had = trainer::safe_read::<u16>(marks).unwrap();
+                if had & TO_BE_FINISHED != 0 {
+                    assert!(whole.contains(&number), "{number}: the title stops here for ever, or goes on with half of it");
+                    assert!(trainer::safe_write::<u16>(marks, had & !0xC0 | 0x80));
+                }
+            }
+            7
+        }
+    }
+
+    #[test]
+    fn what_has_not_its_state_is_finished_later_and_the_rest_now() {
+        let f = Factory::new(&[(0x43, 1), (0x41, 2), (0x01, 3), (0x40, 4)]);
+        let pass = |whole: &[u32]| finishes(f.at(), OF_VEHICLES, |n| whole.contains(&n), || f.finishes(whole));
+        assert_eq!(pass(&[1]), (7, vec![2, 4]));
+        assert_eq!(f.marks(), [0x83, 0x41, 0x01, 0x40], "those that wait are as they were");
+        assert_eq!(pass(&[1, 4]), (7, vec![2]));
+        assert_eq!(pass(&[1, 2, 4]), (7, vec![]));
+        assert_eq!(f.marks(), [0x83, 0x81, 0x01, 0x80]);
+        assert_eq!(trainer::safe_read::<u8>(f.at() + GONE_OVER_BY), Some(0));
+        // Nothing asked for, and a list that is not there.
+        assert_eq!(finishes(Factory::new(&[]).at(), OF_VEHICLES, |_| false, || 5), (5, vec![]));
+        assert_eq!(finishes(0, OF_VEHICLES, |_| false, || 5), (5, vec![]));
+    }
+
+    #[test]
+    fn a_request_taken_back_meanwhile_is_not_marked_again() {
+        let f = Factory::new(&[(0x40, 1), (0x40, 2), (0x40, 3)]);
+        // Whoever asked takes the first back, and its place in memory is another's; the last leaves the list.
+        let (_, wait) = finishes(f.at(), OF_VEHICLES, |_| false, || {
+            assert_eq!(trainer::safe_read::<u8>(f.at() + GONE_OVER_BY), Some(1), "somebody goes over the list");
+            assert!(trainer::safe_write::<u32>(f.list[0] as usize + OF_VEHICLES.1, 9));
+            u64::from(trainer::safe_write::<u32>(f.at() + REQUESTS, 2))
+        });
+        assert_eq!((wait, f.marks()), (vec![1, 2, 3], vec![0, 0x40, 0]));
+    }
+
+    #[test]
+    fn an_entity_is_whole_with_its_state_and_nobody_at_it() {
+        let (mut entity, mut part) = ([0u8; 0x100], [0u8; 0x160]);
+        let mut whole = |states: [u8; 2], marks: Option<u8>| {
+            (entity[UPDATED_STATES], entity[UPDATED_STATES + 2]) = (states[0], states[1]);
+            part[IN_THE_WORLD] = marks.unwrap_or(0) | 0xF0;
+            is_made_whole(entity.as_ptr() as usize, marks.map(|_| part.as_ptr() as usize))
+        };
+        assert_eq!([whole([5, 5], None), whole([5, 6], None)], [true, false]);
+        // A character: not yet in the world, on the way there by another of the title's threads, there.
+        assert_eq!([0, BEGUN, BEGUN | DONE].map(|m| whole([5, 5], Some(m))), [true, false, true]);
+        assert!(!whole([5, 6], Some(BEGUN | DONE)));
+    }
+
+    /// The one that is followed counts as done when the loops would finish it, not as soon as it has its state.
+    #[test]
+    fn a_character_on_the_way_into_the_world_is_still_followed() {
+        let t = fake_title::title();
+        let ped = t.make(fake_title::Kind::Ped, [10.0, 100.0, 20.0]);
+        let car = t.make(fake_title::Kind::Vehicle, [10.0, 100.0, 20.0]);
+        let part = part_that_says(fake_title::BASE, &t.table, fake_title::number(ped), true).unwrap();
+        assert_eq!(part_that_says(fake_title::BASE, &t.table, fake_title::number(car), false), None);
+        let was = trainer::safe_read::<u8>(part + IN_THE_WORLD).unwrap();
+        for (marks, whole) in [(0, true), (BEGUN, false), (BEGUN | DONE, true)] {
+            assert!(trainer::safe_write::<u8>(part + IN_THE_WORLD, marks));
+            assert_eq!(is_made_whole(ped as usize, Some(part)), whole);
+        }
+        assert!(trainer::safe_write::<u8>(part + IN_THE_WORLD, was));
+        assert_eq!(followed_entity(car as usize).map(|e| (e.id, e.has_its_state)), Some((fake_title::number(car), true)));
+    }
+
+    #[test]
+    fn a_group_runs_while_it_has_tasks_left() {
+        let mut group = [0u32; 32];
+        let mut entities = vec![0usize; 0x4000 / 8];
+        let mut running = |group_at: usize, left: u32| {
+            group[GROUP_LEFT / 4] = left;
+            entities[UPDATE_GROUP / 8] = if group_at == 1 { group.as_ptr() as usize } else { group_at };
+            entities_are_updated_now(entities.as_ptr() as usize)
+        };
+        assert_eq!([running(1, 617), running(1, 0x8000_0001), running(1, 0)], [true, true, false]);
+        assert_eq!([running(0, 617), running(0x7FFF_FFFF_0000, 617)], [false, false]);
+        assert!(!entities_are_updated_now(0));
+    }
+
+    #[test]
+    fn a_number_leads_to_the_entity_that_has_it_and_to_no_other() {
+        let mut rvas = RvaTable::default();
+        (rvas.pool_storage, rvas.pool_elem_size, rvas.pool_max_count) = (0, 8, 0x10);
+        rvas.ped_entity_id = UPDATED_ID as u64;
+        let mut entities = vec![0u32; 4 * 0x40];
+        let of = |place: u32, given: u32| given << 22 | 2 << 17 | place;
+        (0..4).for_each(|i| entities[i * 0x40 + UPDATED_ID / 4] = of(i as u32, 3));
+        let pool = [entities.as_ptr() as u64, 0x100, 4];
+        let pointer = pool.as_ptr() as u64;
+        let found = |number| entity_of_number(&raw const pointer as u64, &rvas, 0, number);
+        assert_eq!(found(of(2, 3)), Some(entities.as_ptr() as u64 + 0x200));
+        assert_eq!([found(of(2, 4)), found(of(4, 3)), found(u32::MAX)], [None; 3]);
+    }
+
     #[test]
     fn an_entity_left_out_is_followed_until_it_has_its_state() {
         let mut l = UpdatesLeftOut::NONE;
@@ -195,5 +582,8 @@ mod leonida_updates_tests {
         let file = std::fs::read(path).expect("the title's executable");
         let rva = RvaTable::leonida_embedded().leonida_rva("update_entity_now");
         assert_eq!(place_hook_tests::in_file(&file, rva, &UPDATE_ENTITY_NOW_PROLOGUE), Ok(()));
+        let table = RvaTable::leonida_embedded();
+        assert_eq!(place_hook_tests::in_file(&file, table.leonida_rva("finish_vehicles"), &VEHICLES_MADE.key), Ok(()));
+        assert_eq!(place_hook_tests::in_file(&file, table.leonida_rva("finish_characters"), &CHARACTERS_MADE.key), Ok(()));
     }
 }

@@ -110,6 +110,10 @@ pub(crate) mod fake_title {
     const HOLLOW: usize = 0x1F0;
     const UNSEEN: usize = 0x1F4;
     const HAS_HANDLE: usize = 0x1F8;
+    /// Beside a character: whether it is an animal.
+    const IS_ANIMAL: usize = 0x1F8;
+    /// So many times more the title puts nobody into a seat, and says nothing.
+    static SEATS_NOBODY: AtomicU32 = AtomicU32::new(0);
     /// How fast it goes, and its body, which is in the physics by the entity's own number.
     const SPEED: usize = 0x140;
     const BODY: usize = 0x1D8;
@@ -257,6 +261,24 @@ pub(crate) mod fake_title {
     /// A character's seat: a vehicle at 0x898, and whether it sits at 0x10.
     extern "system" fn seat_of(ped: u64) -> u64 {
         beside(ped)
+    }
+
+    /// An animal's own part. (It has none for a seat.)
+    extern "system" fn animal_part_of(number: u32) -> u64 {
+        let is = |p: &u64| slot(*p).0 == Kind::Ped && at::<u32>(beside(*p), IS_ANIMAL) != 0;
+        by_number(number).filter(is).map_or(0, |p| beside(p) + IS_ANIMAL as u64)
+    }
+
+    /// The title seats who has a part for it in a seat that is free, and says nothing if it does not.
+    extern "system" fn seats_one(ped: u64, vehicle: u64, _any: u8, seat: i32) {
+        let refuses = SEATS_NOBODY.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        let taken = ped_in_seat(beside(vehicle) + 0x40, seat) != 0;
+        if refuses || taken || !(0..4).contains(&seat) || at::<u32>(beside(ped), IS_ANIMAL) != 0 {
+            return;
+        }
+        put(beside(ped), 0x10, 0x20u8);
+        put(beside(ped), 0x898, vehicle);
+        put(beside(vehicle), 0x100 + 8 * seat as usize, ped);
     }
 
     /// (It goes by a part of theirs, and on with a way out that has begun by the vehicle that is out of, without a look.)
@@ -1094,6 +1116,7 @@ pub(crate) mod fake_title {
             fn_get_ped_player_comp: of(ped_part_of as *const ()),
             fn_destroy_entity: of(delete_with as *const ()),
             fn_get_ped_seat_warp_comp: of(seat_of as *const ()),
+            fn_get_animal_tuning_comp: of(animal_part_of as *const ()),
             fn_ped_detach_from_vehicle: of(get_out as *const ()),
             fn_get_veh_seat_mgr: of(seats_of as *const ()),
             fn_veh_get_ped_in_seat: of(ped_in_seat as *const ()),
@@ -1155,6 +1178,7 @@ pub(crate) mod fake_title {
         KEEPS.store(false, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);
         ALONG.store(0, Ordering::SeqCst);
+        SEATS_NOBODY.store(0, Ordering::SeqCst);
         TAKES_SPEED.store(true, Ordering::SeqCst);
         AFRESH.store(0, Ordering::SeqCst);
         *CHUTE.lock().unwrap_or_else(|e| e.into_inner()) = Chute::NEW;
@@ -1165,6 +1189,8 @@ pub(crate) mod fake_title {
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (By place: a car where another test had one taken away three times is kept out of sight instead.)
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LOOSE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1286,7 +1312,7 @@ pub(crate) mod fake_title {
     /// The title makes one: in the first free place, with a number of its own.
     fn made(kind: Kind, to: [f32; 3]) -> u64 {
         let entity = (0..SLOTS).map(|i| entity_at(kind, i)).find(|e| at::<u32>(flag(*e), 0) == 0).expect("room");
-        for word in [PARTS_GONE, HAS_TRAIN_PART, GOING, PED_PART + 0x14] {
+        for word in [PARTS_GONE, HAS_TRAIN_PART, IS_ANIMAL, GOING, PED_PART + 0x14] {
             put(beside(entity), word, 0u32);
         }
         if kind == Kind::Object {
@@ -1483,6 +1509,20 @@ pub(crate) mod fake_title {
             if at::<u64>(BASE + self.table.local_player_ped, 0) == ped {
                 put(BASE + self.table.current_vehicle, 0, vehicle);
             }
+        }
+
+        /// It puts characters into seats itself, but not the next `refuses` times it is asked.
+        pub(crate) fn seats_people(&mut self, refuses: u32) {
+            self.table.fn_set_ped_into_vehicle_direct = seats_one as *const () as u64 - BASE;
+            SEATS_NOBODY.store(refuses, Ordering::SeqCst);
+        }
+
+        pub(crate) fn nth(&self, kind: Kind, i: usize) -> u64 {
+            entity_at(kind, i)
+        }
+
+        pub(crate) fn is_an_animal(&self, ped: u64) {
+            put(beside(ped), IS_ANIMAL, 1u32);
         }
 
         /// How many seats a vehicle has: as many as somebody sits in, if nothing is said.

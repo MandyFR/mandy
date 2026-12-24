@@ -329,7 +329,7 @@ impl Meter {
         }
         self.waits = (0, 0);
         (self.cars, self.people) = (Kind::default(), Kind::default());
-        (self.left_over, self.asked_away) = (0, 0);
+        self.asked_away = 0;
         Some(out)
     }
 }
@@ -355,9 +355,9 @@ pub fn alive(cars: usize, people: usize) {
     meter().alive = [cars, people];
 }
 
-/// A car of the host's stays without a driver.
-pub fn no_driver() {
-    meter().left_over += 1;
+/// So many of the host's cars that go have no driver here now.
+pub fn no_driver(cars: usize) {
+    meter().left_over = cars as u32;
 }
 
 /// The title is asked to take away `asked` of a guest's own streets; `hidden` are kept out of sight.
