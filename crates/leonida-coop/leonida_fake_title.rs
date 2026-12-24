@@ -972,6 +972,13 @@ pub(crate) mod fake_title {
         put(flag(entity), 0, 0u32);
     }
 
+    /// The table of what scripts hold: its address, and in it how many there are.
+    static HELD: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+    pub(crate) fn set_held_by_scripts(held: u32) {
+        HELD[1 + 5].store(u64::from(held), Ordering::SeqCst);
+    }
+
     /// So many vehicles, or people, are in the title's table, whoever they are.
     pub(crate) fn set_taken(rvas: &RvaTable, vehicles: bool, taken: u32) {
         let pool = at::<u64>(BASE + if vehicles { rvas.vehicle_pool } else { rvas.ped_pool }, 0);
@@ -1128,6 +1135,11 @@ pub(crate) mod fake_title {
         }
 
         /// The characters have bodies whose state can be read ([`set_body`]).
+        pub(crate) fn has_what_scripts_hold(&mut self) {
+            HELD[0].store(&raw const HELD[1] as u64, Ordering::SeqCst);
+            self.table.g_script_entity_ext_pool = &raw const HELD[0] as u64 - BASE;
+        }
+
         pub(crate) fn has_bodies(&mut self) {
             self.table.leonida_set_rva("body_component_of", body_of as *const () as u64 - BASE);
             self.table.leonida_set_rva("ped_may_go_loose", go_loose_or_not as *const () as u64 - BASE);

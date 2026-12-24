@@ -273,7 +273,8 @@ often than at what goes. The title parks few cars beyond 300 m of its own player
 has none: with the two together everything parked within 600 m is the host's, 200 m apart what is within 300 m of the host.
 The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
 any more, and what is over goes, moored boats first and then what is parked from the farthest in, never what goes, is near
-a player or in use; under 520 and 420 it goes on. The host's line may take 60 kB a second to begin with, and up to 250
+a player or in use; under 520 and 420 it goes on. What the title's scripts hold has a table of 400 places, and the title
+ends when that is full: from 300 on no person of the host's is made there, from 340 on nothing, until it is under 270. The host's line may take 60 kB a second to begin with, and up to 250
 while nothing is lost and the way there and back does not grow longer; it falls back at once. Both logs have a line every
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).

@@ -158,18 +158,83 @@ fn table_has(base: u64, rvas: &RvaTable) -> [u32; 2] {
     [rvas.vehicle_pool, rvas.ped_pool].map(|pool| census_room(base, rvas, pool).0)
 }
 
+/// What the title's scripts hold has a table of its own, of 400 places, and the title ends when that is full. Cars of ours
+/// take none; people may. From the second on none of those is made, however near, and from the first on nothing at all; both
+/// are again under [`HELD_AGAIN`].
+const HELD_FULL: [u32; 2] = [340, 300];
+const HELD_AGAIN: u32 = 270;
+
+/// Whether nothing at all is made, of vehicles and of people, for what scripts hold.
+static HELD_STOPS: Mutex<[bool; 2]> = Mutex::new([false; 2]);
+
+fn held_stops(base: u64, rvas: &RvaTable) -> [bool; 2] {
+    let held = held_by_scripts(base, rvas).unwrap_or(0);
+    let mut stops = HELD_STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    let now: [bool; 2] = std::array::from_fn(|i| held >= HELD_FULL[i] || stops[i] && held >= HELD_AGAIN);
+    if now != *stops {
+        let what = match now {
+            [false, false] => "the host's are made as before",
+            [false, true] => "none of the host's people is made",
+            _ => "nothing of the host's is made",
+        };
+        tracing::warn!("online: scripts hold {held} entities here, of 400 there is room for: {what} (again under {HELD_AGAIN})");
+    }
+    *stops = now;
+    now
+}
+
+/// Whether people who are made here take places among what scripts hold, a place each: how many there were of both when it
+/// began, and whether the log has it.
+#[derive(Debug, Default)]
+struct PeopleHeld {
+    from: Option<(usize, u32)>,
+    said: bool,
+}
+
+static PEOPLE_HELD: Mutex<PeopleHeld> = Mutex::new(PeopleHeld { from: None, said: false });
+/// It takes so many more people to tell.
+const PEOPLE_TO_TELL: usize = 20;
+
+impl PeopleHeld {
+    /// With `people` of the host's here and `held` held: how many of both came since, the first time that it shows.
+    fn shows(&mut self, people: usize, held: u32) -> Option<(usize, u32)> {
+        let Some((few, least)) = self.from.filter(|(few, _)| people >= *few) else {
+            self.from = Some((people, held));
+            return None;
+        };
+        let (more, places) = (people - few, held.saturating_sub(least));
+        let shows = !self.said && more >= PEOPLE_TO_TELL && places as usize * 10 >= more * 7;
+        self.said |= shows;
+        shows.then_some((more, places))
+    }
+}
+
+/// What is held back: what is far, for the title's tables, and all there is, for what scripts hold; of vehicles and people.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HeldBack {
+    far: [bool; 2],
+    all: [bool; 2],
+}
+
 /// Whether one that is to be made waits until there is room.
-fn waits_for_room(slot: &CoopWorldSyncSlot, holds: [bool; 2], player: [f32; 3]) -> bool {
-    !slot.is_mission && holds[usize::from(!slot.is_veh)] && on_the_map(slot.target_pos, player) > TABLE_NEAR_M
+fn waits_for_room(slot: &CoopWorldSyncSlot, holds: HeldBack, player: [f32; 3]) -> bool {
+    let which = usize::from(!slot.is_veh);
+    holds.all[which] || !slot.is_mission && holds.far[which] && on_the_map(slot.target_pos, player) > TABLE_NEAR_M
 }
 
 /// Before the host's are made at an update: whether anything is held back now. The log has it when that begins and ends.
-fn the_table(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3]) -> [bool; 2] {
+fn the_table(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3]) -> HeldBack {
+    let all = held_stops(base, rvas);
+    let people = slots.iter().filter(|s| !s.is_veh && s.ent_ptr > 0x10000).count();
+    let shows = |held| PEOPLE_HELD.lock().unwrap_or_else(|e| e.into_inner()).shows(people, held);
+    if let Some((more, places)) = held_by_scripts(base, rvas).and_then(shows) {
+        tracing::warn!("online: with {more} more of the host's people here scripts hold {places} entities more: a place each");
+    }
     let taken = table_has(base, rvas);
     let mut holds = TABLE_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     let now: [bool; 2] = std::array::from_fn(|i| holds_back(holds[i], taken[i], i));
     for (i, what) in ["vehicles", "people"].into_iter().enumerate().filter(|(i, _)| now[*i] != holds[*i]) {
-        let waits = slots.iter().filter(|s| usize::from(!s.is_veh) == i && s.ent_ptr <= 0x10000 && waits_for_room(s, now, player));
+        let waits = slots.iter().filter(|s| usize::from(!s.is_veh) == i && s.ent_ptr <= 0x10000 && waits_for_room(s, HeldBack { far: now, all }, player));
         let away: Vec<f32> = waits.map(|s| on_the_map(s.target_pos, player)).collect();
         let nearest = away.iter().copied().fold(f32::INFINITY, f32::min);
         if now[i] {
@@ -182,7 +247,7 @@ fn the_table(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f
         }
     }
     *holds = now;
-    now
+    HeldBack { far: now, all }
 }
 
 /// In which order the host's go when there are too many: moored boats, then what is parked, and people who stand; each from
@@ -251,7 +316,11 @@ fn room_for_all(base: u64, rvas: &RvaTable, here: [usize; 2], part: f32) -> (usi
         (room as usize * 3 / 4).saturating_sub((taken as usize).saturating_sub(here[0] + here[1]))
     });
     let room = |i: usize| (TABLE_FULL[i] as usize).saturating_sub((taken[i] as usize).saturating_sub(here[i]));
-    let (vehicles, people) = (room(0).min(VEHICLES_OF_ALL), room(1).min(PEOPLE_OF_ALL));
+    // (And as if each of the host's people took a place among what scripts hold.)
+    let held = held_by_scripts(base, rvas).unwrap_or(0) as usize;
+    let more = |i: usize| here[i] + (HELD_FULL[i] as usize).saturating_sub(held);
+    let vehicles = room(0).min(VEHICLES_OF_ALL).min(if held < HELD_FULL[0] as usize { usize::MAX } else { here[0] });
+    let people = room(1).min(PEOPLE_OF_ALL).min(more(1));
     let part = part.min(handles as f32 / (vehicles + people).max(1) as f32);
     ((vehicles as f32 * part) as usize, (people as f32 * part) as usize)
 }
@@ -502,9 +571,57 @@ mod leonida_all_tests {
         }
         assert_eq!(steps, [false, false, true, true, true, true, true, false, false, false, true]);
         assert!(holds_back(false, 450, 1) && holds_back(true, 420, 1) && !holds_back(true, 419, 1) && !holds_back(false, 449, 1));
+        let holds = HeldBack { far: holds, ..HeldBack::default() };
         let (far, close, person) = (slot(1, true, 0, 90.0), slot(2, true, 0, 50.0), slot(3, false, 0, 90.0));
         assert!(waits_for_room(&far, holds, HOST) && !waits_for_room(&close, holds, HOST) && !waits_for_room(&person, holds, HOST));
         assert!(!waits_for_room(&CoopWorldSyncSlot { is_mission: true, ..far }, holds, HOST));
+    }
+
+    /// What scripts hold is read as well: no person is made from 300 places on and nothing from 340 on, however near and
+    /// whoever it is; and all are again under 270.
+    #[test]
+    fn what_scripts_hold_stops_what_is_made_before_its_table_is_full() {
+        let mut t = title();
+        t.has_what_scripts_hold();
+        let slots = [slot(1, true, 0, 9.0), slot(2, false, 0, 9.0), CoopWorldSyncSlot { is_mission: true, ..slot(3, false, 0, 9.0) }];
+        let mut waits = |held: u32| {
+            fake_title::set_held_by_scripts(held);
+            let holds = the_table(BASE, &t.table, &slots, HOST);
+            slots.each_ref().map(|s| waits_for_room(s, holds, HOST))
+        };
+        assert_eq!(waits(46), [false; 3]);
+        assert_eq!(waits(299), [false; 3]);
+        assert_eq!(waits(300), [false, true, true]);
+        assert_eq!(waits(339), [false, true, true]);
+        assert_eq!(waits(340), [true; 3]);
+        assert_eq!(waits(270), [true; 3]);
+        assert_eq!(waits(269), [false; 3]);
+        // The host is asked for no more people than there are places for, nor for any more drivers.
+        t.table.leonida_set_rva("script_handles", 0);
+        let mut room = |held| {
+            fake_title::set_held_by_scripts(held);
+            room_for_all(BASE, &t.table, [100, 50], 1.0)
+        };
+        assert_eq!((room(46), room(280), room(300)), ((540, 304), (540, 70), (540, 50)));
+        assert_eq!(room(345), (100, 50));
+        fake_title::set_held_by_scripts(310);
+        let mut car = [slot(1, true, t.make(Kind::Vehicle, HOST), 9.0)];
+        car[0].veh_flags = crate::coop::WORLD_ENT_FLAG_HAS_DRIVER;
+        assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 0);
+        fake_title::set_held_by_scripts(40);
+        assert!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most > 0);
+    }
+
+    /// People who take a place each among what scripts hold are found by that, once; those who take none are not.
+    #[test]
+    fn people_who_take_a_place_each_are_said_once() {
+        let told = |places: fn(usize) -> u32| {
+            let mut watch = PeopleHeld::default();
+            let all: Vec<_> = (0..200).filter_map(|people| watch.shows(people, 45 + places(people))).collect();
+            all
+        };
+        assert_eq!(told(|people| people as u32), [(20, 20)]);
+        assert_eq!(told(|people| (people % 7) as u32), []);
     }
 
     /// The real table is counted, the title's own in it; what goes is what stands farthest, the boats first, and never one
