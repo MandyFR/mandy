@@ -209,6 +209,7 @@ mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod tdr;
+mod texreuse;
 mod texture;
 mod titleviews;
 pub mod planes;
