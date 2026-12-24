@@ -7220,9 +7220,9 @@ fn read_entity_velocity_direct(base: u64, rvas: &RvaTable, ent_ptr: u64) -> Opti
         #[repr(C, align(16))]
         struct Align16Vel([f32; 4]);
         let mut out = Align16Vel([0.0; 4]);
-        let get_inner: extern "system" fn(u64, *mut [f32; 4]) =
+        let get_inner: extern "system" fn(u64, *mut Align16Vel) =
             unsafe { std::mem::transmute((base + rvas.fn_get_phys_velocity_inner) as usize) };
-        get_inner(phys, &mut out.0);
+        get_inner(phys, &mut out);
         let v = [out.0[0], out.0[1], out.0[2]];
         if v.iter().all(|c| c.is_finite() && c.abs() < 500.0) {
             return Some(v);
@@ -7263,31 +7263,31 @@ fn request_model_nonblocking(
     *token = 0;
     if rvas.fn_request_model_and_look_async != 0 {
         let zero_u32: u32 = 0;
-        let look_dummy = [0u8; 16];
+        let look_dummy = Align16Bytes([0; 16]);
         let mut zero_16 = Align16Bytes([0u8; 16]);
         // SAFETY: verified 8-arg pure async streaming enqueue (`strRequest` writes 2 bytes at `rcx`,
         // `look_dummy` is ignored when `use_look == 0`, `zero_16` is 16-byte aligned).
         let req_async: extern "system" fn(
             *mut u32,
             *const u32,
-            *const u8,
+            *const Align16Bytes,
             *const u32,
             u8,
             u8,
             u8,
-            *mut [u8; 16],
+            *mut Align16Bytes,
         ) = unsafe {
             std::mem::transmute((base + rvas.fn_request_model_and_look_async) as usize)
         };
         req_async(
             token as *mut u32,
             &model_id as *const u32,
-            look_dummy.as_ptr(),
+            &look_dummy,
             &zero_u32 as *const u32,
             9,
             1,
             0,
-            &mut zero_16.0,
+            &mut zero_16,
         );
         return true;
     }
@@ -8053,9 +8053,9 @@ fn finish_vehicle_spawn_now(
             }
         };
         let mut params = VehCreationParams::default();
-        let ctor: extern "system" fn(*mut u8) -> *mut u8 =
+        let ctor: extern "system" fn(*mut VehCreationParams) -> *mut u8 =
             unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
-        let _ = ctor(params.0.as_mut_ptr());
+        let _ = ctor(&mut params);
         let ok_params = populate_coop_veh_params_3d(
             &mut params,
             rvas,
@@ -8068,33 +8068,33 @@ fn finish_vehicle_spawn_now(
         if ok_params {
             let req_seq = SP_VEH_REQ_SEQ.fetch_add(1, Ordering::AcqRel).max(1);
             let ctx_val: u64 = req_seq;
-            let cb_ok: [u64; 4] = [
+            let cb_ok = AlignedZero32([
                 &ctx_val as *const u64 as u64,
                 sp_on_veh_spawned as *const () as usize as u64,
                 coop_copy_u64_ctx as *const () as usize as u64,
                 coop_noop_cb as *const () as usize as u64,
-            ];
-            let cb_fail: [u64; 4] = [
+            ]);
+            let cb_fail = AlignedZero32([
                 &ctx_val as *const u64 as u64,
                 sp_on_veh_failed as *const () as usize as u64,
                 coop_copy_u64_ctx as *const () as usize as u64,
                 coop_noop_cb as *const () as usize as u64,
-            ];
-            let cb_3: [u64; 4] = [0u64; 4];
+            ]);
+            let cb_3 = TitleCallback::default();
             if is_manual_veh_spawn(post) {
                 log_veh_spawn_breadcrumb(&format!(
                     "invoke_direct_async hash64=0x{hash64:016X} mid=0x{mid:X} seq={req_seq} keep_prev={keep_prev}"
                 ));
             }
             let create_async: extern "system" fn(
-                *const [u64; 4],
-                *const [u64; 4],
-                *const u8,
-                *const [u64; 4],
+                *const TitleCallback,
+                *const TitleCallback,
+                *const VehCreationParams,
+                *const TitleCallback,
             ) -> i32 = unsafe {
                 std::mem::transmute((base + rvas.rainbo_veh_orig_target) as usize)
             };
-            let req_id = create_async(&cb_ok, &cb_fail, params.0.as_ptr(), &cb_3);
+            let req_id = create_async(&cb_ok, &cb_fail, &params, &cb_3);
             let dtor: extern "system" fn(*mut u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_params_dtor) as usize) };
             unsafe { dtor(params.0.as_mut_ptr().add(0x280)) };
@@ -11280,12 +11280,12 @@ fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32)
                 && rvas.fn_get_ped_wep_guid_at_attach != 0
                 && rvas.fn_inv_equip_item_with_guid != 0
             {
-                let mut guid = [0u8; 16];
-                let get_guid: extern "system" fn(u64, *mut [u8; 16], i32, u8) -> u8 = unsafe {
+                let mut guid = AlignedGuid([0; 16]);
+                let get_guid: extern "system" fn(u64, *mut AlignedGuid, i32, u8) -> u8 = unsafe {
                     std::mem::transmute((base + rvas.fn_get_ped_wep_guid_at_attach) as usize)
                 };
-                if get_guid(ped, &mut guid, 0, 0) != 0 && guid.iter().any(|&b| b != 0) {
-                    let equip_guid: extern "system" fn(u32, *const u8, u8, u32) -> u32 = unsafe {
+                if get_guid(ped, &mut guid, 0, 0) != 0 && guid.0.iter().any(|&b| b != 0) {
+                    let equip_guid: extern "system" fn(u32, *const AlignedGuid, u8, u32) -> u32 = unsafe {
                         std::mem::transmute((base + rvas.fn_inv_equip_item_with_guid) as usize)
                     };
                     let reason = if rvas.weapon_add_reason != 0 {
@@ -11293,7 +11293,7 @@ fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32)
                     } else {
                         rvas.add_item_reason
                     };
-                    let _ = equip_guid(inv_id, guid.as_ptr(), 1, reason);
+                    let _ = equip_guid(inv_id, &guid, 1, reason);
                 }
             }
             if rvas.fn_wep_inv_sync_wheel_cache != 0 {
@@ -11473,7 +11473,7 @@ fn give_weapons_batch_for_ped(
         *const trainer::LoadOutWeapon,
         u64,
         u64,
-        *mut [u8; 0x20],
+        *mut AlignedZero32,
         u64,
         u8,
         u32,
@@ -11488,7 +11488,7 @@ fn give_weapons_batch_for_ped(
             flags: 0,
             ..Default::default()
         };
-        let mut out_entry = [0u8; 0x20];
+        let mut out_entry = AlignedZero32::default();
         add_wep(&lo, ped, 0, &mut out_entry, batch_tx, 1, reason);
         if record_local_diag {
             WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
@@ -11591,9 +11591,9 @@ fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
         struct AlignedVec4([f32; 4]);
         let p = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
         // SAFETY: verified 7-arg `ADD_EXPLOSION` script native wrapper (main-thread safe).
-        let f: extern "system" fn(*const [f32; 4], i32, u32, f32, u8, u8, f32) =
+        let f: extern "system" fn(*const AlignedVec4, i32, u32, f32, u8, u8, f32) =
             unsafe { std::mem::transmute((base + rvas.fn_add_explosion_native) as usize) };
-        f(&p.0, tag, 0, 1.0, 1, 0, 0.5);
+        f(&p, tag, 0, 1.0, 1, 0, 0.5);
         METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -11670,16 +11670,16 @@ fn finish_prop_spawn_at_ex(
     }
     params.raw[0x92] = b92;
 
-    let z0 = [0u64; 4];
-    let z1 = [0u64; 4];
-    let z2 = [0u64; 4];
-    let z3 = [0u64; 4];
+    let z0 = TitleCallback::default();
+    let z1 = TitleCallback::default();
+    let z2 = TitleCallback::default();
+    let z3 = TitleCallback::default();
     let create_direct: extern "system" fn(
         *mut trainer::ObjectCreationParams,
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
     ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
     let req_id = create_direct(&mut params, &z0, &z1, &z2, &z3);
     DIAG_LAST_PROP_REQ.store(req_id as u32, Ordering::Relaxed);
@@ -13185,11 +13185,11 @@ fn try_add_inv_item_to_slot_guided_ex(
         *mut u8,
         u32,
         i64,
-        *const [u8; 16],
+        *const AlignedGuid,
         u32,
         u8,
         u32,
-        *const [u8; 16],
+        *const AlignedGuid,
         u64,
         u8,
     ) -> *mut u8 = unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_ctor) as usize) };
@@ -13258,11 +13258,11 @@ fn try_add_inv_item_to_slot_guided_ex(
                     req.0.as_mut_ptr(),
                     item_hash,
                     give,
-                    &parent_guid.0,
+                    &parent_guid,
                     slot_h,
                     0u8,
                     reason,
-                    &empty_guid.0,
+                    &empty_guid,
                     0u64,
                     1u8,
                 );
@@ -13301,11 +13301,11 @@ fn try_add_inv_item_to_slot_guided_ex(
                 req.0.as_mut_ptr(),
                 item_hash,
                 qty,
-                &parent_guid.0,
+                &parent_guid,
                 target_slot_hash,
                 0u8,
                 reason,
-                &empty_guid.0,
+                &empty_guid,
                 0u64,
                 1u8,
             );
@@ -13724,7 +13724,7 @@ fn scan_and_dedupe_bank_containers(
     if (!dup_checking.is_empty() || !dup_savings.is_empty())
         && rvas.fn_inv_remove_item_by_guid != 0
     {
-        let rem_guid: extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32) = unsafe {
+        let rem_guid: extern "system" fn(u64, *mut u32, *const Align16U64x2, i64, u32) = unsafe {
             std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize)
         };
         let invalid_tx = if rvas.inv_invalid_tx_id != 0 {
@@ -13734,7 +13734,7 @@ fn scan_and_dedupe_bank_containers(
         };
         for guid in dup_checking.iter().chain(dup_savings.iter()) {
             let mut tx = 0u32;
-            rem_guid(inv, &mut tx, guid, 1, reason);
+            rem_guid(inv, &mut tx, &Align16U64x2(*guid), 1, reason);
             if is_valid_inv_tx(tx, invalid_tx) {
                 out.removed_dupes = out.removed_dupes.saturating_add(1);
             }
@@ -14905,11 +14905,11 @@ fn try_add_cash_to_slot(
         *mut u8,
         u32,
         i64,
-        *const [u8; 16],
+        *const AlignedGuid,
         u32,
         u8,
         u32,
-        *const [u8; 16],
+        *const AlignedGuid,
         u64,
         u8,
     ) -> *mut u8 = unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_ctor) as usize) };
@@ -14965,11 +14965,11 @@ fn try_add_cash_to_slot(
                     req.0.as_mut_ptr(),
                     rvas.currency_cash_hash,
                     give,
-                    &parent_guid.0,
+                    &parent_guid,
                     slot_h,
                     0u8,
                     reason,
-                    &empty_guid.0,
+                    &empty_guid,
                     0u64,
                     1u8,
                 );
@@ -15013,9 +15013,9 @@ fn try_add_cash_via_native_tx(
         rvas.weapon_add_reason,
     ];
     // Byte 0 = `bNotify / bAutoEquip = 1` so `CInventory::SubmitTransaction` broadcasts HUD delta!
-    let mut notify_flags = [0u8; 16];
-    notify_flags[0] = 1;
-    let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+    let mut notify_flags = Align16Bytes([0; 16]);
+    notify_flags.0[0] = 1;
+    let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const Align16Bytes) =
         unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
     for &inv in invs {
         for &reason in &reasons {
@@ -15029,7 +15029,7 @@ fn try_add_cash_via_native_tx(
                 rvas.currency_cash_hash,
                 amount,
                 reason,
-                notify_flags.as_ptr(),
+                &notify_flags,
             );
             if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
                 return Some(tx_out);
@@ -15515,11 +15515,11 @@ fn try_add_cash_direct_guid(
         *mut u8,
         u32,
         i64,
-        *const [u8; 16],
+        *const AlignedGuid,
         u32,
         u8,
         u32,
-        *const [u8; 16],
+        *const AlignedGuid,
         u64,
         u8,
     ) -> *mut u8 = unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_ctor) as usize) };
@@ -15549,11 +15549,11 @@ fn try_add_cash_direct_guid(
             req.0.as_mut_ptr(),
             rvas.currency_cash_hash,
             amount,
-            &parent_guid.0,
+            &parent_guid,
             stack.slot_h,
             0u8,
             reason,
-            &existing_guid.0,
+            &existing_guid,
             0u64,
             1u8,
         );
@@ -16027,7 +16027,7 @@ fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i
     } else {
         0
     };
-    let rem_guid: extern "system" fn(u64, *mut u32, *const [u8; 16], i64, u32) =
+    let rem_guid: extern "system" fn(u64, *mut u32, *const AlignedGuid, i64, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize) };
     let reasons = [
         rvas.remove_weapon_reason,
@@ -16050,7 +16050,7 @@ fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i
                 continue;
             }
             let mut tx_out: u32 = 0;
-            rem_guid(owner_inv, &mut tx_out, &item_guid.0, take, reason);
+            rem_guid(owner_inv, &mut tx_out, &item_guid, take, reason);
             if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
                 DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
                 remaining = remaining.saturating_sub(take);
@@ -16343,8 +16343,8 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
     }
     if !granted && rvas.fn_give_weapon_inner != 0 {
         let mut out_tx: u32 = 0;
-        let cb1 = [0u64; 8];
-        let cb2 = [0u64; 8];
+        let cb1 = [TitleCallback::default(); 2];
+        let cb2 = [TitleCallback::default(); 2];
         let reason = if rvas.weapon_add_reason != 0 {
             rvas.weapon_add_reason
         } else {
@@ -16356,8 +16356,8 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
             u32,
             u32,
             u8,
-            *const [u64; 8],
-            *const [u64; 8],
+            *const [TitleCallback; 2],
+            *const [TitleCallback; 2],
         ) = unsafe { std::mem::transmute((base + rvas.fn_give_weapon_inner) as usize) };
         give_inner(&mut out_tx, npc, hash32, reason, 0, &cb1, &cb2);
         granted = out_tx != 0;
@@ -18645,7 +18645,7 @@ fn apply_vehicle_plate_text_on(base: u64, rvas: &RvaTable, veh: u64, text: &str)
         return false;
     };
     let plate8 = sanitize_license_plate_text(text);
-    let sso16 = build_plate_sso16(plate8, false);
+    let sso16 = Align16Bytes(build_plate_sso16(plate8, false));
 
     if mod_comp > 0x10000 {
         let _ = clear_veh_plate_mod_override(base, rvas, mod_comp);
@@ -18662,7 +18662,7 @@ fn apply_vehicle_plate_text_on(base: u64, rvas: &RvaTable, veh: u64, text: &str)
         && rvas.fn_veh_plate_set_string != 0
         && rvas.fn_veh_plate_rebuild != 0
     {
-        let set_str: extern "system" fn(u64, *const [u8; 16]) -> u64 =
+        let set_str: extern "system" fn(u64, *const Align16Bytes) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_veh_plate_set_string) as usize) };
         let rebuild: extern "system" fn(u64, u32) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_plate_rebuild) as usize) };
@@ -19149,6 +19149,11 @@ struct MetaPedOutfitHandle {
 #[derive(Clone, Copy, Default)]
 struct AlignedZero32([u64; 4]);
 
+/// What the title is to call back: `(what for, the call, how it is copied, how it is let go of)`, or nothing.
+/// Leonida: what the title reads as a vector ends the game if it is not on sixteen bytes. The type in the signature of the
+/// call sees to it, not whoever calls: a bare array does not compile there.
+type TitleCallback = AlignedZero32;
+
 /// Reads the player ped's live `CPedMetaPedComp` (`get_ped_metaped_comp`, CPed slot `7`)
 /// and extracts the active outfit hash from `[*(u64*)(comp + 0x158) + 0x3e0]` (verified in the configured RVA / the configured RVA).
 fn read_active_ped_outfit_state(base: u64, rvas: &RvaTable, ent_id: u32) -> (u64, u32) {
@@ -19238,12 +19243,12 @@ fn apply_metaped_outfit_for_ped(
     oh.flags = (oh.flags & !0x00FF_0000) | 0x000F_0000;
 
     if rvas.fn_stream_and_apply_metaped_outfit != 0 {
-        let mut out_token = [0u32; 4];
+        let mut out_token = Align16U32x4([0; 4]);
         let zero_filter = AlignedZero32::default();
         let detail_flag = 2u8;
         // SAFETY: verified 6-arg `StreamAndApplyMetaPedOutfit(&mut token12, CPed*, mode=2, &outfitHandle12, arg5=2_hd, &zero16)`.
         let stream_apply: extern "system" fn(
-            *mut [u32; 4],
+            *mut Align16U32x4,
             u64,
             u8,
             *const MetaPedOutfitHandle,
@@ -20574,7 +20579,7 @@ fn apply_hair_color_direct_to_ped(
     }
     let resolve_dc: extern "system" fn(u32) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_resolve_metaped_draw_comp) as usize) };
-    let apply_dc: extern "system" fn(u64, *const HairMaterialState, *const [u32; 4]) =
+    let apply_dc: extern "system" fn(u64, *const HairMaterialState, *const Align16U32x4) =
         unsafe { std::mem::transmute((base + rvas.fn_apply_hair_color_to_draw_comp) as usize) };
 
     let mut recolored = 0usize;
@@ -20619,12 +20624,12 @@ fn apply_hair_color_direct_to_ped(
             } else {
                 reader.read::<u32>((draw_comp + 0x1f0) as usize).unwrap_or(0)
             };
-            let tint_vec = [
+            let tint_vec = Align16U32x4([
                 reader.read::<u32>((draw_comp + 0x1d8) as usize).unwrap_or(0),
                 reader.read::<u32>((draw_comp + 0x1dc) as usize).unwrap_or(0),
                 reader.read::<u32>((draw_comp + 0x1e0) as usize).unwrap_or(0),
                 reader.read::<u32>((draw_comp + 0x1e4) as usize).unwrap_or(0),
-            ];
+            ]);
             let existing_213 = reader.read::<u8>((draw_comp + 0x213) as usize).unwrap_or(0);
             let cat_slot = match cat {
                 0xA228_CC57 | 0x83A6_64E7 | 0x7C50_AD43 | 0x44D2_709F => cat,
@@ -21574,14 +21579,6 @@ fn compose_and_queue_bare_outfit_for_ped_ex(
         unsafe { std::mem::transmute((base + rvas.fn_metaped_composer_add_item) as usize) };
     let finalize: extern "system" fn(u64) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_metaped_composer_finalize) as usize) };
-    let req_stream: extern "system" fn(
-        *mut [u8; 32],
-        *const [u8; 12],
-        u8,
-        *const [u8; 16],
-        *const [u8; 32],
-        *const [u8; 32],
-    ) = unsafe { std::mem::transmute((base + rvas.fn_request_metaped_handle_stream) as usize) };
 
     // Snapshot the ped's active outfit hashes BEFORE touching any composed state (`#882` Root Cause A),
     // so `0xb28c2b3f`/`0xfb2426fc` skin-tone maps and `0x37192355`+`0xae947435` overlay opacity maps
@@ -21824,10 +21821,7 @@ fn compose_and_queue_bare_outfit_for_ped_ex(
             // `#38` Pt 2: Start at full native `0x0f` (`LOD0..3`) matching `metaped_set_handle_lod_mask`
             // (`0x03997e50`) so walking/distant NPCs never lose stripped meshes at LOD2/3!
             composed_h12[0x0a] = 0x0f;
-            let mut req_out = [0u8; 32];
-            let zero16 = [0u8; 16];
-            let zero32 = [0u8; 32];
-            req_stream(&mut req_out, &composed_h12, 1, &zero16, &zero32, &zero32);
+            load_outfit(base, rvas, &composed_h12); // Leonida: on sixteen bytes what the title reads so (`leonida_outfit.rs`).
             let _ = trainer::safe_write::<u8>((entry + 0x7d) as usize, 1);
         }
     }
@@ -27395,11 +27389,11 @@ fn remove_all_weapons_from_ped(base: u64, rvas: &RvaTable, ped: u64) -> bool {
                     rem_wep(inv + 0x190, &mut item_tx, *item_ptr, reason);
                 }
                 if item_tx == 0 && rvas.fn_inv_remove_item_by_guid != 0 {
-                    let rem_guid: extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32) =
+                    let rem_guid: extern "system" fn(u64, *mut u32, *const Align16U64x2, i64, u32) =
                         unsafe {
                             std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize)
                         };
-                    rem_guid(inv, &mut item_tx, guid, 1, reason);
+                    rem_guid(inv, &mut item_tx, &Align16U64x2(*guid), 1, reason);
                 }
                 if item_tx != 0 {
                     removed_any = true;
@@ -34332,7 +34326,7 @@ fn ensure_coop_remote_donor_streamed(
             u8,
             u8,
             u8,
-            *mut [u8; 16],
+            *mut Align16Bytes,
         ) = unsafe { std::mem::transmute((base + rvas.fn_request_model_and_look_async) as usize) };
         req_async(
             req.as_mut() as *mut StreamReq24,
@@ -34342,7 +34336,7 @@ fn ensure_coop_remote_donor_streamed(
             1,
             1,
             1,
-            &mut out_16.0,
+            &mut out_16,
         );
         if rvas.fn_pin_outfit_record != 0 {
             let pin_fn: extern "system" fn(*const Appearance12) =
@@ -35061,9 +35055,9 @@ fn resolve_entity_bone_world_pos(
         return None;
     }
     let mut out_mtx = Align16Mat34([0.0; 16]);
-    let get_mtx: extern "system" fn(u64, i32, *mut [f32; 16]) =
+    let get_mtx: extern "system" fn(u64, i32, *mut Align16Mat34) =
         unsafe { std::mem::transmute((base + rvas.fn_skel_get_bone_obj_mtx) as usize) };
-    get_mtx(skel, bone_idx, &mut out_mtx.0);
+    get_mtx(skel, bone_idx, &mut out_mtx);
     let lx = out_mtx.0[12];
     let ly = out_mtx.0[13];
     let lz = out_mtx.0[14];
@@ -37554,9 +37548,9 @@ fn request_coop_peer_vehicle_spawn(
         empty_the_place(base, rvas, pos, heading_deg);
     }
     let mut params = VehCreationParams::default();
-    let ctor: extern "system" fn(*mut u8) -> *mut u8 =
+    let ctor: extern "system" fn(*mut VehCreationParams) -> *mut u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
-    let _ = ctor(params.0.as_mut_ptr());
+    let _ = ctor(&mut params);
     if !populate_coop_veh_params_3d(
         &mut params,
         rvas,
@@ -37573,19 +37567,19 @@ fn request_coop_peer_vehicle_spawn(
     }
 
     let peer_ctx: u64 = peer_id;
-    let cb_ok: [u64; 4] = [
+    let cb_ok = AlignedZero32([
         &peer_ctx as *const u64 as u64,
         coop_on_veh_spawned as *const () as usize as u64,
         coop_copy_u64_ctx as *const () as usize as u64,
         coop_noop_cb as *const () as usize as u64,
-    ];
-    let cb_fail: [u64; 4] = [
+    ]);
+    let cb_fail = AlignedZero32([
         &peer_ctx as *const u64 as u64,
         coop_on_veh_failed as *const () as usize as u64,
         coop_copy_u64_ctx as *const () as usize as u64,
         coop_noop_cb as *const () as usize as u64,
-    ];
-    let cb_3: [u64; 4] = [0u64; 4];
+    ]);
+    let cb_3 = TitleCallback::default();
     if let Ok(mut inf) = COOP_VEH_INFLIGHT_MAP.lock() {
         inf.retain(|&(pid, _, t)| pid != peer_id && tick.saturating_sub(t) < 240);
         inf.push((peer_id, veh_model_hash64, tick));
@@ -37593,9 +37587,9 @@ fn request_coop_peer_vehicle_spawn(
     COOP_VEH_INFLIGHT_PEER.store(peer_id, Ordering::Release);
     COOP_VEH_INFLIGHT_TICK.store(tick, Ordering::Relaxed);
     COOP_DIAG_VEH_REQ.fetch_add(1, Ordering::Relaxed);
-    let create_async: extern "system" fn(*const [u64; 4], *const [u64; 4], *const u8, *const [u64; 4]) -> i32 =
+    let create_async: extern "system" fn(*const TitleCallback, *const TitleCallback, *const VehCreationParams, *const TitleCallback) -> i32 =
         unsafe { std::mem::transmute((base + rvas.rainbo_veh_orig_target) as usize) };
-    let req_id = create_async(&cb_ok, &cb_fail, params.0.as_ptr(), &cb_3);
+    let req_id = create_async(&cb_ok, &cb_fail, &params, &cb_3);
     #[cfg(feature = "live-verify")]
     if !is_world_sync {
         log_veh_spawn_breadcrumb(&format!(
@@ -39480,10 +39474,10 @@ fn drive_coop_peer_ped_locomotion(
                 #[repr(C, align(16))]
                 struct AlignedVec4([f32; 4]);
                 let pt = AlignedVec4([lead_pos[0], lead_pos[1], lead_pos[2], 0.0]);
-                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const [f32; 4], u8, u8) = unsafe {
+                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const AlignedVec4, u8, u8) = unsafe {
                     std::mem::transmute((base + rvas.fn_task_go_to_coord_simple) as usize)
                 };
-                go_s(&ped_h, eff_blend, &pt.0, 0, 0);
+                go_s(&ped_h, eff_blend, &pt, 0, 0);
                 COOP_DIAG_LOCO_CALLS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -39607,10 +39601,10 @@ fn drive_coop_peer_ped_locomotion(
                 #[repr(C, align(16))]
                 struct AlignedVec4([f32; 4]);
                 let pt = AlignedVec4([target_pos[0], target_pos[1], target_pos[2], 0.0]);
-                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const [f32; 4], u8, u8) = unsafe {
+                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const AlignedVec4, u8, u8) = unsafe {
                     std::mem::transmute((base + rvas.fn_task_go_to_coord_simple) as usize)
                 };
-                go_s(&ped_h, 1.0, &pt.0, 0, 0);
+                go_s(&ped_h, 1.0, &pt, 0, 0);
                 COOP_DIAG_LOCO_CALLS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -39942,10 +39936,10 @@ fn drive_world_sync_npc_locomotion(
                 #[repr(C, align(16))]
                 struct AlignedVec4([f32; 4]);
                 let pt = AlignedVec4([lead_pos[0], lead_pos[1], lead_pos[2], 0.0]);
-                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const [f32; 4], u8, u8) = unsafe {
+                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const AlignedVec4, u8, u8) = unsafe {
                     std::mem::transmute((base + rvas.fn_task_go_to_coord_simple) as usize)
                 };
-                go_s(&ped_h, eff_blend, &pt.0, 0, 0);
+                go_s(&ped_h, eff_blend, &pt, 0, 0);
             }
         }
         if ((should_issue && !used_real_go) || (!should_issue && tier_changed))
@@ -52348,10 +52342,10 @@ fn step_guest_coop_cutscene_cmd(
                             u[0], u[1], u[2], 0.0,
                             st.origin[0], st.origin[1], st.origin[2], 1.0,
                         ]);
-                        let set_orig: extern "system" fn(*const [u64; 3], *const [f32; 16]) = unsafe {
+                        let set_orig: extern "system" fn(*const [u64; 3], *const AlignedMat34) = unsafe {
                             std::mem::transmute((base + rvas.fn_set_anim_scene_origin_mat) as usize)
                         };
-                        set_orig(&st.handle, &mat.0);
+                        set_orig(&st.handle, &mat);
                     }
                     let start_fn: extern "system" fn(*const [u64; 3]) =
                         unsafe { std::mem::transmute((base + rvas.fn_start_anim_scene) as usize) };
@@ -55949,10 +55943,10 @@ fn apply_guest_mission_objects(
         unsafe { std::mem::transmute((base + rvas.fn_object_params_init) as usize) };
     let create_direct: extern "system" fn(
         *mut trainer::ObjectCreationParams,
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
     ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
 
     for o in objects.iter().take(crate::coop::STORY_MISSION_MAX_OBJECTS) {
@@ -56068,7 +56062,7 @@ fn apply_guest_mission_objects(
             params.raw[0x4c..0x50].copy_from_slice(&mid.to_le_bytes());
             params.raw[0x6c..0x70].fill(0);
             params.raw[0x91] |= 1;
-            let z = [0u64; 4];
+            let z = TitleCallback::default();
             slot.spawn_attempts = slot.spawn_attempts.saturating_add(1);
             if create_direct(&mut params, &z, &z, &z, &z) != -1 {
                 let post =

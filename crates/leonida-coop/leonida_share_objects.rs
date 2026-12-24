@@ -139,10 +139,10 @@ fn make_object(title: &Title<'_>, objects: &mut Objects, uid: u32, thing: &Thing
             std::mem::transmute((base + rvas.fn_object_params_init) as usize);
         let create: extern "system" fn(
             *mut trainer::ObjectCreationParams,
-            *const [u64; 4],
-            *const [u64; 4],
-            *const [u64; 4],
-            *const [u64; 4],
+            *const TitleCallback,
+            *const TitleCallback,
+            *const TitleCallback,
+            *const TitleCallback,
         ) -> i32 = std::mem::transmute((base + rvas.fn_create_object_direct) as usize);
         let mut params = trainer::ObjectCreationParams::default();
         let _ = init(&mut params, thing.model, 5);
@@ -155,7 +155,7 @@ fn make_object(title: &Title<'_>, objects: &mut Objects, uid: u32, thing: &Thing
         params.raw[0x4c..0x50].copy_from_slice(&resolve_model_id_any(base, rvas, thing.model).to_le_bytes());
         params.raw[0x6c..0x70].fill(0);
         params.raw[0x91] |= 1;
-        let none = [0u64; 4];
+        let none = TitleCallback::default();
         create(&mut params, &none, &none, &none, &none) != -1
     };
     if !made {
