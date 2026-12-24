@@ -521,7 +521,7 @@
         "online.done.ended": "会话已结束。",
         "online.partly": "本次会话中有些内容不会共享：游戏的一部分无法连接。其余部分正常。",
         "online.err.off": "联机功能已关闭（LEONIDA_ONLINE=0）。",
-        "online.err.already": "你已经在会话中。",
+        "online.err.already": "你已经在会话中，请先离开。",
         "online.err.broken": "联机功能出错：在重新启动游戏之前保持关闭。",
         "online.err.no_game": "游戏尚未运行。",
         "online.err.build": "联机需要游戏版本 1.0.2.1，而你的版本不同。",
