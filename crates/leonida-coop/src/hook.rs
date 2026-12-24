@@ -36576,6 +36576,7 @@ fn sync_coop_ambient_world_suppression(
     // Leonida: not by the last packet alone. A host with a car now and then around them made the guest's own streets come
     // back between two of them, each time, and go again (`leonida_streets_are_the_hosts`).
     let the_hosts = crate::coop::leonida_streets_are_the_hosts();
+    watch_the_street(base, rvas, local_pos, the_hosts); // (`leonida_change.rs`.)
     let suppress = crate::coop::should_suppress_coop_ambient_world(
         true,
         crate::coop::current_mode(),
@@ -36594,9 +36595,7 @@ fn sync_coop_ambient_world_suppression(
         return;
     }
     COOP_AMBIENT_SUPPRESSED.store(true, Ordering::Release);
-    let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
-    let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
-    park_beyond_the_hosts(base, rvas); // Leonida: but its parked cars, where the host sees none (`leonida_all.rs`).
+    set_own_density(base, rvas, local_pos); // Leonida: nothing, but what the host's game has none of (`leonida_edge.rs`).
     if tick % 8 != 0 {
         return;
     }
@@ -36764,6 +36763,7 @@ fn take_own_streets_away(
             || is_mission_entity(base, rvas, pp)
             || to_cull.contains(&pp)
             || stays_with_the_guest(base, rvas, pp)
+            || trainer::read_entity_basis_and_pos(pp, rvas).is_some_and(|p| own_goes_on(p.3, true)) // Leonida.
         {
             continue;
         }
@@ -57611,6 +57611,8 @@ include!("../leonida_far.rs");
 include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
+include!("../leonida_edge.rs");
+include!("../leonida_change.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_pins.rs");
 include!("../leonida_drivers.rs");

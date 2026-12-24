@@ -335,6 +335,21 @@ ends when that is full: from 300 on no person of the host's is made there, from 
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 
+**Two streets at the same time** (`LEONIDA_ONLINE_TWO_STREETS=1` on both PCs; off until it was tried). A guest has the host's
+street within 200 m of the host, until 235 m: 6.5 s behind at 130 km/h, and the whole street changes at once each time. A
+game makes a street around its own player only, cars that go as far as 300 m and people as far as 150 m, so to share the
+host's farther out alone would leave the guest in an empty one. With the switch it begins at 560 m and ends 8 s after 600 m,
+or at 800 m, and the guest's title goes on beside it: within 300 m of the host cars are the host's, those that are parked
+too, and people within 150 m; farther from the host they are the guest's own, as many as the part of the guest's circle that
+lies outside. One of the guest's own that drives before their eyes into the host's circle stays until they do not see it.
+The guest's game says that it can (`crates/leonida-mp/src/able.rs`), and one that does not is told as before. Two guests who
+are together far from the host still have a street each (`crates/leonida-coop/leonida_edge.rs`, `crates/leonida-mp/src/edge.rs`).
+
+**Each change of street is in the log** of both games, with and without that switch: whose the street is from then on and how
+far apart the two are, and ten seconds later what came and went - how many cars and people, how far from the guest the
+nearest was, and the nearest where the camera looked - with the same of the ten seconds before it, for a title makes and
+takes away its own all the time (`crates/leonida-coop/leonida_change.rs`).
+
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that

@@ -125,7 +125,7 @@ fn nothing_parked_around(base: u64, rvas: &RvaTable, player: [f32; 3], far: f32)
     let mut ours = NOTHING_PARKED.lock().unwrap_or_else(|e| e.into_inner());
     let named = crate::coop::leonida_named_by_the_host();
     // (A circle around the host is that much wider than what is the host's: `leonida_all.rs`.)
-    let around_the_host = named && far > f32::from(STANDS_M);
+    let around_the_host = named && crate::coop::leonida_told_all().is_some_and(|(_, stands)| stands > 0.0 && far > stands);
     let (follows, off) = match named {
         _ if around_the_host => (CIRCLE_FOLLOWS_M - 5.0, 0.0),
         true => (NAMED_FOLLOWS_M, NAMED_OFF_M),
