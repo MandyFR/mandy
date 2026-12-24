@@ -1310,12 +1310,13 @@ extern "system" fn present(
         let reflex = crate::reflex::present_begin();
         let shown = host.present(texture, &over, frame, gate);
         crate::reflex::present_end(reflex);
-        crate::cardawake::presented(crate::draw::drawn());
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    // Outside of it: its three minutes run on where no picture was given.
+    crate::cardawake::presented(crate::draw::drawn());
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

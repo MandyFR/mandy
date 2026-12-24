@@ -265,6 +265,12 @@ fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
     unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
 }
 
+/// Whether the driver has its low latency mode on (or paused while the
+/// processor is the limit).
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
 /// Has the driver hold the card at its highest clock whatever the load, or
 /// no longer: the boost of the mode beside whatever was asked for, which
 /// stays as it is. Only while the mode is on in the driver: nothing is loaded
