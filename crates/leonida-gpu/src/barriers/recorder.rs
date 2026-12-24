@@ -456,12 +456,20 @@ pub(crate) struct Recorder {
     mesh: AtomicU8,
     /// That mesh pipeline.
     mesh_pipeline: Mutex<Option<ID3D12PipelineState>>,
-    /// Whether the pairs of `twins` still are equal: any command that may write
-    /// a texture ends it ([`Recorder::textures_written`]).
-    equal: AtomicBool,
+    /// Whether the pairs of `twins` still are equal ([`EQUAL`]), and whether
+    /// those of them that are held are ([`HELD`]): any command that may write a
+    /// texture ends both ([`Recorder::textures_written`]), a draw or dispatch of
+    /// the title's the first alone ([`Recorder::twins_held_on`]).
+    equal: AtomicU8,
     /// The depth textures and twins the list's copies made equal (`super::twins`).
     twins: Mutex<TwinSyncTracker>,
 }
+
+/// [`Recorder::equal`]: every pair of [`Recorder::twins`] is equal.
+const EQUAL: u8 = 1;
+/// [`Recorder::equal`]: the held pairs of [`Recorder::twins`] are equal
+/// (`super::twins`, `LEONIDA_TWIN_READ_HOLD`), whatever the others are.
+const HELD: u8 = 2;
 
 /// [`Recorder::mesh`]: the pipeline last set is no mesh pipeline, or the list
 /// has no [`Recorder::rest`].
@@ -645,7 +653,7 @@ impl Recorder {
             rest: crate::meshrest::pipeline(),
             mesh: AtomicU8::new(NO_MESH),
             mesh_pipeline: Mutex::default(),
-            equal: AtomicBool::new(false),
+            equal: AtomicU8::new(0),
             twins: Mutex::default(),
         }
     }
@@ -929,8 +937,8 @@ impl Recorder {
     /// to equal its twin from here (`super::twins`).
     #[inline]
     pub(super) fn textures_written(&self) {
-        if self.equal.load(Ordering::Relaxed) {
-            self.equal.store(false, Ordering::Relaxed);
+        if self.equal.load(Ordering::Relaxed) != 0 {
+            self.equal.store(0, Ordering::Relaxed);
         }
     }
 
@@ -938,8 +946,33 @@ impl Recorder {
     /// leaves a texture with nothing known in it.
     #[inline]
     pub(super) fn discarded(&self, textures: &[Texture]) {
-        if self.twins_equal() && textures.iter().any(super::discards) {
+        if self.equal.load(Ordering::Relaxed) != 0 && textures.iter().any(super::discards) {
             self.textures_written();
+        }
+    }
+
+    /// A call of the title's has the barriers `textures`: a held pair whose depth
+    /// texture one of them names is held no longer, wherever that leaves it (it
+    /// stays equal as the pairs that are not held do). Not for barriers of the
+    /// layer's own, which say nothing of what the title may write, and not from
+    /// [`Recorder::emit`]: it locks the pairs, which a copy between two has while
+    /// it records.
+    #[inline]
+    pub(super) fn named(&self, textures: &[Texture]) {
+        if self.twins_held() {
+            self.let_go(textures);
+        }
+    }
+
+    #[cold]
+    fn let_go(&self, textures: &[Texture]) {
+        let mut twins = self.twins();
+        let mut any = false;
+        for texture in textures {
+            any |= twins.let_go(texture.resource as usize);
+        }
+        if any {
+            self.twins_are(&twins);
         }
     }
 
@@ -952,40 +985,81 @@ impl Recorder {
         result
     }
 
-    /// Whether any pair is known to be equal here.
+    /// Whether every pair of the list's is known to be equal here. Where not,
+    /// the held ones may still be ([`Recorder::twins_held`]).
     #[inline]
     pub(crate) fn twins_equal(&self) -> bool {
-        self.equal.load(Ordering::Relaxed)
+        self.equal.load(Ordering::Relaxed) & EQUAL != 0
     }
 
     /// The commands since [`Recorder::twins_equal`] said so wrote no texture.
     #[inline]
     pub(crate) fn twins_kept(&self) {
-        self.equal.store(true, Ordering::Relaxed);
+        self.equal.fetch_or(EQUAL, Ordering::Relaxed);
+    }
+
+    /// Whether a held pair is known to be equal here (`super::twins`): asked
+    /// ahead of a draw or dispatch of the title's.
+    #[inline]
+    pub(crate) fn twins_held(&self) -> bool {
+        self.equal.load(Ordering::Relaxed) & HELD != 0
+    }
+
+    /// Since [`Recorder::twins_held`] said so, nothing was recorded but draws and
+    /// dispatches of the title's, with its own shaders: the held pairs are still
+    /// equal, and they alone.
+    #[inline]
+    pub(crate) fn twins_held_on(&self) {
+        self.equal.fetch_or(HELD, Ordering::Relaxed);
+    }
+
+    /// Nothing is held from here: what follows may write what the title's
+    /// barriers hold for reads (a shader of ours in place of the title's).
+    #[inline]
+    pub(crate) fn twins_let_go(&self) {
+        if self.twins_held() {
+            self.equal.fetch_and(!HELD, Ordering::Relaxed);
+        }
     }
 
     /// The pairs that are equal at this point, to be looked at or changed;
     /// [`Recorder::twins_are`] follows a change.
     pub(crate) fn twins(&self) -> MutexGuard<'_, TwinSyncTracker> {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.twins_equal() {
-            twins.clear();
+        match self.equal.load(Ordering::Relaxed) {
+            0 => twins.clear(),
+            HELD => twins.keep_held(),
+            EQUAL => twins.let_go_all(),
+            _ => {}
         }
         twins
     }
 
     /// The pairs that are equal now, behind the commands that made them so.
     pub(crate) fn twins_are(&self, twins: &TwinSyncTracker) {
-        self.equal.store(!twins.is_empty(), Ordering::Relaxed);
+        let held = if twins.holds() { HELD } else { 0 };
+        self.equal.store(if twins.is_empty() { 0 } else { EQUAL | held }, Ordering::Relaxed);
     }
 
     /// The title's command that follows writes the texture `raw`.
     #[inline]
     pub(crate) fn texture_written(&self, raw: usize) {
-        if self.twins_equal() {
+        if self.equal.load(Ordering::Relaxed) != 0 {
             let mut twins = self.twins();
             twins.invalidate_resource(raw);
             self.twins_are(&twins);
+        }
+    }
+
+    /// The title's barriers left the subresources of `within` in a layout that
+    /// holds reads alone: the pair that is equal there is held
+    /// ([`TwinSyncTracker::hold`]).
+    pub(crate) fn twins_hold(&self, within: super::twins::TwinSync) {
+        if self.equal.load(Ordering::Relaxed) != 0 {
+            let mut twins = self.twins();
+            if twins.hold(within) {
+                self.twins_are(&twins);
+            }
         }
     }
 
