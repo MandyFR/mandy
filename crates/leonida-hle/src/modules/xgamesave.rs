@@ -759,7 +759,7 @@ fn commit_with(
     let staged = staging(number);
     let result = match stage(&staged, name, display, blobs) {
         Err(e) => Err(e),
-        Ok(()) => loop {
+        Ok(files) => loop {
             let target = version(number);
             // Checked again before each rename: after a skip, the next number
             // was only free at the scan, and a version that appeared since,
@@ -769,7 +769,7 @@ fn commit_with(
                 Err(why) => why,
                 Ok(()) => {
                     let e = match rename(&staged, &target) {
-                        Ok(()) => break Ok(()),
+                        Ok(()) => break is_as_staged(&target, &files),
                         Err(e) => at("commit", &target)(e),
                     };
                     // An error that says the name is taken moves on, and so
@@ -806,9 +806,22 @@ fn commit_with(
     result
 }
 
+/// Whether a version just committed has every one of its files, as long as they were written. Whoever held one of them, and
+/// was waited for, may have taken it away: the version before was deleted for one that could not be read. One that is not
+/// whole does not stay, and its error is the antivirus' to be told of.
+fn is_as_staged(version: &Path, files: &[(String, u64)]) -> std::io::Result<()> {
+    let length = |file: &str| std::fs::metadata(version.join(file)).ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
+    let Some((file, _)) = files.iter().find(|(file, len)| length(file) != Some(*len)) else { return Ok(()) };
+    let leftover = version.with_extension("new");
+    let going = if std::fs::rename(version, &leftover).is_ok() { &leftover } else { version };
+    let _ = std::fs::remove_dir_all(going);
+    let what = format!("{} was taken away or cut short as soon as it was written", version.join(file).display());
+    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, what))
+}
+
 /// Writes a complete version into `staged` (a name free now), flushed to
-/// disk.
-fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)]) -> std::io::Result<()> {
+/// disk; its files with their lengths.
+fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)]) -> std::io::Result<Vec<(String, u64)>> {
     // Two steps, so a failure says whether the container folder or the
     // staging folder was refused.
     if let Some(container) = staged.parent() {
@@ -820,8 +833,14 @@ fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)])
         file.write_all(data).map_err(at("write", &path))?;
         file.sync_all().map_err(at("flush", &path))
     };
+    let mut files = Vec::new();
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
+        let len = match source {
+            Source::Data(data) => data.len() as u64,
+            Source::Kept(from) => std::fs::metadata(from).map_err(|e| wrap(e, format_args!("keep {} as {}", from.display(), path.display()), &path))?.len(),
+        };
+        files.push((i.to_string(), len));
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
@@ -836,9 +855,12 @@ fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)])
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     let manifest = manifest(name, display, &names);
-    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
-    write(staged.join(MANIFEST_HASH), &fnv1a(&manifest).to_le_bytes())?;
-    write(staged.join(MANIFEST), &manifest)
+    let (count, hash) = ((names.len() as u32).to_le_bytes(), fnv1a(&manifest).to_le_bytes());
+    for (file, data) in [(BLOB_COUNT, &count[..]), (MANIFEST_HASH, &hash[..]), (MANIFEST, &manifest[..])] {
+        write(staged.join(file), data)?;
+        files.push((file.to_owned(), data.len() as u64));
+    }
+    Ok(files)
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -3208,6 +3230,37 @@ fn a_save_the_title_was_not_shown_is_never_replaced() {
     // Read since, it is the title's to save over.
     assert_eq!((saves.read("moment").unwrap(), saves.save("moment", b"next")), (b"the good one: moment".to_vec(), S_OK));
     assert_eq!(saves.aside().len(), 3);
+    saves.end();
+}
+
+/// An antivirus holds the first file of the new save, takes it away and lets go. The rename that waited for it went through,
+/// the save before was deleted, and the title was told that all is well.
+#[cfg(all(test, windows))]
+#[test]
+fn a_save_that_loses_a_file_does_not_replace_the_one_before() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let saves = Saves::new("amputated");
+    assert_eq!(saves.save("slot", b"the good one"), S_OK);
+    let dir = saves.dir("slot");
+    let blobs = [("a", Source::Data(b"the next one"))];
+    let committed = commit_with(&dir, 2, "slot", "", &blobs, |from, to| {
+        let file = from.join("0");
+        let held = std::fs::File::options().read(true).share_mode(7).open(&file).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_file(file).unwrap();
+            drop(held);
+        });
+        rename_in_time(from, to, Duration::from_secs(20), |from, to| std::fs::rename(from, to))
+    });
+    assert_eq!(committed.map_err(|e| e.kind()), Err(std::io::ErrorKind::PermissionDenied));
+    assert!(!dir.join("v2").exists(), "half a save does not stay");
+    assert_eq!(saves.read("slot"), Ok(b"the good one".to_vec()));
+    // Cut short is not whole either.
+    let cut = |from: &Path, to: &Path| std::fs::write(from.join("0"), b"").and_then(|()| std::fs::rename(from, to));
+    assert!(commit_with(&dir, 2, "slot", "", &blobs, cut).is_err());
+    assert_eq!((saves.read("slot"), saves.save("slot", b"the next one")), (Ok(b"the good one".to_vec()), S_OK));
+    assert_eq!(saves.read("slot"), Ok(b"the next one".to_vec()));
     saves.end();
 }
 
