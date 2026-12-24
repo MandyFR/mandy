@@ -358,8 +358,13 @@ cars that go have a driver, how far off, and why the title refused some (`crates
 host, by a number each has by their car and seat, and the host's own are hurt and die of it. Who died there, by whoever's
 hand, is said a tenth of a second later at the most, by a second form of the same packet that an older game drops; they die
 in their seat at every guest's. One who is dead at a guest's alone, in a crash that was none at the host's, is made again after
-three seconds, but not in a wreck. With an older host a passenger cannot be hurt, for it would not hear of it
-(`crates/leonida-coop/leonida_riders_harm.rs`).
+three seconds, but not in a wreck. With an older host a passenger cannot be hurt, for it would not hear of it. Who is only
+wounded there is so at a guest's as well (`crates/leonida-coop/leonida_riders_harm.rs`).
+
+**Who gets out of them** gets out for all: a driver of the host's who runs from their car, or whom a player pulls out of it,
+gets out of it at a guest's too, by the door where it stands, and is the one the host then tells of on foot, by their looks and
+where they stand. It was another, made a second later, and the first was gone from the seat at once. Only within 80 m of the
+player; whom the host tells nothing of within four seconds goes (`crates/leonida-coop/leonida_riders_out.rs`).
 
 **What it costs**: all of this is done on the title's thread, and a picture waits for it. Every ten seconds the log of either
 PC has a line `the session's step takes ... ms of an update`: on average and at the worst, and how much of it is making the
