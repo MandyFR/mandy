@@ -196,7 +196,7 @@ describe('a change goes to the store of its source', () => {
     await userEvent.setup().click(within(rowOf('Graphics preset')).getByRole('radio', { name: 'Series S' }))
     expect(setLaunch).toHaveBeenLastCalledWith('console', 'series-s')
     await goTab(/^Game/)
-    const skip = within(rowOf('Skip intro movies')).getByRole('switch')
+    const skip = within(rowOf('Skip the opening film')).getByRole('switch')
     expect(skip).toHaveAttribute('aria-checked', 'false')
     const setValue = vi.spyOn(stores.settings, 'setValue')
     await userEvent.setup().click(skip)
@@ -1713,7 +1713,7 @@ describe('Advanced', () => {
     await open({ tab: /^Advanced/ })
     const unplaced = unplacedDefinitions(definitions).filter((d) => !d.advanced)
     expect(unplaced.map((d) => d.key)).toEqual(['first_person', 'hud_scale', 'exposure'])
-    for (const label of ['First-person view', 'HUD scale', 'Exposure (EV)']) {
+    for (const label of ['First-person view', 'HUD scale', 'Brightness']) {
       expect(screen.getByText(label, { selector: 'b' })).toBeInTheDocument()
     }
     const raw = screen.getByRole('textbox', { name: 'Options passed to the game' })

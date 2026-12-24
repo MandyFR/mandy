@@ -495,7 +495,7 @@
         "notice.prepare.try_again": "Zaktualizuj sterownik graficzny lub wyczyść pamięć shaderów w launcherze i uruchom ponownie.",
         "notice.rt.not_started": "Ray tracing nie uruchomił się: światło i odbicia będą wyglądać źle.",
         "notice.rt.nothing_built": "Ray tracing działa, ale bez sceny: światło i odbicia będą wyglądać źle.",
-        "notice.rt.send_logs": "Jeśli to wróci, wyślij nam logi (launcher, Konsola, folder logów).",
+        "notice.rt.send_logs": "Jeśli to wróci, wyślij nam logi (launcher, Log, folder logów).",
         "notice.rt.what_to_do": "Zamknij inne programy, zaktualizuj sterownik grafiki i uruchom grę ponownie.",
         "online.tab": "Online",
         "online.do.host": "Hostuj",

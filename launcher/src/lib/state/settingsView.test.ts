@@ -258,7 +258,11 @@ describe('searchRows', () => {
 
 describe('untestedGroups', () => {
   const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
-  const untestedKeys = [...rust.matchAll(/^\s*untested\("([a-z0-9_]+)",/gm)].map((m) => m[1]!)
+  // The first argument, spelled out or a constant of that file.
+  const named = new Map([...rust.matchAll(/^pub const (\w+): &str = "([a-z0-9_]+)";/gm)].map((m) => [m[1]!, m[2]!]))
+  const untestedKeys = [...rust.matchAll(/^\s*untested\((?:"([a-z0-9_]+)"|([A-Z_]+)),/gm)].map(
+    (m) => m[1] ?? named.get(m[2]!)!,
+  )
   const def = (key: string, advanced = true): Definition => ({
     key,
     label: key,

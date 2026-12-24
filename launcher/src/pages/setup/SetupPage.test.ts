@@ -429,7 +429,7 @@ describe('the rows', () => {
     await user.click(await screen.findByRole('button', { name: 'Set to System managed' }))
     await waitFor(() => expect(row('Windows pagefile')).toHaveTextContent('System managed · restart Windows'))
     await user.click(screen.getByRole('button', { name: 'Raise it' }))
-    await waitFor(() => expect(row('NVIDIA shader cache')).toHaveTextContent('Access refused'))
+    await waitFor(() => expect(row('Shader memory (NVIDIA)')).toHaveTextContent('Access refused'))
   })
 
   test('Compile now waits while runtime packages install', async () => {

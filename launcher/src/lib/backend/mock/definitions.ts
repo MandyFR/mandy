@@ -27,7 +27,19 @@ const QUALITY = ['low', 'medium', 'high', 'ultra']
 const CARDS_OWN = 'DLSS where the card has it, else FSR'
 
 export const definitions: Definition[] = [
-  def('resolution', ['3840x2160', '5120x1440', '3440x1440', '2560x1440', '1920x1080', '1664x936', '1280x720']),
+  def('resolution', [
+    '5120x2160',
+    '3840x2160',
+    '5120x1440',
+    '3840x1600',
+    '3440x1440',
+    '3840x1080',
+    '2560x1440',
+    '2560x1080',
+    '1920x1080',
+    '1664x936',
+    '1280x720',
+  ]),
   def('frame_rate', ['30', '40', '60', 'unlimited']),
   def('frame_pacer', SWITCH, { by: 'on' }),
   def('upscaler', ['off', 'dlss', 'fsr', 'dittosr'], { by: CARDS_OWN }),

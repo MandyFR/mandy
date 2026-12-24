@@ -496,7 +496,7 @@
         "notice.prepare.try_again": "Ekran kartı sürücüsünü güncelleyin ya da shader önbelleğini temizleyip oyunu yeniden açın.",
         "notice.rt.not_started": "Işın izleme başlamadı: ışık ve yansımalar yanlış görünecek.",
         "notice.rt.nothing_built": "Işın izleme çalışıyor ama sahnesi yok: ışık ve yansımalar yanlış görünecek.",
-        "notice.rt.send_logs": "Tekrarlarsa günlükleri bize gönderin (başlatıcı, Konsol, günlük klasörü).",
+        "notice.rt.send_logs": "Tekrarlarsa günlükleri bize gönderin (başlatıcı, Log, günlük klasörü).",
         "notice.rt.what_to_do": "Diğer programları kapatın, ekran kartı sürücüsünü güncelleyin ve oyunu yeniden başlatın.",
         "online.tab": "Çevrimiçi",
         "online.do.host": "Başlat",

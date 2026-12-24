@@ -139,11 +139,11 @@ version is offered only when both have it with the same SHA-256; when one of the
 
 ### The launcher
 
-Five pages, in the order of the top bar:
+Six pages, in the order of the top bar:
 
 - **Play.** PLAY starts the game, after the shader preparation when one is due. The page shows that preparation's
-  progress and a quick choice of the main settings. The settings recommended for this PC are in *PC Setup* and
-  in *Settings › Upscaling* (applied only when you click *Apply*).
+  progress and a quick choice of the main settings, with a button for those recommended for this PC (applied only when
+  you click it); *Settings* says beside the rows what is advised.
 - **PC Setup.** Checks this PC and says what to change: the graphics card and its driver, the preset recommended for
   its video memory (the table above), NVIDIA's shader heap for `leonida.exe` (at the driver's default 512 MiB the
   game fills it and the card is reset, `0x887A0005`; raising it needs an administrator prompt), the card Windows
@@ -151,7 +151,8 @@ Five pages, in the order of the top bar:
   overlays and controller tools that get in the way, and the game's files. A fix is applied when you click it (or
   *Fix all*); nothing is changed without that click. The page also shows the state of the shaders (*Compile now*),
   installs the runtime files the chosen settings need, copies your story saves over from another Mandy install on
-  this PC (your current saves are backed up first, never deleted), and exports the logs for a bug report.
+  this PC or from the copy the game makes before an online game (your current saves are backed up first, never
+  deleted), and exports the logs for a bug report.
 - **Settings.** The game's options and the launcher's own:
   - **Upscaling:** DLSS (NVIDIA RTX), FSR (every card) or DittoSR, its quality mode and sharpening, and for DLSS
     its model preset;
@@ -162,7 +163,7 @@ Five pages, in the order of the top bar:
     downloaded, 254 MB kept), and checks by size, SHA-256 and NVIDIA's signature. It has not been tested with frame
     generation yet;
   - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German,
-    Russian), the folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and
+    Russian), the folders (game, `leonida.exe`, data, cache), *Skip the opening film*, the look of the launcher, and
     *Clear shader cache*.
 
   The NVIDIA, AMD and Intel files these options need (DLSS, FidelityFX, XeSS, Streamline...) are not in the
@@ -175,6 +176,8 @@ Five pages, in the order of the top bar:
   launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
   trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
   off); Lua mods are described in [docs/lua-modding.md](docs/lua-modding.md).
+- **Benchmark.** Drives the same course in the game and compares the frame rates and frame times of your runs
+  ([launcher/README.md](launcher/README.md)).
 - **Log.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
   shaders, and copied in one click for a bug report.
 

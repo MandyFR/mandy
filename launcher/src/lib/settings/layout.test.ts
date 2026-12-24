@@ -25,12 +25,15 @@ const TABS = Object.keys(SETTINGS_LAYOUT) as SettingsTabId[]
 const rowsOf = (tab: SettingsTabId): LayoutRow[] => SETTINGS_LAYOUT[tab].flatMap((section) => section.rows)
 const allRows = TABS.flatMap((tab) => rowsOf(tab).map((row) => ({ tab, row })))
 
-// The definitions of crates/leonida-game/src/settings.rs: `key: "x"` of a Setting and the first argument of untested("x", ...).
+// The definitions of crates/leonida-game/src/settings.rs: `key: "x"` of a Setting and the first argument of
+// untested(...), spelled out or a constant of that file.
 const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
+const list = rust.slice(rust.indexOf('pub const SETTINGS'))
+const named = new Map([...rust.matchAll(/^pub const (\w+): &str = "([a-z0-9_]+)";/gm)].map((m) => [m[1]!, m[2]!]))
 const definitionKeys = [
-  ...rust.matchAll(/^\s*key: "([a-z0-9_]+)",/gm),
-  ...rust.matchAll(/^\s*untested\("([a-z0-9_]+)",/gm),
-].map((m) => m[1]!)
+  ...list.matchAll(/^\s*key: "([a-z0-9_]+)",/gm),
+  ...list.matchAll(/^\s*untested\((?:"([a-z0-9_]+)"|([A-Z_]+)),/gm),
+].map((m) => m[1] ?? named.get(m[2]!)!)
 
 const def = (key: string): Definition => ({
   key,
@@ -181,7 +184,9 @@ describe('the rows', () => {
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
     expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de', 'ru'])
     expect(values('uiSize')).toEqual(['auto', '90', '100', '115', '130'])
-    expect(values('resolution')[0]).toBe('default')
+    // Every size the game has, in its order: one chosen in F1 has its name here too.
+    const sizes = /key: "resolution",[\s\S]*?choices: &\[([\s\S]*?)\n {8}\]/.exec(list)![1]!
+    expect(values('resolution')).toEqual(['default', ...[...sizes.matchAll(/c\("(\w+)"/g)].map((m) => m[1]!)])
   })
 })
 
@@ -352,7 +357,7 @@ describe('texts', () => {
       '“Game default” keeps the choice you make in the game (F1 or Alt+Enter). “Borderless” or “Windowed” here always wins over it. Applies at the next start.',
     )
     expect(en['settings.graphics.hdr.hint']).toBe(
-      'HDR10 needs Windows HDR on an HDR display; otherwise the game stays SDR. Applies at the next start.',
+      'HDR10 needs Windows HDR on an HDR display; otherwise the game stays SDR. The game’s F1 menu has it too: on in one of the two is enough. Applies at the next start.',
     )
   })
   test('de, es, pt and ru are empty only where English is empty, for every referenced id', () => {

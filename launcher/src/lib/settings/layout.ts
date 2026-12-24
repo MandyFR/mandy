@@ -230,10 +230,14 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         {
           options: [
             opt('default', 'settings.graphics.resolution.option.default'),
+            opt('5120x2160', 'settings.graphics.resolution.option.5120x2160'),
             opt('3840x2160', 'settings.graphics.resolution.option.3840x2160'),
             opt('5120x1440', 'settings.graphics.resolution.option.5120x1440'),
+            opt('3840x1600', 'settings.graphics.resolution.option.3840x1600'),
             opt('3440x1440', 'settings.graphics.resolution.option.3440x1440'),
+            opt('3840x1080', 'settings.graphics.resolution.option.3840x1080'),
             opt('2560x1440', 'settings.graphics.resolution.option.2560x1440'),
+            opt('2560x1080', 'settings.graphics.resolution.option.2560x1080'),
             opt('1920x1080', 'settings.graphics.resolution.option.1920x1080'),
             opt('1664x936', 'settings.graphics.resolution.option.1664x936'),
             opt('1280x720', 'settings.graphics.resolution.option.1280x720'),
@@ -407,8 +411,8 @@ export function isDimmed(row: LayoutRow, read: (id: string) => string | boolean)
 
 /**
  * The settings.rs keys no row shows and the tab Advanced leaves out too: DLSS 5's switch (`neural_rendering`) has its own
- * section in Image (DlssNrSection), and its strengths, style and level keep the game's defaults (changed in F1 only); the
- * picture preset is a choice of the row "Graphics preset" (`graphicsPreset`).
+ * section in Image (DlssNrSection), and its strengths, style, level, size and mask keep the game's defaults (changed in F1
+ * only); the picture preset is a choice of the row "Graphics preset" (`graphicsPreset`).
  */
 export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_rendering',
@@ -418,6 +422,9 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_skin',
   'neural_style',
   'neural_level',
+  'neural_scale',
+  'neural_local_tone',
+  'neural_auto_mask',
   'picture_preset',
 ])
 

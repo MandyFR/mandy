@@ -198,8 +198,12 @@ def check_used_ids(launcher):
 def parse_settings(text):
     """[(key, [choice values])] for every entry of SETTINGS in settings.rs (Setting { .. } and untested(..))."""
     consts = {}
-    for m in re.finditer(r"\bconst\s+([A-Z][A-Z0-9_]*):\s*&\[Choice\]\s*=\s*&\[(.*?)\];", text, re.S):
-        consts[m.group(1)] = [unescape_rust(v) for v in re.findall(r"\bc\(\s*" + RUST_STR, m.group(2))]
+    for m in re.finditer(r"\bconst\s+([A-Z][A-Z0-9_]*):\s*&\[Choice\]\s*=\s*(&|numbers!)\[(.*?)\];", text, re.S):
+        if m.group(2) == "&":
+            consts[m.group(1)] = [unescape_rust(v) for v in re.findall(r"\bc\(\s*" + RUST_STR, m.group(3))]
+        else:  # numbers![80, 100]: each one is its own text
+            consts[m.group(1)] = re.findall(r"[-+]?\d+(?:\.\d+)?", m.group(3))
+    names = dict(re.findall(r"\bconst\s+([A-Z][A-Z0-9_]*):\s*&str\s*=\s*" + RUST_STR, text))
     start = text.index("pub const SETTINGS")
     end = text.find("\n];", start)
     block = text[start : end if end >= 0 else len(text)]
@@ -208,7 +212,8 @@ def parse_settings(text):
     for begin, stop in zip(starts, starts[1:]):
         entry = block[begin:stop]
         if entry.lstrip().startswith("untested("):
-            key = re.match(r"\s*untested\(\s*" + RUST_STR, entry).group(1)
+            spelled = re.match(r"\s*untested\(\s*(?:" + RUST_STR + r"|([A-Z][A-Z0-9_]*))", entry)
+            key = spelled.group(1) or names[spelled.group(2)]
             name = re.search(r",\s*([A-Z][A-Z0-9_]*)\s*,\s*When::", entry)
         else:
             key_match = re.search(r"\bkey:\s*" + RUST_STR, entry)
@@ -500,7 +505,7 @@ def run_checks(launcher, repo):
             problems += check()
         except OSError as error:
             problems.append("cannot read %s" % (error.filename or error))
-        except (ValueError, AttributeError) as error:
+        except (ValueError, AttributeError, KeyError) as error:
             problems.append("cannot parse the Rust sources (%s); the checker's patterns need an update" % error)
     return sorted(set(problems))
 

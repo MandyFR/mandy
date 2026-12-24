@@ -496,7 +496,7 @@
         "notice.prepare.try_again": "Aggiorna il driver grafico o svuota la cache degli shader nel launcher, poi riavvia.",
         "notice.rt.not_started": "Il ray tracing non è partito: luce e riflessi saranno sbagliati.",
         "notice.rt.nothing_built": "Il ray tracing è attivo ma senza scena: luce e riflessi saranno sbagliati.",
-        "notice.rt.send_logs": "Se succede ancora, inviaci i log (launcher, Console, cartella dei log).",
+        "notice.rt.send_logs": "Se succede ancora, inviaci i log (launcher, Log, cartella dei log).",
         "notice.rt.what_to_do": "Chiudi gli altri programmi, aggiorna il driver grafico e riavvia il gioco.",
         "online.tab": "Online",
         "online.do.host": "Ospita",
