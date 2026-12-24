@@ -52,10 +52,21 @@ pub struct Seen {
 }
 
 /// The time a place is said with is off by a millisecond or three: of two places 33 ms apart that is a tenth of the speed,
-/// to and fro at each of them. How long it was from the one to the other is told better by how far they are apart and how
-/// fast it went; what that differs by, up to so much in ms, is made good by this part at each place.
-const TIME_IS_OFF_MS: f32 = 6.0;
-const TIME_MENDS: f32 = 0.06;
+/// to and fro at each of them. And what this PC takes the host's clock for is put right now and then, by ten at once. How long
+/// it was from the one place to the other is told better by how far they are apart and how fast it went; what that differs by,
+/// up to so much in ms, is made good by this part at each place. Never more than so much in all.
+const TIME_IS_OFF_MS: f32 = 35.0;
+const TIME_MENDS: f32 = 0.05;
+const TIME_STRAYS_MS: f32 = 60.0;
+/// Slower than this, in m/s, a way says nothing of a time.
+const TELLS: f32 = 0.3;
+/// The speeds are held against the way: of the last dozen words or so. Off by less than this part, they are right. So little
+/// of the way said by them, and they say nothing: something that is moved and has no speed of its own.
+const SPEEDS_KEPT: f32 = 0.93;
+const SPEEDS_RIGHT: f32 = 0.15;
+const SPEEDS_MUTE: f32 = 0.15;
+/// It takes so much of a way, in metres, to say so.
+const SPEEDS_TOLD_BY_M: f32 = 0.3;
 /// The places kept: over half a second of a host that says one at each of 60 pictures.
 const KNOWN: usize = 40;
 /// So many of the last gaps say how late it is to be shown.
@@ -98,7 +109,7 @@ const SILENCE_MS: f32 = 120.0;
 const AFTER_MS: i32 = 1_500;
 /// The host says that all of its streets stand when its own game does, from a quarter of a second on. Said of one that went
 /// faster than this, in m/s, so long after the word before it, in ms, that is what it is: who brakes says so before.
-const HALTS_FROM: f32 = 2.0;
+const HALTS_FROM: f32 = 0.5;
 const HALT_AFTER_MS: i32 = 180;
 /// Or it says nothing, and goes on from there: longer than this from one place to the next, in ms, by whose speeds it went
 /// for less than this part of that.
@@ -147,6 +158,9 @@ pub struct TruePath {
     put: bool,
     /// The host's game stands still: its word for this one, when it said so first, by this PC's clock, and last, by theirs.
     halted: Option<(Place, u32, u32)>,
+    /// Its way lately, in metres, and what that would be by its speeds; and the last of those, as it was said.
+    went: (f32, f32),
+    said_vel: [f32; 3],
 }
 
 /// What is drawn besides the path, for it was guessed wrong: how far off, and how fast that changes; and the heading.
@@ -195,6 +209,8 @@ impl TruePath {
             silent: None,
             put: false,
             halted: None,
+            went: (0.0, 0.0),
+            said_vel: [0.0; 3],
         }
     }
 
@@ -211,13 +227,14 @@ impl TruePath {
         let Some(last) = last.filter(|l| !is_elsewhere(l, place)) else { return 0.0 };
         let speeds = (vec3_len(last.vel), vec3_len(place.vel));
         let took = since(place.stamp_ms, last.stamp_ms) as f32;
-        if speeds.0.min(speeds.1) < 2.0 || !(8.0..200.0).contains(&took) {
+        if speeds.0.min(speeds.1) < TELLS || took > 200.0 {
             return 0.0;
         }
         let by_the_way = 2_000.0 * vec3_len(vec3_sub(place.pos, last.pos)) / (speeds.0 + speeds.1);
         let off = by_the_way - took;
         // (Another way than its speed has it: that is no fault of the clock.)
-        if off.abs() > TIME_IS_OFF_MS { 0.0 } else { (last.later_ms + off) * (1.0 - TIME_MENDS) }
+        let off = if off.abs() > TIME_IS_OFF_MS { 0.0 } else { off };
+        ((last.later_ms + off) * (1.0 - TIME_MENDS)).clamp(-TIME_STRAYS_MS, TIME_STRAYS_MS)
     }
 
     /// How late it is shown.
@@ -235,18 +252,45 @@ impl TruePath {
         if !place.pos.iter().chain(&place.vel).all(|v| v.is_finite()) || !place.yaw_deg.is_finite() {
             return;
         }
+        let said_vel = place.vel;
         if self.is_of_a_halt(&place) {
             let first = self.halted.map_or(now_ms, |h| h.1);
             self.halted = Some((place, first, place.stamp_ms));
             return;
         }
         let newer = self.newest().is_none_or(|last| since(place.stamp_ms, last.stamp_ms) > 0);
+        let place = if newer { Place { vel: self.speed_by_its_way(&place), ..place } } else { place };
+        if newer {
+            self.said_vel = said_vel;
+        }
         let halted = newer && self.halted.take().is_some() && vec3_len(place.vel) > STANDS;
         let resumes = halted || newer && (self.hung_before(&place) || self.was_said_late(&place));
         if resumes {
             self.silent = Some(now_ms);
         }
         self.keep(place, now_ms, resumes);
+    }
+
+    /// How fast it goes at `place`, the newest: as is said, unless its way says otherwise all along.
+    fn speed_by_its_way(&mut self, place: &Place) -> [f32; 3] {
+        let Some(last) = self.newest().filter(|last| !is_elsewhere(last, place)) else { return place.vel };
+        let took = since(place.stamp_ms, last.stamp_ms) as f32;
+        let step = vec3_sub(place.pos, last.pos);
+        // (Not over a hitch, nor between two words of one moment.)
+        if (8.0..80.0).contains(&took) {
+            let by_speed = 0.5 * (vec3_len(self.said_vel) + vec3_len(place.vel)) * took * 0.001;
+            self.went = (self.went.0 * SPEEDS_KEPT + vec3_len(step), self.went.1 * SPEEDS_KEPT + by_speed);
+        }
+        let (way, said) = self.went;
+        if way.max(said) < SPEEDS_TOLD_BY_M {
+            return place.vel;
+        }
+        if said < SPEEDS_MUTE * way {
+            let now = if took >= 8.0 { vec3_scale(step, 1_000.0 / took) } else { last.vel };
+            return vec3_scale(vec3_add(last.vel, now), 0.5);
+        }
+        let part = way / said;
+        if (part - 1.0).abs() < SPEEDS_RIGHT { place.vel } else { vec3_scale(place.vel, part.clamp(0.0, 5.0)) }
     }
 
     /// Whether the host's game stood still between the last place and `place`: it went on by a part of that time alone.
@@ -266,15 +310,18 @@ impl TruePath {
         let took = since(place.stamp_ms, last.stamp_ms) as f32;
         let speed = 0.5 * (vec3_len(last.vel) + vec3_len(place.vel));
         let way = vec3_len(vec3_sub(place.pos, last.pos));
-        let first = took < 0.5 * LATE_BY_MS || self.len == 1 && self.silent.is_some();
-        speed > HALTS_FROM && first && (LATE_BY_MS..400.0).contains(&(1_000.0 * way / speed - took))
+        // (Or nearly at the same time, for whatever reason: nothing goes that fast.)
+        let first = self.len == 1 && self.silent.is_some() || took < 0.5 * LATE_BY_MS && 1_000.0 * way / speed.max(TELLS) > TIME_IS_OFF_MS;
+        speed > TELLS && first && (LATE_BY_MS..400.0).contains(&(1_000.0 * way / speed - took))
     }
 
     /// Whether `place` is the word of a host whose game stands still, and not of one who does.
     fn is_of_a_halt(&self, place: &Place) -> bool {
         let goes = |last: Place| vec3_len(last.vel) > HALTS_FROM && since(place.stamp_ms, last.stamp_ms) >= HALT_AFTER_MS;
         let again = |h: (Place, u32, u32)| (0..HALT_AFTER_MS).contains(&since(place.stamp_ms, h.2));
-        vec3_len(place.vel) == 0.0 && self.newest().is_some_and(goes) && !self.halted.is_some_and(again)
+        // (Of something that never has a speed it says nothing.)
+        let speaks = self.said_vel != [0.0; 3];
+        speaks && vec3_len(place.vel) == 0.0 && self.newest().is_some_and(goes) && !self.halted.is_some_and(again)
     }
 
     /// `resumes`: its game goes on. That it stood until then is not shown: what is before this place is as it goes there.
@@ -748,6 +795,55 @@ mod tests {
             let hardest = speeds.windows(2).skip(20).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
             // (An aircraft: it was thrown there, by 585 m/s from one picture to the next.)
             assert!(hardest < 6.0, "{hardest} m/s from one picture to the next, lost: {lost}");
+        }
+    }
+
+    /// The speeds that are said are half as much again as they are, or less, or none at all: it goes as its places do.
+    #[test]
+    fn a_speed_that_is_said_wrong_is_seen_through() {
+        for part in [1.5f32, 0.6, 0.0] {
+            let mut path = TruePath::new();
+            let (mut dice, mut said, mut seen) = (5u32, 0u32, Vec::new());
+            for ms in 1_000..9_000u32 {
+                if ms % 33 == 0 && draws(&mut dice) % 20 != 0 {
+                    said = (ms - 2 + draws(&mut dice) % 5).max(said + 1);
+                    let vel = [0.0, 14.0 * part, 0.0];
+                    path.hear(Place { stamp_ms: said, pos: [0.0, 0.014 * ms as f32, 0.0], vel, yaw_deg: 0.0 }, ms + 15);
+                }
+                if ms % 17 == 0 && let Some(is) = path.look(ms + 15, false) {
+                    seen.push(is.pos[1]);
+                }
+            }
+            let steps: Vec<f32> = seen.windows(2).skip(60).map(|w| (w[1] - w[0]) / 0.017).collect();
+            let hardest = steps.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(hardest < 1.6, "{hardest} m/s from one picture to the next, {part} of its speed said");
+        }
+    }
+
+    /// What this PC takes the host's clock for is put right by up to fifteen milliseconds, once a second, and the car goes on.
+    #[test]
+    fn a_clock_put_right_is_not_felt() {
+        for every in [16u32, 33] {
+            let mut path = TruePath::new();
+            let (mut dice, mut shift, mut said) = (11u32, 0i32, 0u32);
+            let mut seen = Vec::new();
+            for ms in 1_000..12_000u32 {
+                if ms % 1_000 == 0 {
+                    shift = draws(&mut dice) as i32 % 31 - 15;
+                }
+                if ms % every == 0 {
+                    // (As it is heard: never before the word before it.)
+                    said = ms.wrapping_add_signed(shift).max(said + 1);
+                    path.hear(Place { stamp_ms: said, pos: [0.0, 0.014 * ms as f32, 0.0], vel: [0.0, 14.0, 0.0], yaw_deg: 0.0 }, ms + 15);
+                }
+                if ms % 17 == 0 && let Some(is) = path.look(ms + 15, false) {
+                    seen.push(is.pos[1]);
+                }
+            }
+            let steps: Vec<f32> = seen.windows(2).skip(40).map(|w| (w[1] - w[0]) / 0.017).collect();
+            let hardest = steps.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            // (It was thrown on by 21 m/s.)
+            assert!(hardest < 1.0, "{hardest} m/s from one picture to the next, a word every {every} ms");
         }
     }
 

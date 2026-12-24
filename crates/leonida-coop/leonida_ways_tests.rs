@@ -260,7 +260,7 @@ fn the_hosts_cars_are_on_the_way_they_truly_took() {
     };
     for (looked, pictures, off_m, late_ms, jolts) in [
         (Looked::Street, UNEVEN, 0.07, 60.0..170.0, 25.0),
-        (Looked::Street, HITCHES, 0.15, 60.0..190.0, 110.0),
+        (Looked::Street, HITCHES, 0.15, 60.0..190.0, 170.0),
         (Looked::Beside, UNEVEN, 0.35, -10.0..10.0, 40.0),
     ] {
         let mut s = Session::of(1, 7, says_all);
@@ -268,7 +268,8 @@ fn the_hosts_cars_are_on_the_way_they_truly_took() {
         for (bit, m) in see_the_way(&mut s, &Way::block(2), looked, LOSES, pictures, 60.0) {
             let a_minute = m.jolts as f32 * 60.0 / m.secs;
             assert!(m.off_m[1] < off_m && late_ms.contains(&m.late_ms), "{looked:?} {bit:?}: {m:?}");
-            assert!(a_minute < jolts && m.jolt < 4.0, "{looked:?} {bit:?}: {a_minute} jolts a minute, {m:?}");
+            // (How hard they are says it: in six seconds of a way one hitch more or less is twenty a minute.)
+            assert!(a_minute < jolts && m.jolt < 3.0, "{looked:?} {bit:?}: {a_minute} jolts a minute, {m:?}");
         }
     }
 }

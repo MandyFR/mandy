@@ -342,8 +342,10 @@ it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 for the players: at a light or a corner a car went straight on until the next word, and was fetched back. It is shown a little
 late now, between two places that were both said. How late follows the gaps there are, never less than they need, little by
 little: 80 ms with a host at 60 frames a second, 120 at 20 to 40 uneven ones. Each word is heard with the time its places were
-read; of those that came between two frames only the last was kept before, and all had the time of the last. A clock in whole
-milliseconds makes the speed between two of them tremble by a tenth, so their times are held against how far apart they are.
+read; of those that came between two frames only the last was kept before, and all had the time of the last. Those times are
+off by a few milliseconds, and by more when what this PC takes the host's clock for is put right: how far apart two places are,
+and how fast it went, says better how long it was between them, and the clock only mends that little by little. And the speeds
+are held against the way as well: one that is said wrong all along, or not at all, is found from the places.
 
 - *Nothing came*: it goes on for 0.06 s as it went, and then ever slower (to a third in 0.3 s). When the host's game hung, and
   its whole street with it, what it is shown too far is made good without a stop or a step of its speed.
