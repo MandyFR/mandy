@@ -783,12 +783,18 @@ pub(crate) fn on_screen(invitation: &str) -> &str {
 /// The session in one line, as F1 shows it: "2 players · Free roam · code K7M-9P2-4HTQ-XB7P ·
 /// 24 ms". Never for a log: [`for_log`].
 pub fn status() -> String {
-    status_with(|to| on_screen(&coop::leonida_invite_text(&to)).to_owned())
+    status_with(|to| on_screen(&coop::leonida_invite_text(&to)).to_owned(), |s| s)
 }
 
-/// [`status`] without the invitation, nor the code or the address it begins with.
+/// [`status`] without the invitation, nor the code or the address it begins with, nor anybody's name.
 pub fn for_log() -> String {
-    status_with(hide)
+    status_with(hide, numbered)
+}
+
+/// Its players by their number.
+fn numbered(mut s: Shown) -> Shown {
+    s.pings.iter_mut().enumerate().for_each(|(i, p)| p.0 = format!("player {}", i + 1));
+    s
 }
 
 fn hide(_: String) -> String {
@@ -796,14 +802,14 @@ fn hide(_: String) -> String {
 }
 
 /// `invitation`: what stands for the one that begins with that code or that address.
-fn status_with(invitation: impl Fn(String) -> String) -> String {
+fn status_with(invitation: impl Fn(String) -> String, players: impl Fn(Shown) -> Shown) -> String {
     if connecting() {
         return t("online.status.connecting").to_owned();
     }
     if !active() {
         return t("online.status.off").to_owned();
     }
-    line(&shown(coop::status(), mode(), story_offered(), invitation))
+    line(&players(shown(coop::status(), mode(), story_offered(), invitation)))
 }
 
 fn shown(
@@ -822,6 +828,7 @@ fn shown(
         code_works: !coop::leonida_relay_gone(),
         address: said(s.bind_display),
         rtt_ms: s.rtt_ms,
+        pings: s.pings,
     }
 }
 
@@ -838,6 +845,19 @@ struct Shown {
     code_works: bool,
     address: String,
     rtt_ms: Option<u32>,
+    /// A host's friends: the name of each, and how far they are.
+    pings: Vec<(String, Option<u32>)>,
+}
+
+/// So many friends have each their own in the line.
+const PINGS_IN_A_LINE: usize = 3;
+/// And of their names so many letters.
+const PING_NAME: usize = 12;
+
+/// The farthest of those whose way is known, with their name.
+pub(crate) fn farthest<'a>(all: impl Iterator<Item = (&'a str, Option<u32>)>) -> Option<String> {
+    let (name, ms) = all.filter_map(|(name, ms)| Some((name, ms?))).max_by_key(|p| p.1)?;
+    Some(format!("{} {ms} ms", printable(name, PING_NAME)))
 }
 
 fn line(s: &Shown) -> String {
@@ -857,9 +877,16 @@ fn line(s: &Shown) -> String {
     } else if s.host && !s.address.is_empty() {
         parts.push(s.address.clone());
     }
-    if let Some(ms) = s.rtt_ms.filter(|_| s.others != 0) {
-        parts.push(format!("{ms} ms"));
-    }
+    let each = |(name, ms): &(String, Option<u32>)| {
+        let ms = ms.map_or("?".to_owned(), |ms| format!("{ms} ms"));
+        format!("{} {ms}", printable(name, PING_NAME))
+    };
+    let ping = match s.pings.len() {
+        2..=PINGS_IN_A_LINE => Some(s.pings.iter().map(each).collect::<Vec<_>>().join(", ")),
+        n if n > PINGS_IN_A_LINE => farthest(s.pings.iter().map(|p| (p.0.as_str(), p.1))),
+        _ => s.rtt_ms.filter(|_| s.others != 0).map(|ms| format!("{ms} ms")),
+    };
+    parts.extend(ping);
     parts.join(" · ")
 }
 
@@ -1620,6 +1647,7 @@ mod tests {
                 code_works: true,
                 address: address.into(),
                 rtt_ms,
+                pings: Vec::new(),
             })
         };
         let players = format("online.status.players", &[&2]);
@@ -1647,9 +1675,28 @@ mod tests {
             code_works: true,
             address: String::new(),
             rtt_ms: None,
+            pings: Vec::new(),
         };
+        // A host with friends: each is as far as they are, one with an older game is not known; and of many the farthest.
+        let pings = |all: &[(&str, Option<u32>)]| {
+            let said = Shown {
+                host: true,
+                others: all.len(),
+                mode: Some(Mode::Free),
+                offered: None,
+                code: String::new(),
+                code_works: true,
+                address: String::new(),
+                rtt_ms: Some(95),
+                pings: all.iter().map(|p| (p.0.to_owned(), p.1)).collect(),
+            };
+            line(&said).rsplit(" · ").next().unwrap().to_owned()
+        };
+        assert_eq!(pings(&[("Ada", Some(95))]), "95 ms");
+        assert_eq!(pings(&[("Ada", Some(40)), ("Boris", None)]), "Ada 40 ms, Boris ?");
+        assert_eq!(pings(&[("A", Some(40)), ("B", None), ("Chloe", Some(95)), ("D", Some(9))]), "Chloe 95 ms");
         // Nobody can join by a code whose relay is gone.
-        let dead = Shown { host: true, others: 0, mode: Some(Mode::Free), offered: None, code: "K7M-9P2".into(), code_works: false, address: String::new(), rtt_ms: None };
+        let dead = Shown { host: true, others: 0, mode: Some(Mode::Free), offered: None, code: "K7M-9P2".into(), code_works: false, address: String::new(), rtt_ms: None, pings: Vec::new() };
         assert!(line(&dead).ends_with(&format("online.status.code_dead", &[&"K7M-9P2"])));
         assert!(!line(&dead).ends_with(&code));
         let story = format("online.mode.story", &[&2]);
@@ -1696,6 +1743,13 @@ mod tests {
                 assert!(!said.contains(part), "{said}");
             }
         }
+        let friends = coop::CoopStatus {
+            peer_count: 2,
+            pings: vec![("Ada".into(), Some(40)), ("Boris".into(), None)],
+            ..session("", "")
+        };
+        let said = line(&numbered(shown(friends, None, None, hide)));
+        assert!(said.ends_with("player 1 40 ms, player 2 ?"), "{said}");
         assert_eq!(for_log(), t("online.status.off"));
         assert_eq!(on_screen("K7M-9P2-4HTQ-XB7P"), if filmed() { HIDDEN } else { "K7M-9P2-4HTQ-XB7P" });
     }

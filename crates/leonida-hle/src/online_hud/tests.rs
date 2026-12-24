@@ -29,6 +29,7 @@ fn player(id: u32, name: &str, head: [f32; 3], health_pct: u8) -> HudPlayer {
         health_pct,
         dead: health_pct == 0,
         silent_ms: 0,
+        rtt_ms: Some(10 * id),
     }
 }
 
@@ -155,7 +156,7 @@ fn a_long_text_is_cut_to_its_width_and_none_is_read() {
     let card = Paint::Card {
         title: long.clone(),
         ping: "24 ms".to_owned(),
-        names: vec![long.clone(); 3],
+        names: vec![(long.clone(), "250 ms".to_owned()); 3],
         foot: long.clone(),
     };
     assert_eq!(width(card), size::CARD_W);
@@ -383,11 +384,29 @@ fn the_card_counts_the_players_past_its_rows() {
     };
     assert_eq!(title, format("online.status.players", &[&12]));
     assert_eq!(names.len(), MOST_NAMES);
-    assert_eq!(names.last(), Some(&format("online.hud.more", &[&5])));
-    let Paint::Card { names, ping, .. } = card_of(&view(many(7), now), None) else {
-        panic!("a card")
+    assert_eq!(names.last(), Some(&(format("online.hud.more", &[&5]), String::new())));
+}
+
+/// At a host's each friend has how far they are on their own line; with more friends than lines the farthest is named. A single
+/// friend, and a guest's own way to the host, stand above.
+#[test]
+fn the_card_says_how_far_each_friend_is() {
+    let now = Instant::now();
+    let friends = |n: u32| -> Vec<HudPlayer> { (1..=n).map(|i| player(i, &format!("P{i}"), [0.0; 3], 100)).collect() };
+    let card = |v: &HudView| match card_of(v, None) {
+        Paint::Card { names, ping, .. } => (names.iter().map(|n| n.1.clone()).collect::<Vec<_>>(), ping),
+        _ => panic!("a card"),
     };
-    assert_eq!((names.len(), names[7].as_str(), ping.as_str()), (8, "P7", "24 ms"));
+    let mut some = friends(3);
+    some[1].rtt_ms = None;
+    let (each, above) = card(&view(some, now));
+    assert_eq!((each.join("|"), above), ("|10 ms|?|30 ms".to_owned(), String::new()));
+    let (each, above) = card(&view(friends(11), now));
+    assert_eq!((each.len(), each[6].as_str(), each[7].as_str(), above.as_str()), (MOST_NAMES, "60 ms", "", "P11 110 ms"));
+    let (each, above) = card(&view(friends(1), now));
+    assert_eq!((each.join(""), above), (String::new(), "24 ms".to_owned()));
+    let guests = HudView { host: false, ..view(friends(2), now) };
+    assert_eq!(card(&guests), (vec![String::new(); 3], "24 ms".to_owned()));
 }
 
 #[test]

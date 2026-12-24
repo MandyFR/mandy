@@ -13,7 +13,7 @@ const FRIEND: u32 = 0x4652_0001;
 const OTHER: u32 = 0x4652_0002;
 const EVE: u32 = 0x4556_4500;
 /// Whoever came later, too.
-const PALS: [u32; 5] = [FRIEND, OTHER, EVE, FRIEND + 7, EVE + 7];
+const PALS: [u32; 7] = [FRIEND, OTHER, EVE, FRIEND + 7, EVE + 7, FRIEND + 9, EVE + 9];
 
 /// Shuts the door of the sessions hosted here, for one test at a time.
 struct Shut {
@@ -106,6 +106,8 @@ struct Pal {
     talks: bool,
     /// Answers a question as who has the session's key does, but with a proof of nothing.
     bluffs: bool,
+    /// Nothing but what the relay brings gets to them.
+    behind: bool,
     seq: u16,
     last: Option<Instant>,
     /// What came that is not the door's, and all that was sent and came, as it was.
@@ -130,6 +132,7 @@ impl Pal {
             door: None,
             talks: true,
             bluffs: false,
+            behind: false,
             seq: 0,
             last: None,
             heard: Vec::new(),
@@ -311,6 +314,9 @@ impl Pal {
         let now = coop_now_ms();
         let mut buf = [0u8; 1500];
         while let Ok((n, src)) = self.sock.recv_from(&mut buf) {
+            if self.behind && src != self.to {
+                continue;
+            }
             let bytes = &buf[..n];
             let (way, payload) = match RelayMessage::peek_relay_forward(bytes) {
                 Some((_, from, _, len)) => (Way::Relay(from), &bytes[24..len]),
@@ -2225,4 +2231,82 @@ fn direct_a_guest_whose_own_street_goes_on_says_so() {
     let said = said(&host);
     assert!(said.len() > 15 && said.iter().all(|one| *one == AblePacket { peer_id, marks: KEEPS_ITS_OWN }), "{said:?}");
     forget_able();
+}
+
+/// What goes through the relay in a session of eight whose guests are all behind it, while the host's street is as full as it
+/// gets. A relay passes on 1,200 packets a second of each, and drops all that come after them in that second.
+#[test]
+fn room_seven_friends_behind_the_relay_lose_nothing_there() {
+    let (_shut, relay, at, code, secret) = Shut::room();
+    let mut pals: Vec<Pal> = PALS.iter().map(|id| Pal::enters(*id, at, code, Some(secret.clone()))).collect();
+    pals.iter_mut().for_each(|p| p.behind = true);
+    let mut all: Vec<&mut Pal> = pals.iter_mut().collect();
+    assert!(until(&mut all, |p| p.iter().all(|p| p.hears_us()) && there().len() == 7), "{:?}", there());
+    for p in &mut all {
+        let id = p.id;
+        p.says(&RoomPacket::all(id, 468, 300).encode());
+    }
+    assert!(until(&mut all, |_| leonida_far_guests().is_some_and(|g| g.len() == 7)));
+    assert_eq!(leonida_by_relay().len(), 7);
+    const FOR_S: u64 = 4;
+    for fps in [60u64, 80] {
+        go(&mut all, 1_100);
+        for p in &mut all {
+            p.said.clear();
+            p.heard.clear();
+        }
+        let before = relay.metrics();
+        let tells = std::thread::spawn(move || crate::hook::leonida_tell_a_full_street_for_tests(SPOT, FOR_S * 1_000));
+        let (began, mut i) = (Instant::now(), 0);
+        while !tells.is_finished() {
+            let pos = [SPOT[0], SPOT[1] + 5.0 * i as f32 / fps as f32, SPOT[2]];
+            tick_network_and_peers(&LocalPlayerSnapshot { pos, vel: [0.0, 5.0, 0.0], ..Default::default() });
+            all.iter_mut().for_each(|p| p.step());
+            i += 1;
+            std::thread::sleep((began + Duration::from_micros(1_000_000 * i / fps)).saturating_duration_since(Instant::now()));
+        }
+        tells.join().unwrap();
+        let after = relay.metrics();
+        go(&mut all, 100);
+        let theirs = all.iter().map(|p| p.said.len()).sum::<usize>() as u64;
+        let ours = (after.packets_rx - before.packets_rx).saturating_sub(theirs) / FOR_S;
+        let places: Vec<u64> = all.iter().map(|p| p.states().filter(|s| s.name == OURS).count() as u64 / FOR_S).collect();
+        let dropped = after.packets_rate_limited - before.packets_rate_limited;
+        println!("{fps} pictures ({} done): {ours} packets a second, {dropped} dropped, places a second {places:?}", i / FOR_S);
+        assert_eq!(dropped, 0, "at {fps} pictures, {ours} packets a second");
+        assert!(ours < 1_080, "{ours} packets a second of the 1,200 there are, at {fps} pictures");
+        assert!(places.iter().all(|n| (24..=44).contains(n)), "{places:?} of {} pictures a second", i / FOR_S);
+    }
+    rooms().others.clear();
+}
+
+/// A friend whose game is too old to say what time it is: how far they are is not known, and nothing is made up. They are told
+/// where this player is at every picture, as on a good line.
+#[test]
+fn direct_a_friend_who_does_not_say_the_time_is_not_known_and_told_as_often() {
+    let (_shut, host, secret) = Shut::direct();
+    // (The host has asked something long before they come.)
+    go(&mut [], 1_500);
+    let mut older = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut older], |p| p[0].hears_us() && there().len() == 1));
+    older.heard.clear();
+    // (The log's own line, which counts anew, is not to fall into these two seconds.)
+    PINGS_SAID_MS.store(coop_now_ms(), Relaxed);
+    COOP_RUNTIME.lock().unwrap().peers[0].ways.told = 0;
+    let began = Instant::now();
+    for i in 1..=120u64 {
+        let pos = [SPOT[0], SPOT[1] + 5.0 * i as f32 / 60.0, SPOT[2]];
+        tick_network_and_peers(&LocalPlayerSnapshot { pos, vel: [0.0, 5.0, 0.0], ..Default::default() });
+        older.step();
+        std::thread::sleep((began + Duration::from_micros(16_667 * i)).saturating_duration_since(Instant::now()));
+    }
+    let said = there_and_back_of_each(&mut COOP_RUNTIME.lock().unwrap(), 2_000, coop_now_ms());
+    go(&mut [&mut older], 100);
+    let came = older.states().filter(|s| s.name == OURS).count();
+    assert!((105..=132).contains(&came), "{came} places in two seconds");
+    let is = status();
+    assert_eq!((is.rtt_ms, is.pings), (None, vec![("Pal".to_owned(), None)]));
+    assert!(said.starts_with("player 1: ") && said.ends_with(" places a second to them, ? ms there and back"), "{said}");
+    let a_second: u32 = said.split(' ').nth(2).unwrap().parse().unwrap();
+    assert!((52..=62).contains(&a_second), "{said}");
 }

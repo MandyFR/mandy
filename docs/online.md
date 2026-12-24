@@ -206,7 +206,7 @@ the menu from the next start on. `LEONIDA_ONLINE_WITHOUT_MENU=0`: all of this on
   place on the picture, seen through everything, is off; *More options > Friends' pin on screen* has it when they are far
   (from 75 m on, gone again under 60 m) or always (`pin` in `online.ini`: `0`, `1`, `2`). The point a player puts on the
   map keeps its pin (`crates/leonida-coop/leonida_pins.rs`).
-- **The card**, top right: how many players, the ping and their names, for 8 seconds when someone joins or leaves, and
+- **The card**, top right: how many players, the ping (at a host's with some friends, each one's beside their name) and their names, for 8 seconds when someone joins or leaves, and
   beside F1 while it is open.
 - **Messages**, bottom left over the minimap: who joined or left and the chat, 6 seconds each, 5 at most.
 - **Y** writes to everyone without opening F1 (`online_chat` in F1 > Keys): Enter sends, Esc cancels, and the game gets
@@ -218,10 +218,15 @@ off). No name shows over the pause menu or the map.
 
 ## Where the others are drawn
 
-A player gives their place to who is within 300 m at every frame of their game, up to 60 times a second, and 30 times while
-nothing of theirs moves (with more than four others, or 120 ms there and back: 25 times up to 35 m, 30 up to 150 m, 20 up to
-260 m; and 8 beyond). It was so within 50 m alone, and 10 times at rest (`LEONIDA_ONLINE_OFTEN=0`: as before). More often than
+A player gives their place to everybody at every frame of their game, up to 60 times a second, and 30 times while nothing of
+theirs moves: however far they are, however many, and however long a word takes to them. Who is reached through a relay only
+has it 40 times a second: a relay passes on 1,200 packets a second of one player and drops the rest, and with seven friends
+behind it and a full street a host sends 970 of them; with 60 places it would be 1,120, and more in a game of 80 frames. It
+was so within 50 m alone, less often from 120 ms there and back on, and 10 times at rest (`LEONIDA_ONLINE_OFTEN=0`: less often
+from 50 m on and to more than four others, as before). More often than
 their frames there is nothing to say: a game moves its player once a frame, and no thread finds them anywhere else in between.
+How far each friend is a host knows from their own answers, one a second (`crates/leonida-coop/leonida_ping.rs`): the middle
+of the last five, `?` for who has not answered for six seconds or whose game is too old to. Nothing is sent by it.
 Each place has the time of their own clock. Past 260 m their character and vehicle
 are taken away here, and only the mark says where they are; they are made again, as they are by then, once they are within
 245 m. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
@@ -326,8 +331,9 @@ from 700 m, a boat at rest from 120 m), cars that are driven from 300 m, parked 
 is over the other. The nearest first: 120 cars, 60 people and 24 aircraft and boats at the most, aircraft before boats, fewer where the guest's
 game has less room. Nothing goes off a guest's list for want of time or of line,
 and whoever is within 25 m of somebody who plays comes before all others. What goes is said at every picture of the host's
-game, cars, people, boats and aircraft, however far; only while that game labours at it (1 ms a picture) or its line is
-full what is farther than 150 m is said less often, ten times a second at the least. What stands is said when it comes to
+game, cars, people, boats and aircraft, however far; only while that game labours at it (1 ms a picture) or more than one
+packet in 25 does not come at a guest's, what is farther than 150 m is said less often, ten times a second at the least, and as
+often as ever three seconds after. That words take long, or longer than before, changes nothing. What stands is said when it comes to
 stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
 and all the rest is done on a thread of ours (`leonida_teller.rs`), which goes on when that game hangs or is held: after a
 quarter of a second everything stands where it was, the list goes on for ten seconds, and nobody goes or leaps. It lets the title's have the session's lock first; should
@@ -706,7 +712,9 @@ for a round trip first. The game uses Menyoo's public relays.
   way by the time that is shown, and how late that is; the host's
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
-  (that should be 0). After « we did not see the same thing », send the logs of both.
+  (that should be 0). Another line, « online, how far each is and how often they are told », has for each player how many
+  places a second went to them, and how long a word takes to them and back. After « we did not see the same thing », send the
+  logs of both.
   With `LEONIDA_ONLINE_CENSUS=1` another line, « online, what is alive around », counts every half a minute what the title
   has around this player, by sort and by how far it is, and the room its tables have
   (`crates/leonida-coop/leonida_census.rs`): what a host's game could show a guest, and what a guest's could take.

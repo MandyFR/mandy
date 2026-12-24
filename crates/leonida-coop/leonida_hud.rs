@@ -25,6 +25,8 @@ pub struct HudPlayer {
     pub dead: bool,
     /// How long nothing has come from them, in ms.
     pub silent_ms: u32,
+    /// How long a word takes to them and back, if that is known.
+    pub rtt_ms: Option<u32>,
 }
 
 /// A chat line. `number` grows by one a line, over the whole run.
@@ -127,6 +129,7 @@ fn hud_view_of(rt: &CoopRuntime, now_ms: u64) -> HudView {
                 health_pct: p.health_pct.min(100),
                 dead: p.has_valid_pose && ((p.action_flags & ACT_DEAD) != 0 || p.health_pct == 0),
                 silent_ms: now.saturating_duration_since(p.last_rx).as_millis().min(60_000) as u32,
+                rtt_ms: ping_of(p),
             }
         })
         .collect();
@@ -139,7 +142,7 @@ fn hud_view_of(rt: &CoopRuntime, now_ms: u64) -> HudView {
         at: Instant::now(),
         host: rt.mode == COOP_MODE_HOST,
         own_name: rt.player_name.clone(),
-        rtt_ms: rt.last_rtt_ms,
+        rtt_ms: ping_shown(rt),
         camera,
         players,
         chat,

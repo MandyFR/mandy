@@ -35,7 +35,8 @@ pub(super) enum Paint {
     Card {
         title: String,
         ping: String,
-        names: Vec<String>,
+        /// Each with what is said at its right: how far they are.
+        names: Vec<(String, String)>,
         foot: String,
     },
     Message(Said),
@@ -199,7 +200,7 @@ impl Brush {
     }
 
     /// How many are there, the time a packet takes, their names and the chat's key.
-    fn card(&mut self, title: &str, ping: &str, names: &[String], foot: &str) -> Canvas {
+    fn card(&mut self, title: &str, ping: &str, names: &[(String, String)], foot: &str) -> Canvas {
         let (pad, gap) = (self.px(14.0), self.px(9.0));
         let (head, row, small) = (self.px(18.0), self.px(21.0), self.px(16.0));
         let hair = self.px(1.0).max(1.0).round();
@@ -209,7 +210,7 @@ impl Brush {
         ground(&mut c, self.px(10.0), CARD_GROUND);
         let (x, room) = (pad, c.w as f32 - 2.0 * pad);
         let mut texts = vec![title, ping, foot];
-        texts.extend(names.iter().map(String::as_str));
+        texts.extend(names.iter().flat_map(|(name, right)| [name.as_str(), right.as_str()]));
         let mut y = pad;
         let [plain, bold] = self.faces(&texts, 14.5);
         let right = if ping.is_empty() {
@@ -235,15 +236,12 @@ impl Brush {
         y += head + gap;
         c.rect(Rect::new(x, y, room, hair), colour::LINE);
         y += hair + gap;
-        for name in names {
-            let name = style::fit(plain, name, room);
-            c.text(
-                plain,
-                x,
-                style::baseline(plain, y, row),
-                &name,
-                colour::TEXT,
-            );
+        for (name, right) in names {
+            let taken = if right.is_empty() { 0.0 } else { plain.measure(right) as f32 + gap };
+            let name = style::fit(plain, name, room - taken);
+            let line = style::baseline(plain, y, row);
+            c.text(plain, x, line, &name, colour::TEXT);
+            c.text_right(plain, x + room, line, right, colour::PINK);
             y += row;
         }
         if !foot.is_empty() {

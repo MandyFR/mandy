@@ -480,6 +480,13 @@ fn duo_engine() {
         }
         let marks = [leonida_streets_are_the_hosts(), leonida_named_by_the_host(), did.world_sync_clear];
         say.n(marks.iter().rev().fold(0, |all, one| all * 2 + u64::from(*one)));
+        {
+            let rt = COOP_RUNTIME.lock().unwrap();
+            say.n(rt.peers.len() as u64);
+            for p in &rt.peers {
+                say.n(u64::from(p.peer_id)).n(u64::from(p.rtt_ms)).n(u64::from(p.rx_expected.saturating_sub(p.rx_lost)));
+            }
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -582,6 +589,9 @@ struct Seen {
     theirs: [bool; 3],
     /// What burns in the host's streets.
     streets: Vec<u32>,
+    /// Of each of the others: how long a word takes to them and back, by the engine (0: not known), and how many of their places
+    /// came so far.
+    lines: Vec<(u32, u32, u32)>,
 }
 
 struct Engine {
@@ -781,6 +791,8 @@ impl Engine {
         seen.streets = (0..streets).map(|_| m.n() as u32).collect();
         let theirs = if m.is_over() { 0 } else { m.n() };
         seen.theirs = std::array::from_fn(|i| theirs >> i & 1 != 0);
+        let lines = if m.is_over() { 0 } else { m.n() };
+        seen.lines = (0..lines).map(|_| (m.n() as u32, m.n() as u32, m.n() as u32)).collect();
         (seen, sent)
     }
 }
@@ -838,6 +850,8 @@ struct Session {
     engines: Vec<Engine>,
     invite: String,
     net: Net,
+    /// How much longer a word takes there and back on the line of each, in ms.
+    slower: [u64; 8],
     /// Nothing goes either way between this one and the others.
     cut: Option<usize>,
     /// These are lost besides: from whom, when, and how long the packet is.
@@ -865,6 +879,7 @@ impl Session {
             engines: vec![host],
             invite,
             net: PERFECT,
+            slower: [0; 8],
             cut: None,
             loses: None,
             dice: Dice(seed),
@@ -993,7 +1008,8 @@ impl Session {
             if cut || self.dice.of(packet(2)) * 100.0 < self.net.loss_pct as f64 || lost {
                 continue;
             }
-            let way = self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.of(packet(3));
+            let ping_ms = self.net.ping_ms + self.slower[i] + self.slower[to];
+            let way = ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.of(packet(3));
             self.on_the_way
                 .push((t + way.round() as u64, to, self.engines[i].at, bytes));
         }
@@ -1558,10 +1574,11 @@ fn friends_see_each_other_where_they_are_and_nothing_done_is_missed() {
     assert_eq!((sheet.shots.lost, sheet.hits.lost), (0, 0));
 }
 
-/// Two friends who walk side by side at 60 frames a second, near and far apart: how many places a second each gives. By how
-/// far they are, whatever the line: at 26 ms there and back it was half of what it was at 24.
+/// Two friends who walk side by side at 60 frames a second, near and far apart: how many places a second each gives. As many,
+/// however far they are and whatever the line: at 26 ms there and back it was half of what it was at 24, from 200 ms on a third,
+/// and 500 m apart eight.
 #[test]
-fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
+fn a_place_is_given_as_often_near_and_far_and_on_any_line() {
     let rate = |ping_ms: u64, away: f32| {
         let mut s = Session::new(1, 61);
         s.net = Net {
@@ -1570,11 +1587,8 @@ fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
         };
         s.frames(&[60.0, 60.0]);
         let (from, sent) = (s.t, std::cell::Cell::new(0));
-        // (Far away a third of it is no place: how they are, what they wear, the time, there and back, each by a clock of its
-        // own of two, three and a half or twelve seconds, that falls into ten seconds once more or less. It was 11.8 to 12.1
-        // that way. Over thirty seconds it is 11.9 to 12.0; with one more clock of two seconds it would be 12.4, which is to
-        // be seen here.)
-        let over_s = if away > 300.0 { 30 } else { 10 };
+        // (A few of them a second are no places: how they are, what they wear, the time.)
+        let over_s = 10;
         s.run(
             3_000 + over_s * 1_000,
             |i, t| {
@@ -1595,8 +1609,8 @@ fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
         sent.get() as f32 / over_s as f32
     };
     // (At 100 m it was 30, and at 200 m 20.)
-    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 55.0, 70.0), (200.0, 55.0, 70.0), (400.0, 7.0, 12.2)] {
-        for ping_ms in [10, 24, 28, 80] {
+    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 55.0, 70.0), (200.0, 55.0, 70.0), (500.0, 55.0, 70.0)] {
+        for ping_ms in [10, 28, 80, 250] {
             let rate = rate(ping_ms, away);
             println!("{away} m apart, {ping_ms} ms: {rate} packets a second");
             assert!((least..=most).contains(&rate), "{away} m apart, {ping_ms} ms: {rate} a second");
@@ -1604,8 +1618,7 @@ fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
     }
 }
 
-/// A friend comes past at 117 m/s from 700 m away, weaving, on an ordinary line. Past 260 m their place comes eight times a
-/// second; they are made here within 245 m. In their first half second in sight they are where they are, as later on, and
+/// A friend comes past at 117 m/s from 700 m away, weaving, on an ordinary line. They are made here within 245 m. In their first half second in sight they are where they are, as later on, and
 /// go no step that is not theirs.
 #[test]
 fn a_fast_friend_comes_into_sight_where_they_are() {
@@ -2098,6 +2111,122 @@ fn a_friend_whose_game_stands_still_is_still_there_and_stands() {
     assert!(most > 0.05, "they were looked at");
 }
 
+/// What a host has of the lines to its friends, and what comes of it.
+#[derive(Debug)]
+struct Lines {
+    /// How long a word takes to each friend and back, by the host's engine, and what it has for the session.
+    pings: Vec<(u32, u32)>,
+    all: Option<u64>,
+    /// How many of the host's places came a second, at each of the other engines.
+    came: Vec<f32>,
+}
+
+impl Lines {
+    fn to(&self, id: u32) -> u32 {
+        self.pings.iter().find(|p| p.0 == id).map_or(0, |p| p.1)
+    }
+}
+
+/// The host walks for so long. (Who stands says so more seldom.)
+fn lines_of_the_host(s: &mut Session, for_ms: u64) -> Lines {
+    let (from, host, mut last) = (s.t, s.engines[0].id, (Vec::new(), None));
+    let mut came: Vec<Option<(u32, u32)>> = vec![None; s.engines.len()];
+    s.run(
+        for_ms,
+        |i, t| {
+            let [x, y, z] = lane(i);
+            let (vel, ran) = if i == 0 { ([0.0, 1.5, 0.0], 1.5 * ((t - from) % 8_000) as f32 / 1000.0) } else { ([0.0; 3], 0.0) };
+            Some(Me { pos: [x, y + ran, z], vel, ..standing(i) })
+        },
+        |i, _, seen| {
+            if i == 0 {
+                last = (seen.lines.iter().map(|l| (l.0, l.1)).collect(), seen.rtt_ms);
+            } else if let Some(line) = seen.lines.iter().find(|l| l.0 == host) {
+                let so_far = came[i].get_or_insert((line.2, line.2));
+                so_far.1 = line.2;
+            }
+        },
+    );
+    let came = came[1..].iter().map(|c| c.map_or(0.0, |(first, last)| (last - first) as f32 * 1000.0 / for_ms as f32));
+    Lines { pings: last.0, all: last.1, came: came.collect() }
+}
+
+/// Two friends who come a minute apart, each over a line of their own: the host knows how long a word takes to each of them,
+/// all the time, and not how long it took when the first came. However long that is, each has the host's place sixty times a
+/// second.
+#[test]
+fn the_host_knows_how_far_each_friend_is_and_follows() {
+    let mut s = Session::new(1, 71);
+    s.net = Net { ping_ms: 20, jitter_ms: 6, loss_pct: 1 };
+    s.slower[1] = 40;
+    s.frames(&[60.0; 3]);
+    let first = s.engines[1].id;
+    let near_to = |is: u32, ms: u32| (ms..=ms + 45).contains(&is);
+    let is_often = |l: &Lines| l.came.iter().all(|a_second| *a_second > 52.0);
+    let l = lines_of_the_host(&mut s, 60_000);
+    assert!(near_to(l.to(first), 60) && near_to(l.all.unwrap() as u32, 60) && is_often(&l), "one: {l:?}");
+    s.slower[2] = 100;
+    s.joins(this_program());
+    s.engines[2].fps = 60.0;
+    s.meet(|i, _| Some(standing(i)), |_, _, _| {});
+    let second = s.engines[2].id;
+    let l = lines_of_the_host(&mut s, 8_000);
+    assert!(near_to(l.to(first), 60) && near_to(l.to(second), 120) && is_often(&l), "both: {l:?}");
+    assert!(near_to(l.all.unwrap() as u32, 120), "the farther one: {l:?}");
+    // The first one's line gets slow, and the other's fast.
+    (s.slower[1], s.slower[2]) = (230, 10);
+    let l = lines_of_the_host(&mut s, 6_000);
+    assert!(near_to(l.to(first), 250) && near_to(l.to(second), 30) && is_often(&l), "it follows: {l:?}");
+    assert!(near_to(l.all.unwrap() as u32, 250), "{l:?}");
+    // One who does not answer: nobody knows, and the other is told as often.
+    s.cut = Some(2);
+    let l = lines_of_the_host(&mut s, 9_000);
+    assert!(l.to(second) == 0 && near_to(l.all.unwrap() as u32, 250) && l.came[0] > 52.0, "{l:?}");
+}
+
+/// The first friend leaves, and another comes a minute later: how far they are is not taken from when the first came, and they
+/// have the host's place as often as the first had.
+#[test]
+fn who_comes_after_another_left_is_no_ten_seconds_away() {
+    let mut s = Session::new(1, 73);
+    s.net = Net { ping_ms: 40, jitter_ms: 6, loss_pct: 0 };
+    s.frames(&[60.0; 3]);
+    let before = lines_of_the_host(&mut s, 10_000);
+    assert!(before.came[0] > 52.0, "{before:?}");
+    s.cut = Some(1);
+    let gone = lines_of_the_host(&mut s, 60_000);
+    assert_eq!((&gone.pings, gone.all), (&Vec::new(), None), "they are gone");
+    // (The first engine is there still, and heard by nobody.)
+    s.joins(this_program());
+    s.engines[2].fps = 60.0;
+    let began = std::time::Instant::now();
+    let mut there = false;
+    while !there {
+        assert!(began.elapsed() < Duration::from_secs(60), "they met");
+        s.run(200, |i, _| Some(standing(i)), |i, _, seen| there |= i == 0 && !seen.peers.is_empty());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let l = lines_of_the_host(&mut s, 10_000);
+    assert!((40..=85).contains(&l.all.unwrap()) && l.pings.len() == 1 && l.came[1] > 52.0, "{l:?}");
+    // And the first is back, over a slower line than before: they are as far as they are now.
+    let first = s.engines[1].id;
+    (s.cut, s.slower[1]) = (None, 90);
+    s.meet(|i, _| Some(standing(i)), |_, _, _| {});
+    let l = lines_of_the_host(&mut s, 6_000);
+    assert!((130..=175).contains(&l.to(first)) && l.pings.len() == 2 && l.came.iter().all(|a_second| *a_second > 52.0), "{l:?}");
+}
+
+/// Six who play together: each of the five guests has the host's place at each of its pictures. With five others it was
+/// twenty-five a second.
+#[test]
+fn five_friends_have_the_hosts_place_as_often_as_one() {
+    let mut s = Session::new(5, 79);
+    s.net = Net { ping_ms: 60, jitter_ms: 6, loss_pct: 0 };
+    s.frames(&[60.0; 6]);
+    let l = lines_of_the_host(&mut s, 5_000);
+    assert!(l.came.len() == 5 && l.came.iter().all(|a_second| *a_second > 52.0) && l.pings.len() == 5, "{l:?}");
+}
+
 /// The guests of a direct session hear each other through its host, whose game loads for a quarter of a minute.
 #[test]
 fn the_guests_go_on_while_the_hosts_game_stands_still() {
@@ -2396,6 +2525,25 @@ fn duo_the_table() {
             s.cost_us,
             s.cost_99
         );
+    }
+}
+
+/// What the guest sees of a host whose game has fewer pictures a second, and says its place at each: is it as well foreseen?
+#[test]
+#[ignore = "a measure"]
+fn duo_by_the_hosts_pictures() {
+    let road = Road::new();
+    println!("metres d'ecart a l'instant (moyenne / pire de 20), sauts par minute, vus chez l'invite");
+    for net in [Net { ping_ms: 30, jitter_ms: 6, loss_pct: 0 }, FRIENDS] {
+        for host in [60.0, 30.0, 20.0, 15.0] {
+            let mut s = Session::new(1, 7);
+            let sheet = play(&mut s, &road, net, [host, 60.0]);
+            print!("ping {:3} perte {} %, hote a {host:2} images", net.ping_ms, net.loss_pct);
+            for (m, (_, name)) in sheet.marks.iter().zip(MEASURED) {
+                print!(" | {name} {:.2}/{:.2} {:.0}", m.now_m, m.now_95, m.jumps);
+            }
+            println!();
+        }
     }
 }
 

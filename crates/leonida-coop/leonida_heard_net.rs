@@ -12,10 +12,9 @@ const HEARD_EVERY_MS: u64 = 1_000;
 const HEARD_UNTIL_MS: u64 = 2_500;
 /// A guest's word of it is good for so long.
 const HEARD_GOOD_MS: u64 = 4_000;
-/// The host's line is full when more than one packet in so many is lost, or when they come this much later than they did at
-/// best: half as late again, and so many milliseconds.
+/// The host's line is full when more than one packet in so many is lost. (That they come later than they did says nothing of
+/// how many may be sent.)
 const LOST_ONE_IN: u32 = 25;
-const LATER_BY: (f32, f32) = (1.5, 40.0);
 /// So many packets that did not come, more than half of all, and what is said a few times only may be among them.
 const MISSED: u32 = 20;
 
@@ -71,8 +70,6 @@ struct GuestHears {
     last: Option<(HeardPacket, u32, u64)>,
     /// Between the last two words: how many were sent, and how many of those were lost.
     lately: (u32, u32),
-    /// The least they were ever late, creeping up.
-    best_late_ms: f32,
 }
 
 static GUESTS_HEAR: Mutex<Vec<GuestHears>> = Mutex::new(Vec::new());
@@ -105,18 +102,15 @@ impl GuestHears {
             let (sent, came) = (by_then.wrapping_sub(sent), heard.came.wrapping_sub(last.came));
             self.lately = if came > sent.saturating_add(1_000) { (0, 0) } else { (sent, sent.saturating_sub(came)) };
         }
-        let late = f32::from(heard.late_ms);
-        self.best_late_ms = if self.best_late_ms == 0.0 { late } else { (self.best_late_ms * 1.01 + 0.1).min(late) };
         self.last = Some((heard, by_then, now_ms));
         self.lately.1 >= MISSED && self.lately.1 * 2 > self.lately.0
     }
 
     /// Whether what goes to them fills the line. `None`: they do not say.
     fn is_full(&self, now_ms: u64) -> Option<bool> {
-        let (heard, ..) = self.last.filter(|l| now_ms.saturating_sub(l.2) < HEARD_GOOD_MS)?;
+        self.last.filter(|l| now_ms.saturating_sub(l.2) < HEARD_GOOD_MS)?;
         let (sent, lost) = self.lately;
-        let late = f32::from(heard.late_ms) > self.best_late_ms * LATER_BY.0 + LATER_BY.1;
-        Some(late || lost >= 3 && lost * LOST_ONE_IN > sent)
+        Some(lost >= 3 && lost * LOST_ONE_IN > sent)
     }
 }
 
@@ -207,9 +201,9 @@ mod leonida_heard_tests {
         assert_eq!((full, g.lately), (0, (150, 0)), "nothing is lost, and what is on its way is not");
         let (full, g) = run(|i| i % 10 == 3, |_| 20);
         assert!(full >= 18 && (13..=17).contains(&g.lately.1), "{full} {:?}", g.lately);
-        // One in a hundred is no full line; and all come later and later when it is, though none is lost.
+        // One in a hundred is no full line, nor is one on which all come later and later, and none is lost.
         assert_eq!(run(|i| i % 100 == 3, |_| 20).0, 0);
-        assert!(run(|_| false, |picture| 20 + (picture / 3) as u16).0 >= 10);
+        assert_eq!(run(|_| false, |picture| 20 + (picture / 3) as u16).0, 0);
         // The way to them is cut for three seconds, and they are heard all along: they missed it, once.
         let (mut g, mut came, mut missed) = (GuestHears { guest: 9, ..GuestHears::default() }, 0u32, 0);
         for picture in 0..400u32 {
